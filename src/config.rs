@@ -31,6 +31,16 @@ pub struct ChatConfig {
 pub struct RouterConfig {
     pub mode: String,
     pub fallback: String,
+    pub embeddings: EmbeddingsConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmbeddingsConfig {
+    pub endpoint: String,
+    pub model: String,
+    pub timeout_ms: u64,
+    pub top_k: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,6 +53,9 @@ pub struct AgentConfig {
     pub weight: f32,
     pub shim: Option<String>,
     pub env: BTreeMap<String, String>,
+    /// Free-form description used by the embeddings router to score
+    /// prompt-vs-agent fit. Falls back to `roles` when empty.
+    pub description: String,
 }
 
 impl Default for ChatConfig {
@@ -63,6 +76,18 @@ impl Default for RouterConfig {
         Self {
             mode: "rules".into(),
             fallback: "echo".into(),
+            embeddings: EmbeddingsConfig::default(),
+        }
+    }
+}
+
+impl Default for EmbeddingsConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: "http://localhost:11434".into(),
+            model: "nomic-embed-text".into(),
+            timeout_ms: 1500,
+            top_k: 1,
         }
     }
 }
@@ -77,6 +102,7 @@ impl Default for AgentConfig {
             weight: 1.0,
             shim: None,
             env: BTreeMap::new(),
+            description: String::new(),
         }
     }
 }
@@ -114,8 +140,17 @@ broadcast_strategy = "first-good"
 broadcast_threshold = 0.5
 
 [router]
-mode     = "rules"            # "rules" today; "embeddings" / "llm" later
+mode     = "rules"            # "rules" | "embeddings"  (llm: tbd)
 fallback = "echo"
+
+# Used only when router.mode = "embeddings". Calls a local Ollama instance
+# to embed the prompt + each agent's description; picks top_k by cosine
+# similarity. Falls back to rules on any error or timeout.
+[router.embeddings]
+endpoint   = "http://localhost:11434"
+model      = "nomic-embed-text"
+timeout_ms = 1500
+top_k      = 1
 
 # In-process echo agent — handy for testing the chat plumbing without a
 # real backend. Always present; remove only if you really mean it.

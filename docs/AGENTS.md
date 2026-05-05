@@ -279,9 +279,20 @@ Plans never auto-execute. `!apply` parses but is a no-op until phase 6.
   for now we drop their tokens silently and let them finish in the
   background.
 
-### Phase 5 — embeddings router (optional)
-- Use a local model (ollama embedding) to score prompt vs role descriptions.
-- Falls back to rules if embedder times out. Behind a config flag.
+### Phase 5 — embeddings router (optional · DONE)
+- `agents/embeddings.rs` posts to a local Ollama `/api/embeddings`,
+  embedding the prompt and each agent's `description + roles`. Cosine
+  similarity ranks agents; top-k by `router.embeddings.top_k` win.
+- Per-call timeout is `router.embeddings.timeout_ms` (1500 ms default).
+  Any HTTP error or timeout returns `None` and the router falls back to
+  the rules path with the explanation `embeddings unavailable → ...`.
+- Agent embeddings are cached per-name within `EmbeddingsRouter`; `!reload`
+  recreates the router, dropping the cache so description edits take
+  effect.
+- Behind `router.mode = "embeddings"`. Default stays on `"rules"` until
+  this is genuinely better in practice.
+- Each agent gains an optional `description = "..."` field used as the
+  embedding text; falls back to `roles` if empty.
 
 ### Phase 6 — apply
 - `!apply` actually runs the plan: reads files, writes diffs, runs commands.

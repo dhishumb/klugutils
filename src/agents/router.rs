@@ -17,7 +17,11 @@
 //! heuristic; if that also misses, to `router.fallback` / the first
 //! configured agent.
 
+use tokio::runtime::Handle;
+
 use crate::config::{AgentConfig, Config};
+
+use super::embeddings::EmbeddingsRouter;
 
 #[derive(Clone, Debug)]
 pub struct RoutingDecision {
@@ -31,13 +35,35 @@ pub struct MatchInput<'a> {
     pub extensions: Vec<String>,
 }
 
-pub fn route(config: &Config, input: &MatchInput<'_>) -> RoutingDecision {
+pub fn route(
+    config: &Config,
+    input: &MatchInput<'_>,
+    embedder: Option<&mut EmbeddingsRouter>,
+    rt: &Handle,
+) -> RoutingDecision {
+    if config.router.mode == "embeddings"
+        && let Some(emb) = embedder
+    {
+        let fut = emb.route(input, config);
+        if let Some(d) = rt.block_on(fut) {
+            return d;
+        }
+        // Embeddings call failed or timed out — fall through to rules
+        // with a hint in the explanation.
+        let mut d = route_rules(config, input);
+        d.explanation = format!("embeddings unavailable → {}", d.explanation);
+        return d;
+    }
     if !matches!(config.router.mode.as_str(), "rules") {
         return fallback_decision(
             config,
             format!("router mode '{}' not implemented yet", config.router.mode),
         );
     }
+    route_rules(config, input)
+}
+
+fn route_rules(config: &Config, input: &MatchInput<'_>) -> RoutingDecision {
     let prompt_lower = input.prompt.to_ascii_lowercase();
 
     for (rule, agents) in &config.routes {

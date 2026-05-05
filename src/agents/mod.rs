@@ -13,6 +13,7 @@ use crate::tabs::{Attachment, ChatContext};
 
 pub mod acp;
 pub mod echo;
+pub mod embeddings;
 pub mod plan;
 pub mod router;
 
@@ -67,6 +68,10 @@ impl AgentManager {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn rt(&self) -> &Handle {
+        &self.rt
     }
 
     pub fn replace_config(&mut self, config: Arc<Config>) {

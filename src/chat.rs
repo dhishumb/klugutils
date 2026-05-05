@@ -12,6 +12,7 @@ use ratatui::{
 };
 use tokio::runtime::Handle;
 
+use crate::agents::embeddings::EmbeddingsRouter;
 use crate::agents::plan::{Plan, PlanSource, extract_plan};
 use crate::agents::router::{MatchInput, route};
 use crate::agents::{AgentEvent, AgentManager};
@@ -35,6 +36,8 @@ pub struct ChatPane {
     active_broadcast: Option<BroadcastTurn>,
     muted: BTreeSet<String>,
     next_turn_id: u64,
+
+    embeddings: Option<EmbeddingsRouter>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,7 +114,7 @@ impl ChatPane {
         transcript.push(Entry::System(format!(
             "kludge chat ready · default agent: {default} · type !help for commands"
         )));
-        Self {
+        let mut chat = Self {
             goal: goal.to_string(),
             transcript,
             input: String::new(),
@@ -125,7 +128,18 @@ impl ChatPane {
             active_broadcast: None,
             muted: BTreeSet::new(),
             next_turn_id: 1,
-        }
+            embeddings: None,
+        };
+        chat.refresh_embeddings();
+        chat
+    }
+
+    fn refresh_embeddings(&mut self) {
+        self.embeddings = if self.config.router.mode.eq_ignore_ascii_case("embeddings") {
+            Some(EmbeddingsRouter::new(self.config.router.embeddings.clone()))
+        } else {
+            None
+        };
     }
 
     pub fn height(&self) -> u16 {
@@ -622,11 +636,17 @@ impl ChatPane {
         self.broadcast_next = false;
     }
 
-    fn pick_targets(&self, input: &MatchInput<'_>) -> (Vec<String>, String) {
+    fn pick_targets(&mut self, input: &MatchInput<'_>) -> (Vec<String>, String) {
         if let Some(name) = &self.route_override {
             return (vec![name.clone()], format!("override → {name}"));
         }
-        let mut decision = route(&self.config, input);
+        let rt = self.agents.rt().clone();
+        let mut decision = route(
+            &self.config,
+            input,
+            self.embeddings.as_mut(),
+            &rt,
+        );
         let broadcast = self.broadcast_next
             || self.config.chat.default_routing.eq_ignore_ascii_case("broadcast");
         if !broadcast {
@@ -880,13 +900,15 @@ impl ChatPane {
         self.config = cfg.clone();
         self.config_warning = warn.clone();
         self.agents.replace_config(cfg);
+        self.refresh_embeddings();
         if let Some(w) = warn {
             self.transcript
                 .push(Entry::Error(format!("config: {w}")));
         }
         let default = self.config.default_agent().unwrap_or_else(|| "(none)".into());
         self.transcript.push(Entry::System(format!(
-            "config reloaded · default agent: {default}"
+            "config reloaded · default agent: {default} · router: {}",
+            self.config.router.mode
         )));
     }
 
