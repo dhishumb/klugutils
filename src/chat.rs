@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::agents::embeddings::EmbeddingsRouter;
 use crate::agents::plan::{Plan, PlanSource, extract_plan};
 use crate::agents::router::{MatchInput, route};
-use crate::agents::{AgentEvent, AgentManager};
+use crate::agents::{AgentEvent, AgentManager, Usage};
 use crate::config::Config;
 use crate::store::Store;
 use crate::tabs::{Attachment, ChatContext};
@@ -49,6 +49,19 @@ pub struct ChatPane {
 
     transcripts_tree: sled::Tree,
     ctx_jobs: Vec<CtxJob>,
+
+    in_flight: std::collections::BTreeMap<String, InFlightTurn>,
+    usage_by_agent: std::collections::BTreeMap<String, Usage>,
+    session_usage: Usage,
+}
+
+struct InFlightTurn {
+    started: std::time::Instant,
+    timeout_ms: u64,
+    text: String,
+    ctx: Option<ChatContext>,
+    attachments: Vec<Attachment>,
+    fallback_attempted: bool,
 }
 
 struct CtxJob {
@@ -155,6 +168,7 @@ enum Entry {
         plan: Option<Plan>,
         turn_id: u64,
         broadcast_role: Option<BroadcastRole>,
+        usage: Option<Usage>,
     },
     System(String),
     Error(String),
@@ -201,6 +215,9 @@ impl ChatPane {
             apply: None,
             transcripts_tree,
             ctx_jobs: Vec::new(),
+            in_flight: std::collections::BTreeMap::new(),
+            usage_by_agent: std::collections::BTreeMap::new(),
+            session_usage: Usage::default(),
         };
         chat.refresh_embeddings();
         chat
@@ -222,6 +239,7 @@ impl ChatPane {
         self.drain_agent_events();
         self.drain_apply();
         self.drain_ctx_jobs();
+        self.drain_timeouts();
 
         let border_style = if focused {
             Style::default().fg(Color::LightMagenta)
@@ -240,14 +258,23 @@ impl ChatPane {
                 None => "(no agents)".into(),
             }
         };
+        let usage_label = if self.session_usage.total() == 0 {
+            String::new()
+        } else {
+            format!(
+                " · ∑{} in / {} out",
+                fmt_tokens(self.session_usage.input_tokens),
+                fmt_tokens(self.session_usage.output_tokens)
+            )
+        };
         let title = if focused {
             Span::styled(
-                format!(" chat (focused) · route: {route_label} "),
+                format!(" chat (focused) · route: {route_label}{usage_label} "),
                 Style::default().fg(Color::LightMagenta).bold(),
             )
         } else {
             Span::styled(
-                format!(" chat (i) · route: {route_label} "),
+                format!(" chat (i) · route: {route_label}{usage_label} "),
                 Style::default().fg(Color::DarkGray),
             )
         };
@@ -372,15 +399,17 @@ impl ChatPane {
                     }
                     self.append_token(&agent, &t);
                 }
-                AgentEvent::Done => {
-                    self.finalize_assistant(&agent);
+                AgentEvent::Done { usage } => {
+                    self.finalize_assistant(&agent, usage);
                     self.muted.remove(&agent);
+                    self.in_flight.remove(&agent);
                     self.handle_broadcast_finish(&agent);
                 }
                 AgentEvent::System(s) => self.transcript.push(Entry::System(s)),
                 AgentEvent::Error(e) => {
-                    self.finalize_assistant(&agent);
+                    self.finalize_assistant(&agent, None);
                     self.muted.remove(&agent);
+                    self.in_flight.remove(&agent);
                     self.transcript.push(Entry::Error(format!("{agent}: {e}")));
                     self.handle_broadcast_finish(&agent);
                 }
@@ -425,16 +454,23 @@ impl ChatPane {
             plan: None,
             turn_id,
             broadcast_role: role,
+            usage: None,
         });
     }
 
-    fn finalize_assistant(&mut self, agent: &str) {
+    fn finalize_assistant(&mut self, agent: &str, agent_usage: Option<Usage>) {
+        if let Some(u) = agent_usage {
+            let entry = self.usage_by_agent.entry(agent.to_string()).or_default();
+            entry.add(u);
+            self.session_usage.add(u);
+        }
         for e in self.transcript.iter_mut().rev() {
             if let Entry::Assistant {
                 agent: a,
                 streaming,
                 body,
                 plan,
+                usage,
                 ..
             } = e
             {
@@ -443,6 +479,9 @@ impl ChatPane {
                 }
                 if !*streaming {
                     break;
+                }
+                if usage.is_none() {
+                    *usage = agent_usage;
                 }
                 *streaming = false;
                 if plan.is_none() {
@@ -700,6 +739,7 @@ impl ChatPane {
                     plan: None,
                     turn_id: id,
                     broadcast_role: Some(BroadcastRole::Pending),
+                    usage: None,
                 });
             }
             self.active_broadcast = Some(BroadcastTurn {
@@ -719,6 +759,11 @@ impl ChatPane {
         let attachments = std::mem::take(&mut self.pending_attachments);
         let mut errors: Vec<String> = Vec::new();
         for name in &targets {
+            let timeout_ms = self
+                .config
+                .agent(name)
+                .map(|a| a.timeout_ms)
+                .unwrap_or(0);
             if let Err(e) = self.agents.prompt(
                 name,
                 text.clone(),
@@ -726,13 +771,100 @@ impl ChatPane {
                 attachments.clone(),
             ) {
                 errors.push(format!("{name}: {e}"));
+                continue;
             }
+            self.in_flight.insert(
+                name.clone(),
+                InFlightTurn {
+                    started: std::time::Instant::now(),
+                    timeout_ms,
+                    text: text.clone(),
+                    ctx: attach_ctx.clone(),
+                    attachments: attachments.clone(),
+                    fallback_attempted: false,
+                },
+            );
         }
         for e in errors {
             self.transcript.push(Entry::Error(e));
         }
 
         self.broadcast_next = false;
+    }
+
+    fn drain_timeouts(&mut self) {
+        if self.in_flight.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let expired: Vec<String> = self
+            .in_flight
+            .iter()
+            .filter(|(_, t)| {
+                t.timeout_ms > 0
+                    && now.duration_since(t.started).as_millis()
+                        >= t.timeout_ms as u128
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in expired {
+            self.handle_timeout(&name);
+        }
+    }
+
+    fn handle_timeout(&mut self, agent: &str) {
+        let Some(turn) = self.in_flight.remove(agent) else {
+            return;
+        };
+        self.agents.cancel(agent);
+        self.muted.insert(agent.to_string());
+        self.transcript.push(Entry::Error(format!(
+            "{agent}: timed out after {} ms",
+            turn.timeout_ms
+        )));
+        // Mark whatever it had so far as final.
+        self.finalize_assistant(agent, None);
+        self.handle_broadcast_finish(agent);
+
+        if turn.fallback_attempted {
+            return;
+        }
+        let fallback = self.config.router.fallback.clone();
+        if fallback.is_empty() || fallback == agent {
+            return;
+        }
+        if self.config.agent(&fallback).is_none() {
+            return;
+        }
+        self.transcript.push(Entry::System(format!(
+            "  → falling back to {fallback}"
+        )));
+        let timeout_ms = self
+            .config
+            .agent(&fallback)
+            .map(|a| a.timeout_ms)
+            .unwrap_or(0);
+        if let Err(e) = self.agents.prompt(
+            &fallback,
+            turn.text.clone(),
+            turn.ctx.clone(),
+            turn.attachments.clone(),
+        ) {
+            self.transcript
+                .push(Entry::Error(format!("fallback: {e}")));
+            return;
+        }
+        self.in_flight.insert(
+            fallback,
+            InFlightTurn {
+                started: std::time::Instant::now(),
+                timeout_ms,
+                text: turn.text,
+                ctx: turn.ctx,
+                attachments: turn.attachments,
+                fallback_attempted: true,
+            },
+        );
     }
 
     fn pick_targets(&mut self, input: &MatchInput<'_>) -> (Vec<String>, String) {
@@ -794,6 +926,7 @@ impl ChatPane {
             "save" => self.cmd_save(&rest),
             "load" => self.cmd_load(&rest),
             "transcripts" => self.cmd_transcripts(),
+            "cancel" => self.cmd_cancel(),
             other => self
                 .transcript
                 .push(Entry::Error(format!("unknown command: !{other}"))),
@@ -1069,6 +1202,21 @@ impl ChatPane {
         for e in saved.entries {
             self.transcript.push(entry_from_saved(e));
         }
+    }
+
+    fn cmd_cancel(&mut self) {
+        let live: Vec<String> = self.agents.live_session_names();
+        if live.is_empty() {
+            self.transcript
+                .push(Entry::System("no live sessions to cancel".into()));
+            return;
+        }
+        for name in &live {
+            self.agents.cancel(name);
+            self.muted.insert(name.clone());
+        }
+        self.transcript
+            .push(Entry::System(format!("cancel sent → {}", live.join(", "))));
     }
 
     fn cmd_transcripts(&mut self) {
@@ -1446,6 +1594,7 @@ impl ChatPane {
             "!save <name>         save current transcript to chat/transcripts in sled",
             "!load <name>         append a saved transcript into the current pane",
             "!transcripts         list saved transcripts",
+            "!cancel              send session/cancel to every live agent session",
         ];
         for l in lines {
             self.transcript.push(Entry::System(l.into()));
@@ -1607,6 +1756,7 @@ fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
             streaming,
             plan,
             broadcast_role,
+            usage,
             ..
         } => {
             let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1648,6 +1798,20 @@ fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
                     && !*streaming
                 {
                     lines.extend(plan_card_lines(p));
+                }
+                if let Some(u) = usage
+                    && !*streaming
+                    && u.total() > 0
+                {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  tokens: {} in · {} out · {} total",
+                            fmt_tokens(u.input_tokens),
+                            fmt_tokens(u.output_tokens),
+                            fmt_tokens(u.total())
+                        ),
+                        Style::default().fg(Color::DarkGray).italic(),
+                    )));
                 }
             }
             lines
@@ -1861,10 +2025,21 @@ fn entry_from_saved(s: SavedEntry) -> Entry {
             streaming: false,
             plan,
             turn_id: 0,
+            usage: None,
             broadcast_role: None,
         },
         SavedEntry::System(text) => Entry::System(text),
         SavedEntry::Error(text) => Entry::Error(text),
+    }
+}
+
+fn fmt_tokens(n: u32) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f32 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f32 / 1_000.0)
+    } else {
+        n.to_string()
     }
 }
 

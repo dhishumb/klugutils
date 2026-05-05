@@ -333,11 +333,28 @@ Plans never auto-execute. `!apply` parses but is a no-op until phase 6.
 - All four context commands queue an `Attachment::Text` (not File) so
   the agent receives the actual content alongside the next prompt.
 
-### Phase 8 — polish
-- Token / cost surfaced both in transcript and pane footer (decision #4).
-- Per-agent timeouts + fallback to `router.fallback`.
-- `!cancel` interrupts mid-stream (sends `session/cancel` over ACP).
-- Optional shared system-prompt prefix per agent.
+### Phase 8 — polish (DONE)
+- `AgentEvent::Done { usage: Option<Usage> }`. ACP shim parses
+  `result.usage` (input_tokens / inputTokens / prompt_tokens /
+  promptTokens, mirrored for output); falls back to a whitespace-word
+  estimate (~1.3 tokens/word) for the prompt half. Echo emits estimates
+  for both halves.
+- Each finalized assistant entry shows
+  `tokens: 1.2k in · 380 out · 1.6k total`. Chat title bar shows
+  session totals as `· ∑12.3k in / 4.2k out`. Per-agent totals are
+  collected in `usage_by_agent` for future per-agent footers.
+- `[[agents]] timeout_ms = N` arms a per-agent timeout. On expiry the
+  chat sends `session/cancel`, mutes that agent's lane, finalises the
+  partial entry, and — if `router.fallback` is set, exists, and isn't
+  the same agent — re-prompts the fallback once. Status flow:
+  `<agent>: timed out after N ms · → falling back to <fallback>`.
+- `!cancel` sends `UserMsg::Cancel` to every live session; ACP turns
+  that into a `session/cancel` JSON-RPC notification; echo flips an
+  atomic flag so the streaming loop bails out at the next chunk.
+- `[[agents]] system_prompt = "..."` is prepended to every prompt the
+  chat sends; ACP slots it as `[system]` in the first text content
+  block, echo prefixes it before the echoed body. Token estimate
+  includes the system prompt so accounting stays honest.
 
 ## Skills (`.claude/skills/`)
 

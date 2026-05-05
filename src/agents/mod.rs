@@ -24,9 +24,26 @@ pub enum AgentEvent {
     /// A neutral system note (e.g. "session started").
     System(String),
     /// The current turn is complete.
-    Done,
+    Done { usage: Option<Usage> },
     /// Hard error from the agent or transport.
     Error(String),
+}
+
+/// Token accounting for a single completed turn.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Usage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+}
+
+impl Usage {
+    pub fn total(&self) -> u32 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+    pub fn add(&mut self, other: Usage) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+    }
 }
 
 /// Messages from the chat pane to a running agent session.
@@ -36,7 +53,9 @@ pub enum UserMsg {
         text: String,
         ctx: Option<ChatContext>,
         attachments: Vec<Attachment>,
+        system_prompt: Option<String>,
     },
+    Cancel,
     Reset,
 }
 
@@ -96,6 +115,20 @@ impl AgentManager {
         self.sessions.remove(agent_name).is_some()
     }
 
+    /// Send a cancel notification to the named agent's live session, if
+    /// any. No-op when the session isn't cached.
+    pub fn cancel(&self, agent_name: &str) -> bool {
+        match self.sessions.get(agent_name) {
+            Some(s) => s.user_tx.send(UserMsg::Cancel).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Names of every agent with a live session.
+    pub fn live_session_names(&self) -> Vec<String> {
+        self.sessions.keys().cloned().collect()
+    }
+
     /// Drop every cached session.
     pub fn reset_all(&mut self) -> usize {
         let n = self.sessions.len();
@@ -113,6 +146,10 @@ impl AgentManager {
         ctx: Option<ChatContext>,
         attachments: Vec<Attachment>,
     ) -> Result<&Session, String> {
+        let system_prompt = self
+            .config
+            .agent(agent_name)
+            .and_then(|a| a.system_prompt.clone());
         if !self.sessions.contains_key(agent_name) {
             let cfg = self
                 .config
@@ -129,6 +166,7 @@ impl AgentManager {
                 text,
                 ctx,
                 attachments,
+                system_prompt,
             })
             .map_err(|e| format!("agent unreachable: {e}"))?;
         Ok(session)
@@ -164,6 +202,14 @@ fn spawn_session(cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
         "acp" => acp::spawn(cfg, rt),
         other => Err(format!("unknown agent kind: {other}")),
     }
+}
+
+/// Best-effort token count from a piece of text. Used as a fallback when
+/// the agent doesn't report `usage` itself. Whitespace tokens, lightly
+/// nudged toward the GPT-style ~1.3 tokens/word ratio.
+pub fn estimate_tokens(text: &str) -> u32 {
+    let words = text.split_whitespace().count();
+    ((words as f32) * 1.3).ceil() as u32
 }
 
 /// Render a context block as a single string, suitable for prepending to a

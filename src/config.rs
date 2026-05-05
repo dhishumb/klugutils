@@ -56,6 +56,13 @@ pub struct AgentConfig {
     /// Free-form description used by the embeddings router to score
     /// prompt-vs-agent fit. Falls back to `roles` when empty.
     pub description: String,
+    /// Per-turn timeout in milliseconds. 0 disables. On expiry the chat
+    /// re-routes the prompt to `router.fallback`.
+    #[serde(default)]
+    pub timeout_ms: u64,
+    /// Optional system prompt prepended to every user turn before send.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
 }
 
 impl Default for ChatConfig {
@@ -103,6 +110,8 @@ impl Default for AgentConfig {
             shim: None,
             env: BTreeMap::new(),
             description: String::new(),
+            timeout_ms: 0,
+            system_prompt: None,
         }
     }
 }

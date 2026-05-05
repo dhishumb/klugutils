@@ -17,7 +17,7 @@ use tokio::sync::mpsc as tmpsc;
 
 use crate::config::AgentConfig;
 
-use super::{AgentEvent, Session, UserMsg, render_context_block};
+use super::{AgentEvent, Session, Usage, UserMsg, estimate_tokens, render_context_block};
 
 pub fn spawn(cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
     if cfg.command.is_empty() {
@@ -146,17 +146,36 @@ async fn run_acp_loop(
                 )));
                 break;
             }
+            UserMsg::Cancel => {
+                let req = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": session_id },
+                });
+                let _ = writer.send(&req).await;
+                let _ = event_tx.send(AgentEvent::System(format!(
+                    "{agent_name}: session/cancel sent"
+                )));
+            }
             UserMsg::Prompt {
                 text,
                 ctx,
                 attachments,
+                system_prompt,
             } => {
                 let prefix = render_context_block(&ctx, &attachments);
-                let full = if prefix.is_empty() {
-                    text
-                } else {
-                    format!("{prefix}\n---\n{text}")
-                };
+                let mut full = String::new();
+                if let Some(sp) = system_prompt.as_deref() {
+                    full.push_str("[system] ");
+                    full.push_str(sp);
+                    full.push_str("\n---\n");
+                }
+                if !prefix.is_empty() {
+                    full.push_str(&prefix);
+                    full.push_str("\n---\n");
+                }
+                full.push_str(&text);
+                let input_tokens = estimate_tokens(&full);
 
                 let id = next_id;
                 next_id += 1;
@@ -172,10 +191,23 @@ async fn run_acp_loop(
                     let _ = event_tx.send(AgentEvent::Error(format!("write: {e}")));
                     break;
                 }
-                if let Err(e) = wait_for_result(&mut resp_rx, id).await {
-                    let _ = event_tx.send(AgentEvent::Error(e));
-                }
-                let _ = event_tx.send(AgentEvent::Done);
+                let usage = match wait_for_result(&mut resp_rx, id).await {
+                    Ok(result) => result
+                        .get("usage")
+                        .and_then(parse_usage_value)
+                        .or(Some(Usage {
+                            input_tokens,
+                            output_tokens: 0,
+                        })),
+                    Err(e) => {
+                        let _ = event_tx.send(AgentEvent::Error(e));
+                        Some(Usage {
+                            input_tokens,
+                            output_tokens: 0,
+                        })
+                    }
+                };
+                let _ = event_tx.send(AgentEvent::Done { usage });
             }
         }
     }
@@ -321,6 +353,37 @@ async fn wait_for_result(rx: &mut tmpsc::UnboundedReceiver<Value>, id: u64) -> R
             .unwrap_or_else(|| Value::Object(Default::default())));
     }
     Err("agent stream ended before reply".into())
+}
+
+fn parse_usage_value(v: &Value) -> Option<Usage> {
+    let obj = v.as_object()?;
+    let take = |keys: &[&str]| -> u32 {
+        for k in keys {
+            if let Some(n) = obj.get(*k).and_then(|x| x.as_u64()) {
+                return n.min(u32::MAX as u64) as u32;
+            }
+        }
+        0
+    };
+    let input = take(&[
+        "input_tokens",
+        "inputTokens",
+        "prompt_tokens",
+        "promptTokens",
+    ]);
+    let output = take(&[
+        "output_tokens",
+        "outputTokens",
+        "completion_tokens",
+        "completionTokens",
+    ]);
+    if input == 0 && output == 0 {
+        return None;
+    }
+    Some(Usage {
+        input_tokens: input,
+        output_tokens: output,
+    })
 }
 
 fn json_rpc_request(id: u64, method: &str, params: Value) -> Value {
