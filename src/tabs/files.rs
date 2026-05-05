@@ -122,6 +122,7 @@ enum Preview {
     Binary(u64),
     Image(Box<StatefulProtocol>),
     ImageUnsupported,
+    External { kind: &'static str, size: u64 },
     Empty,
     Error(String),
 }
@@ -194,6 +195,11 @@ impl FilesTab {
             Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
         ) {
             self.preview = self.load_image(&path);
+            return;
+        }
+        if let Some(kind) = external_preview_kind(ext.as_deref()) {
+            let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            self.preview = Preview::External { kind, size };
             return;
         }
         match fs::metadata(&path) {
@@ -702,6 +708,28 @@ impl FilesTab {
         }
     }
 
+    fn open_in_default(&mut self) {
+        let Some(p) = self.current_path() else {
+            return;
+        };
+        let label = p.display().to_string();
+        match open_in_default_app(&p) {
+            Ok(()) => self.set_status(format!("opened: {label}"), StatusKind::Info),
+            Err(e) => self.set_status(format!("open failed: {e}"), StatusKind::Error),
+        }
+    }
+
+    fn copy_path_to_clipboard(&mut self) {
+        let Some(p) = self.current_path() else {
+            return;
+        };
+        let text = p.display().to_string();
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.clone())) {
+            Ok(()) => self.set_status(format!("copied: {text}"), StatusKind::Info),
+            Err(e) => self.set_status(format!("copy failed: {e}"), StatusKind::Error),
+        }
+    }
+
     fn open_editor(&mut self, path: PathBuf) {
         let content = match fs::read_to_string(&path) {
             Ok(c) => c,
@@ -828,6 +856,8 @@ impl Tab for FilesTab {
             vec![
                 ("j/k", "nav"),
                 ("l/⏎", "open"),
+                ("o", "OS open"),
+                ("Y", "copy path"),
                 ("Space", "mark"),
                 ("y/x/p", "yank/cut/paste"),
                 ("a", "new"),
@@ -894,6 +924,8 @@ impl Tab for FilesTab {
                     (".", "Toggle hidden files"),
                     ("R", "Refresh listing"),
                     ("e", "Open highlighted file in $EDITOR"),
+                    ("o", "Open in OS default app (PDF, MS docs, anything)"),
+                    ("Y", "Copy path of highlighted entry to system clipboard"),
                     ("f", "Fuzzy file find via fzf"),
                     ("/", "Fuzzy text grep via fzf"),
                 ],
@@ -1006,6 +1038,8 @@ impl Tab for FilesTab {
                     });
                 }
             }
+            KeyCode::Char('o') => self.open_in_default(),
+            KeyCode::Char('Y') => self.copy_path_to_clipboard(),
             KeyCode::Char('f') => {
                 self.pending_fzf = Some(FzfKind::FilesByName);
                 self.pending_action = Some(TabAction::FzfSelect {
@@ -1292,6 +1326,43 @@ fn parse_grep_selection(s: &str) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(path))
+}
+
+fn external_preview_kind(ext: Option<&str>) -> Option<&'static str> {
+    match ext? {
+        "pdf" => Some("PDF"),
+        "doc" | "docx" => Some("MS Word"),
+        "xls" | "xlsx" | "xlsm" => Some("MS Excel"),
+        "ppt" | "pptx" => Some("MS PowerPoint"),
+        "odt" => Some("OpenDocument Text"),
+        "ods" => Some("OpenDocument Spreadsheet"),
+        "odp" => Some("OpenDocument Presentation"),
+        "rtf" => Some("Rich Text"),
+        "pages" => Some("Apple Pages"),
+        "numbers" => Some("Apple Numbers"),
+        "key" => Some("Apple Keynote"),
+        _ => None,
+    }
+}
+
+fn open_in_default_app(path: &Path) -> std::io::Result<()> {
+    let (program, prefix_args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else if cfg!(target_os = "windows") {
+        ("cmd", &["/C", "start", ""])
+    } else {
+        ("xdg-open", &[])
+    };
+    let mut cmd = std::process::Command::new(program);
+    for a in prefix_args {
+        cmd.arg(a);
+    }
+    cmd.arg(path);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
 }
 
 fn editor_command() -> (String, Vec<String>) {
@@ -1641,6 +1712,34 @@ fn render_preview(frame: &mut Frame, area: Rect, preview: &mut Preview) {
                     "note: zellij and tmux often block these protocols.",
                     Style::default().fg(Color::DarkGray).italic(),
                 )),
+            ];
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+        Preview::External { kind, size } => {
+            let lines = vec![
+                Line::from(Span::styled(
+                    format!("[{kind}]"),
+                    Style::default().fg(Color::LightMagenta).bold(),
+                )),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    format!("{} bytes", size),
+                    Style::default().fg(Color::DarkGray),
+                )),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "preview unavailable in-pane",
+                    Style::default().fg(Color::Gray),
+                )),
+                Line::raw(""),
+                Line::from(vec![
+                    Span::styled("press ", Style::default().fg(Color::DarkGray)),
+                    Span::styled("o", Style::default().fg(Color::LightMagenta).bold()),
+                    Span::styled(
+                        " to open in your default app",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
             ];
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }

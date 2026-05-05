@@ -153,6 +153,8 @@ to dismiss. Tabs feed both via `Tab::hints()` and `Tab::help_sections()`.
 | `.`            | Toggle hidden files                     |
 | `R`            | Re-read directory                       |
 | `e`            | Open highlighted file in `$EDITOR`      |
+| `o`            | Open in OS default app (PDF, MS docs, …)|
+| `Y`            | Copy highlighted path to system clipboard|
 | `f`            | Fuzzy-find files under cwd via `fzf`    |
 | `/`            | Fuzzy-grep text under cwd via `fzf`     |
 | `y`            | Yank (copy) highlighted entry           |

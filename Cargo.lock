@@ -1606,6 +1606,7 @@ dependencies = [
 name = "kludge"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "async-lsp",
  "color-eyre",
  "crossterm",
