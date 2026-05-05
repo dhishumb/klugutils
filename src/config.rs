@@ -22,6 +22,8 @@ pub struct ChatConfig {
     pub attach_active_tab: bool,
     pub max_tokens: u32,
     pub plan_temperature: f32,
+    pub broadcast_strategy: String,
+    pub broadcast_threshold: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,6 +52,8 @@ impl Default for ChatConfig {
             attach_active_tab: true,
             max_tokens: 4096,
             plan_temperature: 0.2,
+            broadcast_strategy: "first-good".into(),
+            broadcast_threshold: 0.5,
         }
     }
 }
@@ -102,6 +106,12 @@ default_routing  = "auto"     # "auto" | "broadcast" | "<agent name>"
 attach_active_tab = true
 max_tokens       = 4096
 plan_temperature = 0.2
+# broadcast picks a winner from N parallel responses:
+#   "first-good" — accept first plan whose confidence ≥ broadcast_threshold
+#   "vote"       — wait for all, score them, pick highest
+#   "none"       — show every response side by side (no merge)
+broadcast_strategy = "first-good"
+broadcast_threshold = 0.5
 
 [router]
 mode     = "rules"            # "rules" today; "embeddings" / "llm" later

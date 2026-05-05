@@ -231,22 +231,53 @@ Plans never auto-execute. `!apply` parses but is a no-op until phase 6.
 - Streaming `session/update` notifications routed to `AgentEvent::Token`.
 - One configured ACP agent (`claude` by default) selectable via `!route`.
 
-### Phase 2 — multi-agent + rules router
-- Rules router matches prompt + tab kind + extensions against `[routes]`.
-- `!broadcast` fan-out (k-of-n) with per-agent transcript lanes.
-- Capability tags on agents (`roles`) used for tie-breaking.
+### Phase 2 — multi-agent + rules router (DONE)
+- Rules router (`agents/router.rs`) matches `tab:`, `ext:`, `contains:` and
+  `role:` conditions against the prompt + active tab. First matching rule
+  in `BTreeMap` order wins; falls back to a role heuristic, then to
+  `router.fallback`.
+- `!broadcast` toggles one-shot fan-out for the next turn. With
+  `chat.default_routing = "broadcast"`, every turn fans out by default.
+- Per-agent transcript lanes: streamed tokens from N agents flow into
+  their own assistant blocks; a `router ▸ a, b (rule …)` system note
+  prefixes the turn so it's clear who answered.
+- Capability tags (`roles` on `[[agents]]`) are used as the tie-breaker
+  when no rule matches.
 
-### Phase 3 — plan extraction
-- Agents emit a `<plan>{...}</plan>` JSON block; fall back to heuristic text
-  parsing if missing.
-- Render plan card under the response (steps, files, confidence).
-- `!apply` parses but does nothing yet.
+### Phase 3 — plan extraction (DONE)
+- `agents/plan.rs` parses `<plan>{...}</plan>` JSON blocks first; falls back
+  to a tiny heuristic that reads numbered/bulleted lists with optional
+  `[kind path]` step tags so plain prose still gets a card.
+- Each finalized assistant block carries an optional `Plan`; the chat pane
+  renders a card under the response with summary, numbered steps (kind +
+  target + description), `touches:` line, and any `risks`.
+- The card tags itself `json` vs `heuristic` so it's obvious whether the
+  agent emitted structured output or we fell back.
+- `!apply` finds the most recent finalized plan and prints a dry-run
+  rundown (`apply (dry run) ▸ 4 step(s) from claude (phase 6 will execute)`).
+  Real execution is gated until phase 6.
 
-### Phase 4 — fan-out + merge
-- Default to broadcast for primaries.
-- Strategies:
-  - **first-good** — accept the first plan above the confidence threshold.
-  - **vote** — wait for all, score, attach losers as collapsed alternatives.
+### Phase 4 — fan-out + merge (DONE)
+- Broadcast turns pre-create per-agent assistant lanes tagged
+  `BroadcastRole::Pending`; tokens land deterministically and the user
+  sees who's still in flight.
+- Three strategies, picked from `chat.broadcast_strategy` or overridden
+  per-session via `!strategy`:
+  - `first-good` — declare a winner the moment any agent finishes with a
+    plan whose confidence ≥ `chat.broadcast_threshold`. Losers are
+    immediately tagged and muted (further tokens dropped). If nobody
+    crosses the threshold, falls back to `vote` over the finished set.
+  - `vote` — wait for every expected agent to finish, then score each on
+    `0.5·confidence + 0.2·(steps/8) + 0.1·(touches/5) + 0.2·(body_len/4k)`,
+    pick the highest. Losers tagged and collapsed.
+  - `none` — no merge; every response stays expanded side by side.
+- Loser entries render collapsed: a one-line preview with a
+  `(collapsed · N chars hidden)` marker, or `(suppressed — winner picked
+  before any tokens arrived)` when a fast first-good cuts them off.
+- `!apply` skips loser entries when picking the most-recent plan.
+- Real ACP `session/cancel` for muted losers is deferred to phase 8;
+  for now we drop their tokens silently and let them finish in the
+  background.
 
 ### Phase 5 — embeddings router (optional)
 - Use a local model (ollama embedding) to score prompt vs role descriptions.

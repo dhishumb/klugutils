@@ -9,6 +9,7 @@ pub mod http;
 /// Snapshot of "what's the user looking at right now" used by the chat
 /// agent layer. Tabs implement [`Tab::chat_context`] and return one of
 /// these cheaply (no I/O during the call).
+#[derive(Clone)]
 pub struct ChatContext {
     pub kind: &'static str,
     pub summary: String,
@@ -17,6 +18,7 @@ pub struct ChatContext {
 
 /// One piece of context attached to a chat turn — either a file (whole or
 /// a range), some literal text, or structured JSON.
+#[derive(Clone)]
 pub enum Attachment {
     File {
         path: PathBuf,

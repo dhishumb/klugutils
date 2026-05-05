@@ -13,6 +13,8 @@ use crate::tabs::{Attachment, ChatContext};
 
 pub mod acp;
 pub mod echo;
+pub mod plan;
+pub mod router;
 
 /// Events streamed from an agent back to the chat pane.
 pub enum AgentEvent {

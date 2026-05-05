@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,6 +12,8 @@ use ratatui::{
 };
 use tokio::runtime::Handle;
 
+use crate::agents::plan::{Plan, PlanSource, extract_plan};
+use crate::agents::router::{MatchInput, route};
 use crate::agents::{AgentEvent, AgentManager};
 use crate::config::Config;
 use crate::tabs::{Attachment, ChatContext};
@@ -25,7 +28,54 @@ pub struct ChatPane {
     config_warning: Option<String>,
 
     route_override: Option<String>,
+    broadcast_next: bool,
+    strategy_override: Option<BroadcastStrategy>,
     pending_attachments: Vec<Attachment>,
+
+    active_broadcast: Option<BroadcastTurn>,
+    muted: BTreeSet<String>,
+    next_turn_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BroadcastStrategy {
+    None,
+    FirstGood,
+    Vote,
+}
+
+impl BroadcastStrategy {
+    fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "first-good" | "firstgood" | "first_good" => Some(Self::FirstGood),
+            "vote" => Some(Self::Vote),
+            _ => None,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::FirstGood => "first-good",
+            Self::Vote => "vote",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BroadcastRole {
+    Pending,
+    Winner,
+    Loser,
+}
+
+struct BroadcastTurn {
+    turn_id: u64,
+    strategy: BroadcastStrategy,
+    threshold: f32,
+    expected: BTreeSet<String>,
+    finished: BTreeSet<String>,
+    winner: Option<String>,
 }
 
 enum Entry {
@@ -34,6 +84,9 @@ enum Entry {
         agent: String,
         body: String,
         streaming: bool,
+        plan: Option<Plan>,
+        turn_id: u64,
+        broadcast_role: Option<BroadcastRole>,
     },
     System(String),
     Error(String),
@@ -66,7 +119,12 @@ impl ChatPane {
             config,
             config_warning,
             route_override: None,
+            broadcast_next: false,
+            strategy_override: None,
             pending_attachments: Vec::new(),
+            active_broadcast: None,
+            muted: BTreeSet::new(),
+            next_turn_id: 1,
         }
     }
 
@@ -82,13 +140,18 @@ impl ChatPane {
         } else {
             Style::default().fg(Color::DarkGray)
         };
-        let route_label = self
-            .route_override
-            .clone()
-            .unwrap_or_else(|| match self.config.default_agent() {
+        let route_label = if let Some(n) = &self.route_override {
+            format!("pin→{n}")
+        } else if self.broadcast_next
+            || self.config.chat.default_routing.eq_ignore_ascii_case("broadcast")
+        {
+            "broadcast".into()
+        } else {
+            match self.config.default_agent() {
                 Some(n) => format!("auto→{n}"),
                 None => "(no agents)".into(),
-            });
+            }
+        };
         let title = if focused {
             Span::styled(
                 format!(" chat (focused) · route: {route_label} "),
@@ -190,33 +253,65 @@ impl ChatPane {
     fn drain_agent_events(&mut self) {
         for (agent, ev) in self.agents.drain_events() {
             match ev {
-                AgentEvent::Token(t) => self.append_token(&agent, &t),
-                AgentEvent::Done => self.finalize_assistant(&agent),
+                AgentEvent::Token(t) => {
+                    if self.muted.contains(&agent) {
+                        continue;
+                    }
+                    self.append_token(&agent, &t);
+                }
+                AgentEvent::Done => {
+                    self.finalize_assistant(&agent);
+                    self.muted.remove(&agent);
+                    self.handle_broadcast_finish(&agent);
+                }
                 AgentEvent::System(s) => self.transcript.push(Entry::System(s)),
                 AgentEvent::Error(e) => {
                     self.finalize_assistant(&agent);
+                    self.muted.remove(&agent);
                     self.transcript.push(Entry::Error(format!("{agent}: {e}")));
+                    self.handle_broadcast_finish(&agent);
                 }
             }
         }
     }
 
     fn append_token(&mut self, agent: &str, text: &str) {
-        if let Some(Entry::Assistant {
-            agent: a,
-            body,
-            streaming: true,
-        }) = self.transcript.last_mut()
-        {
-            if a == agent {
-                body.push_str(text);
-                return;
+        for entry in self.transcript.iter_mut().rev() {
+            if let Entry::Assistant {
+                agent: a,
+                body,
+                streaming,
+                ..
+            } = entry
+            {
+                if a != agent {
+                    continue;
+                }
+                if *streaming {
+                    body.push_str(text);
+                    return;
+                }
+                break;
             }
         }
+        let turn_id = self
+            .active_broadcast
+            .as_ref()
+            .filter(|t| t.expected.contains(agent))
+            .map(|t| t.turn_id)
+            .unwrap_or(0);
+        let role = if turn_id != 0 {
+            Some(BroadcastRole::Pending)
+        } else {
+            None
+        };
         self.transcript.push(Entry::Assistant {
             agent: agent.to_string(),
             body: text.to_string(),
             streaming: true,
+            plan: None,
+            turn_id,
+            broadcast_role: role,
         });
     }
 
@@ -225,47 +320,329 @@ impl ChatPane {
             if let Entry::Assistant {
                 agent: a,
                 streaming,
+                body,
+                plan,
                 ..
             } = e
             {
-                if a == agent {
-                    *streaming = false;
+                if a != agent {
+                    continue;
+                }
+                if !*streaming {
+                    break;
+                }
+                *streaming = false;
+                if plan.is_none() {
+                    *plan = extract_plan(body, agent);
                 }
                 break;
             }
         }
     }
 
+    fn handle_broadcast_finish(&mut self, agent: &str) {
+        let snapshot = {
+            let Some(bcast) = self.active_broadcast.as_mut() else {
+                return;
+            };
+            if !bcast.expected.contains(agent) {
+                return;
+            }
+            bcast.finished.insert(agent.to_string());
+            (
+                bcast.strategy,
+                bcast.threshold,
+                bcast.turn_id,
+                bcast.expected.clone(),
+                bcast.finished.clone(),
+                bcast.winner.is_some(),
+            )
+        };
+        let (strategy, threshold, turn_id, expected, finished, has_winner) = snapshot;
+        let all_done = finished == expected;
+
+        match strategy {
+            BroadcastStrategy::None => {
+                if all_done {
+                    self.transcript.push(Entry::System(format!(
+                        "broadcast complete · {} responder(s) · strategy: none",
+                        expected.len()
+                    )));
+                    self.active_broadcast = None;
+                }
+            }
+            BroadcastStrategy::FirstGood => {
+                if !has_winner {
+                    if let Some(score) = self.candidate_confidence(agent, turn_id)
+                        && score >= threshold
+                    {
+                        self.declare_winner(agent.to_string(), Some(score));
+                        return;
+                    }
+                }
+                if all_done && !has_winner {
+                    let pick = self.score_and_pick(turn_id, &expected);
+                    match pick {
+                        Some((winner, score)) => {
+                            self.transcript.push(Entry::System(format!(
+                                "first-good: nobody met threshold {:.2}; voting fallback picked {winner} ({:.2})",
+                                threshold, score
+                            )));
+                            self.declare_winner(winner, Some(score));
+                        }
+                        None => {
+                            self.transcript.push(Entry::System(
+                                "broadcast complete · no plans produced".into(),
+                            ));
+                            self.active_broadcast = None;
+                        }
+                    }
+                } else if all_done {
+                    self.active_broadcast = None;
+                }
+            }
+            BroadcastStrategy::Vote => {
+                if all_done {
+                    let pick = self.score_and_pick(turn_id, &expected);
+                    match pick {
+                        Some((winner, score)) => {
+                            self.transcript.push(Entry::System(format!(
+                                "vote: picked {winner} ({:.2})",
+                                score
+                            )));
+                            self.declare_winner(winner, Some(score));
+                        }
+                        None => {
+                            self.transcript.push(Entry::System(
+                                "broadcast complete · no scorable responses".into(),
+                            ));
+                            self.active_broadcast = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn candidate_confidence(&self, agent: &str, turn_id: u64) -> Option<f32> {
+        for entry in self.transcript.iter().rev() {
+            if let Entry::Assistant {
+                agent: a,
+                turn_id: t,
+                streaming,
+                plan,
+                ..
+            } = entry
+            {
+                if *t != turn_id || a != agent {
+                    continue;
+                }
+                if *streaming {
+                    return None;
+                }
+                return plan.as_ref().map(|p| p.confidence).or(Some(0.0));
+            }
+        }
+        None
+    }
+
+    fn score_and_pick(
+        &self,
+        turn_id: u64,
+        expected: &BTreeSet<String>,
+    ) -> Option<(String, f32)> {
+        let mut best: Option<(String, f32)> = None;
+        for entry in &self.transcript {
+            if let Entry::Assistant {
+                agent,
+                turn_id: t,
+                streaming,
+                body,
+                plan,
+                ..
+            } = entry
+            {
+                if *t != turn_id || !expected.contains(agent) || *streaming {
+                    continue;
+                }
+                let s = score_entry(body, plan.as_ref());
+                if best.as_ref().map_or(true, |(_, bs)| s > *bs) {
+                    best = Some((agent.clone(), s));
+                }
+            }
+        }
+        best
+    }
+
+    fn declare_winner(&mut self, winner: String, score: Option<f32>) {
+        let Some(bcast) = self.active_broadcast.as_mut() else {
+            return;
+        };
+        let turn_id = bcast.turn_id;
+        let strategy_label = bcast.strategy.label();
+        bcast.winner = Some(winner.clone());
+
+        // Mute losers so any further tokens are dropped.
+        let losers: Vec<String> = bcast
+            .expected
+            .iter()
+            .filter(|n| n != &&winner)
+            .cloned()
+            .collect();
+        for l in &losers {
+            if !bcast.finished.contains(l) {
+                self.muted.insert(l.clone());
+            }
+        }
+
+        // Tag entries.
+        for entry in self.transcript.iter_mut() {
+            if let Entry::Assistant {
+                agent,
+                turn_id: t,
+                broadcast_role,
+                streaming,
+                ..
+            } = entry
+            {
+                if *t != turn_id {
+                    continue;
+                }
+                if agent == &winner {
+                    *broadcast_role = Some(BroadcastRole::Winner);
+                } else {
+                    *broadcast_role = Some(BroadcastRole::Loser);
+                    *streaming = false;
+                }
+            }
+        }
+
+        let score_str = score
+            .map(|s| format!(" (score {:.2})", s))
+            .unwrap_or_default();
+        self.transcript.push(Entry::System(format!(
+            "{strategy_label} · winner: {winner}{score_str}"
+        )));
+
+        // Once a winner is declared we drop the broadcast turn even if
+        // some agents are still in flight — their tokens are muted and
+        // their entries already tagged Loser.
+        self.active_broadcast = None;
+    }
+
     fn submit_prompt(&mut self, text: String, ctx: Option<ChatContext>) {
         self.transcript.push(Entry::User(text.clone()));
 
-        let agent_name = match self.pick_agent() {
-            Some(n) => n,
-            None => {
-                self.transcript.push(Entry::Error(
-                    "no agents configured — edit ~/.kludge/config.toml then !reload".into(),
-                ));
-                return;
-            }
-        };
-
-        let ctx = if self.config.chat.attach_active_tab {
+        let attach_ctx = if self.config.chat.attach_active_tab {
             ctx
         } else {
             None
         };
-        let attachments = std::mem::take(&mut self.pending_attachments);
 
-        match self
-            .agents
-            .prompt(&agent_name, text, ctx, attachments)
-        {
-            Ok(_) => {}
-            Err(e) => self.transcript.push(Entry::Error(e)),
+        let extensions = collected_extensions(&attach_ctx, &self.pending_attachments);
+        let tab_kind = attach_ctx.as_ref().map(|c| c.kind);
+        let input = MatchInput {
+            prompt: &text,
+            tab_kind,
+            extensions,
+        };
+
+        let (targets, explanation) = self.pick_targets(&input);
+        if targets.is_empty() {
+            self.transcript.push(Entry::Error(
+                "no agents configured — edit ~/.kludge/config.toml then !reload".into(),
+            ));
+            return;
         }
+        self.transcript.push(Entry::System(format!(
+            "router ▸ {} ({})",
+            targets.join(", "),
+            explanation,
+        )));
+
+        // For broadcasts, start a turn record and pre-create empty lanes
+        // so tokens land in deterministic positions.
+        let turn_id = if targets.len() > 1 {
+            let id = self.next_turn_id;
+            self.next_turn_id += 1;
+            let strategy = self
+                .strategy_override
+                .unwrap_or_else(|| {
+                    BroadcastStrategy::parse(&self.config.chat.broadcast_strategy)
+                        .unwrap_or(BroadcastStrategy::FirstGood)
+                });
+            let threshold = self.config.chat.broadcast_threshold;
+            let expected: BTreeSet<String> = targets.iter().cloned().collect();
+            self.transcript.push(Entry::System(format!(
+                "broadcast ▸ {} agent(s) · strategy: {} · threshold: {:.2}",
+                targets.len(),
+                strategy.label(),
+                threshold
+            )));
+            for name in &targets {
+                self.transcript.push(Entry::Assistant {
+                    agent: name.clone(),
+                    body: String::new(),
+                    streaming: true,
+                    plan: None,
+                    turn_id: id,
+                    broadcast_role: Some(BroadcastRole::Pending),
+                });
+            }
+            self.active_broadcast = Some(BroadcastTurn {
+                turn_id: id,
+                strategy,
+                threshold,
+                expected,
+                finished: BTreeSet::new(),
+                winner: None,
+            });
+            id
+        } else {
+            0
+        };
+        let _ = turn_id;
+
+        let attachments = std::mem::take(&mut self.pending_attachments);
+        let mut errors: Vec<String> = Vec::new();
+        for name in &targets {
+            if let Err(e) = self.agents.prompt(
+                name,
+                text.clone(),
+                attach_ctx.clone(),
+                attachments.clone(),
+            ) {
+                errors.push(format!("{name}: {e}"));
+            }
+        }
+        for e in errors {
+            self.transcript.push(Entry::Error(e));
+        }
+
+        self.broadcast_next = false;
     }
 
-    fn pick_agent(&self) -> Option<String> {
+    fn pick_targets(&self, input: &MatchInput<'_>) -> (Vec<String>, String) {
+        if let Some(name) = &self.route_override {
+            return (vec![name.clone()], format!("override → {name}"));
+        }
+        let mut decision = route(&self.config, input);
+        let broadcast = self.broadcast_next
+            || self.config.chat.default_routing.eq_ignore_ascii_case("broadcast");
+        if !broadcast {
+            decision.primaries.truncate(1);
+            return (decision.primaries, decision.explanation);
+        }
+        if decision.primaries.is_empty() {
+            // Broadcast with no rule match: fan out to every configured agent.
+            let all: Vec<String> =
+                self.config.agents.iter().map(|a| a.name.clone()).collect();
+            return (all, "broadcast (all agents)".into());
+        }
+        (decision.primaries, format!("broadcast · {}", decision.explanation))
+    }
+
+    pub fn pick_agent(&self) -> Option<String> {
         if let Some(name) = &self.route_override {
             return Some(name.clone());
         }
@@ -284,17 +661,91 @@ impl ChatPane {
             "help" => self.cmd_help(),
             "agents" => self.cmd_agents(),
             "route" => self.cmd_route(&rest),
-            "broadcast" => self.transcript.push(Entry::System(
-                "broadcast: queued for the next prompt (phase 2 will honor this)".into(),
-            )),
+            "broadcast" => self.cmd_broadcast(),
             "attach" => self.cmd_attach(&rest),
             "detach" => self.cmd_detach(),
             "ctx" => self.dump_context(ctx.take()),
             "reload" => self.cmd_reload(),
             "reset" => self.cmd_reset(&rest),
+            "apply" => self.cmd_apply(),
+            "strategy" => self.cmd_strategy(&rest),
             other => self
                 .transcript
                 .push(Entry::Error(format!("unknown command: !{other}"))),
+        }
+    }
+
+    fn cmd_strategy(&mut self, rest: &[&str]) {
+        let Some(&target) = rest.first() else {
+            let cur = match self.strategy_override {
+                Some(s) => format!("override: {}", s.label()),
+                None => format!("config: {}", self.config.chat.broadcast_strategy),
+            };
+            self.transcript
+                .push(Entry::System(format!("broadcast strategy ({cur})")));
+            return;
+        };
+        if target == "auto" {
+            self.strategy_override = None;
+            self.transcript.push(Entry::System(
+                "broadcast strategy: auto (use config)".into(),
+            ));
+            return;
+        }
+        match BroadcastStrategy::parse(target) {
+            Some(s) => {
+                self.strategy_override = Some(s);
+                self.transcript.push(Entry::System(format!(
+                    "broadcast strategy override: {}",
+                    s.label()
+                )));
+            }
+            None => self.transcript.push(Entry::Error(format!(
+                "unknown strategy: {target} · expected first-good | vote | none | auto"
+            ))),
+        }
+    }
+
+    fn cmd_apply(&mut self) {
+        let Some((agent, plan)) = self
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Entry::Assistant {
+                    agent,
+                    plan: Some(p),
+                    streaming: false,
+                    broadcast_role,
+                    ..
+                } if !matches!(broadcast_role, Some(BroadcastRole::Loser)) => {
+                    Some((agent.clone(), p.clone()))
+                }
+                _ => None,
+            })
+        else {
+            self.transcript
+                .push(Entry::Error("no plan to apply yet".into()));
+            return;
+        };
+
+        self.transcript.push(Entry::System(format!(
+            "apply (dry run) ▸ {} step(s) from {agent} (phase 6 will execute)",
+            plan.steps.len()
+        )));
+        for (i, s) in plan.steps.iter().enumerate() {
+            let target = s
+                .target
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(no target)".into());
+            self.transcript.push(Entry::System(format!(
+                "  {:>2}. [{}] {} — {}",
+                i + 1,
+                s.kind.label(),
+                target,
+                s.description
+            )));
         }
     }
 
@@ -303,12 +754,14 @@ impl ChatPane {
             "!help                show this list",
             "!agents              list configured agents and session state",
             "!route <name|auto>   pin (or unpin) routing",
-            "!broadcast           one-shot fan-out (phase 2)",
+            "!broadcast           toggle one-shot fan-out for the next prompt",
             "!attach <path>       queue a file attachment for the next turn",
             "!detach              clear queued attachments",
             "!ctx                 dump the active tab's ChatContext",
             "!reload              re-read ~/.kludge/config.toml",
             "!reset [all]         tear down current (or every) session",
+            "!apply               dry-run the most recent plan (phase 6 will execute)",
+            "!strategy <name>     first-good | vote | none | auto (broadcast merge)",
         ];
         for l in lines {
             self.transcript.push(Entry::System(l.into()));
@@ -328,6 +781,18 @@ impl ChatPane {
             self.transcript.push(Entry::System(format!(
                 "  {state:<4}  {kind:<8}  {name}"
             )));
+        }
+    }
+
+    fn cmd_broadcast(&mut self) {
+        self.broadcast_next = !self.broadcast_next;
+        if self.broadcast_next {
+            self.transcript.push(Entry::System(
+                "broadcast: armed — next prompt fans out to every matching agent".into(),
+            ));
+        } else {
+            self.transcript
+                .push(Entry::System("broadcast: disarmed".into()));
         }
     }
 
@@ -454,7 +919,53 @@ fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
             agent,
             body,
             streaming,
-        } => wrap_block(agent, Color::LightGreen, body, *streaming),
+            plan,
+            broadcast_role,
+            ..
+        } => {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            if let Some(role) = broadcast_role {
+                lines.push(broadcast_badge_line(agent, *role));
+            }
+            let agent_color = match broadcast_role {
+                Some(BroadcastRole::Winner) => Color::LightGreen,
+                Some(BroadcastRole::Loser) => Color::DarkGray,
+                _ => Color::LightGreen,
+            };
+            if matches!(broadcast_role, Some(BroadcastRole::Loser)) {
+                let preview = body
+                    .split('\n')
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(80)
+                    .collect::<String>();
+                let suffix = if body.is_empty() {
+                    "(suppressed — winner picked before any tokens arrived)".to_string()
+                } else {
+                    format!(
+                        "(collapsed · {} chars hidden) {}",
+                        body.len().saturating_sub(preview.len()),
+                        preview
+                    )
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{agent}: "),
+                        Style::default().fg(agent_color).bold(),
+                    ),
+                    Span::styled(suffix, Style::default().fg(Color::DarkGray).italic()),
+                ]));
+            } else {
+                lines.extend(wrap_block(agent, agent_color, body, *streaming));
+                if let Some(p) = plan
+                    && !*streaming
+                {
+                    lines.extend(plan_card_lines(p));
+                }
+            }
+            lines
+        }
         Entry::System(text) => vec![Line::from(Span::styled(
             text.clone(),
             Style::default().fg(Color::DarkGray).italic(),
@@ -464,6 +975,123 @@ fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
             Style::default().fg(Color::LightRed),
         ))],
     }
+}
+
+fn broadcast_badge_line(agent: &str, role: BroadcastRole) -> Line<'static> {
+    match role {
+        BroadcastRole::Pending => Line::from(Span::styled(
+            format!("[broadcast · {agent} · pending]"),
+            Style::default().fg(Color::LightYellow).italic(),
+        )),
+        BroadcastRole::Winner => Line::from(Span::styled(
+            format!("[winner · {agent}]"),
+            Style::default().fg(Color::Black).bg(Color::LightGreen).bold(),
+        )),
+        BroadcastRole::Loser => Line::from(Span::styled(
+            format!("[loser · {agent} · superseded]"),
+            Style::default().fg(Color::DarkGray).italic(),
+        )),
+    }
+}
+
+fn score_entry(body: &str, plan: Option<&Plan>) -> f32 {
+    let body_len_norm = (body.len() as f32 / 4000.0).min(1.0);
+    if let Some(p) = plan {
+        let conf = p.confidence.clamp(0.0, 1.0);
+        let steps = (p.steps.len() as f32 / 8.0).min(1.0);
+        let touches = (p.touches.len() as f32 / 5.0).min(1.0);
+        return 0.5 * conf + 0.2 * steps + 0.1 * touches + 0.2 * body_len_norm;
+    }
+    0.2 * body_len_norm
+}
+
+fn plan_card_lines(plan: &Plan) -> Vec<Line<'static>> {
+    let source_tag = match plan.source {
+        PlanSource::Json => "json",
+        PlanSource::Heuristic => "heuristic",
+    };
+    let mut header_spans = vec![
+        Span::styled(
+            "  plan ▸ ",
+            Style::default().fg(Color::LightCyan).bold(),
+        ),
+        Span::styled(
+            if plan.summary.is_empty() {
+                "(no summary)".to_string()
+            } else {
+                plan.summary.clone()
+            },
+            Style::default().fg(Color::LightCyan),
+        ),
+    ];
+    let meta = format!(
+        "  · {} step(s) · conf {:.2} · {source_tag}",
+        plan.steps.len(),
+        plan.confidence
+    );
+    header_spans.push(Span::styled(
+        meta,
+        Style::default().fg(Color::DarkGray),
+    ));
+    let mut out: Vec<Line<'static>> = vec![Line::from(header_spans)];
+
+    for (i, step) in plan.steps.iter().enumerate() {
+        let target = step
+            .target
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "—".into());
+        let mut spans = vec![
+            Span::styled(
+                format!("    {:>2}. ", i + 1),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                format!("[{}] ", step.kind.label()),
+                Style::default().fg(Color::LightYellow).bold(),
+            ),
+            Span::styled(target, Style::default().fg(Color::LightBlue)),
+        ];
+        if !step.description.is_empty() {
+            spans.push(Span::styled(
+                format!(" — {}", step.description),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+        out.push(Line::from(spans));
+    }
+
+    if !plan.touches.is_empty() {
+        let joined = plan
+            .touches
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(Line::from(vec![
+            Span::styled(
+                "    touches: ",
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(joined, Style::default().fg(Color::LightCyan)),
+        ]));
+    }
+    if !plan.risks.is_empty() {
+        for r in &plan.risks {
+            out.push(Line::from(vec![
+                Span::styled(
+                    "    risk: ",
+                    Style::default().fg(Color::LightRed).bold(),
+                ),
+                Span::styled(r.clone(), Style::default().fg(Color::LightRed)),
+            ]));
+        }
+    }
+    out.push(Line::from(Span::styled(
+        "    !apply to dry-run".to_string(),
+        Style::default().fg(Color::DarkGray).italic(),
+    )));
+    out
 }
 
 fn wrap_block(prefix: &str, color: Color, body: &str, streaming: bool) -> Vec<Line<'static>> {
@@ -495,6 +1123,32 @@ fn wrap_block(prefix: &str, color: Color, body: &str, streaming: bool) -> Vec<Li
         lines.push(Line::from(spans));
     }
     lines
+}
+
+fn collected_extensions(
+    ctx: &Option<ChatContext>,
+    pending: &[Attachment],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |a: &Attachment| {
+        if let Attachment::File { path, .. } = a
+            && let Some(ext) = path.extension().and_then(|e| e.to_str())
+        {
+            let lower = ext.to_ascii_lowercase();
+            if !out.contains(&lower) {
+                out.push(lower);
+            }
+        }
+    };
+    if let Some(c) = ctx {
+        for a in &c.attachments {
+            push(a);
+        }
+    }
+    for a in pending {
+        push(a);
+    }
+    out
 }
 
 struct LazyCtx<F: FnOnce() -> Option<ChatContext>> {
