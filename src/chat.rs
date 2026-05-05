@@ -38,6 +38,52 @@ pub struct ChatPane {
     next_turn_id: u64,
 
     embeddings: Option<EmbeddingsRouter>,
+
+    apply: Option<ApplyState>,
+}
+
+struct ApplyState {
+    plan: Plan,
+    #[allow(dead_code)]
+    agent: String,
+    cursor: usize,
+    yolo: bool,
+    phase: ApplyPhase,
+    summary: ApplySummary,
+}
+
+enum ApplyPhase {
+    /// About to consider step `cursor`. Emit preview and (if not yolo)
+    /// transition to AwaitConfirm.
+    BeforeStep,
+    /// Preview shown; waiting for y/n/a/q.
+    AwaitConfirm,
+    /// Async run/test in flight.
+    Running { rx: std::sync::mpsc::Receiver<ApplyMsg> },
+}
+
+#[derive(Default)]
+struct ApplySummary {
+    executed: usize,
+    skipped: usize,
+    failed: usize,
+}
+
+enum ApplyMsg {
+    RunDone {
+        stdout: String,
+        stderr: String,
+        code: i32,
+    },
+    RunError(String),
+}
+
+#[derive(Clone, Copy)]
+enum ApplyChoice {
+    Yes,
+    No,
+    Yolo,
+    Quit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +175,7 @@ impl ChatPane {
             muted: BTreeSet::new(),
             next_turn_id: 1,
             embeddings: None,
+            apply: None,
         };
         chat.refresh_embeddings();
         chat
@@ -148,6 +195,7 @@ impl ChatPane {
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
         self.drain_agent_events();
+        self.drain_apply();
 
         let border_style = if focused {
             Style::default().fg(Color::LightMagenta)
@@ -241,6 +289,31 @@ impl ChatPane {
         let Event::Key(key) = event else { return };
         if !key.is_press() {
             return;
+        }
+        if let Some(state) = self.apply.as_ref() {
+            match (&state.phase, key.code) {
+                (ApplyPhase::AwaitConfirm, KeyCode::Char('y'))
+                | (ApplyPhase::AwaitConfirm, KeyCode::Char('Y'))
+                | (ApplyPhase::AwaitConfirm, KeyCode::Enter) => {
+                    self.apply_choice(ApplyChoice::Yes);
+                    return;
+                }
+                (ApplyPhase::AwaitConfirm, KeyCode::Char('n'))
+                | (ApplyPhase::AwaitConfirm, KeyCode::Char('N')) => {
+                    self.apply_choice(ApplyChoice::No);
+                    return;
+                }
+                (ApplyPhase::AwaitConfirm, KeyCode::Char('a'))
+                | (ApplyPhase::AwaitConfirm, KeyCode::Char('A')) => {
+                    self.apply_choice(ApplyChoice::Yolo);
+                    return;
+                }
+                (_, KeyCode::Char('q')) | (_, KeyCode::Char('Q')) | (_, KeyCode::Esc) => {
+                    self.apply_choice(ApplyChoice::Quit);
+                    return;
+                }
+                _ => return,
+            }
         }
         match key.code {
             KeyCode::Char(c) => self.input.push(c),
@@ -687,7 +760,7 @@ impl ChatPane {
             "ctx" => self.dump_context(ctx.take()),
             "reload" => self.cmd_reload(),
             "reset" => self.cmd_reset(&rest),
-            "apply" => self.cmd_apply(),
+            "apply" => self.cmd_apply(&rest),
             "strategy" => self.cmd_strategy(&rest),
             other => self
                 .transcript
@@ -726,7 +799,13 @@ impl ChatPane {
         }
     }
 
-    fn cmd_apply(&mut self) {
+    fn cmd_apply(&mut self, rest: &[&str]) {
+        if self.apply.is_some() {
+            self.transcript
+                .push(Entry::Error("apply already in progress".into()));
+            return;
+        }
+        let yolo = rest.iter().any(|s| *s == "--yolo" || *s == "-y");
         let Some((agent, plan)) = self
             .transcript
             .iter()
@@ -749,22 +828,276 @@ impl ChatPane {
             return;
         };
 
+        if plan.steps.is_empty() {
+            self.transcript
+                .push(Entry::Error("plan has no steps".into()));
+            return;
+        }
+
         self.transcript.push(Entry::System(format!(
-            "apply (dry run) ▸ {} step(s) from {agent} (phase 6 will execute)",
-            plan.steps.len()
+            "apply ▸ {} step(s) from {agent}{}",
+            plan.steps.len(),
+            if yolo { " · yolo" } else { "" }
         )));
-        for (i, s) in plan.steps.iter().enumerate() {
-            let target = s
-                .target
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "(no target)".into());
+
+        self.apply = Some(ApplyState {
+            plan,
+            agent,
+            cursor: 0,
+            yolo,
+            phase: ApplyPhase::BeforeStep,
+            summary: ApplySummary::default(),
+        });
+        self.advance_apply();
+    }
+
+    /// Drive the apply state machine forward as far as it will go without
+    /// blocking on user input or async results.
+    fn advance_apply(&mut self) {
+        loop {
+            let Some(state) = self.apply.as_mut() else {
+                return;
+            };
+            match &state.phase {
+                ApplyPhase::BeforeStep => {
+                    if state.cursor >= state.plan.steps.len() {
+                        self.finish_apply(false);
+                        return;
+                    }
+                    let preview_lines =
+                        step_preview_lines(state.cursor, &state.plan.steps[state.cursor]);
+                    for l in preview_lines {
+                        self.transcript.push(Entry::System(l));
+                    }
+                    if state.yolo {
+                        self.execute_current_step();
+                    } else {
+                        state.phase = ApplyPhase::AwaitConfirm;
+                        self.transcript.push(Entry::System(
+                            "  → confirm: y=run · n=skip · a=yolo · q=abort".into(),
+                        ));
+                        return;
+                    }
+                }
+                ApplyPhase::AwaitConfirm => return,
+                ApplyPhase::Running { .. } => return,
+            }
+        }
+    }
+
+    fn apply_choice(&mut self, choice: ApplyChoice) {
+        let Some(state) = self.apply.as_mut() else {
+            return;
+        };
+        match (&state.phase, choice) {
+            (ApplyPhase::AwaitConfirm, ApplyChoice::Yes) => {
+                self.execute_current_step();
+                self.advance_apply();
+            }
+            (ApplyPhase::AwaitConfirm, ApplyChoice::Yolo) => {
+                state.yolo = true;
+                self.execute_current_step();
+                self.advance_apply();
+            }
+            (ApplyPhase::AwaitConfirm, ApplyChoice::No) => {
+                state.summary.skipped += 1;
+                self.transcript
+                    .push(Entry::System("  · skipped".into()));
+                state.cursor += 1;
+                state.phase = ApplyPhase::BeforeStep;
+                self.advance_apply();
+            }
+            (_, ApplyChoice::Quit) => {
+                self.finish_apply(true);
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_current_step(&mut self) {
+        let Some(state) = self.apply.as_mut() else {
+            return;
+        };
+        let cursor = state.cursor;
+        let Some(step) = state.plan.steps.get(cursor).cloned() else {
+            state.phase = ApplyPhase::BeforeStep;
+            return;
+        };
+
+        use crate::agents::plan::StepKind;
+        match step.kind {
+            StepKind::Run | StepKind::Test => {
+                let Some(cmd) = step.command.as_ref() else {
+                    self.transcript.push(Entry::Error(
+                        "  · run step has no `command` field".into(),
+                    ));
+                    state.summary.failed += 1;
+                    state.cursor += 1;
+                    state.phase = ApplyPhase::BeforeStep;
+                    return;
+                };
+                let cmd = cmd.clone();
+                let (tx, rx) = std::sync::mpsc::channel::<ApplyMsg>();
+                self.transcript
+                    .push(Entry::System(format!("  · running: $ {cmd}")));
+                let rt = self.agents.rt().clone();
+                rt.spawn(async move {
+                    match tokio::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(&cmd)
+                        .output()
+                        .await
+                    {
+                        Ok(out) => {
+                            let _ = tx.send(ApplyMsg::RunDone {
+                                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                                code: out.status.code().unwrap_or(-1),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(ApplyMsg::RunError(e.to_string()));
+                        }
+                    }
+                });
+                state.phase = ApplyPhase::Running { rx };
+            }
+            StepKind::Edit => {
+                let Some(target) = step.target.as_ref() else {
+                    self.transcript.push(Entry::Error(
+                        "  · edit step has no `target` field".into(),
+                    ));
+                    state.summary.failed += 1;
+                    state.cursor += 1;
+                    state.phase = ApplyPhase::BeforeStep;
+                    return;
+                };
+                let Some(content) = step.content.as_ref() else {
+                    self.transcript.push(Entry::Error(
+                        "  · edit step has no `content` field".into(),
+                    ));
+                    state.summary.failed += 1;
+                    state.cursor += 1;
+                    state.phase = ApplyPhase::BeforeStep;
+                    return;
+                };
+                let path = target.clone();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&path, content) {
+                    Ok(()) => {
+                        state.summary.executed += 1;
+                        self.transcript.push(Entry::System(format!(
+                            "  · wrote {} bytes → {}",
+                            content.len(),
+                            path.display()
+                        )));
+                    }
+                    Err(e) => {
+                        state.summary.failed += 1;
+                        self.transcript
+                            .push(Entry::Error(format!("  · write failed: {e}")));
+                    }
+                }
+                state.cursor += 1;
+                state.phase = ApplyPhase::BeforeStep;
+            }
+            StepKind::Read => {
+                let target = step
+                    .target
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(no target)".into());
+                self.transcript
+                    .push(Entry::System(format!("  · noted read: {target}")));
+                state.summary.executed += 1;
+                state.cursor += 1;
+                state.phase = ApplyPhase::BeforeStep;
+            }
+            StepKind::Question => {
+                self.transcript.push(Entry::System(format!(
+                    "  · question: {}",
+                    step.description
+                )));
+                state.summary.executed += 1;
+                state.cursor += 1;
+                state.phase = ApplyPhase::BeforeStep;
+            }
+            StepKind::Other => {
+                self.transcript.push(Entry::System(
+                    "  · skipped (kind=other; nothing to execute)".into(),
+                ));
+                state.summary.skipped += 1;
+                state.cursor += 1;
+                state.phase = ApplyPhase::BeforeStep;
+            }
+        }
+    }
+
+    fn drain_apply(&mut self) {
+        let Some(state) = self.apply.as_mut() else {
+            return;
+        };
+        let ApplyPhase::Running { rx } = &state.phase else {
+            return;
+        };
+        let msg = match rx.try_recv() {
+            Ok(msg) => msg,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                ApplyMsg::RunError("agent runtime disconnected".into())
+            }
+        };
+        match msg {
+            ApplyMsg::RunDone {
+                stdout,
+                stderr,
+                code,
+            } => {
+                let success = code == 0;
+                if success {
+                    state.summary.executed += 1;
+                } else {
+                    state.summary.failed += 1;
+                }
+                self.transcript.push(Entry::System(format!(
+                    "  · exit {code}{}",
+                    if success { " ✓" } else { " ✗" }
+                )));
+                if !stdout.trim().is_empty() {
+                    for l in stdout.lines() {
+                        self.transcript.push(Entry::System(format!("    {l}")));
+                    }
+                }
+                if !stderr.trim().is_empty() {
+                    for l in stderr.lines() {
+                        self.transcript.push(Entry::Error(format!("    {l}")));
+                    }
+                }
+            }
+            ApplyMsg::RunError(e) => {
+                state.summary.failed += 1;
+                self.transcript
+                    .push(Entry::Error(format!("  · spawn failed: {e}")));
+            }
+        }
+        state.cursor += 1;
+        state.phase = ApplyPhase::BeforeStep;
+        self.advance_apply();
+    }
+
+    fn finish_apply(&mut self, aborted: bool) {
+        if let Some(state) = self.apply.take() {
+            let s = state.summary;
+            let verb = if aborted {
+                "apply aborted"
+            } else {
+                "apply complete"
+            };
             self.transcript.push(Entry::System(format!(
-                "  {:>2}. [{}] {} — {}",
-                i + 1,
-                s.kind.label(),
-                target,
-                s.description
+                "{verb} ▸ {} ok · {} skipped · {} failed",
+                s.executed, s.skipped, s.failed
             )));
         }
     }
@@ -780,7 +1113,7 @@ impl ChatPane {
             "!ctx                 dump the active tab's ChatContext",
             "!reload              re-read ~/.kludge/config.toml",
             "!reset [all]         tear down current (or every) session",
-            "!apply               dry-run the most recent plan (phase 6 will execute)",
+            "!apply [--yolo]      execute the most recent plan (y/n per step unless --yolo)",
             "!strategy <name>     first-good | vote | none | auto (broadcast merge)",
         ];
         for l in lines {
@@ -1145,6 +1478,67 @@ fn wrap_block(prefix: &str, color: Color, body: &str, streaming: bool) -> Vec<Li
         lines.push(Line::from(spans));
     }
     lines
+}
+
+fn step_preview_lines(idx: usize, step: &crate::agents::plan::PlanStep) -> Vec<String> {
+    use crate::agents::plan::StepKind;
+    let target = step
+        .target
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "—".into());
+    let mut out = vec![format!(
+        " [{}] [{}] {} — {}",
+        idx + 1,
+        step.kind.label(),
+        target,
+        step.description
+    )];
+    match step.kind {
+        StepKind::Edit => {
+            let new_content = step.content.as_deref().unwrap_or("");
+            let old_content = step
+                .target
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default();
+            for l in unified_diff_lines(&old_content, new_content, 3) {
+                out.push(format!("    {l}"));
+            }
+        }
+        StepKind::Run | StepKind::Test => {
+            if let Some(cmd) = step.command.as_ref() {
+                out.push(format!("    $ {cmd}"));
+            } else {
+                out.push("    (no command)".into());
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn unified_diff_lines(old: &str, new: &str, ctx: usize) -> Vec<String> {
+    use similar::{ChangeTag, TextDiff};
+    let diff = TextDiff::from_lines(old, new);
+    let mut out: Vec<String> = Vec::new();
+    for group in diff.grouped_ops(ctx).iter() {
+        for op in group {
+            for change in diff.iter_changes(op) {
+                let prefix = match change.tag() {
+                    ChangeTag::Delete => '-',
+                    ChangeTag::Insert => '+',
+                    ChangeTag::Equal => ' ',
+                };
+                let body = change.value();
+                out.push(format!("{prefix}{}", body.trim_end_matches('\n')));
+            }
+        }
+    }
+    if out.is_empty() && (!old.is_empty() || !new.is_empty()) {
+        out.push("(no diff — file unchanged)".into());
+    }
+    out
 }
 
 fn collected_extensions(

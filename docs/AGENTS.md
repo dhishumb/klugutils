@@ -294,10 +294,26 @@ Plans never auto-execute. `!apply` parses but is a no-op until phase 6.
 - Each agent gains an optional `description = "..."` field used as the
   embedding text; falls back to `roles` if empty.
 
-### Phase 6 — apply
-- `!apply` actually runs the plan: reads files, writes diffs, runs commands.
-- Each step gates on `y/n` confirm unless `--yolo` per turn.
-- Diffs render in chat using the syntect highlighter that files-tab uses.
+### Phase 6 — apply (DONE)
+- `PlanStep` gained `command: Option<String>` (Run/Test) and
+  `content: Option<String>` (Edit — full-file replacement; patch /
+  range editing is a follow-up).
+- `!apply` (or `!apply --yolo`) drives a small state machine on the chat
+  pane: BeforeStep → AwaitConfirm → Running → BeforeStep, ending in
+  `apply complete ▸ N ok · M skipped · K failed`.
+- Each step's preview prints into the transcript:
+  - Edit: unified diff (via `similar`) between the file on disk and the
+    proposed `content`, indented under the step header.
+  - Run / Test: the literal `$ <command>`.
+  - Read / Question / Other: just the description.
+- `y` runs · `n` skips · `a` switches the rest of the plan to yolo · `q`
+  / Esc aborts.
+- Run/Test steps spawn `sh -c <command>` on the runtime; stdout / stderr
+  / exit code stream into the transcript when the child finishes
+  (drained every render tick — UI stays responsive).
+- Edit steps `fs::write` after creating any missing parent directories.
+- Loser entries from broadcast turns are still skipped when picking the
+  most recent plan.
 
 ### Phase 7 — context tools
 - `!file <path>[:range]`, `!grep <pat>`, `!sh <cmd>`.

@@ -42,6 +42,14 @@ pub struct PlanStep {
     pub target: Option<PathBuf>,
     #[serde(default)]
     pub description: String,
+    /// For [`StepKind::Run`] / [`StepKind::Test`] — the shell command to
+    /// execute via `sh -c`.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// For [`StepKind::Edit`] — the new full content of the target file.
+    /// (Patch / range support deferred.)
+    #[serde(default)]
+    pub content: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -122,6 +130,8 @@ fn extract_heuristic(body: &str, author: &str) -> Option<Plan> {
                 kind,
                 target,
                 description,
+                command: None,
+                content: None,
             });
         } else if summary.is_none() {
             // First non-bullet, non-empty line becomes the summary.
