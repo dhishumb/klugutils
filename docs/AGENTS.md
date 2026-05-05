@@ -1,0 +1,292 @@
+# kludge — multi-agent chat plan
+
+Status: design doc. Phases 0 and 1 are implemented; everything below them is
+intent, not behavior.
+
+## Goal
+
+Replace the static "(not wired up yet)" chat with a routing layer that can talk
+to multiple coding agents (claude, aider, opencode, copilot, ollama) over ACP,
+pick one (or several) per turn, and surface a structured plan back to the user.
+
+The chat pane is a sibling of the tabs, not a tab. It can attach files for
+extra context; by default it captures the active tab's `ChatContext`.
+
+## Architecture
+
+```
+┌──────────────────────────── chat pane ──────────────────────────┐
+│  user: refactor render_kv_table to take a focused row pointer   │
+│                                                                 │
+│  router ▸ aider (rust + multi-file edits, 0.92)                 │
+│  plan   ▸ 4 steps · 3 files · ~120 LOC                          │
+│  > █                                                            │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+Pieces:
+
+- `src/chat.rs` — UI, transcript, attachments, command parsing.
+- `src/agents/` — Agent trait, ACP transport, registry, router.
+- `src/config.rs` — loads `~/.kludge/config.toml`.
+- `src/runtime.rs` — already exists; agent IO runs on this tokio runtime.
+
+Per-turn data flow:
+
+```
+chat input ─┐
+            │
+context ────┼─► Router ─► picks N agents ─► spawn ACP sessions in parallel
+attachments─┤              │
+            │              ├─► stream tokens back via mpsc → chat UI
+            │              │
+            │              └─► first-good-plan / vote / merge → final Plan
+            │
+            └─► default context = active Tab::chat_context()
+```
+
+## Decisions (locked in)
+
+1. **ACP wire format** — shim per agent that translates to a kludge-internal
+   `AgentEvent` stream. Generic ACP transport (JSON-RPC 2.0, LSP-style
+   `Content-Length` framing) lives in `agents::acp`; per-agent shims live
+   alongside (`agents::shims::*`).
+2. **Router default** — `mode = "rules"` with `default_routing = "auto"`.
+   Broadcast (`!broadcast`, or `default_routing = "broadcast"`) is wired but
+   off by default until rules feel cramped.
+3. **Plan execution location** — chat writes diffs to disk; the Files tab
+   refreshes naturally on the next listing read. The Files-tab editor stays
+   independent: chat doesn't drive it.
+4. **Cost / quota visibility** — both. Per-agent token usage shows in the
+   transcript line under the response (`tokens: 1.2k in / 380 out`) and a
+   running session-total in the chat pane footer (next to the goal blurb).
+5. **Multi-turn memory** — per-agent persistent ACP session. Each agent owns
+   its own conversation; we send only the new user message. `!reset` tears
+   down the session; `!reset all` tears down every session.
+
+## `~/.kludge/config.toml`
+
+Lives next to the sled DB. Loaded at startup, default-written if missing.
+`!reload` re-reads from disk.
+
+```toml
+[chat]
+default_routing  = "auto"   # "auto" | "broadcast" | "<agent name>"
+attach_active_tab = true
+max_tokens       = 4096
+plan_temperature = 0.2
+
+[router]
+mode     = "rules"          # phase 2: "rules"; phase 5: "embeddings" | "llm"
+fallback = "echo"
+
+[[agents]]
+name    = "echo"
+kind    = "echo"            # phase 0 stub — always present
+roles   = ["debug", "fallback"]
+
+[[agents]]
+name    = "claude"
+kind    = "acp"
+command = ["claude-code-acp"]
+roles   = ["plan", "review", "long-context"]
+
+[[agents]]
+name    = "aider"
+kind    = "acp"
+command = ["aider", "--acp"]
+roles   = ["edit", "rust", "python", "multi-file"]
+
+[[agents]]
+name    = "opencode"
+kind    = "acp"
+command = ["opencode", "serve", "--acp"]
+roles   = ["edit", "node", "ts"]
+
+[[agents]]
+name    = "copilot"
+kind    = "acp"
+command = ["gh-copilot-acp"]
+roles   = ["snippet", "completion"]
+
+[[agents]]
+name    = "ollama-local"
+kind    = "acp"
+command = ["ollama-acp", "--model", "qwen2.5-coder:14b"]
+roles   = ["fast", "offline", "snippet"]
+
+[routes]
+"tab:files,ext:rs"   = ["aider", "claude"]
+"tab:http"           = ["claude"]
+"contains:explain"   = ["claude"]
+"contains:fix"       = ["aider", "ollama-local"]
+```
+
+## Tab context contract
+
+```rust
+pub trait Tab {
+    fn chat_context(&self) -> Option<ChatContext> { None }
+}
+
+pub struct ChatContext {
+    pub kind: &'static str,        // "files" | "http" | future tabs
+    pub summary: String,           // human-friendly one-liner
+    pub attachments: Vec<Attachment>,
+}
+
+pub enum Attachment {
+    File { path: PathBuf, range: Option<(usize, usize)> },
+    Text { label: String, body: String },
+    Json { label: String, value: serde_json::Value },
+}
+```
+
+Each tab implements `chat_context()` cheaply (no I/O during render). New tabs
+get a working chat context for free if they implement it.
+
+- **Files tab** — current cwd, selected entry, dirty editor buffer when open.
+- **HTTP tab** — current request (method/url/headers/params/body), env name,
+  most recent response status if any.
+
+## Chat commands
+
+All commands start with `!`. Anything else is a prompt to the current agent.
+
+| Command            | Effect                                                    |
+| ------------------ | --------------------------------------------------------- |
+| `!agents`          | List configured agents and their session state.           |
+| `!route <name>`    | Pin routing to one agent until changed.                   |
+| `!route auto`      | Restore the configured default routing.                   |
+| `!broadcast`       | One-shot fan-out to every primary on next prompt.         |
+| `!attach <path>`   | Add a file attachment for the next turn.                  |
+| `!detach`          | Clear all queued attachments.                             |
+| `!ctx`             | Print the current tab's `ChatContext`.                    |
+| `!reload`          | Re-read `~/.kludge/config.toml`.                          |
+| `!reset`           | Tear down the current agent's session.                    |
+| `!reset all`       | Tear down every cached session.                           |
+| `!save <name>`     | Persist the current transcript to sled (phase 7).         |
+
+## Agent layer (Rust)
+
+```rust
+// src/agents/mod.rs
+pub trait Agent: Send + Sync {
+    fn name(&self) -> &str;
+    fn capabilities(&self) -> &[Role];
+    fn start_session(&self, rt: &Handle, tx: mpsc::Sender<AgentEvent>) -> Result<Session>;
+}
+
+pub enum AgentEvent {
+    Token(String),
+    System(String),
+    PlanStep(PlanStep),
+    ToolCall { name: String, args: Value },
+    Done { plan: Option<Plan>, usage: Option<Usage> },
+    Error(String),
+}
+
+pub struct Session {
+    pub agent_name: String,
+    pub user_tx: tokio::sync::mpsc::UnboundedSender<UserMsg>,
+}
+
+pub enum UserMsg {
+    Prompt { text: String, ctx: Option<ChatContext>, attachments: Vec<Attachment> },
+    Reset,
+}
+```
+
+ACP transport (JSON-RPC 2.0 + Content-Length framing) lives in
+`agents::acp::AcpClient`. Per-agent shims map kludge events to whatever the
+specific agent emits.
+
+## Plan object (phase 3+)
+
+```rust
+pub struct Plan {
+    pub summary: String,
+    pub steps: Vec<PlanStep>,     // Read | Edit | Run | Test | Question
+    pub touches: Vec<PathBuf>,
+    pub risks: Vec<String>,
+    pub confidence: f32,
+    pub author: String,
+}
+```
+
+Plans never auto-execute. `!apply` parses but is a no-op until phase 6.
+
+## Phased rollout
+
+### Phase 0 — config + scaffolding (DONE)
+- `~/.kludge/config.toml` load + default-write.
+- `Tab::chat_context()` plumbed; Files + HTTP wired.
+- Chat commands above all parse and route to a stub `echo` agent.
+- Echo agent runs in-process on the runtime; each chunk of the prompt is
+  echoed back so we exercise the streaming path end-to-end.
+
+### Phase 1 — single ACP agent (DONE)
+- Generic `AcpClient` (Content-Length framing, JSON-RPC 2.0).
+- Lazy session spawn; cached; killed on app exit (`Drop` on Session).
+- Streaming `session/update` notifications routed to `AgentEvent::Token`.
+- One configured ACP agent (`claude` by default) selectable via `!route`.
+
+### Phase 2 — multi-agent + rules router
+- Rules router matches prompt + tab kind + extensions against `[routes]`.
+- `!broadcast` fan-out (k-of-n) with per-agent transcript lanes.
+- Capability tags on agents (`roles`) used for tie-breaking.
+
+### Phase 3 — plan extraction
+- Agents emit a `<plan>{...}</plan>` JSON block; fall back to heuristic text
+  parsing if missing.
+- Render plan card under the response (steps, files, confidence).
+- `!apply` parses but does nothing yet.
+
+### Phase 4 — fan-out + merge
+- Default to broadcast for primaries.
+- Strategies:
+  - **first-good** — accept the first plan above the confidence threshold.
+  - **vote** — wait for all, score, attach losers as collapsed alternatives.
+
+### Phase 5 — embeddings router (optional)
+- Use a local model (ollama embedding) to score prompt vs role descriptions.
+- Falls back to rules if embedder times out. Behind a config flag.
+
+### Phase 6 — apply
+- `!apply` actually runs the plan: reads files, writes diffs, runs commands.
+- Each step gates on `y/n` confirm unless `--yolo` per turn.
+- Diffs render in chat using the syntect highlighter that files-tab uses.
+
+### Phase 7 — context tools
+- `!file <path>[:range]`, `!grep <pat>`, `!sh <cmd>`.
+- Output captured and queued as `Attachment::Text` for the next turn.
+- `!save <name>` persists transcripts to sled (`chat/transcripts`).
+
+### Phase 8 — polish
+- Token / cost surfaced both in transcript and pane footer (decision #4).
+- Per-agent timeouts + fallback to `router.fallback`.
+- `!cancel` interrupts mid-stream (sends `session/cancel` over ACP).
+- Optional shared system-prompt prefix per agent.
+
+## Skills (`.claude/skills/`)
+
+Dev-time scaffolding that lives in this repo:
+
+- `add-tab` — already present, untouched.
+- `add-agent` — adds an agent block to config + creates a shim stub +
+  documents capability tags.
+- `add-route-rule` — appends a `[routes]` line with the right key syntax.
+- `debug-acp` — runs an agent in stdio-tee mode and dumps frames to a log so
+  the user can read the raw JSON.
+
+These come online as the phases that need them land.
+
+## Out of scope (intentional)
+
+- **MCP** — explicitly excluded per the brief. Agents that themselves talk to
+  MCP servers are fine; kludge does not.
+- **A second runtime** — reuse `runtime::Runtime`; ACP children are tokio
+  child processes.
+- **Per-tab transcript persistence** — start global; revisit in phase 7.
+- **Auth / secrets** — agents handle their own auth. Kludge passes only what's
+  in the env when spawning.

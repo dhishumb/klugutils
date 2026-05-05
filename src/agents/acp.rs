@@ -1,0 +1,333 @@
+//! Phase-1 ACP transport. Spawns the configured agent binary, speaks
+//! JSON-RPC 2.0 over stdio with LSP-style `Content-Length` framing, and
+//! routes streamed `session/update` notifications back as `AgentEvent`s.
+//!
+//! This is intentionally generic. Per-agent quirks (different update
+//! shapes, custom capability negotiation) live in shims layered over this
+//! transport — see `docs/AGENTS.md`.
+
+use std::process::Stdio;
+use std::sync::mpsc;
+
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc as tmpsc;
+
+use crate::config::AgentConfig;
+
+use super::{AgentEvent, Session, UserMsg, render_context_block};
+
+pub fn spawn(cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
+    if cfg.command.is_empty() {
+        return Err(format!("agent '{}': empty command", cfg.name));
+    }
+
+    let (event_tx, event_rx) = mpsc::channel::<AgentEvent>();
+    let (user_tx, user_rx) = tmpsc::unbounded_channel::<UserMsg>();
+    let name = cfg.name.clone();
+    let command = cfg.command.clone();
+    let env = cfg.env.clone();
+
+    rt.spawn(async move {
+        if let Err(e) = run_acp_loop(name.clone(), command, env, user_rx, event_tx.clone()).await {
+            let _ = event_tx.send(AgentEvent::Error(format!("{name}: {e}")));
+        }
+    });
+
+    Ok(Session {
+        agent_name: cfg.name.clone(),
+        user_tx,
+        event_rx,
+    })
+}
+
+async fn run_acp_loop(
+    agent_name: String,
+    command: Vec<String>,
+    env: std::collections::BTreeMap<String, String>,
+    mut user_rx: tmpsc::UnboundedReceiver<UserMsg>,
+    event_tx: mpsc::Sender<AgentEvent>,
+) -> Result<(), String> {
+    let mut cmd = Command::new(&command[0]);
+    if command.len() > 1 {
+        cmd.args(&command[1..]);
+    }
+    for (k, v) in &env {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| format!("spawn '{}': {e}", command[0]))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "no stdin on agent child".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "no stdout on agent child".to_string())?;
+    let stderr = child.stderr.take();
+
+    let _ = event_tx.send(AgentEvent::System(format!(
+        "spawned ACP agent '{agent_name}' ({})",
+        command.join(" ")
+    )));
+
+    // Forward stderr to system messages so the user can see startup errors.
+    if let Some(stderr) = stderr {
+        let event_tx = event_tx.clone();
+        let agent_name = agent_name.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = event_tx.send(AgentEvent::System(format!("{agent_name} ▸ {line}")));
+            }
+        });
+    }
+
+    // Channels between the read-loop, write-loop, and the prompt loop.
+    let (resp_tx, mut resp_rx) = tmpsc::unbounded_channel::<Value>();
+    let event_tx_for_reads = event_tx.clone();
+    tokio::spawn(read_loop(stdout, resp_tx, event_tx_for_reads));
+
+    let mut writer = Writer::new(stdin);
+    let mut next_id: u64 = 1;
+
+    // initialize
+    let init_id = next_id;
+    next_id += 1;
+    writer
+        .send(&json_rpc_request(
+            init_id,
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+            }),
+        ))
+        .await?;
+    wait_for_result(&mut resp_rx, init_id).await?;
+
+    // session/new
+    let new_id = next_id;
+    next_id += 1;
+    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    writer
+        .send(&json_rpc_request(
+            new_id,
+            "session/new",
+            serde_json::json!({
+                "cwd": cwd,
+                "mcpServers": [],
+            }),
+        ))
+        .await?;
+    let new_resp = wait_for_result(&mut resp_rx, new_id).await?;
+    let session_id = new_resp
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "session/new: missing sessionId".to_string())?
+        .to_string();
+    let _ = event_tx.send(AgentEvent::System(format!(
+        "{agent_name} session ready ({session_id})"
+    )));
+
+    // user-msg pump
+    while let Some(msg) = user_rx.recv().await {
+        match msg {
+            UserMsg::Reset => {
+                let _ = event_tx.send(AgentEvent::System(format!(
+                    "{agent_name}: reset (kludge will respawn the session next prompt)"
+                )));
+                break;
+            }
+            UserMsg::Prompt {
+                text,
+                ctx,
+                attachments,
+            } => {
+                let prefix = render_context_block(&ctx, &attachments);
+                let full = if prefix.is_empty() {
+                    text
+                } else {
+                    format!("{prefix}\n---\n{text}")
+                };
+
+                let id = next_id;
+                next_id += 1;
+                let req = json_rpc_request(
+                    id,
+                    "session/prompt",
+                    serde_json::json!({
+                        "sessionId": session_id,
+                        "prompt": [{ "type": "text", "text": full }],
+                    }),
+                );
+                if let Err(e) = writer.send(&req).await {
+                    let _ = event_tx.send(AgentEvent::Error(format!("write: {e}")));
+                    break;
+                }
+                if let Err(e) = wait_for_result(&mut resp_rx, id).await {
+                    let _ = event_tx.send(AgentEvent::Error(e));
+                }
+                let _ = event_tx.send(AgentEvent::Done);
+            }
+        }
+    }
+
+    let _ = child.kill().await;
+    Ok(())
+}
+
+struct Writer {
+    stdin: ChildStdin,
+}
+
+impl Writer {
+    fn new(stdin: ChildStdin) -> Self {
+        Self { stdin }
+    }
+
+    async fn send(&mut self, value: &Value) -> Result<(), String> {
+        let payload = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+        let header = format!("Content-Length: {}\r\n\r\n", payload.len());
+        self.stdin
+            .write_all(header.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.stdin
+            .write_all(&payload)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.stdin.flush().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+async fn read_loop(
+    stdout: ChildStdout,
+    resp_tx: tmpsc::UnboundedSender<Value>,
+    event_tx: mpsc::Sender<AgentEvent>,
+) {
+    let mut reader = BufReader::new(stdout);
+    loop {
+        match read_message(&mut reader).await {
+            Ok(Some(value)) => {
+                handle_message(value, &resp_tx, &event_tx);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = event_tx.send(AgentEvent::Error(format!("read: {e}")));
+                break;
+            }
+        }
+    }
+}
+
+async fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Option<Value>, String> {
+    let mut content_length: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+            content_length = Some(
+                rest.trim()
+                    .parse::<usize>()
+                    .map_err(|e| format!("bad Content-Length: {e}"))?,
+            );
+        }
+    }
+    let len = content_length.ok_or_else(|| "missing Content-Length".to_string())?;
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
+    Ok(Some(value))
+}
+
+fn handle_message(
+    value: Value,
+    resp_tx: &tmpsc::UnboundedSender<Value>,
+    event_tx: &mpsc::Sender<AgentEvent>,
+) {
+    if value.get("id").is_some() && (value.get("result").is_some() || value.get("error").is_some())
+    {
+        let _ = resp_tx.send(value);
+        return;
+    }
+    let Some(method) = value.get("method").and_then(|v| v.as_str()) else {
+        return;
+    };
+    match method {
+        "session/update" => {
+            if let Some(text) = update_to_text(&value) {
+                let _ = event_tx.send(AgentEvent::Token(text));
+            }
+        }
+        other => {
+            let _ = event_tx.send(AgentEvent::System(format!("unhandled: {other}")));
+        }
+    }
+}
+
+fn update_to_text(notif: &Value) -> Option<String> {
+    let update = notif.pointer("/params/update")?;
+    let kind = update.get("sessionUpdate").and_then(|v| v.as_str())?;
+    match kind {
+        "agent_message_chunk" | "user_message_chunk" => {
+            let content = update.get("content")?;
+            content
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        }
+        "tool_call" | "tool_call_update" => {
+            let title = update
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool");
+            Some(format!("\n[{kind}: {title}]\n"))
+        }
+        _ => None,
+    }
+}
+
+async fn wait_for_result(rx: &mut tmpsc::UnboundedReceiver<Value>, id: u64) -> Result<Value, String> {
+    while let Some(value) = rx.recv().await {
+        let matches = value.get("id").and_then(|v| v.as_u64()) == Some(id);
+        if !matches {
+            continue;
+        }
+        if let Some(err) = value.get("error") {
+            return Err(format!("{err}"));
+        }
+        return Ok(value
+            .get("result")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default())));
+    }
+    Err("agent stream ended before reply".into())
+}
+
+fn json_rpc_request(id: u64, method: &str, params: Value) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    })
+}

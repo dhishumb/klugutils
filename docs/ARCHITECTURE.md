@@ -1,0 +1,172 @@
+# Architecture
+
+`kludge` is a single-binary terminal app. The shell owns the screen, a
+vector of tabs, and a chat pane. Each tab is independent; the chat pane can
+optionally dispatch typed commands to whichever tab is focused.
+
+## Screen layout
+
+```
+┌────────────────────────────────────────────────────────────┐
+│ [1 Files]  [2 HTTP]  [+]                                   │  TabBar (1 row)
+├────────────────────────────────────────────────────────────┤
+│                                                            │
+│                                                            │
+│                  Active tab body                           │  Tab area
+│                                                            │
+│                                                            │
+│                                                            │
+├────────────────────────────────────────────────────────────┤
+│ assistant: opened ./README.md                              │
+│ user: show me the http history                             │  Chat pane
+│ > █                                                        │  (collapsible)
+└────────────────────────────────────────────────────────────┘
+```
+
+Heights from top to bottom: tab bar = 1 line, chat pane = `Min(5)` when
+expanded / `Length(1)` when collapsed, tab area = `Fill(1)`.
+
+### Tab 1 — Files (yazi-style three-pane)
+
+```
+┌─────────────┬─────────────┬──────────────────────────────┐
+│ ../         │ ./          │ preview                      │
+│             │             │                              │
+│  src/       │  Cargo.toml │  [package]                   │
+│  docs/      │ ▸README.md  │  name = "kludge"            │
+│ ▸kludge/   │  src/       │  version = "0.1.0"           │
+│  target/    │  target/    │  ...                         │
+│             │             │                              │
+└─────────────┴─────────────┴──────────────────────────────┘
+   parent       current        preview of selection
+   (20%)         (30%)         (50%, Fill)
+```
+
+- **Left** — parent directory listing, with the current directory
+  highlighted.
+- **Middle** — current directory listing; this is the focused pane.
+- **Right** — preview of the selected entry: file contents for text,
+  metadata for binary, child listing for directories.
+- `h` / `l` (or `←` / `→`) navigate up/into; `j` / `k` move the cursor.
+
+### Tab 2 — HTTP (Bruno-style)
+
+```
+┌──────────────┬───────────────────────────────────────────┐
+│ Collections  │ GET ▾  https://api.example.com/users   ⏎ │
+│              ├───────────────────────────────────────────┤
+│ ▾ users      │ [Params] [Headers] [Body] [Auth] [Vars]   │
+│   ▸ list     │                                           │
+│   ▸ create   │  key            value                     │
+│ ▸ orders     │  limit          50                        │
+│              │  cursor                                   │
+│              │                                           │
+│              ├───────────────────────────────────────────┤
+│              │ 200 OK · 142ms · 4.1KB                    │
+│              │ [Body] [Headers] [Cookies]                │
+│              │ {                                         │
+│ [Envs ▾ dev] │   "users": [...]                          │
+└──────────────┴───────────────────────────────────────────┘
+   sidebar (25%)        request + response (Fill)
+```
+
+- **Left sidebar** — collection tree (folders + requests), env selector at
+  the bottom.
+- **Top bar** — method dropdown, URL input, send button.
+- **Middle** — tabbed request editor: Params · Headers · Body · Auth · Vars.
+- **Bottom** — response viewer: status line + tabs for Body · Headers ·
+  Cookies. Split is roughly 50/50, draggable later.
+
+## Module diagram
+
+```mermaid
+flowchart TB
+    main[main.rs<br/>terminal setup + run loop]
+    app[app.rs<br/>App shell: tabs + chat + focus]
+
+    subgraph tabs[src/tabs/]
+        files[files/<br/>file explorer]
+        http[http/<br/>HTTP client]
+        future[…future tabs]
+    end
+
+    subgraph chat[src/chat/]
+        chatui[ui.rs<br/>input + transcript widget]
+        agent[agent.rs<br/>LLM/command dispatch]
+        cmd[command.rs<br/>typed ChatCommand enum]
+    end
+
+    subgraph store[src/store/]
+        db[db.rs<br/>shared sled::Db]
+    end
+
+    main --> app
+    app --> tabs
+    app --> chat
+    tabs --> store
+    chat -- ChatCommand --> tabs
+    tabs -- ChatReply --> chat
+```
+
+## Data flow: a key press
+
+```mermaid
+sequenceDiagram
+    participant Term as crossterm
+    participant App as App shell
+    participant Chat as Chat pane
+    participant Tab as Active tab
+    participant Worker as Worker task
+
+    Term->>App: KeyEvent
+    alt chat focused
+        App->>Chat: handle_event
+        Chat->>Worker: spawn (LLM / HTTP / …)
+        Worker-->>Chat: Result via mpsc
+        Chat->>Tab: ChatCommand (optional)
+        Tab-->>Chat: ChatReply (optional)
+    else tab focused
+        App->>Tab: handle_event
+        Tab->>Worker: spawn (HTTP / disk / …)
+        Worker-->>Tab: Result via mpsc
+    end
+    App->>App: redraw
+```
+
+The render loop never blocks on I/O. Long work is spawned onto a worker;
+results land on an `mpsc::Receiver` that the shell polls each tick (with a
+short `crossterm::event::poll` timeout so a quiet UI still advances).
+
+## Persistence
+
+| Tab           | Tree namespace          | Notes                               |
+| ------------- | ----------------------- | ----------------------------------- |
+| File explorer | (none today)            | May add `files/bookmarks` later     |
+| HTTP client   | `http/collections`      | Bruno-style folders + requests      |
+|               | `http/history`          | Time-ordered request log            |
+|               | `http/envs`             | Named variable sets                 |
+| Chat          | `chat/transcripts`      | Optional persisted history          |
+
+DB path: `$XDG_DATA_HOME/kludge/db` (or `~/Library/Application Support/kludge/db`
+on macOS), overridable via `KLUDGE_DB_PATH`. See `.claude/agents/sled-db-expert.md`
+for schema rules.
+
+## Threading model
+
+- **Main thread** drives the render loop and owns all UI state.
+- **Tokio runtime** (multi-thread) hosts worker tasks for HTTP, LLM, and any
+  disk I/O that might block.
+- **Communication is one-way per channel**: shell → worker via owned message
+  or function call; worker → shell via `mpsc::UnboundedSender<Msg>`. The
+  shell drains the receiver each tick.
+
+## Why these choices
+
+- **Ratatui over cursive/tui-rs forks** — actively maintained, idiomatic
+  immediate-mode model fits a chat-driven app well.
+- **sled over sqlite** — zero-config embedded KV, no schema migrations
+  needed up front, fast for the small datasets these tabs produce. Tradeoff:
+  sled is single-process and the on-disk format isn't as portable.
+- **Chat as a sibling, not a tab** — the chat pane has to be reachable while
+  any tab is focused; making it a tab would force the user to leave their
+  work to talk to it.

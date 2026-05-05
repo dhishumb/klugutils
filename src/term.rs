@@ -1,0 +1,238 @@
+use std::{
+    io::{Read, Write},
+    sync::mpsc,
+    thread,
+};
+
+use crossterm::event::{Event, KeyCode, KeyModifiers};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Color, Style},
+    text::Span,
+    widgets::{Block, Borders},
+};
+use tui_term::widget::PseudoTerminal;
+
+pub struct TerminalPane {
+    parser: vt100::Parser,
+    rx: mpsc::Receiver<Vec<u8>>,
+    writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    rows: u16,
+    cols: u16,
+    dead: bool,
+}
+
+impl TerminalPane {
+    pub fn spawn(rows: u16, cols: u16) -> std::io::Result<Self> {
+        let pty = native_pty_system();
+        let pair = pty
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(io_err)?;
+
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
+        let mut cmd = CommandBuilder::new(&shell);
+        if let Ok(cwd) = std::env::current_dir() {
+            cmd.cwd(cwd);
+        }
+        cmd.env("TERM", "xterm-256color");
+
+        let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().map_err(io_err)?;
+        let writer = pair.master.take_writer().map_err(io_err)?;
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        thread::Builder::new()
+            .name("kludge-pty-reader".into())
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            parser: vt100::Parser::new(rows, cols, 0),
+            rx,
+            writer,
+            master: pair.master,
+            child,
+            rows,
+            cols,
+            dead: false,
+        })
+    }
+
+    /// Drain any pending output from the pty into the screen parser.
+    /// Returns true if the child has exited and the pane should close.
+    pub fn pump(&mut self) -> bool {
+        loop {
+            match self.rx.try_recv() {
+                Ok(bytes) => self.parser.process(&bytes),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.dead = true;
+                    break;
+                }
+            }
+        }
+        if !self.dead {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                self.dead = true;
+            }
+        }
+        self.dead
+    }
+
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
+        let border_style = if focused {
+            Style::default().fg(Color::LightMagenta)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let title = if focused {
+            Span::styled(
+                " terminal (focused) ",
+                Style::default().fg(Color::LightMagenta).bold(),
+            )
+        } else {
+            Span::styled(" terminal (`) ", Style::default().fg(Color::DarkGray))
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(border_style);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let rows = inner.height.max(1);
+        let cols = inner.width.max(1);
+        if rows != self.rows || cols != self.cols {
+            self.resize(rows, cols);
+        }
+
+        let term = PseudoTerminal::new(self.parser.screen());
+        frame.render_widget(term, inner);
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) {
+        let _ = self.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        self.parser.screen_mut().set_size(rows, cols);
+        self.rows = rows;
+        self.cols = cols;
+    }
+
+    pub fn handle_event(&mut self, event: &Event) {
+        if self.dead {
+            return;
+        }
+        let Event::Key(key) = event else { return };
+        if !key.is_press() {
+            return;
+        }
+        let bytes = key_to_bytes(key.code, key.modifiers);
+        if bytes.is_empty() {
+            return;
+        }
+        let _ = self.writer.write_all(&bytes);
+        let _ = self.writer.flush();
+    }
+}
+
+impl Drop for TerminalPane {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn io_err<E: std::fmt::Display>(e: E) -> std::io::Error {
+    std::io::Error::other(e.to_string())
+}
+
+fn key_to_bytes(code: KeyCode, mods: KeyModifiers) -> Vec<u8> {
+    let ctrl = mods.contains(KeyModifiers::CONTROL);
+    let alt = mods.contains(KeyModifiers::ALT);
+    let mut out: Vec<u8> = Vec::new();
+    if alt {
+        out.push(0x1b);
+    }
+    match code {
+        KeyCode::Char(c) => {
+            if ctrl {
+                let upper = c.to_ascii_uppercase();
+                if ('@'..='_').contains(&upper) {
+                    out.push((upper as u8) & 0x1f);
+                } else if c == ' ' {
+                    out.push(0);
+                } else {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        KeyCode::Enter => out.push(b'\r'),
+        KeyCode::Tab => out.push(b'\t'),
+        KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
+        KeyCode::Backspace => out.push(0x7f),
+        KeyCode::Up => out.extend_from_slice(b"\x1b[A"),
+        KeyCode::Down => out.extend_from_slice(b"\x1b[B"),
+        KeyCode::Right => out.extend_from_slice(b"\x1b[C"),
+        KeyCode::Left => out.extend_from_slice(b"\x1b[D"),
+        KeyCode::Home => out.extend_from_slice(b"\x1b[H"),
+        KeyCode::End => out.extend_from_slice(b"\x1b[F"),
+        KeyCode::PageUp => out.extend_from_slice(b"\x1b[5~"),
+        KeyCode::PageDown => out.extend_from_slice(b"\x1b[6~"),
+        KeyCode::Delete => out.extend_from_slice(b"\x1b[3~"),
+        KeyCode::Insert => out.extend_from_slice(b"\x1b[2~"),
+        KeyCode::F(n) => {
+            let seq: &[u8] = match n {
+                1 => b"\x1bOP",
+                2 => b"\x1bOQ",
+                3 => b"\x1bOR",
+                4 => b"\x1bOS",
+                5 => b"\x1b[15~",
+                6 => b"\x1b[17~",
+                7 => b"\x1b[18~",
+                8 => b"\x1b[19~",
+                9 => b"\x1b[20~",
+                10 => b"\x1b[21~",
+                11 => b"\x1b[23~",
+                12 => b"\x1b[24~",
+                _ => b"",
+            };
+            out.extend_from_slice(seq);
+        }
+        _ => {}
+    }
+    if out.len() == 1 && alt {
+        out.clear();
+    }
+    out
+}
