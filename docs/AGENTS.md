@@ -315,10 +315,23 @@ Plans never auto-execute. `!apply` parses but is a no-op until phase 6.
 - Loser entries from broadcast turns are still skipped when picking the
   most recent plan.
 
-### Phase 7 — context tools
-- `!file <path>[:range]`, `!grep <pat>`, `!sh <cmd>`.
-- Output captured and queued as `Attachment::Text` for the next turn.
-- `!save <name>` persists transcripts to sled (`chat/transcripts`).
+### Phase 7 — context tools (DONE)
+- `!file <path>[:start[-end]]` reads the file (with optional 1-indexed
+  line range) and queues an `Attachment::Text` for the next turn. Sync —
+  the chat pane stays responsive because the read is cheap.
+- `!grep <pattern>` shells out to `rg` (or `grep -rn` if rg isn't on
+  `$PATH`) async on the runtime; stdout captured, output truncated to
+  32 KB, queued as a `chat/transcripts`-shaped attachment.
+- `!sh <cmd>` runs `sh -c <cmd>` async; stdout/stderr/exit-code stitched
+  into the attachment body. Both `!grep` and `!sh` print
+  `running: <label> …` immediately and `<label>: N bytes · ok|failed`
+  when the child finishes (drained every render tick).
+- `!save <name>` serialises the current transcript (skips in-flight
+  assistant turns) into `chat/transcripts` in sled. `!load <name>`
+  appends a saved transcript back into the live pane. `!transcripts`
+  lists everything saved.
+- All four context commands queue an `Attachment::Text` (not File) so
+  the agent receives the actual content alongside the next prompt.
 
 ### Phase 8 — polish
 - Token / cost surfaced both in transcript and pane footer (decision #4).

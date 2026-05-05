@@ -12,12 +12,18 @@ use ratatui::{
 };
 use tokio::runtime::Handle;
 
+use serde::{Deserialize, Serialize};
+
 use crate::agents::embeddings::EmbeddingsRouter;
 use crate::agents::plan::{Plan, PlanSource, extract_plan};
 use crate::agents::router::{MatchInput, route};
 use crate::agents::{AgentEvent, AgentManager};
 use crate::config::Config;
+use crate::store::Store;
 use crate::tabs::{Attachment, ChatContext};
+
+const TREE_TRANSCRIPTS: &str = "chat/transcripts";
+const CTX_OUTPUT_LIMIT: usize = 32 * 1024;
 
 pub struct ChatPane {
     goal: String,
@@ -40,6 +46,19 @@ pub struct ChatPane {
     embeddings: Option<EmbeddingsRouter>,
 
     apply: Option<ApplyState>,
+
+    transcripts_tree: sled::Tree,
+    ctx_jobs: Vec<CtxJob>,
+}
+
+struct CtxJob {
+    label: String,
+    rx: std::sync::mpsc::Receiver<CtxResult>,
+}
+
+struct CtxResult {
+    body: String,
+    failed: bool,
 }
 
 struct ApplyState {
@@ -147,7 +166,11 @@ impl ChatPane {
         config: Arc<Config>,
         config_warning: Option<String>,
         rt: Handle,
+        store: Arc<Store>,
     ) -> Self {
+        let transcripts_tree = store
+            .tree(TREE_TRANSCRIPTS)
+            .expect("open chat/transcripts tree");
         let agents = AgentManager::new(config.clone(), rt);
         let mut transcript: Vec<Entry> = Vec::new();
         if let Some(w) = &config_warning {
@@ -176,6 +199,8 @@ impl ChatPane {
             next_turn_id: 1,
             embeddings: None,
             apply: None,
+            transcripts_tree,
+            ctx_jobs: Vec::new(),
         };
         chat.refresh_embeddings();
         chat
@@ -196,6 +221,7 @@ impl ChatPane {
     pub fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
         self.drain_agent_events();
         self.drain_apply();
+        self.drain_ctx_jobs();
 
         let border_style = if focused {
             Style::default().fg(Color::LightMagenta)
@@ -762,9 +788,308 @@ impl ChatPane {
             "reset" => self.cmd_reset(&rest),
             "apply" => self.cmd_apply(&rest),
             "strategy" => self.cmd_strategy(&rest),
+            "file" => self.cmd_file(&rest),
+            "grep" => self.cmd_grep(&rest),
+            "sh" => self.cmd_sh(&rest),
+            "save" => self.cmd_save(&rest),
+            "load" => self.cmd_load(&rest),
+            "transcripts" => self.cmd_transcripts(),
             other => self
                 .transcript
                 .push(Entry::Error(format!("unknown command: !{other}"))),
+        }
+    }
+
+    fn cmd_file(&mut self, rest: &[&str]) {
+        if rest.is_empty() {
+            self.transcript
+                .push(Entry::Error("usage: !file <path>[:start[-end]]".into()));
+            return;
+        }
+        let raw = rest.join(" ");
+        let (path, range) = parse_path_with_range(&raw);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(&path)
+        };
+        let body = match std::fs::read_to_string(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.transcript
+                    .push(Entry::Error(format!("read failed: {e}")));
+                return;
+            }
+        };
+        let (slice, label_range) = match range {
+            Some((start, end)) => {
+                let lines: Vec<&str> = body.lines().collect();
+                let total = lines.len();
+                let s = start.saturating_sub(1).min(total);
+                let e = end.min(total).max(s);
+                let chunk = lines[s..e].join("\n");
+                (chunk, format!(":{}-{}", start, end))
+            }
+            None => (body, String::new()),
+        };
+        let label = format!("{}{label_range}", path.display());
+        self.transcript.push(Entry::System(format!(
+            "attached: {label} ({} bytes)",
+            slice.len()
+        )));
+        self.pending_attachments.push(Attachment::Text {
+            label,
+            body: slice,
+        });
+    }
+
+    fn cmd_grep(&mut self, rest: &[&str]) {
+        if rest.is_empty() {
+            self.transcript
+                .push(Entry::Error("usage: !grep <pattern>".into()));
+            return;
+        }
+        let pat = rest.join(" ");
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let label = format!("grep {pat}");
+        let (tx, rx) = std::sync::mpsc::channel::<CtxResult>();
+        let pat_owned = pat.clone();
+        let cwd_owned = cwd.clone();
+        let rt = self.agents.rt().clone();
+        rt.spawn(async move {
+            // Prefer ripgrep when present.
+            let mut cmd = if which_or_none("rg").is_some() {
+                let mut c = tokio::process::Command::new("rg");
+                c.arg("--no-heading").arg("-n").arg("-S").arg(&pat_owned);
+                c
+            } else {
+                let mut c = tokio::process::Command::new("grep");
+                c.arg("-rn").arg(&pat_owned).arg(".");
+                c
+            };
+            cmd.current_dir(&cwd_owned);
+            cmd.stdin(std::process::Stdio::null());
+            match cmd.output().await {
+                Ok(out) => {
+                    let mut body = String::from_utf8_lossy(&out.stdout).into_owned();
+                    if body.is_empty() {
+                        body = String::from_utf8_lossy(&out.stderr).into_owned();
+                    }
+                    let truncated = clip(&body, CTX_OUTPUT_LIMIT);
+                    let _ = tx.send(CtxResult {
+                        body: truncated,
+                        failed: !out.status.success() && body.is_empty(),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(CtxResult {
+                        body: format!("spawn failed: {e}"),
+                        failed: true,
+                    });
+                }
+            }
+        });
+        self.transcript
+            .push(Entry::System(format!("running: {label} …")));
+        self.ctx_jobs.push(CtxJob { label, rx });
+    }
+
+    fn cmd_sh(&mut self, rest: &[&str]) {
+        if rest.is_empty() {
+            self.transcript
+                .push(Entry::Error("usage: !sh <command>".into()));
+            return;
+        }
+        let command = rest.join(" ");
+        let label = format!("$ {command}");
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let (tx, rx) = std::sync::mpsc::channel::<CtxResult>();
+        let cmd_owned = command.clone();
+        let rt = self.agents.rt().clone();
+        rt.spawn(async move {
+            let result = tokio::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd_owned)
+                .current_dir(&cwd)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await;
+            match result {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                    let code = out.status.code().unwrap_or(-1);
+                    let mut body = String::new();
+                    body.push_str(&format!("$ {cmd_owned}\n[exit {code}]\n"));
+                    if !stdout.trim().is_empty() {
+                        body.push_str("--- stdout ---\n");
+                        body.push_str(&stdout);
+                        if !stdout.ends_with('\n') {
+                            body.push('\n');
+                        }
+                    }
+                    if !stderr.trim().is_empty() {
+                        body.push_str("--- stderr ---\n");
+                        body.push_str(&stderr);
+                        if !stderr.ends_with('\n') {
+                            body.push('\n');
+                        }
+                    }
+                    let truncated = clip(&body, CTX_OUTPUT_LIMIT);
+                    let _ = tx.send(CtxResult {
+                        body: truncated,
+                        failed: code != 0,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(CtxResult {
+                        body: format!("spawn failed: {e}"),
+                        failed: true,
+                    });
+                }
+            }
+        });
+        self.transcript
+            .push(Entry::System(format!("running: {label} …")));
+        self.ctx_jobs.push(CtxJob { label, rx });
+    }
+
+    fn drain_ctx_jobs(&mut self) {
+        if self.ctx_jobs.is_empty() {
+            return;
+        }
+        let mut completed: Vec<(String, CtxResult)> = Vec::new();
+        self.ctx_jobs.retain(|job| match job.rx.try_recv() {
+            Ok(res) => {
+                completed.push((job.label.clone(), res));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                completed.push((
+                    job.label.clone(),
+                    CtxResult {
+                        body: "(channel closed without result)".into(),
+                        failed: true,
+                    },
+                ));
+                false
+            }
+        });
+        for (label, res) in completed {
+            let bytes = res.body.len();
+            let line = format!(
+                "{}: {} bytes{}",
+                label,
+                bytes,
+                if res.failed { " · failed" } else { " · ok" }
+            );
+            if res.failed {
+                self.transcript.push(Entry::Error(line));
+            } else {
+                self.transcript.push(Entry::System(line));
+            }
+            self.pending_attachments.push(Attachment::Text {
+                label,
+                body: res.body,
+            });
+        }
+    }
+
+    fn cmd_save(&mut self, rest: &[&str]) {
+        let Some(&name) = rest.first() else {
+            self.transcript
+                .push(Entry::Error("usage: !save <name>".into()));
+            return;
+        };
+        let saved = SavedTranscript {
+            name: name.to_string(),
+            saved_at: now_secs(),
+            entries: self
+                .transcript
+                .iter()
+                .filter_map(saved_entry_from)
+                .collect(),
+        };
+        let bytes = match serde_json::to_vec(&saved) {
+            Ok(b) => b,
+            Err(e) => {
+                self.transcript
+                    .push(Entry::Error(format!("encode failed: {e}")));
+                return;
+            }
+        };
+        match self.transcripts_tree.insert(name.as_bytes(), bytes) {
+            Ok(_) => {
+                let _ = self.transcripts_tree.flush();
+                self.transcript.push(Entry::System(format!(
+                    "saved transcript: {name} ({} entries)",
+                    saved.entries.len()
+                )));
+            }
+            Err(e) => self
+                .transcript
+                .push(Entry::Error(format!("save failed: {e}"))),
+        }
+    }
+
+    fn cmd_load(&mut self, rest: &[&str]) {
+        let Some(&name) = rest.first() else {
+            self.transcript
+                .push(Entry::Error("usage: !load <name>".into()));
+            return;
+        };
+        let bytes = match self.transcripts_tree.get(name.as_bytes()) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                self.transcript
+                    .push(Entry::Error(format!("no such transcript: {name}")));
+                return;
+            }
+            Err(e) => {
+                self.transcript
+                    .push(Entry::Error(format!("read failed: {e}")));
+                return;
+            }
+        };
+        let saved: SavedTranscript = match serde_json::from_slice(&bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                self.transcript
+                    .push(Entry::Error(format!("decode failed: {e}")));
+                return;
+            }
+        };
+        self.transcript.push(Entry::System(format!(
+            "── loaded transcript: {} ({} entries, saved at {}) ──",
+            saved.name, saved.entries.len(), saved.saved_at
+        )));
+        for e in saved.entries {
+            self.transcript.push(entry_from_saved(e));
+        }
+    }
+
+    fn cmd_transcripts(&mut self) {
+        let names: Vec<String> = self
+            .transcripts_tree
+            .iter()
+            .keys()
+            .filter_map(|k| k.ok())
+            .map(|k| String::from_utf8_lossy(&k).into_owned())
+            .collect();
+        if names.is_empty() {
+            self.transcript
+                .push(Entry::System("no saved transcripts".into()));
+            return;
+        }
+        self.transcript.push(Entry::System(format!(
+            "{} saved transcript(s):",
+            names.len()
+        )));
+        for n in names {
+            self.transcript.push(Entry::System(format!("  · {n}")));
         }
     }
 
@@ -1115,6 +1440,12 @@ impl ChatPane {
             "!reset [all]         tear down current (or every) session",
             "!apply [--yolo]      execute the most recent plan (y/n per step unless --yolo)",
             "!strategy <name>     first-good | vote | none | auto (broadcast merge)",
+            "!file <path[:s[-e]]> read a file (or line range) into next-turn context",
+            "!grep <pattern>      run rg/grep across cwd; output queued as attachment",
+            "!sh <cmd>            run `sh -c <cmd>`; output queued as attachment",
+            "!save <name>         save current transcript to chat/transcripts in sled",
+            "!load <name>         append a saved transcript into the current pane",
+            "!transcripts         list saved transcripts",
         ];
         for l in lines {
             self.transcript.push(Entry::System(l.into()));
@@ -1478,6 +1809,121 @@ fn wrap_block(prefix: &str, color: Color, body: &str, streaming: bool) -> Vec<Li
         lines.push(Line::from(spans));
     }
     lines
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedTranscript {
+    name: String,
+    saved_at: i64,
+    entries: Vec<SavedEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum SavedEntry {
+    User(String),
+    Assistant {
+        agent: String,
+        body: String,
+        #[serde(default)]
+        plan: Option<Plan>,
+    },
+    System(String),
+    Error(String),
+}
+
+fn saved_entry_from(e: &Entry) -> Option<SavedEntry> {
+    match e {
+        Entry::User(s) => Some(SavedEntry::User(s.clone())),
+        Entry::Assistant {
+            agent,
+            body,
+            streaming: false,
+            plan,
+            ..
+        } => Some(SavedEntry::Assistant {
+            agent: agent.clone(),
+            body: body.clone(),
+            plan: plan.clone(),
+        }),
+        // Skip in-flight assistant turns; they would deserialize wrong.
+        Entry::Assistant { streaming: true, .. } => None,
+        Entry::System(s) => Some(SavedEntry::System(s.clone())),
+        Entry::Error(s) => Some(SavedEntry::Error(s.clone())),
+    }
+}
+
+fn entry_from_saved(s: SavedEntry) -> Entry {
+    match s {
+        SavedEntry::User(text) => Entry::User(text),
+        SavedEntry::Assistant { agent, body, plan } => Entry::Assistant {
+            agent,
+            body,
+            streaming: false,
+            plan,
+            turn_id: 0,
+            broadcast_role: None,
+        },
+        SavedEntry::System(text) => Entry::System(text),
+        SavedEntry::Error(text) => Entry::Error(text),
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_path_with_range(input: &str) -> (PathBuf, Option<(usize, usize)>) {
+    if let Some(idx) = input.rfind(':') {
+        let (path_part, range_part) = (&input[..idx], &input[idx + 1..]);
+        if let Some(r) = parse_range(range_part) {
+            return (PathBuf::from(path_part), Some(r));
+        }
+    }
+    (PathBuf::from(input), None)
+}
+
+fn parse_range(s: &str) -> Option<(usize, usize)> {
+    if let Some((a, b)) = s.split_once('-') {
+        let s = a.trim().parse::<usize>().ok()?;
+        let e = b.trim().parse::<usize>().ok()?;
+        if s == 0 || e < s {
+            return None;
+        }
+        Some((s, e))
+    } else {
+        let n = s.trim().parse::<usize>().ok()?;
+        if n == 0 {
+            return None;
+        }
+        Some((n, n))
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut out = s[..max].to_string();
+    out.push_str(&format!(
+        "\n… (truncated at {} bytes; original {} bytes)",
+        max,
+        s.len()
+    ));
+    out
+}
+
+fn which_or_none(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn step_preview_lines(idx: usize, step: &crate::agents::plan::PlanStep) -> Vec<String> {

@@ -61,10 +61,10 @@ impl App {
         Self {
             tabs: vec![
                 Box::new(FilesTab::new(picker, lsp)),
-                Box::new(HttpTab::new(store, rt.clone())),
+                Box::new(HttpTab::new(store.clone(), rt.clone())),
             ],
             active: 0,
-            chat: ChatPane::new(GOAL, config, config_warning, rt),
+            chat: ChatPane::new(GOAL, config, config_warning, rt, store),
             chat_focused: false,
             chat_collapsed: false,
             terminal: None,
