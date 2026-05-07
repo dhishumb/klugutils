@@ -30,7 +30,7 @@ You retain control: every diff prompts before applying (unless you
 pass `--yolo`); `q`/`Esc` aborts mid-run; `!cancel` interrupts the
 agent currently streaming.
 
-## What's wired today (Phases A · A.5 · B · C · D · E v1)
+## What's wired today (Phases A · A.5 · B · C · D · E + v2 polish)
 
 | Command                          | Status   | Effect                                                  |
 | -------------------------------- | -------- | ------------------------------------------------------- |
@@ -39,7 +39,9 @@ agent currently streaming.
 | `!rules` / `!rules reload`       | live     | List / reload merged rules. See [rules.md](rules.md).   |
 | `!lint <path>`                   | live     | Run native lints over one file.                         |
 | `!agent --dry <utt>`             | live     | Print the resolved snapshot (roles / test cmd / counts) without dispatching the planner. |
-| `!agent <utterance>`             | live     | End-to-end loop: decompose → confirm → per-step generate → `!apply`-style confirm + run → advance. See "End-to-end loop" below. |
+| `!agent <utterance>`             | live     | End-to-end loop: decompose → confirm → per-step generate → `!apply`-style confirm → test → retry-on-fail → reviewer → advance. |
+| `!skip <n> [n...]`               | live     | While a plan is awaiting confirm, mark steps as skipped. |
+| `!unskip <n> [n... \| all]`      | live     | Un-mark previously skipped steps.                       |
 
 ## Configuration (`~/.kludge/config.toml`)
 
@@ -94,25 +96,59 @@ for the schema.
 ```
 > !agent add a !todos command that lists every TODO comment in src/
 
-router  ▸ claude (decomposer)
-plan    ▸ 4 steps · ~200 LOC · conf 0.78 · json
+agent run · decomposing
+  utterance · add a !todos command that lists every TODO comment in src/
+  retrieval · 6 hit(s):
+    0.81  src/chat.rs:1180-1260
+    …
+claude: <streaming response>
+plan ▸ wire a !todos chat command · 4 step(s) · 4 runnable · conf 0.82
    1. [edit] src/chat.rs — add cmd_todos handler
    2. [edit] src/chat.rs — wire "todos" into run_command match
    3. [edit] src/chat.rs — !todos line in cmd_help
    4. [run]  cargo check
-   confirm? y/n/a/q
+  confirm · y=accept · n/q=abort
 
-(per step)
-   retrieve: 4 hits from src/chat.rs
-   coder ▸ aider streams diff …
-   apply ✓ wrote 2.1 KB
-   $ cargo check
-     ✓ exit 0
-   reviewer ▸ claude: 2 advisory notes
-   native-lint: 0 findings
+# (skip step 4 if you want to run cargo check yourself):
+> !skip 4
+skipped: 4
+plan ▸ … · 4 step(s) · 3 runnable · conf 0.82
+   1. [edit] …
+   …
+   · [skipped] 4. [run] cargo check
+
+> y
+coder run · accepted · executing 3 step(s)
+
+step 1/4 · [edit] add cmd_todos handler
+… coder streams …
+step plan · 1 action(s) · launching apply
+apply ▸ 1 step(s) from aider
+ [1] [edit] src/chat.rs — add cmd_todos handler
+ ... unified diff ...
+   → confirm: y=run · n=skip · a=yolo · q=abort
+> y
+  · wrote 4128 bytes → src/chat.rs
+apply complete ▸ 1 ok · 0 skipped · 0 failed
+test · running: $ cargo check
+test · ✓ exit 0
+reviewer · claude
+claude: - [info] src/chat.rs:1320 — consider sorting lints by path before printing
+reviewer · advisory only · advancing
+
+step 2/4 · [edit] …
 …
-apply complete ▸ 4/4 steps ok · cargo check passing · 2 reviewer notes
+step 4/4 · skipped (user)
+coder run · complete · 3 step(s) · 1 file(s) touched
+native lint · no findings
+  test cmd was: cargo check (Cargo.toml)
 ```
+
+When a `cargo check` (or whatever your test command is) fails, the
+loop captures stdout / stderr, prints them, and re-prompts the coder
+with the failure attached. Up to `coder.iteration.max_retries_per_step`
+retries; on exhaustion `coder.iteration.fail_open = true` keeps going
+to the next step (logged), `false` aborts the run.
 
 See [`docs/CODER.md`](../CODER.md) for the implementation plan and
 [`docs/AGENTS.md`](../AGENTS.md) for the underlying chat /

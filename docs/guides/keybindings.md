@@ -169,7 +169,9 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `!search <query>`         | Cosine top-k snippets                                 |
 | `!rules` / `!rules reload`| List / reload merged rules                            |
 | `!lint <path>`            | Run native lints over one file in the worktree        |
-| `!agent [--dry] <utt>`    | Full coder loop: decompose → confirm → per-step coder + !apply flow. `--dry` is snapshot only. |
+| `!agent [--dry] <utt>`    | Full coder loop: decompose → confirm → per-step coder + !apply + test (with retry) + reviewer. `--dry` is snapshot only. |
+| `!skip <n> [n...]`        | While a plan awaits confirm, mark steps as skipped. |
+| `!unskip <n> [n... \| all]`| Reverse `!skip`. `all` clears every skip.          |
 
 ### Browsing the transcript
 

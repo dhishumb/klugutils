@@ -189,10 +189,26 @@ snapshots / multi-repo querying, a Qdrant adapter behind the same
   coder run; the chat reports `coder run · aborted during apply`.
 - **Loop terminates only when all steps complete** — no auto-abort
   on lint findings, per the brief.
-- Deferred to v2 polish: reviewer-agent advisory pass, retry-on-test-
-  failure, per-step `n` to skip during decomposer confirm, automatic
-  global `coder.test.command` run after every step (today the coder
-  agent embeds `kind: "run"` steps in its own plan).
+- v2 polish (DONE):
+  - Automatic `coder.test.command` run after every step's apply.
+  - On non-zero exit, the captured stdout/stderr stream into the
+    transcript and the coder is re-prompted with a `build_retry_prompt`
+    (rules + step + test output + retry counter). Up to
+    `coder.iteration.max_retries_per_step` retries; on exhaustion
+    `coder.iteration.fail_open = true` advances, `false` aborts.
+  - Reviewer-agent advisory pass after a passing test. Builds a
+    `build_review_prompt` with the rules + step + on-disk content of
+    every `target` the run has touched (line-clamped). Reviewer notes
+    stream into the transcript; advancing is automatic.
+  - `!skip <n> [n...]` / `!unskip <n> [n... | all]` while the plan card
+    is awaiting confirm. Skipped steps render with `[skipped]` and are
+    walked over by `start_coder_step`. While `AwaitingConfirm`, the
+    `y/n/q` confirm only intercepts when the input field is empty so
+    `!skip` typed and Entered works as expected.
+
+- Still deferred (v3+): LanceDB swap once upstream `lance` builds
+  cleanly; live diff card during apply (today we render full file
+  content); cost surfacing per role; AST-based lints.
 
 ### Phase F — Documentation
 - `docs/guides/coder.md`     — end-user walkthrough (this is mostly a

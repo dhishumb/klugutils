@@ -292,6 +292,174 @@ pub fn build_step_prompt(input: &StepPromptInputs<'_>) -> String {
     out
 }
 
+pub struct RetryPromptInputs<'a> {
+    pub step: &'a CoderStep,
+    pub step_index: usize,
+    pub total_steps: usize,
+    pub utterance: &'a str,
+    pub rules_block: &'a str,
+    pub repo_root: &'a str,
+    pub test_command: &'a [String],
+    pub exit_code: i32,
+    pub stdout: &'a str,
+    pub stderr: &'a str,
+    pub retries_used: usize,
+    pub max_retries: usize,
+}
+
+pub fn build_retry_prompt(input: &RetryPromptInputs<'_>) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "Your previous attempt at this step left the test command failing. \
+        Use the captured output below to figure out what's wrong, and respond \
+        with a corrected `<plan>` that fixes it.\n\n",
+    );
+    out.push_str(&format!(
+        "[step {}/{}]\n",
+        input.step_index + 1,
+        input.total_steps
+    ));
+    out.push_str(&format!("intent:       {}\n", input.step.intent.label()));
+    out.push_str(&format!("description:  {}\n", input.step.description));
+    if !input.step.target_files.is_empty() {
+        let targets = input
+            .step
+            .target_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("target files: {targets}\n"));
+    }
+    out.push('\n');
+
+    out.push_str("[user request]\n");
+    out.push_str(input.utterance);
+    out.push_str("\n\n");
+
+    if !input.rules_block.trim().is_empty() {
+        out.push_str("[active project rules]\n");
+        out.push_str(input.rules_block);
+        out.push_str("\n\n");
+    }
+
+    out.push_str("[test command]\n");
+    if input.test_command.is_empty() {
+        out.push_str("(none)\n");
+    } else {
+        out.push_str(&format!("$ {}\n", input.test_command.join(" ")));
+    }
+    out.push_str(&format!("\n[exit] {}\n", input.exit_code));
+    if !input.stdout.trim().is_empty() {
+        out.push_str("\n[stdout]\n");
+        out.push_str(&clamp_lines(input.stdout, 120));
+        out.push('\n');
+    }
+    if !input.stderr.trim().is_empty() {
+        out.push_str("\n[stderr]\n");
+        out.push_str(&clamp_lines(input.stderr, 120));
+        out.push('\n');
+    }
+
+    out.push_str(&format!(
+        "\n[detected workspace]\n- repo root: {}\n",
+        input.repo_root
+    ));
+    out.push_str(&format!(
+        "\nThis is retry {} of {}. Reply with a corrected JSON plan inside \
+        `<plan>...</plan>` that addresses the failure.\n",
+        input.retries_used + 1,
+        input.max_retries
+    ));
+    out
+}
+
+pub struct ReviewPromptInputs<'a> {
+    pub step: &'a CoderStep,
+    pub step_index: usize,
+    pub total_steps: usize,
+    pub utterance: &'a str,
+    pub rules_block: &'a str,
+    pub repo_root: &'a str,
+    /// Each element is `(repo-relative path, current on-disk content)`.
+    pub touched_files: &'a [(String, String)],
+    pub max_lines_per_file: usize,
+}
+
+pub fn build_review_prompt(input: &ReviewPromptInputs<'_>) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "You are the reviewer for kludge's coding-agent loop. The coder just \
+        finished a step. Skim the changed files, compare them to the project \
+        rules, and write a short list of advisory notes the user should \
+        consider. Be concise — bullet points, no fluff. Mark each note with \
+        [info] / [warn] / [block] depending on severity. The user will not \
+        re-run the step automatically; they'll re-prompt if anything looks \
+        off.\n\n",
+    );
+    out.push_str(&format!(
+        "[step {}/{}]\n",
+        input.step_index + 1,
+        input.total_steps
+    ));
+    out.push_str(&format!("intent:       {}\n", input.step.intent.label()));
+    out.push_str(&format!("description:  {}\n\n", input.step.description));
+
+    out.push_str("[user request]\n");
+    out.push_str(input.utterance);
+    out.push_str("\n\n");
+
+    if !input.rules_block.trim().is_empty() {
+        out.push_str("[active project rules]\n");
+        out.push_str(input.rules_block);
+        out.push_str("\n\n");
+    }
+
+    out.push_str(&format!(
+        "[detected workspace]\n- repo root: {}\n\n",
+        input.repo_root
+    ));
+
+    if input.touched_files.is_empty() {
+        out.push_str("[changed files]\n(none — the step did not touch any files)\n");
+    } else {
+        out.push_str(&format!(
+            "[changed files — {} file(s), capped to {} lines each]\n",
+            input.touched_files.len(),
+            input.max_lines_per_file
+        ));
+        for (path, content) in input.touched_files {
+            let body: String = content
+                .lines()
+                .take(input.max_lines_per_file.max(1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            out.push_str(&format!("\n--- {} ---\n", path));
+            out.push_str(&body);
+            if !body.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+
+    out.push_str(
+        "\n[output]\n\
+        Plain text. Bullet points like:\n\
+        - [warn] src/foo.rs:42 — `.unwrap()` in production path; propagate the error.\n\
+        - [info] src/bar.rs — consider extracting the kv renderer.\n",
+    );
+    out
+}
+
+fn clamp_lines(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.lines().take(max_lines).collect();
+    if text.lines().count() > max_lines {
+        format!("{}\n… (truncated)", lines.join("\n"))
+    } else {
+        lines.join("\n")
+    }
+}
+
 /// Pull the JSON `CoderPlan` out of an agent's response. Looks for
 /// `<coder-plan>...</coder-plan>` first; falls back to `<plan>...</plan>`
 /// when the planner deviated from the strict tag.

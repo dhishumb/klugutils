@@ -15,8 +15,8 @@ use tokio::runtime::Handle;
 use serde::{Deserialize, Serialize};
 
 use crate::agents::coder::decomposer::{
-    CoderPlan, CoderStep, PromptInputs, StepPromptInputs, build_prompt, build_step_prompt,
-    extract_coder_plan,
+    CoderPlan, CoderStep, PromptInputs, RetryPromptInputs, ReviewPromptInputs, StepPromptInputs,
+    build_prompt, build_retry_prompt, build_review_prompt, build_step_prompt, extract_coder_plan,
 };
 use crate::agents::coder::{Coder, CoderRole, find_repo_root};
 use crate::agents::embeddings::EmbeddingsRouter;
@@ -121,11 +121,15 @@ struct CoderRun {
     utterance: String,
     planner_agent: String,
     coder_agent: Option<String>,
+    reviewer_agent: Option<String>,
     repo_root: PathBuf,
+    test_command: Vec<String>,
     test_label: String,
     plan: Option<CoderPlan>,
     step_index: usize,
     touched_files: BTreeSet<PathBuf>,
+    skipped_steps: BTreeSet<usize>,
+    retries_used: usize,
     phase: CoderRunPhase,
 }
 
@@ -134,12 +138,26 @@ enum CoderRunPhase {
     Decomposing,
     /// Plan parsed and rendered; awaiting y/n/q.
     AwaitingConfirm,
-    /// Coder agent is streaming for `step_index`. We catch its Done in
-    /// `try_advance_coder_after_done` and hand its plan to ApplyState.
+    /// Coder agent is streaming for `step_index`. Done routed to
+    /// `handle_coder_step_done`.
     GeneratingStep,
-    /// ApplyState is in flight for `step_index`. We catch the
-    /// transition in `advance_coder_after_apply`.
+    /// ApplyState is in flight for `step_index`. Drained by
+    /// `advance_coder_after_apply`.
     ApplyingStep,
+    /// Test command running; results consumed by `drain_coder_test`.
+    Testing { rx: std::sync::mpsc::Receiver<TestMsg> },
+    /// Reviewer agent streaming; Done routed to
+    /// `handle_reviewer_done`.
+    Reviewing,
+}
+
+enum TestMsg {
+    Done {
+        stdout: String,
+        stderr: String,
+        code: i32,
+    },
+    Error(String),
 }
 
 #[derive(Clone, Copy)]
@@ -312,6 +330,7 @@ impl ChatPane {
         self.drain_apply();
         self.drain_ctx_jobs();
         self.drain_timeouts();
+        self.drain_coder_test();
 
         let border_style = if focused {
             Style::default().fg(Color::LightMagenta)
@@ -450,6 +469,7 @@ impl ChatPane {
         }
         if let Some(run) = self.coder_run.as_ref()
             && matches!(run.phase, CoderRunPhase::AwaitingConfirm)
+            && self.input.is_empty()
         {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -464,7 +484,7 @@ impl ChatPane {
                     self.coder_choice(CoderChoice::No);
                     return;
                 }
-                _ => return,
+                _ => {}
             }
         }
         if let Some(state) = self.apply.as_ref() {
@@ -1084,6 +1104,8 @@ impl ChatPane {
             "rules" => self.cmd_rules(&rest),
             "lint" => self.cmd_lint(&rest),
             "agent" => self.cmd_agent(&rest),
+            "skip" => self.cmd_skip(&rest),
+            "unskip" => self.cmd_unskip(&rest),
             other => self
                 .transcript
                 .push(Entry::Error(format!("unknown command: !{other}"))),
@@ -1620,23 +1642,26 @@ impl ChatPane {
             utterance,
             planner_agent,
             coder_agent: coder_role.agent.clone(),
+            reviewer_agent: reviewer.agent.clone(),
             repo_root,
+            test_command: test.command.clone(),
             test_label: test_label_for_run,
             plan: None,
             step_index: 0,
             touched_files: BTreeSet::new(),
+            skipped_steps: BTreeSet::new(),
+            retries_used: 0,
             phase: CoderRunPhase::Decomposing,
         });
     }
 
     /// Hook called from `drain_agent_events` when an agent finalizes.
-    /// Routes Done events that belong to the coder run (planner during
-    /// Decomposing, coder during GeneratingStep).
+    /// Routes Done events that belong to the coder run.
     fn try_finalize_coder(&mut self, agent: &str) {
         let Some(run) = self.coder_run.as_ref() else {
             return;
         };
-        match run.phase {
+        match &run.phase {
             CoderRunPhase::Decomposing if run.planner_agent == agent => {
                 self.handle_planner_done(agent);
             }
@@ -1644,6 +1669,11 @@ impl ChatPane {
                 if run.coder_agent.as_deref() == Some(agent) =>
             {
                 self.handle_coder_step_done(agent);
+            }
+            CoderRunPhase::Reviewing
+                if run.reviewer_agent.as_deref() == Some(agent) =>
+            {
+                self.handle_reviewer_done();
             }
             _ => {}
         }
@@ -1763,23 +1793,293 @@ impl ChatPane {
             self.coder_run = None;
             return;
         }
+        // After apply: optionally run the test command, then the
+        // reviewer, then advance.
+        if !run.test_command.is_empty() {
+            self.start_coder_test();
+        } else {
+            self.after_test_pass();
+        }
+    }
+
+    fn start_coder_test(&mut self) {
+        let Some(run) = self.coder_run.as_mut() else {
+            return;
+        };
+        let cmd = run.test_command.clone();
+        let cwd = run.repo_root.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<TestMsg>();
+        self.transcript
+            .push(Entry::System(format!("test · running: $ {}", cmd.join(" "))));
+        let rt = self.agents.rt().clone();
+        rt.spawn(async move {
+            let result = tokio::process::Command::new(
+                cmd.first().map(String::as_str).unwrap_or("sh"),
+            )
+            .args(cmd.iter().skip(1))
+            .current_dir(&cwd)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await;
+            match result {
+                Ok(out) => {
+                    let _ = tx.send(TestMsg::Done {
+                        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                        code: out.status.code().unwrap_or(-1),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(TestMsg::Error(e.to_string()));
+                }
+            }
+        });
+        run.phase = CoderRunPhase::Testing { rx };
+    }
+
+    fn drain_coder_test(&mut self) {
+        let Some(run) = self.coder_run.as_ref() else {
+            return;
+        };
+        let CoderRunPhase::Testing { rx } = &run.phase else {
+            return;
+        };
+        let msg = match rx.try_recv() {
+            Ok(m) => m,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                TestMsg::Error("test runner channel closed".into())
+            }
+        };
+        self.handle_test_result(msg);
+    }
+
+    fn handle_test_result(&mut self, msg: TestMsg) {
+        match msg {
+            TestMsg::Done {
+                stdout,
+                stderr,
+                code,
+            } => {
+                let pass = code == 0;
+                let label = if pass { "✓ exit 0" } else { &format!("✗ exit {code}") };
+                self.transcript
+                    .push(Entry::System(format!("test · {label}")));
+                if pass {
+                    self.after_test_pass();
+                    return;
+                }
+                // Failure — stream the captured output so the user can read it.
+                if !stdout.trim().is_empty() {
+                    self.transcript
+                        .push(Entry::System("test stdout:".into()));
+                    for l in stdout.lines() {
+                        self.transcript.push(Entry::System(format!("  {l}")));
+                    }
+                }
+                if !stderr.trim().is_empty() {
+                    self.transcript
+                        .push(Entry::System("test stderr:".into()));
+                    for l in stderr.lines() {
+                        self.transcript.push(Entry::Error(format!("  {l}")));
+                    }
+                }
+                self.maybe_retry_step(stdout, stderr, code);
+            }
+            TestMsg::Error(e) => {
+                self.transcript
+                    .push(Entry::Error(format!("test spawn failed: {e}")));
+                // Treat as a soft failure that doesn't trigger retry.
+                self.after_test_pass();
+            }
+        }
+    }
+
+    fn maybe_retry_step(&mut self, stdout: String, stderr: String, code: i32) {
+        let Some(run) = self.coder_run.as_ref() else {
+            return;
+        };
+        let max_retries = self.config.coder.iteration.max_retries_per_step;
+        let fail_open = self.config.coder.iteration.fail_open;
+        let used = run.retries_used;
+        if used >= max_retries {
+            if fail_open {
+                self.transcript.push(Entry::System(format!(
+                    "retries · exhausted ({used}/{max_retries}) · fail_open=true · advancing"
+                )));
+                self.advance_coder_run_step();
+            } else {
+                self.transcript.push(Entry::Error(format!(
+                    "retries · exhausted ({used}/{max_retries}) · fail_open=false · aborting run"
+                )));
+                self.coder_run = None;
+            }
+            return;
+        }
+        // Build the retry prompt and re-dispatch the coder agent.
+        let Some(plan) = run.plan.clone() else {
+            self.coder_run = None;
+            return;
+        };
+        let Some(step) = plan.steps.get(run.step_index).cloned() else {
+            self.coder_run = None;
+            return;
+        };
+        let Some(coder_agent) = run.coder_agent.clone() else {
+            self.coder_run = None;
+            return;
+        };
+        let prompt_text = build_retry_prompt(&RetryPromptInputs {
+            step: &step,
+            step_index: run.step_index,
+            total_steps: plan.steps.len(),
+            utterance: &run.utterance,
+            rules_block: &self.rules.system_prompt(),
+            repo_root: &run.repo_root.display().to_string(),
+            test_command: &run.test_command,
+            exit_code: code,
+            stdout: &stdout,
+            stderr: &stderr,
+            retries_used: used,
+            max_retries,
+        });
+        self.transcript.push(Entry::System(format!(
+            "retry · {}/{} · re-dispatching {coder_agent}",
+            used + 1,
+            max_retries
+        )));
+        if let Err(e) = self.agents.prompt(
+            &coder_agent,
+            prompt_text,
+            None,
+            Vec::new(),
+        ) {
+            self.transcript
+                .push(Entry::Error(format!("coder unreachable: {e}")));
+            self.coder_run = None;
+            return;
+        }
+        if let Some(run) = self.coder_run.as_mut() {
+            run.retries_used = used + 1;
+            run.phase = CoderRunPhase::GeneratingStep;
+        }
+    }
+
+    fn after_test_pass(&mut self) {
+        let reviewer = self
+            .coder_run
+            .as_ref()
+            .and_then(|r| r.reviewer_agent.clone());
+        match reviewer {
+            Some(name) => self.start_reviewer(name),
+            None => self.advance_coder_run_step(),
+        }
+    }
+
+    fn start_reviewer(&mut self, reviewer_agent: String) {
+        let Some(run) = self.coder_run.as_ref() else {
+            return;
+        };
+        let Some(plan) = run.plan.clone() else {
+            return;
+        };
+        let Some(step) = plan.steps.get(run.step_index).cloned() else {
+            return;
+        };
+        if self.config.agent(&reviewer_agent).is_none() {
+            self.transcript.push(Entry::System(format!(
+                "reviewer · {reviewer_agent} not configured · skipping"
+            )));
+            self.advance_coder_run_step();
+            return;
+        }
+
+        let mut touched: Vec<(String, String)> = Vec::new();
+        for path in run.touched_files.iter() {
+            let rel = path.display().to_string();
+            let abs = if path.is_absolute() {
+                path.clone()
+            } else {
+                run.repo_root.join(path)
+            };
+            if let Ok(c) = std::fs::read_to_string(&abs) {
+                touched.push((rel, c));
+            }
+        }
+
+        let prompt_text = build_review_prompt(&ReviewPromptInputs {
+            step: &step,
+            step_index: run.step_index,
+            total_steps: plan.steps.len(),
+            utterance: &run.utterance,
+            rules_block: &self.rules.system_prompt(),
+            repo_root: &run.repo_root.display().to_string(),
+            touched_files: &touched,
+            max_lines_per_file: 200,
+        });
+
+        self.transcript
+            .push(Entry::System(format!("reviewer · {reviewer_agent}")));
+        if let Err(e) = self.agents.prompt(
+            &reviewer_agent,
+            prompt_text,
+            None,
+            Vec::new(),
+        ) {
+            self.transcript
+                .push(Entry::Error(format!("reviewer unreachable: {e}")));
+            self.advance_coder_run_step();
+            return;
+        }
+        if let Some(run) = self.coder_run.as_mut() {
+            run.phase = CoderRunPhase::Reviewing;
+        }
+    }
+
+    fn handle_reviewer_done(&mut self) {
+        // Reviewer notes already streamed into the transcript; advance.
+        self.transcript
+            .push(Entry::System("reviewer · advisory only · advancing".into()));
         self.advance_coder_run_step();
     }
 
     fn advance_coder_run_step(&mut self) {
-        let Some(run) = self.coder_run.as_mut() else {
-            return;
-        };
-        run.step_index += 1;
-        let total = run.plan.as_ref().map(|p| p.steps.len()).unwrap_or(0);
-        if run.step_index >= total {
-            self.finalize_coder_run();
-            return;
+        if let Some(run) = self.coder_run.as_mut() {
+            run.step_index += 1;
+            run.retries_used = 0;
         }
+        // start_coder_step walks past any user-skipped steps and
+        // finalises the run when the cursor falls off the end.
         self.start_coder_step();
     }
 
     fn start_coder_step(&mut self) {
+        // Walk past any pre-skipped steps before dispatching.
+        loop {
+            let Some(run) = self.coder_run.as_ref() else {
+                return;
+            };
+            let Some(plan) = run.plan.as_ref() else {
+                return;
+            };
+            let total = plan.steps.len();
+            if run.step_index >= total {
+                self.finalize_coder_run();
+                return;
+            }
+            if !run.skipped_steps.contains(&(run.step_index + 1)) {
+                break;
+            }
+            let idx = run.step_index;
+            self.transcript.push(Entry::System(format!(
+                "step {}/{} · skipped (user)",
+                idx + 1,
+                total
+            )));
+            if let Some(r) = self.coder_run.as_mut() {
+                r.step_index += 1;
+            }
+        }
         let Some(run) = self.coder_run.as_ref() else {
             return;
         };
@@ -1906,19 +2206,138 @@ impl ChatPane {
         )));
     }
 
+    fn cmd_skip(&mut self, rest: &[&str]) {
+        let Some(run) = self.coder_run.as_ref() else {
+            self.transcript.push(Entry::Error(
+                "no coder run · use `!agent <utterance>` first".into(),
+            ));
+            return;
+        };
+        if !matches!(run.phase, CoderRunPhase::AwaitingConfirm) {
+            self.transcript.push(Entry::Error(
+                "!skip only works while a plan is awaiting confirm".into(),
+            ));
+            return;
+        }
+        if rest.is_empty() {
+            let listing = self
+                .coder_run
+                .as_ref()
+                .map(|r| {
+                    if r.skipped_steps.is_empty() {
+                        "no steps skipped".to_string()
+                    } else {
+                        let v: Vec<String> = r
+                            .skipped_steps
+                            .iter()
+                            .map(|n| n.to_string())
+                            .collect();
+                        format!("skipped: {}", v.join(", "))
+                    }
+                })
+                .unwrap_or_default();
+            self.transcript.push(Entry::System(listing));
+            return;
+        }
+        let total = run
+            .plan
+            .as_ref()
+            .map(|p| p.steps.len())
+            .unwrap_or(0);
+        let mut added: Vec<usize> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for r in rest {
+            match r.parse::<usize>() {
+                Ok(n) if n >= 1 && n <= total => added.push(n),
+                _ => errors.push((*r).to_string()),
+            }
+        }
+        if let Some(run) = self.coder_run.as_mut() {
+            for n in &added {
+                run.skipped_steps.insert(*n);
+            }
+        }
+        if !added.is_empty() {
+            let v: Vec<String> = added.iter().map(|n| n.to_string()).collect();
+            self.transcript
+                .push(Entry::System(format!("skipped: {}", v.join(", "))));
+        }
+        if !errors.is_empty() {
+            self.transcript.push(Entry::Error(format!(
+                "ignored (out of range or non-numeric): {}",
+                errors.join(", ")
+            )));
+        }
+        // Re-render the plan summary so the user can see what's left.
+        if let Some(plan) = self.coder_run.as_ref().and_then(|r| r.plan.clone()) {
+            self.render_coder_plan(&plan);
+        }
+    }
+
+    fn cmd_unskip(&mut self, rest: &[&str]) {
+        let Some(run) = self.coder_run.as_ref() else {
+            self.transcript.push(Entry::Error(
+                "no coder run".into(),
+            ));
+            return;
+        };
+        if !matches!(run.phase, CoderRunPhase::AwaitingConfirm) {
+            self.transcript.push(Entry::Error(
+                "!unskip only works while a plan is awaiting confirm".into(),
+            ));
+            return;
+        }
+        if rest.is_empty() {
+            self.transcript
+                .push(Entry::Error("usage: !unskip <step#> [step#...] | !unskip all".into()));
+            return;
+        }
+        if rest.first() == Some(&"all") {
+            if let Some(run) = self.coder_run.as_mut() {
+                run.skipped_steps.clear();
+            }
+            self.transcript
+                .push(Entry::System("skipped: (cleared)".into()));
+            return;
+        }
+        let mut removed: Vec<usize> = Vec::new();
+        for r in rest {
+            if let Ok(n) = r.parse::<usize>() {
+                if let Some(run) = self.coder_run.as_mut()
+                    && run.skipped_steps.remove(&n)
+                {
+                    removed.push(n);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            let v: Vec<String> = removed.iter().map(|n| n.to_string()).collect();
+            self.transcript
+                .push(Entry::System(format!("unskipped: {}", v.join(", "))));
+        }
+    }
+
     fn render_coder_plan(&mut self, plan: &CoderPlan) {
+        let skipped: BTreeSet<usize> = self
+            .coder_run
+            .as_ref()
+            .map(|r| r.skipped_steps.clone())
+            .unwrap_or_default();
         let summary = if plan.summary.is_empty() {
             "(no summary)"
         } else {
             plan.summary.as_str()
         };
+        let runnable = plan.steps.len() - skipped.len();
         self.transcript.push(Entry::System(format!(
-            "plan ▸ {} · {} step(s) · conf {:.2}",
+            "plan ▸ {} · {} step(s) · {} runnable · conf {:.2}",
             summary,
             plan.steps.len(),
+            runnable,
             plan.confidence
         )));
         for (i, step) in plan.steps.iter().enumerate() {
+            let n = i + 1;
             let targets = if step.target_files.is_empty() {
                 "—".to_string()
             } else {
@@ -1928,9 +2347,14 @@ impl ChatPane {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let prefix = if skipped.contains(&n) {
+                "  · [skipped]"
+            } else {
+                "  "
+            };
             self.transcript.push(Entry::System(format!(
-                "  {:>2}. [{}] {} — {}",
-                i + 1,
+                "{prefix}{:>2}. [{}] {} — {}",
+                n,
                 step.intent.label(),
                 targets,
                 step.description
@@ -1939,6 +2363,11 @@ impl ChatPane {
                 self.transcript
                     .push(Entry::System(format!("       hint: {h}")));
             }
+        }
+        if !skipped.is_empty() {
+            self.transcript.push(Entry::System(
+                "  ! skip / !unskip <n> [n...] · !unskip all".into(),
+            ));
         }
     }
 
@@ -2487,6 +2916,7 @@ impl ChatPane {
             "!rules [reload]      list (or reload) merged rules + lint count",
             "!lint <path>         run native lints over a single file",
             "!agent [--dry] <utt> coder loop: plan → per-step generate → !apply-style confirm + run",
+            "!skip [n...] / !unskip [n... | all]   mark / unmark steps from the pending plan",
             "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
         ];
         for l in lines {

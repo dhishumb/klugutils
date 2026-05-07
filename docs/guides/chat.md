@@ -256,4 +256,6 @@ streams. Transcripts are stored as JSON in sled.
 | `!search <query>`     | Cosine top-k snippets over the indexed repo           |
 | `!rules` / `!rules reload` | List or reload merged rules. See [rules.md](rules.md). |
 | `!lint <path>`        | Run native lints over one file in the worktree        |
-| `!agent [--dry] <utt>`| `--dry` prints a snapshot · without it, runs the full coder loop: planner decomposes, you `y/n/q` the plan card, then per-step the coder role generates a diff that flows through `!apply`'s confirm/run gates. |
+| `!agent [--dry] <utt>`| `--dry` prints a snapshot · without it, runs the full coder loop: planner decomposes, you `y/n/q` the plan card, per-step the coder role generates a diff via `!apply`, then the configured test command runs (with retry-on-fail) and the reviewer leaves advisory notes. |
+| `!skip <n> [n...]`    | While a plan is awaiting confirm, mark steps as skipped. They render `[skipped]` and the loop walks past them. |
+| `!unskip <n> [n... \| all]` | Reverse `!skip`. `all` clears every skip.        |
