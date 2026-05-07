@@ -1,9 +1,11 @@
 # Repository indexing (`!index` / `!search`)
 
 kludge ships a small RAG index over the active repo so the coding-agent
-layer can pull in relevant code as context. v1 stores embeddings in
-sled and uses brute-force cosine search; v2 will swap to embedded HNSW
-(`instant-distance`) under the same API.
+layer can pull in relevant code as context. Embeddings persist in a
+sled tree; lookups go through an embedded HNSW index
+(`instant-distance`), with brute-force cosine as a fallback when the
+HNSW blob is missing or its embedding dimension doesn't match the
+current model.
 
 ## Quick start
 
@@ -73,6 +75,7 @@ indexing prose.
 | ------------------------------------ | ----------------------------------------------------- |
 | `~/.kludge/db/coder/index/chunks/`   | One JSON record per chunk (path, lines, content, embedding). |
 | `~/.kludge/db/coder/index/meta/`     | Per-file mtime + chunk-ID list for incremental re-embed. |
+| `~/.kludge/db/coder/index/hnsw/`     | Bincoded HNSW blob built by `instant-distance`. Rebuilt at the end of every `!index` run when chunks change. |
 
 Trees inside the same sled DB used by the rest of kludge. Override the
 DB path with `KLUDGE_DB_PATH=…`.
@@ -91,14 +94,19 @@ ollama pull mxbai-embed-large    # 335M, better recall, slower
 If you change models, run `!index --reset` so dimensions match (cosine
 across mismatched dims is meaningless).
 
-## Performance notes (v1)
+## Performance notes
 
 - `!index` issues one HTTP call to ollama per chunk, sequentially. On a
   ~500-file Rust repo expect 1–3 minutes for a full re-embed and
   near-instant runs after that (mtime-driven).
-- `!search` is brute-force cosine across every stored chunk. Linear in
-  chunk count; fine through ~50 k chunks. Beyond that, Phase A.5
-  swaps in `instant-distance` HNSW (sub-linear) under the same API.
+- After embedding, `!index` rebuilds the HNSW from the current chunk
+  set and writes it as a single blob. For tens of thousands of chunks
+  this is fast; we'll incrementalise later if it bites.
+- `!search` queries via HNSW (sub-linear) and falls back to brute-force
+  cosine when the blob is missing or its dimension mismatches the
+  query (e.g. you ran `ollama pull <different-embed-model>` without
+  `!index --reset`). Run `!index --reset` after model swaps to keep
+  things tidy.
 
 ## What this enables
 

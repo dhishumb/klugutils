@@ -76,13 +76,21 @@ snapshots / multi-repo querying, a Qdrant adapter behind the same
 - Chat commands: `!index [path] [--reset]`, `!search <query>`.
 - See [`guides/indexing.md`](guides/indexing.md).
 
-### Phase A.5 — `instant-distance` migration
-- Add `instant-distance` dep.
-- Persist a serialised HNSW index alongside the sled chunk records.
-- `Index::search` swaps brute-force cosine for HNSW lookup, with
-  fallback to brute force when the persisted HNSW is missing or the
-  embedding dim has changed.
-- API unchanged, no caller churn.
+### Phase A.5 — `instant-distance` migration  · DONE
+- `instant-distance = { version = "0.6", features = ["with-serde"] }`
+  + `bincode = "1"`.
+- New sled tree `coder/index/hnsw` holds a single bincoded `HnswMap`
+  blob (versioned with a one-byte format tag).
+- `Index::index_repo` rebuilds + persists the HNSW from the current
+  chunk set whenever any chunks were added or removed.
+- `Index::search` tries HNSW first and falls back to the original
+  brute-force cosine when the blob is missing, the format tag doesn't
+  match, or the persisted embedding dimension differs from the current
+  query (covers `ollama pull` model swaps without `!index --reset`).
+- HnswMap cached on the `Index` struct under a `Mutex` so subsequent
+  searches reuse it.
+- Public API (`open` / `index_repo` / `search` / `clear` / `chunk_count`)
+  unchanged — chat code untouched.
 
 ### Phase B — Rules layer
 - `src/rules.rs` loads `~/.kludge/rules.toml` (user) + `<repo>/.kludge/rules.toml` (project), merges with project winning on

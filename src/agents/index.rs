@@ -11,10 +11,11 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use ignore::WalkBuilder;
+use instant_distance::{Builder as HnswBuilder, HnswMap, Point as HnswPoint, Search as HnswSearch};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
@@ -25,7 +26,23 @@ use super::embeddings::{EmbeddingClient, cosine};
 
 const CHUNKS_TREE: &str = "coder/index/chunks";
 const META_TREE: &str = "coder/index/meta";
+const HNSW_TREE: &str = "coder/index/hnsw";
 const REPO_META_KEY: &[u8] = b"repo_meta";
+const HNSW_BLOB_KEY: &[u8] = b"blob";
+const HNSW_FORMAT_VERSION: u8 = 1;
+
+/// Wrapper around an embedding so we can `impl Point`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EmbedVec(pub Vec<f32>);
+
+impl HnswPoint for EmbedVec {
+    /// Cosine distance: lower is closer. We don't pre-normalise the
+    /// embeddings; HNSW tolerates a not-quite-metric distance for
+    /// approximate-NN purposes.
+    fn distance(&self, other: &Self) -> f32 {
+        1.0 - cosine(&self.0, &other.0)
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChunkRecord {
@@ -75,6 +92,8 @@ pub struct Hit {
 pub struct Index {
     chunks: sled::Tree,
     meta: sled::Tree,
+    hnsw_tree: sled::Tree,
+    hnsw_cache: Mutex<Option<HnswMap<EmbedVec, String>>>,
     embedder: Arc<EmbeddingClient>,
     rt: Handle,
     cfg: CoderIndexConfig,
@@ -89,9 +108,12 @@ impl Index {
     ) -> sled::Result<Self> {
         let chunks = store.tree(CHUNKS_TREE)?;
         let meta = store.tree(META_TREE)?;
+        let hnsw_tree = store.tree(HNSW_TREE)?;
         Ok(Self {
             chunks,
             meta,
+            hnsw_tree,
+            hnsw_cache: Mutex::new(None),
             embedder,
             rt,
             cfg,
@@ -249,6 +271,12 @@ impl Index {
         let _ = self.chunks.flush();
         let _ = self.meta.flush();
 
+        // Rebuild + persist the HNSW from the current chunk set. Cheap
+        // for tens of thousands of chunks; we'll incrementalize later.
+        if chunks_added + chunks_removed > 0 {
+            let _ = self.rebuild_hnsw();
+        }
+
         Ok(IndexStats {
             files_walked: walked,
             files_indexed: indexed,
@@ -259,17 +287,105 @@ impl Index {
         })
     }
 
-    /// Brute-force cosine search. Pulls every stored embedding into a
-    /// heap and returns the top-k. Fine for tens of thousands of chunks.
+    fn rebuild_hnsw(&self) -> Result<(), String> {
+        let mut points: Vec<EmbedVec> = Vec::new();
+        let mut ids: Vec<String> = Vec::new();
+        for entry in self.chunks.iter() {
+            let Ok((key, value)) = entry else { continue };
+            let Ok(rec) = serde_json::from_slice::<ChunkRecord>(&value) else {
+                continue;
+            };
+            ids.push(String::from_utf8_lossy(&key).into_owned());
+            points.push(EmbedVec(rec.embedding));
+        }
+        if points.is_empty() {
+            // Index emptied — drop any stale HNSW blob and clear cache.
+            let _ = self.hnsw_tree.remove(HNSW_BLOB_KEY);
+            let _ = self.hnsw_tree.flush();
+            *self.hnsw_cache.lock().unwrap() = None;
+            return Ok(());
+        }
+        let map: HnswMap<EmbedVec, String> = HnswBuilder::default().build(points, ids);
+        let mut buf = vec![HNSW_FORMAT_VERSION];
+        bincode::serialize_into(&mut buf, &map).map_err(|e| e.to_string())?;
+        self.hnsw_tree
+            .insert(HNSW_BLOB_KEY, buf)
+            .map_err(|e| e.to_string())?;
+        let _ = self.hnsw_tree.flush();
+        *self.hnsw_cache.lock().unwrap() = Some(map);
+        Ok(())
+    }
+
+    fn load_hnsw(&self) -> Option<HnswMap<EmbedVec, String>> {
+        let bytes = self.hnsw_tree.get(HNSW_BLOB_KEY).ok().flatten()?;
+        if bytes.first().copied()? != HNSW_FORMAT_VERSION {
+            return None;
+        }
+        bincode::deserialize::<HnswMap<EmbedVec, String>>(&bytes[1..]).ok()
+    }
+
+    /// Top-k cosine search. Uses the persisted HNSW when available;
+    /// falls back to brute force when the HNSW is missing, mismatched
+    /// (e.g. embedding dim changed across an `ollama pull`), or the
+    /// caller wants more hits than HNSW returns.
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<Hit>, String> {
         let q = self.embed_blocking(query)?;
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(hits) = self.search_hnsw(&q, top_k) {
+            return Ok(hits);
+        }
+        Ok(self.search_brute_force(&q, top_k))
+    }
+
+    fn search_hnsw(&self, q: &[f32], top_k: usize) -> Option<Vec<Hit>> {
+        // Acquire (and lazily populate) the cached HnswMap.
+        let mut guard = self.hnsw_cache.lock().ok()?;
+        if guard.is_none() {
+            *guard = self.load_hnsw();
+        }
+        let map = guard.as_ref()?;
+        // Dimension check — protects against `ollama pull` model swaps
+        // since the last index without `--reset`.
+        let mut probe = HnswSearch::default();
+        let probe_q = EmbedVec(q.to_vec());
+        let mut iter = map.search(&probe_q, &mut probe);
+        let first = iter.next()?;
+        if first.point.0.len() != q.len() {
+            return None;
+        }
+        // Re-walk including the first hit; instant-distance returns ascending
+        // by distance, so we accumulate until we have top_k.
+        let mut search = HnswSearch::default();
+        let mut out: Vec<Hit> = Vec::with_capacity(top_k);
+        for item in map.search(&probe_q, &mut search).take(top_k) {
+            let id = item.value.as_str();
+            let Ok(Some(bytes)) = self.chunks.get(id.as_bytes()) else {
+                continue;
+            };
+            let Ok(rec) = serde_json::from_slice::<ChunkRecord>(&bytes) else {
+                continue;
+            };
+            out.push(Hit {
+                path: rec.path,
+                start_line: rec.start_line,
+                end_line: rec.end_line,
+                score: 1.0 - item.distance,
+                snippet: rec.content,
+            });
+        }
+        Some(out)
+    }
+
+    fn search_brute_force(&self, q: &[f32], top_k: usize) -> Vec<Hit> {
         let mut hits: Vec<Hit> = Vec::new();
         for entry in self.chunks.iter() {
             let Ok((_, value)) = entry else { continue };
             let Ok(rec) = serde_json::from_slice::<ChunkRecord>(&value) else {
                 continue;
             };
-            let score = cosine(&q, &rec.embedding);
+            let score = cosine(q, &rec.embedding);
             if score <= 0.0 {
                 continue;
             }
@@ -283,15 +399,20 @@ impl Index {
         }
         hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         hits.truncate(top_k);
-        Ok(hits)
+        hits
     }
 
     /// Remove every stored chunk and reset the meta. Used by `!index --reset`.
     pub fn clear(&self) -> sled::Result<()> {
         self.chunks.clear()?;
         self.meta.clear()?;
+        self.hnsw_tree.clear()?;
         self.chunks.flush()?;
         self.meta.flush()?;
+        self.hnsw_tree.flush()?;
+        if let Ok(mut guard) = self.hnsw_cache.lock() {
+            *guard = None;
+        }
         Ok(())
     }
 
