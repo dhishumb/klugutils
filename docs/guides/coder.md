@@ -1,11 +1,8 @@
 # Coding-agent loop (`!agent`)
 
-Status: **partial**. Phase A (RAG indexing) is live; phases B–E are
-queued. See [`docs/CODER.md`](../CODER.md) for the full plan and where
-each piece lives.
-
-This guide describes the **target experience**. Sections marked
-*(coming)* will fill in as the corresponding phase lands.
+Status: **live**. Phases A–E + v2 polish are shipping. The LanceDB
+swap is the only major deferred item; see
+[`docs/CODER.md`](../CODER.md) for the full status table.
 
 ## What it does
 
@@ -13,18 +10,18 @@ Given a free-form utterance ("rename `Foo` to `Bar` everywhere",
 "add a `!todos` chat command that lists every TODO comment in
 `src/`"), kludge:
 
-1. Retrieves relevant code from the local index (Phase A — DONE).
+1. Retrieves relevant code from the local index.
 2. Asks the **planner** agent to break the request into ordered, small
-   steps. *(Phase D)*
+   steps; you confirm or trim with `!skip`.
 3. For each step, retrieves a focused set of context, asks the
    **coder** agent to produce a diff, applies it via the existing
    `!apply` flow, then runs your project's test/check command.
 4. On test failure: feeds the failure back to the coder and retries
    the step (up to `coder.iteration.max_retries_per_step`).
 5. On success: runs the **reviewer** agent + the native lint over the
-   diff. Their findings are advisory annotations — you re-prompt if
-   you want them addressed.
-6. The loop ends when every step in the decomposed plan has run.
+   touched files. Findings are advisory — you re-prompt if you want
+   them addressed.
+6. The loop ends when every non-skipped step has run.
 
 You retain control: every diff prompts before applying (unless you
 pass `--yolo`); `q`/`Esc` aborts mid-run; `!cancel` interrupts the
@@ -74,7 +71,7 @@ fail_open            = true
 
 See [`config.md`](config.md) for the full schema.
 
-## The rules layer *(coming, Phase B)*
+## The rules layer
 
 `~/.kludge/rules.toml` (your defaults across every project) and
 `<repo>/.kludge/rules.toml` (project-specific, checked in). Project
@@ -86,10 +83,10 @@ overrides user. Two flavours:
   existing helpers in `src/agents/`").
 - **Machine-checkable lints** — regex-based deny / require rules fired
   by the native kludge lint as advisory annotations on the generated
-  diff.
+  diff and on `!lint <path>`.
 
-See [`rules.md`](rules.md) (stub) and [`docs/CODER.md`](../CODER.md)
-for the schema.
+See [`rules.md`](rules.md) for the full schema and
+[`docs/CODER.md`](../CODER.md) for where it slots into the loop.
 
 ## End-to-end loop
 

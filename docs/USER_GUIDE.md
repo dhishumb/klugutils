@@ -14,6 +14,21 @@ cargo run --release
 
 The app launches into the **Files** tab with a chat pane along the bottom.
 
+If you're new and want to try the coding-agent loop:
+
+```sh
+ollama serve &
+ollama pull nomic-embed-text       # embedding model for the index
+# uncomment a real ACP agent in ~/.kludge/config.toml (claude / aider / …)
+cargo run
+# in chat (press i):
+!reload
+!index            # walks the repo, embeds, persists
+!agent <what you want kludge to do>
+```
+
+See [`guides/coder.md`](guides/coder.md) for the full walkthrough.
+
 First five keys to learn:
 
 | Key   | Does                                                 |
@@ -34,9 +49,9 @@ including any shortcuts a focused widget pulls in.
 | [Files tab](guides/files.md)                | Three-pane explorer, marks, previews, editor    |
 | [HTTP tab](guides/http.md)                  | Bruno-style HTTP client with sled persistence   |
 | [Chat & agents](guides/chat.md)             | Configure agents, route, broadcast, !apply      |
-| [Coding-agent loop](guides/coder.md)        | `!agent` decompose → generate → apply → test → review (in progress) |
+| [Coding-agent loop](guides/coder.md)        | `!agent` decompose → generate → apply → test → review |
 | [Repo indexing](guides/indexing.md)         | `!index` / `!search` over the local repo        |
-| [Rules](guides/rules.md)                    | Project + user `rules.toml` schema (Phase B)    |
+| [Rules](guides/rules.md)                    | Project + user `rules.toml` schema              |
 | [Inline terminal](guides/terminal.md)       | Embedded pty in the chat slot                    |
 | [Config file](guides/config.md)             | Every key in `~/.kludge/config.toml`             |
 | [Keybinding cheatsheet](guides/keybindings.md) | All bindings on one page                       |

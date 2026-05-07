@@ -1,10 +1,9 @@
 # Rules layer (`~/.kludge/rules.toml` + `<repo>/.kludge/rules.toml`)
 
-Status: **live (Phase B done)**. Loader + native lint shipped. The
-system-prompt integration with the coder loop ties in with Phase D/E.
-
-This guide describes the rule schema and the chat commands that work
-today.
+Status: **live**. Loader, native lint, and integration with the
+coder loop (system-prompt injection on every planner / coder /
+reviewer dispatch) all ship today. This guide is the schema reference
+and the chat-command rundown.
 
 ## Where they live
 
@@ -158,8 +157,7 @@ Tests drive the loop; everything else informs the user. See
 
 ## Examples for kludge itself
 
-Here's what `kludge/.kludge/rules.toml` might look like once we land
-Phase B:
+Here's a `.kludge/rules.toml` you could drop into the kludge repo:
 
 ```toml
 [code.style]

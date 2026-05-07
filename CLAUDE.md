@@ -29,21 +29,26 @@ one consistent interface:
 
 | Concern              | Crate                       | Notes                                  |
 | -------------------- | --------------------------- | -------------------------------------- |
-| TUI framework        | `ratatui` 0.30              | Already in `Cargo.toml`                |
-| Terminal backend     | `crossterm` 0.29            | Already in `Cargo.toml`                |
-| Error reporting      | `color-eyre` 0.6            | Already in `Cargo.toml`                |
-| Embedded KV store    | `sled` (planned)            | HTTP client persistence                |
-| HTTP                 | `reqwest` (planned)         | For the HTTP client tab                |
-| Async runtime        | `tokio` (planned)           | Required by `reqwest`                  |
-| Serialization        | `serde` + `serde_json`      | Request/response models, sled values   |
-| Multi-line input     | `tui-textarea` (planned)    | Chat bar + request body editor         |
-| Syntax highlighting  | `syntect` 5                 | Files-tab text preview                 |
-| Inline images        | `ratatui-image` 10 + `image`| Files-tab image preview (chafa off)    |
-| SVG rasterization    | `resvg` 0.47                | Files-tab SVG preview                  |
-| Modal text editor    | `edtui` 0.11                | Files-tab in-place file editor (vim)   |
-| Async runtime        | `tokio` 1                   | Background runtime for LSP clients     |
-| LSP client           | `async-lsp` 0.2 + `lsp-types` 0.95 | Editor LSP integration          |
-| Tower / compat       | `tower` 0.5 + `tokio-util` (compat) | async-lsp service stack + tokio↔futures bridge |
+| TUI framework        | `ratatui` 0.30              |                                         |
+| Terminal backend     | `crossterm` 0.29            |                                         |
+| Error reporting      | `color-eyre` 0.6            |                                         |
+| Embedded KV store    | `sled` 0.34                 | HTTP collections / envs / chat transcripts / coder index |
+| HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama embedding calls |
+| Async runtime        | `tokio` 1                   | Worker thread for HTTP / LSP / pty / coder loop |
+| Serialization        | `serde` + `serde_json`      | Request/response models, sled values    |
+| TOML config          | `toml` 0.8                  | `~/.kludge/config.toml`, `rules.toml`   |
+| Multi-line input     | `tui-textarea` (planned)    | Chat bar + request body editor          |
+| Syntax highlighting  | `syntect` 5                 | Files-tab text preview                  |
+| Inline images        | `ratatui-image` 10 + `image`| Files-tab image preview (chafa off)     |
+| SVG rasterization    | `resvg` 0.47                | Files-tab SVG preview                   |
+| Modal text editor    | `edtui` 0.11                | Files-tab in-place file editor (vim)    |
+| LSP client           | `async-lsp` 0.2 + `lsp-types` 0.95 + `tower` 0.5 + `tokio-util` | Editor LSP integration + tokio↔futures bridge |
+| Inline pty terminal  | `portable-pty` 0.9 + `vt100` 0.16 + `tui-term` 0.3 | Backtick-toggle terminal in chat slot |
+| Diff rendering       | `similar` 2                 | `!apply` step previews                  |
+| Clipboard            | `arboard` 3                 | Files-tab `Y` copy-path                  |
+| Repo walker          | `ignore` 0.4                | gitignore-aware walk for `!index`       |
+| Embedded vector index| `instant-distance` 0.6 (HNSW) + `sha2` | Coder layer RAG; `bincode` 1 for the persisted blob |
+| Lint-rule engine     | `regex` 1 + `globset` 0.4   | `[[lints]]` deny / require regexes      |
 
 Add dependencies only when a tab actually needs them — keep the binary lean.
 

@@ -1,6 +1,26 @@
 # kludge — coding agent layer
 
-Status: phase A landed. Phases B–F are designed and queued.
+Status: phases A through E (with v2 polish) are shipping. Only the
+LanceDB swap and a handful of nice-to-haves remain.
+
+## Status at a glance
+
+| Slice                                  | Status   | Surface area                                      |
+| -------------------------------------- | -------- | -------------------------------------------------- |
+| Phase A — RAG indexing                 | ✅ done | `!index` / `!search`, sled `coder/index/*` trees   |
+| Phase A.5 — `instant-distance` HNSW    | ✅ done | sub-linear search; brute-force fallback            |
+| Phase B — Rules layer                  | ✅ done | `rules.toml` (user + project), `!rules`, `!lint`   |
+| Phase C — Coder scaffolding            | ✅ done | `Coder { roles, test cmd resolution }`             |
+| Phase D — Decomposer                   | ✅ done | `!agent <utt>` → planner → plan card → confirm     |
+| Phase E v1 — Iteration loop            | ✅ done | per-step coder + `ApplyState` + native lint        |
+| Phase E v2 polish                      | ✅ done | auto test cmd + retry, reviewer pass, `!skip`      |
+| Phase F — Documentation                | ✅ done | this doc + `guides/coder.md` / `indexing.md` / `rules.md` |
+| LanceDB swap                           | ⏳ deferred | upstream `lance` won't compile under recent rustc |
+| Per-role token-cost footer             | ⏳ deferred | data already collected in `usage_by_agent`     |
+| AST-based lints                        | ⏳ deferred | regex lints are enough for v1                  |
+| Inline diff card during apply          | ⏳ deferred | full-file replacement today                    |
+| Concurrent step execution              | ⏳ deferred | sequential only                                |
+| Auto-watch + reindex on save           | ⏳ deferred | manual `!index` for now                        |
 
 A real coding-agent loop on top of the chat infrastructure
 (see [`docs/AGENTS.md`](AGENTS.md)). The orchestration, retrieval,
@@ -210,18 +230,23 @@ snapshots / multi-repo querying, a Qdrant adapter behind the same
   cleanly; live diff card during apply (today we render full file
   content); cost surfacing per role; AST-based lints.
 
-### Phase F — Documentation
-- `docs/guides/coder.md`     — end-user walkthrough (this is mostly a
-  stub today; fills in as B–E land).
-- `docs/guides/rules.md`     — schema reference, examples, native-lint
-  syntax, severity levels.
-- `docs/guides/indexing.md`  — `!index`/`!search` walkthrough (live
-  now that Phase A is done).
-- Updates to [`docs/USER_GUIDE.md`](USER_GUIDE.md) and
-  [`docs/AGENTS.md`](AGENTS.md) to cross-link.
-- `docs/guides/keybindings.md` adds the new commands.
-- `CLAUDE.md` appends a pointer to the coder layer for future
-  contributors.
+### Phase F — Documentation  · DONE
+- [`docs/guides/coder.md`](guides/coder.md) — end-user walkthrough
+  with a full example transcript (decompose → confirm → per-step
+  generate / apply → test (with retry) → reviewer → advance →
+  native lint).
+- [`docs/guides/rules.md`](guides/rules.md) — schema reference,
+  free-form rule sections + machine-checkable lints, severity
+  levels, kludge-flavoured example.
+- [`docs/guides/indexing.md`](guides/indexing.md) —
+  `!index` / `!search` reference, what's walked, tuning, on-disk
+  paths, embedding-model setup, perf notes.
+- [`docs/USER_GUIDE.md`](USER_GUIDE.md) /
+  [`docs/AGENTS.md`](AGENTS.md) /
+  [`docs/guides/keybindings.md`](guides/keybindings.md) /
+  [`docs/guides/chat.md`](guides/chat.md) all cross-link the coder
+  layer and list its commands.
+- [`CLAUDE.md`](../CLAUDE.md) gets a pointer for future contributors.
 
 ## Reuse explicitly
 

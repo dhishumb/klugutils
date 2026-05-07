@@ -130,11 +130,10 @@ then to `[router] fallback`, then the first agent in the list.
 
 ## `[coder]`
 
-Coding-agent layer settings (RAG indexing, rules, planner / coder /
-reviewer roles, test runner, iteration limits). Phase A is wired
-today; phases B–F land progressively. See
-[`docs/CODER.md`](../CODER.md) and the
-[coder guide](coder.md).
+Coding-agent layer settings (RAG indexing, planner / coder / reviewer
+roles, test runner, iteration limits). All wired today. See
+[`docs/CODER.md`](../CODER.md) for the design and the
+[coder guide](coder.md) for usage.
 
 | Key            | Type   | Default | Effect                                                |
 | -------------- | ------ | ------- | ----------------------------------------------------- |

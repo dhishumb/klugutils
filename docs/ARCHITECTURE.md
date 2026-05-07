@@ -82,30 +82,47 @@ expanded / `Length(1)` when collapsed, tab area = `Fill(1)`.
 ```mermaid
 flowchart TB
     main[main.rs<br/>terminal setup + run loop]
-    app[app.rs<br/>App shell: tabs + chat + focus]
+    app[app.rs<br/>App shell: tabs + chat + terminal + focus]
+    runtime[runtime.rs<br/>tokio multi-thread runtime]
+    config[config.rs<br/>~/.kludge/config.toml]
+    rules[rules.rs<br/>~/.kludge/rules.toml + project]
+    store[store.rs<br/>shared sled::Db at ~/.kludge/db]
+    term[term.rs<br/>portable-pty + vt100 + tui-term]
 
     subgraph tabs[src/tabs/]
-        files[files/<br/>file explorer]
-        http[http/<br/>HTTP client]
-        future[…future tabs]
+        files[files.rs<br/>file explorer + LSP editor]
+        http[http.rs<br/>HTTP client]
     end
 
-    subgraph chat[src/chat/]
-        chatui[ui.rs<br/>input + transcript widget]
-        agent[agent.rs<br/>LLM/command dispatch]
-        cmd[command.rs<br/>typed ChatCommand enum]
+    subgraph chat[src/chat.rs]
+        chatpane[ChatPane<br/>transcript + scroll<br/>!apply state machine<br/>!agent CoderRun]
     end
 
-    subgraph store[src/store/]
-        db[db.rs<br/>shared sled::Db]
+    subgraph agents[src/agents/]
+        manager[mod.rs<br/>AgentManager<br/>UserMsg / AgentEvent]
+        acp[acp.rs<br/>JSON-RPC over stdio]
+        echo[echo.rs<br/>in-process stub]
+        embeddings[embeddings.rs<br/>EmbeddingClient + router]
+        index[index.rs<br/>HNSW + sled chunks]
+        plan[plan.rs<br/>Plan / PlanStep / extract_plan]
+        router[router.rs<br/>rules + role tiebreak]
+        coder[coder/<br/>Coder + decomposer + prompts]
     end
 
     main --> app
+    main --> runtime
+    main --> store
+    main --> config
     app --> tabs
     app --> chat
+    app --> term
+    chat --> agents
+    chat --> rules
+    chat --> store
+    chat --> runtime
     tabs --> store
-    chat -- ChatCommand --> tabs
-    tabs -- ChatReply --> chat
+    tabs --> runtime
+    agents --> runtime
 ```
 
 ## Data flow: a key press
@@ -139,17 +156,31 @@ short `crossterm::event::poll` timeout so a quiet UI still advances).
 
 ## Persistence
 
-| Tab           | Tree namespace          | Notes                               |
-| ------------- | ----------------------- | ----------------------------------- |
-| File explorer | (none today)            | May add `files/bookmarks` later     |
-| HTTP client   | `http/collections`      | Bruno-style folders + requests      |
-|               | `http/history`          | Time-ordered request log            |
-|               | `http/envs`             | Named variable sets                 |
-| Chat          | `chat/transcripts`      | Optional persisted history          |
+All trees live in a single sled DB at `~/.kludge/db/` (override with
+`KLUDGE_DB_PATH`).
 
-DB path: `$XDG_DATA_HOME/kludge/db` (or `~/Library/Application Support/kludge/db`
-on macOS), overridable via `KLUDGE_DB_PATH`. See `.claude/agents/sled-db-expert.md`
-for schema rules.
+| Subsystem     | Tree namespace            | Notes                                              |
+| ------------- | ------------------------- | -------------------------------------------------- |
+| Files tab     | (none today)              | May add `files/bookmarks` later                    |
+| HTTP client   | `http/collections`        | One blob per Bruno-style collection (folders + requests) |
+|               | `http/envs`               | Named variable sets                                |
+|               | `http/meta`               | `active_env` pointer                               |
+| Chat          | `chat/transcripts`        | `!save <name>` snapshots                           |
+| Coder index   | `coder/index/chunks`      | One JSON blob per chunk (path + content + embedding) |
+|               | `coder/index/meta`        | Per-file mtime + chunk-id list (incremental re-embed) |
+|               | `coder/index/hnsw`        | Single bincoded `instant-distance` HnswMap blob   |
+
+The HTTP `http/history` tree is reserved for a time-ordered request
+log but isn't populated yet. See `.claude/agents/sled-db-expert.md` for
+schema rules.
+
+Config files live next to the DB:
+
+| Path                                  | Purpose                            |
+| ------------------------------------- | ---------------------------------- |
+| `~/.kludge/config.toml`               | App config (chat / router / agents) |
+| `~/.kludge/rules.toml`                | User rules (system prompt + lints)  |
+| `<repo>/.kludge/rules.toml`           | Project rules (override user)      |
 
 ## Threading model
 
