@@ -1,0 +1,259 @@
+# kludge — coding agent layer
+
+Status: phase A landed. Phases B–F are designed and queued.
+
+A real coding-agent loop on top of the chat infrastructure
+(see [`docs/AGENTS.md`](AGENTS.md)). The orchestration, retrieval,
+rules enforcement, and review live in kludge; code generation stays
+delegated to the configured ACP agents (claude / aider / opencode /
+copilot / ollama).
+
+## What this layer adds
+
+```
+                       ┌─────────────────┐
+   user utterance ────▶│   Decomposer    │  planner role
+                       │  (uses RAG)     │     ↓
+                       └────────┬────────┘   CoderPlan
+                                ▼
+                       ┌─────────────────┐
+                       │   StepLoop      │  for each step:
+                       │                 │   - retrieve focused context
+                       │                 │   - coder role → diff
+                       │                 │   - !apply (existing)
+                       │                 │   - run test_command
+                       │                 │   - native lint advisory
+                       │                 │   - reviewer role advisory
+                       └────────┬────────┘
+                                ▼
+                       ┌─────────────────┐
+                       │   Final report  │  steps run · tests pass · annotations
+                       └─────────────────┘
+```
+
+One chat command (`!agent <utterance>`) drives the whole loop.
+Code generation stays delegated; everything else is kludge's job.
+
+## Decisions
+
+| Area              | Choice                                                         |
+| ----------------- | -------------------------------------------------------------- |
+| Vector store (v1) | **`instant-distance`** — pure-Rust embedded HNSW. Zero daemon. |
+| Vector store (v2) | LanceDB once `lance` builds cleanly under recent rustc again. The `Index` API is opaque to callers so the swap is internal. |
+| Rules location    | **Both** `~/.kludge/rules.toml` (user defaults) + `<repo>/.kludge/rules.toml` (per-project, checked in). Project wins on conflict. |
+| Agent roles       | **Per-role agent** (`coder.roles.{planner, coder, reviewer}`); each falls back to chat default if unset. |
+| Enforcement       | **System prompt + native kludge lint + run tests/checks + reviewer pass.** Tests drive the iteration loop; reviewer + native lint are advisory annotations. The loop stops only when the task finishes; the user re-prompts based on observation. |
+
+### Why not LanceDB right now
+
+LanceDB depends on the `lance` crate, which currently fails to compile
+under recent rustc with a "queries overflow the depth limit" error
+inside its own deeply async index module. We tried it; the workaround
+(adding `#![recursion_limit = "512"]`) doesn't help because the
+attribute applies to your crate, not the dep. Once that's fixed
+upstream we'll revisit — `Index::open / index_repo / search` is the
+only surface the rest of the code touches, so the swap is contained.
+
+### Why not Qdrant
+
+Qdrant is great, but it's a separate server process. For a personal
+coding agent on one repo at a time, the operational footprint isn't
+worth the feature gain. Embedded HNSW indexes the active repo in
+seconds and lives next to the sled DB. If we ever want filtering /
+snapshots / multi-repo querying, a Qdrant adapter behind the same
+`Index` trait is one file.
+
+## Phases
+
+### Phase A — RAG indexing  · DONE
+- `src/agents/index.rs` walks the repo (gitignore-aware via the
+  `ignore` crate), chunks text files into overlapping windows, embeds
+  each chunk via the shared `EmbeddingClient`, persists in two sled
+  trees (`coder/index/chunks`, `coder/index/meta`).
+- Search is brute-force cosine for v1. Plenty for low-tens-of-thousands
+  of chunks. Will swap to `instant-distance` HNSW in Phase A.5 (below)
+  before Phase D ships.
+- Chat commands: `!index [path] [--reset]`, `!search <query>`.
+- See [`guides/indexing.md`](guides/indexing.md).
+
+### Phase A.5 — `instant-distance` migration
+- Add `instant-distance` dep.
+- Persist a serialised HNSW index alongside the sled chunk records.
+- `Index::search` swaps brute-force cosine for HNSW lookup, with
+  fallback to brute force when the persisted HNSW is missing or the
+  embedding dim has changed.
+- API unchanged, no caller churn.
+
+### Phase B — Rules layer
+- `src/rules.rs` loads `~/.kludge/rules.toml` (user) + `<repo>/.kludge/rules.toml` (project), merges with project winning on
+  conflicts, dedups list entries, appends project lints over user lints.
+- Two surfaces:
+  - `Rules::system_prompt()` — flatten free-form text rules into a
+    block that prepends to every coder/planner/reviewer prompt.
+  - `Rules::run_native_lint(diff)` — apply regex-based deny / require
+    rules against changed files; return advisory findings.
+- Chat commands: `!rules` (list active), `!rules reload`. Lives also in
+  `!reload`.
+- See [`guides/rules.md`](guides/rules.md) (stub until landed).
+
+### Phase C — Coder scaffolding & config
+- `src/agents/coder/mod.rs` with `Coder { rules, index, agents,
+  config }`.
+- `[coder]` config block (already in place from Phase A).
+- `coder.test.command` auto-detection from project markers
+  (`Cargo.toml` → `["cargo","check"]`, `package.json` → `["npm","test"]`,
+  `pyproject.toml` → `["pytest"]`, `go.mod` → `["go","test","./..."]`).
+- New chat command `!agent <utterance>` (no-op until Phase D wires the
+  decomposer).
+
+### Phase D — Decomposer
+- `src/agents/coder/decomposer.rs`. Pseudocode:
+  ```
+  context = index.search(utterance, top_k)
+  prompt  = rules.system_prompt() + decomposer_template(utterance, context)
+  reply   = agents.prompt(roles.planner, prompt)
+  plan    = parse CoderPlan (extends extract_plan)
+  ```
+- `CoderPlan` reuses existing `Plan` JSON shape, extended with
+  `target_files` and `intent` per step.
+- Renders as a multi-step preview card; user confirms with the same
+  `y/n/a/q` flow used by `!apply`. `n` on a step removes it from the
+  run.
+
+### Phase E — Iteration loop
+- `src/agents/coder/loop.rs`, `step.rs`, `reviewer.rs`.
+- Per-step pipeline:
+  ```
+  step_ctx        = index.search(step.intent + step.target_files, step_top_k)
+  sys             = rules.system_prompt()
+  diff_plan       = agents.prompt(roles.coder, build_prompt(step, step_ctx))
+                            .extract_plan()
+  apply diff_plan via existing ApplyState (gates on !apply confirms)
+  outcome         = run coder.test.command
+  while !outcome.success && retries < max_retries_per_step:
+      diff_plan   = agents.prompt(roles.coder, retry_prompt(outcome.stderr))
+      apply
+      outcome     = run command
+  lint_findings   = rules.run_native_lint(diff)
+  reviewer_notes  = agents.prompt(roles.reviewer, review_prompt(diff, rules))
+  emit step report (test pass/fail, lint findings, reviewer notes)
+  ```
+- Loop visualisation: nested transcript blocks per step.
+- **Loop terminates only when all steps complete** (per the brief).
+  Reviewer + native-lint findings are advisory; the user re-prompts if
+  unhappy.
+- `!cancel` still works (sends `session/cancel` to the in-flight role).
+
+### Phase F — Documentation
+- `docs/guides/coder.md`     — end-user walkthrough (this is mostly a
+  stub today; fills in as B–E land).
+- `docs/guides/rules.md`     — schema reference, examples, native-lint
+  syntax, severity levels.
+- `docs/guides/indexing.md`  — `!index`/`!search` walkthrough (live
+  now that Phase A is done).
+- Updates to [`docs/USER_GUIDE.md`](USER_GUIDE.md) and
+  [`docs/AGENTS.md`](AGENTS.md) to cross-link.
+- `docs/guides/keybindings.md` adds the new commands.
+- `CLAUDE.md` appends a pointer to the coder layer for future
+  contributors.
+
+## Reuse explicitly
+
+| Existing                                            | Used by                                      |
+| --------------------------------------------------- | -------------------------------------------- |
+| `agents::embeddings::EmbeddingClient::embed`        | `index.rs` (same Ollama client / model)      |
+| `agents::plan::extract_plan` + `Plan`/`PlanStep`    | decomposer output, step output, `!apply`     |
+| `agents::AgentManager::prompt`                      | role-specific calls (planner/coder/reviewer) |
+| `chat::ApplyState` + `!apply` machinery             | per-step edit execution                      |
+| `tabs::Attachment::{Text, File, Json}`              | retrieved snippets attached to prompts       |
+| `tokio::process::Command` (`cmd_sh`/`!apply` runs)  | test command runner                          |
+| `config::Config::load_or_default`                   | extended for `[coder]` block (already done)  |
+
+## Data shapes
+
+### `Index` (v1: sled brute-force; v2: + `instant-distance`)
+
+```rust
+struct ChunkRecord {
+    repo_root: String,
+    path: String,
+    chunk_idx: u32,
+    start_line: u32,
+    end_line: u32,
+    content: String,
+    embedding: Vec<f32>,
+    indexed_at: i64,
+}
+```
+
+Sled trees:
+- `coder/index/chunks` — keyed by sha256(repo|path|chunk_idx) → JSON
+  `ChunkRecord`.
+- `coder/index/meta` — single `repo_meta` blob mapping `path →
+  (mtime, chunk_ids)` for incremental re-embed.
+
+### `<repo>/.kludge/rules.toml` (project) + `~/.kludge/rules.toml` (user)
+
+```toml
+# Free-form text rules — concatenated into the agent's system prompt.
+[code.style]
+rules = [
+  "Use Result<T, E> over panics. .unwrap() is fine in tests only.",
+  "Prefer iterators over manual loops where readable.",
+]
+
+[code.patterns]
+rules = ["Use existing helpers in src/agents/ before adding new ones."]
+
+[code.tests]
+rules = ["Every change to src/ adds or updates a test in the same module."]
+
+[agent_use]
+rules = [
+  "Use claude for design discussion / multi-file refactors.",
+  "Use aider for focused single-file edits.",
+]
+
+# Machine-checkable rules — fired by the native kludge lint as advisory
+# annotations on the generated diff.
+[[lints]]
+name      = "no-unwrap"
+deny      = '\.unwrap\('
+paths     = ["src/**/*.rs"]
+exclude   = ["**/tests/**", "**/*_test.rs"]
+severity  = "warn"
+message   = "Don't unwrap in production code; propagate the error."
+```
+
+### `CoderPlan` / `CoderStep` (extends existing `Plan`)
+
+```rust
+struct CoderPlan {
+    summary: String,
+    steps: Vec<CoderStep>,
+    confidence: f32,
+    author: String,
+}
+
+struct CoderStep {
+    description: String,
+    intent: StepIntent,        // Edit / Create / Run / Investigate
+    target_files: Vec<PathBuf>,
+    hints: Vec<String>,
+}
+```
+
+Each `CoderStep` produces a regular `Plan { steps: [PlanStep] }` from
+the coder agent, so `!apply` works as-is on each generated step.
+
+## Open follow-ups (out of scope today)
+
+- Persisted run history (`coder/runs` sled tree).
+- Resumable runs after restart.
+- Per-role token-cost surfacing in the chat footer.
+- AST-based lints (`syn` for Rust; tree-sitter for everything else).
+- Concurrent step execution where dependencies allow.
+- Multi-language test discovery beyond cargo / npm / pytest / go.
+- Recency boost in retrieval (recently edited files weighted higher).
+- Auto-watch + reindex on file change (currently manual via `!index`).
+- LanceDB swap once upstream is fixed.

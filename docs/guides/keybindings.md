@@ -165,6 +165,10 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `!load <name>`            | Append a saved transcript                             |
 | `!transcripts`            | List saved transcripts                                |
 | `!clear`                  | Clear the transcript view                             |
+| `!index [path] [--reset]` | Walk + embed the repo for !search / Coder layer       |
+| `!search <query>`         | Cosine top-k snippets                                 |
+| `!agent <utterance>`      | *(coming, Phase D)* Coding-agent loop                 |
+| `!rules` / `!rules reload`| *(coming, Phase B)* List / reload merged rules        |
 
 ### Browsing the transcript
 

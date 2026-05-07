@@ -49,11 +49,15 @@ Press `?` inside the app for a full keybind reference, or read
 | [`docs/guides/files.md`](docs/guides/files.md) | Files-tab walkthrough                       |
 | [`docs/guides/http.md`](docs/guides/http.md)   | HTTP-tab walkthrough                        |
 | [`docs/guides/chat.md`](docs/guides/chat.md)   | Chat pane + multi-agent setup               |
+| [`docs/guides/coder.md`](docs/guides/coder.md) | `!agent` coding-agent loop (in progress)    |
+| [`docs/guides/indexing.md`](docs/guides/indexing.md) | `!index` / `!search` repo RAG          |
+| [`docs/guides/rules.md`](docs/guides/rules.md) | `rules.toml` schema (Phase B)              |
 | [`docs/guides/terminal.md`](docs/guides/terminal.md) | Inline pty terminal                   |
 | [`docs/guides/config.md`](docs/guides/config.md)   | Every key in `~/.kludge/config.toml`     |
 | [`docs/guides/keybindings.md`](docs/guides/keybindings.md) | One-page keybinding cheatsheet   |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)     | Module diagram, data flow                |
-| [`docs/AGENTS.md`](docs/AGENTS.md)         | Multi-agent design + phased rollout            |
+| [`docs/AGENTS.md`](docs/AGENTS.md)         | Multi-agent chat design + phased rollout       |
+| [`docs/CODER.md`](docs/CODER.md)           | Coding-agent layer plan (built on AGENTS.md)   |
 
 ## Repo guide
 

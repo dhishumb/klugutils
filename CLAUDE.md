@@ -210,6 +210,20 @@ If `fzf` itself is missing the suspend just no-ops; the app keeps running.
 
 See `.claude/skills/add-tab/SKILL.md` for the step-by-step.
 
+## Coding-agent layer (`!agent`)
+
+A separate layer on top of the chat infrastructure: RAG over the local
+repo, decompose-then-iterate workflow, project + user rules, advisory
+review. Orchestration lives in kludge; code generation stays delegated
+to the configured ACP agents.
+
+- Plan: `docs/CODER.md`
+- User guides: `docs/guides/{coder,indexing,rules}.md`
+- Status: Phase A (RAG indexing) is shipping. Phases B–F queued.
+- Vector store: `instant-distance` (embedded HNSW) for v1; LanceDB
+  swap when the upstream `lance` crate builds clean again. The
+  `Index` API is opaque so the swap is internal.
+
 ## Working agreements for AI contributors
 
 - Prefer small, focused PRs that touch one tab at a time.

@@ -34,6 +34,9 @@ including any shortcuts a focused widget pulls in.
 | [Files tab](guides/files.md)                | Three-pane explorer, marks, previews, editor    |
 | [HTTP tab](guides/http.md)                  | Bruno-style HTTP client with sled persistence   |
 | [Chat & agents](guides/chat.md)             | Configure agents, route, broadcast, !apply      |
+| [Coding-agent loop](guides/coder.md)        | `!agent` decompose → generate → apply → test → review (in progress) |
+| [Repo indexing](guides/indexing.md)         | `!index` / `!search` over the local repo        |
+| [Rules](guides/rules.md)                    | Project + user `rules.toml` schema (Phase B)    |
 | [Inline terminal](guides/terminal.md)       | Embedded pty in the chat slot                    |
 | [Config file](guides/config.md)             | Every key in `~/.kludge/config.toml`             |
 | [Keybinding cheatsheet](guides/keybindings.md) | All bindings on one page                       |

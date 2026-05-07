@@ -252,3 +252,7 @@ streams. Transcripts are stored as JSON in sled.
 | `!load <name>`        | Append a saved transcript                             |
 | `!transcripts`        | List saved transcripts                                |
 | `!clear`              | Clear the transcript view (sessions stay live)        |
+| `!index [path] [--reset]` | Walk + embed the repo. See [indexing.md](indexing.md). |
+| `!search <query>`     | Cosine top-k snippets over the indexed repo           |
+| `!agent <utterance>`  | *(coming, Phase D)* Decompose → generate → apply → test → review |
+| `!rules` / `!rules reload` | *(coming, Phase B)* List / reload merged rules    |

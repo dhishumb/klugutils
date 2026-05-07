@@ -1,7 +1,9 @@
 # kludge — multi-agent chat plan
 
-Status: design doc. Phases 0 and 1 are implemented; everything below them is
-intent, not behavior.
+Status: design doc. Phases 0–8 are implemented; the chat infrastructure
+described here is shipping. The **coding-agent layer** built on top of
+this foundation lives in [`docs/CODER.md`](CODER.md) — see that for
+the `!agent` / `!index` / `!rules` design.
 
 ## Goal
 
@@ -378,3 +380,13 @@ These come online as the phases that need them land.
 - **Per-tab transcript persistence** — start global; revisit in phase 7.
 - **Auth / secrets** — agents handle their own auth. Kludge passes only what's
   in the env when spawning.
+
+## See also
+
+- [`docs/CODER.md`](CODER.md) — the coding-agent layer (`!agent`,
+  `!index`, `!search`, `!rules`) built on top of this chat foundation.
+  Phases A–F.
+- [`docs/guides/coder.md`](guides/coder.md) — user walkthrough.
+- [`docs/guides/indexing.md`](guides/indexing.md) — `!index` /
+  `!search` reference (Phase A — live).
+- [`docs/guides/rules.md`](guides/rules.md) — rules schema reference.

@@ -128,6 +128,75 @@ If no rule matches, the router falls back to a role heuristic
 (`fix`/`bug` → `edit` agents, `explain`/`review` → `review/plan`, …),
 then to `[router] fallback`, then the first agent in the list.
 
+## `[coder]`
+
+Coding-agent layer settings (RAG indexing, rules, planner / coder /
+reviewer roles, test runner, iteration limits). Phase A is wired
+today; phases B–F land progressively. See
+[`docs/CODER.md`](../CODER.md) and the
+[coder guide](coder.md).
+
+| Key            | Type   | Default | Effect                                                |
+| -------------- | ------ | ------- | ----------------------------------------------------- |
+| `enabled`      | bool   | `true`  | Master gate for `!agent` / `!index` / `!search`       |
+| `auto_index`   | bool   | `true`  | `!agent` kicks off `!index` if no index exists yet    |
+| `top_k`        | int    | `8`     | Retrieval count for the decomposer                    |
+| `step_top_k`   | int    | `4`     | Focused retrieval per step                            |
+
+### `[coder.roles]`
+
+Each role falls back to the chat default routing if unset.
+
+| Key        | Type    | Effect                                       |
+| ---------- | ------- | -------------------------------------------- |
+| `planner`  | string? | Agent that decomposes utterances             |
+| `coder`    | string? | Agent that writes code                       |
+| `reviewer` | string? | Agent that reviews diffs (advisory)          |
+
+### `[coder.index]`
+
+| Key                 | Type     | Default                                                             | Effect |
+| ------------------- | -------- | ------------------------------------------------------------------- | ------ |
+| `chunk_lines`       | int      | `80`                                                                | Window size |
+| `chunk_overlap`     | int      | `16`                                                                | Overlap between adjacent windows |
+| `respect_gitignore` | bool     | `true`                                                              | Honor `.gitignore` during the walk |
+| `max_file_bytes`    | int      | `1000000`                                                           | Skip files larger than this |
+| `exclude`           | array    | `["target/", "node_modules/", ".git/", "dist/", "build/", ".kludge/"]` | Path prefixes to skip |
+
+The embedding model is read from `[router.embeddings]` (default
+`nomic-embed-text`); see [indexing.md](indexing.md).
+
+### `[coder.test]`
+
+Auto-detected from project markers when `command` is empty:
+`Cargo.toml` → `["cargo","check"]`,
+`package.json` → `["npm","test"]`,
+`pyproject.toml` → `["pytest"]`,
+`go.mod` → `["go","test","./..."]`.
+
+| Key           | Type    | Default | Effect                                          |
+| ------------- | ------- | ------- | ----------------------------------------------- |
+| `command`     | array   | `[]`    | Override the auto-detected command              |
+| `timeout_ms`  | int     | `120000`| Hard cutoff for the test run                    |
+
+### `[coder.iteration]`
+
+| Key                    | Type    | Default | Effect                                              |
+| ---------------------- | ------- | ------- | --------------------------------------------------- |
+| `max_steps_total`      | int     | `12`    | Cap on decomposed steps                             |
+| `max_retries_per_step` | int     | `3`     | Retries on test-failure feedback                    |
+| `fail_open`            | bool    | `true`  | Continue past a step that exhausts retries (logged) |
+
+## Rules files (`rules.toml`)
+
+Separate files, loaded together with project winning. See the
+[rules guide](rules.md) for the full schema.
+
+| Path                                   | Purpose                                |
+| -------------------------------------- | -------------------------------------- |
+| `~/.kludge/rules.toml`                 | User defaults across every project     |
+| `<repo>/.kludge/rules.toml`            | Per-project rules (checked in)         |
+
 ## Env var overrides
 
 | Variable               | Effect                                                |
