@@ -13,6 +13,53 @@ pub struct Config {
     pub router: RouterConfig,
     pub agents: Vec<AgentConfig>,
     pub routes: BTreeMap<String, Vec<String>>,
+    pub coder: CoderConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoderConfig {
+    pub enabled: bool,
+    pub auto_index: bool,
+    pub top_k: usize,
+    pub step_top_k: usize,
+    pub roles: CoderRoles,
+    pub index: CoderIndexConfig,
+    pub test: CoderTestConfig,
+    pub iteration: CoderIterationConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CoderRoles {
+    pub planner: Option<String>,
+    pub coder: Option<String>,
+    pub reviewer: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoderIndexConfig {
+    pub chunk_lines: usize,
+    pub chunk_overlap: usize,
+    pub exclude: Vec<String>,
+    pub respect_gitignore: bool,
+    pub max_file_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoderTestConfig {
+    pub command: Vec<String>,
+    pub timeout_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoderIterationConfig {
+    pub max_steps_total: usize,
+    pub max_retries_per_step: usize,
+    pub fail_open: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,6 +176,60 @@ impl Default for Config {
                 ..Default::default()
             }],
             routes: BTreeMap::new(),
+            coder: CoderConfig::default(),
+        }
+    }
+}
+
+impl Default for CoderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_index: true,
+            top_k: 8,
+            step_top_k: 4,
+            roles: CoderRoles::default(),
+            index: CoderIndexConfig::default(),
+            test: CoderTestConfig::default(),
+            iteration: CoderIterationConfig::default(),
+        }
+    }
+}
+
+impl Default for CoderIndexConfig {
+    fn default() -> Self {
+        Self {
+            chunk_lines: 80,
+            chunk_overlap: 16,
+            exclude: vec![
+                "target/".into(),
+                "node_modules/".into(),
+                ".git/".into(),
+                "dist/".into(),
+                "build/".into(),
+                ".kludge/".into(),
+            ],
+            respect_gitignore: true,
+            max_file_bytes: 1_000_000,
+        }
+    }
+}
+
+impl Default for CoderTestConfig {
+    fn default() -> Self {
+        Self {
+            command: Vec::new(),
+            timeout_ms: 120_000,
+        }
+    }
+}
+
+impl Default for CoderIterationConfig {
+    fn default() -> Self {
+        Self {
+            max_steps_total: 12,
+            max_retries_per_step: 3,
+            fail_open: true,
         }
     }
 }
@@ -206,6 +307,41 @@ weight  = 0.1
 # "tab:http"         = ["claude"]
 # "contains:explain" = ["claude"]
 # "contains:fix"     = ["aider", "ollama-local"]
+
+# Coder layer — `!agent` decompose → generate → apply → test → review.
+# See docs/guides/coder.md for the full walkthrough.
+[coder]
+enabled    = true
+auto_index = true
+top_k      = 8
+step_top_k = 4
+
+[coder.roles]
+# Each role falls back to the chat default if unset.
+# planner  = "claude"   # decomposes utterances
+# coder    = "aider"    # writes code
+# reviewer = "claude"   # advisory pass
+
+[coder.index]
+chunk_lines       = 80
+chunk_overlap     = 16
+respect_gitignore = true
+max_file_bytes    = 1000000
+exclude = ["target/", "node_modules/", ".git/", "dist/", "build/", ".kludge/"]
+
+[coder.test]
+# Auto-detected from project markers when empty:
+#   Cargo.toml      → ["cargo", "check"]
+#   package.json    → ["npm", "test"]
+#   pyproject.toml  → ["pytest"]
+#   go.mod          → ["go", "test", "./..."]
+command    = []
+timeout_ms = 120000
+
+[coder.iteration]
+max_steps_total      = 12
+max_retries_per_step = 3
+fail_open            = true
 "#;
 
 impl Config {

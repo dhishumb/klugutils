@@ -32,6 +32,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 toml = "0.8"
 similar = "2"
 arboard = "3"
+ignore = "0.4"
+sha2 = "0.10"
 
 # Read the optimization guideline for more details: https://ratatui.rs/recipes/apps/release-your-app/#optimizations
 [profile.release]

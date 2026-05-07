@@ -14,6 +14,7 @@ use crate::tabs::{Attachment, ChatContext};
 pub mod acp;
 pub mod echo;
 pub mod embeddings;
+pub mod index;
 pub mod plan;
 pub mod router;
 

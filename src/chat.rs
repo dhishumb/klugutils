@@ -15,6 +15,7 @@ use tokio::runtime::Handle;
 use serde::{Deserialize, Serialize};
 
 use crate::agents::embeddings::EmbeddingsRouter;
+use crate::agents::index::Index;
 use crate::agents::plan::{Plan, PlanSource, extract_plan};
 use crate::agents::router::{MatchInput, route};
 use crate::agents::{AgentEvent, AgentManager, Usage};
@@ -49,6 +50,7 @@ pub struct ChatPane {
 
     transcripts_tree: sled::Tree,
     ctx_jobs: Vec<CtxJob>,
+    index: Index,
 
     in_flight: std::collections::BTreeMap<String, InFlightTurn>,
     usage_by_agent: std::collections::BTreeMap<String, Usage>,
@@ -190,7 +192,19 @@ impl ChatPane {
         let transcripts_tree = store
             .tree(TREE_TRANSCRIPTS)
             .expect("open chat/transcripts tree");
-        let agents = AgentManager::new(config.clone(), rt);
+        let agents = AgentManager::new(config.clone(), rt.clone());
+        let embed_client = std::sync::Arc::new(
+            crate::agents::embeddings::EmbeddingClient::new(
+                config.router.embeddings.clone(),
+            ),
+        );
+        let index = Index::open(
+            &store,
+            embed_client,
+            rt.clone(),
+            config.coder.index.clone(),
+        )
+        .expect("open coder index trees");
         let mut transcript: Vec<Entry> = Vec::new();
         if let Some(w) = &config_warning {
             transcript.push(Entry::Error(format!("config: {w}")));
@@ -220,6 +234,7 @@ impl ChatPane {
             apply: None,
             transcripts_tree,
             ctx_jobs: Vec::new(),
+            index,
             in_flight: std::collections::BTreeMap::new(),
             usage_by_agent: std::collections::BTreeMap::new(),
             session_usage: Usage::default(),
@@ -996,6 +1011,8 @@ impl ChatPane {
             "transcripts" => self.cmd_transcripts(),
             "cancel" => self.cmd_cancel(),
             "clear" => self.cmd_clear(),
+            "index" => self.cmd_index(&rest),
+            "search" => self.cmd_search(&rest),
             other => self
                 .transcript
                 .push(Entry::Error(format!("unknown command: !{other}"))),
@@ -1287,6 +1304,83 @@ impl ChatPane {
         self.viewport_top = next;
         if next >= self.last_max_offset {
             self.auto_follow = true;
+        }
+    }
+
+    fn cmd_index(&mut self, rest: &[&str]) {
+        let reset = rest.iter().any(|s| *s == "--reset");
+        let path: PathBuf = rest
+            .iter()
+            .find(|s| !s.starts_with("--"))
+            .map(|s| PathBuf::from(s))
+            .unwrap_or_else(|| {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            });
+        if reset {
+            match self.index.clear() {
+                Ok(()) => self.transcript.push(Entry::System("index reset".into())),
+                Err(e) => {
+                    self.transcript
+                        .push(Entry::Error(format!("index reset failed: {e}")));
+                    return;
+                }
+            }
+        }
+        self.transcript
+            .push(Entry::System(format!("indexing {} …", path.display())));
+        match self.index.index_repo(&path) {
+            Ok(stats) => {
+                self.transcript.push(Entry::System(format!(
+                    "indexed {} file(s) ({} skipped, {} walked); {} chunk(s) added, {} removed; {} total · {} ms",
+                    stats.files_indexed,
+                    stats.files_skipped,
+                    stats.files_walked,
+                    stats.chunks_added,
+                    stats.chunks_removed,
+                    self.index.chunk_count(),
+                    stats.elapsed_ms,
+                )));
+            }
+            Err(e) => self
+                .transcript
+                .push(Entry::Error(format!("index failed: {e}"))),
+        }
+    }
+
+    fn cmd_search(&mut self, rest: &[&str]) {
+        if rest.is_empty() {
+            self.transcript
+                .push(Entry::Error("usage: !search <query>".into()));
+            return;
+        }
+        let q = rest.join(" ");
+        let top_k = self.config.coder.top_k;
+        match self.index.search(&q, top_k) {
+            Ok(hits) if hits.is_empty() => {
+                self.transcript
+                    .push(Entry::System("no hits — run !index first?".into()));
+            }
+            Ok(hits) => {
+                self.transcript
+                    .push(Entry::System(format!("{} hit(s) for `{q}`:", hits.len())));
+                for h in hits {
+                    let preview: String = h
+                        .snippet
+                        .split('\n')
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect();
+                    self.transcript.push(Entry::System(format!(
+                        "  {:.2}  {}:{}-{}  {}",
+                        h.score, h.path, h.start_line, h.end_line, preview
+                    )));
+                }
+            }
+            Err(e) => self
+                .transcript
+                .push(Entry::Error(format!("search failed: {e}"))),
         }
     }
 
@@ -1688,6 +1782,8 @@ impl ChatPane {
             "!transcripts         list saved transcripts",
             "!cancel              send session/cancel to every live agent session",
             "!clear               clear the chat transcript (sessions stay live)",
+            "!index [path] [--reset]  walk the repo, embed text files, persist for !search",
+            "!search <query>      cosine search the index, top-k snippets",
             "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
         ];
         for l in lines {
