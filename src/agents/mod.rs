@@ -12,6 +12,7 @@ use crate::config::{AgentConfig, Config};
 use crate::tabs::{Attachment, ChatContext};
 
 pub mod acp;
+pub mod coder;
 pub mod echo;
 pub mod embeddings;
 pub mod index;

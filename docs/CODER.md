@@ -120,15 +120,24 @@ snapshots / multi-repo querying, a Qdrant adapter behind the same
   - `!reload` also re-reads rules.
 - See [`guides/rules.md`](guides/rules.md).
 
-### Phase C — Coder scaffolding & config
-- `src/agents/coder/mod.rs` with `Coder { rules, index, agents,
-  config }`.
-- `[coder]` config block (already in place from Phase A).
-- `coder.test.command` auto-detection from project markers
-  (`Cargo.toml` → `["cargo","check"]`, `package.json` → `["npm","test"]`,
-  `pyproject.toml` → `["pytest"]`, `go.mod` → `["go","test","./..."]`).
-- New chat command `!agent <utterance>` (no-op until Phase D wires the
-  decomposer).
+### Phase C — Coder scaffolding & config  · DONE
+- `src/agents/coder/mod.rs` with `Coder { config }` + helpers:
+  - `Coder::resolve_role(role)` returns the agent name for a role,
+    falling back to the chat default when `[coder.roles].<role>` is
+    unset (and reports `fallback: true` so the caller can show it).
+  - `Coder::resolve_test_command(repo_root)` honours
+    `[coder.test].command` if set, otherwise sniffs the project
+    root for the first matching marker
+    (`Cargo.toml` → `cargo check`, `package.json` → `npm test`,
+    `pyproject.toml` → `pytest`, `go.mod` → `go test ./...`).
+  - `find_repo_root(start)` walks up from a path looking for the
+    first project marker or `.git/`; falls back to the start path.
+- `Coder` lives on `ChatPane`; `!reload` rebuilds it alongside the
+  config.
+- `!agent <utterance>` is a **placeholder** — emits a structured
+  snapshot of the run that *would* happen (utterance, repo root,
+  resolved roles, resolved test command, index chunk count, rules
+  count). The decomposer + iteration loop wire in with Phase D and E.
 
 ### Phase D — Decomposer
 - `src/agents/coder/decomposer.rs`. Pseudocode:

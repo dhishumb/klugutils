@@ -14,6 +14,7 @@ use tokio::runtime::Handle;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agents::coder::{Coder, CoderRole, find_repo_root};
 use crate::agents::embeddings::EmbeddingsRouter;
 use crate::agents::index::Index;
 use crate::agents::plan::{Plan, PlanSource, extract_plan};
@@ -53,6 +54,7 @@ pub struct ChatPane {
     ctx_jobs: Vec<CtxJob>,
     index: Index,
     rules: Rules,
+    coder: Coder,
 
     in_flight: std::collections::BTreeMap<String, InFlightTurn>,
     usage_by_agent: std::collections::BTreeMap<String, Usage>,
@@ -207,6 +209,7 @@ impl ChatPane {
             config.coder.index.clone(),
         )
         .expect("open coder index trees");
+        let coder = Coder::new(config.clone());
         let (rules, rule_warnings) = Rules::load();
         let mut transcript: Vec<Entry> = Vec::new();
         if let Some(w) = &config_warning {
@@ -242,6 +245,7 @@ impl ChatPane {
             ctx_jobs: Vec::new(),
             index,
             rules,
+            coder,
             in_flight: std::collections::BTreeMap::new(),
             usage_by_agent: std::collections::BTreeMap::new(),
             session_usage: Usage::default(),
@@ -1022,6 +1026,7 @@ impl ChatPane {
             "search" => self.cmd_search(&rest),
             "rules" => self.cmd_rules(&rest),
             "lint" => self.cmd_lint(&rest),
+            "agent" => self.cmd_agent(&rest),
             other => self
                 .transcript
                 .push(Entry::Error(format!("unknown command: !{other}"))),
@@ -1390,6 +1395,59 @@ impl ChatPane {
             Err(e) => self
                 .transcript
                 .push(Entry::Error(format!("search failed: {e}"))),
+        }
+    }
+
+    fn cmd_agent(&mut self, rest: &[&str]) {
+        let utterance = rest.join(" ").trim().to_string();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let repo_root = find_repo_root(&cwd);
+        let test = self.coder.resolve_test_command(&repo_root);
+        let planner = self.coder.resolve_role(CoderRole::Planner);
+        let coder_role = self.coder.resolve_role(CoderRole::Coder);
+        let reviewer = self.coder.resolve_role(CoderRole::Reviewer);
+        let chunks = self.index.chunk_count();
+        let rule_count = self.rules.rule_count();
+        let lint_count = self.rules.lints.len();
+
+        if utterance.is_empty() {
+            self.transcript
+                .push(Entry::Error("usage: !agent <utterance>".into()));
+            return;
+        }
+
+        self.transcript
+            .push(Entry::System("agent run · scaffolding only (Phase D will wire the decomposer)".into()));
+        self.transcript
+            .push(Entry::System(format!("  utterance · {utterance}")));
+        self.transcript
+            .push(Entry::System(format!("  repo_root · {}", repo_root.display())));
+        for r in [&planner, &coder_role, &reviewer] {
+            let suffix = if r.fallback { " (fallback)" } else { "" };
+            let agent = r
+                .agent
+                .clone()
+                .unwrap_or_else(|| "(none configured)".into());
+            self.transcript.push(Entry::System(format!(
+                "  role · {:<8} → {agent}{suffix}",
+                r.role.label()
+            )));
+        }
+        let test_label = if test.command.is_empty() {
+            "(none — set [coder.test].command or add a project marker)".to_string()
+        } else {
+            format!("{} · {}", test.command.join(" "), test.source)
+        };
+        self.transcript
+            .push(Entry::System(format!("  test · {test_label}")));
+        self.transcript.push(Entry::System(format!(
+            "  index · {} chunk(s); rules · {} entry(s), {} lint(s)",
+            chunks, rule_count, lint_count
+        )));
+        if chunks == 0 {
+            self.transcript.push(Entry::System(
+                "  → no index yet; run !index before !agent (Phase D will auto-index)".into(),
+            ));
         }
     }
 
@@ -1892,6 +1950,7 @@ impl ChatPane {
             "!search <query>      cosine search the index, top-k snippets",
             "!rules [reload]      list (or reload) merged rules + lint count",
             "!lint <path>         run native lints over a single file",
+            "!agent <utterance>   coder snapshot · loop wires in Phase D",
             "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
         ];
         for l in lines {
@@ -2010,7 +2069,8 @@ impl ChatPane {
         let cfg = Arc::new(cfg);
         self.config = cfg.clone();
         self.config_warning = warn.clone();
-        self.agents.replace_config(cfg);
+        self.agents.replace_config(cfg.clone());
+        self.coder.replace_config(cfg);
         self.refresh_embeddings();
         if let Some(w) = warn {
             self.transcript

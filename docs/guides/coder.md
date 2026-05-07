@@ -30,14 +30,15 @@ You retain control: every diff prompts before applying (unless you
 pass `--yolo`); `q`/`Esc` aborts mid-run; `!cancel` interrupts the
 agent currently streaming.
 
-## What's wired today (Phase A)
+## What's wired today (Phases A · A.5 · B · C)
 
-| Command                          | Status | Effect                                                  |
-| -------------------------------- | ------ | ------------------------------------------------------- |
-| `!index [path] [--reset]`        | live   | Walk + embed + persist. See [indexing.md](indexing.md). |
-| `!search <query>`                | live   | Cosine top-k snippets.                                  |
-| `!agent <utterance>`             | *(coming, Phase D)* | Decompose + plan card.                       |
-| `!rules` / `!rules reload`       | *(coming, Phase B)* | List / reload merged rules.                  |
+| Command                          | Status        | Effect                                                  |
+| -------------------------------- | ------------- | ------------------------------------------------------- |
+| `!index [path] [--reset]`        | live          | Walk + embed + persist. HNSW search inside. See [indexing.md](indexing.md). |
+| `!search <query>`                | live          | Top-k snippets via the index.                           |
+| `!rules` / `!rules reload`       | live          | List / reload merged rules. See [rules.md](rules.md).   |
+| `!lint <path>`                   | live          | Run native lints over one file.                         |
+| `!agent <utterance>`             | placeholder   | Prints the resolved roles / test command / index + rule counts that the loop *would* use. The decomposer + iteration loop arrive in Phases D and E. |
 
 ## Configuration (`~/.kludge/config.toml`)
 
