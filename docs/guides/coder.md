@@ -30,7 +30,7 @@ You retain control: every diff prompts before applying (unless you
 pass `--yolo`); `q`/`Esc` aborts mid-run; `!cancel` interrupts the
 agent currently streaming.
 
-## What's wired today (Phases A · A.5 · B · C · D)
+## What's wired today (Phases A · A.5 · B · C · D · E v1)
 
 | Command                          | Status   | Effect                                                  |
 | -------------------------------- | -------- | ------------------------------------------------------- |
@@ -39,7 +39,7 @@ agent currently streaming.
 | `!rules` / `!rules reload`       | live     | List / reload merged rules. See [rules.md](rules.md).   |
 | `!lint <path>`                   | live     | Run native lints over one file.                         |
 | `!agent --dry <utt>`             | live     | Print the resolved snapshot (roles / test cmd / counts) without dispatching the planner. |
-| `!agent <utterance>`             | live     | Decompose via the planner role; render the plan card; `y/n/q` to confirm. **Per-step execution arrives with Phase E** — accepting today just prints the next-up summary and clears the run. |
+| `!agent <utterance>`             | live     | End-to-end loop: decompose → confirm → per-step generate → `!apply`-style confirm + run → advance. See "End-to-end loop" below. |
 
 ## Configuration (`~/.kludge/config.toml`)
 
@@ -89,7 +89,7 @@ overrides user. Two flavours:
 See [`rules.md`](rules.md) (stub) and [`docs/CODER.md`](../CODER.md)
 for the schema.
 
-## End-to-end loop (target shape)
+## End-to-end loop
 
 ```
 > !agent add a !todos command that lists every TODO comment in src/

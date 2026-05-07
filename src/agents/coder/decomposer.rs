@@ -176,6 +176,122 @@ pub fn build_prompt(input: &PromptInputs<'_>) -> String {
     out
 }
 
+pub struct StepPromptInputs<'a> {
+    pub step: &'a CoderStep,
+    pub step_index: usize,
+    pub total_steps: usize,
+    pub utterance: &'a str,
+    pub rules_block: &'a str,
+    pub repo_root: &'a str,
+    pub hits: &'a [Hit],
+    pub max_lines_per_hit: usize,
+}
+
+/// Build the coder-role user prompt for one step. Self-contained so
+/// the agent layer's `system_prompt` (if any) is concatenated by the
+/// agent layer, not by us.
+pub fn build_step_prompt(input: &StepPromptInputs<'_>) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "You are the coder agent for kludge's coding-agent loop. Your job is \
+        to implement one focused step from a larger plan.\n\n",
+    );
+
+    out.push_str(&format!(
+        "[step {}/{}]\n",
+        input.step_index + 1,
+        input.total_steps
+    ));
+    out.push_str(&format!("intent:       {}\n", input.step.intent.label()));
+    out.push_str(&format!("description:  {}\n", input.step.description));
+    if !input.step.target_files.is_empty() {
+        let targets = input
+            .step
+            .target_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("target files: {targets}\n"));
+    }
+    if !input.step.hints.is_empty() {
+        out.push_str("hints:\n");
+        for h in &input.step.hints {
+            out.push_str(&format!("  - {h}\n"));
+        }
+    }
+    out.push('\n');
+
+    out.push_str("[user request — overall task this step belongs to]\n");
+    out.push_str(input.utterance);
+    out.push_str("\n\n");
+
+    if !input.rules_block.trim().is_empty() {
+        out.push_str("[active project rules]\n");
+        out.push_str(input.rules_block);
+        out.push_str("\n\n");
+    }
+
+    out.push_str("[detected workspace]\n");
+    out.push_str(&format!("- repo root: {}\n\n", input.repo_root));
+
+    if !input.hits.is_empty() {
+        out.push_str(&format!(
+            "[focused context — top {} match(es) by cosine similarity]\n",
+            input.hits.len()
+        ));
+        for h in input.hits {
+            let body: String = h
+                .snippet
+                .lines()
+                .take(input.max_lines_per_hit.max(1))
+                .collect::<Vec<_>>()
+                .join("\n");
+            out.push_str(&format!(
+                "\n--- {} :: {}-{} (score {:.2}) ---\n",
+                h.path, h.start_line, h.end_line, h.score
+            ));
+            out.push_str(&body);
+            if !body.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out.push('\n');
+    }
+
+    out.push_str("[output format]\n");
+    out.push_str(
+        "Return your changes as JSON inside a `<plan>...</plan>` block, using \
+        the kludge plan schema. For an edit step, include the full new content \
+        for each target file. You may also include `kind: \"run\"` steps to \
+        verify (`command: \"cargo check\"`, etc.). For investigation steps, use \
+        `kind: \"read\"` or `kind: \"question\"` with no content. The user \
+        confirms each entry before kludge writes anything.\n\n",
+    );
+    out.push_str(
+        "<plan>\n\
+        {\n\
+          \"summary\": \"what this step changes\",\n\
+          \"confidence\": 0.0-1.0,\n\
+          \"steps\": [\n\
+            {\n\
+              \"kind\": \"edit\",\n\
+              \"target\": \"src/foo.rs\",\n\
+              \"description\": \"what changed in this file\",\n\
+              \"content\": \"<full new content of src/foo.rs>\"\n\
+            },\n\
+            {\n\
+              \"kind\": \"run\",\n\
+              \"description\": \"verify\",\n\
+              \"command\": \"cargo check\"\n\
+            }\n\
+          ]\n\
+        }\n\
+        </plan>\n",
+    );
+    out
+}
+
 /// Pull the JSON `CoderPlan` out of an agent's response. Looks for
 /// `<coder-plan>...</coder-plan>` first; falls back to `<plan>...</plan>`
 /// when the planner deviated from the strict tag.

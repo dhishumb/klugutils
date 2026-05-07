@@ -165,29 +165,34 @@ snapshots / multi-repo querying, a Qdrant adapter behind the same
 - Per-step removal during confirm (`n` on a single step) deferred to
   Phase E when the executor lands.
 
-### Phase E — Iteration loop
-- `src/agents/coder/loop.rs`, `step.rs`, `reviewer.rs`.
-- Per-step pipeline:
-  ```
-  step_ctx        = index.search(step.intent + step.target_files, step_top_k)
-  sys             = rules.system_prompt()
-  diff_plan       = agents.prompt(roles.coder, build_prompt(step, step_ctx))
-                            .extract_plan()
-  apply diff_plan via existing ApplyState (gates on !apply confirms)
-  outcome         = run coder.test.command
-  while !outcome.success && retries < max_retries_per_step:
-      diff_plan   = agents.prompt(roles.coder, retry_prompt(outcome.stderr))
-      apply
-      outcome     = run command
-  lint_findings   = rules.run_native_lint(diff)
-  reviewer_notes  = agents.prompt(roles.reviewer, review_prompt(diff, rules))
-  emit step report (test pass/fail, lint findings, reviewer notes)
-  ```
-- Loop visualisation: nested transcript blocks per step.
-- **Loop terminates only when all steps complete** (per the brief).
-  Reviewer + native-lint findings are advisory; the user re-prompts if
-  unhappy.
-- `!cancel` still works (sends `session/cancel` to the in-flight role).
+### Phase E — Iteration loop  · DONE (v1)
+- `src/agents/coder/decomposer.rs::build_step_prompt` builds the
+  per-step coder prompt: rules block → step header (intent /
+  description / target files / hints) → user request → focused
+  retrieval (top-`coder.step_top_k` cosine snippets) → kludge `<plan>`
+  output spec.
+- After the user accepts the decomposition, `chat.rs` walks
+  `CoderPlan.steps` sequentially:
+  - `start_coder_step()` retrieves focused context, dispatches the
+    coder role with the step prompt, transitions to
+    `GeneratingStep`.
+  - `try_finalize_coder` catches the coder's Done, parses the plan
+    via the existing `extract_plan` (so per-step diffs reuse the
+    Phase 6 schema with `kind`/`target`/`content`/`command`), and
+    hands it to `ApplyState` via a new `start_apply_with_plan`.
+  - `finish_apply` calls `advance_coder_after_apply`, which advances
+    the run to the next step or finalises it.
+- Final summary tallies touched files (every `target` from every
+  applied step) and runs the native lint over their on-disk content,
+  rendering advisory annotations in the transcript.
+- `n` / `q` / `Esc` while ApplyState confirms aborts the whole
+  coder run; the chat reports `coder run · aborted during apply`.
+- **Loop terminates only when all steps complete** — no auto-abort
+  on lint findings, per the brief.
+- Deferred to v2 polish: reviewer-agent advisory pass, retry-on-test-
+  failure, per-step `n` to skip during decomposer confirm, automatic
+  global `coder.test.command` run after every step (today the coder
+  agent embeds `kind: "run"` steps in its own plan).
 
 ### Phase F — Documentation
 - `docs/guides/coder.md`     — end-user walkthrough (this is mostly a

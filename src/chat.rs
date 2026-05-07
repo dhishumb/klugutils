@@ -15,7 +15,8 @@ use tokio::runtime::Handle;
 use serde::{Deserialize, Serialize};
 
 use crate::agents::coder::decomposer::{
-    CoderPlan, PromptInputs, build_prompt, extract_coder_plan,
+    CoderPlan, CoderStep, PromptInputs, StepPromptInputs, build_prompt, build_step_prompt,
+    extract_coder_plan,
 };
 use crate::agents::coder::{Coder, CoderRole, find_repo_root};
 use crate::agents::embeddings::EmbeddingsRouter;
@@ -119,10 +120,12 @@ struct ApplySummary {
 struct CoderRun {
     utterance: String,
     planner_agent: String,
+    coder_agent: Option<String>,
     repo_root: PathBuf,
     test_label: String,
-    coder_role: String,
-    reviewer_role: String,
+    plan: Option<CoderPlan>,
+    step_index: usize,
+    touched_files: BTreeSet<PathBuf>,
     phase: CoderRunPhase,
 }
 
@@ -130,7 +133,13 @@ enum CoderRunPhase {
     /// Waiting for the planner agent to finish streaming.
     Decomposing,
     /// Plan parsed and rendered; awaiting y/n/q.
-    AwaitingConfirm(CoderPlan),
+    AwaitingConfirm,
+    /// Coder agent is streaming for `step_index`. We catch its Done in
+    /// `try_advance_coder_after_done` and hand its plan to ApplyState.
+    GeneratingStep,
+    /// ApplyState is in flight for `step_index`. We catch the
+    /// transition in `advance_coder_after_apply`.
+    ApplyingStep,
 }
 
 #[derive(Clone, Copy)]
@@ -440,7 +449,7 @@ impl ChatPane {
             return;
         }
         if let Some(run) = self.coder_run.as_ref()
-            && matches!(run.phase, CoderRunPhase::AwaitingConfirm(_))
+            && matches!(run.phase, CoderRunPhase::AwaitingConfirm)
         {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -1606,44 +1615,42 @@ impl ChatPane {
                 .push(Entry::Error(format!("planner unreachable: {e}")));
             return;
         }
+        let _ = reviewer_label;
         self.coder_run = Some(CoderRun {
             utterance,
             planner_agent,
+            coder_agent: coder_role.agent.clone(),
             repo_root,
             test_label: test_label_for_run,
-            coder_role: coder_label,
-            reviewer_role: reviewer_label,
+            plan: None,
+            step_index: 0,
+            touched_files: BTreeSet::new(),
             phase: CoderRunPhase::Decomposing,
         });
     }
 
-    /// Inspect a finalized assistant body to see if it belongs to an
-    /// in-flight coder decomposition; if so, parse the plan and
-    /// transition to AwaitingConfirm.
+    /// Hook called from `drain_agent_events` when an agent finalizes.
+    /// Routes Done events that belong to the coder run (planner during
+    /// Decomposing, coder during GeneratingStep).
     fn try_finalize_coder(&mut self, agent: &str) {
         let Some(run) = self.coder_run.as_ref() else {
             return;
         };
-        if !matches!(run.phase, CoderRunPhase::Decomposing) {
-            return;
+        match run.phase {
+            CoderRunPhase::Decomposing if run.planner_agent == agent => {
+                self.handle_planner_done(agent);
+            }
+            CoderRunPhase::GeneratingStep
+                if run.coder_agent.as_deref() == Some(agent) =>
+            {
+                self.handle_coder_step_done(agent);
+            }
+            _ => {}
         }
-        if run.planner_agent != agent {
-            return;
-        }
-        // Pull the most recent finalized assistant body for this agent.
-        let body = self
-            .transcript
-            .iter()
-            .rev()
-            .find_map(|e| match e {
-                Entry::Assistant {
-                    agent: a,
-                    body,
-                    streaming: false,
-                    ..
-                } if a == agent => Some(body.clone()),
-                _ => None,
-            });
+    }
+
+    fn handle_planner_done(&mut self, agent: &str) {
+        let body = self.last_finalized_body(agent);
         let Some(body) = body else {
             return;
         };
@@ -1651,10 +1658,11 @@ impl ChatPane {
             Some(plan) => {
                 self.render_coder_plan(&plan);
                 self.transcript.push(Entry::System(
-                    "  confirm · y=accept (Phase E executes), n/q=abort".into(),
+                    "  confirm · y=accept · n/q=abort".into(),
                 ));
                 if let Some(run) = self.coder_run.as_mut() {
-                    run.phase = CoderRunPhase::AwaitingConfirm(plan);
+                    run.plan = Some(plan);
+                    run.phase = CoderRunPhase::AwaitingConfirm;
                 }
             }
             None => {
@@ -1664,6 +1672,238 @@ impl ChatPane {
                 self.coder_run = None;
             }
         }
+    }
+
+    fn handle_coder_step_done(&mut self, agent: &str) {
+        let body = self.last_finalized_body(agent);
+        let Some(body) = body else {
+            return;
+        };
+        let plan = extract_plan(&body, agent);
+        let Some(plan) = plan else {
+            self.transcript.push(Entry::Error(
+                "coder agent returned no <plan> · skipping step".into(),
+            ));
+            self.advance_coder_run_step();
+            return;
+        };
+        if plan.steps.is_empty() {
+            self.transcript.push(Entry::System(
+                "step plan empty · skipping".into(),
+            ));
+            self.advance_coder_run_step();
+            return;
+        }
+        // Track files this step touches for the post-run lint pass.
+        if let Some(run) = self.coder_run.as_mut() {
+            for s in &plan.steps {
+                if let Some(t) = s.target.as_ref() {
+                    run.touched_files.insert(t.clone());
+                }
+            }
+            run.phase = CoderRunPhase::ApplyingStep;
+        }
+        let agent_owned = agent.to_string();
+        self.transcript.push(Entry::System(format!(
+            "step plan · {} action(s) · launching apply",
+            plan.steps.len(),
+        )));
+        self.start_apply_with_plan(plan, agent_owned, false);
+    }
+
+    fn last_finalized_body(&self, agent: &str) -> Option<String> {
+        self.transcript.iter().rev().find_map(|e| match e {
+            Entry::Assistant {
+                agent: a,
+                body,
+                streaming: false,
+                ..
+            } if a == agent => Some(body.clone()),
+            _ => None,
+        })
+    }
+
+    fn start_apply_with_plan(&mut self, plan: Plan, agent: String, yolo: bool) {
+        if plan.steps.is_empty() {
+            self.transcript
+                .push(Entry::Error("apply plan has no steps".into()));
+            self.advance_coder_run_step();
+            return;
+        }
+        self.transcript.push(Entry::System(format!(
+            "apply ▸ {} step(s) from {agent}{}",
+            plan.steps.len(),
+            if yolo { " · yolo" } else { "" }
+        )));
+        self.apply = Some(ApplyState {
+            plan,
+            agent,
+            cursor: 0,
+            yolo,
+            phase: ApplyPhase::BeforeStep,
+            summary: ApplySummary::default(),
+        });
+        self.advance_apply();
+    }
+
+    /// Called from `finish_apply` whenever an ApplyState completes
+    /// (naturally or via abort). If a CoderRun is mid-flight, advance
+    /// to the next step or finalise.
+    fn advance_coder_after_apply(&mut self, aborted: bool) {
+        let Some(run) = self.coder_run.as_ref() else {
+            return;
+        };
+        if !matches!(run.phase, CoderRunPhase::ApplyingStep) {
+            return;
+        }
+        if aborted {
+            self.transcript.push(Entry::Error(
+                "coder run · aborted during apply".into(),
+            ));
+            self.coder_run = None;
+            return;
+        }
+        self.advance_coder_run_step();
+    }
+
+    fn advance_coder_run_step(&mut self) {
+        let Some(run) = self.coder_run.as_mut() else {
+            return;
+        };
+        run.step_index += 1;
+        let total = run.plan.as_ref().map(|p| p.steps.len()).unwrap_or(0);
+        if run.step_index >= total {
+            self.finalize_coder_run();
+            return;
+        }
+        self.start_coder_step();
+    }
+
+    fn start_coder_step(&mut self) {
+        let Some(run) = self.coder_run.as_ref() else {
+            return;
+        };
+        let Some(plan) = run.plan.as_ref() else {
+            return;
+        };
+        let Some(step) = plan.steps.get(run.step_index).cloned() else {
+            return;
+        };
+        let Some(coder_agent) = run.coder_agent.clone() else {
+            self.transcript.push(Entry::Error(
+                "no coder agent · set [coder.roles].coder".into(),
+            ));
+            self.coder_run = None;
+            return;
+        };
+
+        let header = format!(
+            "step {}/{} · [{}] {}",
+            run.step_index + 1,
+            plan.steps.len(),
+            step.intent.label(),
+            step.description
+        );
+        self.transcript.push(Entry::System(header));
+
+        let utterance = run.utterance.clone();
+        let repo_root = run.repo_root.clone();
+        let step_top_k = self.config.coder.step_top_k.max(1);
+        let total_steps = plan.steps.len();
+        let step_index = run.step_index;
+        let query = build_step_query(&step);
+        let hits = match self.index.search(&query, step_top_k) {
+            Ok(h) => h,
+            Err(e) => {
+                self.transcript
+                    .push(Entry::Error(format!("step retrieval failed: {e}")));
+                Vec::new()
+            }
+        };
+        let prompt_text = build_step_prompt(&StepPromptInputs {
+            step: &step,
+            step_index,
+            total_steps,
+            utterance: &utterance,
+            rules_block: &self.rules.system_prompt(),
+            repo_root: &repo_root.display().to_string(),
+            hits: &hits,
+            max_lines_per_hit: 60,
+        });
+
+        if let Err(e) = self.agents.prompt(
+            &coder_agent,
+            prompt_text,
+            None,
+            Vec::new(),
+        ) {
+            self.transcript
+                .push(Entry::Error(format!("coder unreachable: {e}")));
+            self.coder_run = None;
+            return;
+        }
+        if let Some(run) = self.coder_run.as_mut() {
+            run.phase = CoderRunPhase::GeneratingStep;
+        }
+    }
+
+    fn finalize_coder_run(&mut self) {
+        let run = match self.coder_run.take() {
+            Some(r) => r,
+            None => return,
+        };
+        let total = run.plan.as_ref().map(|p| p.steps.len()).unwrap_or(0);
+        self.transcript.push(Entry::System(format!(
+            "coder run · complete · {total} step(s) · {} file(s) touched",
+            run.touched_files.len(),
+        )));
+
+        // Native-lint pass over every file the run touched.
+        if !run.touched_files.is_empty() && !self.rules.lints.is_empty() {
+            let mut total_findings = 0usize;
+            for path in &run.touched_files {
+                let abs = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    run.repo_root.join(path)
+                };
+                let Ok(content) = std::fs::read_to_string(&abs) else {
+                    continue;
+                };
+                let rel = path.display().to_string();
+                let findings = self.rules.lint_file(&rel, &content);
+                if findings.is_empty() {
+                    continue;
+                }
+                self.transcript.push(Entry::System(format!(
+                    "lint · {} · {} finding(s)",
+                    rel,
+                    findings.len()
+                )));
+                for f in findings {
+                    let line = format!(
+                        "  {} [{}] :{} — {}",
+                        f.severity.label(),
+                        f.rule,
+                        f.line,
+                        f.message
+                    );
+                    match f.severity {
+                        Severity::Block => self.transcript.push(Entry::Error(line)),
+                        _ => self.transcript.push(Entry::System(line)),
+                    }
+                    total_findings += 1;
+                }
+            }
+            if total_findings == 0 {
+                self.transcript
+                    .push(Entry::System("native lint · no findings".into()));
+            }
+        }
+        self.transcript.push(Entry::System(format!(
+            "  test cmd was: {}",
+            run.test_label
+        )));
     }
 
     fn render_coder_plan(&mut self, plan: &CoderPlan) {
@@ -1706,9 +1946,9 @@ impl ChatPane {
         let Some(run) = self.coder_run.as_ref() else {
             return;
         };
-        let CoderRunPhase::AwaitingConfirm(plan) = &run.phase else {
+        if !matches!(run.phase, CoderRunPhase::AwaitingConfirm) {
             return;
-        };
+        }
         match choice {
             CoderChoice::No => {
                 self.transcript
@@ -1716,22 +1956,32 @@ impl ChatPane {
                 self.coder_run = None;
             }
             CoderChoice::Yes => {
-                let count = plan.steps.len();
-                let coder = run.coder_role.clone();
-                let reviewer = run.reviewer_role.clone();
-                let test_label = run.test_label.clone();
-                let repo = run.repo_root.display().to_string();
-                let utterance = run.utterance.clone();
+                let count = run
+                    .plan
+                    .as_ref()
+                    .map(|p| p.steps.len())
+                    .unwrap_or(0);
+                if count == 0 {
+                    self.transcript.push(Entry::System(
+                        "coder run · plan empty · nothing to do".into(),
+                    ));
+                    self.coder_run = None;
+                    return;
+                }
+                if run.coder_agent.is_none() {
+                    self.transcript.push(Entry::Error(
+                        "no coder agent · set [coder.roles].coder · aborting".into(),
+                    ));
+                    self.coder_run = None;
+                    return;
+                }
                 self.transcript.push(Entry::System(format!(
-                    "coder run · accepted ({count} step(s)) · Phase E will execute"
+                    "coder run · accepted · executing {count} step(s)"
                 )));
-                self.transcript.push(Entry::System(format!(
-                    "  next-up: invoke {coder} per step · run `{test_label}` · review with {reviewer}"
-                )));
-                self.transcript.push(Entry::System(format!(
-                    "  utterance was: \"{utterance}\" · repo: {repo}"
-                )));
-                self.coder_run = None;
+                if let Some(run) = self.coder_run.as_mut() {
+                    run.step_index = 0;
+                }
+                self.start_coder_step();
             }
         }
     }
@@ -2208,6 +2458,7 @@ impl ChatPane {
                 s.executed, s.skipped, s.failed
             )));
         }
+        self.advance_coder_after_apply(aborted);
     }
 
     fn cmd_help(&mut self) {
@@ -2235,7 +2486,7 @@ impl ChatPane {
             "!search <query>      cosine search the index, top-k snippets",
             "!rules [reload]      list (or reload) merged rules + lint count",
             "!lint <path>         run native lints over a single file",
-            "!agent [--dry] <utt> decompose via planner role · y/n on the plan card · execute in Phase E",
+            "!agent [--dry] <utt> coder loop: plan → per-step generate → !apply-style confirm + run",
             "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
         ];
         for l in lines {
@@ -2703,6 +2954,18 @@ fn total_wrapped_height(lines: &[Line<'_>], width: u16) -> usize {
             }
         })
         .sum()
+}
+
+fn build_step_query(step: &CoderStep) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(step.intent.label().to_string());
+    if !step.description.is_empty() {
+        parts.push(step.description.clone());
+    }
+    for f in &step.target_files {
+        parts.push(f.display().to_string());
+    }
+    parts.join(" ")
 }
 
 fn fmt_tokens(n: u32) -> String {
