@@ -60,8 +60,8 @@ These work from any tab when no widget is capturing input.
 | `1`–`9`        | Jump to tab N                                       |
 | `i`            | Focus chat input                                    |
 | `Esc`          | Leave chat / terminal focus                         |
-| `\`            | Collapse / expand chat pane                         |
-| `` ` ``        | Toggle inline pty terminal in the chat slot         |
+| `\`            | Cycle chat pane: collapsed → normal → maximized     |
+| `` ` ``        | Cycle inline pty terminal: hidden → normal → maximized (state preserved) |
 | `!`            | Suspend kludge to `$SHELL`; exit shell to come back |
 
 There are intentionally no `Ctrl-` shortcuts — kludge runs inside zellij

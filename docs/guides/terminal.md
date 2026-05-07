@@ -3,17 +3,33 @@
 A real shell pty embedded in the chat slot — handy when you want to
 poke at the file system or run a quick command without leaving kludge.
 
-## Toggle
+## Toggle / resize
 
-| Key       | When                          | Action                                               |
-| --------- | ----------------------------- | ---------------------------------------------------- |
-| `` ` ``   | tab focused, no widget editing | Open the inline terminal · focus it                  |
-| `` ` ``   | terminal open and unfocused    | Close the terminal                                   |
-| `` ` ``   | terminal focused              | Forwarded to the inner shell (literal backtick char) |
-| `Esc`     | terminal focused              | Leave the terminal (it stays open) → return to tab  |
+The terminal lives in three visibility states. `` ` `` cycles them:
 
-When the terminal is open, the chat pane is hidden — they share the same
-slot. Close the terminal to bring chat back.
+```
+hidden  →  normal (16 lines)  →  maximized (full body)  →  hidden
+```
+
+| Key       | When                          | Action                                                |
+| --------- | ----------------------------- | ----------------------------------------------------- |
+| `` ` ``   | tab focused, no widget editing | Cycle to next state                                  |
+| `` ` ``   | terminal focused              | Forwarded to the inner shell (literal backtick char)  |
+| `Esc`     | terminal focused              | Leave the terminal (it stays open) → return to tab   |
+| `i`       | any time                      | Hide the terminal and focus the chat input            |
+
+**State is preserved across Hidden.** Going to Hidden does *not* kill
+the inner shell — its history, cwd, and scrollback are kept. The pty
+keeps reading output in the background; show it again with `` ` `` and
+you're right where you left off. The shell only goes away when you
+`exit` it (or quit kludge).
+
+Maximized takes over the entire frame below the tab bar — useful when
+you actually want to do shell work without being squeezed into 16 rows.
+
+The chat pane and terminal share the bottom slot. While the terminal is
+visible, chat is hidden. Cycle the terminal to Hidden (or press `i`) to
+bring chat back.
 
 ## What it runs
 

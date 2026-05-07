@@ -41,12 +41,31 @@ pub struct App {
     active: usize,
     chat: ChatPane,
     chat_focused: bool,
-    chat_collapsed: bool,
+    chat_state: ChatState,
     terminal: Option<TerminalPane>,
+    terminal_state: TerminalState,
     term_focused: bool,
     quit: bool,
     help_open: bool,
     pending_shell: bool,
+}
+
+/// Chat-pane visibility. `\` cycles Collapsed → Normal → Maximized.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatState {
+    Collapsed,
+    Normal,
+    Maximized,
+}
+
+/// Inline-terminal visibility. `` ` `` cycles Hidden → Normal → Maximized.
+/// The underlying [`TerminalPane`] stays alive across Hidden so the inner
+/// shell keeps its scrollback / cwd / state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalState {
+    Hidden,
+    Normal,
+    Maximized,
 }
 
 impl App {
@@ -66,8 +85,9 @@ impl App {
             active: 0,
             chat: ChatPane::new(GOAL, config, config_warning, rt, store),
             chat_focused: false,
-            chat_collapsed: false,
+            chat_state: ChatState::Normal,
             terminal: None,
+            terminal_state: TerminalState::Hidden,
             term_focused: false,
             quit: false,
             help_open: false,
@@ -119,12 +139,39 @@ impl App {
     }
 
     fn render(&mut self, frame: &mut Frame) {
-        let bottom_h = if self.terminal.is_some() {
+        let term_visible = self.terminal.is_some() && self.terminal_state != TerminalState::Hidden;
+        let term_max = term_visible && self.terminal_state == TerminalState::Maximized;
+        let chat_max = !term_max && self.chat_state == ChatState::Maximized;
+
+        if term_max || chat_max {
+            let chunks = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)])
+                .split(frame.area());
+            self.render_tab_bar(frame, chunks[0]);
+            if term_max {
+                if let Some(t) = self.terminal.as_mut() {
+                    t.render(frame, chunks[1], self.term_focused);
+                }
+            } else {
+                self.chat.render(frame, chunks[1], self.chat_focused);
+            }
+            if self.help_open {
+                render_help_overlay(
+                    frame,
+                    &self.global_help(),
+                    &self.tabs[self.active].help_sections(),
+                );
+            }
+            return;
+        }
+
+        let bottom_h: u16 = if term_visible {
             16
-        } else if self.chat_collapsed {
-            1
         } else {
-            self.chat.height()
+            match self.chat_state {
+                ChatState::Collapsed => 1,
+                ChatState::Normal => self.chat.height(),
+                ChatState::Maximized => unreachable!(),
+            }
         };
         let chunks = Layout::vertical([
             Constraint::Length(1),
@@ -137,9 +184,11 @@ impl App {
         self.render_tab_bar(frame, chunks[0]);
         self.tabs[self.active].render(frame, chunks[1]);
         self.render_hint_bar(frame, chunks[2]);
-        if let Some(term) = self.terminal.as_mut() {
-            term.render(frame, chunks[3], self.term_focused);
-        } else if self.chat_collapsed {
+        if term_visible {
+            if let Some(t) = self.terminal.as_mut() {
+                t.render(frame, chunks[3], self.term_focused);
+            }
+        } else if self.chat_state == ChatState::Collapsed {
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(
@@ -147,7 +196,7 @@ impl App {
                         Style::default().fg(Color::DarkGray).italic(),
                     ),
                     Span::styled(
-                        "— \\ to expand · ` for terminal",
+                        "— \\ cycles · ` for terminal · i to focus chat",
                         Style::default().fg(Color::DarkGray),
                     ),
                 ])),
@@ -192,8 +241,8 @@ impl App {
             push("?", "help", true, &mut spans);
             push("q", "quit", true, &mut spans);
             push("i", "chat", true, &mut spans);
-            push("\\", "chat fold", true, &mut spans);
-            push("`", "term", true, &mut spans);
+            push("\\", "chat size", true, &mut spans);
+            push("`", "term size", true, &mut spans);
             push("!", "shell", true, &mut spans);
             push("Tab", "cycle", true, &mut spans);
             spans.push(Span::styled("  │  ", Style::default().fg(Color::DarkGray)));
@@ -213,8 +262,8 @@ impl App {
                     ("q", "Quit"),
                     ("i", "Focus chat input"),
                     ("Esc", "Defocus chat or terminal → return to tab"),
-                    ("\\", "Collapse / expand chat pane"),
-                    ("`", "Toggle inline pty terminal in bottom slot"),
+                    ("\\", "Cycle chat: collapsed → normal → maximized"),
+                    ("`", "Cycle terminal: hidden → normal → maximized (state preserved)"),
                     ("!", "Suspend to $SHELL (exit shell to return)"),
                     ("Tab / S-Tab", "Cycle tabs"),
                     ("1..9", "Jump to tab N"),
@@ -300,14 +349,9 @@ impl App {
         match key.code {
             KeyCode::Char('?') => self.help_open = true,
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('i') => {
-                if self.chat_collapsed {
-                    self.chat_collapsed = false;
-                }
-                self.chat_focused = true;
-            }
-            KeyCode::Char('\\') => self.chat_collapsed = !self.chat_collapsed,
-            KeyCode::Char('`') => self.toggle_terminal(),
+            KeyCode::Char('i') => self.focus_chat(),
+            KeyCode::Char('\\') => self.cycle_chat_state(),
+            KeyCode::Char('`') => self.cycle_terminal_state(),
             KeyCode::Char('!') => self.pending_shell = true,
             KeyCode::Tab => self.active = (self.active + 1) % self.tabs.len(),
             KeyCode::BackTab => {
@@ -323,19 +367,68 @@ impl App {
         }
     }
 
-    fn toggle_terminal(&mut self) {
-        if self.terminal.is_some() {
-            self.terminal = None;
-            self.term_focused = false;
-        } else {
-            match TerminalPane::spawn(14, 80) {
-                Ok(t) => {
-                    self.terminal = Some(t);
-                    self.term_focused = true;
-                }
-                Err(_) => {}
-            }
+    /// `i` — focus the chat input. If the chat is collapsed, expand it
+    /// to Normal first so the input has somewhere to draw.
+    fn focus_chat(&mut self) {
+        if self.chat_state == ChatState::Collapsed {
+            self.chat_state = ChatState::Normal;
         }
+        // Hide the inline terminal so chat actually shows up.
+        if self.terminal.is_some() && self.terminal_state != TerminalState::Hidden {
+            self.terminal_state = TerminalState::Hidden;
+            self.term_focused = false;
+        }
+        self.chat_focused = true;
+    }
+
+    /// `\` — cycle chat: Collapsed → Normal → Maximized → Collapsed.
+    fn cycle_chat_state(&mut self) {
+        self.chat_state = match self.chat_state {
+            ChatState::Collapsed => ChatState::Normal,
+            ChatState::Normal => ChatState::Maximized,
+            ChatState::Maximized => ChatState::Collapsed,
+        };
+        if self.chat_state == ChatState::Collapsed {
+            self.chat_focused = false;
+        }
+        // Bringing chat forward: hide the terminal layer so chat is visible.
+        if self.terminal.is_some() && self.terminal_state != TerminalState::Hidden {
+            self.terminal_state = TerminalState::Hidden;
+            self.term_focused = false;
+        }
+    }
+
+    /// `` ` `` — cycle inline terminal: Hidden → Normal → Maximized → Hidden.
+    /// Spawns the pty lazily on the first transition out of Hidden; never
+    /// drops the [`TerminalPane`] while the pty is alive, so going back to
+    /// Hidden preserves the inner shell's state (history, cwd, scrollback).
+    fn cycle_terminal_state(&mut self) {
+        if self.terminal.is_none() {
+            match TerminalPane::spawn(14, 80) {
+                Ok(t) => self.terminal = Some(t),
+                Err(_) => return,
+            }
+            self.terminal_state = TerminalState::Normal;
+            self.term_focused = true;
+            self.chat_focused = false;
+            return;
+        }
+        self.terminal_state = match self.terminal_state {
+            TerminalState::Hidden => {
+                self.term_focused = true;
+                self.chat_focused = false;
+                TerminalState::Normal
+            }
+            TerminalState::Normal => {
+                self.term_focused = true;
+                self.chat_focused = false;
+                TerminalState::Maximized
+            }
+            TerminalState::Maximized => {
+                self.term_focused = false;
+                TerminalState::Hidden
+            }
+        };
     }
 }
 
