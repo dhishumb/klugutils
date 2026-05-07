@@ -167,8 +167,9 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `!clear`                  | Clear the transcript view                             |
 | `!index [path] [--reset]` | Walk + embed the repo for !search / Coder layer       |
 | `!search <query>`         | Cosine top-k snippets                                 |
+| `!rules` / `!rules reload`| List / reload merged rules                            |
+| `!lint <path>`            | Run native lints over one file in the worktree        |
 | `!agent <utterance>`      | *(coming, Phase D)* Coding-agent loop                 |
-| `!rules` / `!rules reload`| *(coming, Phase B)* List / reload merged rules        |
 
 ### Browsing the transcript
 

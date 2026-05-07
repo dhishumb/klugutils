@@ -1,11 +1,10 @@
 # Rules layer (`~/.kludge/rules.toml` + `<repo>/.kludge/rules.toml`)
 
-Status: **planned for Phase B**. The schema below is the target; loader
-+ enforcement land with that phase. See
-[`docs/CODER.md`](../CODER.md) for the phase plan.
+Status: **live (Phase B done)**. Loader + native lint shipped. The
+system-prompt integration with the coder loop ties in with Phase D/E.
 
-This guide describes the rule schema so you can start drafting your
-project's `rules.toml` while the code lands.
+This guide describes the rule schema and the chat commands that work
+today.
 
 ## Where they live
 
@@ -15,11 +14,17 @@ project's `rules.toml` while the code lands.
 | `<repo>/.kludge/rules.toml`           | Per-project rules — **checked into the repo**.         |
 
 Loaded together; **project wins** on conflicting keys. List entries
-are concatenated and de-duplicated. Project lints are appended over
-user lints. Both files are optional.
+are concatenated and de-duplicated (case-sensitive). Project lints are
+appended after user lints. Both files are optional. The user file path
+honours `$KLUDGE_RULES_PATH`; the project file is found by walking up
+from cwd looking for `.kludge/rules.toml`.
 
 `!rules` lists the active merged ruleset; `!rules reload` re-reads
 both files. `!reload` does so implicitly.
+
+`!lint <path>` runs the loaded native lints over a single file in the
+worktree — handy for trying out a new lint without invoking the
+coder loop.
 
 ## Schema
 

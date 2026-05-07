@@ -3,6 +3,7 @@ mod app;
 mod chat;
 mod config;
 mod lsp;
+mod rules;
 mod runtime;
 mod store;
 mod tabs;

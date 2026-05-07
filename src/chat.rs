@@ -20,6 +20,7 @@ use crate::agents::plan::{Plan, PlanSource, extract_plan};
 use crate::agents::router::{MatchInput, route};
 use crate::agents::{AgentEvent, AgentManager, Usage};
 use crate::config::Config;
+use crate::rules::{Rules, Severity};
 use crate::store::Store;
 use crate::tabs::{Attachment, ChatContext};
 
@@ -51,6 +52,7 @@ pub struct ChatPane {
     transcripts_tree: sled::Tree,
     ctx_jobs: Vec<CtxJob>,
     index: Index,
+    rules: Rules,
 
     in_flight: std::collections::BTreeMap<String, InFlightTurn>,
     usage_by_agent: std::collections::BTreeMap<String, Usage>,
@@ -205,9 +207,13 @@ impl ChatPane {
             config.coder.index.clone(),
         )
         .expect("open coder index trees");
+        let (rules, rule_warnings) = Rules::load();
         let mut transcript: Vec<Entry> = Vec::new();
         if let Some(w) = &config_warning {
             transcript.push(Entry::Error(format!("config: {w}")));
+        }
+        for w in &rule_warnings {
+            transcript.push(Entry::Error(format!("rules: {w}")));
         }
         let default = agents
             .config()
@@ -235,6 +241,7 @@ impl ChatPane {
             transcripts_tree,
             ctx_jobs: Vec::new(),
             index,
+            rules,
             in_flight: std::collections::BTreeMap::new(),
             usage_by_agent: std::collections::BTreeMap::new(),
             session_usage: Usage::default(),
@@ -1013,6 +1020,8 @@ impl ChatPane {
             "clear" => self.cmd_clear(),
             "index" => self.cmd_index(&rest),
             "search" => self.cmd_search(&rest),
+            "rules" => self.cmd_rules(&rest),
+            "lint" => self.cmd_lint(&rest),
             other => self
                 .transcript
                 .push(Entry::Error(format!("unknown command: !{other}"))),
@@ -1381,6 +1390,103 @@ impl ChatPane {
             Err(e) => self
                 .transcript
                 .push(Entry::Error(format!("search failed: {e}"))),
+        }
+    }
+
+    fn cmd_rules(&mut self, rest: &[&str]) {
+        if rest.first() == Some(&"reload") {
+            let (r, warnings) = Rules::load();
+            for w in &warnings {
+                self.transcript.push(Entry::Error(format!("rules: {w}")));
+            }
+            self.rules = r;
+        }
+        if self.rules.sources.is_empty() {
+            self.transcript.push(Entry::System(
+                "no rules.toml found · ~/.kludge/rules.toml or <repo>/.kludge/rules.toml".into(),
+            ));
+            return;
+        }
+        for p in &self.rules.sources {
+            self.transcript
+                .push(Entry::System(format!("source: {}", p.display())));
+        }
+        self.transcript.push(Entry::System(format!(
+            "{} text rule(s) across {} section(s); {} lint(s)",
+            self.rules.rule_count(),
+            self.rules.sections.len(),
+            self.rules.lints.len(),
+        )));
+        for (section, items) in &self.rules.sections {
+            self.transcript
+                .push(Entry::System(format!("  [{}] · {} entry(ies)", section, items.len())));
+        }
+        for lint in &self.rules.lints {
+            self.transcript.push(Entry::System(format!(
+                "  lint {} ({})",
+                lint.name,
+                lint.severity.label(),
+            )));
+        }
+    }
+
+    fn cmd_lint(&mut self, rest: &[&str]) {
+        if self.rules.lints.is_empty() {
+            self.transcript.push(Entry::System(
+                "no lints loaded · add [[lints]] to rules.toml".into(),
+            ));
+            return;
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let raw = if rest.is_empty() {
+            String::new()
+        } else {
+            rest.join(" ")
+        };
+        let target_path: PathBuf = if raw.is_empty() {
+            self.transcript
+                .push(Entry::Error("usage: !lint <path>".into()));
+            return;
+        } else {
+            let p = PathBuf::from(&raw);
+            if p.is_absolute() { p } else { cwd.join(&p) }
+        };
+        let content = match std::fs::read_to_string(&target_path) {
+            Ok(c) => c,
+            Err(e) => {
+                self.transcript
+                    .push(Entry::Error(format!("read failed: {e}")));
+                return;
+            }
+        };
+        let rel = target_path
+            .strip_prefix(&cwd)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| target_path.display().to_string());
+        let findings = self.rules.lint_file(&rel, &content);
+        if findings.is_empty() {
+            self.transcript
+                .push(Entry::System(format!("no findings · {}", rel)));
+            return;
+        }
+        self.transcript.push(Entry::System(format!(
+            "{} finding(s) · {}",
+            findings.len(),
+            rel
+        )));
+        for f in findings {
+            let line = format!(
+                "  {} [{}] {}:{} — {}",
+                f.severity.label(),
+                f.rule,
+                f.path,
+                f.line,
+                f.message
+            );
+            match f.severity {
+                Severity::Block => self.transcript.push(Entry::Error(line)),
+                _ => self.transcript.push(Entry::System(line)),
+            }
         }
     }
 
@@ -1784,6 +1890,8 @@ impl ChatPane {
             "!clear               clear the chat transcript (sessions stay live)",
             "!index [path] [--reset]  walk the repo, embed text files, persist for !search",
             "!search <query>      cosine search the index, top-k snippets",
+            "!rules [reload]      list (or reload) merged rules + lint count",
+            "!lint <path>         run native lints over a single file",
             "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
         ];
         for l in lines {
@@ -1908,10 +2016,17 @@ impl ChatPane {
             self.transcript
                 .push(Entry::Error(format!("config: {w}")));
         }
+        let (rules, rule_warnings) = Rules::load();
+        for w in &rule_warnings {
+            self.transcript.push(Entry::Error(format!("rules: {w}")));
+        }
+        self.rules = rules;
         let default = self.config.default_agent().unwrap_or_else(|| "(none)".into());
         self.transcript.push(Entry::System(format!(
-            "config reloaded · default agent: {default} · router: {}",
-            self.config.router.mode
+            "config reloaded · default agent: {default} · router: {} · {} rule(s) · {} lint(s)",
+            self.config.router.mode,
+            self.rules.rule_count(),
+            self.rules.lints.len(),
         )));
     }
 

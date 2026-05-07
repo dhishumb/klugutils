@@ -92,17 +92,33 @@ snapshots / multi-repo querying, a Qdrant adapter behind the same
 - Public API (`open` / `index_repo` / `search` / `clear` / `chunk_count`)
   unchanged — chat code untouched.
 
-### Phase B — Rules layer
-- `src/rules.rs` loads `~/.kludge/rules.toml` (user) + `<repo>/.kludge/rules.toml` (project), merges with project winning on
-  conflicts, dedups list entries, appends project lints over user lints.
+### Phase B — Rules layer  · DONE
+- `src/rules.rs` loads `~/.kludge/rules.toml` (user; or
+  `$KLUDGE_RULES_PATH`) + `<repo>/.kludge/rules.toml` (project,
+  walked up from cwd). Both optional; missing files are silently
+  empty. Project entries are appended after user entries and
+  duplicates are dropped (case-sensitive); lints are concatenated
+  user-then-project.
 - Two surfaces:
-  - `Rules::system_prompt()` — flatten free-form text rules into a
-    block that prepends to every coder/planner/reviewer prompt.
-  - `Rules::run_native_lint(diff)` — apply regex-based deny / require
-    rules against changed files; return advisory findings.
-- Chat commands: `!rules` (list active), `!rules reload`. Lives also in
-  `!reload`.
-- See [`guides/rules.md`](guides/rules.md) (stub until landed).
+  - `Rules::system_prompt()` — flatten the merged free-form sections
+    into a `[kludge rules — observe these for every change]` block
+    suitable for prepending to a system prompt. Wired in Phase D/E
+    when the coder loop actually dispatches.
+  - `Rules::lint_file(path, content)` — apply regex-based deny /
+    require rules against a single file. Returns `Finding` advisory
+    annotations.
+- Lints support `name`, `message`, `severity`
+  (`info` / `warn` / `block`), `paths` / `exclude` (globs via
+  `globset`), `deny` regex, and a `require` + optional `preceding`
+  pair for "must have a doc comment above pub fn"-style rules. Bad
+  regexes / globs are skipped per-rule with a transcript warning so
+  one broken rule doesn't disable the rest.
+- Chat commands:
+  - `!rules` — list sources, count rules + sections + lints.
+  - `!rules reload` — re-read both files.
+  - `!lint <path>` — run lints over a single file in the worktree.
+  - `!reload` also re-reads rules.
+- See [`guides/rules.md`](guides/rules.md).
 
 ### Phase C — Coder scaffolding & config
 - `src/agents/coder/mod.rs` with `Coder { rules, index, agents,

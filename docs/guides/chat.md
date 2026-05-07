@@ -254,5 +254,6 @@ streams. Transcripts are stored as JSON in sled.
 | `!clear`              | Clear the transcript view (sessions stay live)        |
 | `!index [path] [--reset]` | Walk + embed the repo. See [indexing.md](indexing.md). |
 | `!search <query>`     | Cosine top-k snippets over the indexed repo           |
+| `!rules` / `!rules reload` | List or reload merged rules. See [rules.md](rules.md). |
+| `!lint <path>`        | Run native lints over one file in the worktree        |
 | `!agent <utterance>`  | *(coming, Phase D)* Decompose → generate → apply → test → review |
-| `!rules` / `!rules reload` | *(coming, Phase B)* List / reload merged rules    |
