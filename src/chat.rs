@@ -53,6 +53,11 @@ pub struct ChatPane {
     in_flight: std::collections::BTreeMap<String, InFlightTurn>,
     usage_by_agent: std::collections::BTreeMap<String, Usage>,
     session_usage: Usage,
+
+    viewport_top: usize,
+    auto_follow: bool,
+    last_viewport_height: u16,
+    last_max_offset: usize,
 }
 
 struct InFlightTurn {
@@ -218,6 +223,10 @@ impl ChatPane {
             in_flight: std::collections::BTreeMap::new(),
             usage_by_agent: std::collections::BTreeMap::new(),
             session_usage: Usage::default(),
+            viewport_top: 0,
+            auto_follow: true,
+            last_viewport_height: 0,
+            last_max_offset: 0,
         };
         chat.refresh_embeddings();
         chat
@@ -309,10 +318,43 @@ impl ChatPane {
                 Style::default().fg(Color::LightYellow).italic(),
             )));
         }
+        let viewport_w = layout[0].width;
+        let viewport_h = layout[0].height;
+        let total_lines = total_wrapped_height(&lines, viewport_w);
+        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let max_offset = total_lines.saturating_sub(viewport_h as usize);
+        if self.auto_follow {
+            self.viewport_top = max_offset;
+        } else if self.viewport_top > max_offset {
+            self.viewport_top = max_offset;
+        }
+        self.last_viewport_height = viewport_h;
+        self.last_max_offset = max_offset;
         frame.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }),
+            para.scroll((self.viewport_top as u16, 0)),
             layout[0],
         );
+        if !self.auto_follow && max_offset > self.viewport_top {
+            // Tiny "more below" indicator overlaid at the bottom-right.
+            let hint = format!(
+                " ↓ {} more · End to follow ",
+                max_offset - self.viewport_top
+            );
+            let w = (hint.len() as u16).min(layout[0].width);
+            let area = Rect {
+                x: layout[0].x + layout[0].width.saturating_sub(w),
+                y: layout[0].y + layout[0].height.saturating_sub(1),
+                width: w,
+                height: 1,
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    hint,
+                    Style::default().fg(Color::Black).bg(Color::LightYellow),
+                ))),
+                area,
+            );
+        }
 
         let arrow_color = if focused {
             Color::LightMagenta
@@ -369,11 +411,37 @@ impl ChatPane {
             }
         }
         match key.code {
+            KeyCode::Up => {
+                self.scroll_by(-1);
+                return;
+            }
+            KeyCode::Down => {
+                self.scroll_by(1);
+                return;
+            }
+            KeyCode::PageUp => {
+                self.scroll_by(-(self.last_viewport_height.saturating_sub(1) as i32));
+                return;
+            }
+            KeyCode::PageDown => {
+                self.scroll_by(self.last_viewport_height.saturating_sub(1) as i32);
+                return;
+            }
+            KeyCode::Home => {
+                self.viewport_top = 0;
+                self.auto_follow = false;
+                return;
+            }
+            KeyCode::End => {
+                self.auto_follow = true;
+                return;
+            }
             KeyCode::Char(c) => self.input.push(c),
             KeyCode::Backspace => {
                 self.input.pop();
             }
             KeyCode::Enter => {
+                self.auto_follow = true;
                 let line = std::mem::take(&mut self.input);
                 let trimmed = line.trim().to_string();
                 if trimmed.is_empty() {
@@ -927,6 +995,7 @@ impl ChatPane {
             "load" => self.cmd_load(&rest),
             "transcripts" => self.cmd_transcripts(),
             "cancel" => self.cmd_cancel(),
+            "clear" => self.cmd_clear(),
             other => self
                 .transcript
                 .push(Entry::Error(format!("unknown command: !{other}"))),
@@ -1202,6 +1271,29 @@ impl ChatPane {
         for e in saved.entries {
             self.transcript.push(entry_from_saved(e));
         }
+    }
+
+    fn scroll_by(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        if self.auto_follow {
+            self.viewport_top = self.last_max_offset;
+            self.auto_follow = false;
+        }
+        let next = self.viewport_top as i64 + delta as i64;
+        let next = next.max(0) as usize;
+        let next = next.min(self.last_max_offset);
+        self.viewport_top = next;
+        if next >= self.last_max_offset {
+            self.auto_follow = true;
+        }
+    }
+
+    fn cmd_clear(&mut self) {
+        self.transcript.clear();
+        self.transcript
+            .push(Entry::System("transcript cleared".into()));
     }
 
     fn cmd_cancel(&mut self) {
@@ -1595,6 +1687,8 @@ impl ChatPane {
             "!load <name>         append a saved transcript into the current pane",
             "!transcripts         list saved transcripts",
             "!cancel              send session/cancel to every live agent session",
+            "!clear               clear the chat transcript (sessions stay live)",
+            "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
         ];
         for l in lines {
             self.transcript.push(Entry::System(l.into()));
@@ -2031,6 +2125,28 @@ fn entry_from_saved(s: SavedEntry) -> Entry {
         SavedEntry::System(text) => Entry::System(text),
         SavedEntry::Error(text) => Entry::Error(text),
     }
+}
+
+fn total_wrapped_height(lines: &[Line<'_>], width: u16) -> usize {
+    if width == 0 {
+        return lines.len();
+    }
+    let w = width as usize;
+    lines
+        .iter()
+        .map(|l| {
+            let chars: usize = l
+                .spans
+                .iter()
+                .map(|s| s.content.chars().count())
+                .sum();
+            if chars == 0 {
+                1
+            } else {
+                (chars + w - 1) / w
+            }
+        })
+        .sum()
 }
 
 fn fmt_tokens(n: u32) -> String {
