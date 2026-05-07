@@ -38,7 +38,22 @@ Recommended external tools (auto-detected, optional):
 - `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`
   — LSP diagnostics in the editor
 
-Press `?` inside the app for a full keybind reference.
+Press `?` inside the app for a full keybind reference, or read
+[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) for the prose version.
+
+## Docs
+
+| Path                                      | What lives here                                |
+| ----------------------------------------- | ---------------------------------------------- |
+| [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) | Top-level user guide (start here)              |
+| [`docs/guides/files.md`](docs/guides/files.md) | Files-tab walkthrough                       |
+| [`docs/guides/http.md`](docs/guides/http.md)   | HTTP-tab walkthrough                        |
+| [`docs/guides/chat.md`](docs/guides/chat.md)   | Chat pane + multi-agent setup               |
+| [`docs/guides/terminal.md`](docs/guides/terminal.md) | Inline pty terminal                   |
+| [`docs/guides/config.md`](docs/guides/config.md)   | Every key in `~/.kludge/config.toml`     |
+| [`docs/guides/keybindings.md`](docs/guides/keybindings.md) | One-page keybinding cheatsheet   |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)     | Module diagram, data flow                |
+| [`docs/AGENTS.md`](docs/AGENTS.md)         | Multi-agent design + phased rollout            |
 
 ## Repo guide
 
@@ -46,7 +61,6 @@ Press `?` inside the app for a full keybind reference.
 | -------------------------- | ------------------------------------------------ |
 | `src/`                     | App source. Tabs under `src/tabs/<name>/`.       |
 | `CLAUDE.md`                | Project guidance for AI contributors.            |
-| `docs/ARCHITECTURE.md`     | Module diagram, data flow, persistence layout.   |
 | `.claude/agents/`          | Specialist agents (Ratatui, sled).               |
 | `.claude/skills/add-tab/`  | Step-by-step for adding a new tab.               |
 

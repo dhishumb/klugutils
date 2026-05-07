@@ -1,0 +1,254 @@
+# Chat & agents
+
+The chat pane sits below every tab. It can route prompts to one or
+several configured agents (claude, aider, opencode, copilot, ollama, …)
+over ACP, fan out for comparison, extract a structured `Plan` from
+responses, and execute that plan with confirmation.
+
+If you've never set up an agent before, see the **Setting up an agent**
+section below.
+
+## Focus
+
+- `i` (any tab, no widget capturing input): focuses the chat input.
+- `Esc`: leave chat focus.
+- `\`: collapse / expand the chat pane.
+- `` ` ``: toggle inline pty terminal in the chat slot (chat
+  disappears while terminal is open).
+
+The pane title shows the current routing decision and running token
+total: `chat (focused) · route: auto→claude · ∑12.3k in / 4.2k out`.
+
+## Browsing the transcript
+
+While chat is focused:
+
+| Key             | Action                                |
+| --------------- | ------------------------------------- |
+| `↑` / `↓`       | Scroll one line                       |
+| `PgUp` / `PgDn` | Scroll one viewport                   |
+| `Home`          | Top of transcript                     |
+| `End`           | Jump to bottom and re-arm auto-follow |
+
+When you scroll up, a yellow `↓ N more · End to follow` chip pins to
+the bottom-right so you know more is below. New tokens / replies don't
+yank you back to the bottom unless you're already there or you press
+`End`. Submitting a new prompt also re-arms auto-follow.
+
+## Setting up an agent
+
+The default config ships with one in-process **echo** agent so you can
+sanity-check the plumbing. Real agents live behind ACP — kludge spawns
+their binary and speaks JSON-RPC 2.0 over stdio.
+
+1. Edit `~/.kludge/config.toml`. The default file already has stubs
+   for claude / aider / opencode / copilot / ollama-local. Uncomment
+   one (or write your own):
+
+   ```toml
+   [[agents]]
+   name        = "claude"
+   kind        = "acp"
+   command     = ["claude-code-acp"]   # ACP-speaking binary on $PATH
+   roles       = ["plan", "review", "long-context"]
+   weight      = 1.0
+   description = "long-context plan/review specialist"
+   # optional:
+   timeout_ms    = 30000
+   system_prompt = "You answer in plans wrapped in <plan> tags."
+   ```
+
+2. In chat, run **`!reload`** to re-read the config.
+3. **`!agents`** to confirm it shows up (`live`/`idle` per-agent).
+4. **`!route claude`** pins routing to it for the rest of the session.
+   `!route auto` reverts.
+5. To make it the default at startup, set in `[chat]`:
+   `default_routing = "claude"` and `!reload`.
+
+The first prompt after pinning lazily spawns the child process; the
+session is cached and reused for subsequent prompts.
+
+## Routing
+
+The router runs every time you submit a prompt. It picks one or more
+agents to send the message to.
+
+| `[chat] default_routing` | Effect                                          |
+| ------------------------ | ----------------------------------------------- |
+| `"auto"`                 | Use `[router]` rules (default)                  |
+| `"broadcast"`            | Always fan out to every matching primary        |
+| `"<agent name>"`         | Always send to that agent                       |
+
+Override per-session:
+
+| Command           | Action                                                 |
+| ----------------- | ------------------------------------------------------ |
+| `!route <name>`   | Pin routing to one agent                               |
+| `!route auto`     | Revert to config-driven routing                        |
+| `!broadcast`      | Toggle one-shot fan-out for the next prompt            |
+
+### Modes (`[router] mode`)
+
+- **`rules`** (default) — match `[routes]` keys against the prompt and
+  active tab. First match wins. See the [config guide](config.md) for
+  the rule syntax.
+- **`embeddings`** — embed the prompt + each agent's `description`
+  (or `roles`) via a local Ollama instance, rank by cosine similarity,
+  pick top-`top_k`. Falls back to rules on any error or timeout.
+  Requires `ollama serve` running with the `model` pulled.
+
+A short note above each turn shows what the router decided:
+`router ▸ claude (rule key)` or `router ▸ claude, aider (broadcast · embeddings · claude=0.78, aider=0.61)`.
+
+## Broadcasting
+
+When you fan out to multiple agents, kludge merges the results using
+one of three strategies:
+
+| Strategy      | Behavior                                                                |
+| ------------- | ----------------------------------------------------------------------- |
+| `first-good`  | Declare a winner the moment any plan ≥ `broadcast_threshold` lands. Falls back to vote if nobody crosses. |
+| `vote`        | Wait for everyone, score each on `0.5·conf + 0.2·steps + 0.1·touches + 0.2·body_len`, pick highest |
+| `none`        | No merge — all responses stay expanded side by side                     |
+
+Configure default in `[chat]` (`broadcast_strategy`, `broadcast_threshold`).
+Override per session with **`!strategy first-good | vote | none | auto`**.
+
+Loser lanes get tagged `[loser · agent · superseded]` and collapsed to a
+one-line preview. Their incoming tokens are dropped.
+
+## Attachments
+
+You can hand the agent extra context for the next turn.
+
+| Command                | Action                                                   |
+| ---------------------- | -------------------------------------------------------- |
+| `!attach <path>`       | Queue a file as `Attachment::File`                       |
+| `!detach`              | Clear all queued attachments                             |
+| `!file <p>[:s[-e]]`    | Read file (with optional 1-indexed line range), queue it |
+| `!grep <pattern>`      | Run `rg` (or `grep -rn`); attach output                  |
+| `!sh <cmd>`            | Run `sh -c <cmd>`; attach `cmd / exit / stdout / stderr` |
+| `!ctx`                 | Dump the active tab's `ChatContext` into transcript      |
+
+`!grep` and `!sh` run async on the runtime; you'll see
+`running: <label> …` then `<label>: N bytes · ok|failed` when done.
+
+In addition, the active tab's `ChatContext` is auto-attached when
+`[chat] attach_active_tab = true` (default). Files tab provides the
+current path / dirty buffer; HTTP tab provides the current request +
+last response summary.
+
+## Plans
+
+Agents can return a structured plan inside a `<plan>{...}</plan>` JSON
+block at the end of their response. kludge parses it and renders a card
+under the response. Free-form responses with numbered or bulleted steps
+get a heuristic plan as a fallback.
+
+```json
+<plan>{
+  "summary": "split out the kv renderer",
+  "confidence": 0.85,
+  "steps": [
+    { "kind": "edit", "target": "src/tabs/http.rs",
+      "description": "extract render_kv_table",
+      "content": "..." },
+    { "kind": "run", "description": "check",
+      "command": "cargo check" }
+  ],
+  "touches": ["src/tabs/http.rs"]
+}</plan>
+```
+
+The card tags itself `json` or `heuristic` so you can tell at a glance
+how structured the answer is.
+
+## Applying a plan
+
+| Command            | Action                                                 |
+| ------------------ | ------------------------------------------------------ |
+| `!apply`           | Execute the most recent plan, gating each step on y/n  |
+| `!apply --yolo`    | Same, no per-step prompts                              |
+
+Per-step preview:
+
+- **edit** — unified diff against the file on disk (via the `similar`
+  crate). On `y` kludge writes the new `content` to `target`,
+  creating any missing parent dirs.
+- **run / test** — prints the literal `$ <command>`. On `y` kludge
+  spawns `sh -c <command>`, streams stdout / stderr / exit code into
+  the transcript when it finishes.
+- **read / question / other** — just the description.
+
+While confirming: `y` runs · `n` skips · `a` switches the rest to yolo
+· `q` / `Esc` aborts. Loser entries from broadcast turns are skipped
+when picking the most recent plan.
+
+## Cancelling
+
+| Command       | Action                                              |
+| ------------- | --------------------------------------------------- |
+| `!cancel`     | Send `session/cancel` to every live agent session   |
+| `!reset`      | Drop the cached session for the active agent        |
+| `!reset all`  | Drop every cached session                           |
+
+`!cancel` over ACP becomes a `session/cancel` JSON-RPC notification.
+For the in-process echo agent it flips an atomic flag so the streaming
+loop bails between chunks.
+
+## Timeouts and fallback
+
+Set `[[agents]] timeout_ms = N` to arm a per-agent timeout. On expiry
+the chat sends `session/cancel`, mutes the lane, finalises whatever
+streamed in, and — if `[router] fallback` is set, exists, and isn't the
+same agent — re-prompts the fallback exactly once with the original
+text and attachments.
+
+## Token / usage accounting
+
+Each finalised assistant entry shows:
+
+```
+tokens: 1.2k in · 380 out · 1.6k total
+```
+
+The chat title bar shows running session totals (`· ∑12.3k in / 4.2k out`).
+
+ACP shims try to read `result.usage.{input,output}_tokens` (and
+`prompt_tokens` / `completion_tokens` aliases). If absent, kludge
+estimates from the rendered prompt at ~1.3 tokens/word.
+
+## Persisted transcripts
+
+| Command           | Action                                            |
+| ----------------- | ------------------------------------------------- |
+| `!save <name>`    | Persist the current transcript to `chat/transcripts` |
+| `!load <name>`    | Append a saved transcript back into the live pane |
+| `!transcripts`    | List saved transcripts                            |
+
+In-flight assistant turns are skipped on save so you don't get half
+streams. Transcripts are stored as JSON in sled.
+
+## Command reference
+
+| Command               | Action                                                |
+| --------------------- | ----------------------------------------------------- |
+| `!help`               | List commands in transcript                           |
+| `!agents`             | List agents and per-agent session state               |
+| `!route <name>` / `auto` | Pin / unpin routing                                |
+| `!broadcast`          | Toggle one-shot fan-out                               |
+| `!strategy <name>` / `auto` | first-good · vote · none · auto                 |
+| `!attach <path>`      | Queue file attachment                                 |
+| `!detach`             | Clear queued attachments                              |
+| `!file <p>[:s[-e]]`   | Read file (optional range) into next-turn context     |
+| `!grep <pattern>`     | Run rg/grep, queue output as attachment               |
+| `!sh <cmd>`           | Run `sh -c <cmd>`, queue output                       |
+| `!ctx`                | Dump the active tab's ChatContext                     |
+| `!reload`             | Re-read `~/.kludge/config.toml`                       |
+| `!reset` / `!reset all` | Tear down current / every cached session            |
+| `!apply [--yolo]`     | Execute most recent plan                              |
+| `!cancel`             | Send `session/cancel` to every live session           |
+| `!save <name>`        | Save transcript to sled                               |
+| `!load <name>`        | Append a saved transcript                             |
+| `!transcripts`        | List saved transcripts                                |
+| `!clear`              | Clear the transcript view (sessions stay live)        |
