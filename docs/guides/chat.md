@@ -256,4 +256,4 @@ streams. Transcripts are stored as JSON in sled.
 | `!search <query>`     | Cosine top-k snippets over the indexed repo           |
 | `!rules` / `!rules reload` | List or reload merged rules. See [rules.md](rules.md). |
 | `!lint <path>`        | Run native lints over one file in the worktree        |
-| `!agent <utterance>`  | Coder snapshot today (resolved roles + test cmd + counts); decompose/loop in Phase D/E |
+| `!agent [--dry] <utt>`| `--dry` prints a snapshot · without it, dispatches the planner role, renders a plan card, `y/n/q` to confirm. Per-step execution lands in Phase E. |

@@ -1,10 +1,9 @@
-//! Phase-C scaffolding for the coding-agent loop.
-//!
-//! Today this is mostly state holders + role/test-command resolution.
-//! The actual loop (decompose → generate → apply → test → review)
-//! lands in Phases D and E.
+//! Coder layer scaffolding (Phase C) + decomposer entry points
+//! (Phase D). Per-step iteration lands in Phase E.
 //!
 //! See [`docs/CODER.md`](../../../docs/CODER.md).
+
+pub mod decomposer;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

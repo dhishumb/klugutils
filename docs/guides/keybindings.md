@@ -169,7 +169,7 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `!search <query>`         | Cosine top-k snippets                                 |
 | `!rules` / `!rules reload`| List / reload merged rules                            |
 | `!lint <path>`            | Run native lints over one file in the worktree        |
-| `!agent <utterance>`      | Coder snapshot (Phase C); loop in Phases D / E        |
+| `!agent [--dry] <utt>`    | Decompose via the planner; plan card with y/n/q confirm. Per-step exec lands in Phase E. |
 
 ### Browsing the transcript
 

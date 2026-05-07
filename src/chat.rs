@@ -14,6 +14,9 @@ use tokio::runtime::Handle;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agents::coder::decomposer::{
+    CoderPlan, PromptInputs, build_prompt, extract_coder_plan,
+};
 use crate::agents::coder::{Coder, CoderRole, find_repo_root};
 use crate::agents::embeddings::EmbeddingsRouter;
 use crate::agents::index::Index;
@@ -55,6 +58,7 @@ pub struct ChatPane {
     index: Index,
     rules: Rules,
     coder: Coder,
+    coder_run: Option<CoderRun>,
 
     in_flight: std::collections::BTreeMap<String, InFlightTurn>,
     usage_by_agent: std::collections::BTreeMap<String, Usage>,
@@ -110,6 +114,29 @@ struct ApplySummary {
     executed: usize,
     skipped: usize,
     failed: usize,
+}
+
+struct CoderRun {
+    utterance: String,
+    planner_agent: String,
+    repo_root: PathBuf,
+    test_label: String,
+    coder_role: String,
+    reviewer_role: String,
+    phase: CoderRunPhase,
+}
+
+enum CoderRunPhase {
+    /// Waiting for the planner agent to finish streaming.
+    Decomposing,
+    /// Plan parsed and rendered; awaiting y/n/q.
+    AwaitingConfirm(CoderPlan),
+}
+
+#[derive(Clone, Copy)]
+enum CoderChoice {
+    Yes,
+    No,
 }
 
 enum ApplyMsg {
@@ -246,6 +273,7 @@ impl ChatPane {
             index,
             rules,
             coder,
+            coder_run: None,
             in_flight: std::collections::BTreeMap::new(),
             usage_by_agent: std::collections::BTreeMap::new(),
             session_usage: Usage::default(),
@@ -411,6 +439,25 @@ impl ChatPane {
         if !key.is_press() {
             return;
         }
+        if let Some(run) = self.coder_run.as_ref()
+            && matches!(run.phase, CoderRunPhase::AwaitingConfirm(_))
+        {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.coder_choice(CoderChoice::Yes);
+                    return;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.coder_choice(CoderChoice::No);
+                    return;
+                }
+                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+                    self.coder_choice(CoderChoice::No);
+                    return;
+                }
+                _ => return,
+            }
+        }
         if let Some(state) = self.apply.as_ref() {
             match (&state.phase, key.code) {
                 (ApplyPhase::AwaitConfirm, KeyCode::Char('y'))
@@ -498,6 +545,7 @@ impl ChatPane {
                     self.muted.remove(&agent);
                     self.in_flight.remove(&agent);
                     self.handle_broadcast_finish(&agent);
+                    self.try_finalize_coder(&agent);
                 }
                 AgentEvent::System(s) => self.transcript.push(Entry::System(s)),
                 AgentEvent::Error(e) => {
@@ -1399,55 +1447,292 @@ impl ChatPane {
     }
 
     fn cmd_agent(&mut self, rest: &[&str]) {
-        let utterance = rest.join(" ").trim().to_string();
+        let dry = rest.iter().any(|s| *s == "--dry");
+        let utterance: String = rest
+            .iter()
+            .filter(|s| !s.starts_with("--"))
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim()
+            .to_string();
+        if utterance.is_empty() {
+            self.transcript
+                .push(Entry::Error("usage: !agent [--dry] <utterance>".into()));
+            return;
+        }
+        if self.coder_run.is_some() {
+            self.transcript.push(Entry::Error(
+                "coder run already in progress · `!cancel` to abort".into(),
+            ));
+            return;
+        }
+
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let repo_root = find_repo_root(&cwd);
         let test = self.coder.resolve_test_command(&repo_root);
         let planner = self.coder.resolve_role(CoderRole::Planner);
         let coder_role = self.coder.resolve_role(CoderRole::Coder);
         let reviewer = self.coder.resolve_role(CoderRole::Reviewer);
-        let chunks = self.index.chunk_count();
-        let rule_count = self.rules.rule_count();
-        let lint_count = self.rules.lints.len();
 
-        if utterance.is_empty() {
-            self.transcript
-                .push(Entry::Error("usage: !agent <utterance>".into()));
+        let snapshot = |chat: &mut ChatPane| {
+            chat.transcript.push(Entry::System(format!(
+                "  utterance · {utterance}"
+            )));
+            chat.transcript.push(Entry::System(format!(
+                "  repo_root · {}",
+                repo_root.display()
+            )));
+            for r in [&planner, &coder_role, &reviewer] {
+                let suffix = if r.fallback { " (fallback)" } else { "" };
+                let agent = r
+                    .agent
+                    .clone()
+                    .unwrap_or_else(|| "(none configured)".into());
+                chat.transcript.push(Entry::System(format!(
+                    "  role · {:<8} → {agent}{suffix}",
+                    r.role.label()
+                )));
+            }
+            let test_label = if test.command.is_empty() {
+                "(none — set [coder.test].command or add a project marker)".to_string()
+            } else {
+                format!("{} · {}", test.command.join(" "), test.source)
+            };
+            chat.transcript
+                .push(Entry::System(format!("  test · {test_label}")));
+            chat.transcript.push(Entry::System(format!(
+                "  index · {} chunk(s); rules · {} entry(s), {} lint(s)",
+                chat.index.chunk_count(),
+                chat.rules.rule_count(),
+                chat.rules.lints.len()
+            )));
+        };
+
+        if dry {
+            self.transcript.push(Entry::System(
+                "agent run · --dry · snapshot only (no agent calls)".into(),
+            ));
+            snapshot(self);
             return;
         }
 
-        self.transcript
-            .push(Entry::System("agent run · scaffolding only (Phase D will wire the decomposer)".into()));
-        self.transcript
-            .push(Entry::System(format!("  utterance · {utterance}")));
-        self.transcript
-            .push(Entry::System(format!("  repo_root · {}", repo_root.display())));
-        for r in [&planner, &coder_role, &reviewer] {
-            let suffix = if r.fallback { " (fallback)" } else { "" };
-            let agent = r
-                .agent
-                .clone()
-                .unwrap_or_else(|| "(none configured)".into());
-            self.transcript.push(Entry::System(format!(
-                "  role · {:<8} → {agent}{suffix}",
-                r.role.label()
-            )));
-        }
-        let test_label = if test.command.is_empty() {
-            "(none — set [coder.test].command or add a project marker)".to_string()
-        } else {
-            format!("{} · {}", test.command.join(" "), test.source)
-        };
-        self.transcript
-            .push(Entry::System(format!("  test · {test_label}")));
-        self.transcript.push(Entry::System(format!(
-            "  index · {} chunk(s); rules · {} entry(s), {} lint(s)",
-            chunks, rule_count, lint_count
-        )));
-        if chunks == 0 {
-            self.transcript.push(Entry::System(
-                "  → no index yet; run !index before !agent (Phase D will auto-index)".into(),
+        // Real run: validate prerequisites then dispatch the planner.
+        let Some(planner_agent) = planner.agent.clone() else {
+            self.transcript.push(Entry::Error(
+                "no planner agent · set [coder.roles].planner or [chat].default_routing".into(),
             ));
+            return;
+        };
+        let coder_label = coder_role
+            .agent
+            .clone()
+            .unwrap_or_else(|| "(unset)".into());
+        let reviewer_label = reviewer
+            .agent
+            .clone()
+            .unwrap_or_else(|| "(unset)".into());
+        if self.index.chunk_count() == 0 {
+            self.transcript.push(Entry::Error(
+                "no index yet · run !index before !agent".into(),
+            ));
+            return;
+        }
+        if self.config.agent(&planner_agent).is_none() {
+            self.transcript
+                .push(Entry::Error(format!("planner agent missing: {planner_agent}")));
+            return;
+        }
+
+        // Retrieve top-K context for the decomposer.
+        let top_k = self.config.coder.top_k.max(1);
+        let hits = match self.index.search(&utterance, top_k) {
+            Ok(h) => h,
+            Err(e) => {
+                self.transcript
+                    .push(Entry::Error(format!("retrieval failed: {e}")));
+                return;
+            }
+        };
+
+        self.transcript.push(Entry::System(
+            "agent run · decomposing".into(),
+        ));
+        snapshot(self);
+        if hits.is_empty() {
+            self.transcript.push(Entry::System(
+                "  retrieval · no matches (planner gets utterance only)".into(),
+            ));
+        } else {
+            self.transcript
+                .push(Entry::System(format!("  retrieval · {} hit(s):", hits.len())));
+            for h in &hits {
+                self.transcript.push(Entry::System(format!(
+                    "    {:.2}  {}:{}-{}",
+                    h.score, h.path, h.start_line, h.end_line
+                )));
+            }
+        }
+
+        let test_label_for_run = if test.command.is_empty() {
+            "(none)".to_string()
+        } else {
+            format!("{} ({})", test.command.join(" "), test.source)
+        };
+
+        let prompt_text = build_prompt(&PromptInputs {
+            utterance: &utterance,
+            rules_block: &self.rules.system_prompt(),
+            repo_root: &repo_root.display().to_string(),
+            test_command: &test.command,
+            test_source: test.source,
+            planner: &planner_agent,
+            coder: &coder_label,
+            reviewer: &reviewer_label,
+            hits: &hits,
+            max_steps: self.config.coder.iteration.max_steps_total.max(1),
+            max_lines_per_hit: 60,
+        });
+
+        // Dispatch directly to the planner — bypass the routing layer
+        // so this isn't subject to the user's chat default.
+        if let Err(e) = self.agents.prompt(
+            &planner_agent,
+            prompt_text,
+            None,
+            Vec::new(),
+        ) {
+            self.transcript
+                .push(Entry::Error(format!("planner unreachable: {e}")));
+            return;
+        }
+        self.coder_run = Some(CoderRun {
+            utterance,
+            planner_agent,
+            repo_root,
+            test_label: test_label_for_run,
+            coder_role: coder_label,
+            reviewer_role: reviewer_label,
+            phase: CoderRunPhase::Decomposing,
+        });
+    }
+
+    /// Inspect a finalized assistant body to see if it belongs to an
+    /// in-flight coder decomposition; if so, parse the plan and
+    /// transition to AwaitingConfirm.
+    fn try_finalize_coder(&mut self, agent: &str) {
+        let Some(run) = self.coder_run.as_ref() else {
+            return;
+        };
+        if !matches!(run.phase, CoderRunPhase::Decomposing) {
+            return;
+        }
+        if run.planner_agent != agent {
+            return;
+        }
+        // Pull the most recent finalized assistant body for this agent.
+        let body = self
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Entry::Assistant {
+                    agent: a,
+                    body,
+                    streaming: false,
+                    ..
+                } if a == agent => Some(body.clone()),
+                _ => None,
+            });
+        let Some(body) = body else {
+            return;
+        };
+        match extract_coder_plan(&body, agent) {
+            Some(plan) => {
+                self.render_coder_plan(&plan);
+                self.transcript.push(Entry::System(
+                    "  confirm · y=accept (Phase E executes), n/q=abort".into(),
+                ));
+                if let Some(run) = self.coder_run.as_mut() {
+                    run.phase = CoderRunPhase::AwaitingConfirm(plan);
+                }
+            }
+            None => {
+                self.transcript.push(Entry::Error(
+                    "could not parse <coder-plan> JSON · check the planner's response".into(),
+                ));
+                self.coder_run = None;
+            }
+        }
+    }
+
+    fn render_coder_plan(&mut self, plan: &CoderPlan) {
+        let summary = if plan.summary.is_empty() {
+            "(no summary)"
+        } else {
+            plan.summary.as_str()
+        };
+        self.transcript.push(Entry::System(format!(
+            "plan ▸ {} · {} step(s) · conf {:.2}",
+            summary,
+            plan.steps.len(),
+            plan.confidence
+        )));
+        for (i, step) in plan.steps.iter().enumerate() {
+            let targets = if step.target_files.is_empty() {
+                "—".to_string()
+            } else {
+                step.target_files
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            self.transcript.push(Entry::System(format!(
+                "  {:>2}. [{}] {} — {}",
+                i + 1,
+                step.intent.label(),
+                targets,
+                step.description
+            )));
+            for h in &step.hints {
+                self.transcript
+                    .push(Entry::System(format!("       hint: {h}")));
+            }
+        }
+    }
+
+    fn coder_choice(&mut self, choice: CoderChoice) {
+        let Some(run) = self.coder_run.as_ref() else {
+            return;
+        };
+        let CoderRunPhase::AwaitingConfirm(plan) = &run.phase else {
+            return;
+        };
+        match choice {
+            CoderChoice::No => {
+                self.transcript
+                    .push(Entry::System("coder run · aborted".into()));
+                self.coder_run = None;
+            }
+            CoderChoice::Yes => {
+                let count = plan.steps.len();
+                let coder = run.coder_role.clone();
+                let reviewer = run.reviewer_role.clone();
+                let test_label = run.test_label.clone();
+                let repo = run.repo_root.display().to_string();
+                let utterance = run.utterance.clone();
+                self.transcript.push(Entry::System(format!(
+                    "coder run · accepted ({count} step(s)) · Phase E will execute"
+                )));
+                self.transcript.push(Entry::System(format!(
+                    "  next-up: invoke {coder} per step · run `{test_label}` · review with {reviewer}"
+                )));
+                self.transcript.push(Entry::System(format!(
+                    "  utterance was: \"{utterance}\" · repo: {repo}"
+                )));
+                self.coder_run = None;
+            }
         }
     }
 
@@ -1950,7 +2235,7 @@ impl ChatPane {
             "!search <query>      cosine search the index, top-k snippets",
             "!rules [reload]      list (or reload) merged rules + lint count",
             "!lint <path>         run native lints over a single file",
-            "!agent <utterance>   coder snapshot · loop wires in Phase D",
+            "!agent [--dry] <utt> decompose via planner role · y/n on the plan card · execute in Phase E",
             "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
         ];
         for l in lines {

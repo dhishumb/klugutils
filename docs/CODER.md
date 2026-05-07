@@ -139,19 +139,31 @@ snapshots / multi-repo querying, a Qdrant adapter behind the same
   resolved roles, resolved test command, index chunk count, rules
   count). The decomposer + iteration loop wire in with Phase D and E.
 
-### Phase D — Decomposer
-- `src/agents/coder/decomposer.rs`. Pseudocode:
-  ```
-  context = index.search(utterance, top_k)
-  prompt  = rules.system_prompt() + decomposer_template(utterance, context)
-  reply   = agents.prompt(roles.planner, prompt)
-  plan    = parse CoderPlan (extends extract_plan)
-  ```
-- `CoderPlan` reuses existing `Plan` JSON shape, extended with
-  `target_files` and `intent` per step.
-- Renders as a multi-step preview card; user confirms with the same
-  `y/n/a/q` flow used by `!apply`. `n` on a step removes it from the
-  run.
+### Phase D — Decomposer  · DONE
+- `src/agents/coder/decomposer.rs` defines `CoderPlan { summary,
+  steps, confidence, author }` and `CoderStep { description, intent,
+  target_files, hints }`. `StepIntent` is `edit / create / investigate
+  / run / other`.
+- `build_prompt(...)` constructs the planner-role user prompt:
+  rules block (from `Rules::system_prompt`) → user request →
+  detected workspace (repo root, test command, role assignments) →
+  retrieved context (top-k cosine snippets, line-clamped) → JSON
+  output spec inside `<coder-plan>...</coder-plan>` tags.
+- `extract_coder_plan(body, author)` parses the tagged block; falls
+  back to `<plan>...</plan>` when the planner deviated.
+- `!agent <utterance>` (or `!agent --dry <utterance>` for snapshot
+  only):
+  - Validates: planner agent set, index has chunks.
+  - Retrieves top-k via `Index::search`.
+  - Dispatches the planner directly (bypassing routing).
+  - Streams tokens like any agent turn.
+  - On Done, parses the plan and renders a card; prompt:
+    `confirm · y=accept (Phase E executes), n/q=abort`.
+  - User can press `y`/`n`/`q`/`Esc`. Phase D ends at confirmation —
+    accepting prints the next-up summary; the per-step execution
+    loop is Phase E.
+- Per-step removal during confirm (`n` on a single step) deferred to
+  Phase E when the executor lands.
 
 ### Phase E — Iteration loop
 - `src/agents/coder/loop.rs`, `step.rs`, `reviewer.rs`.
