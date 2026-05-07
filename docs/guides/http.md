@@ -103,15 +103,53 @@ Headers / Params persist only when you press `S` to save the request.
 
 ### Body
 
-A simple multi-line editor for the request body.
+The Body sub-tab carries a **kind selector** at the top — `t` cycles
+forward (`T` cycles back) through:
 
-| Key            | Action                       |
-| -------------- | ---------------------------- |
-| `e` / `Enter`  | Start editing                |
-| (editing) `Enter` | Insert a newline          |
-| (editing) `Esc`   | Stop editing              |
+| Kind   | What it does                                                                           |
+| ------ | -------------------------------------------------------------------------------------- |
+| None   | No body is sent. No `Content-Type` is auto-added.                                     |
+| Raw    | Free-form text body. Press `c` to edit the `Content-Type`; `e`/`Enter` edits the body. |
+| JSON   | Same multi-line editor as Raw; `Content-Type: application/json` is auto-set.          |
+| Form   | KV table (same UX as Headers / Params). Sent as `application/x-www-form-urlencoded`.  |
 
-Headers control `Content-Type` etc. — kludge doesn't auto-set anything.
+| Key (Body sub-tab)       | Action                                          |
+| ------------------------ | ----------------------------------------------- |
+| `t` / `T`                | Cycle kind forward / back                       |
+| (Raw) `c`                | Edit Content-Type                               |
+| (Raw / JSON) `e` / `Enter` | Start editing the body                        |
+| (editing body) `Enter`   | Insert a newline                                |
+| (editing) `Esc`          | Stop editing                                    |
+| (Form) `a` / `dd` / `Space` / `e` / `Enter` / `j` / `k` | Same KV editor as Headers/Params |
+
+If you set `Content-Type` explicitly under Headers, that wins — kludge
+won't overwrite it with the kind-default.
+
+### Auth
+
+The Auth sub-tab carries the same kind-selector pattern. `t` cycles
+forward (`T` cycles back) through:
+
+| Kind     | What it does                                                                       |
+| -------- | ---------------------------------------------------------------------------------- |
+| None     | No auth header / param.                                                            |
+| Bearer   | Adds `Authorization: Bearer <token>`.                                              |
+| Basic    | Adds `Authorization: Basic <base64(user:pass)>`.                                   |
+| API key  | Adds `<name>: <value>` either as a header or query param (toggle in-place).        |
+
+Every value runs through env-var substitution — `{{api_token}}` works
+in the bearer field just like it does in the URL.
+
+| Key (Auth sub-tab)       | Action                                              |
+| ------------------------ | --------------------------------------------------- |
+| `t` / `T`                | Cycle kind forward / back                           |
+| `j` / `k`                | Move between fields                                 |
+| `e` / `Enter`            | Edit the focused field                              |
+| `Esc` / `Enter` (in edit) | Stop editing                                       |
+| (API key) `Space`        | Toggle Header ↔ Query for the API key placement     |
+
+User-set `Authorization` headers under the Headers sub-tab override
+auth-generated ones (auth runs first, then user headers, last-wins).
 
 ### Scripts
 
@@ -207,12 +245,36 @@ The sidebar footer shows the current active env (`env: dev 1/3`).
 | `v`            | Create a new env (prompt for name)  |
 | `E`            | Cycle the active env forward        |
 
-Edit vars under the **Vars** request sub-tab — same KV table UX.
-Substitution happens at send time: `{{name}}` in URL / headers / params
-/ body is replaced with the active env's value.
+### Variables
+
+Edit them under the **Vars** request sub-tab. The KV editor is the same
+as Headers / Params: `j/k` to move, `a` to add, `Space` to toggle, `e`
+or `Enter` to edit a row, `Tab` while editing to swap key↔value, `dd`
+to delete. Variable edits **persist immediately** to the `http/envs`
+sled tree on every commit — no `S` save needed for env edits.
+
+Once defined, a variable substitutes anywhere `{{name}}` appears at
+send time:
+
+- the URL
+- query params (key and value)
+- request headers (key and value)
+- request body — Raw, JSON, and the Form sub-tab's KV pairs
+- the `Auth` sub-tab — Bearer token, Basic username / password, API
+  key name / value
+
+So you can write things like:
+
+```
+URL:           https://{{host}}/api/v1/orders
+Authorization: Bearer {{token}}        (Auth → Bearer)
+Body (JSON):   { "user": "{{user_id}}", "ts": "{{now}}" }
+```
+
+…and switch entire deploys with one `E`.
 
 The active env name is persisted across runs in the `http/meta` sled
-tree.
+tree, so kludge re-opens on the env you were last using.
 
 ## Saving / persistence
 

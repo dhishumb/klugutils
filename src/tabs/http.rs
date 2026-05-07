@@ -122,6 +122,129 @@ pub struct SavedRequest {
     pub params: Vec<KvPair>,
     #[serde(default)]
     pub body: String,
+    #[serde(default)]
+    pub body_kind: BodyKind,
+    #[serde(default)]
+    pub body_content_type: String,
+    #[serde(default)]
+    pub body_form: Vec<KvPair>,
+    #[serde(default)]
+    pub auth: Auth,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyKind {
+    #[default]
+    None,
+    Raw,
+    Json,
+    Form,
+}
+
+impl BodyKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Raw => "Raw",
+            Self::Json => "JSON",
+            Self::Form => "Form",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::None => Self::Raw,
+            Self::Raw => Self::Json,
+            Self::Json => Self::Form,
+            Self::Form => Self::None,
+        }
+    }
+    fn prev(self) -> Self {
+        match self {
+            Self::None => Self::Form,
+            Self::Raw => Self::None,
+            Self::Json => Self::Raw,
+            Self::Form => Self::Json,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Auth {
+    #[serde(default)]
+    pub kind: AuthKind,
+    #[serde(default)]
+    pub bearer_token: String,
+    #[serde(default)]
+    pub basic_username: String,
+    #[serde(default)]
+    pub basic_password: String,
+    #[serde(default)]
+    pub api_key_name: String,
+    #[serde(default)]
+    pub api_key_value: String,
+    #[serde(default)]
+    pub api_key_in: ApiKeyLocation,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthKind {
+    #[default]
+    None,
+    Bearer,
+    Basic,
+    ApiKey,
+}
+
+impl AuthKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Bearer => "Bearer",
+            Self::Basic => "Basic",
+            Self::ApiKey => "API key",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::None => Self::Bearer,
+            Self::Bearer => Self::Basic,
+            Self::Basic => Self::ApiKey,
+            Self::ApiKey => Self::None,
+        }
+    }
+    fn prev(self) -> Self {
+        match self {
+            Self::None => Self::ApiKey,
+            Self::Bearer => Self::None,
+            Self::Basic => Self::Bearer,
+            Self::ApiKey => Self::Basic,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeyLocation {
+    #[default]
+    Header,
+    Query,
+}
+
+impl ApiKeyLocation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Query => "query",
+        }
+    }
+    fn toggled(self) -> Self {
+        match self {
+            Self::Header => Self::Query,
+            Self::Query => Self::Header,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -161,6 +284,7 @@ enum KvWhich {
     Headers,
     Params,
     Vars,
+    Form,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -173,6 +297,7 @@ enum KvColumn {
 enum EditTarget {
     Url,
     Body,
+    BodyContentType,
     PreScript,
     PostScript,
     KvCell {
@@ -180,6 +305,11 @@ enum EditTarget {
         row: usize,
         column: KvColumn,
     },
+    AuthBearer,
+    AuthBasicUsername,
+    AuthBasicPassword,
+    AuthApiKeyName,
+    AuthApiKeyValue,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -285,6 +415,12 @@ pub struct HttpTab {
     headers_cursor: usize,
     params_cursor: usize,
     vars_cursor: usize,
+    form_cursor: usize,
+    auth_cursor: usize,
+    body_kind: BodyKind,
+    body_content_type: String,
+    body_form: Vec<KvPair>,
+    auth: Auth,
 
     url_field: UrlField,
     script_field: ScriptField,
@@ -344,6 +480,12 @@ impl HttpTab {
             headers_cursor: 0,
             params_cursor: 0,
             vars_cursor: 0,
+            form_cursor: 0,
+            auth_cursor: 0,
+            body_kind: BodyKind::default(),
+            body_content_type: String::new(),
+            body_form: Vec::new(),
+            auth: Auth::default(),
             url_field: UrlField::Method,
             script_field: ScriptField::Pre,
             response: ResponseState::None,
@@ -529,12 +671,24 @@ impl HttpTab {
                 self.headers = r.headers.clone();
                 self.params = r.params.clone();
                 self.body = r.body.clone();
+                self.body_kind = r.body_kind;
+                self.body_content_type = r.body_content_type.clone();
+                self.body_form = r.body_form.clone();
+                self.auth = r.auth.clone();
+                // Backward-compat: requests saved before body kinds had a
+                // single text body. Treat any non-empty body with kind
+                // unset as Raw so the user sees / edits what was saved.
+                if r.body_kind == BodyKind::None && !r.body.is_empty() {
+                    self.body_kind = BodyKind::Raw;
+                }
                 self.pre_script = r.pre_script.clone();
                 self.post_script = r.post_script.clone();
                 self.pre_lang = r.pre_lang;
                 self.post_lang = r.post_lang;
                 self.headers_cursor = 0;
                 self.params_cursor = 0;
+                self.form_cursor = 0;
+                self.auth_cursor = 0;
                 self.current = Some(SidebarRef::Request { col, req });
                 self.dirty = false;
                 let label = format!("{}/{}", self.collections[col].name, r.name);
@@ -558,6 +712,10 @@ impl HttpTab {
             r.headers = self.headers.clone();
             r.params = self.params.clone();
             r.body = self.body.clone();
+            r.body_kind = self.body_kind;
+            r.body_content_type = self.body_content_type.clone();
+            r.body_form = self.body_form.clone();
+            r.auth = self.auth.clone();
             r.pre_script = self.pre_script.clone();
             r.post_script = self.post_script.clone();
             r.pre_lang = self.pre_lang;
@@ -712,6 +870,10 @@ impl HttpTab {
                     headers: self.headers.clone(),
                     params: self.params.clone(),
                     body: self.body.clone(),
+                    body_kind: self.body_kind,
+                    body_content_type: self.body_content_type.clone(),
+                    body_form: self.body_form.clone(),
+                    auth: self.auth.clone(),
                 };
                 self.collections[col].requests.push(req);
                 let req_idx = self.collections[col].requests.len() - 1;
@@ -982,6 +1144,7 @@ impl HttpTab {
                 "Params" => self.handle_kv_normal(KvWhich::Params, code),
                 "Vars" => self.handle_kv_normal(KvWhich::Vars, code),
                 "Body" => self.handle_body_normal(code),
+                "Auth" => self.handle_auth_normal(code),
                 "Scripts" => self.handle_scripts_normal_key(code),
                 _ => {}
             },
@@ -993,6 +1156,7 @@ impl HttpTab {
             KvWhich::Headers => self.headers.len(),
             KvWhich::Params => self.params.len(),
             KvWhich::Vars => self.active_env_len(),
+            KvWhich::Form => self.body_form.len(),
         }
     }
 
@@ -1001,6 +1165,7 @@ impl HttpTab {
             KvWhich::Headers => self.headers_cursor,
             KvWhich::Params => self.params_cursor,
             KvWhich::Vars => self.vars_cursor,
+            KvWhich::Form => self.form_cursor,
         }
     }
 
@@ -1009,6 +1174,7 @@ impl HttpTab {
             KvWhich::Headers => self.headers_cursor = c,
             KvWhich::Params => self.params_cursor = c,
             KvWhich::Vars => self.vars_cursor = c,
+            KvWhich::Form => self.form_cursor = c,
         }
     }
 
@@ -1088,6 +1254,16 @@ impl HttpTab {
                     column: KvColumn::Key,
                 });
             }
+            KvWhich::Form => {
+                self.body_form.push(KvPair::new());
+                self.form_cursor = self.body_form.len() - 1;
+                self.edit_target = Some(EditTarget::KvCell {
+                    which,
+                    row: self.form_cursor,
+                    column: KvColumn::Key,
+                });
+                self.dirty = true;
+            }
         }
     }
 
@@ -1099,6 +1275,7 @@ impl HttpTab {
             "Headers" => KvWhich::Headers,
             "Params" => KvWhich::Params,
             "Vars" => KvWhich::Vars,
+            "Body" if self.body_kind == BodyKind::Form => KvWhich::Form,
             _ => return,
         };
         let len = self.kv_rows_len(which);
@@ -1128,6 +1305,13 @@ impl HttpTab {
                 }
                 self.clamp_vars_cursor();
             }
+            KvWhich::Form => {
+                self.body_form.remove(cur);
+                self.dirty = true;
+                if self.form_cursor >= self.body_form.len() {
+                    self.form_cursor = self.body_form.len().saturating_sub(1);
+                }
+            }
         }
     }
 
@@ -1153,13 +1337,93 @@ impl HttpTab {
                     self.save_active_env();
                 }
             }
+            KvWhich::Form => {
+                if let Some(p) = self.body_form.get_mut(row) {
+                    p.enabled = !p.enabled;
+                    self.dirty = true;
+                }
+            }
         }
     }
 
     fn handle_body_normal(&mut self, code: KeyCode) {
+        // `t` cycles body kind regardless of which kind we're in.
+        if matches!(code, KeyCode::Char('t')) {
+            self.body_kind = self.body_kind.next();
+            self.dirty = true;
+            return;
+        }
+        if matches!(code, KeyCode::Char('T')) {
+            self.body_kind = self.body_kind.prev();
+            self.dirty = true;
+            return;
+        }
+        match self.body_kind {
+            BodyKind::None => {}
+            BodyKind::Raw => match code {
+                KeyCode::Char('c') => {
+                    self.edit_target = Some(EditTarget::BodyContentType);
+                }
+                KeyCode::Char('e') | KeyCode::Enter => {
+                    self.edit_target = Some(EditTarget::Body);
+                }
+                _ => {}
+            },
+            BodyKind::Json => match code {
+                KeyCode::Char('e') | KeyCode::Enter => {
+                    self.edit_target = Some(EditTarget::Body);
+                }
+                _ => {}
+            },
+            BodyKind::Form => self.handle_kv_normal(KvWhich::Form, code),
+        }
+    }
+
+    fn handle_auth_normal(&mut self, code: KeyCode) {
+        if matches!(code, KeyCode::Char('t')) {
+            self.auth.kind = self.auth.kind.next();
+            self.auth_cursor = 0;
+            self.dirty = true;
+            return;
+        }
+        if matches!(code, KeyCode::Char('T')) {
+            self.auth.kind = self.auth.kind.prev();
+            self.auth_cursor = 0;
+            self.dirty = true;
+            return;
+        }
+        let n_fields = match self.auth.kind {
+            AuthKind::None => 0,
+            AuthKind::Bearer => 1,
+            AuthKind::Basic => 2,
+            AuthKind::ApiKey => 3,
+        };
+        if n_fields == 0 {
+            return;
+        }
         match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.auth_cursor = (self.auth_cursor + 1).min(n_fields - 1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.auth_cursor = self.auth_cursor.saturating_sub(1);
+            }
+            KeyCode::Char(' ') => {
+                if self.auth.kind == AuthKind::ApiKey && self.auth_cursor == 2 {
+                    self.auth.api_key_in = self.auth.api_key_in.toggled();
+                    self.dirty = true;
+                }
+            }
             KeyCode::Char('e') | KeyCode::Enter => {
-                self.edit_target = Some(EditTarget::Body);
+                let target = match (self.auth.kind, self.auth_cursor) {
+                    (AuthKind::Bearer, 0) => EditTarget::AuthBearer,
+                    (AuthKind::Basic, 0) => EditTarget::AuthBasicUsername,
+                    (AuthKind::Basic, 1) => EditTarget::AuthBasicPassword,
+                    (AuthKind::ApiKey, 0) => EditTarget::AuthApiKeyName,
+                    (AuthKind::ApiKey, 1) => EditTarget::AuthApiKeyValue,
+                    _ => return,
+                };
+                self.edit_target = Some(target);
             }
             _ => {}
         }
@@ -1203,11 +1467,19 @@ impl HttpTab {
         match target {
             EditTarget::Url => self.edit_simple_string(code, false, true),
             EditTarget::Body => self.edit_simple_string(code, true, false),
+            EditTarget::BodyContentType => self.edit_simple_string(code, false, false),
             EditTarget::PreScript | EditTarget::PostScript => {
                 self.edit_simple_string(code, true, false)
             }
             EditTarget::KvCell { which, row, column } => {
                 self.edit_kv_cell(which, row, column, code);
+            }
+            EditTarget::AuthBearer
+            | EditTarget::AuthBasicUsername
+            | EditTarget::AuthBasicPassword
+            | EditTarget::AuthApiKeyName
+            | EditTarget::AuthApiKeyValue => {
+                self.edit_simple_string(code, false, false)
             }
         }
     }
@@ -1217,8 +1489,14 @@ impl HttpTab {
         let buf: &mut String = match target {
             EditTarget::Url => &mut self.url,
             EditTarget::Body => &mut self.body,
+            EditTarget::BodyContentType => &mut self.body_content_type,
             EditTarget::PreScript => &mut self.pre_script,
             EditTarget::PostScript => &mut self.post_script,
+            EditTarget::AuthBearer => &mut self.auth.bearer_token,
+            EditTarget::AuthBasicUsername => &mut self.auth.basic_username,
+            EditTarget::AuthBasicPassword => &mut self.auth.basic_password,
+            EditTarget::AuthApiKeyName => &mut self.auth.api_key_name,
+            EditTarget::AuthApiKeyValue => &mut self.auth.api_key_value,
             _ => return,
         };
         match code {
@@ -1304,6 +1582,10 @@ impl HttpTab {
                     })
                 })
             }),
+            KvWhich::Form => self.body_form.get_mut(row).map(|p| match column {
+                KvColumn::Key => &mut p.key,
+                KvColumn::Value => &mut p.value,
+            }),
         };
         let Some(buf) = buf else {
             self.edit_target = None;
@@ -1386,6 +1668,10 @@ impl HttpTab {
         let headers = self.headers.clone();
         let params = self.params.clone();
         let body = self.body.clone();
+        let body_kind = self.body_kind;
+        let body_content_type = self.body_content_type.clone();
+        let body_form = self.body_form.clone();
+        let auth = self.auth.clone();
         let method = METHODS[self.method_idx].to_string();
         let pre_script = if self.pre_script.trim().is_empty() {
             None
@@ -1415,7 +1701,8 @@ impl HttpTab {
 
         self.rt.spawn(async move {
             run_send_pipeline(
-                tx, method, url_raw, headers, params, body, env_name, env_vars, pre_script,
+                tx, method, url_raw, headers, params, body, body_kind, body_content_type,
+                body_form, auth, env_name, env_vars, pre_script,
                 post_script,
             )
             .await;
@@ -1627,7 +1914,15 @@ impl Tab for HttpTab {
         }
         if let Some(t) = self.edit_target {
             return match t {
-                EditTarget::Url => vec![("Esc/⏎", "stop"), ("type", "input")],
+                EditTarget::Url
+                | EditTarget::BodyContentType
+                | EditTarget::AuthBearer
+                | EditTarget::AuthBasicUsername
+                | EditTarget::AuthBasicPassword
+                | EditTarget::AuthApiKeyName
+                | EditTarget::AuthApiKeyValue => {
+                    vec![("Esc/⏎", "stop"), ("type", "input")]
+                }
                 EditTarget::Body | EditTarget::PreScript | EditTarget::PostScript => {
                     vec![("Esc", "stop"), ("⏎", "newline"), ("type", "input")]
                 }
@@ -1670,7 +1965,34 @@ impl Tab for HttpTab {
                         v.push(("e/⏎", "edit"));
                     }
                     "Body" => {
-                        v.push(("e/⏎", "edit"));
+                        v.push(("t/T", "kind"));
+                        match self.body_kind {
+                            BodyKind::None => {}
+                            BodyKind::Raw => {
+                                v.push(("c", "Content-Type"));
+                                v.push(("e/⏎", "edit body"));
+                            }
+                            BodyKind::Json => {
+                                v.push(("e/⏎", "edit body"));
+                            }
+                            BodyKind::Form => {
+                                v.push(("j/k", "row"));
+                                v.push(("a", "add"));
+                                v.push(("dd", "del"));
+                                v.push(("Space", "toggle"));
+                                v.push(("e/⏎", "edit"));
+                            }
+                        }
+                    }
+                    "Auth" => {
+                        v.push(("t/T", "kind"));
+                        if !matches!(self.auth.kind, AuthKind::None) {
+                            v.push(("j/k", "field"));
+                            v.push(("e/⏎", "edit"));
+                            if matches!(self.auth.kind, AuthKind::ApiKey) {
+                                v.push(("Space", "header/query"));
+                            }
+                        }
                     }
                     "Scripts" => {
                         v.push(("j/k", "pre/post"));
@@ -1790,7 +2112,14 @@ impl Tab for HttpTab {
                     ("(KV) e / Enter", "Edit row (key first)"),
                     ("(KV-edit) Tab", "Swap key↔value"),
                     ("(KV-edit) Esc / Enter", "Commit & stop"),
-                    ("(Body) e / Enter", "Edit body (multiline)"),
+                    ("(Body) t / T", "Cycle kind: None / Raw / JSON / Form"),
+                    ("(Body Raw) c", "Edit Content-Type"),
+                    ("(Body Raw/JSON) e / Enter", "Edit body (multiline)"),
+                    ("(Body Form) a / dd / Space / e / Enter", "KV editor"),
+                    ("(Auth) t / T", "Cycle kind: None / Bearer / Basic / API key"),
+                    ("(Auth) j / k", "Move between fields"),
+                    ("(Auth) e / Enter", "Edit focused field"),
+                    ("(Auth API key) Space", "Toggle Header / Query placement"),
                     ("(Scripts) j/k", "Switch pre / post"),
                     ("(Scripts) e / Enter", "Edit focused script"),
                     ("(Scripts) t", "Toggle js / python"),
@@ -2023,12 +2352,9 @@ impl HttpTab {
                 self.render_body(frame, inner);
             }
             "Auth" => {
-                let p = Paragraph::new(Line::from(Span::styled(
-                    "(no auth — wiring soon)",
-                    Style::default().fg(Color::DarkGray).italic(),
-                )))
-                .block(block);
-                frame.render_widget(p, v[1]);
+                let inner = block.inner(v[1]);
+                frame.render_widget(block, v[1]);
+                self.render_auth(frame, inner);
             }
             "Headers" => {
                 let inner = block.inner(v[1]);
@@ -2057,6 +2383,7 @@ impl HttpTab {
                 Some(i) if i < self.envs.len() => &self.envs[i].vars,
                 _ => return self.render_no_active_env(frame, area),
             },
+            KvWhich::Form => &self.body_form,
         };
         if pairs.is_empty() {
             let p = Paragraph::new(vec![
@@ -2199,10 +2526,78 @@ impl HttpTab {
     }
 
     fn render_body(&self, frame: &mut Frame, area: Rect) {
+        let kinds = [
+            BodyKind::None,
+            BodyKind::Raw,
+            BodyKind::Json,
+            BodyKind::Form,
+        ];
+        let header = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let header_line = body_kind_selector_line(self.body_kind, &kinds);
+        frame.render_widget(Paragraph::new(header_line), header[0]);
+
+        let inner = header[1];
+        match self.body_kind {
+            BodyKind::None => {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        "(no body) · press `t` to cycle: None → Raw → JSON → Form",
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ))),
+                    inner,
+                );
+            }
+            BodyKind::Raw => self.render_body_raw(frame, inner),
+            BodyKind::Json => self.render_body_text(frame, inner, "application/json"),
+            BodyKind::Form => self.render_kv_table(frame, inner, KvWhich::Form),
+        }
+    }
+
+    fn render_body_raw(&self, frame: &mut Frame, area: Rect) {
+        let split =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let editing_ct = self.edit_target == Some(EditTarget::BodyContentType);
+        let ct_label = if self.body_content_type.is_empty() && !editing_ct {
+            "(none — `c` to set Content-Type)".to_string()
+        } else {
+            self.body_content_type.clone()
+        };
+        let mut ct_spans = vec![
+            Span::styled(
+                "Content-Type: ",
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                ct_label,
+                if editing_ct {
+                    Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+                } else {
+                    Style::default().fg(Color::LightYellow)
+                },
+            ),
+        ];
+        if editing_ct {
+            ct_spans.push(Span::styled(
+                "▏",
+                Style::default().fg(Color::LightMagenta),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(ct_spans)), split[0]);
+        self.render_body_text(frame, split[1], "");
+    }
+
+    fn render_body_text(&self, frame: &mut Frame, area: Rect, hint: &str) {
         let editing = self.edit_target == Some(EditTarget::Body);
         let mut lines: Vec<Line<'static>> = if self.body.is_empty() && !editing {
+            let placeholder = if hint.is_empty() {
+                "(empty — Enter to edit, Enter inside inserts newline, Esc to stop)".to_string()
+            } else {
+                format!(
+                    "(empty {hint} body — Enter to edit, Enter inside inserts newline)"
+                )
+            };
             vec![Line::from(Span::styled(
-                "(empty — Enter to edit, Enter inside inserts newline, Esc to stop)",
+                placeholder,
                 Style::default().fg(Color::DarkGray).italic(),
             ))]
         } else {
@@ -2218,6 +2613,84 @@ impl HttpTab {
             }
         }
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    }
+
+    fn render_auth(&self, frame: &mut Frame, area: Rect) {
+        let kinds = [
+            AuthKind::None,
+            AuthKind::Bearer,
+            AuthKind::Basic,
+            AuthKind::ApiKey,
+        ];
+        let header =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let header_line = auth_kind_selector_line(self.auth.kind, &kinds);
+        frame.render_widget(Paragraph::new(header_line), header[0]);
+
+        let inner = header[1];
+        let cursor = self.auth_cursor;
+        let editing = self.edit_target;
+        let lines: Vec<Line<'static>> = match self.auth.kind {
+            AuthKind::None => vec![Line::from(Span::styled(
+                "(no auth) · press `t` to cycle: None → Bearer → Basic → API key",
+                Style::default().fg(Color::DarkGray).italic(),
+            ))],
+            AuthKind::Bearer => vec![auth_field_line(
+                "Token",
+                &self.auth.bearer_token,
+                cursor == 0,
+                editing == Some(EditTarget::AuthBearer),
+                false,
+            )],
+            AuthKind::Basic => vec![
+                auth_field_line(
+                    "Username",
+                    &self.auth.basic_username,
+                    cursor == 0,
+                    editing == Some(EditTarget::AuthBasicUsername),
+                    false,
+                ),
+                auth_field_line(
+                    "Password",
+                    &self.auth.basic_password,
+                    cursor == 1,
+                    editing == Some(EditTarget::AuthBasicPassword),
+                    true,
+                ),
+            ],
+            AuthKind::ApiKey => vec![
+                auth_field_line(
+                    "Key name",
+                    &self.auth.api_key_name,
+                    cursor == 0,
+                    editing == Some(EditTarget::AuthApiKeyName),
+                    false,
+                ),
+                auth_field_line(
+                    "Value",
+                    &self.auth.api_key_value,
+                    cursor == 1,
+                    editing == Some(EditTarget::AuthApiKeyValue),
+                    false,
+                ),
+                Line::from(vec![
+                    Span::styled(
+                        if cursor == 2 { "▶ " } else { "  " },
+                        Style::default().fg(Color::LightMagenta).bold(),
+                    ),
+                    Span::styled("Send in    ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        self.auth.api_key_in.label().to_string(),
+                        Style::default().fg(Color::LightYellow).bold(),
+                    ),
+                    Span::styled(
+                        "    (Space to toggle Header / Query)",
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ),
+                ]),
+            ],
+        };
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 
     fn render_scripts(&self, frame: &mut Frame, area: Rect) {
@@ -2510,6 +2983,87 @@ fn render_script_block(
     frame.render_widget(p, area);
 }
 
+fn body_kind_selector_line(active: BodyKind, kinds: &[BodyKind]) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        "type:  ",
+        Style::default().fg(Color::DarkGray),
+    )];
+    for (i, k) in kinds.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled("  ", Style::default()));
+        }
+        let style = if *k == active {
+            Style::default().fg(Color::Black).bg(Color::LightYellow).bold()
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        spans.push(Span::styled(format!(" {} ", k.label()), style));
+    }
+    spans.push(Span::styled(
+        "    (`t` next · `T` prev)",
+        Style::default().fg(Color::DarkGray).italic(),
+    ));
+    Line::from(spans)
+}
+
+fn auth_kind_selector_line(active: AuthKind, kinds: &[AuthKind]) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        "type:  ",
+        Style::default().fg(Color::DarkGray),
+    )];
+    for (i, k) in kinds.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled("  ", Style::default()));
+        }
+        let style = if *k == active {
+            Style::default().fg(Color::Black).bg(Color::LightYellow).bold()
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        spans.push(Span::styled(format!(" {} ", k.label()), style));
+    }
+    spans.push(Span::styled(
+        "    (`t` next · `T` prev)",
+        Style::default().fg(Color::DarkGray).italic(),
+    ));
+    Line::from(spans)
+}
+
+fn auth_field_line(
+    label: &str,
+    value: &str,
+    selected: bool,
+    editing: bool,
+    mask: bool,
+) -> Line<'static> {
+    let cursor_prefix = if selected { "▶ " } else { "  " };
+    let label_str = format!("{:<10}", label);
+    let display = if mask && !value.is_empty() {
+        "•".repeat(value.chars().count())
+    } else if value.is_empty() && !editing {
+        "(empty)".to_string()
+    } else {
+        value.to_string()
+    };
+    let value_style = if editing {
+        Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+    } else if value.is_empty() {
+        Style::default().fg(Color::DarkGray).italic()
+    } else {
+        Style::default().fg(Color::LightYellow)
+    };
+    let prefix_color = if selected { Color::LightMagenta } else { Color::DarkGray };
+    let mut spans = vec![
+        Span::styled(cursor_prefix, Style::default().fg(prefix_color).bold()),
+        Span::styled(label_str, Style::default().fg(Color::DarkGray)),
+        Span::styled(display, value_style),
+    ];
+    if editing {
+        spans.push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));
+    }
+    Line::from(spans)
+}
+
 fn pane_colors(focused: bool) -> (Color, Color) {
     if focused {
         (Color::LightMagenta, Color::LightMagenta)
@@ -2686,6 +3240,10 @@ async fn run_send_pipeline(
     headers: Vec<KvPair>,
     params: Vec<KvPair>,
     body: String,
+    body_kind: BodyKind,
+    body_content_type: String,
+    body_form: Vec<KvPair>,
+    auth: Auth,
     env_name: String,
     env_vars: BTreeMap<String, String>,
     pre_script: Option<ScriptSpec>,
@@ -2697,6 +3255,10 @@ async fn run_send_pipeline(
         headers,
         params,
         body,
+        body_kind,
+        body_content_type,
+        body_form,
+        auth,
     };
     let mut env_updates: Vec<(String, String)> = Vec::new();
 
@@ -2792,6 +3354,10 @@ struct WorkingState {
     headers: Vec<KvPair>,
     params: Vec<KvPair>,
     body: String,
+    body_kind: BodyKind,
+    body_content_type: String,
+    body_form: Vec<KvPair>,
+    auth: Auth,
 }
 
 struct DoneResponseRaw {
@@ -2816,23 +3382,103 @@ async fn perform_send(
         .build()
         .map_err(|e| format!("client: {e}"))?;
     let mut req_b = client.request(parsed_method, &final_url);
-    let pairs: Vec<(String, String)> = state
+
+    // params (query string)
+    let mut pairs: Vec<(String, String)> = state
         .params
         .iter()
         .filter(|p| p.enabled && !p.key.is_empty())
         .map(|p| (apply_vars(&p.key, env_vars), apply_vars(&p.value, env_vars)))
         .collect();
+
+    // auth — applied first so user headers can override.
+    let mut auth_headers: Vec<(String, String)> = Vec::new();
+    match state.auth.kind {
+        AuthKind::None => {}
+        AuthKind::Bearer => {
+            let token = apply_vars(&state.auth.bearer_token, env_vars);
+            if !token.is_empty() {
+                auth_headers.push(("Authorization".into(), format!("Bearer {token}")));
+            }
+        }
+        AuthKind::Basic => {
+            use base64::{engine::general_purpose::STANDARD as B64, Engine};
+            let user = apply_vars(&state.auth.basic_username, env_vars);
+            let pass = apply_vars(&state.auth.basic_password, env_vars);
+            if !user.is_empty() || !pass.is_empty() {
+                let creds = format!("{user}:{pass}");
+                auth_headers.push((
+                    "Authorization".into(),
+                    format!("Basic {}", B64.encode(creds)),
+                ));
+            }
+        }
+        AuthKind::ApiKey => {
+            let name = apply_vars(&state.auth.api_key_name, env_vars);
+            let value = apply_vars(&state.auth.api_key_value, env_vars);
+            if !name.is_empty() {
+                match state.auth.api_key_in {
+                    ApiKeyLocation::Header => auth_headers.push((name, value)),
+                    ApiKeyLocation::Query => pairs.push((name, value)),
+                }
+            }
+        }
+    }
+
     if !pairs.is_empty() {
         req_b = req_b.query(&pairs);
+    }
+    for (k, v) in &auth_headers {
+        req_b = req_b.header(k, v);
     }
     for h in state.headers.iter().filter(|h| h.enabled && !h.key.is_empty()) {
         let k = apply_vars(&h.key, env_vars);
         let v = apply_vars(&h.value, env_vars);
         req_b = req_b.header(&k, &v);
     }
-    if !state.body.is_empty() {
-        let b = apply_vars(&state.body, env_vars);
-        req_b = req_b.body(b);
+
+    // body — kind drives Content-Type + payload.
+    let user_set_content_type = state
+        .headers
+        .iter()
+        .any(|h| h.enabled && h.key.eq_ignore_ascii_case("content-type"));
+    match state.body_kind {
+        BodyKind::None => {}
+        BodyKind::Raw => {
+            if !state.body.is_empty() {
+                let b = apply_vars(&state.body, env_vars);
+                req_b = req_b.body(b);
+            }
+            if !user_set_content_type && !state.body_content_type.trim().is_empty() {
+                req_b = req_b.header(
+                    "content-type",
+                    apply_vars(state.body_content_type.trim(), env_vars),
+                );
+            }
+        }
+        BodyKind::Json => {
+            let b = apply_vars(&state.body, env_vars);
+            req_b = req_b.body(b);
+            if !user_set_content_type {
+                req_b = req_b.header("content-type", "application/json");
+            }
+        }
+        BodyKind::Form => {
+            let pairs: Vec<(String, String)> = state
+                .body_form
+                .iter()
+                .filter(|p| p.enabled && !p.key.is_empty())
+                .map(|p| (apply_vars(&p.key, env_vars), apply_vars(&p.value, env_vars)))
+                .collect();
+            let body = serde_urlencoded::to_string(&pairs).unwrap_or_default();
+            req_b = req_b.body(body);
+            if !user_set_content_type {
+                req_b = req_b.header(
+                    "content-type",
+                    "application/x-www-form-urlencoded",
+                );
+            }
+        }
     }
     let req = req_b.build().map_err(|e| format!("build: {e}"))?;
     let resp = client

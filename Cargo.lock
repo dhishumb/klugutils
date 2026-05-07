@@ -1652,6 +1652,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "async-lsp",
+ "base64",
  "bincode",
  "color-eyre",
  "crossterm",
@@ -1671,6 +1672,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sha2",
  "similar",
  "sled",
