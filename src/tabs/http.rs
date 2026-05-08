@@ -438,6 +438,7 @@ pub struct HttpTab {
 
     focused: Pane,
     edit_target: Option<EditTarget>,
+    edit_cursor: usize,
 
     method_idx: usize,
     url: String,
@@ -513,6 +514,7 @@ impl HttpTab {
             active_env,
             focused: Pane::Sidebar,
             edit_target: None,
+            edit_cursor: 0,
             method_idx: 0,
             url: String::new(),
             headers: Vec::new(),
@@ -1258,7 +1260,7 @@ impl HttpTab {
             }
             KeyCode::Char('e') | KeyCode::Enter => {
                 if matches!(self.url_field, UrlField::Url) {
-                    self.edit_target = Some(EditTarget::Url);
+                    self.start_edit(EditTarget::Url);
                 }
             }
             _ => {}
@@ -1372,7 +1374,7 @@ impl HttpTab {
             KeyCode::Char('d') => self.dd_pending = true,
             KeyCode::Char('e') | KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
                 if len > 0 {
-                    self.edit_target = Some(EditTarget::KvCell {
+                    self.start_edit(EditTarget::KvCell {
                         which,
                         row: cur,
                         column: KvColumn::Key,
@@ -1388,7 +1390,7 @@ impl HttpTab {
             KvWhich::Headers => {
                 self.headers.push(KvPair::new());
                 self.headers_cursor = self.headers.len() - 1;
-                self.edit_target = Some(EditTarget::KvCell {
+                self.start_edit(EditTarget::KvCell {
                     which,
                     row: self.headers_cursor,
                     column: KvColumn::Key,
@@ -1398,7 +1400,7 @@ impl HttpTab {
             KvWhich::Params => {
                 self.params.push(KvPair::new());
                 self.params_cursor = self.params.len() - 1;
-                self.edit_target = Some(EditTarget::KvCell {
+                self.start_edit(EditTarget::KvCell {
                     which,
                     row: self.params_cursor,
                     column: KvColumn::Key,
@@ -1415,7 +1417,7 @@ impl HttpTab {
                 };
                 self.envs[i].vars.push(KvPair::new());
                 self.vars_cursor = self.envs[i].vars.len() - 1;
-                self.edit_target = Some(EditTarget::KvCell {
+                self.start_edit(EditTarget::KvCell {
                     which,
                     row: self.vars_cursor,
                     column: KvColumn::Key,
@@ -1424,7 +1426,7 @@ impl HttpTab {
             KvWhich::Form => {
                 self.body_form.push(KvPair::new());
                 self.form_cursor = self.body_form.len() - 1;
-                self.edit_target = Some(EditTarget::KvCell {
+                self.start_edit(EditTarget::KvCell {
                     which,
                     row: self.form_cursor,
                     column: KvColumn::Key,
@@ -1441,7 +1443,7 @@ impl HttpTab {
                 };
                 self.collections[idx].vars.push(KvPair::new());
                 self.coll_vars_cursor = self.collections[idx].vars.len() - 1;
-                self.edit_target = Some(EditTarget::KvCell {
+                self.start_edit(EditTarget::KvCell {
                     which,
                     row: self.coll_vars_cursor,
                     column: KvColumn::Key,
@@ -1586,7 +1588,7 @@ impl HttpTab {
                     2 => EditTarget::SettingsMaxRedirects,
                     _ => return,
                 };
-                self.edit_target = Some(target);
+                self.start_edit(target);
             }
             _ => {}
         }
@@ -1608,16 +1610,16 @@ impl HttpTab {
             BodyKind::None => {}
             BodyKind::Raw => match code {
                 KeyCode::Char('c') => {
-                    self.edit_target = Some(EditTarget::BodyContentType);
+                    self.start_edit(EditTarget::BodyContentType);
                 }
                 KeyCode::Char('e') | KeyCode::Enter => {
-                    self.edit_target = Some(EditTarget::Body);
+                    self.start_edit(EditTarget::Body);
                 }
                 _ => {}
             },
             BodyKind::Json => match code {
                 KeyCode::Char('e') | KeyCode::Enter => {
-                    self.edit_target = Some(EditTarget::Body);
+                    self.start_edit(EditTarget::Body);
                 }
                 _ => {}
             },
@@ -1669,7 +1671,7 @@ impl HttpTab {
                     (AuthKind::ApiKey, 1) => EditTarget::AuthApiKeyValue,
                     _ => return,
                 };
-                self.edit_target = Some(target);
+                self.start_edit(target);
             }
             _ => {}
         }
@@ -1680,7 +1682,7 @@ impl HttpTab {
             KeyCode::Char('j') | KeyCode::Down => self.script_field = ScriptField::Post,
             KeyCode::Char('k') | KeyCode::Up => self.script_field = ScriptField::Pre,
             KeyCode::Char('e') | KeyCode::Enter => {
-                self.edit_target = Some(match self.script_field {
+                self.start_edit(match self.script_field {
                     ScriptField::Pre => EditTarget::PreScript,
                     ScriptField::Post => EditTarget::PostScript,
                 });
@@ -1707,6 +1709,52 @@ impl HttpTab {
             }
             _ => {}
         }
+    }
+
+    /// Begin editing `target`, parking the cursor at end-of-buffer.
+    fn start_edit(&mut self, target: EditTarget) {
+        self.edit_target = Some(target);
+        self.edit_cursor = self.edit_buf_len(target);
+    }
+
+    fn edit_buf_len(&self, target: EditTarget) -> usize {
+        match target {
+            EditTarget::Url => self.url.len(),
+            EditTarget::Body => self.body.len(),
+            EditTarget::BodyContentType => self.body_content_type.len(),
+            EditTarget::PreScript => self.pre_script.len(),
+            EditTarget::PostScript => self.post_script.len(),
+            EditTarget::AuthBearer => self.auth.bearer_token.len(),
+            EditTarget::AuthBasicUsername => self.auth.basic_username.len(),
+            EditTarget::AuthBasicPassword => self.auth.basic_password.len(),
+            EditTarget::AuthApiKeyName => self.auth.api_key_name.len(),
+            EditTarget::AuthApiKeyValue => self.auth.api_key_value.len(),
+            EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => 0,
+            EditTarget::KvCell { which, row, column } => self
+                .kv_cell_buf(which, row, column)
+                .map(|s| s.len())
+                .unwrap_or(0),
+        }
+    }
+
+    fn kv_cell_buf(&self, which: KvWhich, row: usize, column: KvColumn) -> Option<&String> {
+        let pair = match which {
+            KvWhich::Headers => self.headers.get(row),
+            KvWhich::Params => self.params.get(row),
+            KvWhich::Vars => self
+                .active_env
+                .and_then(|i| self.envs.get(i))
+                .and_then(|e| e.vars.get(row)),
+            KvWhich::Form => self.body_form.get(row),
+            KvWhich::CollectionVars => self
+                .active_collection_idx()
+                .and_then(|i| self.collections.get(i))
+                .and_then(|c| c.vars.get(row)),
+        }?;
+        Some(match column {
+            KvColumn::Key => &pair.key,
+            KvColumn::Value => &pair.value,
+        })
     }
 
     fn handle_edit_key(&mut self, target: EditTarget, code: KeyCode) {
@@ -1759,7 +1807,7 @@ impl HttpTab {
         }
     }
 
-    fn edit_simple_string(&mut self, code: KeyCode, allow_newline: bool, dirty_track: bool) {
+    fn edit_simple_string(&mut self, code: KeyCode, allow_newline: bool, _dirty_track: bool) {
         let target = self.edit_target.unwrap();
         let buf: &mut String = match target {
             EditTarget::Url => &mut self.url,
@@ -1774,29 +1822,58 @@ impl HttpTab {
             EditTarget::AuthApiKeyValue => &mut self.auth.api_key_value,
             _ => return,
         };
+        let cursor = self.edit_cursor.min(buf.len());
         match code {
-            KeyCode::Esc => self.edit_target = None,
+            KeyCode::Esc => {
+                self.edit_target = None;
+                return;
+            }
             KeyCode::Enter => {
                 if allow_newline {
-                    buf.push('\n');
-                    if dirty_track || true {
-                        self.dirty = true;
-                    }
+                    buf.insert(cursor, '\n');
+                    self.edit_cursor = cursor + 1;
+                    self.dirty = true;
                 } else {
                     self.edit_target = None;
                 }
+                return;
+            }
+            KeyCode::Left => {
+                self.edit_cursor = prev_char_boundary(buf, cursor);
+            }
+            KeyCode::Right => {
+                self.edit_cursor = next_char_boundary(buf, cursor);
+            }
+            KeyCode::Home => {
+                self.edit_cursor = 0;
+            }
+            KeyCode::End => {
+                self.edit_cursor = buf.len();
             }
             KeyCode::Backspace => {
-                buf.pop();
-                self.dirty = true;
+                if cursor > 0 {
+                    let prev = prev_char_boundary(buf, cursor);
+                    buf.replace_range(prev..cursor, "");
+                    self.edit_cursor = prev;
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Delete => {
+                if cursor < buf.len() {
+                    let next = next_char_boundary(buf, cursor);
+                    buf.replace_range(cursor..next, "");
+                    self.dirty = true;
+                }
             }
             KeyCode::Char(c) => {
-                buf.push(c);
+                let mut tmp = [0u8; 4];
+                let s = c.encode_utf8(&mut tmp);
+                buf.insert_str(cursor, s);
+                self.edit_cursor = cursor + s.len();
                 self.dirty = true;
             }
             _ => {}
         }
-        let _ = dirty_track;
     }
 
     fn edit_kv_cell(&mut self, which: KvWhich, row: usize, column: KvColumn, code: KeyCode) {
@@ -1819,31 +1896,22 @@ impl HttpTab {
                 }
                 return;
             }
-            KeyCode::Tab => {
-                self.edit_target = Some(EditTarget::KvCell {
+            KeyCode::Tab | KeyCode::BackTab => {
+                let next_col = match column {
+                    KvColumn::Key => KvColumn::Value,
+                    KvColumn::Value => KvColumn::Key,
+                };
+                self.start_edit(EditTarget::KvCell {
                     which,
                     row,
-                    column: match column {
-                        KvColumn::Key => KvColumn::Value,
-                        KvColumn::Value => KvColumn::Key,
-                    },
-                });
-                return;
-            }
-            KeyCode::BackTab => {
-                self.edit_target = Some(EditTarget::KvCell {
-                    which,
-                    row,
-                    column: match column {
-                        KvColumn::Key => KvColumn::Value,
-                        KvColumn::Value => KvColumn::Key,
-                    },
+                    column: next_col,
                 });
                 return;
             }
             _ => {}
         }
         let dirty_track = !matches!(which, KvWhich::Vars | KvWhich::CollectionVars);
+        let cursor = self.edit_cursor;
         let buf: Option<&mut String> = match which {
             KvWhich::Headers => self.headers.get_mut(row).map(|p| match column {
                 KvColumn::Key => &mut p.key,
@@ -1879,14 +1947,48 @@ impl HttpTab {
             self.edit_target = None;
             return;
         };
+        let cursor = cursor.min(buf.len());
+        let mut new_cursor = cursor;
+        let mut mutated = false;
         match code {
-            KeyCode::Char(c) => buf.push(c),
+            KeyCode::Left => {
+                new_cursor = prev_char_boundary(buf, cursor);
+            }
+            KeyCode::Right => {
+                new_cursor = next_char_boundary(buf, cursor);
+            }
+            KeyCode::Home => {
+                new_cursor = 0;
+            }
+            KeyCode::End => {
+                new_cursor = buf.len();
+            }
             KeyCode::Backspace => {
-                buf.pop();
+                if cursor > 0 {
+                    let prev = prev_char_boundary(buf, cursor);
+                    buf.replace_range(prev..cursor, "");
+                    new_cursor = prev;
+                    mutated = true;
+                }
+            }
+            KeyCode::Delete => {
+                if cursor < buf.len() {
+                    let next = next_char_boundary(buf, cursor);
+                    buf.replace_range(cursor..next, "");
+                    mutated = true;
+                }
+            }
+            KeyCode::Char(c) => {
+                let mut tmp = [0u8; 4];
+                let s = c.encode_utf8(&mut tmp);
+                buf.insert_str(cursor, s);
+                new_cursor = cursor + s.len();
+                mutated = true;
             }
             _ => {}
         }
-        if dirty_track {
+        self.edit_cursor = new_cursor;
+        if mutated && dirty_track {
             self.dirty = true;
         }
     }
@@ -2738,22 +2840,28 @@ impl HttpTab {
             Style::default().fg(Color::Gray)
         };
 
-        let url_text = if self.url.is_empty() && !editing_url {
-            Span::styled(
-                "(no url — Enter to edit)",
-                Style::default().fg(Color::DarkGray).italic(),
-            )
-        } else {
-            Span::styled(self.url.clone(), url_style)
-        };
-
         let mut spans = vec![
             Span::styled(format!(" {} ", method), method_style),
             Span::styled(" ▾  ", Style::default().fg(Color::DarkGray)),
-            url_text,
         ];
-        if editing_url {
-            spans.push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));
+        if self.url.is_empty() && !editing_url {
+            spans.push(Span::styled(
+                "(no url — Enter to edit)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ));
+        } else if editing_url {
+            let cursor = self.edit_cursor.min(self.url.len());
+            let cur_style = Style::default().fg(Color::Black).bg(Color::LightMagenta);
+            spans.push(Span::styled(self.url[..cursor].to_string(), url_style));
+            if cursor < self.url.len() {
+                let end = next_char_boundary(&self.url, cursor);
+                spans.push(Span::styled(self.url[cursor..end].to_string(), cur_style));
+                spans.push(Span::styled(self.url[end..].to_string(), url_style));
+            } else {
+                spans.push(Span::styled(" ", cur_style));
+            }
+        } else {
+            spans.push(Span::styled(self.url.clone(), url_style));
         }
         frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
     }
@@ -3733,6 +3841,31 @@ fn now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Largest byte index `< byte_idx` that lands on a UTF-8 char boundary.
+fn prev_char_boundary(s: &str, byte_idx: usize) -> usize {
+    if byte_idx == 0 {
+        return 0;
+    }
+    let mut i = byte_idx - 1;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Smallest byte index `> byte_idx` that lands on a UTF-8 char boundary.
+fn next_char_boundary(s: &str, byte_idx: usize) -> usize {
+    let len = s.len();
+    if byte_idx >= len {
+        return len;
+    }
+    let mut i = byte_idx + 1;
+    while i < len && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
 }
 
 fn now_micros() -> i64 {
