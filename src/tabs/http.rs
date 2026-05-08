@@ -792,6 +792,73 @@ impl HttpTab {
         self.prompt = Some(Prompt::NewEnv(String::new()));
     }
 
+    fn import_curl_from_clipboard(&mut self) {
+        let clip = match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_status(format!("clipboard read failed: {e}"), StatusKind::Error);
+                return;
+            }
+        };
+        let trimmed = clip.trim();
+        if trimmed.is_empty() {
+            self.set_status("clipboard is empty".into(), StatusKind::Error);
+            return;
+        }
+        let parsed = match parse_curl(trimmed) {
+            Some(p) => p,
+            None => {
+                self.set_status(
+                    "couldn't parse a curl command from the clipboard".into(),
+                    StatusKind::Error,
+                );
+                return;
+            }
+        };
+
+        // Apply to the editor.
+        self.method_idx = METHODS
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(&parsed.method))
+            .unwrap_or(0);
+        self.url = parsed.url;
+        self.params = parsed.params;
+        self.headers = parsed.headers;
+        if let Some(body) = parsed.body {
+            self.body_kind = parsed.body_kind.unwrap_or(BodyKind::Raw);
+            self.body = body;
+            if let Some(ct) = parsed.body_content_type {
+                self.body_content_type = ct;
+            }
+        }
+        if let Some(form) = parsed.body_form {
+            self.body_kind = BodyKind::Form;
+            self.body_form = form;
+        }
+        if let (Some(u), Some(p)) = (parsed.basic_user, parsed.basic_pass) {
+            self.auth.kind = AuthKind::Basic;
+            self.auth.basic_username = u;
+            self.auth.basic_password = p;
+        }
+        if let Some(t) = parsed.timeout_ms {
+            self.timeout_ms = t;
+        }
+        if parsed.follow_redirects {
+            self.follow_redirects = true;
+        }
+        self.dirty = true;
+        self.set_status(
+            format!(
+                "curl imported · {} {} · {} header(s) · {} param(s)",
+                METHODS[self.method_idx],
+                if self.url.is_empty() { "(no url)" } else { self.url.as_str() },
+                self.headers.len(),
+                self.params.len()
+            ),
+            StatusKind::Info,
+        );
+    }
+
     fn cycle_active_env(&mut self) {
         if self.envs.is_empty() {
             self.set_status(
@@ -1118,6 +1185,7 @@ impl HttpTab {
             KeyCode::Char('A') => self.start_new_collection(),
             KeyCode::Char('v') => self.start_new_env(),
             KeyCode::Char('E') => self.cycle_active_env(),
+            KeyCode::Char('I') => self.import_curl_from_clipboard(),
             _ => match self.focused {
                 Pane::Sidebar => self.handle_sidebar_key(key.code),
                 Pane::Url => self.handle_url_normal_key(key.code),
@@ -3505,6 +3573,312 @@ fn format_size(bytes: usize) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{} B", bytes)
+    }
+}
+
+struct ParsedCurl {
+    method: String,
+    url: String,
+    params: Vec<KvPair>,
+    headers: Vec<KvPair>,
+    body: Option<String>,
+    body_content_type: Option<String>,
+    body_form: Option<Vec<KvPair>>,
+    body_kind: Option<BodyKind>,
+    basic_user: Option<String>,
+    basic_pass: Option<String>,
+    timeout_ms: Option<u64>,
+    follow_redirects: bool,
+}
+
+fn parse_curl(input: &str) -> Option<ParsedCurl> {
+    let collapsed = input.replace("\\\n", " ").replace("\\\r\n", " ");
+    let trimmed = collapsed.trim().trim_start_matches("$ ");
+    let trimmed = trimmed
+        .strip_prefix("curl ")
+        .or_else(|| trimmed.strip_prefix("curl"))
+        .unwrap_or(trimmed)
+        .trim();
+    let tokens = shell_words::split(trimmed).ok()?;
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut method = String::new();
+    let mut url = String::new();
+    let mut headers: Vec<KvPair> = Vec::new();
+    let mut data_pieces: Vec<String> = Vec::new();
+    let mut data_urlencoded: Vec<KvPair> = Vec::new();
+    let mut basic_user: Option<String> = None;
+    let mut basic_pass: Option<String> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut follow_redirects = false;
+    let mut force_get = false;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].clone();
+        let next = || tokens.get(i + 1).cloned();
+        match tok.as_str() {
+            "-X" | "--request" => {
+                if let Some(v) = next() {
+                    method = v.to_uppercase();
+                    i += 2;
+                    continue;
+                }
+            }
+            "-H" | "--header" => {
+                if let Some(v) = next() {
+                    if let Some((k, v)) = v.split_once(':') {
+                        headers.push(KvPair {
+                            key: k.trim().to_string(),
+                            value: v.trim().to_string(),
+                            enabled: true,
+                        });
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" => {
+                if let Some(v) = next() {
+                    data_pieces.push(v);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--data-urlencode" => {
+                if let Some(v) = next() {
+                    if let Some((k, val)) = v.split_once('=') {
+                        data_urlencoded.push(KvPair {
+                            key: k.to_string(),
+                            value: val.to_string(),
+                            enabled: true,
+                        });
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "--json" => {
+                // curl 7.82+: shorthand for `-d <body> -H Content-Type:application/json`.
+                if let Some(v) = next() {
+                    data_pieces.push(v);
+                    headers.push(KvPair {
+                        key: "Content-Type".into(),
+                        value: "application/json".into(),
+                        enabled: true,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            "-u" | "--user" => {
+                if let Some(v) = next() {
+                    if let Some((u, p)) = v.split_once(':') {
+                        basic_user = Some(u.to_string());
+                        basic_pass = Some(p.to_string());
+                    } else {
+                        basic_user = Some(v);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "-G" | "--get" => {
+                force_get = true;
+                i += 1;
+                continue;
+            }
+            "-L" | "--location" | "--location-trusted" => {
+                follow_redirects = true;
+                i += 1;
+                continue;
+            }
+            "--max-time" => {
+                if let Some(v) = next() {
+                    if let Ok(secs) = v.parse::<f64>() {
+                        timeout_ms = Some((secs * 1000.0) as u64);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "-A" | "--user-agent" => {
+                if let Some(v) = next() {
+                    headers.push(KvPair {
+                        key: "User-Agent".into(),
+                        value: v,
+                        enabled: true,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            "-e" | "--referer" => {
+                if let Some(v) = next() {
+                    headers.push(KvPair {
+                        key: "Referer".into(),
+                        value: v,
+                        enabled: true,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            // Flags we silently accept and ignore.
+            "-k" | "--insecure" | "--compressed" | "-s" | "--silent" | "-i"
+            | "--include" | "-v" | "--verbose" | "-f" | "--fail" => {
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        // Treat anything starting with `-` we don't recognise as
+        // option-with-arg (skip both); plain tokens that look like a
+        // URL go to `url`.
+        if tok.starts_with("--") || (tok.starts_with('-') && tok.len() > 1) {
+            // Accept unknown long flags with =value form too.
+            if tok.contains('=') {
+                i += 1;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        if url.is_empty() {
+            url = tok;
+        }
+        i += 1;
+    }
+
+    if url.is_empty() {
+        return None;
+    }
+
+    // Split url into base + query string so we get `params`.
+    let (base, query) = match url.split_once('?') {
+        Some((b, q)) => (b.to_string(), q.to_string()),
+        None => (url.clone(), String::new()),
+    };
+    let mut params: Vec<KvPair> = Vec::new();
+    if !query.is_empty() {
+        for piece in query.split('&') {
+            let (k, v) = piece.split_once('=').unwrap_or((piece, ""));
+            params.push(KvPair {
+                key: urlencoding_decode(k),
+                value: urlencoding_decode(v),
+                enabled: true,
+            });
+        }
+    }
+
+    let body_text = if data_pieces.is_empty() {
+        None
+    } else {
+        Some(data_pieces.join("&"))
+    };
+
+    // Method defaulting: explicit -X wins. With data and no -X → POST.
+    // -G with data → GET (data goes into the query string).
+    if method.is_empty() {
+        if force_get {
+            method = "GET".into();
+        } else if body_text.is_some() || !data_urlencoded.is_empty() {
+            method = "POST".into();
+        } else {
+            method = "GET".into();
+        }
+    }
+    // -G converts data into params.
+    let mut data_for_body = body_text;
+    if force_get {
+        if let Some(b) = data_for_body.take() {
+            for piece in b.split('&') {
+                let (k, v) = piece.split_once('=').unwrap_or((piece, ""));
+                params.push(KvPair {
+                    key: urlencoding_decode(k),
+                    value: urlencoding_decode(v),
+                    enabled: true,
+                });
+            }
+        }
+        for p in data_urlencoded.drain(..) {
+            params.push(p);
+        }
+    }
+    // Pull Content-Type out of headers for the body kind hint.
+    let body_content_type = headers
+        .iter()
+        .find(|h| h.key.eq_ignore_ascii_case("content-type"))
+        .map(|h| h.value.clone());
+    let body_kind = body_content_type.as_deref().map(|ct| {
+        if ct.contains("application/json") {
+            BodyKind::Json
+        } else if ct.contains("application/x-www-form-urlencoded") {
+            BodyKind::Raw // form-encoded is rendered as Raw text by curl semantics
+        } else {
+            BodyKind::Raw
+        }
+    });
+
+    Some(ParsedCurl {
+        method,
+        url: base,
+        params,
+        headers,
+        body: data_for_body,
+        body_content_type,
+        body_form: if data_urlencoded.is_empty() {
+            None
+        } else {
+            Some(data_urlencoded)
+        },
+        body_kind,
+        basic_user,
+        basic_pass,
+        timeout_ms,
+        follow_redirects,
+    })
+}
+
+fn urlencoding_decode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'+' {
+            out.push(' ');
+            i += 1;
+        } else if b == b'%' && i + 2 < bytes.len() {
+            let hi = hex_digit(bytes[i + 1]);
+            let lo = hex_digit(bytes[i + 2]);
+            match (hi, lo) {
+                (Some(h), Some(l)) => {
+                    out.push(((h << 4) | l) as char);
+                    i += 3;
+                }
+                _ => {
+                    out.push(b as char);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
