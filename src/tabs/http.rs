@@ -229,6 +229,70 @@ pub struct Auth {
     pub api_key_value: String,
     #[serde(default)]
     pub api_key_in: ApiKeyLocation,
+    #[serde(default)]
+    pub oauth: OAuth2State,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct OAuth2State {
+    #[serde(default)]
+    pub grant: OAuthGrant,
+    #[serde(default)]
+    pub token_url: String,
+    #[serde(default)]
+    pub auth_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub redirect_uri: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub pkce: bool,
+    #[serde(default)]
+    pub auth_code: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub last_state: String,
+    #[serde(default)]
+    pub last_code_verifier: String,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthGrant {
+    #[default]
+    ClientCredentials,
+    Password,
+    AuthorizationCode,
+}
+
+impl OAuthGrant {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ClientCredentials => "Client credentials",
+            Self::Password => "Password",
+            Self::AuthorizationCode => "Authorization code",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::ClientCredentials => Self::Password,
+            Self::Password => Self::AuthorizationCode,
+            Self::AuthorizationCode => Self::ClientCredentials,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -239,6 +303,7 @@ pub enum AuthKind {
     Bearer,
     Basic,
     ApiKey,
+    OAuth2,
 }
 
 impl AuthKind {
@@ -248,6 +313,7 @@ impl AuthKind {
             Self::Bearer => "Bearer",
             Self::Basic => "Basic",
             Self::ApiKey => "API key",
+            Self::OAuth2 => "OAuth 2.0",
         }
     }
     fn next(self) -> Self {
@@ -255,15 +321,17 @@ impl AuthKind {
             Self::None => Self::Bearer,
             Self::Bearer => Self::Basic,
             Self::Basic => Self::ApiKey,
-            Self::ApiKey => Self::None,
+            Self::ApiKey => Self::OAuth2,
+            Self::OAuth2 => Self::None,
         }
     }
     fn prev(self) -> Self {
         match self {
-            Self::None => Self::ApiKey,
+            Self::None => Self::OAuth2,
             Self::Bearer => Self::None,
             Self::Basic => Self::Bearer,
             Self::ApiKey => Self::Basic,
+            Self::OAuth2 => Self::ApiKey,
         }
     }
 }
@@ -372,6 +440,89 @@ enum MultipartColumn {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum OAuthField {
+    Grant,
+    TokenUrl,
+    AuthUrl,
+    ClientId,
+    ClientSecret,
+    Username,
+    Password,
+    RedirectUri,
+    Scope,
+    Pkce,
+    AuthCode,
+    AccessToken,
+    RefreshToken,
+}
+
+impl OAuthField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Grant => "Grant",
+            Self::TokenUrl => "Token URL",
+            Self::AuthUrl => "Auth URL",
+            Self::ClientId => "Client ID",
+            Self::ClientSecret => "Client secret",
+            Self::Username => "Username",
+            Self::Password => "Password",
+            Self::RedirectUri => "Redirect URI",
+            Self::Scope => "Scope",
+            Self::Pkce => "PKCE",
+            Self::AuthCode => "Auth code",
+            Self::AccessToken => "Access token",
+            Self::RefreshToken => "Refresh token",
+        }
+    }
+    fn is_editable_text(self) -> bool {
+        !matches!(
+            self,
+            Self::Grant | Self::Pkce | Self::AccessToken | Self::RefreshToken
+        )
+    }
+}
+
+fn oauth_visible_fields(grant: OAuthGrant) -> Vec<OAuthField> {
+    let common_top = vec![OAuthField::Grant];
+    let common_bottom = vec![OAuthField::AccessToken, OAuthField::RefreshToken];
+    let mut v = common_top;
+    match grant {
+        OAuthGrant::ClientCredentials => {
+            v.extend([
+                OAuthField::TokenUrl,
+                OAuthField::ClientId,
+                OAuthField::ClientSecret,
+                OAuthField::Scope,
+            ]);
+        }
+        OAuthGrant::Password => {
+            v.extend([
+                OAuthField::TokenUrl,
+                OAuthField::ClientId,
+                OAuthField::ClientSecret,
+                OAuthField::Username,
+                OAuthField::Password,
+                OAuthField::Scope,
+            ]);
+        }
+        OAuthGrant::AuthorizationCode => {
+            v.extend([
+                OAuthField::AuthUrl,
+                OAuthField::TokenUrl,
+                OAuthField::ClientId,
+                OAuthField::ClientSecret,
+                OAuthField::RedirectUri,
+                OAuthField::Scope,
+                OAuthField::Pkce,
+                OAuthField::AuthCode,
+            ]);
+        }
+    }
+    v.extend(common_bottom);
+    v
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum EditTarget {
     Url,
     Body,
@@ -392,6 +543,7 @@ enum EditTarget {
     AuthBasicPassword,
     AuthApiKeyName,
     AuthApiKeyValue,
+    OAuth(OAuthField),
     SettingsTimeout,
     SettingsMaxRedirects,
 }
@@ -525,10 +677,20 @@ pub struct HttpTab {
     response: ResponseState,
     script_logs: ScriptLogs,
     send_rx: Option<mpsc::Receiver<SendMsg>>,
+    oauth_rx: Option<mpsc::Receiver<OAuthMsg>>,
 
     prompt: Option<Prompt>,
     dd_pending: bool,
     status: Option<(String, StatusKind)>,
+}
+
+enum OAuthMsg {
+    Done {
+        access_token: String,
+        refresh_token: String,
+        expires_in: i64,
+    },
+    Error(String),
 }
 
 #[derive(Clone, Copy)]
@@ -602,6 +764,7 @@ impl HttpTab {
             response: ResponseState::None,
             script_logs: ScriptLogs::default(),
             send_rx: None,
+            oauth_rx: None,
             prompt: None,
             dd_pending: false,
             status: None,
@@ -1714,11 +1877,16 @@ impl HttpTab {
             self.dirty = true;
             return;
         }
+        if self.auth.kind == AuthKind::OAuth2 {
+            self.handle_oauth_normal(code);
+            return;
+        }
         let n_fields = match self.auth.kind {
             AuthKind::None => 0,
             AuthKind::Bearer => 1,
             AuthKind::Basic => 2,
             AuthKind::ApiKey => 3,
+            AuthKind::OAuth2 => unreachable!(),
         };
         if n_fields == 0 {
             return;
@@ -1748,6 +1916,112 @@ impl HttpTab {
                 self.start_edit(target);
             }
             _ => {}
+        }
+    }
+
+    fn handle_oauth_normal(&mut self, code: KeyCode) {
+        let fields = oauth_visible_fields(self.auth.oauth.grant);
+        let n = fields.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.auth_cursor.min(n - 1);
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.auth_cursor = (cur + 1).min(n - 1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.auth_cursor = cur.saturating_sub(1);
+            }
+            KeyCode::Char('g') => {
+                if matches!(fields[cur], OAuthField::Grant) {
+                    // top-of-list jump
+                    self.auth_cursor = 0;
+                } else {
+                    self.start_oauth_authorize();
+                }
+            }
+            KeyCode::Char('G') => self.auth_cursor = n - 1,
+            KeyCode::Char(' ') => match fields[cur] {
+                OAuthField::Grant => {
+                    self.auth.oauth.grant = self.auth.oauth.grant.next();
+                    self.auth_cursor = 0;
+                    self.dirty = true;
+                }
+                OAuthField::Pkce => {
+                    self.auth.oauth.pkce = !self.auth.oauth.pkce;
+                    self.dirty = true;
+                }
+                _ => {}
+            },
+            KeyCode::Char('f') => self.fetch_oauth_token(),
+            KeyCode::Char('o') => {
+                self.auth.oauth.access_token.clear();
+                self.auth.oauth.refresh_token.clear();
+                self.auth.oauth.expires_at = 0;
+                self.auth.oauth.last_state.clear();
+                self.auth.oauth.last_code_verifier.clear();
+                self.dirty = true;
+                self.set_status("oauth: cleared tokens".into(), StatusKind::Info);
+            }
+            KeyCode::Char('e') | KeyCode::Enter => {
+                let f = fields[cur];
+                if f.is_editable_text() {
+                    self.start_edit(EditTarget::OAuth(f));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn edit_oauth_field(&mut self, code: KeyCode) {
+        let Some(EditTarget::OAuth(field)) = self.edit_target else {
+            return;
+        };
+        let cursor = self.edit_cursor;
+        let Some(buf) = self.oauth_field_buf_mut(field) else {
+            self.edit_target = None;
+            return;
+        };
+        let cursor = cursor.min(buf.len());
+        let mut new_cursor = cursor;
+        let mut mutated = false;
+        match code {
+            KeyCode::Esc | KeyCode::Enter => {
+                self.edit_target = None;
+                return;
+            }
+            KeyCode::Left => new_cursor = prev_char_boundary(buf, cursor),
+            KeyCode::Right => new_cursor = next_char_boundary(buf, cursor),
+            KeyCode::Home => new_cursor = 0,
+            KeyCode::End => new_cursor = buf.len(),
+            KeyCode::Backspace => {
+                if cursor > 0 {
+                    let prev = prev_char_boundary(buf, cursor);
+                    buf.replace_range(prev..cursor, "");
+                    new_cursor = prev;
+                    mutated = true;
+                }
+            }
+            KeyCode::Delete => {
+                if cursor < buf.len() {
+                    let next = next_char_boundary(buf, cursor);
+                    buf.replace_range(cursor..next, "");
+                    mutated = true;
+                }
+            }
+            KeyCode::Char(c) => {
+                let mut tmp = [0u8; 4];
+                let s = c.encode_utf8(&mut tmp);
+                buf.insert_str(cursor, s);
+                new_cursor = cursor + s.len();
+                mutated = true;
+            }
+            _ => {}
+        }
+        self.edit_cursor = new_cursor;
+        if mutated {
+            self.dirty = true;
         }
     }
 
@@ -1803,6 +2077,7 @@ impl HttpTab {
             EditTarget::AuthBasicPassword => self.auth.basic_password.len(),
             EditTarget::AuthApiKeyName => self.auth.api_key_name.len(),
             EditTarget::AuthApiKeyValue => self.auth.api_key_value.len(),
+            EditTarget::OAuth(f) => self.oauth_field_buf(f).map(|s| s.len()).unwrap_or(0),
             EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => 0,
             EditTarget::KvCell { which, row, column } => self
                 .kv_cell_buf(which, row, column)
@@ -1813,6 +2088,42 @@ impl HttpTab {
                 .map(|s| s.len())
                 .unwrap_or(0),
         }
+    }
+
+    fn oauth_field_buf(&self, f: OAuthField) -> Option<&String> {
+        let o = &self.auth.oauth;
+        Some(match f {
+            OAuthField::TokenUrl => &o.token_url,
+            OAuthField::AuthUrl => &o.auth_url,
+            OAuthField::ClientId => &o.client_id,
+            OAuthField::ClientSecret => &o.client_secret,
+            OAuthField::Username => &o.username,
+            OAuthField::Password => &o.password,
+            OAuthField::RedirectUri => &o.redirect_uri,
+            OAuthField::Scope => &o.scope,
+            OAuthField::AuthCode => &o.auth_code,
+            OAuthField::AccessToken => &o.access_token,
+            OAuthField::RefreshToken => &o.refresh_token,
+            OAuthField::Grant | OAuthField::Pkce => return None,
+        })
+    }
+
+    fn oauth_field_buf_mut(&mut self, f: OAuthField) -> Option<&mut String> {
+        let o = &mut self.auth.oauth;
+        Some(match f {
+            OAuthField::TokenUrl => &mut o.token_url,
+            OAuthField::AuthUrl => &mut o.auth_url,
+            OAuthField::ClientId => &mut o.client_id,
+            OAuthField::ClientSecret => &mut o.client_secret,
+            OAuthField::Username => &mut o.username,
+            OAuthField::Password => &mut o.password,
+            OAuthField::RedirectUri => &mut o.redirect_uri,
+            OAuthField::Scope => &mut o.scope,
+            OAuthField::AuthCode => &mut o.auth_code,
+            OAuthField::AccessToken => &mut o.access_token,
+            OAuthField::RefreshToken => &mut o.refresh_token,
+            OAuthField::Grant | OAuthField::Pkce => return None,
+        })
     }
 
     fn multipart_cell_buf(&self, row: usize, column: MultipartColumn) -> Option<&String> {
@@ -1865,6 +2176,7 @@ impl HttpTab {
             | EditTarget::AuthApiKeyValue => {
                 self.edit_simple_string(code, false, false)
             }
+            EditTarget::OAuth(_) => self.edit_oauth_field(code),
             EditTarget::SettingsTimeout => self.edit_settings_number(code, true),
             EditTarget::SettingsMaxRedirects => self.edit_settings_number(code, false),
         }
@@ -2587,6 +2899,178 @@ impl HttpTab {
         }
     }
 
+    fn drain_oauth(&mut self) {
+        let Some(rx) = self.oauth_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(OAuthMsg::Done {
+                access_token,
+                refresh_token,
+                expires_in,
+            }) => {
+                self.auth.oauth.access_token = access_token;
+                if !refresh_token.is_empty() {
+                    self.auth.oauth.refresh_token = refresh_token;
+                }
+                self.auth.oauth.expires_at = if expires_in > 0 {
+                    now_secs() + expires_in
+                } else {
+                    0
+                };
+                self.dirty = true;
+                self.set_status("oauth: token received".into(), StatusKind::Info);
+                self.oauth_rx = None;
+            }
+            Ok(OAuthMsg::Error(e)) => {
+                self.set_status(format!("oauth failed: {e}"), StatusKind::Error);
+                self.oauth_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.oauth_rx = None;
+            }
+        }
+    }
+
+    fn start_oauth_authorize(&mut self) {
+        if !matches!(self.auth.oauth.grant, OAuthGrant::AuthorizationCode) {
+            self.set_status(
+                "oauth: 'g' is for Authorization code · press `f` to fetch tokens".into(),
+                StatusKind::Info,
+            );
+            return;
+        }
+        let env_vars = self.merged_vars_map();
+        let auth_url = apply_vars(&self.auth.oauth.auth_url, &env_vars);
+        let client_id = apply_vars(&self.auth.oauth.client_id, &env_vars);
+        let redirect_uri = apply_vars(&self.auth.oauth.redirect_uri, &env_vars);
+        let scope = apply_vars(&self.auth.oauth.scope, &env_vars);
+        if auth_url.is_empty() || client_id.is_empty() || redirect_uri.is_empty() {
+            self.set_status(
+                "oauth: Auth URL, Client ID and Redirect URI are required".into(),
+                StatusKind::Error,
+            );
+            return;
+        }
+        let state = random_b64url(16);
+        let mut params: Vec<(String, String)> = vec![
+            ("response_type".into(), "code".into()),
+            ("client_id".into(), client_id),
+            ("redirect_uri".into(), redirect_uri),
+            ("state".into(), state.clone()),
+        ];
+        if !scope.is_empty() {
+            params.push(("scope".into(), scope));
+        }
+        let verifier = if self.auth.oauth.pkce {
+            let v = random_b64url(48);
+            let challenge = pkce_challenge(&v);
+            params.push(("code_challenge".into(), challenge));
+            params.push(("code_challenge_method".into(), "S256".into()));
+            v
+        } else {
+            String::new()
+        };
+        let qs = serde_urlencoded::to_string(&params).unwrap_or_default();
+        let sep = if auth_url.contains('?') { "&" } else { "?" };
+        let full = format!("{}{}{}", auth_url, sep, qs);
+        self.auth.oauth.last_state = state;
+        self.auth.oauth.last_code_verifier = verifier;
+        self.dirty = true;
+        let copied = match arboard::Clipboard::new() {
+            Ok(mut cb) => cb.set_text(&full).is_ok(),
+            Err(_) => false,
+        };
+        let msg = if copied {
+            format!("oauth: auth URL copied to clipboard · {}", full)
+        } else {
+            format!("oauth: open in browser → {}", full)
+        };
+        self.set_status(msg, StatusKind::Info);
+    }
+
+    fn fetch_oauth_token(&mut self) {
+        if self.oauth_rx.is_some() {
+            self.set_status("oauth: fetch already in flight".into(), StatusKind::Info);
+            return;
+        }
+        let env_vars = self.merged_vars_map();
+        let token_url = apply_vars(&self.auth.oauth.token_url, &env_vars);
+        if token_url.is_empty() {
+            self.set_status("oauth: Token URL is required".into(), StatusKind::Error);
+            return;
+        }
+        let client_id = apply_vars(&self.auth.oauth.client_id, &env_vars);
+        let client_secret = apply_vars(&self.auth.oauth.client_secret, &env_vars);
+        let scope = apply_vars(&self.auth.oauth.scope, &env_vars);
+
+        let mut form: Vec<(String, String)> = Vec::new();
+        match self.auth.oauth.grant {
+            OAuthGrant::ClientCredentials => {
+                form.push(("grant_type".into(), "client_credentials".into()));
+                if !scope.is_empty() {
+                    form.push(("scope".into(), scope));
+                }
+            }
+            OAuthGrant::Password => {
+                let username = apply_vars(&self.auth.oauth.username, &env_vars);
+                let password = apply_vars(&self.auth.oauth.password, &env_vars);
+                if username.is_empty() {
+                    self.set_status(
+                        "oauth: Username required for password grant".into(),
+                        StatusKind::Error,
+                    );
+                    return;
+                }
+                form.push(("grant_type".into(), "password".into()));
+                form.push(("username".into(), username));
+                form.push(("password".into(), password));
+                if !scope.is_empty() {
+                    form.push(("scope".into(), scope));
+                }
+            }
+            OAuthGrant::AuthorizationCode => {
+                let raw_code = apply_vars(&self.auth.oauth.auth_code, &env_vars);
+                let redirect_uri = apply_vars(&self.auth.oauth.redirect_uri, &env_vars);
+                let code = extract_oauth_code(&raw_code).unwrap_or(raw_code);
+                if code.is_empty() {
+                    self.set_status(
+                        "oauth: Auth code required (paste from browser redirect)".into(),
+                        StatusKind::Error,
+                    );
+                    return;
+                }
+                form.push(("grant_type".into(), "authorization_code".into()));
+                form.push(("code".into(), code));
+                if !redirect_uri.is_empty() {
+                    form.push(("redirect_uri".into(), redirect_uri));
+                }
+                if self.auth.oauth.pkce && !self.auth.oauth.last_code_verifier.is_empty() {
+                    form.push((
+                        "code_verifier".into(),
+                        self.auth.oauth.last_code_verifier.clone(),
+                    ));
+                }
+            }
+        }
+        if !client_id.is_empty() {
+            form.push(("client_id".into(), client_id.clone()));
+        }
+        if !client_secret.is_empty() {
+            form.push(("client_secret".into(), client_secret.clone()));
+        }
+
+        let (tx, rx) = mpsc::channel::<OAuthMsg>();
+        self.oauth_rx = Some(rx);
+        self.set_status(format!("oauth: fetching from {}", token_url), StatusKind::Info);
+
+        self.rt.spawn(async move {
+            let res = perform_oauth_token_fetch(token_url, form, client_id, client_secret).await;
+            let _ = tx.send(res);
+        });
+    }
+
     fn apply_env_updates(&mut self, updates: Vec<(String, String)>) {
         if updates.is_empty() {
             return;
@@ -2694,6 +3178,7 @@ impl Tab for HttpTab {
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
         self.drain_send();
+        self.drain_oauth();
 
         let footer_visible = self.prompt.is_some() || self.status.is_some();
         let (body, footer) = if footer_visible {
@@ -2781,6 +3266,7 @@ impl Tab for HttpTab {
                     ("digits", "input"),
                     ("⌫", "del digit"),
                 ],
+                EditTarget::OAuth(_) => vec![("Esc/⏎", "stop"), ("type", "input")],
             };
         }
         let mut v = vec![
@@ -2850,6 +3336,12 @@ impl Tab for HttpTab {
                             v.push(("e/⏎", "edit"));
                             if matches!(self.auth.kind, AuthKind::ApiKey) {
                                 v.push(("Space", "header/query"));
+                            }
+                            if matches!(self.auth.kind, AuthKind::OAuth2) {
+                                v.push(("Space", "grant/pkce"));
+                                v.push(("f", "fetch"));
+                                v.push(("g", "auth url"));
+                                v.push(("o", "clear"));
                             }
                         }
                     }
@@ -2980,10 +3472,14 @@ impl Tab for HttpTab {
                     ("(Body Multipart) a / dd / Space / e / Enter", "Part editor"),
                     ("(Body Multipart) f", "Toggle file / text"),
                     ("(Body Multipart) c", "Edit Content-Type"),
-                    ("(Auth) t / T", "Cycle kind: None / Bearer / Basic / API key"),
+                    ("(Auth) t / T", "Cycle kind: None / Bearer / Basic / API key / OAuth 2.0"),
                     ("(Auth) j / k", "Move between fields"),
                     ("(Auth) e / Enter", "Edit focused field"),
                     ("(Auth API key) Space", "Toggle Header / Query placement"),
+                    ("(Auth OAuth) Space", "Cycle grant / toggle PKCE on cursor row"),
+                    ("(Auth OAuth) f", "Fetch token (any grant)"),
+                    ("(Auth OAuth) g", "Generate auth URL → clipboard (AuthCode)"),
+                    ("(Auth OAuth) o", "Clear stored access / refresh tokens"),
                     ("(Scripts) j/k", "Switch pre / post"),
                     ("(Scripts) e / Enter", "Edit focused script"),
                     ("(Scripts) t", "Toggle js / python"),
@@ -3788,6 +4284,7 @@ impl HttpTab {
             AuthKind::Bearer,
             AuthKind::Basic,
             AuthKind::ApiKey,
+            AuthKind::OAuth2,
         ];
         let header =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
@@ -3856,8 +4353,121 @@ impl HttpTab {
                     ),
                 ]),
             ],
+            AuthKind::OAuth2 => self.render_oauth_lines(cursor, editing),
         };
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
+
+    fn render_oauth_lines(&self, cursor: usize, editing: Option<EditTarget>) -> Vec<Line<'static>> {
+        let fields = oauth_visible_fields(self.auth.oauth.grant);
+        let cur = cursor.min(fields.len().saturating_sub(1));
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (i, f) in fields.iter().copied().enumerate() {
+            let selected = i == cur;
+            let prefix = if selected { "▶ " } else { "  " };
+            let prefix_style = Style::default().fg(Color::LightMagenta).bold();
+            let label_style = Style::default().fg(Color::DarkGray);
+            let label = format!("{:<14}", f.label());
+
+            let mut spans: Vec<Span<'static>> = vec![
+                Span::styled(prefix, prefix_style),
+                Span::styled(label, label_style),
+            ];
+            match f {
+                OAuthField::Grant => {
+                    spans.push(Span::styled(
+                        self.auth.oauth.grant.label().to_string(),
+                        Style::default().fg(Color::LightYellow).bold(),
+                    ));
+                    spans.push(Span::styled(
+                        "  (Space to cycle)",
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ));
+                }
+                OAuthField::Pkce => {
+                    spans.push(Span::styled(
+                        if self.auth.oauth.pkce { "[x]" } else { "[ ]" },
+                        Style::default()
+                            .fg(if self.auth.oauth.pkce {
+                                Color::LightGreen
+                            } else {
+                                Color::DarkGray
+                            })
+                            .bold(),
+                    ));
+                    spans.push(Span::styled(
+                        "  (Space to toggle)",
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ));
+                }
+                OAuthField::AccessToken | OAuthField::RefreshToken => {
+                    let (val, has) = match f {
+                        OAuthField::AccessToken => (
+                            mask_token(&self.auth.oauth.access_token),
+                            !self.auth.oauth.access_token.is_empty(),
+                        ),
+                        OAuthField::RefreshToken => (
+                            mask_token(&self.auth.oauth.refresh_token),
+                            !self.auth.oauth.refresh_token.is_empty(),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    spans.push(Span::styled(
+                        val,
+                        Style::default()
+                            .fg(if has { Color::LightYellow } else { Color::DarkGray })
+                            .italic(),
+                    ));
+                    if matches!(f, OAuthField::AccessToken) && self.auth.oauth.expires_at > 0 {
+                        let now = now_secs();
+                        let secs = self.auth.oauth.expires_at - now;
+                        let exp = if secs <= 0 {
+                            "  (expired)".to_string()
+                        } else if secs < 60 {
+                            format!("  exp in {}s", secs)
+                        } else if secs < 3600 {
+                            format!("  exp in {}m", secs / 60)
+                        } else {
+                            format!("  exp in {}h", secs / 3600)
+                        };
+                        spans.push(Span::styled(
+                            exp,
+                            Style::default().fg(Color::DarkGray).italic(),
+                        ));
+                    }
+                }
+                _ => {
+                    let editing_now = editing == Some(EditTarget::OAuth(f));
+                    let buf = self.oauth_field_buf(f).cloned().unwrap_or_default();
+                    let secret = matches!(
+                        f,
+                        OAuthField::ClientSecret | OAuthField::Password | OAuthField::AuthCode
+                    );
+                    let display = if buf.is_empty() && !editing_now {
+                        "(empty)".to_string()
+                    } else if secret && !editing_now {
+                        mask_token(&buf)
+                    } else {
+                        buf
+                    };
+                    let style = if editing_now {
+                        Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+                    } else if display == "(empty)" {
+                        Style::default().fg(Color::DarkGray).italic()
+                    } else {
+                        Style::default().fg(Color::LightYellow)
+                    };
+                    spans.push(Span::styled(display, style));
+                }
+            }
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "f fetch token · g generate auth URL (AuthCode) · o clear tokens",
+            Style::default().fg(Color::DarkGray).italic(),
+        )));
+        lines
     }
 
     fn render_scripts(&self, frame: &mut Frame, area: Rect) {
@@ -4481,6 +5091,21 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Display-friendly mask for a token: keeps the first/last few chars,
+/// hides the middle. Empty input returns "(none)".
+fn mask_token(t: &str) -> String {
+    if t.is_empty() {
+        return "(none)".to_string();
+    }
+    let cs: Vec<char> = t.chars().collect();
+    if cs.len() <= 12 {
+        return "•".repeat(cs.len());
+    }
+    let head: String = cs.iter().take(4).collect();
+    let tail: String = cs.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("{}…{}", head, tail)
+}
+
 /// Truncate `s` to at most `max` chars, appending `…` if truncated.
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -4559,6 +5184,120 @@ fn prev_char_boundary(s: &str, byte_idx: usize) -> usize {
 }
 
 /// Smallest byte index `> byte_idx` that lands on a UTF-8 char boundary.
+/// Generate a base64url-no-pad random string from `byte_count` random bytes.
+/// Reads `/dev/urandom`; falls back to a time-derived sequence if unavailable.
+fn random_b64url(byte_count: usize) -> String {
+    use base64::Engine;
+    use std::io::Read;
+    let mut buf = vec![0u8; byte_count];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_err() {
+            time_seed_bytes(&mut buf);
+        }
+    } else {
+        time_seed_bytes(&mut buf);
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&buf)
+}
+
+fn time_seed_bytes(buf: &mut [u8]) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = ((nanos >> ((i * 7) % 121)) ^ (i as u128 * 0x9E3779B97F4A7C15)) as u8;
+    }
+}
+
+/// PKCE S256 challenge: base64url-no-pad(SHA-256(verifier)).
+fn pkce_challenge(verifier: &str) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(h.finalize())
+}
+
+/// Extract `code=...` from a pasted redirect URL, or return None if the input
+/// already looks like a bare code (no `?` / `=`).
+fn extract_oauth_code(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if !s.contains('?') && !s.contains('=') {
+        return None;
+    }
+    let q = s.split_once('?').map(|(_, q)| q).unwrap_or(s);
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "code" {
+                return Some(urlencoding_decode(v));
+            }
+        }
+    }
+    None
+}
+
+async fn perform_oauth_token_fetch(
+    token_url: String,
+    form: Vec<(String, String)>,
+    client_id: String,
+    client_secret: String,
+) -> OAuthMsg {
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return OAuthMsg::Error(format!("client: {e}")),
+    };
+    let mut req = client.post(&token_url).form(&form);
+    // Some servers require Basic-auth client credentials in addition to
+    // the form fields (RFC 6749 §2.3.1). Only set when both are non-empty.
+    if !client_id.is_empty() && !client_secret.is_empty() {
+        req = req.basic_auth(&client_id, Some(&client_secret));
+    }
+    req = req.header("accept", "application/json");
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return OAuthMsg::Error(format!("request: {e}")),
+    };
+    let status = resp.status();
+    let text = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => return OAuthMsg::Error(format!("read body: {e}")),
+    };
+    if !status.is_success() {
+        return OAuthMsg::Error(format!("{} {}", status.as_u16(), text));
+    }
+    let json: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => return OAuthMsg::Error(format!("non-json response: {} (body: {})", e, text)),
+    };
+    let access = json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if access.is_empty() {
+        return OAuthMsg::Error(format!("no access_token in response: {}", text));
+    }
+    let refresh = json
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let expires_in = json
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    OAuthMsg::Done {
+        access_token: access,
+        refresh_token: refresh,
+        expires_in,
+    }
+}
+
 fn next_char_boundary(s: &str, byte_idx: usize) -> usize {
     let len = s.len();
     if byte_idx >= len {
@@ -5353,6 +6092,12 @@ async fn perform_send(
                     ApiKeyLocation::Header => auth_headers.push((name, value)),
                     ApiKeyLocation::Query => pairs.push((name, value)),
                 }
+            }
+        }
+        AuthKind::OAuth2 => {
+            let token = apply_vars(&state.auth.oauth.access_token, env_vars);
+            if !token.is_empty() {
+                auth_headers.push(("Authorization".into(), format!("Bearer {token}")));
             }
         }
     }

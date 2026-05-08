@@ -188,6 +188,7 @@ forward (`T` cycles back) through:
 | Bearer   | Adds `Authorization: Bearer <token>`.                                              |
 | Basic    | Adds `Authorization: Basic <base64(user:pass)>`.                                   |
 | API key  | Adds `<name>: <value>` either as a header or query param (toggle in-place).        |
+| OAuth 2.0 | Fetches an `access_token` via Client Credentials / Password / Authorization Code, then attaches `Authorization: Bearer <token>`. |
 
 Every value runs through env-var substitution — `{{api_token}}` works
 in the bearer field just like it does in the URL.
@@ -202,6 +203,54 @@ in the bearer field just like it does in the URL.
 
 User-set `Authorization` headers under the Headers sub-tab override
 auth-generated ones (auth runs first, then user headers, last-wins).
+
+#### OAuth 2.0
+
+Three grants are supported. Set the **Grant** field with `Space`, then
+fill in the per-grant fields and press `f` to fetch tokens. After a
+successful fetch the `access_token` (and `refresh_token` when the
+server returns one) appears under the read-only fields and is
+attached to outgoing requests as `Authorization: Bearer <token>`.
+
+| Grant               | Required fields                                                  |
+| ------------------- | ---------------------------------------------------------------- |
+| Client credentials  | Token URL, Client ID, Client secret, Scope                       |
+| Password            | Token URL, Client ID, Client secret, Username, Password, Scope   |
+| Authorization code  | Auth URL, Token URL, Client ID, Client secret, Redirect URI, Scope, PKCE, Auth code |
+
+For Authorization Code, the flow is paste-back:
+
+1. Press `g` on the cursor row (when not on the `Grant` row) — kludge
+   builds the full auth URL with `state`, scope, and (if PKCE is on) a
+   freshly generated `code_challenge`, copies it to the clipboard,
+   and shows it in the status line.
+2. Paste it into your browser, complete the login, and copy the
+   browser's redirect URL (or just the `code` query parameter).
+3. Paste it into the **Auth code** field. kludge accepts either the
+   bare code or the full redirect URL — it'll pull the `code` param
+   out automatically.
+4. Press `f` — kludge POSTs to the Token URL with `grant_type=
+   authorization_code`, sending `code_verifier` automatically when
+   PKCE is enabled.
+
+| Key (Auth → OAuth 2.0) | Action                                                  |
+| ---------------------- | ------------------------------------------------------- |
+| `Space` (on Grant)     | Cycle Client credentials / Password / Authorization code |
+| `Space` (on PKCE)      | Toggle PKCE on / off                                    |
+| `e` / `Enter`          | Edit the cursor field                                   |
+| `f`                    | Fetch token (any grant)                                 |
+| `g`                    | Generate auth URL → clipboard (Authorization code)     |
+| `o`                    | Clear stored access / refresh tokens                    |
+
+Stored tokens are saved with the request (sled `http/collections`)
+and apply on subsequent kludge runs. Press `o` to clear them when
+they expire or when you want a fresh fetch. Vars substitution applies
+to every OAuth field, so `client_id = {{prod_client_id}}` and similar
+work as expected.
+
+The token fetch uses HTTP Basic auth for `client_id`/`client_secret`
+when both are set (RFC 6749 §2.3.1) in addition to including them in
+the form body — most OAuth servers accept either.
 
 ### Scripts
 
