@@ -20,7 +20,7 @@ use crate::store::Store;
 use super::{Attachment, ChatContext, HelpSection, Tab};
 
 const REQUEST_TABS: &[&str] =
-    &["Params", "Headers", "Body", "Auth", "Vars", "Scripts"];
+    &["Params", "Headers", "Body", "Auth", "Vars", "Settings", "Scripts"];
 const RESPONSE_TABS: &[&str] = &["Body", "Headers", "Cookies", "Logs"];
 const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -130,7 +130,17 @@ pub struct SavedRequest {
     pub body_form: Vec<KvPair>,
     #[serde(default)]
     pub auth: Auth,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_follow_redirects")]
+    pub follow_redirects: bool,
+    #[serde(default = "default_max_redirects")]
+    pub max_redirects: u32,
 }
+
+fn default_timeout_ms() -> u64 { 30_000 }
+fn default_follow_redirects() -> bool { true }
+fn default_max_redirects() -> u32 { 10 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -252,6 +262,8 @@ pub struct Collection {
     pub name: String,
     #[serde(default)]
     pub requests: Vec<SavedRequest>,
+    #[serde(default)]
+    pub vars: Vec<KvPair>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -285,6 +297,13 @@ enum KvWhich {
     Params,
     Vars,
     Form,
+    CollectionVars,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VarsScope {
+    Env,
+    Collection,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -310,6 +329,8 @@ enum EditTarget {
     AuthBasicPassword,
     AuthApiKeyName,
     AuthApiKeyValue,
+    SettingsTimeout,
+    SettingsMaxRedirects,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,12 +436,18 @@ pub struct HttpTab {
     headers_cursor: usize,
     params_cursor: usize,
     vars_cursor: usize,
+    coll_vars_cursor: usize,
     form_cursor: usize,
     auth_cursor: usize,
+    settings_cursor: usize,
     body_kind: BodyKind,
     body_content_type: String,
     body_form: Vec<KvPair>,
     auth: Auth,
+    vars_scope: VarsScope,
+    timeout_ms: u64,
+    follow_redirects: bool,
+    max_redirects: u32,
 
     url_field: UrlField,
     script_field: ScriptField,
@@ -480,12 +507,18 @@ impl HttpTab {
             headers_cursor: 0,
             params_cursor: 0,
             vars_cursor: 0,
+            coll_vars_cursor: 0,
             form_cursor: 0,
             auth_cursor: 0,
+            settings_cursor: 0,
             body_kind: BodyKind::default(),
             body_content_type: String::new(),
             body_form: Vec::new(),
             auth: Auth::default(),
+            vars_scope: VarsScope::Env,
+            timeout_ms: 30_000,
+            follow_redirects: true,
+            max_redirects: 10,
             url_field: UrlField::Method,
             script_field: ScriptField::Pre,
             response: ResponseState::None,
@@ -675,6 +708,9 @@ impl HttpTab {
                 self.body_content_type = r.body_content_type.clone();
                 self.body_form = r.body_form.clone();
                 self.auth = r.auth.clone();
+                self.timeout_ms = r.timeout_ms;
+                self.follow_redirects = r.follow_redirects;
+                self.max_redirects = r.max_redirects;
                 // Backward-compat: requests saved before body kinds had a
                 // single text body. Treat any non-empty body with kind
                 // unset as Raw so the user sees / edits what was saved.
@@ -716,6 +752,9 @@ impl HttpTab {
             r.body_content_type = self.body_content_type.clone();
             r.body_form = self.body_form.clone();
             r.auth = self.auth.clone();
+            r.timeout_ms = self.timeout_ms;
+            r.follow_redirects = self.follow_redirects;
+            r.max_redirects = self.max_redirects;
             r.pre_script = self.pre_script.clone();
             r.post_script = self.post_script.clone();
             r.pre_lang = self.pre_lang;
@@ -825,6 +864,7 @@ impl HttpTab {
                 let c = Collection {
                     name: name.clone(),
                     requests: Vec::new(),
+                    vars: Vec::new(),
                 };
                 self.collections.push(c);
                 self.expanded.push(true);
@@ -874,6 +914,9 @@ impl HttpTab {
                     body_content_type: self.body_content_type.clone(),
                     body_form: self.body_form.clone(),
                     auth: self.auth.clone(),
+                    timeout_ms: self.timeout_ms,
+                    follow_redirects: self.follow_redirects,
+                    max_redirects: self.max_redirects,
                 };
                 self.collections[col].requests.push(req);
                 let req_idx = self.collections[col].requests.len() - 1;
@@ -1142,9 +1185,10 @@ impl HttpTab {
             _ => match REQUEST_TABS[self.request_tab] {
                 "Headers" => self.handle_kv_normal(KvWhich::Headers, code),
                 "Params" => self.handle_kv_normal(KvWhich::Params, code),
-                "Vars" => self.handle_kv_normal(KvWhich::Vars, code),
+                "Vars" => self.handle_vars_normal(code),
                 "Body" => self.handle_body_normal(code),
                 "Auth" => self.handle_auth_normal(code),
+                "Settings" => self.handle_settings_normal(code),
                 "Scripts" => self.handle_scripts_normal_key(code),
                 _ => {}
             },
@@ -1157,6 +1201,7 @@ impl HttpTab {
             KvWhich::Params => self.params.len(),
             KvWhich::Vars => self.active_env_len(),
             KvWhich::Form => self.body_form.len(),
+            KvWhich::CollectionVars => self.active_collection_vars_len(),
         }
     }
 
@@ -1166,6 +1211,7 @@ impl HttpTab {
             KvWhich::Params => self.params_cursor,
             KvWhich::Vars => self.vars_cursor,
             KvWhich::Form => self.form_cursor,
+            KvWhich::CollectionVars => self.coll_vars_cursor,
         }
     }
 
@@ -1175,6 +1221,35 @@ impl HttpTab {
             KvWhich::Params => self.params_cursor = c,
             KvWhich::Vars => self.vars_cursor = c,
             KvWhich::Form => self.form_cursor = c,
+            KvWhich::CollectionVars => self.coll_vars_cursor = c,
+        }
+    }
+
+    fn active_collection_idx(&self) -> Option<usize> {
+        match self.current {
+            Some(SidebarRef::Request { col, .. }) => Some(col),
+            Some(SidebarRef::Collection { col }) => Some(col),
+            None => match self.cursor_row() {
+                Some(SidebarRow::Collection { col }) => Some(col),
+                Some(SidebarRow::Request { col, .. }) => Some(col),
+                None => None,
+            },
+        }
+    }
+
+    fn active_collection_vars_len(&self) -> usize {
+        self.active_collection_idx()
+            .and_then(|i| self.collections.get(i))
+            .map(|c| c.vars.len())
+            .unwrap_or(0)
+    }
+
+    fn save_active_collection_vars(&mut self) {
+        let Some(idx) = self.active_collection_idx() else {
+            return;
+        };
+        if let Err(e) = self.save_collection(idx) {
+            self.set_status(format!("collection save failed: {e}"), StatusKind::Error);
         }
     }
 
@@ -1264,6 +1339,22 @@ impl HttpTab {
                 });
                 self.dirty = true;
             }
+            KvWhich::CollectionVars => {
+                let Some(idx) = self.active_collection_idx() else {
+                    self.set_status(
+                        "no collection · load a request first (or select one in the sidebar)".into(),
+                        StatusKind::Info,
+                    );
+                    return;
+                };
+                self.collections[idx].vars.push(KvPair::new());
+                self.coll_vars_cursor = self.collections[idx].vars.len() - 1;
+                self.edit_target = Some(EditTarget::KvCell {
+                    which,
+                    row: self.coll_vars_cursor,
+                    column: KvColumn::Key,
+                });
+            }
         }
     }
 
@@ -1274,7 +1365,10 @@ impl HttpTab {
         let which = match REQUEST_TABS[self.request_tab] {
             "Headers" => KvWhich::Headers,
             "Params" => KvWhich::Params,
-            "Vars" => KvWhich::Vars,
+            "Vars" => match self.vars_scope {
+                VarsScope::Env => KvWhich::Vars,
+                VarsScope::Collection => KvWhich::CollectionVars,
+            },
             "Body" if self.body_kind == BodyKind::Form => KvWhich::Form,
             _ => return,
         };
@@ -1312,6 +1406,16 @@ impl HttpTab {
                     self.form_cursor = self.body_form.len().saturating_sub(1);
                 }
             }
+            KvWhich::CollectionVars => {
+                if let Some(idx) = self.active_collection_idx() {
+                    self.collections[idx].vars.remove(cur);
+                    self.save_active_collection_vars();
+                    if self.coll_vars_cursor >= self.collections[idx].vars.len() {
+                        self.coll_vars_cursor =
+                            self.collections[idx].vars.len().saturating_sub(1);
+                    }
+                }
+            }
         }
     }
 
@@ -1343,6 +1447,56 @@ impl HttpTab {
                     self.dirty = true;
                 }
             }
+            KvWhich::CollectionVars => {
+                if let Some(idx) = self.active_collection_idx()
+                    && let Some(p) = self.collections[idx].vars.get_mut(row)
+                {
+                    p.enabled = !p.enabled;
+                    self.save_active_collection_vars();
+                }
+            }
+        }
+    }
+
+    fn handle_vars_normal(&mut self, code: KeyCode) {
+        if matches!(code, KeyCode::Char('t') | KeyCode::Char('T')) {
+            self.vars_scope = match self.vars_scope {
+                VarsScope::Env => VarsScope::Collection,
+                VarsScope::Collection => VarsScope::Env,
+            };
+            return;
+        }
+        let which = match self.vars_scope {
+            VarsScope::Env => KvWhich::Vars,
+            VarsScope::Collection => KvWhich::CollectionVars,
+        };
+        self.handle_kv_normal(which, code);
+    }
+
+    fn handle_settings_normal(&mut self, code: KeyCode) {
+        let total = 3usize; // timeout, follow_redirects, max_redirects
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.settings_cursor = (self.settings_cursor + 1).min(total - 1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.settings_cursor = self.settings_cursor.saturating_sub(1);
+            }
+            KeyCode::Char(' ') => {
+                if self.settings_cursor == 1 {
+                    self.follow_redirects = !self.follow_redirects;
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Char('e') | KeyCode::Enter => {
+                let target = match self.settings_cursor {
+                    0 => EditTarget::SettingsTimeout,
+                    2 => EditTarget::SettingsMaxRedirects,
+                    _ => return,
+                };
+                self.edit_target = Some(target);
+            }
+            _ => {}
         }
     }
 
@@ -1481,6 +1635,35 @@ impl HttpTab {
             | EditTarget::AuthApiKeyValue => {
                 self.edit_simple_string(code, false, false)
             }
+            EditTarget::SettingsTimeout => self.edit_settings_number(code, true),
+            EditTarget::SettingsMaxRedirects => self.edit_settings_number(code, false),
+        }
+    }
+
+    fn edit_settings_number(&mut self, code: KeyCode, is_timeout: bool) {
+        match code {
+            KeyCode::Esc | KeyCode::Enter => {
+                self.edit_target = None;
+            }
+            KeyCode::Backspace => {
+                if is_timeout {
+                    self.timeout_ms /= 10;
+                } else {
+                    self.max_redirects /= 10;
+                }
+                self.dirty = true;
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                let d = c.to_digit(10).unwrap() as u64;
+                if is_timeout {
+                    self.timeout_ms = self.timeout_ms.saturating_mul(10).saturating_add(d);
+                } else {
+                    self.max_redirects =
+                        (self.max_redirects as u64).saturating_mul(10).saturating_add(d) as u32;
+                }
+                self.dirty = true;
+            }
+            _ => {}
         }
     }
 
@@ -1528,15 +1711,19 @@ impl HttpTab {
         match code {
             KeyCode::Esc => {
                 self.edit_target = None;
-                if matches!(which, KvWhich::Vars) {
-                    self.save_active_env();
+                match which {
+                    KvWhich::Vars => self.save_active_env(),
+                    KvWhich::CollectionVars => self.save_active_collection_vars(),
+                    _ => {}
                 }
                 return;
             }
             KeyCode::Enter => {
                 self.edit_target = None;
-                if matches!(which, KvWhich::Vars) {
-                    self.save_active_env();
+                match which {
+                    KvWhich::Vars => self.save_active_env(),
+                    KvWhich::CollectionVars => self.save_active_collection_vars(),
+                    _ => {}
                 }
                 return;
             }
@@ -1564,7 +1751,7 @@ impl HttpTab {
             }
             _ => {}
         }
-        let dirty_track = !matches!(which, KvWhich::Vars);
+        let dirty_track = !matches!(which, KvWhich::Vars | KvWhich::CollectionVars);
         let buf: Option<&mut String> = match which {
             KvWhich::Headers => self.headers.get_mut(row).map(|p| match column {
                 KvColumn::Key => &mut p.key,
@@ -1586,6 +1773,15 @@ impl HttpTab {
                 KvColumn::Key => &mut p.key,
                 KvColumn::Value => &mut p.value,
             }),
+            KvWhich::CollectionVars => {
+                let idx = self.active_collection_idx();
+                idx.and_then(|i| self.collections.get_mut(i)).and_then(|c| {
+                    c.vars.get_mut(row).map(|p| match column {
+                        KvColumn::Key => &mut p.key,
+                        KvColumn::Value => &mut p.value,
+                    })
+                })
+            }
         };
         let Some(buf) = buf else {
             self.edit_target = None;
@@ -1648,6 +1844,25 @@ impl HttpTab {
             .collect()
     }
 
+    /// Build the variable map used at send time. Collection vars are
+    /// the base; env vars override on conflicts.
+    fn merged_vars_map(&self) -> BTreeMap<String, String> {
+        let mut out: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(idx) = self.active_collection_idx() {
+            if let Some(c) = self.collections.get(idx) {
+                for p in &c.vars {
+                    if p.enabled && !p.key.is_empty() {
+                        out.insert(p.key.clone(), p.value.clone());
+                    }
+                }
+            }
+        }
+        for (k, v) in self.active_env_vars_map() {
+            out.insert(k, v);
+        }
+        out
+    }
+
     fn send_request(&mut self) {
         if matches!(self.response, ResponseState::Pending { .. }) {
             self.set_status("send already in flight".into(), StatusKind::Info);
@@ -1659,7 +1874,7 @@ impl HttpTab {
             return;
         }
 
-        let env_vars = self.active_env_vars_map();
+        let env_vars = self.merged_vars_map();
         let env_name = self
             .active_env
             .and_then(|i| self.envs.get(i))
@@ -1699,10 +1914,14 @@ impl HttpTab {
         self.script_logs = ScriptLogs::default();
         self.set_status(format!("sending: {method} {url_raw}"), StatusKind::Info);
 
+        let timeout_ms = self.timeout_ms;
+        let follow_redirects = self.follow_redirects;
+        let max_redirects = self.max_redirects;
         self.rt.spawn(async move {
             run_send_pipeline(
                 tx, method, url_raw, headers, params, body, body_kind, body_content_type,
-                body_form, auth, env_name, env_vars, pre_script,
+                body_form, auth, timeout_ms, follow_redirects, max_redirects,
+                env_name, env_vars, pre_script,
                 post_script,
             )
             .await;
@@ -1930,6 +2149,11 @@ impl Tab for HttpTab {
                     ("Esc/⏎", "stop"),
                     ("Tab", "swap k/v"),
                     ("type", "input"),
+                ],
+                EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => vec![
+                    ("Esc/⏎", "stop"),
+                    ("digits", "input"),
+                    ("⌫", "del digit"),
                 ],
             };
         }
@@ -2371,6 +2595,11 @@ impl HttpTab {
                 frame.render_widget(block, v[1]);
                 self.render_vars(frame, inner);
             }
+            "Settings" => {
+                let inner = block.inner(v[1]);
+                frame.render_widget(block, v[1]);
+                self.render_settings(frame, inner);
+            }
             _ => {}
         }
     }
@@ -2384,6 +2613,17 @@ impl HttpTab {
                 _ => return self.render_no_active_env(frame, area),
             },
             KvWhich::Form => &self.body_form,
+            KvWhich::CollectionVars => match self.active_collection_idx() {
+                Some(i) if i < self.collections.len() => &self.collections[i].vars,
+                _ => {
+                    let lines = vec![Line::from(Span::styled(
+                        "(no collection · load a request or select one in the sidebar)",
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ))];
+                    frame.render_widget(Paragraph::new(lines), area);
+                    return;
+                }
+            },
         };
         if pairs.is_empty() {
             let p = Paragraph::new(vec![
@@ -2503,6 +2743,43 @@ impl HttpTab {
     }
 
     fn render_vars(&self, frame: &mut Frame, area: Rect) {
+        // Top: scope selector — Env vs Collection. `t` cycles.
+        let split =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let scope_line = self.vars_scope_selector_line();
+        frame.render_widget(Paragraph::new(scope_line), split[0]);
+
+        match self.vars_scope {
+            VarsScope::Env => self.render_env_vars(frame, split[1]),
+            VarsScope::Collection => self.render_collection_vars(frame, split[1]),
+        }
+    }
+
+    fn vars_scope_selector_line(&self) -> Line<'static> {
+        let mut spans = vec![Span::styled(
+            "scope:  ",
+            Style::default().fg(Color::DarkGray),
+        )];
+        for (label, active) in [
+            ("Env", self.vars_scope == VarsScope::Env),
+            ("Collection", self.vars_scope == VarsScope::Collection),
+        ] {
+            let style = if active {
+                Style::default().fg(Color::Black).bg(Color::LightYellow).bold()
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            spans.push(Span::styled(format!(" {label} "), style));
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(
+            "(`t` toggles)",
+            Style::default().fg(Color::DarkGray).italic(),
+        ));
+        Line::from(spans)
+    }
+
+    fn render_env_vars(&self, frame: &mut Frame, area: Rect) {
         let Some(i) = self.active_env else {
             return self.render_no_active_env(frame, area);
         };
@@ -2517,12 +2794,121 @@ impl HttpTab {
                 Style::default().fg(Color::LightYellow).bold(),
             ),
             Span::styled(
-                "    (a:add  dd:del  Space:toggle  e:edit  Tab:swap)",
+                "    (env vars · persisted on every commit)",
                 Style::default().fg(Color::DarkGray).italic(),
             ),
         ]);
         frame.render_widget(Paragraph::new(title), header[0]);
         self.render_kv_table(frame, header[1], KvWhich::Vars);
+    }
+
+    fn render_collection_vars(&self, frame: &mut Frame, area: Rect) {
+        let Some(idx) = self.active_collection_idx() else {
+            let lines = vec![Line::from(Span::styled(
+                "(no collection · load a request or select one in the sidebar)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ))];
+            frame.render_widget(Paragraph::new(lines), area);
+            return;
+        };
+        if idx >= self.collections.len() {
+            return;
+        }
+        let header = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let title = Line::from(vec![
+            Span::styled("collection: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                self.collections[idx].name.clone(),
+                Style::default().fg(Color::Cyan).bold(),
+            ),
+            Span::styled(
+                "    (collection vars · env vars override on conflict)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(title), header[0]);
+        self.render_kv_table(frame, header[1], KvWhich::CollectionVars);
+    }
+
+    fn render_settings(&self, frame: &mut Frame, area: Rect) {
+        let cur = self.settings_cursor;
+        let editing = self.edit_target;
+        let mark = |i: usize| if cur == i { "▶ " } else { "  " };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+
+        let timeout_editing = editing == Some(EditTarget::SettingsTimeout);
+        lines.push(Line::from(vec![
+            Span::styled(
+                mark(0),
+                Style::default()
+                    .fg(if cur == 0 { Color::LightMagenta } else { Color::DarkGray })
+                    .bold(),
+            ),
+            Span::styled("Timeout (ms)         ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                self.timeout_ms.to_string(),
+                if timeout_editing {
+                    Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+                } else {
+                    Style::default().fg(Color::LightYellow)
+                },
+            ),
+            if timeout_editing {
+                Span::styled("▏", Style::default().fg(Color::LightMagenta))
+            } else {
+                Span::raw("")
+            },
+        ]));
+
+        lines.push(Line::from(vec![
+            Span::styled(
+                mark(1),
+                Style::default()
+                    .fg(if cur == 1 { Color::LightMagenta } else { Color::DarkGray })
+                    .bold(),
+            ),
+            Span::styled("Follow redirects     ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                if self.follow_redirects { "yes" } else { "no" },
+                Style::default()
+                    .fg(if self.follow_redirects {
+                        Color::LightGreen
+                    } else {
+                        Color::LightRed
+                    })
+                    .bold(),
+            ),
+            Span::styled(
+                "    (Space to toggle)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ),
+        ]));
+
+        let mr_editing = editing == Some(EditTarget::SettingsMaxRedirects);
+        lines.push(Line::from(vec![
+            Span::styled(
+                mark(2),
+                Style::default()
+                    .fg(if cur == 2 { Color::LightMagenta } else { Color::DarkGray })
+                    .bold(),
+            ),
+            Span::styled("Max redirects        ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                self.max_redirects.to_string(),
+                if mr_editing {
+                    Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+                } else {
+                    Style::default().fg(Color::LightYellow)
+                },
+            ),
+            if mr_editing {
+                Span::styled("▏", Style::default().fg(Color::LightMagenta))
+            } else {
+                Span::raw("")
+            },
+        ]));
+
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
     }
 
     fn render_body(&self, frame: &mut Frame, area: Rect) {
@@ -3123,12 +3509,22 @@ fn format_size(bytes: usize) -> String {
 }
 
 fn apply_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
-    let mut out = input.to_string();
-    for (k, v) in vars {
-        let pat = format!("{{{{{}}}}}", k);
-        out = out.replace(&pat, v);
+    // Iterate so values may reference other variables. Capped to keep
+    // accidental cycles (`{{a}} = {{b}}; {{b}} = {{a}}`) from looping
+    // forever; nested two-three levels deep is the realistic case.
+    let mut prev = input.to_string();
+    for _ in 0..8 {
+        let mut next = prev.clone();
+        for (k, v) in vars {
+            let pat = format!("{{{{{}}}}}", k);
+            next = next.replace(&pat, v);
+        }
+        if next == prev {
+            return next;
+        }
+        prev = next;
     }
-    out
+    prev
 }
 
 fn pretty_json(body: &str, headers: &[(String, String)]) -> Option<String> {
@@ -3160,6 +3556,7 @@ fn load_collections(tree: &sled::Tree) -> Vec<Collection> {
             let bucket = legacy_default.get_or_insert_with(|| Collection {
                 name: "default".into(),
                 requests: Vec::new(),
+                vars: Vec::new(),
             });
             bucket.requests.push(r);
             legacy_keys.push(k);
@@ -3244,6 +3641,9 @@ async fn run_send_pipeline(
     body_content_type: String,
     body_form: Vec<KvPair>,
     auth: Auth,
+    timeout_ms: u64,
+    follow_redirects: bool,
+    max_redirects: u32,
     env_name: String,
     env_vars: BTreeMap<String, String>,
     pre_script: Option<ScriptSpec>,
@@ -3283,7 +3683,14 @@ async fn run_send_pipeline(
     };
 
     let send_started = Instant::now();
-    let send_outcome = perform_send(&state, &env_vars).await;
+    let send_outcome = perform_send(
+        &state,
+        &env_vars,
+        timeout_ms,
+        follow_redirects,
+        max_redirects,
+    )
+    .await;
 
     match send_outcome {
         Ok(resp) => {
@@ -3372,15 +3779,25 @@ struct DoneResponseRaw {
 async fn perform_send(
     state: &WorkingState,
     env_vars: &BTreeMap<String, String>,
+    timeout_ms: u64,
+    follow_redirects: bool,
+    max_redirects: u32,
 ) -> Result<DoneResponseRaw, String> {
     let parsed_method = state
         .method
         .parse::<reqwest::Method>()
         .map_err(|e| format!("bad method: {e}"))?;
     let final_url = apply_vars(&state.url, env_vars);
-    let client = reqwest::Client::builder()
-        .build()
-        .map_err(|e| format!("client: {e}"))?;
+    let mut builder = reqwest::Client::builder();
+    if timeout_ms > 0 {
+        builder = builder.timeout(std::time::Duration::from_millis(timeout_ms));
+    }
+    builder = builder.redirect(if follow_redirects {
+        reqwest::redirect::Policy::limited(max_redirects.max(1) as usize)
+    } else {
+        reqwest::redirect::Policy::none()
+    });
+    let client = builder.build().map_err(|e| format!("client: {e}"))?;
     let mut req_b = client.request(parsed_method, &final_url);
 
     // params (query string)
