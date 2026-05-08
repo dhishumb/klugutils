@@ -27,6 +27,8 @@ const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPT
 const TREE_COLLECTIONS: &str = "http/collections";
 const TREE_ENVS: &str = "http/envs";
 const TREE_META: &str = "http/meta";
+const TREE_HISTORY: &str = "http/history";
+const HISTORY_LIMIT: usize = 1024;
 const META_ACTIVE_ENV: &[u8] = b"active_env";
 
 const RESPONSE_BODY_LIMIT: usize = 256 * 1024;
@@ -271,6 +273,24 @@ pub struct Env {
     pub name: String,
     #[serde(default)]
     pub vars: Vec<KvPair>,
+    #[serde(default)]
+    pub cookies: Vec<StoredCookie>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct StoredCookie {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -407,6 +427,7 @@ pub struct HttpTab {
     collections_tree: sled::Tree,
     envs_tree: sled::Tree,
     meta_tree: sled::Tree,
+    history_tree: sled::Tree,
     rt: Handle,
 
     collections: Vec<Collection>,
@@ -472,6 +493,7 @@ impl HttpTab {
         let collections_tree = store.tree(TREE_COLLECTIONS).expect("open collections tree");
         let envs_tree = store.tree(TREE_ENVS).expect("open envs tree");
         let meta_tree = store.tree(TREE_META).expect("open meta tree");
+        let history_tree = store.tree(TREE_HISTORY).expect("open history tree");
 
         let collections = load_collections(&collections_tree);
         let envs = load_envs(&envs_tree);
@@ -483,6 +505,7 @@ impl HttpTab {
             collections_tree,
             envs_tree,
             meta_tree,
+            history_tree,
             rt,
             collections,
             expanded,
@@ -1016,6 +1039,7 @@ impl HttpTab {
                 self.envs.push(Env {
                     name: name.clone(),
                     vars: Vec::new(),
+                    cookies: Vec::new(),
                 });
                 let idx = self.envs.len() - 1;
                 if let Err(e) = self.save_env(idx) {
@@ -1912,6 +1936,113 @@ impl HttpTab {
             .collect()
     }
 
+    /// Cookies from the active env that match the given URL host.
+    /// Domain match is exact-or-suffix; path is ignored for v1.
+    fn cookies_for_url(&self, url: &str) -> Vec<(String, String)> {
+        let host = match host_of(url) {
+            Some(h) => h,
+            None => return Vec::new(),
+        };
+        let now = now_secs();
+        let Some(idx) = self.active_env else {
+            return Vec::new();
+        };
+        let Some(env) = self.envs.get(idx) else {
+            return Vec::new();
+        };
+        env.cookies
+            .iter()
+            .filter(|c| matches_host(&c.domain, &host) && !c.is_expired(now))
+            .map(|c| (c.name.clone(), c.value.clone()))
+            .collect()
+    }
+
+    /// Parse `Set-Cookie` headers from the response into the active
+    /// env's cookie jar. Existing cookies with the same `(name,
+    /// domain)` are replaced; expired cookies are dropped.
+    fn apply_set_cookies(&mut self, request_url: &str, headers: &[(String, String)]) {
+        let Some(idx) = self.active_env else { return };
+        let host = host_of(request_url).unwrap_or_default();
+        let now = now_secs();
+        let Some(env) = self.envs.get_mut(idx) else { return };
+        let mut touched = false;
+        for (k, v) in headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        {
+            let _ = k;
+            if let Some(parsed) = parse_set_cookie(v, &host) {
+                if parsed.is_expired(now) {
+                    env.cookies.retain(|c| {
+                        !(c.name == parsed.name && c.domain == parsed.domain)
+                    });
+                } else {
+                    env.cookies.retain(|c| {
+                        !(c.name == parsed.name && c.domain == parsed.domain)
+                    });
+                    env.cookies.push(parsed);
+                }
+                touched = true;
+            }
+        }
+        if touched {
+            // Drop already-expired stragglers while we're here.
+            env.cookies.retain(|c| !c.is_expired(now));
+            let _ = self.save_env(idx);
+        }
+    }
+
+    fn append_history(
+        &self,
+        method: &str,
+        url: &str,
+        status: u16,
+        elapsed_ms: u128,
+        size_bytes: usize,
+    ) {
+        let request_name = self.current.and_then(|r| match r {
+            SidebarRef::Request { col, req } => Some(format!(
+                "{}/{}",
+                self.collections.get(col)?.name,
+                self.collections[col].requests.get(req)?.name,
+            )),
+            _ => None,
+        });
+        let env_name = self
+            .active_env
+            .and_then(|i| self.envs.get(i))
+            .map(|e| e.name.clone());
+        let entry = HistoryEntry {
+            ts: now_micros(),
+            method: method.to_string(),
+            url: url.to_string(),
+            status,
+            elapsed_ms,
+            size_bytes,
+            request_name,
+            env_name,
+        };
+        let Ok(bytes) = serde_json::to_vec(&entry) else { return };
+        let key = entry.ts.to_be_bytes();
+        let _ = self.history_tree.insert(key, bytes);
+        // Trim oldest entries past the cap.
+        let len = self.history_tree.len();
+        if len > HISTORY_LIMIT {
+            let drop_count = len - HISTORY_LIMIT;
+            let stale: Vec<sled::IVec> = self
+                .history_tree
+                .iter()
+                .keys()
+                .take(drop_count)
+                .filter_map(|r| r.ok())
+                .collect();
+            for k in stale {
+                let _ = self.history_tree.remove(k);
+            }
+        }
+        let _ = self.history_tree.flush();
+    }
+
     /// Build the variable map used at send time. Collection vars are
     /// the base; env vars override on conflicts.
     fn merged_vars_map(&self) -> BTreeMap<String, String> {
@@ -1948,6 +2079,7 @@ impl HttpTab {
             .and_then(|i| self.envs.get(i))
             .map(|e| e.name.clone())
             .unwrap_or_default();
+        let cookies_to_send = self.cookies_for_url(&apply_vars(&url_raw, &env_vars));
         let headers = self.headers.clone();
         let params = self.params.clone();
         let body = self.body.clone();
@@ -1988,7 +2120,7 @@ impl HttpTab {
         self.rt.spawn(async move {
             run_send_pipeline(
                 tx, method, url_raw, headers, params, body, body_kind, body_content_type,
-                body_form, auth, timeout_ms, follow_redirects, max_redirects,
+                body_form, auth, cookies_to_send, timeout_ms, follow_redirects, max_redirects,
                 env_name, env_vars, pre_script,
                 post_script,
             )
@@ -2014,6 +2146,14 @@ impl HttpTab {
                             response.status, response.status_text, response.elapsed_ms
                         ),
                         StatusKind::Info,
+                    );
+                    self.apply_set_cookies(&response.url, &response.headers);
+                    self.append_history(
+                        &response.method,
+                        &response.url,
+                        response.status,
+                        response.elapsed_ms,
+                        response.size_bytes,
                     );
                     self.response = ResponseState::Done(response);
                     self.script_logs = ScriptLogs {
@@ -3576,6 +3716,164 @@ fn format_size(bytes: usize) -> String {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+struct HistoryEntry {
+    ts: i64,
+    method: String,
+    url: String,
+    status: u16,
+    elapsed_ms: u128,
+    size_bytes: usize,
+    request_name: Option<String>,
+    env_name: Option<String>,
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+fn host_of(url: &str) -> Option<String> {
+    let after_scheme = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host_part = after_scheme.split('/').next().unwrap_or("");
+    let host = host_part.split('@').last().unwrap_or(host_part);
+    let host = host.split(':').next().unwrap_or(host);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+fn matches_host(cookie_domain: &str, request_host: &str) -> bool {
+    let dom = cookie_domain.trim_start_matches('.').to_ascii_lowercase();
+    if dom.is_empty() {
+        return true;
+    }
+    request_host == dom || request_host.ends_with(&format!(".{dom}"))
+}
+
+impl StoredCookie {
+    fn is_expired(&self, now_secs: i64) -> bool {
+        match self.expires_at {
+            Some(exp) => exp <= now_secs,
+            None => false,
+        }
+    }
+}
+
+fn parse_set_cookie(raw: &str, request_host: &str) -> Option<StoredCookie> {
+    let mut parts = raw.split(';').map(str::trim).filter(|s| !s.is_empty());
+    let first = parts.next()?;
+    let (name, value) = first.split_once('=')?;
+    let mut cookie = StoredCookie {
+        name: name.trim().to_string(),
+        value: value.trim().to_string(),
+        domain: request_host.to_string(),
+        path: "/".into(),
+        secure: false,
+        http_only: false,
+        expires_at: None,
+    };
+    let mut max_age: Option<i64> = None;
+    let mut explicit_expires: Option<i64> = None;
+    for attr in parts {
+        if attr.eq_ignore_ascii_case("secure") {
+            cookie.secure = true;
+            continue;
+        }
+        if attr.eq_ignore_ascii_case("httponly") {
+            cookie.http_only = true;
+            continue;
+        }
+        if let Some((k, v)) = attr.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            match k.to_ascii_lowercase().as_str() {
+                "domain" => cookie.domain = v.trim_start_matches('.').to_ascii_lowercase(),
+                "path" => cookie.path = v.to_string(),
+                "expires" => {
+                    if let Ok(parsed) = parse_http_date(v) {
+                        explicit_expires = Some(parsed);
+                    }
+                }
+                "max-age" => {
+                    if let Ok(secs) = v.parse::<i64>() {
+                        max_age = Some(now_secs().saturating_add(secs));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    cookie.expires_at = max_age.or(explicit_expires);
+    if cookie.name.is_empty() {
+        return None;
+    }
+    Some(cookie)
+}
+
+/// Tiny IMF-fixdate parser. Accepts the canonical "Sun, 06 Nov 1994
+/// 08:49:37 GMT" form. Returns unix-secs on success. Good enough for
+/// cookies; not a general HTTP-date parser.
+fn parse_http_date(s: &str) -> Result<i64, ()> {
+    // We don't pull chrono just for this — rough best-effort: extract
+    // Y/M/D/H/M/S, compute days-since-epoch ourselves.
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 6 {
+        return Err(());
+    }
+    // Format: [Day,] DD Mon YYYY HH:MM:SS GMT
+    let (day_idx, mon_idx, year_idx, time_idx) = if parts[0].ends_with(',') {
+        (1, 2, 3, 4)
+    } else {
+        (0, 1, 2, 3)
+    };
+    let day: i64 = parts.get(day_idx).ok_or(())?.parse().map_err(|_| ())?;
+    let month = match parts.get(mon_idx).ok_or(())?.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return Err(()),
+    };
+    let year: i64 = parts.get(year_idx).ok_or(())?.parse().map_err(|_| ())?;
+    let time = parts.get(time_idx).ok_or(())?;
+    let mut tparts = time.split(':');
+    let h: i64 = tparts.next().ok_or(())?.parse().map_err(|_| ())?;
+    let m: i64 = tparts.next().ok_or(())?.parse().map_err(|_| ())?;
+    let s: i64 = tparts.next().ok_or(())?.parse().map_err(|_| ())?;
+    Ok(days_from_civil(year, month as u32, day as u32) * 86400 + h * 3600 + m * 60 + s)
+}
+
+/// Howard Hinnant's days-from-civil. Good for any year.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let doy =
+        (153u64 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
 struct ParsedCurl {
     method: String,
     url: String,
@@ -3977,6 +4275,7 @@ fn load_envs(tree: &sled::Tree) -> Vec<Env> {
                         enabled: true,
                     })
                     .collect(),
+                cookies: Vec::new(),
             };
             if !migrated.name.is_empty() {
                 to_resave.push(migrated.clone());
@@ -4015,6 +4314,7 @@ async fn run_send_pipeline(
     body_content_type: String,
     body_form: Vec<KvPair>,
     auth: Auth,
+    cookies_to_send: Vec<(String, String)>,
     timeout_ms: u64,
     follow_redirects: bool,
     max_redirects: u32,
@@ -4060,6 +4360,7 @@ async fn run_send_pipeline(
     let send_outcome = perform_send(
         &state,
         &env_vars,
+        &cookies_to_send,
         timeout_ms,
         follow_redirects,
         max_redirects,
@@ -4153,6 +4454,7 @@ struct DoneResponseRaw {
 async fn perform_send(
     state: &WorkingState,
     env_vars: &BTreeMap<String, String>,
+    cookies_to_send: &[(String, String)],
     timeout_ms: u64,
     follow_redirects: bool,
     max_redirects: u32,
@@ -4222,6 +4524,21 @@ async fn perform_send(
     for (k, v) in &auth_headers {
         req_b = req_b.header(k, v);
     }
+
+    // Cookie jar — skip when the user already set their own Cookie header.
+    let user_set_cookie = state
+        .headers
+        .iter()
+        .any(|h| h.enabled && h.key.eq_ignore_ascii_case("cookie"));
+    if !user_set_cookie && !cookies_to_send.is_empty() {
+        let joined = cookies_to_send
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        req_b = req_b.header("cookie", joined);
+    }
+
     for h in state.headers.iter().filter(|h| h.enabled && !h.key.is_empty()) {
         let k = apply_vars(&h.key, env_vars);
         let v = apply_vars(&h.value, env_vars);
