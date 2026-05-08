@@ -162,17 +162,16 @@ All trees live in a single sled DB at `~/.kludge/db/` (override with
 | Subsystem     | Tree namespace            | Notes                                              |
 | ------------- | ------------------------- | -------------------------------------------------- |
 | Files tab     | (none today)              | May add `files/bookmarks` later                    |
-| HTTP client   | `http/collections`        | One blob per Bruno-style collection (folders + requests) |
-|               | `http/envs`               | Named variable sets                                |
+| HTTP client   | `http/collections`        | One blob per Bruno-style collection (vars + requests) |
+|               | `http/envs`               | Named variable sets + per-env cookie jar           |
+|               | `http/history`            | Per-send log keyed by epoch micros (cap 1024)      |
 |               | `http/meta`               | `active_env` pointer                               |
 | Chat          | `chat/transcripts`        | `!save <name>` snapshots                           |
 | Coder index   | `coder/index/chunks`      | One JSON blob per chunk (path + content + embedding) |
 |               | `coder/index/meta`        | Per-file mtime + chunk-id list (incremental re-embed) |
 |               | `coder/index/hnsw`        | Single bincoded `instant-distance` HnswMap blob   |
 
-The HTTP `http/history` tree is reserved for a time-ordered request
-log but isn't populated yet. See `.claude/agents/sled-db-expert.md` for
-schema rules.
+See `.claude/agents/sled-db-expert.md` for schema rules.
 
 Config files live next to the DB:
 

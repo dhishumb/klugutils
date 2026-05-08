@@ -37,6 +37,22 @@ focused.
 `Tab` is reserved for app-level tab cycling, so the HTTP tab uses
 `]`/`[` instead.
 
+## Cursor editing in text fields
+
+Every editable text field (URL, body, auth, KV cells, scripts) supports
+cursor-based editing:
+
+| Key                  | Action                                  |
+| -------------------- | --------------------------------------- |
+| `Left` / `Right`     | Move cursor by character                |
+| `Home` / `End`       | Jump to start / end                     |
+| `Backspace`          | Delete the char before the cursor       |
+| `Delete`             | Delete the char at the cursor           |
+| `Tab` (in KV cells)  | Swap key ↔ value (cursor moves to end)  |
+
+The URL bar shows the cursor as an inverse-style block at its actual
+position; mid-string insert / delete works as you'd expect.
+
 ## Sidebar — collections + requests
 
 The sidebar renders collections as headers with their requests indented
@@ -71,8 +87,8 @@ Methods: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS.
 
 ## Request pane
 
-The request body has six sub-tabs: **Params · Headers · Body · Auth · Vars
-· Scripts**.
+The request body has seven sub-tabs: **Params · Headers · Body · Auth ·
+Vars · Scripts · Settings**.
 
 | Key   | Action                          |
 | ----- | ------------------------------- |
@@ -100,6 +116,31 @@ Disabled rows are skipped on send.
 
 Vars edits the **active environment's** vars and persist immediately.
 Headers / Params persist only when you press `S` to save the request.
+
+The Vars sub-tab also has a **scope toggle** — `t` cycles between:
+
+| Scope        | What you're editing                                      |
+| ------------ | -------------------------------------------------------- |
+| Env          | The active environment's vars (per-env)                  |
+| Collection   | The current request's collection-level vars (per-collection) |
+
+Both scopes contribute at send time. Collection vars are the base;
+env vars override on conflicts. Either persists immediately on commit
+— no `S` save needed.
+
+### Recursive variable substitution
+
+`{{name}}` references can reference other vars. kludge re-substitutes
+up to 8 passes:
+
+```
+host = api.example.com
+url  = https://{{host}}/v1
+auth = Bearer {{token}}
+```
+
+…then `{{url}}/users` resolves to `https://api.example.com/v1/users`.
+Cycles cap at 8 passes and bail out — no infinite recursion.
 
 ### Body
 
@@ -176,6 +217,24 @@ To run a script kludge needs the matching binary on `$PATH`:
 - JS: `node`
 - Python: `python3`
 
+### Settings
+
+Per-request knobs that aren't a header or body:
+
+| Setting             | Default | Notes                                       |
+| ------------------- | ------- | ------------------------------------------- |
+| Timeout (ms)        | 30000   | `0` disables the timeout entirely           |
+| Follow redirects    | true    | When false, `3xx` responses surface as-is   |
+| Max redirects       | 10      | Only used when "Follow redirects" is true   |
+
+| Key             | Action                                          |
+| --------------- | ----------------------------------------------- |
+| `j` / `k`       | Move between rows                               |
+| `Space` (row 1) | Toggle "Follow redirects" on / off              |
+| `e` / `Enter`   | Edit the cursor row's number (digits / `Esc`)   |
+
+These persist with `S` along with the rest of the request.
+
 ### Script mutation contract
 
 Anything your script writes to **stdout** that parses as JSON (the
@@ -233,8 +292,21 @@ Four sub-tabs: **Body · Headers · Cookies · Logs**.
 - **Body** — JSON gets pretty-printed when `Content-Type: …json`. Larger
   responses (>256 KB) truncate with a footer note.
 - **Headers** — flat `name: value` list.
-- **Cookies** — placeholder for now.
+- **Cookies** — the active env's cookie jar grouped by domain. Each
+  entry shows `name = value`, expiry-relative-to-now (`exp in 2h` /
+  `(session)` / `(expired)`), and `secure` / `httponly` flags.
+  Already-expired cookies render crossed-out so you can see them
+  before the next send drops them.
 - **Logs** — pre/post script stdout & stderr with exit codes.
+
+### Cookie jar
+
+`Set-Cookie` response headers are parsed and stashed on the active
+env. On every send, kludge picks the matching cookies (exact-or-suffix
+domain match, expiry-aware) and injects them as a single `Cookie:`
+header — unless you set one explicitly under Headers, in which case
+yours wins. The jar lives in the `http/envs` sled tree alongside the
+env's vars, so it survives restarts.
 
 ## Environments
 
@@ -276,18 +348,61 @@ Body (JSON):   { "user": "{{user_id}}", "ts": "{{now}}" }
 The active env name is persisted across runs in the `http/meta` sled
 tree, so kludge re-opens on the env you were last using.
 
+## Curl import
+
+Press `I` from any pane to import a `curl …` command from the system
+clipboard. kludge tokenises with shell-words rules, then maps the
+flags it recognises onto the request:
+
+| Curl flag                           | Maps to                                  |
+| ----------------------------------- | ---------------------------------------- |
+| `-X <method>`                       | Method                                   |
+| `-H "k: v"`                         | Header row                               |
+| `-d` / `--data` / `--data-raw` /<br>`--data-binary` | Raw body                  |
+| `--data-urlencode`                  | Form body row                            |
+| `--json '{…}'`                      | JSON body + `Content-Type`               |
+| `-u user:pass`                      | Basic auth                               |
+| `-G`                                | Body becomes query params                |
+| `-L` / `--location`                 | Settings → Follow redirects = true       |
+| `--max-time <s>`                    | Settings → Timeout (s × 1000)            |
+| `-A` / `--user-agent`               | `User-Agent` header                      |
+| `-e` / `--referer`                  | `Referer` header                         |
+
+Trailing `\` line continuations are stripped before tokenisation, so
+multi-line copy-pastes work as-is.
+
+## Request history
+
+Every completed send appends an entry to the `http/history` sled tree
+(method, url, status, elapsed, size, optional request + env names).
+The tree caps at 1024 entries; oldest are trimmed on insert.
+
+Press `'` from any pane to open the history overlay:
+
+| Key            | Action                                              |
+| -------------- | --------------------------------------------------- |
+| `j` / `k`      | Cursor up / down                                    |
+| `g` / `G`      | Top / bottom                                        |
+| `Enter` / `l`  | Load the entry's method + URL into the URL bar     |
+| `d`            | Delete the entry from the tree                      |
+| `'` / `Esc` / `q` | Close the overlay                                |
+
+Loading an entry only restores method + URL — headers, body, and auth
+are not snapshotted (yet); use saved requests for that.
+
 ## Saving / persistence
 
 | Key | Effect                                                      |
 | --- | ----------------------------------------------------------- |
-| `S` | Save the currently-loaded request (method, URL, headers, params, body, scripts) to its collection |
+| `S` | Save the currently-loaded request (method, URL, headers, params, body, scripts, settings) to its collection |
 
 Sled trees used:
 
 | Tree              | Holds                                              |
 | ----------------- | -------------------------------------------------- |
-| `http/collections` | Per collection: `{ name, requests: [...] }`        |
-| `http/envs`        | Per env: `{ name, vars: [{key, value, enabled}] }` |
+| `http/collections` | Per collection: `{ name, vars, requests: [...] }`  |
+| `http/envs`        | Per env: `{ name, vars, cookies }`                 |
+| `http/history`     | Per send: `{ ts, method, url, status, elapsed_ms, size_bytes, … }` (cap 1024) |
 | `http/meta`        | `active_env`                                       |
 
 Old per-request entries from earlier kludge versions are migrated into a
