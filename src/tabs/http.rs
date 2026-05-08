@@ -8,7 +8,7 @@ use crossterm::event::{Event, KeyCode};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap},
 };
@@ -439,6 +439,9 @@ pub struct HttpTab {
     focused: Pane,
     edit_target: Option<EditTarget>,
     edit_cursor: usize,
+    history_open: bool,
+    history_cursor: usize,
+    history_cache: Vec<HistoryEntry>,
 
     method_idx: usize,
     url: String,
@@ -515,6 +518,9 @@ impl HttpTab {
             focused: Pane::Sidebar,
             edit_target: None,
             edit_cursor: 0,
+            history_open: false,
+            history_cursor: 0,
+            history_cache: Vec::new(),
             method_idx: 0,
             url: String::new(),
             headers: Vec::new(),
@@ -1191,6 +1197,11 @@ impl HttpTab {
             return;
         }
 
+        if self.history_open {
+            self.handle_history_key(key.code);
+            return;
+        }
+
         if self.dd_pending {
             self.dd_pending = false;
             if matches!(key.code, KeyCode::Char('d')) {
@@ -1212,6 +1223,7 @@ impl HttpTab {
             KeyCode::Char('v') => self.start_new_env(),
             KeyCode::Char('E') => self.cycle_active_env(),
             KeyCode::Char('I') => self.import_curl_from_clipboard(),
+            KeyCode::Char('\'') => self.open_history(),
             _ => match self.focused {
                 Pane::Sidebar => self.handle_sidebar_key(key.code),
                 Pane::Url => self.handle_url_normal_key(key.code),
@@ -2145,6 +2157,81 @@ impl HttpTab {
         let _ = self.history_tree.flush();
     }
 
+    fn load_history(&self) -> Vec<HistoryEntry> {
+        let mut out: Vec<HistoryEntry> = Vec::new();
+        for r in self.history_tree.iter() {
+            let Ok((_, v)) = r else { continue };
+            if let Ok(entry) = serde_json::from_slice::<HistoryEntry>(&v) {
+                out.push(entry);
+            }
+        }
+        out.sort_by(|a, b| b.ts.cmp(&a.ts));
+        out
+    }
+
+    fn open_history(&mut self) {
+        self.history_cache = self.load_history();
+        self.history_cursor = 0;
+        self.history_open = true;
+    }
+
+    fn close_history(&mut self) {
+        self.history_open = false;
+        self.history_cache.clear();
+    }
+
+    fn handle_history_key(&mut self, code: KeyCode) {
+        let len = self.history_cache.len();
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('\'') => self.close_history(),
+            KeyCode::Char('j') | KeyCode::Down => {
+                if len > 0 {
+                    self.history_cursor = (self.history_cursor + 1).min(len - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.history_cursor = self.history_cursor.saturating_sub(1);
+            }
+            KeyCode::Char('g') | KeyCode::Home => self.history_cursor = 0,
+            KeyCode::Char('G') | KeyCode::End => {
+                if len > 0 {
+                    self.history_cursor = len - 1;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('l') => self.load_history_entry(),
+            KeyCode::Char('d') => {
+                if let Some(entry) = self.history_cache.get(self.history_cursor) {
+                    let key = entry.ts.to_be_bytes();
+                    let _ = self.history_tree.remove(key);
+                    let _ = self.history_tree.flush();
+                    self.history_cache.remove(self.history_cursor);
+                    if self.history_cursor >= self.history_cache.len()
+                        && !self.history_cache.is_empty()
+                    {
+                        self.history_cursor = self.history_cache.len() - 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn load_history_entry(&mut self) {
+        let Some(entry) = self.history_cache.get(self.history_cursor).cloned() else {
+            return;
+        };
+        if let Some(idx) = METHODS.iter().position(|m| *m == entry.method) {
+            self.method_idx = idx;
+        }
+        self.url = entry.url.clone();
+        self.dirty = true;
+        self.set_status(
+            format!("loaded {} {} from history", entry.method, entry.url),
+            StatusKind::Info,
+        );
+        self.close_history();
+    }
+
     /// Build the variable map used at send time. Collection vars are
     /// the base; env vars override on conflicts.
     fn merged_vars_map(&self) -> BTreeMap<String, String> {
@@ -2425,6 +2512,10 @@ impl Tab for HttpTab {
         if let Some(footer_area) = footer {
             self.render_footer(frame, footer_area);
         }
+
+        if self.history_open {
+            self.render_history_overlay(frame, area);
+        }
     }
 
     fn handle_event(&mut self, event: &Event) {
@@ -2435,6 +2526,14 @@ impl Tab for HttpTab {
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.history_open {
+            return vec![
+                ("j/k", "nav"),
+                ("⏎", "load"),
+                ("d", "delete"),
+                ("'/Esc", "close"),
+            ];
+        }
         if self.prompt.is_some() {
             return match self.prompt.as_ref().unwrap() {
                 Prompt::DeleteConfirm(_) => vec![("y/n", "confirm/cancel")],
@@ -2612,6 +2711,8 @@ impl Tab for HttpTab {
                     ("A", "New collection"),
                     ("v", "New env"),
                     ("E", "Cycle active env"),
+                    ("I", "Import curl from clipboard"),
+                    ("'", "Open request history overlay"),
                     ("Esc", "Stop editing / cancel prompt"),
                 ],
             },
@@ -3480,6 +3581,182 @@ impl HttpTab {
         frame.render_widget(Paragraph::new(line), area);
     }
 
+    fn render_history_overlay(&self, frame: &mut Frame, area: Rect) {
+        let w = area.width.saturating_mul(3) / 4;
+        let h = area.height.saturating_mul(3) / 4;
+        let x = area.x + (area.width.saturating_sub(w)) / 2;
+        let y = area.y + (area.height.saturating_sub(h)) / 2;
+        let popup = Rect::new(x, y, w, h);
+
+        frame.render_widget(ratatui::widgets::Clear, popup);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::LightMagenta))
+            .title(Line::from(vec![
+                Span::raw(" history "),
+                Span::styled(
+                    format!("({}) ", self.history_cache.len()),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    "j/k nav · Enter load · d delete · '/Esc close ",
+                    Style::default().fg(Color::DarkGray).italic(),
+                ),
+            ]));
+
+        if self.history_cache.is_empty() {
+            let p = Paragraph::new(Line::from(Span::styled(
+                "(no requests in history yet — send one to populate)",
+                Style::default().fg(Color::DarkGray).italic(),
+            )))
+            .block(block);
+            frame.render_widget(p, popup);
+            return;
+        }
+
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let now = now_secs();
+        let visible = inner.height.saturating_sub(0) as usize;
+        let cur = self.history_cursor.min(self.history_cache.len() - 1);
+        let start = if cur >= visible {
+            cur + 1 - visible
+        } else {
+            0
+        };
+        let end = (start + visible).min(self.history_cache.len());
+
+        let lines: Vec<Line<'static>> = self.history_cache[start..end]
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let idx = start + i;
+                let selected = idx == cur;
+                let row_style = if selected {
+                    Style::default().fg(Color::Black).bg(Color::LightCyan)
+                } else {
+                    Style::default()
+                };
+                let method_color = method_color(&e.method);
+                let when = friendly_age(now, e.ts);
+                let status_style = if e.status >= 200 && e.status < 300 {
+                    Style::default().fg(Color::LightGreen)
+                } else if e.status >= 400 {
+                    Style::default().fg(Color::LightRed)
+                } else {
+                    Style::default().fg(Color::LightYellow)
+                };
+                let mut spans = vec![
+                    Span::styled(format!(" {:>5} ", e.method), Style::default().fg(method_color).bold()),
+                    Span::styled(format!("{:>3} ", e.status), status_style),
+                    Span::styled(
+                        format!("{:>5}ms ", e.elapsed_ms),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        format!("{:>6} ", format_size(e.size_bytes)),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(format!("{:<8} ", when), Style::default().fg(Color::DarkGray)),
+                    Span::styled(e.url.clone(), Style::default().fg(Color::LightYellow)),
+                ];
+                if let Some(name) = &e.request_name {
+                    spans.push(Span::styled(
+                        format!("  [{}]", name),
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ));
+                }
+                Line::from(spans).style(row_style)
+            })
+            .collect();
+
+        let p = Paragraph::new(lines);
+        frame.render_widget(p, inner);
+    }
+
+    fn render_cookie_lines(&self) -> Vec<Line<'static>> {
+        let env = self.active_env.and_then(|i| self.envs.get(i));
+        let Some(env) = env else {
+            return vec![Line::from(Span::styled(
+                "(no active env — press 'v' to create one)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ))];
+        };
+        if env.cookies.is_empty() {
+            return vec![Line::from(Span::styled(
+                "(no cookies in this env's jar)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ))];
+        }
+        let now = now_secs();
+        let mut grouped: BTreeMap<String, Vec<&StoredCookie>> = BTreeMap::new();
+        for c in &env.cookies {
+            grouped
+                .entry(c.domain.clone())
+                .or_default()
+                .push(c);
+        }
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" jar · env: {} · {} cookie(s) ", env.name, env.cookies.len()),
+                Style::default().fg(Color::Black).bg(Color::LightMagenta).bold(),
+            ),
+        ]));
+        lines.push(Line::raw(""));
+        for (domain, cookies) in grouped {
+            lines.push(Line::from(Span::styled(
+                domain,
+                Style::default().fg(Color::LightCyan).bold(),
+            )));
+            for c in cookies {
+                let expired = c.is_expired(now);
+                let exp = match c.expires_at {
+                    Some(_) if expired => " (expired)".to_string(),
+                    Some(ts) => {
+                        let secs = (ts - now).max(0);
+                        if secs < 60 {
+                            format!(" exp in {}s", secs)
+                        } else if secs < 3600 {
+                            format!(" exp in {}m", secs / 60)
+                        } else if secs < 86400 {
+                            format!(" exp in {}h", secs / 3600)
+                        } else {
+                            format!(" exp in {}d", secs / 86400)
+                        }
+                    }
+                    None => " (session)".to_string(),
+                };
+                let mut flags = String::new();
+                if c.secure {
+                    flags.push_str(" secure");
+                }
+                if c.http_only {
+                    flags.push_str(" httponly");
+                }
+                let val_style = if expired {
+                    Style::default().fg(Color::DarkGray).add_modifier(Modifier::CROSSED_OUT)
+                } else {
+                    Style::default().fg(Color::LightYellow)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("{} = ", c.name),
+                        Style::default().fg(Color::LightBlue).bold(),
+                    ),
+                    Span::styled(c.value.clone(), val_style),
+                    Span::styled(exp, Style::default().fg(Color::DarkGray)),
+                    Span::styled(flags, Style::default().fg(Color::DarkGray).italic()),
+                ]));
+            }
+            lines.push(Line::raw(""));
+        }
+        lines
+    }
+
     fn render_response_pane(&self, frame: &mut Frame, area: Rect) {
         let (border_color, _) = pane_colors(self.focused == Pane::Response);
         let v = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
@@ -3549,10 +3826,7 @@ impl HttpTab {
                     ])
                 })
                 .collect(),
-            (ResponseState::Done(_), "Cookies", _) => vec![Line::from(Span::styled(
-                "(cookie parsing not wired yet)",
-                Style::default().fg(Color::DarkGray).italic(),
-            ))],
+            (ResponseState::Done(_), "Cookies", _) => self.render_cookie_lines(),
             _ => Vec::new(),
         };
 
@@ -3841,6 +4115,27 @@ fn now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// "5s ago", "2m ago", … from epoch micros.
+fn friendly_age(now_secs_now: i64, ts_micros: i64) -> String {
+    let secs = now_secs_now - ts_micros / 1_000_000;
+    if secs < 0 {
+        return "just now".into();
+    }
+    if secs < 5 {
+        return "just now".into();
+    }
+    if secs < 60 {
+        return format!("{}s ago", secs);
+    }
+    if secs < 3600 {
+        return format!("{}m ago", secs / 60);
+    }
+    if secs < 86400 {
+        return format!("{}h ago", secs / 3600);
+    }
+    format!("{}d ago", secs / 86400)
 }
 
 /// Largest byte index `< byte_idx` that lands on a UTF-8 char boundary.
