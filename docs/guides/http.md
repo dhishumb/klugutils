@@ -153,6 +153,7 @@ forward (`T` cycles back) through:
 | Raw    | Free-form text body. Press `c` to edit the `Content-Type`; `e`/`Enter` edits the body. |
 | JSON   | Same multi-line editor as Raw; `Content-Type: application/json` is auto-set.          |
 | Form   | KV table (same UX as Headers / Params). Sent as `application/x-www-form-urlencoded`.  |
+| Multipart | Multi-part form-data. Each part is text or a file path. Boundary auto-set by reqwest.  |
 
 | Key (Body sub-tab)       | Action                                          |
 | ------------------------ | ----------------------------------------------- |
@@ -162,6 +163,16 @@ forward (`T` cycles back) through:
 | (editing body) `Enter`   | Insert a newline                                |
 | (editing) `Esc`          | Stop editing                                    |
 | (Form) `a` / `dd` / `Space` / `e` / `Enter` / `j` / `k` | Same KV editor as Headers/Params |
+| (Multipart) `a` / `dd` / `Space` / `e` / `Enter` / `j` / `k` | Add / delete / toggle / edit a part |
+| (Multipart) `f` | Toggle the cursor row between text and file part |
+| (Multipart) `c` | Edit the cursor row's `Content-Type` (file parts) |
+| (Multipart-edit) `Tab` | Cycle Name → Value → Content-Type within the row |
+
+For file parts, set the row's value to the path to upload. The file
+is read at send time; if the file is missing or unreadable, the send
+fails with a clear error in the status line. `Content-Type` is
+auto-guessed from the path extension when blank (png, jpeg, json, …
+fall back to `application/octet-stream`).
 
 If you set `Content-Type` explicitly under Headers, that wins — kludge
 won't overwrite it with the kind-default.

@@ -131,6 +131,8 @@ pub struct SavedRequest {
     #[serde(default)]
     pub body_form: Vec<KvPair>,
     #[serde(default)]
+    pub body_multipart: Vec<MultipartRow>,
+    #[serde(default)]
     pub auth: Auth,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
@@ -152,6 +154,7 @@ pub enum BodyKind {
     Raw,
     Json,
     Form,
+    Multipart,
 }
 
 impl BodyKind {
@@ -161,6 +164,7 @@ impl BodyKind {
             Self::Raw => "Raw",
             Self::Json => "JSON",
             Self::Form => "Form",
+            Self::Multipart => "Multipart",
         }
     }
     fn next(self) -> Self {
@@ -168,15 +172,43 @@ impl BodyKind {
             Self::None => Self::Raw,
             Self::Raw => Self::Json,
             Self::Json => Self::Form,
-            Self::Form => Self::None,
+            Self::Form => Self::Multipart,
+            Self::Multipart => Self::None,
         }
     }
     fn prev(self) -> Self {
         match self {
-            Self::None => Self::Form,
+            Self::None => Self::Multipart,
             Self::Raw => Self::None,
             Self::Json => Self::Raw,
             Self::Form => Self::Json,
+            Self::Multipart => Self::Form,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default, Debug)]
+pub struct MultipartRow {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub is_file: bool,
+    #[serde(default)]
+    pub content_type: String,
+}
+
+impl MultipartRow {
+    fn new() -> Self {
+        Self {
+            enabled: true,
+            name: String::new(),
+            value: String::new(),
+            is_file: false,
+            content_type: String::new(),
         }
     }
 }
@@ -333,6 +365,13 @@ enum KvColumn {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum MultipartColumn {
+    Name,
+    Value,
+    ContentType,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum EditTarget {
     Url,
     Body,
@@ -343,6 +382,10 @@ enum EditTarget {
         which: KvWhich,
         row: usize,
         column: KvColumn,
+    },
+    MultipartCell {
+        row: usize,
+        column: MultipartColumn,
     },
     AuthBearer,
     AuthBasicUsername,
@@ -468,6 +511,8 @@ pub struct HttpTab {
     body_kind: BodyKind,
     body_content_type: String,
     body_form: Vec<KvPair>,
+    body_multipart: Vec<MultipartRow>,
+    multipart_cursor: usize,
     auth: Auth,
     vars_scope: VarsScope,
     timeout_ms: u64,
@@ -545,6 +590,8 @@ impl HttpTab {
             body_kind: BodyKind::default(),
             body_content_type: String::new(),
             body_form: Vec::new(),
+            body_multipart: Vec::new(),
+            multipart_cursor: 0,
             auth: Auth::default(),
             vars_scope: VarsScope::Env,
             timeout_ms: 30_000,
@@ -738,6 +785,7 @@ impl HttpTab {
                 self.body_kind = r.body_kind;
                 self.body_content_type = r.body_content_type.clone();
                 self.body_form = r.body_form.clone();
+                self.body_multipart = r.body_multipart.clone();
                 self.auth = r.auth.clone();
                 self.timeout_ms = r.timeout_ms;
                 self.follow_redirects = r.follow_redirects;
@@ -782,6 +830,7 @@ impl HttpTab {
             r.body_kind = self.body_kind;
             r.body_content_type = self.body_content_type.clone();
             r.body_form = self.body_form.clone();
+            r.body_multipart = self.body_multipart.clone();
             r.auth = self.auth.clone();
             r.timeout_ms = self.timeout_ms;
             r.follow_redirects = self.follow_redirects;
@@ -1011,6 +1060,7 @@ impl HttpTab {
                     body_kind: self.body_kind,
                     body_content_type: self.body_content_type.clone(),
                     body_form: self.body_form.clone(),
+                    body_multipart: self.body_multipart.clone(),
                     auth: self.auth.clone(),
                     timeout_ms: self.timeout_ms,
                     follow_redirects: self.follow_redirects,
@@ -1468,6 +1518,17 @@ impl HttpTab {
         if self.focused != Pane::Request {
             return;
         }
+        if REQUEST_TABS[self.request_tab] == "Body" && self.body_kind == BodyKind::Multipart {
+            if !self.body_multipart.is_empty() {
+                let cur = self.multipart_cursor.min(self.body_multipart.len() - 1);
+                self.body_multipart.remove(cur);
+                if self.multipart_cursor >= self.body_multipart.len() {
+                    self.multipart_cursor = self.body_multipart.len().saturating_sub(1);
+                }
+                self.dirty = true;
+            }
+            return;
+        }
         let which = match REQUEST_TABS[self.request_tab] {
             "Headers" => KvWhich::Headers,
             "Params" => KvWhich::Params,
@@ -1636,6 +1697,7 @@ impl HttpTab {
                 _ => {}
             },
             BodyKind::Form => self.handle_kv_normal(KvWhich::Form, code),
+            BodyKind::Multipart => self.handle_multipart_normal(code),
         }
     }
 
@@ -1746,7 +1808,20 @@ impl HttpTab {
                 .kv_cell_buf(which, row, column)
                 .map(|s| s.len())
                 .unwrap_or(0),
+            EditTarget::MultipartCell { row, column } => self
+                .multipart_cell_buf(row, column)
+                .map(|s| s.len())
+                .unwrap_or(0),
         }
+    }
+
+    fn multipart_cell_buf(&self, row: usize, column: MultipartColumn) -> Option<&String> {
+        let r = self.body_multipart.get(row)?;
+        Some(match column {
+            MultipartColumn::Name => &r.name,
+            MultipartColumn::Value => &r.value,
+            MultipartColumn::ContentType => &r.content_type,
+        })
     }
 
     fn kv_cell_buf(&self, which: KvWhich, row: usize, column: KvColumn) -> Option<&String> {
@@ -1779,6 +1854,9 @@ impl HttpTab {
             }
             EditTarget::KvCell { which, row, column } => {
                 self.edit_kv_cell(which, row, column, code);
+            }
+            EditTarget::MultipartCell { row, column } => {
+                self.edit_multipart_cell(row, column, code);
             }
             EditTarget::AuthBearer
             | EditTarget::AuthBasicUsername
@@ -2001,6 +2079,139 @@ impl HttpTab {
         }
         self.edit_cursor = new_cursor;
         if mutated && dirty_track {
+            self.dirty = true;
+        }
+    }
+
+    fn handle_multipart_normal(&mut self, code: KeyCode) {
+        let len = self.body_multipart.len();
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if len > 0 {
+                    self.multipart_cursor = (self.multipart_cursor + 1).min(len - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.multipart_cursor = self.multipart_cursor.saturating_sub(1);
+            }
+            KeyCode::Char('g') | KeyCode::Home => self.multipart_cursor = 0,
+            KeyCode::Char('G') | KeyCode::End => {
+                if len > 0 {
+                    self.multipart_cursor = len - 1;
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(r) = self.body_multipart.get_mut(self.multipart_cursor) {
+                    r.enabled = !r.enabled;
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Char('a') => {
+                self.body_multipart.push(MultipartRow::new());
+                self.multipart_cursor = self.body_multipart.len() - 1;
+                self.start_edit(EditTarget::MultipartCell {
+                    row: self.multipart_cursor,
+                    column: MultipartColumn::Name,
+                });
+                self.dirty = true;
+            }
+            KeyCode::Char('d') => self.dd_pending = true,
+            KeyCode::Char('f') => {
+                if let Some(r) = self.body_multipart.get_mut(self.multipart_cursor) {
+                    r.is_file = !r.is_file;
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Char('c') => {
+                if !self.body_multipart.is_empty() {
+                    self.start_edit(EditTarget::MultipartCell {
+                        row: self.multipart_cursor,
+                        column: MultipartColumn::ContentType,
+                    });
+                }
+            }
+            KeyCode::Char('e') | KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                if !self.body_multipart.is_empty() {
+                    self.start_edit(EditTarget::MultipartCell {
+                        row: self.multipart_cursor,
+                        column: MultipartColumn::Name,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn edit_multipart_cell(&mut self, row: usize, column: MultipartColumn, code: KeyCode) {
+        match code {
+            KeyCode::Esc | KeyCode::Enter => {
+                self.edit_target = None;
+                return;
+            }
+            KeyCode::Tab => {
+                let next = match column {
+                    MultipartColumn::Name => MultipartColumn::Value,
+                    MultipartColumn::Value => MultipartColumn::ContentType,
+                    MultipartColumn::ContentType => MultipartColumn::Name,
+                };
+                self.start_edit(EditTarget::MultipartCell { row, column: next });
+                return;
+            }
+            KeyCode::BackTab => {
+                let prev = match column {
+                    MultipartColumn::Name => MultipartColumn::ContentType,
+                    MultipartColumn::Value => MultipartColumn::Name,
+                    MultipartColumn::ContentType => MultipartColumn::Value,
+                };
+                self.start_edit(EditTarget::MultipartCell { row, column: prev });
+                return;
+            }
+            _ => {}
+        }
+        let cursor = self.edit_cursor;
+        let Some(r) = self.body_multipart.get_mut(row) else {
+            self.edit_target = None;
+            return;
+        };
+        let buf: &mut String = match column {
+            MultipartColumn::Name => &mut r.name,
+            MultipartColumn::Value => &mut r.value,
+            MultipartColumn::ContentType => &mut r.content_type,
+        };
+        let cursor = cursor.min(buf.len());
+        let mut new_cursor = cursor;
+        let mut mutated = false;
+        match code {
+            KeyCode::Left => new_cursor = prev_char_boundary(buf, cursor),
+            KeyCode::Right => new_cursor = next_char_boundary(buf, cursor),
+            KeyCode::Home => new_cursor = 0,
+            KeyCode::End => new_cursor = buf.len(),
+            KeyCode::Backspace => {
+                if cursor > 0 {
+                    let prev = prev_char_boundary(buf, cursor);
+                    buf.replace_range(prev..cursor, "");
+                    new_cursor = prev;
+                    mutated = true;
+                }
+            }
+            KeyCode::Delete => {
+                if cursor < buf.len() {
+                    let next = next_char_boundary(buf, cursor);
+                    buf.replace_range(cursor..next, "");
+                    mutated = true;
+                }
+            }
+            KeyCode::Char(c) => {
+                let mut tmp = [0u8; 4];
+                let s = c.encode_utf8(&mut tmp);
+                buf.insert_str(cursor, s);
+                new_cursor = cursor + s.len();
+                mutated = true;
+            }
+            _ => {}
+        }
+        self.edit_cursor = new_cursor;
+        if mutated {
             self.dirty = true;
         }
     }
@@ -2275,6 +2486,7 @@ impl HttpTab {
         let body_kind = self.body_kind;
         let body_content_type = self.body_content_type.clone();
         let body_form = self.body_form.clone();
+        let body_multipart = self.body_multipart.clone();
         let auth = self.auth.clone();
         let method = METHODS[self.method_idx].to_string();
         let pre_script = if self.pre_script.trim().is_empty() {
@@ -2309,8 +2521,8 @@ impl HttpTab {
         self.rt.spawn(async move {
             run_send_pipeline(
                 tx, method, url_raw, headers, params, body, body_kind, body_content_type,
-                body_form, auth, cookies_to_send, timeout_ms, follow_redirects, max_redirects,
-                env_name, env_vars, pre_script,
+                body_form, body_multipart, auth, cookies_to_send, timeout_ms, follow_redirects,
+                max_redirects, env_name, env_vars, pre_script,
                 post_script,
             )
             .await;
@@ -2559,6 +2771,11 @@ impl Tab for HttpTab {
                     ("Tab", "swap k/v"),
                     ("type", "input"),
                 ],
+                EditTarget::MultipartCell { .. } => vec![
+                    ("Esc/⏎", "stop"),
+                    ("Tab", "next column"),
+                    ("type", "input"),
+                ],
                 EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => vec![
                     ("Esc/⏎", "stop"),
                     ("digits", "input"),
@@ -2613,6 +2830,15 @@ impl Tab for HttpTab {
                                 v.push(("a", "add"));
                                 v.push(("dd", "del"));
                                 v.push(("Space", "toggle"));
+                                v.push(("e/⏎", "edit"));
+                            }
+                            BodyKind::Multipart => {
+                                v.push(("j/k", "row"));
+                                v.push(("a", "add"));
+                                v.push(("dd", "del"));
+                                v.push(("Space", "toggle"));
+                                v.push(("f", "file/text"));
+                                v.push(("c", "type"));
                                 v.push(("e/⏎", "edit"));
                             }
                         }
@@ -2747,10 +2973,13 @@ impl Tab for HttpTab {
                     ("(KV) e / Enter", "Edit row (key first)"),
                     ("(KV-edit) Tab", "Swap key↔value"),
                     ("(KV-edit) Esc / Enter", "Commit & stop"),
-                    ("(Body) t / T", "Cycle kind: None / Raw / JSON / Form"),
+                    ("(Body) t / T", "Cycle kind: None / Raw / JSON / Form / Multipart"),
                     ("(Body Raw) c", "Edit Content-Type"),
                     ("(Body Raw/JSON) e / Enter", "Edit body (multiline)"),
                     ("(Body Form) a / dd / Space / e / Enter", "KV editor"),
+                    ("(Body Multipart) a / dd / Space / e / Enter", "Part editor"),
+                    ("(Body Multipart) f", "Toggle file / text"),
+                    ("(Body Multipart) c", "Edit Content-Type"),
                     ("(Auth) t / T", "Cycle kind: None / Bearer / Basic / API key"),
                     ("(Auth) j / k", "Move between fields"),
                     ("(Auth) e / Enter", "Edit focused field"),
@@ -3151,6 +3380,139 @@ impl HttpTab {
         frame.render_widget(p, area);
     }
 
+    fn render_multipart_table(&self, frame: &mut Frame, area: Rect) {
+        if self.body_multipart.is_empty() {
+            let p = Paragraph::new(vec![
+                Line::from(vec![
+                    Span::styled("  on  ", Style::default().fg(Color::DarkGray).bold()),
+                    Span::styled("kind  ", Style::default().fg(Color::DarkGray).bold()),
+                    Span::styled(
+                        "name             ",
+                        Style::default().fg(Color::DarkGray).bold(),
+                    ),
+                    Span::styled(
+                        "value (or path)  ",
+                        Style::default().fg(Color::DarkGray).bold(),
+                    ),
+                    Span::styled("content-type", Style::default().fg(Color::DarkGray).bold()),
+                ]),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "(empty — press 'a' to add a part · 'f' on a row toggles file/text)",
+                    Style::default().fg(Color::DarkGray).italic(),
+                )),
+            ]);
+            frame.render_widget(p, area);
+            return;
+        }
+
+        let cur = self.multipart_cursor.min(self.body_multipart.len() - 1);
+        let edit_target = self.edit_target;
+
+        let mut rows: Vec<Line<'static>> = Vec::with_capacity(self.body_multipart.len() + 1);
+        rows.push(Line::from(vec![
+            Span::styled("  on  ", Style::default().fg(Color::DarkGray).bold()),
+            Span::styled("kind  ", Style::default().fg(Color::DarkGray).bold()),
+            Span::styled(
+                "name             ",
+                Style::default().fg(Color::DarkGray).bold(),
+            ),
+            Span::styled(
+                "value (or path)  ",
+                Style::default().fg(Color::DarkGray).bold(),
+            ),
+            Span::styled("content-type", Style::default().fg(Color::DarkGray).bold()),
+        ]));
+
+        for (i, r) in self.body_multipart.iter().enumerate() {
+            let selected = self.focused == Pane::Request && i == cur;
+            let editing_name = edit_target
+                == Some(EditTarget::MultipartCell {
+                    row: i,
+                    column: MultipartColumn::Name,
+                });
+            let editing_val = edit_target
+                == Some(EditTarget::MultipartCell {
+                    row: i,
+                    column: MultipartColumn::Value,
+                });
+            let editing_ct = edit_target
+                == Some(EditTarget::MultipartCell {
+                    row: i,
+                    column: MultipartColumn::ContentType,
+                });
+
+            let on_marker = if r.enabled { "[x]" } else { "[ ]" };
+            let on_color = if r.enabled {
+                Color::LightGreen
+            } else {
+                Color::DarkGray
+            };
+            let kind_marker = if r.is_file { " file " } else { " text " };
+            let kind_color = if r.is_file {
+                Color::LightMagenta
+            } else {
+                Color::LightCyan
+            };
+            let cursor_prefix = if selected { "▶ " } else { "  " };
+            let dim = !r.enabled;
+            let edit_bg = Style::default().fg(Color::Black).bg(Color::LightGreen).bold();
+            let name_style = if editing_name {
+                edit_bg
+            } else if dim {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default().fg(Color::LightBlue)
+            };
+            let val_style = if editing_val {
+                edit_bg
+            } else if dim {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default().fg(Color::LightYellow)
+            };
+            let ct_style = if editing_ct {
+                edit_bg
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            let name_text = if r.name.is_empty() && !editing_name {
+                "(name)".into()
+            } else {
+                r.name.clone()
+            };
+            let val_text = if r.value.is_empty() && !editing_val {
+                if r.is_file {
+                    "(path)".into()
+                } else {
+                    "(value)".into()
+                }
+            } else {
+                r.value.clone()
+            };
+            let ct_text = if r.content_type.is_empty() && !editing_ct {
+                if r.is_file { "(auto)".into() } else { "".into() }
+            } else {
+                r.content_type.clone()
+            };
+
+            rows.push(Line::from(vec![
+                Span::raw(cursor_prefix),
+                Span::styled(format!("{} ", on_marker), Style::default().fg(on_color)),
+                Span::styled(format!("{}", kind_marker), Style::default().fg(kind_color).bold()),
+                Span::raw(" "),
+                Span::styled(format!("{:<17}", truncate(&name_text, 17)), name_style),
+                Span::raw(" "),
+                Span::styled(format!("{:<17}", truncate(&val_text, 17)), val_style),
+                Span::raw(" "),
+                Span::styled(ct_text, ct_style),
+            ]));
+        }
+
+        let p = Paragraph::new(rows).wrap(Wrap { trim: false });
+        frame.render_widget(p, area);
+    }
+
     fn render_no_active_env(&self, frame: &mut Frame, area: Rect) {
         let lines = vec![Line::from(Span::styled(
             "(no active env — press 'v' to create, 'E' to cycle)",
@@ -3334,6 +3696,7 @@ impl HttpTab {
             BodyKind::Raw,
             BodyKind::Json,
             BodyKind::Form,
+            BodyKind::Multipart,
         ];
         let header = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
         let header_line = body_kind_selector_line(self.body_kind, &kinds);
@@ -3344,7 +3707,7 @@ impl HttpTab {
             BodyKind::None => {
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
-                        "(no body) · press `t` to cycle: None → Raw → JSON → Form",
+                        "(no body) · press `t` to cycle: None → Raw → JSON → Form → Multipart",
                         Style::default().fg(Color::DarkGray).italic(),
                     ))),
                     inner,
@@ -3353,6 +3716,7 @@ impl HttpTab {
             BodyKind::Raw => self.render_body_raw(frame, inner),
             BodyKind::Json => self.render_body_text(frame, inner, "application/json"),
             BodyKind::Form => self.render_kv_table(frame, inner, KvWhich::Form),
+            BodyKind::Multipart => self.render_multipart_table(frame, inner),
         }
     }
 
@@ -4117,6 +4481,50 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Truncate `s` to at most `max` chars, appending `…` if truncated.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Guess MIME from path extension. Falls back to `application/octet-stream`.
+fn guess_mime_from_path(path: &str) -> &'static str {
+    let p = path.to_ascii_lowercase();
+    let ext = p.rsplit('.').next().unwrap_or("");
+    match ext {
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "txt" | "log" | "md" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" => "application/javascript",
+        "csv" => "text/csv",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "wasm" => "application/wasm",
+        "yaml" | "yml" => "application/yaml",
+        _ => "application/octet-stream",
+    }
+}
+
 /// "5s ago", "2m ago", … from epoch micros.
 fn friendly_age(now_secs_now: i64, ts_micros: i64) -> String {
     let secs = now_secs_now - ts_micros / 1_000_000;
@@ -4741,6 +5149,7 @@ async fn run_send_pipeline(
     body_kind: BodyKind,
     body_content_type: String,
     body_form: Vec<KvPair>,
+    body_multipart: Vec<MultipartRow>,
     auth: Auth,
     cookies_to_send: Vec<(String, String)>,
     timeout_ms: u64,
@@ -4760,6 +5169,7 @@ async fn run_send_pipeline(
         body_kind,
         body_content_type,
         body_form,
+        body_multipart,
         auth,
     };
     let mut env_updates: Vec<(String, String)> = Vec::new();
@@ -4867,6 +5277,7 @@ struct WorkingState {
     body_kind: BodyKind,
     body_content_type: String,
     body_form: Vec<KvPair>,
+    body_multipart: Vec<MultipartRow>,
     auth: Auth,
 }
 
@@ -5014,6 +5425,48 @@ async fn perform_send(
                     "application/x-www-form-urlencoded",
                 );
             }
+        }
+        BodyKind::Multipart => {
+            let mut form = reqwest::multipart::Form::new();
+            for row in state
+                .body_multipart
+                .iter()
+                .filter(|r| r.enabled && !r.name.is_empty())
+            {
+                let name = apply_vars(&row.name, env_vars);
+                let value = apply_vars(&row.value, env_vars);
+                if row.is_file {
+                    let path = std::path::Path::new(&value);
+                    let bytes = match tokio::fs::read(path).await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return Err(format!(
+                                "multipart: failed to read '{}': {}",
+                                value, e
+                            ));
+                        }
+                    };
+                    let filename = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "upload".to_string());
+                    let mut part = reqwest::multipart::Part::bytes(bytes).file_name(filename);
+                    let ct = apply_vars(row.content_type.trim(), env_vars);
+                    let ct = if ct.is_empty() {
+                        guess_mime_from_path(&value).to_string()
+                    } else {
+                        ct
+                    };
+                    part = part
+                        .mime_str(&ct)
+                        .map_err(|e| format!("multipart: bad content-type '{}': {}", ct, e))?;
+                    form = form.part(name, part);
+                } else {
+                    form = form.text(name, value);
+                }
+            }
+            req_b = req_b.multipart(form);
+            // reqwest sets the multipart Content-Type with boundary itself.
         }
     }
     let req = req_b.build().map_err(|e| format!("build: {e}"))?;
