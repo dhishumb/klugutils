@@ -64,6 +64,9 @@ pub enum TabAction {
     /// Switch focus to the Editor tab and open `path` there as a fresh
     /// buffer. The originating tab keeps its own state.
     OpenInEditorTab(PathBuf),
+    /// Pop up the global `?` help overlay. Used by ex commands like
+    /// `:help` from inside a tab that captures input.
+    OpenHelp,
 }
 
 pub trait Tab {

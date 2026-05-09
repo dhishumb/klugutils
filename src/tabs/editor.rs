@@ -485,15 +485,26 @@ impl EditorTab {
     }
 
     fn cycle_pane(&mut self, delta: i32) {
-        let Some(layout) = self.layout.as_ref() else { return };
+        let Some(layout) = self.layout.as_ref() else {
+            self.set_status("no panes open".into(), StatusKind::Info);
+            return;
+        };
         let leaves: Vec<u32> = iter_leaves(layout).map(|l| l.id).collect();
-        if leaves.is_empty() {
+        if leaves.len() <= 1 {
+            self.set_status(
+                "only one pane — `:vsp` / `:sp` to add another, then <leader> Tab cycles".into(),
+                StatusKind::Info,
+            );
             return;
         }
         let pos = leaves.iter().position(|id| *id == self.active_leaf).unwrap_or(0);
         let len = leaves.len() as i32;
         let new = (pos as i32 + delta).rem_euclid(len) as usize;
         self.active_leaf = leaves[new];
+        self.set_status(
+            format!("pane {}/{}", new + 1, leaves.len()),
+            StatusKind::Info,
+        );
     }
 
     /// Move focus geometrically. `dir` is one of Left / Right / Up / Down.
@@ -689,6 +700,13 @@ impl EditorTab {
         if let Some(rest) = strip_prefix_word(cmd, ":sp").or_else(|| strip_prefix_word(cmd, ":split")) {
             let p = rest.trim();
             self.split_active(SplitDir::Horizontal, (!p.is_empty()).then(|| PathBuf::from(p)));
+            return;
+        }
+        // `:help` / `:h` opens the global `?` overlay. Inside the editor
+        // we capture all keypresses so the global `?` shortcut can't fire;
+        // this is the way to surface the help reference.
+        if cmd == ":help" || cmd == ":h" {
+            self.pending_action = Some(TabAction::OpenHelp);
             return;
         }
         if let Some(rest) = strip_prefix_word(cmd, ":set") {
@@ -1216,11 +1234,11 @@ impl Tab for EditorTab {
                     (":w <path>", "Save-as: rename the buffer's path and write"),
                     (":bn / :bp", "Next / previous buffer in active pane"),
                     (":b <n>", "Switch active pane to buffer N (or partial path match)"),
-                    (":bd / :close", "Close active pane (refuses if last ref + dirty)"),
-                    (":bd! / :close!", "Force close, discarding unsaved changes"),
-                    (":bdl / :bdr", "Close all buffers to the left / right"),
-                    (":bdo", "Close all buffers except the active one"),
-                    ("<cmd>!", "Append `!` to discard dirty buffers in any of the above"),
+                    (":q / :bd", "Close active buffer (pane stays open, switches to next)"),
+                    (":q! / :bd!", "Force close — discard unsaved changes"),
+                    (":close / :close!", "Close active pane (buffer stays in list)"),
+                    (":bdl / :bdr / :bdo", "Close left / right / others"),
+                    (":help / :h", "Pop up the global `?` help overlay"),
                 ],
             },
             HelpSection {
@@ -1604,7 +1622,7 @@ impl EditorTab {
         };
 
         buf.refresh_lsp();
-        buf.render(frame, body);
+        buf.render_with_focus(frame, body, focused);
     }
 
     fn render_status(&self, frame: &mut Frame, area: Rect) {

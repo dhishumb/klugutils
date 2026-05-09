@@ -36,6 +36,9 @@ pub struct Buffer {
     /// Read-only buffer (e.g. Git diff/show output). Mutating keys and `:w`
     /// are dropped; `path` is treated as a label, not a write target.
     pub readonly: bool,
+    /// Cached git branch (or short detached-HEAD sha) for the file's repo.
+    /// Computed lazily on open / replace; surfaced in the modeline.
+    pub git_branch: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +78,7 @@ impl Buffer {
             .and_then(|e| e.to_str())
             .map(|s| s.to_lowercase());
         let lsp_doc = lsp.open_doc(&path, &content);
+        let git_branch = detect_git_branch(&path);
         Ok(Self {
             editor: EditorState::new(Lines::from(content.as_str())),
             handler: EditorEventHandler::vim_mode(),
@@ -88,6 +92,7 @@ impl Buffer {
             syntax_ext,
             lsp: lsp_doc,
             readonly: false,
+            git_branch,
         })
     }
 
@@ -108,6 +113,7 @@ impl Buffer {
             syntax_ext: None,
             lsp: None,
             readonly: false,
+            git_branch: None,
         }
     }
 
@@ -133,6 +139,7 @@ impl Buffer {
             syntax_ext,
             lsp: None,
             readonly: true,
+            git_branch: None,
         }
     }
 
@@ -140,7 +147,9 @@ impl Buffer {
     /// the user navigates to a different file or commit). Keeps the same
     /// readonly flag. Resets cursor to the top.
     pub fn replace(&mut self, label: impl Into<PathBuf>, text: String, syntax_ext: Option<String>) {
-        self.path = label.into();
+        let label_path: PathBuf = label.into();
+        self.git_branch = detect_git_branch(&label_path);
+        self.path = label_path;
         self.editor = EditorState::new(Lines::from(text.as_str()));
         self.last_sent_text = text.clone();
         self.original_text = text;
@@ -339,19 +348,23 @@ impl Buffer {
         }
     }
 
-    /// Render the buffer into `area`. The chrome (border, mode/status line)
-    /// uses the terminal palette — no fixed background — so the editor
-    /// inherits the host terminal's look.
+    /// Render the buffer into `area`. Lighter chrome — a thin border for
+    /// pane separation, no per-pane title; file path lives in the modeline
+    /// at the bottom along with mode, line:col, git branch, and LSP
+    /// diagnostics. Inherits the terminal palette.
     pub fn render(&mut self, frame: &mut Frame, area: Rect) {
-        let dirty_marker = if self.dirty { " [+]" } else { "" };
-        let title_line = format!(" {}{} ", self.path.display(), dirty_marker);
+        // Subtle border just for pane separation. Color picked by the
+        // host (focused vs. unfocused) via Buffer::render_with_focus —
+        // direct callers default to a quiet DarkGray. The host (EditorTab)
+        // calls render_with_focus to bump it for the active pane.
+        self.render_with_focus(frame, area, false)
+    }
+
+    pub fn render_with_focus(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
+        let border_color = if focused { Color::LightMagenta } else { Color::DarkGray };
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(Span::styled(
-                title_line,
-                Style::default().fg(Color::LightMagenta).bold(),
-            ))
-            .border_style(Style::default().fg(Color::LightMagenta));
+            .border_style(Style::default().fg(border_color));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -361,10 +374,6 @@ impl Buffer {
             .syntax_ext
             .as_deref()
             .and_then(|e| SyntaxHighlighter::new("dracula", e).ok());
-        // edtui's default theme paints a hard black background; override
-        // with a transparent base style so the terminal palette shows
-        // through. Cursor + selection stay on their default high-contrast
-        // styles for readability.
         let theme = EditorTheme::default()
             .base(Style::default())
             .line_numbers_style(Style::default().fg(Color::DarkGray));
@@ -373,22 +382,69 @@ impl Buffer {
             .syntax_highlighter(highlighter);
         frame.render_widget(view, layout[0]);
 
+        frame.render_widget(
+            Paragraph::new(self.modeline(focused)),
+            layout[1],
+        );
+    }
+
+    /// Build the bottom-of-pane modeline. Vim/emacs-style: mode badge,
+    /// path (relative to cwd if possible), dirty marker, line:col, git
+    /// branch when in a repo, LSP diagnostic counts.
+    fn modeline(&self, focused: bool) -> Line<'static> {
         let mode_label = match self.editor.mode {
             EditorMode::Normal => ("NORMAL", Color::LightCyan),
             EditorMode::Insert => ("INSERT", Color::LightGreen),
             EditorMode::Visual => ("VISUAL", Color::LightYellow),
             EditorMode::Search => ("SEARCH", Color::LightMagenta),
         };
-        let mut spans: Vec<Span<'static>> = vec![
-            Span::styled(
-                format!(" {} ", mode_label.0),
-                Style::default().fg(Color::Black).bg(mode_label.1).bold(),
-            ),
-            Span::raw(" "),
-        ];
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mode_bg = if focused { mode_label.1 } else { Color::DarkGray };
+        spans.push(Span::styled(
+            format!(" {} ", mode_label.0),
+            Style::default().fg(Color::Black).bg(mode_bg).bold(),
+        ));
+        spans.push(Span::raw(" "));
 
+        // Path: relative to cwd when possible.
+        let path_label = display_path(&self.path);
+        let path_color = if focused { Color::Gray } else { Color::DarkGray };
+        spans.push(Span::styled(path_label, Style::default().fg(path_color)));
+        if self.dirty {
+            spans.push(Span::styled(
+                " [+]",
+                Style::default().fg(Color::LightYellow).bold(),
+            ));
+        }
+        if self.readonly {
+            spans.push(Span::styled(
+                " [RO]",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        spans.push(Span::raw("  "));
+
+        // Cursor row:col (1-based for human eyes).
+        let row = self.editor.cursor.row + 1;
+        let col = self.editor.cursor.col + 1;
+        spans.push(Span::styled(
+            format!("{row}:{col}"),
+            Style::default().fg(Color::DarkGray),
+        ));
+
+        // Git branch.
+        if let Some(branch) = &self.git_branch {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                format!("⎇ {branch}"),
+                Style::default().fg(Color::LightMagenta),
+            ));
+        }
+
+        // LSP diagnostics.
         if let Some(doc) = self.lsp.as_ref() {
             let (errs, warns) = count_diagnostics(doc.diagnostics());
+            spans.push(Span::raw("  "));
             if errs > 0 {
                 spans.push(Span::styled(
                     format!("E:{errs} "),
@@ -403,18 +459,21 @@ impl Buffer {
             }
             if errs == 0 && warns == 0 {
                 spans.push(Span::styled(
-                    "LSP ✓ ",
+                    "LSP ✓",
                     Style::default().fg(Color::LightGreen),
                 ));
             }
         }
 
+        // Right-of-modeline status: in-progress command or last-message.
         if let Some(cmd) = &self.command {
+            spans.push(Span::raw("  "));
             spans.push(Span::styled(
                 cmd.clone(),
                 Style::default().fg(Color::White),
             ));
         } else if let Some((msg, kind)) = &self.status {
+            spans.push(Span::raw("  "));
             let color = match kind {
                 StatusKind::Info => Color::LightGreen,
                 StatusKind::Error => Color::LightRed,
@@ -425,17 +484,46 @@ impl Buffer {
             .as_ref()
             .and_then(|d| diag_at_cursor(d.diagnostics(), self.editor.cursor))
         {
+            spans.push(Span::raw("  "));
             spans.push(Span::styled(
                 diag_msg,
                 Style::default().fg(Color::LightRed).italic(),
             ));
-        } else {
-            spans.push(Span::styled(
-                ":w · :q · :wq · :open $EDITOR · ZZ",
-                Style::default().fg(Color::DarkGray),
-            ));
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)), layout[1]);
+
+        Line::from(spans)
+    }
+}
+
+/// Render `path` relative to the current working directory when possible —
+/// otherwise display as-is. Keeps the modeline tight on long absolute paths.
+fn display_path(path: &Path) -> String {
+    if let Ok(cwd) = std::env::current_dir()
+        && let Ok(rel) = path.strip_prefix(&cwd)
+    {
+        return rel.display().to_string();
+    }
+    path.display().to_string()
+}
+
+/// Walk up from `file_path`'s parent looking for `.git/HEAD`. Returns the
+/// branch name (`refs/heads/<X>`), or a 7-char prefix of the SHA when in
+/// detached-HEAD state. None if no git repo is found.
+fn detect_git_branch(file_path: &Path) -> Option<String> {
+    let mut dir = file_path.parent()?.to_path_buf();
+    loop {
+        let head = dir.join(".git").join("HEAD");
+        if head.is_file() {
+            let s = fs::read_to_string(head).ok()?;
+            let s = s.trim();
+            if let Some(rest) = s.strip_prefix("ref: refs/heads/") {
+                return Some(rest.to_string());
+            }
+            return Some(s.chars().take(7).collect());
+        }
+        if !dir.pop() {
+            return None;
+        }
     }
 }
 

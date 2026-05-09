@@ -155,6 +155,9 @@ impl App {
                             self.tabs[self.editor_idx].open_path(&path);
                             self.active = self.editor_idx;
                         }
+                        TabAction::OpenHelp => {
+                            self.help_open = true;
+                        }
                     }
                 }
             }

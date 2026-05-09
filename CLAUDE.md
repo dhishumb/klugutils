@@ -277,6 +277,25 @@ name, and a `●` dirty marker. The active pane's buffer is highlighted.
 | `:bdl` / `:bdr` / `:bdo`  | Close all buffers to the left / right / except active |
 | Append `!`                | Force form for any of the above (`bdl!`, `bdr!`, `bdo!`) |
 
+#### Modeline
+
+Each pane has a vim/emacs-style modeline at its bottom:
+
+```
+[ NORMAL ]  src/app.rs [+]  42:7  ⎇ phase4  E:0 W:1
+```
+
+- **Mode badge** colored by mode (NORMAL/INSERT/VISUAL/SEARCH).
+- **Path** relative to cwd when possible (so long absolute paths don't blow out the line).
+- `[+]` dirty marker, `[RO]` for read-only buffers.
+- **Cursor position** (1-based row:col).
+- **Git branch** when the file lives under a `.git` repo (walks up looking for `.git/HEAD`; shows `⎇ <branch>` or a 7-char SHA in detached HEAD).
+- **LSP** error/warning counts, or `LSP ✓` when clean.
+
+The pane border itself is intentionally subtle (DarkGray for unfocused, LightMagenta for focused) — most of the visual identification work happens in the modeline rather than in a heavy bordered title.
+
+`:help` (or `:h`) pops up the global `?` overlay from inside the editor — useful since the editor captures `?` as the vim search-backward motion.
+
 #### Splits (recursive)
 
 | Key                       | Action                                  |
