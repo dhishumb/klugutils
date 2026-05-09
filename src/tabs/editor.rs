@@ -250,38 +250,13 @@ impl EditorTab {
         self.active_leaf = new_id;
     }
 
-    /// Close the active pane. Drops the buffer if no other leaf still
-    /// references it. If the last pane closes, the layout becomes empty.
-    /// `force` discards a dirty buffer; without it, dirty buffers refuse
-    /// the close with a status message.
-    fn close_active_pane(&mut self, force: bool) {
-        let Some(tree_ref) = self.layout.as_ref() else { return };
-        let active = self.active_leaf;
-        let Some(active_buf_idx) = find_leaf(tree_ref, active).map(|l| l.buf) else {
-            return;
-        };
-
-        // Determine if this close would actually drop the buffer (last
-        // reference). Only then does the dirty check apply.
-        let other_refs = iter_leaves(tree_ref)
-            .filter(|l| l.id != active && l.buf == active_buf_idx)
-            .count();
-        let would_drop = other_refs == 0;
-
-        if would_drop && !force && self.buffers[active_buf_idx].dirty {
-            self.set_status(
-                format!(
-                    "buffer {} (`{}`) has unsaved changes — `:bd!` to discard",
-                    active_buf_idx,
-                    self.buffers[active_buf_idx].path.display()
-                ),
-                StatusKind::Error,
-            );
-            return;
-        }
-
-        let mut tree = self.layout.take().unwrap();
-        match remove_leaf(&mut tree, active) {
+    /// Close the active pane (the split window), regardless of buffer
+    /// state. The buffer it was showing stays in the global buffer list —
+    /// it's "hidden" until brought back via `:b N` or `:bn`/`:bp`. Use
+    /// `:q` (or `:bd`) instead to drop the buffer.
+    fn close_active_pane(&mut self) {
+        let Some(mut tree) = self.layout.take() else { return };
+        match remove_leaf(&mut tree, self.active_leaf) {
             RemoveResult::Replaced(new_active) => {
                 self.layout = Some(tree);
                 self.active_leaf = new_active;
@@ -294,27 +269,55 @@ impl EditorTab {
                 self.layout = Some(tree);
             }
         }
-        self.gc_buffer(active_buf_idx);
     }
 
-    /// Drop a buffer if no leaf in the current layout still points at it.
-    /// Adjusts every leaf's buf index to account for the shifted vector.
-    fn gc_buffer(&mut self, buf_idx: usize) {
-        let still_used = self
-            .layout
-            .as_ref()
-            .map(|t| iter_leaves(t).any(|l| l.buf == buf_idx))
-            .unwrap_or(false);
-        if still_used {
+    /// Close the active buffer (the focused tab) — VS Code-style. The pane
+    /// survives if other buffers remain; it switches to the next buffer in
+    /// the global list. If this was the last buffer, all panes close and
+    /// the editor goes back to the empty state. Refuses on dirty buffer
+    /// unless `force`.
+    fn close_active_buffer(&mut self, force: bool) {
+        let Some(removing) = self.active_buf_idx() else {
+            self.set_status("no active buffer".into(), StatusKind::Error);
+            return;
+        };
+        if !force && self.buffers[removing].dirty {
+            self.set_status(
+                format!(
+                    "buffer {} (`{}`) has unsaved changes — `:q!` / `:bd!` to discard, `:close` to keep buffer",
+                    removing,
+                    self.buffers[removing].path.display()
+                ),
+                StatusKind::Error,
+            );
             return;
         }
-        if buf_idx >= self.buffers.len() {
+        // Pick a fallback buffer (in OLD index space) for panes that were
+        // showing the closed buffer. Prefer next, fall back to prev. None
+        // means we're closing the last buffer.
+        let fallback_old: Option<usize> = if self.buffers.len() <= 1 {
+            None
+        } else if removing < self.buffers.len() - 1 {
+            Some(removing + 1)
+        } else {
+            Some(removing - 1)
+        };
+
+        self.buffers.remove(removing);
+
+        let Some(fallback) = fallback_old else {
+            // No buffers left — clear the layout entirely.
+            self.layout = None;
+            self.active_leaf = 0;
             return;
-        }
-        self.buffers.remove(buf_idx);
+        };
+        // Translate fallback to the post-removal index space.
+        let fallback_new = if fallback > removing { fallback - 1 } else { fallback };
         if let Some(t) = self.layout.as_mut() {
             for_each_leaf_mut(t, &mut |l| {
-                if l.buf > buf_idx {
+                if l.buf == removing {
+                    l.buf = fallback_new;
+                } else if l.buf > removing {
                     l.buf -= 1;
                 }
             });
@@ -615,12 +618,19 @@ impl EditorTab {
             }
             return;
         }
-        if cmd == ":bd" || cmd == ":bdelete" || cmd == ":close" {
-            self.close_active_pane(false);
+        // :bd / :bdelete close the active BUFFER (a buffer-tab), like :q.
+        // Pane stays open showing the next buffer. Only :close removes the
+        // pane itself (the buffer survives in the list as "hidden").
+        if cmd == ":bd" || cmd == ":bdelete" {
+            self.close_active_buffer(false);
             return;
         }
-        if cmd == ":bd!" || cmd == ":bdelete!" || cmd == ":close!" {
-            self.close_active_pane(true);
+        if cmd == ":bd!" || cmd == ":bdelete!" {
+            self.close_active_buffer(true);
+            return;
+        }
+        if cmd == ":close" || cmd == ":close!" {
+            self.close_active_pane();
             return;
         }
         if cmd == ":bdl" || cmd == ":bdleft" {
@@ -768,13 +778,14 @@ impl Tab for EditorTab {
             }
         }
 
-        // Pane cycling — Tab / S-Tab — works regardless of maximize.
+        // Buffer cycling — Tab / S-Tab — VS Code style. Pane cycling is
+        // `<leader> Tab` / `<leader> S-Tab` (or `<leader> n` / `<leader> p`).
         if matches!(key.code, KeyCode::Tab) && key.modifiers.is_empty() && self.is_normal_mode() {
-            self.cycle_pane(1);
+            self.cycle_buffer(1);
             return;
         }
         if matches!(key.code, KeyCode::BackTab) && self.is_normal_mode() {
-            self.cycle_pane(-1);
+            self.cycle_buffer(-1);
             return;
         }
 
@@ -811,9 +822,12 @@ impl Tab for EditorTab {
         let Some(buf) = self.active_buffer_mut() else { return };
         match buf.handle_event(event) {
             EditOutcome::Continue => {}
-            EditOutcome::Quit => self.close_active_pane(false),
+            EditOutcome::Quit { force } => self.close_active_buffer(force),
             EditOutcome::QuitAndRun(action) => {
-                self.close_active_pane(false);
+                // `:open` / `:e!` saves and hands off to $EDITOR — drop
+                // the buffer entirely on the way out (its contents will
+                // live in the external editor from here).
+                self.close_active_buffer(true);
                 self.pending_action = Some(action);
             }
             EditOutcome::Command(cmd) => self.handle_command(&cmd),
@@ -945,6 +959,17 @@ impl EditorTab {
             }
             KeyCode::Char('z') => {
                 self.maximized = !self.maximized;
+                true
+            }
+            // Pane cycling under the leader so it works in maximized view
+            // (where geometric h/j/k/l can't tell anything since there's
+            // only one rect on screen).
+            KeyCode::Tab | KeyCode::Char('n') => {
+                self.cycle_pane(1);
+                true
+            }
+            KeyCode::BackTab | KeyCode::Char('p') => {
+                self.cycle_pane(-1);
                 true
             }
             _ => false,

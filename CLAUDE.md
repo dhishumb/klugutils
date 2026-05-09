@@ -248,13 +248,16 @@ name, and a `●` dirty marker. The active pane's buffer is highlighted.
 | `:w` / `:q` / `:wq` / `:x`| Save / close / save+close               |
 | `:open` / `:e!`           | Hand off to `$EDITOR` (saves first)     |
 | `ZZ` / `ZQ`               | Save+close / discard+close              |
-| `:e <path>`               | Open a file (or focus if already open)  |
-| `:bn` / `:bp`             | Next / previous buffer in active pane   |
+| `:e <path>`               | Open a file (or focus if already open; creates if missing) |
+| `:enew` / `:new`          | Empty unnamed scratch buffer (`:w <path>` to save) |
+| `:w <path>`               | Save-as: rename buffer to `<path>` and write |
+| `:bn` / `:bp` / `Tab` / `S-Tab` | Cycle the active pane through the buffer list |
 | `:b <n>` / `:b <name>`    | Switch active pane to buffer N (or partial path) |
-| `:bd` / `:close`          | Close active pane (refuses if last ref + dirty) |
-| `:bd!` / `:close!`        | Force close, discarding unsaved changes |
-| `:bdl` / `:bdr`           | Close all buffers to the left / right of active |
-| `:bdo`                    | Close all buffers except the active one |
+| `:q` / `:bd`              | Close the active **buffer** (the tab); pane stays open showing the next buffer. Last buffer → editor goes empty. |
+| `:q!` / `:bd!`            | Force close — discard unsaved changes  |
+| `:wq` / `:x`              | Save then close active buffer           |
+| `:close` / `:close!`      | Close the active **pane** (the buffer is kept "hidden" in the list — bring it back with `:b N`) |
+| `:bdl` / `:bdr` / `:bdo`  | Close all buffers to the left / right / except active |
 | Append `!`                | Force form for any of the above (`bdl!`, `bdr!`, `bdo!`) |
 
 #### Splits (recursive)
@@ -265,7 +268,8 @@ name, and a `●` dirty marker. The active pane's buffer is highlighted.
 | `:vsp [path]`             | Vertical split (left / right)           |
 | `:only`                   | Close all panes except the active one   |
 | `<leader> h/j/k/l`        | Geometric pane focus (leader = `space` by default; configurable) |
-| `Tab` / `S-Tab`           | Depth-first cycle through panes (works in maximized too) |
+| `<leader> Tab` / `<leader> S-Tab` | Depth-first cycle through **panes** (works in maximized too) |
+| `<leader> n` / `<leader> p` | Same as above (n / p = next / previous pane) |
 | `Shift + ←/→/↑/↓`         | Resize the nearest matching ancestor divider by 5% |
 | `<leader> z`              | Toggle maximize the active pane         |
 

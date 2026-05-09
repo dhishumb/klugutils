@@ -46,7 +46,10 @@ pub enum StatusKind {
 
 pub enum EditOutcome {
     Continue,
-    Quit,
+    /// User asked to close the buffer / inline editor. `force = true` means
+    /// `:q!` (discard dirty content); `force = false` means the buffer
+    /// already passed its own dirty check (or wasn't dirty).
+    Quit { force: bool },
     QuitAndRun(TabAction),
     /// Buffer didn't recognize this ex command — host tab routes it
     /// (used for multi-buffer / split / set commands the EditorTab handles).
@@ -274,13 +277,13 @@ impl Buffer {
                     ));
                     EditOutcome::Continue
                 } else {
-                    EditOutcome::Quit
+                    EditOutcome::Quit { force: false }
                 }
             }
-            ":q!" => EditOutcome::Quit,
+            ":q!" => EditOutcome::Quit { force: true },
             ":wq" | ":x" => {
                 if self.save() {
-                    EditOutcome::Quit
+                    EditOutcome::Quit { force: false }
                 } else {
                     EditOutcome::Continue
                 }
