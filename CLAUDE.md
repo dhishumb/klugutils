@@ -300,9 +300,45 @@ Defaults to absolute. `:set nu` (absolute), `:set rnu` (relative — counts
 distance from cursor), `:set nonu` to hide. Width auto-sizes to the file's
 line count.
 
+#### File explorer sidebar
+
+`<leader> e` (or `:Lex`) toggles a tree-view sidebar on the left rooted
+at the current working directory. `:Lex <path>` roots the tree elsewhere.
+
+| Key                 | Action                                  |
+| ------------------- | --------------------------------------- |
+| `<leader> e`        | Toggle the explorer (focuses it on open) |
+| `<leader> h`        | Focus explorer from the leftmost pane   |
+| `<leader> l`        | Leave explorer → focus first pane       |
+| `Esc` (in explorer) | Same as `<leader> l`                    |
+| `j` / `k`           | Move cursor in the tree                 |
+| `l` / `o` / `Enter` | Open file (in active pane), or expand dir |
+| `h`                 | Collapse dir, or move to parent         |
+| `g` / `G`           | Top / bottom of tree                    |
+| `R`                 | Refresh tree from disk                  |
+| `.`                 | Toggle hidden files                     |
+| `Shift + ←/→`       | Resize sidebar (12..80 columns)         |
+
+The tree expands inline (▸ closed, ▾ open). Multiple directories can be
+open at once; collapse with `h` or `Enter` on an open dir.
+
+#### Workspaces (sessions)
+
+A workspace bundles the open buffers + split layout + explorer state +
+line-number mode under a name. Persisted in sled (`editor/workspaces`
+tree) so they survive across kludge restarts.
+
+| Command              | Action                                   |
+| -------------------- | ---------------------------------------- |
+| `:wsave <name>`      | Save the current state under `<name>`. Scratch buffers are skipped (only on-disk paths persist). |
+| `:wload <name>`      | Restore. Refuses if any current buffer is dirty — save (`:w`) or discard (`:bd!`) first. |
+| `:wlist`             | Show all saved workspace names           |
+| `:wdel <name>`       | Delete a workspace                       |
+
 To open a file: press `E` (capital) on it in the Files tab, or `:e <path>`
-from any buffer. Files-tab `l`/Enter still does the in-place preview-edit
-in the Files tab itself — choose whichever fits the moment.
+from any buffer, or use the explorer sidebar. Files-tab `l`/Enter still
+does the in-place preview-edit in the Files tab itself — choose whichever
+fits the moment.
 
 ### Git tab (v0 — read-only)
 

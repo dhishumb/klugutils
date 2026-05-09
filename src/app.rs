@@ -91,7 +91,7 @@ impl App {
         let tabs: Vec<Box<dyn Tab>> = vec![
             Box::new(FilesTab::new(picker, lsp.clone())),
             Box::new(HttpTab::new(store.clone(), rt.clone())),
-            Box::new(EditorTab::new(lsp, config.clone())),
+            Box::new(EditorTab::new(lsp, config.clone(), store.clone())),
             Box::new(GitTab::new(rt.clone(), config.clone())),
         ];
         let editor_idx = 2;
