@@ -146,10 +146,34 @@ impl EditorTab {
         self.status = Some((msg, kind));
     }
 
-    fn focus_leaf(&mut self, id: u32) {
-        if let Some(layout) = self.layout.as_ref() {
-            if find_leaf(layout, id).is_some() {
-                self.active_leaf = id;
+    /// Append an empty unnamed scratch buffer and focus it. The label is
+    /// `[scratch]`, `[scratch 2]`, … so multiple scratches stay unique.
+    fn open_scratch(&mut self) {
+        let n = self
+            .buffers
+            .iter()
+            .filter(|b| {
+                let s = b.path.to_string_lossy();
+                s.starts_with("[scratch")
+            })
+            .count();
+        let label = if n == 0 {
+            "[scratch]".to_string()
+        } else {
+            format!("[scratch {}]", n + 1)
+        };
+        self.buffers.push(Buffer::scratch(label));
+        let buf_idx = self.buffers.len() - 1;
+        match self.layout.take() {
+            None => {
+                let id = self.alloc_leaf_id();
+                self.set_layout(SplitTree::Leaf(Leaf { id, buf: buf_idx }));
+            }
+            Some(mut tree) => {
+                if let Some(leaf) = find_leaf_mut(&mut tree, self.active_leaf) {
+                    leaf.buf = buf_idx;
+                }
+                self.layout = Some(tree);
             }
         }
     }
@@ -551,11 +575,16 @@ impl EditorTab {
         if cmd.is_empty() {
             return;
         }
+        // :enew — empty unnamed scratch buffer.
+        if cmd == ":enew" || cmd == ":new" {
+            self.open_scratch();
+            return;
+        }
         // :e <path>, :edit <path>
         if let Some(rest) = strip_prefix_word(cmd, ":e").or_else(|| strip_prefix_word(cmd, ":edit")) {
             let p = rest.trim();
             if p.is_empty() {
-                self.set_status(":e needs a path".into(), StatusKind::Error);
+                self.set_status(":e needs a path (or :enew for an empty buffer)".into(), StatusKind::Error);
             } else {
                 self.open_or_focus(PathBuf::from(p));
             }
@@ -805,6 +834,7 @@ impl Tab for EditorTab {
                 ("E (Files)", "promote to editor"),
                 (":", "command line"),
                 (":e <path>", "open file"),
+                (":enew", "empty buffer"),
             ];
         }
         let mut h = vec![
@@ -828,7 +858,9 @@ impl Tab for EditorTab {
             HelpSection {
                 title: "Editor — buffers",
                 bindings: vec![
-                    (":e <path>", "Open file (or focus if already open)"),
+                    (":e <path>", "Open file (or focus if already open; creates if missing)"),
+                    (":enew / :new", "New empty unnamed scratch buffer (`:w <path>` to save)"),
+                    (":w <path>", "Save-as: rename the buffer's path and write"),
                     (":bn / :bp", "Next / previous buffer in active pane"),
                     (":b <n>", "Switch active pane to buffer N (or partial path match)"),
                     (":bd / :close", "Close active pane (refuses if last ref + dirty)"),
@@ -919,10 +951,13 @@ impl EditorTab {
         }
     }
 
+    /// True only when the active buffer is in plain Normal mode — i.e. NOT
+    /// in the middle of typing a `:` ex-command. This is what gates the
+    /// leader so spaces inside `:w /tmp/foo` aren't hijacked.
     fn is_normal_mode(&self) -> bool {
         self.active_buf_idx()
             .and_then(|i| self.buffers.get(i))
-            .map(|b| matches!(b.editor.mode, edtui::EditorMode::Normal))
+            .map(|b| matches!(b.editor.mode, edtui::EditorMode::Normal) && b.command.is_none())
             .unwrap_or(true)
     }
 

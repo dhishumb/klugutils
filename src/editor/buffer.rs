@@ -5,8 +5,8 @@ use std::{
 
 use crossterm::event::{Event, KeyCode};
 use edtui::{
-    EditorEventHandler, EditorMode, EditorState, EditorView, Highlight, Index2, Lines,
-    SyntaxHighlighter,
+    EditorEventHandler, EditorMode, EditorState, EditorTheme, EditorView, Highlight, Index2,
+    Lines, SyntaxHighlighter,
 };
 use lsp_types::{Diagnostic, DiagnosticSeverity};
 use ratatui::{
@@ -55,12 +55,18 @@ pub enum EditOutcome {
 
 impl Buffer {
     /// Open `path` in a fresh buffer, kicking off an LSP `didOpen` if a
-    /// language server is registered for the extension.
+    /// language server is registered for the extension. If the file does
+    /// not exist yet the buffer starts empty and `:w` will create it (vim
+    /// convention).
     pub fn open(
         lsp: &crate::lsp::LspManager,
         path: PathBuf,
     ) -> std::io::Result<Self> {
-        let content = fs::read_to_string(&path)?;
+        let content = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
         let syntax_ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -80,6 +86,31 @@ impl Buffer {
             lsp: lsp_doc,
             readonly: false,
         })
+    }
+
+    /// Build an empty unnamed scratch buffer. `:w` on a scratch refuses
+    /// (the label-style path isn't a sensible filename); use `:w <path>`
+    /// to give it a name and save.
+    pub fn scratch(label: String) -> Self {
+        Self {
+            editor: EditorState::new(Lines::from("")),
+            handler: EditorEventHandler::vim_mode(),
+            path: PathBuf::from(label),
+            last_sent_text: String::new(),
+            original_text: String::new(),
+            dirty: false,
+            command: None,
+            z_pending: false,
+            status: None,
+            syntax_ext: None,
+            lsp: None,
+            readonly: false,
+        }
+    }
+
+    fn is_scratch(&self) -> bool {
+        let s = self.path.to_string_lossy();
+        s.starts_with('[') && s.ends_with(']')
     }
 
     /// Build a read-only buffer from in-memory text. `label` is shown in
@@ -208,11 +239,33 @@ impl Buffer {
     }
 
     fn execute_command(&mut self, cmd: &str) -> EditOutcome {
-        match cmd {
-            ":w" => {
-                self.save();
-                EditOutcome::Continue
+        // `:w` and `:w <path>` (save-as).
+        if cmd == ":w" || cmd == ":write" {
+            self.save();
+            return EditOutcome::Continue;
+        }
+        if let Some(rest) = cmd
+            .strip_prefix(":w ")
+            .or_else(|| cmd.strip_prefix(":write "))
+            .or_else(|| cmd.strip_prefix(":saveas "))
+        {
+            let target = rest.trim();
+            if target.is_empty() {
+                self.status = Some((":w needs a path".into(), StatusKind::Error));
+                return EditOutcome::Continue;
             }
+            self.path = PathBuf::from(target);
+            // Recompute syntax extension for the new name so highlighting
+            // updates after `:w foo.rs` on a scratch.
+            self.syntax_ext = self
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_lowercase());
+            self.save();
+            return EditOutcome::Continue;
+        }
+        match cmd {
             ":q" => {
                 if self.dirty {
                     self.status = Some((
@@ -258,6 +311,13 @@ impl Buffer {
             self.status = Some(("read-only buffer".into(), StatusKind::Error));
             return false;
         }
+        if self.is_scratch() {
+            self.status = Some((
+                "scratch buffer — use `:w <path>` to save it under a name".into(),
+                StatusKind::Error,
+            ));
+            return false;
+        }
         let text = String::from(self.editor.lines.clone());
         match fs::write(&self.path, &text) {
             Ok(()) => {
@@ -298,7 +358,16 @@ impl Buffer {
             .syntax_ext
             .as_deref()
             .and_then(|e| SyntaxHighlighter::new("dracula", e).ok());
-        let view = EditorView::new(&mut self.editor).syntax_highlighter(highlighter);
+        // edtui's default theme paints a hard black background; override
+        // with a transparent base style so the terminal palette shows
+        // through. Cursor + selection stay on their default high-contrast
+        // styles for readability.
+        let theme = EditorTheme::default()
+            .base(Style::default())
+            .line_numbers_style(Style::default().fg(Color::DarkGray));
+        let view = EditorView::new(&mut self.editor)
+            .theme(theme)
+            .syntax_highlighter(highlighter);
         frame.render_widget(view, layout[0]);
 
         let mode_label = match self.editor.mode {
