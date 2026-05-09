@@ -61,6 +61,12 @@ pub struct EditorTab {
     explorer_focused: bool,
     /// Persistence handle for `:wsave` / `:wload` (Phase D).
     store: Option<Arc<Store>>,
+    /// Name of the most-recently saved/loaded workspace; used by the
+    /// `<leader> w n/p` cycle to remember position in the sorted list.
+    current_workspace: Option<String>,
+    /// Two-stage chord state: true after `<leader> w`, awaiting `n` or `p`
+    /// (or Esc / any other key cancels).
+    leader_w_pending: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,6 +134,8 @@ impl EditorTab {
             explorer: None,
             explorer_focused: false,
             store: Some(store),
+            current_workspace: None,
+            leader_w_pending: false,
         }
     }
 
@@ -784,6 +792,7 @@ impl EditorTab {
             Ok(bytes) => {
                 if tree.insert(name.as_bytes(), bytes).is_ok() {
                     let _ = tree.flush();
+                    self.current_workspace = Some(name.to_string());
                     self.set_status(
                         format!("saved workspace `{name}` ({} buffers)", data.buffers.len()),
                         StatusKind::Info,
@@ -794,6 +803,43 @@ impl EditorTab {
             }
             Err(e) => self.set_status(format!("serialize: {e}"), StatusKind::Error),
         }
+    }
+
+    /// Cycle through saved workspaces in sorted order. Bound to
+    /// `<leader> w n` (delta = +1) and `<leader> w p` (delta = -1).
+    fn cycle_workspace(&mut self, delta: i32) {
+        let Some(tree) = self.ws_tree() else {
+            self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
+            return;
+        };
+        let mut names: Vec<String> = tree
+            .iter()
+            .keys()
+            .filter_map(|k| k.ok())
+            .map(|k| String::from_utf8_lossy(&k).into_owned())
+            .collect();
+        names.sort();
+        if names.is_empty() {
+            self.set_status("no workspaces saved".into(), StatusKind::Info);
+            return;
+        }
+        let pos = self
+            .current_workspace
+            .as_ref()
+            .and_then(|n| names.iter().position(|x| x == n))
+            .unwrap_or(0);
+        let len = names.len() as i32;
+        let new_pos = (pos as i32 + delta).rem_euclid(len) as usize;
+        let target = names[new_pos].clone();
+        // Refuse if any current buffer is dirty — same guard as :wload.
+        if self.buffers.iter().any(|b| b.dirty) {
+            self.set_status(
+                "buffers are dirty — :w or :bd! before cycling workspaces".into(),
+                StatusKind::Error,
+            );
+            return;
+        }
+        self.workspace_load(&target);
     }
 
     fn workspace_load(&mut self, name: &str) {
@@ -863,6 +909,7 @@ impl EditorTab {
         } else {
             self.explorer = None;
         }
+        self.current_workspace = Some(name.to_string());
         self.set_status(format!("loaded workspace `{name}`"), StatusKind::Info);
     }
 
@@ -899,6 +946,9 @@ impl EditorTab {
         match tree.remove(name.as_bytes()) {
             Ok(Some(_)) => {
                 let _ = tree.flush();
+                if self.current_workspace.as_deref() == Some(name) {
+                    self.current_workspace = None;
+                }
                 self.set_status(format!("deleted workspace `{name}`"), StatusKind::Info);
             }
             Ok(None) => self.set_status(format!("no workspace `{name}`"), StatusKind::Error),
@@ -971,6 +1021,19 @@ impl Tab for EditorTab {
     fn handle_event(&mut self, event: &Event) {
         let Event::Key(key) = event else { return };
         if !key.is_press() {
+            return;
+        }
+
+        // Two-stage workspace cycle chord — `<leader> w` set this; now we
+        // expect `n` or `p` (or anything else cancels).
+        if self.leader_w_pending {
+            self.leader_w_pending = false;
+            match key.code {
+                KeyCode::Char('n') => self.cycle_workspace(1),
+                KeyCode::Char('p') => self.cycle_workspace(-1),
+                KeyCode::Esc => self.set_status("cancelled".into(), StatusKind::Info),
+                _ => self.set_status("workspace cycle cancelled".into(), StatusKind::Info),
+            }
             return;
         }
 
@@ -1204,6 +1267,8 @@ impl Tab for EditorTab {
                     (":wload <name>", "Restore (refuses if any buffer is dirty)"),
                     (":wlist", "List saved workspaces"),
                     (":wdel <name>", "Delete a workspace"),
+                    ("<leader> w n", "Cycle to next workspace (sorted by name)"),
+                    ("<leader> w p", "Cycle to previous workspace"),
                 ],
             },
         ]
@@ -1241,6 +1306,16 @@ impl EditorTab {
     fn handle_leader_key(&mut self, code: KeyCode) -> bool {
         let area = Rect::new(0, 0, 200, 60); // best-effort; resize-aware nav uses last frame's area
         match code {
+            KeyCode::Char('w') => {
+                // Two-stage chord: `<leader> w n` / `<leader> w p` cycle
+                // saved workspaces by name. Esc / anything else cancels.
+                self.leader_w_pending = true;
+                self.set_status(
+                    "workspace: n = next · p = previous · Esc = cancel".into(),
+                    StatusKind::Info,
+                );
+                true
+            }
             KeyCode::Char('h') => {
                 // If we're in the leftmost pane and the explorer is open,
                 // `<leader> h` focuses the explorer. Otherwise normal pane

@@ -334,6 +334,9 @@ tree) so they survive across kludge restarts.
 | `:wload <name>`      | Restore. Refuses if any current buffer is dirty — save (`:w`) or discard (`:bd!`) first. |
 | `:wlist`             | Show all saved workspace names           |
 | `:wdel <name>`       | Delete a workspace                       |
+| `<leader> w n`       | Cycle to next workspace (sorted by name). Starts from current if loaded, else first. |
+| `<leader> w p`       | Cycle to previous workspace              |
+| `<leader> w` then `Esc` | Cancel the chord                      |
 
 To open a file: press `E` (capital) on it in the Files tab, or `:e <path>`
 from any buffer, or use the explorer sidebar. Files-tab `l`/Enter still
