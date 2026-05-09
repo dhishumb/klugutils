@@ -156,6 +156,23 @@ showing the most useful keys for the current context (browse vs editor vs
 chat-focused). The full reference lives in the `?` overlay; press any key
 to dismiss. Tabs feed both via `Tab::hints()` and `Tab::help_sections()`.
 
+### Chat — `@`-picker for ad-hoc context
+
+While the chat input is empty, `@` opens a one-shot picker for queueing
+context onto the next turn. The next keystroke is the action:
+
+| Chord  | Action                                            |
+| ------ | ------------------------------------------------- |
+| `@p`   | Attach a system / process snapshot (top 10 by CPU + load avg) |
+| `@x`   | Clear all queued attachments                      |
+| `@@`   | Toggle **sticky mode** — queued attachments survive across turns until `@x`/`!detach` |
+| `@?`   | Show picker help in the transcript                |
+| `Esc`  | Cancel picker                                     |
+
+The status line above the input shows the queue count and a 📌 marker
+when sticky mode is on. Auto-attach of the active tab's `chat_context`
+is unaffected (still controlled by `[chat] attach_active_tab`).
+
 ### System / process popup (`~`)
 
 A modal overlay available from any tab. CPU% and used-memory% sparklines

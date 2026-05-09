@@ -100,7 +100,7 @@ impl App {
             tabs,
             active: 0,
             editor_idx,
-            chat: ChatPane::new(GOAL, config, config_warning, rt, store),
+            chat: ChatPane::new(GOAL, config, config_warning, rt, store, sysmon.clone()),
             chat_focused: false,
             chat_state: ChatState::Normal,
             terminal: None,

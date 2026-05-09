@@ -69,6 +69,14 @@ pub struct ChatPane {
     auto_follow: bool,
     last_viewport_height: u16,
     last_max_offset: usize,
+
+    /// `@`-picker UX. While open, the next keystroke is a picker action.
+    at_picker_open: bool,
+    /// When true, queued attachments are cloned (not drained) on send so
+    /// they ride along with every subsequent turn until cleared via `@x`.
+    sticky_attachments: bool,
+    /// Process / system snapshot source for `@p`.
+    sysmon: Arc<crate::sysmon::SysMonitor>,
 }
 
 struct InFlightTurn {
@@ -246,6 +254,7 @@ impl ChatPane {
         config_warning: Option<String>,
         rt: Handle,
         store: Arc<Store>,
+        sysmon: Arc<crate::sysmon::SysMonitor>,
     ) -> Self {
         let transcripts_tree = store
             .tree(TREE_TRANSCRIPTS)
@@ -308,6 +317,9 @@ impl ChatPane {
             auto_follow: true,
             last_viewport_height: 0,
             last_max_offset: 0,
+            at_picker_open: false,
+            sticky_attachments: false,
+            sysmon,
         };
         chat.refresh_embeddings();
         chat
@@ -392,12 +404,19 @@ impl ChatPane {
             }
         }
         if !self.pending_attachments.is_empty() {
+            let sticky = if self.sticky_attachments { " · 📌 sticky" } else { "" };
             lines.push(Line::from(Span::styled(
                 format!(
-                    "[{} attachment(s) queued — !detach to clear]",
+                    "[{} attachment(s) queued{sticky} — @x or !detach to clear]",
                     self.pending_attachments.len()
                 ),
                 Style::default().fg(Color::LightYellow).italic(),
+            )));
+        }
+        if self.at_picker_open {
+            lines.push(Line::from(Span::styled(
+                "@-picker · p=process · @=sticky toggle · x=clear · ?=help · Esc=cancel",
+                Style::default().fg(Color::LightCyan).bold(),
             )));
         }
         let viewport_w = layout[0].width;
@@ -536,6 +555,22 @@ impl ChatPane {
             }
             KeyCode::End => {
                 self.auto_follow = true;
+                return;
+            }
+            KeyCode::Esc if self.at_picker_open => {
+                self.at_picker_open = false;
+                return;
+            }
+            KeyCode::Char(c) if self.at_picker_open => {
+                self.handle_picker_key(c);
+                self.at_picker_open = false;
+                return;
+            }
+            // `@` opens the picker only when input is empty so the user
+            // can still type literal `@` mid-message. Empty-input is the
+            // natural moment to "add context".
+            KeyCode::Char('@') if self.input.is_empty() => {
+                self.at_picker_open = true;
                 return;
             }
             KeyCode::Char(c) => self.input.push(c),
@@ -927,7 +962,13 @@ impl ChatPane {
         };
         let _ = turn_id;
 
-        let attachments = std::mem::take(&mut self.pending_attachments);
+        // Sticky mode keeps queued attachments across turns; otherwise we
+        // drain them so each prompt only carries what was just queued.
+        let attachments = if self.sticky_attachments {
+            self.pending_attachments.clone()
+        } else {
+            std::mem::take(&mut self.pending_attachments)
+        };
         let mut errors: Vec<String> = Vec::new();
         for name in &targets {
             let timeout_ms = self
@@ -2898,6 +2939,11 @@ impl ChatPane {
             "!broadcast           toggle one-shot fan-out for the next prompt",
             "!attach <path>       queue a file attachment for the next turn",
             "!detach              clear queued attachments",
+            "@                    open the @-picker (chat input must be empty)",
+            "  @p                 ┗━ attach a system / process snapshot",
+            "  @x                 ┗━ clear queued attachments",
+            "  @@                 ┗━ toggle sticky mode (attachments survive across turns)",
+            "  @?                 ┗━ show picker help",
             "!ctx                 dump the active tab's ChatContext",
             "!reload              re-read ~/.kludge/config.toml",
             "!reset [all]         tear down current (or every) session",
@@ -3011,6 +3057,50 @@ impl ChatPane {
         self.pending_attachments.clear();
         self.transcript
             .push(Entry::System(format!("cleared {n} attachment(s)")));
+    }
+
+    /// One keystroke after `@` opened the picker. Each branch stays
+    /// silent unless something happened (queues an attachment, toggles a
+    /// mode, or shows help in the transcript).
+    fn handle_picker_key(&mut self, c: char) {
+        match c {
+            '@' => {
+                self.sticky_attachments = !self.sticky_attachments;
+                let on = self.sticky_attachments;
+                self.transcript.push(Entry::System(
+                    if on {
+                        "sticky attachments: ON (cleared with @x)".into()
+                    } else {
+                        "sticky attachments: off".into()
+                    },
+                ));
+            }
+            'p' => {
+                let snap = self.sysmon.snapshot();
+                let body = render_process_snapshot(&snap);
+                let label = format!(
+                    "process snapshot · {} procs · CPU {:.1}% · Mem {:.1}%",
+                    snap.processes.len().min(10),
+                    snap.cpu_total,
+                    snap.mem_pct
+                );
+                self.pending_attachments.push(Attachment::Text {
+                    label: label.clone(),
+                    body,
+                });
+                self.transcript.push(Entry::System(format!("attached: {label}")));
+            }
+            'x' => self.cmd_detach(),
+            '?' => {
+                self.transcript.push(Entry::System(
+                    "@-picker — p: process snapshot · @: toggle sticky · x: clear queued · ?: this help · Esc: cancel".into(),
+                ));
+            }
+            other => {
+                self.transcript
+                    .push(Entry::Error(format!("@-picker: unknown action `{other}`")));
+            }
+        }
     }
 
     fn dump_context(&mut self, ctx: Option<ChatContext>) {
@@ -3413,6 +3503,40 @@ fn now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Plaintext snapshot of the process list used by the `@p` picker action.
+/// Top 10 by CPU, plus a header summarizing total CPU/Mem and load avg.
+fn render_process_snapshot(snap: &crate::sysmon::Snapshot) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "CPU total: {:.1}%\nMem: {:.1}% used\nLoad avg: {:.2} / {:.2} / {:.2}\n\nTop processes (CPU%):\n",
+        snap.cpu_total, snap.mem_pct, snap.load_1, snap.load_5, snap.load_15,
+    ));
+    for p in snap.processes.iter().take(10) {
+        out.push_str(&format!(
+            "  {:>6}  {:>5.1}%  {:>10}  {}\n",
+            p.pid,
+            p.cpu,
+            fmt_kib(p.mem_bytes),
+            clip(&p.name, 40)
+        ));
+    }
+    out
+}
+
+fn fmt_kib(b: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let f = b as f64;
+    if f >= GB {
+        format!("{:.1} GB", f / GB)
+    } else if f >= MB {
+        format!("{:.0} MB", f / MB)
+    } else {
+        format!("{:.0} KB", f / KB)
+    }
 }
 
 fn parse_path_with_range(input: &str) -> (PathBuf, Option<(usize, usize)>) {
