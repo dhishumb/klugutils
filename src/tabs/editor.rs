@@ -48,6 +48,10 @@ pub struct EditorTab {
     pending_action: Option<TabAction>,
     lsp: Arc<LspManager>,
     status: Option<(String, StatusKind)>,
+    /// Tab-level ex-command line. Used when there's no buffer to host the
+    /// `:` prompt itself (empty state) so the user can `:e <path>` to open
+    /// the first file.
+    command: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +115,7 @@ impl EditorTab {
             pending_action: None,
             lsp,
             status: None,
+            command: None,
         }
     }
 
@@ -223,13 +228,35 @@ impl EditorTab {
 
     /// Close the active pane. Drops the buffer if no other leaf still
     /// references it. If the last pane closes, the layout becomes empty.
-    fn close_active_pane(&mut self) {
-        let Some(mut tree) = self.layout.take() else { return };
+    /// `force` discards a dirty buffer; without it, dirty buffers refuse
+    /// the close with a status message.
+    fn close_active_pane(&mut self, force: bool) {
+        let Some(tree_ref) = self.layout.as_ref() else { return };
         let active = self.active_leaf;
+        let Some(active_buf_idx) = find_leaf(tree_ref, active).map(|l| l.buf) else {
+            return;
+        };
 
-        // Closed buffer index, for later GC.
-        let closed_buf = find_leaf(&tree, active).map(|l| l.buf);
+        // Determine if this close would actually drop the buffer (last
+        // reference). Only then does the dirty check apply.
+        let other_refs = iter_leaves(tree_ref)
+            .filter(|l| l.id != active && l.buf == active_buf_idx)
+            .count();
+        let would_drop = other_refs == 0;
 
+        if would_drop && !force && self.buffers[active_buf_idx].dirty {
+            self.set_status(
+                format!(
+                    "buffer {} (`{}`) has unsaved changes — `:bd!` to discard",
+                    active_buf_idx,
+                    self.buffers[active_buf_idx].path.display()
+                ),
+                StatusKind::Error,
+            );
+            return;
+        }
+
+        let mut tree = self.layout.take().unwrap();
         match remove_leaf(&mut tree, active) {
             RemoveResult::Replaced(new_active) => {
                 self.layout = Some(tree);
@@ -243,9 +270,7 @@ impl EditorTab {
                 self.layout = Some(tree);
             }
         }
-        if let Some(buf_idx) = closed_buf {
-            self.gc_buffer(buf_idx);
-        }
+        self.gc_buffer(active_buf_idx);
     }
 
     /// Drop a buffer if no leaf in the current layout still points at it.
@@ -296,6 +321,86 @@ impl EditorTab {
         {
             leaf.buf = idx;
         }
+    }
+
+    /// Close a contiguous range of buffers relative to the active one.
+    /// `force` discards dirty buffers; without it, any dirty buffer in the
+    /// range aborts the operation. After removal, panes that pointed to a
+    /// closed buffer are repointed to the (now post-shift) active buffer.
+    fn close_buffer_range(&mut self, range: BufferRange, force: bool) {
+        let Some(active) = self.active_buf_idx() else {
+            self.set_status("no active buffer".into(), StatusKind::Error);
+            return;
+        };
+        let mut keep: Vec<bool> = vec![true; self.buffers.len()];
+        match range {
+            BufferRange::Left => {
+                for i in 0..active {
+                    keep[i] = false;
+                }
+            }
+            BufferRange::Right => {
+                for i in (active + 1)..self.buffers.len() {
+                    keep[i] = false;
+                }
+            }
+            BufferRange::OthersOnly => {
+                for i in 0..self.buffers.len() {
+                    if i != active {
+                        keep[i] = false;
+                    }
+                }
+            }
+        }
+        if !force {
+            for (i, k) in keep.iter().enumerate() {
+                if !k && self.buffers[i].dirty {
+                    self.set_status(
+                        format!(
+                            "buffer {i} (`{}`) is dirty — append `!` to discard",
+                            self.buffers[i].path.display()
+                        ),
+                        StatusKind::Error,
+                    );
+                    return;
+                }
+            }
+        }
+        // Build remap: old_index → new_index.
+        let mut new_idx = vec![0usize; self.buffers.len()];
+        let mut next = 0;
+        for (i, k) in keep.iter().enumerate() {
+            if *k {
+                new_idx[i] = next;
+                next += 1;
+            }
+        }
+        let active_new = new_idx[active];
+
+        // Drop the buffers we don't keep.
+        let bufs = std::mem::take(&mut self.buffers);
+        self.buffers = bufs
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| keep[*i])
+            .map(|(_, b)| b)
+            .collect();
+
+        // Re-point every leaf. Closed-buffer leaves adopt the active buffer.
+        if let Some(t) = self.layout.as_mut() {
+            for_each_leaf_mut(t, &mut |l| {
+                if keep.get(l.buf).copied().unwrap_or(false) {
+                    l.buf = new_idx[l.buf];
+                } else {
+                    l.buf = active_new;
+                }
+            });
+        }
+        let removed = keep.iter().filter(|k| !**k).count();
+        self.set_status(
+            format!("closed {removed} buffer(s)"),
+            StatusKind::Info,
+        );
     }
 
     /// `:only` — keep only the active pane.
@@ -482,7 +587,35 @@ impl EditorTab {
             return;
         }
         if cmd == ":bd" || cmd == ":bdelete" || cmd == ":close" {
-            self.close_active_pane();
+            self.close_active_pane(false);
+            return;
+        }
+        if cmd == ":bd!" || cmd == ":bdelete!" || cmd == ":close!" {
+            self.close_active_pane(true);
+            return;
+        }
+        if cmd == ":bdl" || cmd == ":bdleft" {
+            self.close_buffer_range(BufferRange::Left, false);
+            return;
+        }
+        if cmd == ":bdl!" || cmd == ":bdleft!" {
+            self.close_buffer_range(BufferRange::Left, true);
+            return;
+        }
+        if cmd == ":bdr" || cmd == ":bdright" {
+            self.close_buffer_range(BufferRange::Right, false);
+            return;
+        }
+        if cmd == ":bdr!" || cmd == ":bdright!" {
+            self.close_buffer_range(BufferRange::Right, true);
+            return;
+        }
+        if cmd == ":bdo" || cmd == ":bdonly" {
+            self.close_buffer_range(BufferRange::OthersOnly, false);
+            return;
+        }
+        if cmd == ":bdo!" || cmd == ":bdonly!" {
+            self.close_buffer_range(BufferRange::OthersOnly, true);
             return;
         }
         if cmd == ":only" || cmd == ":on" {
@@ -521,6 +654,13 @@ enum GeomDir {
     Down,
 }
 
+#[derive(Clone, Copy)]
+enum BufferRange {
+    Left,
+    Right,
+    OthersOnly,
+}
+
 impl Tab for EditorTab {
     fn name(&self) -> &str {
         "Editor"
@@ -528,7 +668,9 @@ impl Tab for EditorTab {
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
         if self.layout.is_none() {
-            self.render_empty(frame, area);
+            let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(area);
+            self.render_empty(frame, v[0]);
+            self.render_status(frame, v[1]);
             return;
         }
 
@@ -540,12 +682,42 @@ impl Tab for EditorTab {
     }
 
     fn captures_input(&self) -> bool {
-        self.layout.is_some()
+        // Empty state captures input only while the user is typing a
+        // tab-level `:` command — otherwise global keys (q, 1..9, Tab) work
+        // normally so the user can leave a stuck-empty tab.
+        self.layout.is_some() || self.command.is_some()
     }
 
     fn handle_event(&mut self, event: &Event) {
         let Event::Key(key) = event else { return };
         if !key.is_press() {
+            return;
+        }
+
+        // Tab-level command mode (used in the empty state). When a buffer
+        // is open the buffer owns the `:` prompt; this only fires when
+        // there's no buffer to receive the colon.
+        if let Some(cmd) = self.command.as_mut() {
+            match key.code {
+                KeyCode::Esc => self.command = None,
+                KeyCode::Backspace => {
+                    cmd.pop();
+                    if cmd.is_empty() {
+                        self.command = None;
+                    }
+                }
+                KeyCode::Enter => {
+                    let raw = self.command.take().unwrap_or_default();
+                    self.handle_command(&raw);
+                }
+                KeyCode::Char(c) => cmd.push(c),
+                _ => {}
+            }
+            return;
+        }
+        if self.layout.is_none() && matches!(key.code, KeyCode::Char(':')) {
+            self.command = Some(":".into());
+            self.status = None;
             return;
         }
 
@@ -610,9 +782,9 @@ impl Tab for EditorTab {
         let Some(buf) = self.active_buffer_mut() else { return };
         match buf.handle_event(event) {
             EditOutcome::Continue => {}
-            EditOutcome::Quit => self.close_active_pane(),
+            EditOutcome::Quit => self.close_active_pane(false),
             EditOutcome::QuitAndRun(action) => {
-                self.close_active_pane();
+                self.close_active_pane(false);
                 self.pending_action = Some(action);
             }
             EditOutcome::Command(cmd) => self.handle_command(&cmd),
@@ -629,7 +801,11 @@ impl Tab for EditorTab {
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         if self.layout.is_none() {
-            return vec![("E (Files)", "promote to editor"), (":e <path>", "open file")];
+            return vec![
+                ("E (Files)", "promote to editor"),
+                (":", "command line"),
+                (":e <path>", "open file"),
+            ];
         }
         let mut h = vec![
             ("<ldr>hjkl", "focus pane"),
@@ -655,7 +831,11 @@ impl Tab for EditorTab {
                     (":e <path>", "Open file (or focus if already open)"),
                     (":bn / :bp", "Next / previous buffer in active pane"),
                     (":b <n>", "Switch active pane to buffer N (or partial path match)"),
-                    (":bd / :close", "Close active pane (drops buffer if last reference)"),
+                    (":bd / :close", "Close active pane (refuses if last ref + dirty)"),
+                    (":bd! / :close!", "Force close, discarding unsaved changes"),
+                    (":bdl / :bdr", "Close all buffers to the left / right"),
+                    (":bdo", "Close all buffers except the active one"),
+                    ("<cmd>!", "Append `!` to discard dirty buffers in any of the above"),
                 ],
             },
             HelpSection {
@@ -783,7 +963,18 @@ impl EditorTab {
     fn render_buffer_bar(&self, frame: &mut Frame, area: Rect) {
         let active = self.active_buf_idx();
         let mut spans: Vec<Span<'static>> = Vec::new();
+        let sep = || {
+            Span::styled(
+                "│",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::DIM),
+            )
+        };
         for (i, b) in self.buffers.iter().enumerate() {
+            if i > 0 {
+                spans.push(sep());
+            }
             let name = b
                 .path
                 .file_name()
@@ -796,13 +987,15 @@ impl EditorTab {
                     .fg(Color::Black)
                     .bg(Color::LightMagenta)
                     .add_modifier(Modifier::BOLD)
+            } else if b.dirty {
+                Style::default().fg(Color::LightYellow)
             } else {
                 Style::default().fg(Color::Gray)
             };
             spans.push(Span::styled(label, style));
-            spans.push(Span::raw(" "));
         }
         if self.maximized {
+            spans.push(Span::raw("  "));
             spans.push(Span::styled(
                 " MAX ",
                 Style::default()
@@ -880,7 +1073,12 @@ impl EditorTab {
     }
 
     fn render_status(&self, frame: &mut Frame, area: Rect) {
-        let line = if let Some((msg, kind)) = &self.status {
+        let line = if let Some(cmd) = &self.command {
+            Line::from(vec![Span::styled(
+                cmd.clone(),
+                Style::default().fg(Color::White).bold(),
+            )])
+        } else if let Some((msg, kind)) = &self.status {
             let color = match kind {
                 StatusKind::Info => Color::LightGreen,
                 StatusKind::Error => Color::LightRed,
@@ -890,6 +1088,11 @@ impl EditorTab {
             Line::from(Span::styled(
                 " leader pending… h/j/k/l focus · z max",
                 Style::default().fg(Color::LightCyan),
+            ))
+        } else if self.layout.is_none() {
+            Line::from(Span::styled(
+                " press `:` to open the command line — try `:e Cargo.toml`",
+                Style::default().fg(Color::DarkGray),
             ))
         } else {
             Line::raw("")

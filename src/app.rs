@@ -543,8 +543,30 @@ fn suspend_and_run(
 
     let _ = Command::new(program).args(args).current_dir(cwd).status();
 
-    enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen)?;
+    // Re-enter alt screen + raw mode. If either fails, the controlling tty
+    // is gone (e.g. the user closed the terminal pane while the child shell
+    // was still running). Bail out instead of letting the main loop spin in
+    // a half-broken state, which would keep the sled lock held and prevent
+    // the next `cargo run` from starting.
+    if let Err(e) = enable_raw_mode() {
+        eprintln!(
+            "kludge: tty raw-mode unavailable after `!` ({e}); shell must \
+             have detached. Exiting cleanly so the sled lock is released."
+        );
+        return Err(std::io::Error::other(format!(
+            "tty lost after suspend: {e}"
+        )));
+    }
+    if let Err(e) = execute!(stdout(), EnterAlternateScreen) {
+        let _ = disable_raw_mode();
+        eprintln!(
+            "kludge: alt-screen unavailable after `!` ({e}); shell must \
+             have detached. Exiting cleanly so the sled lock is released."
+        );
+        return Err(std::io::Error::other(format!(
+            "tty lost after suspend: {e}"
+        )));
+    }
     terminal.clear()?;
     Ok(())
 }

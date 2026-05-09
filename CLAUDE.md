@@ -251,7 +251,11 @@ name, and a `●` dirty marker. The active pane's buffer is highlighted.
 | `:e <path>`               | Open a file (or focus if already open)  |
 | `:bn` / `:bp`             | Next / previous buffer in active pane   |
 | `:b <n>` / `:b <name>`    | Switch active pane to buffer N (or partial path) |
-| `:bd` / `:close`          | Close active pane (drops buffer if last reference) |
+| `:bd` / `:close`          | Close active pane (refuses if last ref + dirty) |
+| `:bd!` / `:close!`        | Force close, discarding unsaved changes |
+| `:bdl` / `:bdr`           | Close all buffers to the left / right of active |
+| `:bdo`                    | Close all buffers except the active one |
+| Append `!`                | Force form for any of the above (`bdl!`, `bdr!`, `bdo!`) |
 
 #### Splits (recursive)
 
