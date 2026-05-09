@@ -44,6 +44,12 @@ pub enum GitOp {
     Refresh,
     LoadDiff { path: String, staged: bool },
     LoadShow { sha: String },
+    Stage(String),
+    Unstage(String),
+    Discard(String),
+    Checkout(String),
+    Push,
+    Pull,
 }
 
 #[derive(Debug)]
@@ -57,6 +63,9 @@ pub enum GitOutcome {
         label: String,
         body: String,
     },
+    /// Generic success message from a write op (stage/commit/push/etc).
+    /// The Git tab follows up with a Refresh.
+    Done(String),
     Error(String),
 }
 
@@ -263,4 +272,96 @@ pub async fn show(repo: PathBuf, sha: String) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Generic helper: run `git <args...>` in `repo` and return stdout on
+/// success, formatted error on failure. Used by the v1 write ops.
+async fn run_git(repo: &PathBuf, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub async fn stage(repo: PathBuf, path: String) -> Result<String, String> {
+    run_git(&repo, &["add", "--", &path]).await?;
+    Ok(format!("staged {path}"))
+}
+
+pub async fn unstage(repo: PathBuf, path: String) -> Result<String, String> {
+    // `git restore --staged` works on >=2.23; fall back to `reset HEAD` for
+    // older installs.
+    if run_git(&repo, &["restore", "--staged", "--", &path]).await.is_err() {
+        run_git(&repo, &["reset", "HEAD", "--", &path]).await?;
+    }
+    Ok(format!("unstaged {path}"))
+}
+
+pub async fn discard(repo: PathBuf, path: String) -> Result<String, String> {
+    // For tracked files: restore from index/HEAD.
+    // For untracked files: rm them.
+    let abs = repo.join(&path);
+    if abs.exists() {
+        // Try restore first (works for tracked changes). If git says the
+        // path isn't tracked, fall back to plain remove.
+        if run_git(&repo, &["restore", "--", &path]).await.is_err() {
+            // Untracked — remove the file outright.
+            std::fs::remove_file(&abs).map_err(|e| format!("rm {}: {e}", path))?;
+        }
+    }
+    Ok(format!("discarded {path}"))
+}
+
+pub async fn checkout(repo: PathBuf, branch: String) -> Result<String, String> {
+    run_git(&repo, &["checkout", &branch]).await?;
+    Ok(format!("checked out {branch}"))
+}
+
+pub async fn push(repo: PathBuf) -> Result<String, String> {
+    let out = run_git(&repo, &["push"]).await?;
+    let line = out.lines().last().unwrap_or("pushed");
+    Ok(format!("push: {line}"))
+}
+
+pub async fn pull(repo: PathBuf) -> Result<String, String> {
+    let out = run_git(&repo, &["pull", "--ff-only"]).await?;
+    let line = out.lines().last().unwrap_or("pulled");
+    Ok(format!("pull: {line}"))
+}
+
+/// Synchronous commit (used from `after_resume` once the user has saved
+/// the COMMIT_EDITMSG file via $EDITOR). Returns the formatted result.
+pub fn commit_with_message(repo: &PathBuf, msg_path: &PathBuf) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .args(["commit", "-F"])
+        .arg(msg_path)
+        .current_dir(repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("spawn git commit: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git commit failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .find(|l| l.contains("master") || l.contains("main") || l.contains("] "))
+        .unwrap_or_else(|| stdout.lines().next().unwrap_or("committed"));
+    Ok(format!("commit: {}", line.trim()))
 }

@@ -58,6 +58,22 @@ pub struct GitTab {
     rx: mpsc::Receiver<GitOutcome>,
     in_flight: usize,
     last_status_msg: Option<String>,
+
+    /// Pending y/N confirmation (e.g. discard, checkout-with-dirty-tree).
+    pending_confirm: Option<PendingConfirm>,
+    /// Path to a written COMMIT_EDITMSG that we'll consume in `after_resume`
+    /// once $EDITOR exits. Set by the `c` keybind; cleared after the commit
+    /// is run (or aborted).
+    pending_commit: Option<PathBuf>,
+    /// One-shot pending TabAction (used by the commit flow's $EDITOR
+    /// suspend) so the app shell can pick it up.
+    pending_action: Option<super::TabAction>,
+}
+
+#[derive(Clone)]
+enum PendingConfirm {
+    Discard(String),
+    Checkout(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,6 +113,9 @@ impl GitTab {
             rx,
             in_flight: 0,
             last_status_msg: None,
+            pending_confirm: None,
+            pending_commit: None,
+            pending_action: None,
         };
         if tab.repo_idx.is_some() {
             tab.dispatch(GitOp::Refresh);
@@ -127,6 +146,12 @@ impl GitTab {
                         }
                         GitOutcome::Error(msg) => {
                             self.last_status_msg = Some(msg);
+                        }
+                        GitOutcome::Done(msg) => {
+                            self.last_status_msg = Some(msg);
+                            // Any successful write op should refresh the
+                            // panes so the user sees the new state.
+                            self.dispatch(GitOp::Refresh);
                         }
                     }
                 }
@@ -202,6 +227,55 @@ impl GitTab {
                     let _ = tx.send(GitOutcome::Diff { label, body });
                 });
             }
+            GitOp::Stage(path) => {
+                let path_clone = path.clone();
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::stage(repo.path.clone(), path_clone).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::Unstage(path) => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::unstage(repo.path.clone(), path).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::Discard(path) => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::discard(repo.path.clone(), path).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::Checkout(branch) => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::checkout(repo.path.clone(), branch).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::Push => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::push(repo.path.clone()).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::Pull => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::pull(repo.path.clone()).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
         }
     }
 
@@ -245,6 +319,126 @@ impl GitTab {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn stage_at_cursor(&mut self) {
+        if !matches!(self.focus, Pane::Status) {
+            self.last_status_msg = Some("`s` only works in Status pane (press S)".into());
+            return;
+        }
+        if let Some(f) = self.status.get(self.status_cursor).cloned() {
+            self.dispatch(GitOp::Stage(f.path));
+        }
+    }
+
+    fn unstage_at_cursor(&mut self) {
+        if !matches!(self.focus, Pane::Status) {
+            self.last_status_msg = Some("`u` only works in Status pane (press S)".into());
+            return;
+        }
+        if let Some(f) = self.status.get(self.status_cursor).cloned() {
+            self.dispatch(GitOp::Unstage(f.path));
+        }
+    }
+
+    fn discard_at_cursor(&mut self) {
+        if !matches!(self.focus, Pane::Status) {
+            self.last_status_msg = Some("`d` only works in Status pane (press S)".into());
+            return;
+        }
+        if let Some(f) = self.status.get(self.status_cursor).cloned() {
+            self.pending_confirm = Some(PendingConfirm::Discard(f.path));
+        }
+    }
+
+    fn checkout_at_cursor(&mut self) {
+        let Some(b) = self.branches.get(self.branch_cursor).cloned() else { return };
+        if b.current {
+            self.last_status_msg = Some(format!("already on {}", b.name));
+            return;
+        }
+        if !self.status.is_empty() {
+            self.pending_confirm = Some(PendingConfirm::Checkout(b.name));
+        } else {
+            self.dispatch(GitOp::Checkout(b.name));
+        }
+    }
+
+    fn start_commit(&mut self) {
+        let Some(repo) = self.current_repo().cloned() else { return };
+        let dotgit = repo.path.join(".git");
+        if !dotgit.exists() {
+            self.last_status_msg = Some(format!(".git not found under {}", repo.path.display()));
+            return;
+        }
+        let msg_path = dotgit.join("COMMIT_EDITMSG");
+        let template = self.commit_template();
+        if let Err(e) = std::fs::write(&msg_path, template) {
+            self.last_status_msg = Some(format!("write COMMIT_EDITMSG: {e}"));
+            return;
+        }
+        let (program, mut args) = crate::editor::editor_command();
+        args.push(msg_path.display().to_string());
+        self.pending_commit = Some(msg_path);
+        self.pending_action = Some(super::TabAction::SuspendAndRun {
+            program,
+            args,
+            cwd: repo.path.clone(),
+        });
+    }
+
+    fn commit_template(&self) -> String {
+        let branch = self
+            .branches
+            .iter()
+            .find(|b| b.current)
+            .map(|b| b.name.as_str())
+            .unwrap_or("(detached)");
+        let mut out = String::new();
+        out.push_str("\n");
+        out.push_str("# Please enter the commit message for your changes.\n");
+        out.push_str("# Lines starting with '#' are ignored, and an empty\n");
+        out.push_str("# message aborts the commit.\n");
+        out.push_str("#\n");
+        out.push_str(&format!("# On branch {branch}\n"));
+        if !self.status.is_empty() {
+            out.push_str("# Status:\n");
+            for f in &self.status {
+                let glyph = match f.kind {
+                    crate::git::StatusKind::Modified => "modified ",
+                    crate::git::StatusKind::Added => "added    ",
+                    crate::git::StatusKind::Deleted => "deleted  ",
+                    crate::git::StatusKind::Renamed => "renamed  ",
+                    crate::git::StatusKind::Untracked => "untracked",
+                    crate::git::StatusKind::Ignored => "ignored  ",
+                    crate::git::StatusKind::Conflict => "conflict ",
+                    crate::git::StatusKind::Other => "         ",
+                };
+                out.push_str(&format!("#   {} {}\n", glyph, f.path));
+            }
+        }
+        out
+    }
+
+    fn finalize_commit(&mut self, msg_path: PathBuf) {
+        let Some(repo) = self.current_repo().cloned() else { return };
+        let raw = std::fs::read_to_string(&msg_path).unwrap_or_default();
+        let body: String = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if body.trim().is_empty() {
+            self.last_status_msg = Some("commit aborted (empty message)".into());
+            return;
+        }
+        match crate::git::cmd::commit_with_message(&repo.path, &msg_path) {
+            Ok(msg) => {
+                self.last_status_msg = Some(msg);
+                self.dispatch(GitOp::Refresh);
+            }
+            Err(e) => self.last_status_msg = Some(e),
         }
     }
 
@@ -318,12 +512,40 @@ impl Tab for GitTab {
     }
 
     fn captures_input(&self) -> bool {
-        self.dropdown_open
+        self.dropdown_open || self.pending_confirm.is_some()
+    }
+
+    fn take_pending_action(&mut self) -> Option<super::TabAction> {
+        self.pending_action.take()
+    }
+
+    fn after_resume(&mut self) {
+        // The commit flow suspends to $EDITOR; on return, finalize.
+        if let Some(msg_path) = self.pending_commit.take() {
+            self.finalize_commit(msg_path);
+        }
     }
 
     fn handle_event(&mut self, event: &Event) {
         let Event::Key(key) = event else { return };
         if !key.is_press() {
+            return;
+        }
+
+        if let Some(confirm) = self.pending_confirm.clone() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.pending_confirm = None;
+                    match confirm {
+                        PendingConfirm::Discard(p) => self.dispatch(GitOp::Discard(p)),
+                        PendingConfirm::Checkout(b) => self.dispatch(GitOp::Checkout(b)),
+                    }
+                }
+                _ => {
+                    self.pending_confirm = None;
+                    self.last_status_msg = Some("cancelled".into());
+                }
+            }
             return;
         }
 
@@ -383,7 +605,22 @@ impl Tab for GitTab {
             KeyCode::Char('D') => self.focus = Pane::Diff,
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Enter => self.focused_diff_request(),
+            KeyCode::Char('s') => self.stage_at_cursor(),
+            KeyCode::Char('u') => self.unstage_at_cursor(),
+            KeyCode::Char('d') => self.discard_at_cursor(),
+            KeyCode::Char('c') => self.start_commit(),
+            KeyCode::Char('P') => {
+                self.dispatch(GitOp::Push);
+                self.last_status_msg = Some("pushing…".into());
+            }
+            KeyCode::Char('p') => {
+                self.dispatch(GitOp::Pull);
+                self.last_status_msg = Some("pulling…".into());
+            }
+            KeyCode::Enter => match self.focus {
+                Pane::Branches => self.checkout_at_cursor(),
+                _ => self.focused_diff_request(),
+            },
             _ => {}
         }
     }
@@ -396,37 +633,79 @@ impl Tab for GitTab {
                 ("Esc", "cancel"),
             ];
         }
+        if self.pending_confirm.is_some() {
+            return vec![("y", "confirm"), ("n/Esc", "cancel")];
+        }
         if self.error.is_some() {
             return vec![("r", "rescan after editing config")];
         }
-        vec![
-            ("r", "repo"),
-            ("R", "refresh"),
-            ("B/S/L/D", "focus pane"),
-            ("j/k", "cursor"),
-            ("Enter", "view diff"),
-        ]
+        match self.focus {
+            Pane::Status => vec![
+                ("s/u/d", "stage/unstage/discard"),
+                ("c", "commit"),
+                ("Enter", "diff"),
+                ("P/p", "push/pull"),
+                ("r/R", "repo/refresh"),
+                ("B/S/L/D", "focus"),
+            ],
+            Pane::Branches => vec![
+                ("Enter", "checkout"),
+                ("c", "commit"),
+                ("P/p", "push/pull"),
+                ("r/R", "repo/refresh"),
+                ("B/S/L/D", "focus"),
+            ],
+            Pane::Log => vec![
+                ("Enter", "git show"),
+                ("c", "commit"),
+                ("P/p", "push/pull"),
+                ("r/R", "repo/refresh"),
+                ("B/S/L/D", "focus"),
+            ],
+            Pane::Diff => vec![
+                ("vim motions", "scroll"),
+                ("S", "back to status"),
+                ("r/R", "repo/refresh"),
+            ],
+        }
     }
 
     fn help_sections(&self) -> Vec<HelpSection> {
         vec![
             HelpSection {
-                title: "Git tab — v0 (read-only)",
+                title: "Git tab — navigation",
                 bindings: vec![
                     ("r", "Open the repo dropdown (j/k/Enter/Esc inside)"),
                     ("R", "Refresh status / branches / log for the active repo"),
                     ("B / S / L / D", "Focus Branches, Status, Log, Diff"),
                     ("j / k", "Move cursor in the focused pane"),
-                    ("Enter", "Show diff (Status) or git show (Log) in the Diff pane"),
+                    ("Enter (Status)", "Show diff in the Diff pane"),
+                    ("Enter (Log)", "Run `git show` for the selected commit"),
                 ],
             },
             HelpSection {
-                title: "Git tab — out of v0 scope",
+                title: "Git tab — staging & commit",
                 bindings: vec![
-                    ("stage / unstage", "v1"),
-                    ("commit / push / pull", "v1"),
-                    ("checkout", "v1"),
-                    ("PRs / issues via gh", "v1+"),
+                    ("s", "Stage the file at the cursor (Status pane)"),
+                    ("u", "Unstage"),
+                    ("d", "Discard (y/N confirm)"),
+                    ("c", "Commit — opens $EDITOR on .git/COMMIT_EDITMSG; on save, runs `git commit -F`"),
+                ],
+            },
+            HelpSection {
+                title: "Git tab — branches & remote",
+                bindings: vec![
+                    ("Enter (Branches)", "Check out the selected branch (y/N confirm if working tree is dirty)"),
+                    ("P", "Push (`git push`)"),
+                    ("p", "Pull (`git pull --ff-only`)"),
+                ],
+            },
+            HelpSection {
+                title: "Git tab — out of v1 scope",
+                bindings: vec![
+                    ("stage hunks", "v2"),
+                    ("interactive rebase / conflict resolve", "v2"),
+                    ("PRs / issues via gh", "v2"),
                 ],
             },
         ]
@@ -628,16 +907,33 @@ impl GitTab {
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
-        let line = match (&self.last_status_msg, self.in_flight) {
-            (Some(msg), _) => Line::from(Span::styled(
-                format!(" {msg}"),
-                Style::default().fg(Color::LightYellow),
-            )),
-            (None, n) if n > 0 => Line::from(Span::styled(
-                format!(" {n} task(s) running"),
-                Style::default().fg(Color::DarkGray),
-            )),
-            _ => Line::raw(""),
+        let line = if let Some(confirm) = &self.pending_confirm {
+            let prompt = match confirm {
+                PendingConfirm::Discard(p) => format!("discard `{p}` ? "),
+                PendingConfirm::Checkout(b) => {
+                    format!("checkout `{b}` (working tree dirty) ? ")
+                }
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!(" {prompt}"),
+                    Style::default().fg(Color::Black).bg(Color::LightRed).bold(),
+                ),
+                Span::raw("  "),
+                Span::styled("y/N", Style::default().fg(Color::LightRed).bold()),
+            ])
+        } else {
+            match (&self.last_status_msg, self.in_flight) {
+                (Some(msg), _) => Line::from(Span::styled(
+                    format!(" {msg}"),
+                    Style::default().fg(Color::LightYellow),
+                )),
+                (None, n) if n > 0 => Line::from(Span::styled(
+                    format!(" {n} task(s) running"),
+                    Style::default().fg(Color::DarkGray),
+                )),
+                _ => Line::raw(""),
+            }
         };
         frame.render_widget(Paragraph::new(line), area);
     }

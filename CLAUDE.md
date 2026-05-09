@@ -343,12 +343,14 @@ from any buffer, or use the explorer sidebar. Files-tab `l`/Enter still
 does the in-place preview-edit in the Files tab itself — choose whichever
 fits the moment.
 
-### Git tab (v0 — read-only)
+### Git tab (v1)
 
 A lazygit-style browser for any repo configured under `[git] repos`. The
 header shows the active repo and current branch; three columns stack
 Branches + Log on the left, Status in the middle, and a Diff pane on the
 right (a read-only `editor::Buffer`, so vim motions work for navigation).
+
+#### Navigation
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
@@ -356,7 +358,30 @@ right (a read-only `editor::Buffer`, so vim motions work for navigation).
 | `R`            | Refresh status / branches / log         |
 | `B` / `S` / `L` / `D` | Focus Branches / Status / Log / Diff |
 | `j` / `k`      | Move cursor in the focused pane         |
-| `Enter`        | Show diff (in Status) or `git show` (in Log) |
+| `Enter` (Status) | Show diff in the Diff pane           |
+| `Enter` (Log)  | Run `git show` for the selected commit  |
+
+#### Staging & commit
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `s` (Status)   | Stage the file at the cursor (`git add`) |
+| `u` (Status)   | Unstage (`git restore --staged`, falls back to `git reset HEAD`) |
+| `d` (Status)   | Discard (`y/N` confirm). Tracked → `git restore`; untracked → `rm`. |
+| `c`            | Commit — kludge writes `.git/COMMIT_EDITMSG` with a status template, suspends to `$EDITOR` for the message, then runs `git commit -F` on save. Empty (post-comment-strip) message aborts. |
+
+#### Branches & remote
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `Enter` (Branches) | Check out the selected branch. `y/N` confirm if the working tree has uncommitted changes. |
+| `P`            | Push (`git push`)                       |
+| `p`            | Pull (`git pull --ff-only`)             |
+
+After any successful write op, the tab refreshes status/branches/log so
+the UI reflects the new state. Failures land in the footer status line.
+
+#### Configuration
 
 Configure repos in `~/.kludge/config.toml`:
 
@@ -370,8 +395,8 @@ configured roots), the tab renders an explicit error pointing the user
 back to the config file. After editing the file, press `r` to rescan
 without restarting kludge.
 
-Out of v0 scope: stage/unstage, commit, push/pull, checkout, conflict
-resolution, stashes, `gh` PRs/issues. v1 work.
+Out of v1 scope: hunk-level staging, interactive rebase, conflict
+resolution UI, stash management, `gh` PRs/issues — queued for v2.
 
 ### Fuzzy search (`f` and `/`)
 
