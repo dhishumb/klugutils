@@ -158,6 +158,11 @@ impl App {
                         TabAction::OpenHelp => {
                             self.help_open = true;
                         }
+                        TabAction::SwitchTab(idx) => {
+                            if idx < self.tabs.len() {
+                                self.active = idx;
+                            }
+                        }
                     }
                 }
             }

@@ -1254,6 +1254,13 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
+                title: "Editor — leaving the editor",
+                bindings: vec![
+                    ("<leader> 1..9", "Jump to top-level kludge tab N (state preserved)"),
+                    ("Esc → :q!", "Discard buffer first if you want a clean slate"),
+                ],
+            },
+            HelpSection {
                 title: "Editor — clipboard / display",
                 bindings: vec![
                     ("Y", "Yank current line to system clipboard"),
@@ -1374,6 +1381,15 @@ impl EditorTab {
             }
             KeyCode::BackTab | KeyCode::Char('p') => {
                 self.cycle_pane(-1);
+                true
+            }
+            // <leader> 1..9 — jump to top-level kludge tab. The editor
+            // captures all input when a buffer is open, so the global
+            // `1..9` digit-jump can't fire on its own; this preserves
+            // per-tab state and lets the user move freely.
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = (c as usize) - ('1' as usize);
+                self.pending_action = Some(TabAction::SwitchTab(idx));
                 true
             }
             _ => false,

@@ -67,6 +67,10 @@ pub enum TabAction {
     /// Pop up the global `?` help overlay. Used by ex commands like
     /// `:help` from inside a tab that captures input.
     OpenHelp,
+    /// Switch to top-level kludge tab `idx` (zero-based, clamped). Used
+    /// by tabs that capture input so the user can still jump out without
+    /// losing per-tab state.
+    SwitchTab(usize),
 }
 
 pub trait Tab {

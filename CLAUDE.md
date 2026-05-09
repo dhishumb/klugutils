@@ -308,6 +308,7 @@ The pane border itself is intentionally subtle (DarkGray for unfocused, LightMag
 | `<leader> n` / `<leader> p` | Same as above (n / p = next / previous pane) |
 | `Shift + ←/→/↑/↓`         | Resize the nearest matching ancestor divider by 5% |
 | `<leader> z`              | Toggle maximize the active pane         |
+| `<leader> 1..9`           | Jump to top-level kludge tab N. Editor state (open buffers, splits, explorer, workspace) is kept — switching back returns you exactly where you were. |
 
 `<leader>` only intercepts in NORMAL mode and only when followed by a
 leader-aware key (`h/j/k/l/z`); single-pane usage of `<space>` motion is
