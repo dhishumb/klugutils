@@ -24,8 +24,13 @@ use crate::{
     chat::ChatPane,
     config::Config,
     lsp::LspManager,
+    process_view::{ProcessOutcome, ProcessView},
     store::Store,
-    tabs::{HelpSection, Tab, TabAction, files::FilesTab, http::HttpTab},
+    sysmon::SysMonitor,
+    tabs::{
+        HelpSection, Tab, TabAction, editor::EditorTab, files::FilesTab, git::GitTab,
+        http::HttpTab,
+    },
     term::TerminalPane,
 };
 use std::sync::Arc;
@@ -39,6 +44,9 @@ const GOAL: &str =
 pub struct App {
     tabs: Vec<Box<dyn Tab>>,
     active: usize,
+    /// Index of the Editor tab in `tabs`, used to honor
+    /// `TabAction::OpenInEditorTab` without scanning by name on every action.
+    editor_idx: usize,
     chat: ChatPane,
     chat_focused: bool,
     chat_state: ChatState,
@@ -48,6 +56,9 @@ pub struct App {
     quit: bool,
     help_open: bool,
     pending_shell: bool,
+    sysmon: Arc<SysMonitor>,
+    process_view: ProcessView,
+    process_open: bool,
 }
 
 /// Chat-pane visibility. `\` cycles Collapsed → Normal → Maximized.
@@ -77,12 +88,18 @@ impl App {
         config: Arc<Config>,
         config_warning: Option<String>,
     ) -> Self {
+        let tabs: Vec<Box<dyn Tab>> = vec![
+            Box::new(FilesTab::new(picker, lsp.clone())),
+            Box::new(HttpTab::new(store.clone(), rt.clone())),
+            Box::new(EditorTab::new(lsp, config.clone())),
+            Box::new(GitTab::new(rt.clone(), config.clone())),
+        ];
+        let editor_idx = 2;
+        let sysmon = SysMonitor::spawn(&rt);
         Self {
-            tabs: vec![
-                Box::new(FilesTab::new(picker, lsp)),
-                Box::new(HttpTab::new(store.clone(), rt.clone())),
-            ],
+            tabs,
             active: 0,
+            editor_idx,
             chat: ChatPane::new(GOAL, config, config_warning, rt, store),
             chat_focused: false,
             chat_state: ChatState::Normal,
@@ -92,6 +109,9 @@ impl App {
             quit: false,
             help_open: false,
             pending_shell: false,
+            sysmon,
+            process_view: ProcessView::new(),
+            process_open: false,
         }
     }
 
@@ -131,6 +151,10 @@ impl App {
                             let sel = run_fzf(terminal, &producer, &fzf_args, &cwd)?;
                             self.tabs[self.active].fzf_selected(sel);
                         }
+                        TabAction::OpenInEditorTab(path) => {
+                            self.tabs[self.editor_idx].open_path(&path);
+                            self.active = self.editor_idx;
+                        }
                     }
                 }
             }
@@ -160,6 +184,9 @@ impl App {
                     &self.global_help(),
                     &self.tabs[self.active].help_sections(),
                 );
+            }
+            if self.process_open {
+                self.process_view.render(frame, frame.area(), &self.sysmon);
             }
             return;
         }
@@ -209,6 +236,9 @@ impl App {
         if self.help_open {
             render_help_overlay(frame, &self.global_help(), &self.tabs[self.active].help_sections());
         }
+        if self.process_open {
+            self.process_view.render(frame, frame.area(), &self.sysmon);
+        }
     }
 
     fn render_hint_bar(&self, frame: &mut Frame, area: Rect) {
@@ -243,6 +273,7 @@ impl App {
             push("i", "chat", true, &mut spans);
             push("\\", "chat size", true, &mut spans);
             push("`", "term size", true, &mut spans);
+            push("~", "system", true, &mut spans);
             push("!", "shell", true, &mut spans);
             push("Tab", "cycle", true, &mut spans);
             spans.push(Span::styled("  │  ", Style::default().fg(Color::DarkGray)));
@@ -259,6 +290,7 @@ impl App {
                 title: "Global",
                 bindings: vec![
                     ("?", "Toggle this help"),
+                    ("~", "Toggle system / process popup"),
                     ("q", "Quit"),
                     ("i", "Focus chat input"),
                     ("Esc", "Defocus chat or terminal → return to tab"),
@@ -267,6 +299,16 @@ impl App {
                     ("!", "Suspend to $SHELL (exit shell to return)"),
                     ("Tab / S-Tab", "Cycle tabs"),
                     ("1..9", "Jump to tab N"),
+                ],
+            },
+            HelpSection {
+                title: "System popup (~)",
+                bindings: vec![
+                    ("j / k", "Select process"),
+                    ("/", "Filter (Esc/Enter exits filter input)"),
+                    ("K", "Kill selected (with y/N confirm)"),
+                    ("g", "Toggle CPU/Mem sparkline focus"),
+                    ("~ / Esc", "Close popup"),
                 ],
             },
             HelpSection {
@@ -313,6 +355,14 @@ impl App {
             return;
         }
 
+        if self.process_open {
+            match self.process_view.handle_event(evt, &self.sysmon) {
+                ProcessOutcome::Continue => {}
+                ProcessOutcome::Close => self.process_open = false,
+            }
+            return;
+        }
+
         if self.help_open {
             self.help_open = false;
             return;
@@ -348,6 +398,7 @@ impl App {
 
         match key.code {
             KeyCode::Char('?') => self.help_open = true,
+            KeyCode::Char('~') => self.process_open = true,
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('i') => self.focus_chat(),
             KeyCode::Char('\\') => self.cycle_chat_state(),

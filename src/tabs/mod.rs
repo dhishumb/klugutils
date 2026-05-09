@@ -1,9 +1,13 @@
 use std::path::PathBuf;
 
+use std::path::Path;
+
 use crossterm::event::Event;
 use ratatui::{Frame, layout::Rect};
 
+pub mod editor;
 pub mod files;
+pub mod git;
 pub mod http;
 
 /// Snapshot of "what's the user looking at right now" used by the chat
@@ -57,6 +61,9 @@ pub enum TabAction {
         fzf_args: Vec<String>,
         cwd: PathBuf,
     },
+    /// Switch focus to the Editor tab and open `path` there as a fresh
+    /// buffer. The originating tab keeps its own state.
+    OpenInEditorTab(PathBuf),
 }
 
 pub trait Tab {
@@ -84,6 +91,11 @@ pub trait Tab {
     /// Called by the app shell after an `FzfSelect` action with the user's
     /// selection (or `None` if they cancelled with Esc / no match).
     fn fzf_selected(&mut self, _selection: Option<String>) {}
+
+    /// Open `path` as the tab's primary content. Called by the app shell in
+    /// response to `TabAction::OpenInEditorTab` — only the Editor tab has a
+    /// non-trivial impl. Default is a no-op so other tabs ignore it.
+    fn open_path(&mut self, _path: &Path) {}
 
     /// Short context hints rendered in the persistent hint bar at the bottom
     /// of the tab body. Order matters — most useful first. Keep it tight.

@@ -20,6 +20,16 @@ one consistent interface:
   request params/headers/body/auth, and a response pane underneath showing
   status/headers/body. Collections, history, and environments persisted in
   a [sled] database.
+- **Tab 3 — Editor.** Vim-modal text editor (powered by `edtui`) with
+  syntect highlighting and an LSP bridge for diagnostics. v0 hosts a
+  single buffer; v1 will add a buffer list and horizontal/vertical
+  splits. Inherits the host terminal's palette — no painted background.
+  Files-tab `E` (capital) promotes the highlighted file into this tab.
+- **Tab 4 — Git.** lazygit-flavored read-only browser (v0): repo
+  dropdown driven by `[git] repos = […]`, panes for branches, status,
+  log, and a diff view backed by a read-only `editor::Buffer`. Shells
+  out to the user's `git` binary; v1 will add stage/unstage/commit/
+  push/pull and `gh` integration for PRs.
 - **Bottom chat pane.** Always-on chat agent that can answer questions and
   dispatch commands to whichever tab is active (e.g. "GET this URL", "open
   the parent directory").
@@ -139,11 +149,34 @@ with the multiplexer's keymap.
 | `Esc`          | Defocus chat input → return to tab      |
 | `\`            | Collapse / expand chat pane             |
 | `!`            | Suspend to `$SHELL` (exit shell to return) |
+| `~`            | Toggle the system / process popup overlay |
 
 A persistent hint bar sits between the active tab body and the chat pane,
 showing the most useful keys for the current context (browse vs editor vs
 chat-focused). The full reference lives in the `?` overlay; press any key
 to dismiss. Tabs feed both via `Tab::hints()` and `Tab::help_sections()`.
+
+### System / process popup (`~`)
+
+A modal overlay available from any tab. CPU% and used-memory% sparklines
+across the last 60 samples (1 s tick), the load averages, total/used
+memory, and a search-filterable list of processes sorted by CPU. Designed
+as a quick-glance tool, not a full process explorer — no per-thread view,
+no environment, no tree.
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `j` / `↓`      | Select next process                     |
+| `k` / `↑`      | Select previous                         |
+| `/`            | Enter filter mode; type to narrow by name/pid/cmd |
+| `Esc` / `Enter`| Exit filter mode (filter persists)      |
+| `K`            | Send SIGTERM to the selected process (`y/N` confirm) |
+| `g`            | Swap which sparkline gets the highlight color |
+| `~` / `Esc`    | Close popup                             |
+
+The sampler runs on the existing tokio runtime via `SysMonitor::spawn` —
+it refreshes once per second regardless of whether the popup is open, so
+opening the popup is instant. Kill uses `sysinfo`'s `Signal::Term`.
 
 ### Files tab
 
@@ -158,6 +191,7 @@ to dismiss. Tabs feed both via `Tab::hints()` and `Tab::help_sections()`.
 | `.`            | Toggle hidden files                     |
 | `R`            | Re-read directory                       |
 | `e`            | Open highlighted file in `$EDITOR`      |
+| `E`            | Promote highlighted file into the Editor tab |
 | `o`            | Open in OS default app (PDF, MS docs, …)|
 | `Y`            | Copy highlighted path to system clipboard|
 | `f`            | Fuzzy-find files under cwd via `fzf`    |
@@ -193,6 +227,104 @@ The child runs with cwd set to the file's parent directory so editors like
 nvim/helix detect the project root from there. While the child runs, the
 TUI suspends (alternate screen + raw mode released); on return the file
 listing is re-read.
+
+### Editor tab
+
+The Editor tab (3) is the canonical place to work on files. Multi-buffer
+with arbitrary recursive splits, vim modes, LSP diagnostics, and a line-
+number gutter. Inherits the host terminal's palette — no painted
+background — so it blends with whatever theme you're running.
+
+#### Buffers (top bar)
+
+The strip across the top lists every open buffer with its index, file
+name, and a `●` dirty marker. The active pane's buffer is highlighted.
+
+| Key                       | Action                                  |
+| ------------------------- | --------------------------------------- |
+| vim motions               | `h j k l w b 0 $ gg G` etc. via edtui   |
+| `i` / `a` / `o`           | Enter insert mode                       |
+| `Esc`                     | Insert/visual → normal                  |
+| `:w` / `:q` / `:wq` / `:x`| Save / close / save+close               |
+| `:open` / `:e!`           | Hand off to `$EDITOR` (saves first)     |
+| `ZZ` / `ZQ`               | Save+close / discard+close              |
+| `:e <path>`               | Open a file (or focus if already open)  |
+| `:bn` / `:bp`             | Next / previous buffer in active pane   |
+| `:b <n>` / `:b <name>`    | Switch active pane to buffer N (or partial path) |
+| `:bd` / `:close`          | Close active pane (drops buffer if last reference) |
+
+#### Splits (recursive)
+
+| Key                       | Action                                  |
+| ------------------------- | --------------------------------------- |
+| `:sp [path]`              | Horizontal split (top / bottom)         |
+| `:vsp [path]`             | Vertical split (left / right)           |
+| `:only`                   | Close all panes except the active one   |
+| `<leader> h/j/k/l`        | Geometric pane focus (leader = `space` by default; configurable) |
+| `Tab` / `S-Tab`           | Depth-first cycle through panes (works in maximized too) |
+| `Shift + ←/→/↑/↓`         | Resize the nearest matching ancestor divider by 5% |
+| `<leader> z`              | Toggle maximize the active pane         |
+
+`<leader>` only intercepts in NORMAL mode and only when followed by a
+leader-aware key (`h/j/k/l/z`); single-pane usage of `<space>` motion is
+preserved. Configure via:
+
+```toml
+[editor]
+leader = "space"          # or any single character
+line_numbers = "absolute" # "absolute" | "relative" | "off"
+```
+
+#### Clipboard
+
+| Key  | Action                                            |
+| ---- | ------------------------------------------------- |
+| `Y`  | Yank current line to the system clipboard         |
+| `P`  | Paste from the system clipboard at the cursor     |
+
+These bypass edtui's internal yank register so the system clipboard
+(macOS/Linux/Windows via `arboard`) wins, which lines up with how
+non-editor tabs (Files `Y`) already use it.
+
+#### Line numbers
+
+Defaults to absolute. `:set nu` (absolute), `:set rnu` (relative — counts
+distance from cursor), `:set nonu` to hide. Width auto-sizes to the file's
+line count.
+
+To open a file: press `E` (capital) on it in the Files tab, or `:e <path>`
+from any buffer. Files-tab `l`/Enter still does the in-place preview-edit
+in the Files tab itself — choose whichever fits the moment.
+
+### Git tab (v0 — read-only)
+
+A lazygit-style browser for any repo configured under `[git] repos`. The
+header shows the active repo and current branch; three columns stack
+Branches + Log on the left, Status in the middle, and a Diff pane on the
+right (a read-only `editor::Buffer`, so vim motions work for navigation).
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `r`            | Open the repo dropdown                  |
+| `R`            | Refresh status / branches / log         |
+| `B` / `S` / `L` / `D` | Focus Branches / Status / Log / Diff |
+| `j` / `k`      | Move cursor in the focused pane         |
+| `Enter`        | Show diff (in Status) or `git show` (in Log) |
+
+Configure repos in `~/.kludge/config.toml`:
+
+```toml
+[git]
+repos = ["~/source/rust", "~/work"]   # one level scanned for .git
+```
+
+When the list is empty (or no `.git` directory is found under any of the
+configured roots), the tab renders an explicit error pointing the user
+back to the config file. After editing the file, press `r` to rescan
+without restarting kludge.
+
+Out of v0 scope: stage/unstage, commit, push/pull, checkout, conflict
+resolution, stashes, `gh` PRs/issues. v1 work.
 
 ### Fuzzy search (`f` and `/`)
 
