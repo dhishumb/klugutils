@@ -2090,14 +2090,15 @@ impl Explorer {
 
     fn render(&self, frame: &mut Frame, area: Rect, focused: bool) {
         let border_color = if focused { Color::LightMagenta } else { Color::DarkGray };
-        let title_color = if focused { Color::LightMagenta } else { Color::DarkGray };
-        let title = format!(" 📁 {} ", short_path(&self.root, area.width.saturating_sub(6) as usize));
+        // No full-path title — keep the chrome quiet. The root is shown
+        // (truncated) at the bottom of the sidebar instead.
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(Span::styled(title, Style::default().fg(title_color).bold()))
             .border_style(Style::default().fg(border_color));
         let inner = block.inner(area);
         frame.render_widget(block, area);
+
+        let body = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
 
         let highlight = if focused {
             Style::default()
@@ -2135,7 +2136,21 @@ impl Explorer {
         if !self.entries.is_empty() {
             state.select(Some(self.cursor.min(self.entries.len() - 1)));
         }
-        frame.render_stateful_widget(list, inner, &mut state);
+        frame.render_stateful_widget(list, body[0], &mut state);
+
+        // Dim footer with truncated root path — moves the "where am I?"
+        // info out of the visually-dominant title position.
+        let foot = format!(
+            "📁 {}",
+            short_path(&self.root, body[1].width.saturating_sub(3) as usize)
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                foot,
+                Style::default().fg(Color::DarkGray),
+            ))),
+            body[1],
+        );
     }
 }
 

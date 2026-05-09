@@ -374,9 +374,13 @@ impl Buffer {
             .syntax_ext
             .as_deref()
             .and_then(|e| SyntaxHighlighter::new("dracula", e).ok());
+        // Disable edtui's built-in status line — the kludge modeline below
+        // is the single source of mode/path/git info, so the duplicate "--
+        // INSERT --" overlay would just add noise.
         let theme = EditorTheme::default()
             .base(Style::default())
-            .line_numbers_style(Style::default().fg(Color::DarkGray));
+            .line_numbers_style(Style::default().fg(Color::DarkGray))
+            .hide_status_line();
         let view = EditorView::new(&mut self.editor)
             .theme(theme)
             .syntax_highlighter(highlighter);
