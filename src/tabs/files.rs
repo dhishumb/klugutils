@@ -6,16 +6,12 @@ use std::{
 };
 
 use crate::{
-    lsp::{LspDoc, LspManager},
+    editor::{Buffer, EditOutcome, StatusKind, editor_command},
+    lsp::LspManager,
     tabs::{Attachment, ChatContext, HelpSection},
 };
 
 use crossterm::event::{Event, KeyCode};
-use edtui::{
-    EditorEventHandler, EditorMode, EditorState, EditorView, Highlight, Index2, Lines,
-    SyntaxHighlighter,
-};
-use lsp_types::{Diagnostic, DiagnosticSeverity};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -50,7 +46,7 @@ pub struct FilesTab {
     show_hidden: bool,
     preview: Preview,
     picker: Picker,
-    edit: Option<EditState>,
+    edit: Option<Buffer>,
     pending_action: Option<TabAction>,
     lsp: Arc<LspManager>,
     pending_fzf: Option<FzfKind>,
@@ -83,32 +79,6 @@ enum Prompt {
     Create(String),
     Rename { input: String, target: PathBuf },
     DeleteConfirm(PathBuf),
-}
-
-struct EditState {
-    editor: EditorState,
-    handler: EditorEventHandler,
-    path: PathBuf,
-    original_text: String,
-    last_sent_text: String,
-    dirty: bool,
-    command: Option<String>,
-    z_pending: bool,
-    status: Option<(String, StatusKind)>,
-    syntax_ext: Option<String>,
-    lsp: Option<LspDoc>,
-}
-
-#[derive(Clone, Copy)]
-enum StatusKind {
-    Info,
-    Error,
-}
-
-enum EditOutcome {
-    Continue,
-    Quit,
-    QuitAndRun(TabAction),
 }
 
 struct Entry {
@@ -731,28 +701,9 @@ impl FilesTab {
     }
 
     fn open_editor(&mut self, path: PathBuf) {
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let syntax_ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_lowercase());
-        let lsp = self.lsp.open_doc(&path, &content);
-        self.edit = Some(EditState {
-            editor: EditorState::new(Lines::from(content.as_str())),
-            handler: EditorEventHandler::vim_mode(),
-            path,
-            last_sent_text: content.clone(),
-            original_text: content,
-            dirty: false,
-            command: None,
-            z_pending: false,
-            status: None,
-            syntax_ext,
-            lsp,
-        });
+        if let Ok(buf) = Buffer::open(&self.lsp, path) {
+            self.edit = Some(buf);
+        }
     }
 }
 
@@ -803,7 +754,7 @@ impl Tab for FilesTab {
         );
         if let Some(edit) = self.edit.as_mut() {
             edit.refresh_lsp();
-            render_editor(frame, cols[2], edit);
+            edit.render(frame, cols[2]);
         } else {
             render_preview(frame, cols[2], &mut self.preview);
         }
@@ -856,6 +807,7 @@ impl Tab for FilesTab {
             vec![
                 ("j/k", "nav"),
                 ("l/⏎", "open"),
+                ("E", "open in Editor tab"),
                 ("o", "OS open"),
                 ("Y", "copy path"),
                 ("Space", "mark"),
@@ -924,6 +876,7 @@ impl Tab for FilesTab {
                     (".", "Toggle hidden files"),
                     ("R", "Refresh listing"),
                     ("e", "Open highlighted file in $EDITOR"),
+                    ("E", "Promote highlighted file into the Editor tab"),
                     ("o", "Open in OS default app (PDF, MS docs, anything)"),
                     ("Y", "Copy path of highlighted entry to system clipboard"),
                     ("f", "Fuzzy file find via fzf"),
@@ -971,6 +924,27 @@ impl Tab for FilesTab {
                     self.edit = None;
                     self.update_preview();
                     self.pending_action = Some(action);
+                }
+                EditOutcome::Command(cmd) => {
+                    // The Files-tab inline editor only knows :w / :q / :wq.
+                    // Multi-buffer / split commands are routed to the Editor
+                    // tab; `:e <path>` promotes us there directly.
+                    if let Some(rest) = cmd.strip_prefix(":e ").or_else(|| cmd.strip_prefix(":edit ")) {
+                        let path = PathBuf::from(rest.trim());
+                        let resolved = if path.is_absolute() {
+                            path
+                        } else {
+                            self.cwd.join(path)
+                        };
+                        self.edit = None;
+                        self.update_preview();
+                        self.pending_action = Some(TabAction::OpenInEditorTab(resolved));
+                    } else if let Some(edit) = self.edit.as_mut() {
+                        edit.status = Some((
+                            format!("`{cmd}` — use the Editor tab (3) for multi-buffer / splits"),
+                            StatusKind::Error,
+                        ));
+                    }
                 }
             }
             return;
@@ -1038,6 +1012,14 @@ impl Tab for FilesTab {
                     });
                 }
             }
+            KeyCode::Char('E') => {
+                if let Some(entry) = self.entries.get(self.cursor)
+                    && !entry.is_dir
+                {
+                    let path = self.cwd.join(&entry.name);
+                    self.pending_action = Some(TabAction::OpenInEditorTab(path));
+                }
+            }
             KeyCode::Char('o') => self.open_in_default(),
             KeyCode::Char('Y') => self.copy_path_to_clipboard(),
             KeyCode::Char('f') => {
@@ -1061,152 +1043,6 @@ impl Tab for FilesTab {
                 });
             }
             _ => {}
-        }
-    }
-}
-
-impl EditState {
-    fn handle_event(&mut self, event: &Event) -> EditOutcome {
-        let Event::Key(key) = event else {
-            return EditOutcome::Continue;
-        };
-        if !key.is_press() {
-            return EditOutcome::Continue;
-        }
-        self.status = None;
-
-        if let Some(buf) = self.command.as_mut() {
-            match key.code {
-                KeyCode::Char(c) => buf.push(c),
-                KeyCode::Backspace => {
-                    buf.pop();
-                    if buf.is_empty() {
-                        self.command = None;
-                    }
-                }
-                KeyCode::Esc => self.command = None,
-                KeyCode::Enter => {
-                    let cmd = self.command.take().unwrap();
-                    return self.execute_command(&cmd);
-                }
-                _ => {}
-            }
-            return EditOutcome::Continue;
-        }
-
-        if matches!(self.editor.mode, EditorMode::Normal) {
-            match key.code {
-                KeyCode::Char(':') => {
-                    self.command = Some(":".into());
-                    self.z_pending = false;
-                    return EditOutcome::Continue;
-                }
-                KeyCode::Char('Z') => {
-                    if self.z_pending {
-                        self.z_pending = false;
-                        return self.execute_command(":wq");
-                    }
-                    self.z_pending = true;
-                    return EditOutcome::Continue;
-                }
-                KeyCode::Char('Q') if self.z_pending => {
-                    self.z_pending = false;
-                    return self.execute_command(":q!");
-                }
-                _ => self.z_pending = false,
-            }
-        } else {
-            self.z_pending = false;
-        }
-
-        self.handler.on_event(event.clone(), &mut self.editor);
-        let new_text = String::from(self.editor.lines.clone());
-        self.dirty = new_text != self.original_text;
-        if new_text != self.last_sent_text {
-            if let Some(doc) = self.lsp.as_mut() {
-                doc.did_change(new_text.clone());
-            }
-            self.last_sent_text = new_text;
-        }
-        EditOutcome::Continue
-    }
-
-    fn refresh_lsp(&mut self) {
-        if let Some(doc) = self.lsp.as_mut()
-            && doc.poll_diagnostics()
-        {
-            apply_diagnostic_highlights(&mut self.editor, doc.diagnostics());
-        }
-    }
-
-    fn execute_command(&mut self, cmd: &str) -> EditOutcome {
-        match cmd {
-            ":w" => {
-                self.save();
-                EditOutcome::Continue
-            }
-            ":q" => {
-                if self.dirty {
-                    self.status = Some((
-                        "no write since last change (use :q! to override)".into(),
-                        StatusKind::Error,
-                    ));
-                    EditOutcome::Continue
-                } else {
-                    EditOutcome::Quit
-                }
-            }
-            ":q!" => EditOutcome::Quit,
-            ":wq" | ":x" => {
-                if self.save() {
-                    EditOutcome::Quit
-                } else {
-                    EditOutcome::Continue
-                }
-            }
-            ":open" | ":e!" => {
-                if self.dirty && !self.save() {
-                    return EditOutcome::Continue;
-                }
-                let (program, mut args) = editor_command();
-                args.push(self.path.display().to_string());
-                let cwd = self
-                    .path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from("."));
-                EditOutcome::QuitAndRun(TabAction::SuspendAndRun {
-                    program,
-                    args,
-                    cwd,
-                })
-            }
-            other => {
-                self.status = Some((
-                    format!("not an editor command: {other}"),
-                    StatusKind::Error,
-                ));
-                EditOutcome::Continue
-            }
-        }
-    }
-
-    fn save(&mut self) -> bool {
-        let text = String::from(self.editor.lines.clone());
-        match fs::write(&self.path, &text) {
-            Ok(()) => {
-                self.original_text = text;
-                self.dirty = false;
-                self.status = Some((
-                    format!("\"{}\" written", self.path.display()),
-                    StatusKind::Info,
-                ));
-                true
-            }
-            Err(e) => {
-                self.status = Some((format!("write failed: {e}"), StatusKind::Error));
-                false
-            }
         }
     }
 }
@@ -1363,161 +1199,6 @@ fn open_in_default_app(path: &Path) -> std::io::Result<()> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map(|_| ())
-}
-
-fn editor_command() -> (String, Vec<String>) {
-    let raw = std::env::var("VISUAL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| "vi".to_string());
-    let mut parts = raw.split_whitespace();
-    let program = parts.next().unwrap_or("vi").to_string();
-    let args: Vec<String> = parts.map(String::from).collect();
-    (program, args)
-}
-
-fn render_editor(frame: &mut Frame, area: Rect, edit: &mut EditState) {
-    let dirty_marker = if edit.dirty { " [+]" } else { "" };
-    let title_line = format!(" {}{} ", edit.path.display(), dirty_marker);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(Span::styled(
-            title_line,
-            Style::default().fg(Color::LightMagenta).bold(),
-        ))
-        .border_style(Style::default().fg(Color::LightMagenta));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let layout = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
-
-    let highlighter = edit
-        .syntax_ext
-        .as_deref()
-        .and_then(|e| SyntaxHighlighter::new("dracula", e).ok());
-    let view = EditorView::new(&mut edit.editor).syntax_highlighter(highlighter);
-    frame.render_widget(view, layout[0]);
-
-    let mode_label = match edit.editor.mode {
-        EditorMode::Normal => ("NORMAL", Color::LightCyan),
-        EditorMode::Insert => ("INSERT", Color::LightGreen),
-        EditorMode::Visual => ("VISUAL", Color::LightYellow),
-        EditorMode::Search => ("SEARCH", Color::LightMagenta),
-    };
-    let mut spans: Vec<Span<'static>> = vec![
-        Span::styled(
-            format!(" {} ", mode_label.0),
-            Style::default().fg(Color::Black).bg(mode_label.1).bold(),
-        ),
-        Span::raw(" "),
-    ];
-
-    if let Some(doc) = edit.lsp.as_ref() {
-        let (errs, warns) = count_diagnostics(doc.diagnostics());
-        if errs > 0 {
-            spans.push(Span::styled(
-                format!("E:{errs} "),
-                Style::default().fg(Color::LightRed).bold(),
-            ));
-        }
-        if warns > 0 {
-            spans.push(Span::styled(
-                format!("W:{warns} "),
-                Style::default().fg(Color::LightYellow).bold(),
-            ));
-        }
-        if errs == 0 && warns == 0 {
-            spans.push(Span::styled(
-                "LSP ✓ ",
-                Style::default().fg(Color::LightGreen),
-            ));
-        }
-    }
-
-    if let Some(cmd) = &edit.command {
-        spans.push(Span::styled(
-            cmd.clone(),
-            Style::default().fg(Color::White),
-        ));
-    } else if let Some((msg, kind)) = &edit.status {
-        let color = match kind {
-            StatusKind::Info => Color::LightGreen,
-            StatusKind::Error => Color::LightRed,
-        };
-        spans.push(Span::styled(msg.clone(), Style::default().fg(color)));
-    } else if let Some(diag_msg) = edit
-        .lsp
-        .as_ref()
-        .and_then(|d| diag_at_cursor(d.diagnostics(), edit.editor.cursor))
-    {
-        spans.push(Span::styled(
-            diag_msg,
-            Style::default().fg(Color::LightRed).italic(),
-        ));
-    } else {
-        spans.push(Span::styled(
-            ":w · :q · :wq · :open $EDITOR · ZZ",
-            Style::default().fg(Color::DarkGray),
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), layout[1]);
-}
-
-fn count_diagnostics(diags: &[Diagnostic]) -> (usize, usize) {
-    let mut errs = 0;
-    let mut warns = 0;
-    for d in diags {
-        match d.severity {
-            Some(DiagnosticSeverity::ERROR) => errs += 1,
-            Some(DiagnosticSeverity::WARNING) => warns += 1,
-            _ => {}
-        }
-    }
-    (errs, warns)
-}
-
-fn diag_at_cursor(diags: &[Diagnostic], cursor: Index2) -> Option<String> {
-    let row = cursor.row as u32;
-    let col = cursor.col as u32;
-    diags
-        .iter()
-        .find(|d| {
-            let s = &d.range.start;
-            let e = &d.range.end;
-            if row < s.line || row > e.line {
-                return false;
-            }
-            if row == s.line && col < s.character {
-                return false;
-            }
-            if row == e.line && col > e.character {
-                return false;
-            }
-            true
-        })
-        .map(|d| d.message.lines().next().unwrap_or("").to_string())
-}
-
-fn apply_diagnostic_highlights(editor: &mut EditorState, diags: &[Diagnostic]) {
-    editor.highlights.clear();
-    for d in diags {
-        let style = match d.severity {
-            Some(DiagnosticSeverity::ERROR) => Style::default()
-                .fg(Color::LightRed)
-                .add_modifier(Modifier::UNDERLINED),
-            Some(DiagnosticSeverity::WARNING) => Style::default()
-                .fg(Color::LightYellow)
-                .add_modifier(Modifier::UNDERLINED),
-            _ => Style::default()
-                .fg(Color::LightCyan)
-                .add_modifier(Modifier::UNDERLINED),
-        };
-        let start = Index2::new(d.range.start.line as usize, d.range.start.character as usize);
-        let end_col = (d.range.end.character as usize).saturating_sub(1);
-        let end = Index2::new(d.range.end.line as usize, end_col);
-        editor.highlights.push(Highlight::new(start, end, style));
-    }
 }
 
 fn list_dir(path: &Path, show_hidden: bool) -> Vec<Entry> {

@@ -2,10 +2,14 @@ mod agents;
 mod app;
 mod chat;
 mod config;
+mod editor;
+mod git;
 mod lsp;
+mod process_view;
 mod rules;
 mod runtime;
 mod store;
+mod sysmon;
 mod tabs;
 mod term;
 

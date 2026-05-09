@@ -14,6 +14,47 @@ pub struct Config {
     pub agents: Vec<AgentConfig>,
     pub routes: BTreeMap<String, Vec<String>>,
     pub coder: CoderConfig,
+    pub git: GitConfig,
+    pub editor: EditorConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorConfig {
+    /// Leader key for pane navigation in the Editor tab. `"space"` (default)
+    /// or any single-char string. Leader is only intercepted in NORMAL mode
+    /// when followed by a leader-aware key (`h/j/k/l`/`z`).
+    pub leader: String,
+    /// `"absolute"` (default), `"relative"`, or `"off"`. Controls the
+    /// gutter shown next to each buffer.
+    pub line_numbers: String,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            leader: "space".into(),
+            line_numbers: "absolute".into(),
+        }
+    }
+}
+
+impl EditorConfig {
+    pub fn leader_char(&self) -> char {
+        match self.leader.as_str() {
+            "space" | "Space" | " " => ' ',
+            s => s.chars().next().unwrap_or(' '),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GitConfig {
+    /// Root dirs to scan one level down for `.git` repos. Tilde-prefixed
+    /// paths are expanded against `$HOME` at load time. Empty list means
+    /// the Git tab will render an error directing the user here.
+    pub repos: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,6 +218,8 @@ impl Default for Config {
             }],
             routes: BTreeMap::new(),
             coder: CoderConfig::default(),
+            git: GitConfig::default(),
+            editor: EditorConfig::default(),
         }
     }
 }
@@ -342,6 +385,22 @@ timeout_ms = 120000
 max_steps_total      = 12
 max_retries_per_step = 3
 fail_open            = true
+
+# Git tab — lazygit-style read-only browser (v0). Each entry is a directory
+# whose immediate children are scanned for `.git`. Tilde expands to $HOME.
+# An empty list (or no matches) makes the tab render a "configure repos"
+# error instead of a blank UI.
+[git]
+# repos = ["~/source", "~/work"]
+repos = []
+
+# Editor tab — vim-modal multi-buffer editor with recursive splits.
+[editor]
+# Pane navigation leader. `<leader> h/j/k/l` moves focus, `<leader> z`
+# maximizes. "space" or any single character.
+leader        = "space"
+# "absolute" (default), "relative", "off".
+line_numbers  = "absolute"
 "#;
 
 impl Config {
