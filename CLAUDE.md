@@ -424,11 +424,22 @@ Configure repos in `~/.kludge/config.toml`:
 
 ```toml
 [git]
-repos = ["~/source/rust", "~/work"]   # one level scanned for .git
+repos = [
+  "~/source/rust",          # parent dir — scanned for child repos
+  "~/source/rust/myutils",  # repo itself — included directly
+  "~/work",                 # any depth (up to 4 levels) of nesting
+]
 ```
 
+Each configured path is treated as **either** a repo itself (if
+`<path>/.git` exists, it's included) **or** a container whose subtree
+is walked up to 4 levels deep looking for `.git`. We stop descending
+into a directory once a `.git` is found there, so `~/source` containing
+`~/source/rust/myutils/` works. Hidden dirs and `node_modules`/`target`/
+`build` are skipped to keep scans cheap.
+
 When the list is empty (or no `.git` directory is found under any of the
-configured roots), the tab renders an explicit error pointing the user
+configured paths), the tab renders an explicit error pointing the user
 back to the config file. After editing the file, press `r` to rescan
 without restarting kludge.
 

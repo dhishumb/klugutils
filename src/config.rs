@@ -386,12 +386,12 @@ max_steps_total      = 12
 max_retries_per_step = 3
 fail_open            = true
 
-# Git tab — lazygit-style read-only browser (v0). Each entry is a directory
-# whose immediate children are scanned for `.git`. Tilde expands to $HOME.
-# An empty list (or no matches) makes the tab render a "configure repos"
-# error instead of a blank UI.
+# Git tab — lazygit-style browser. Each entry is either a repo itself
+# (if it has a `.git`) or a container whose subtree is walked up to 4
+# levels for `.git` directories. Tilde expands to $HOME. node_modules /
+# target / build / hidden dirs are skipped during the scan.
 [git]
-# repos = ["~/source", "~/work"]
+# repos = ["~/source", "~/work", "~/projects/specific-repo"]
 repos = []
 
 # Editor tab — vim-modal multi-buffer editor with recursive splits.
