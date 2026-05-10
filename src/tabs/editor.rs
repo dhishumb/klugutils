@@ -234,6 +234,25 @@ impl EditorTab {
         }
     }
 
+    /// Drain LSP go-to-definition jumps from any open buffer (not just
+    /// the active one — a stale response from a backgrounded pane is
+    /// still meaningful). For each: open or focus the target file,
+    /// then seek the cursor on the now-active buffer.
+    fn consume_pending_jumps(&mut self) {
+        let mut jumps: Vec<crate::editor::PendingJump> = Vec::new();
+        for buf in self.buffers.iter_mut() {
+            if let Some(j) = buf.take_pending_jump() {
+                jumps.push(j);
+            }
+        }
+        for j in jumps {
+            self.open_or_focus(j.path);
+            if let Some(buf) = self.active_buffer_mut() {
+                buf.editor.cursor = edtui::Index2::new(j.line as usize, j.col as usize);
+            }
+        }
+    }
+
     /// Split the active leaf in `dir`. If `path` is given, the new pane
     /// opens that path; otherwise it duplicates the active buffer.
     fn split_active(&mut self, dir: SplitDir, path: Option<PathBuf>) {
@@ -996,6 +1015,11 @@ impl Tab for EditorTab {
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
+        // Drain any pending LSP go-to-definition jumps from the active
+        // buffer before laying out. open_or_focus may add a new buffer
+        // / split, which we want reflected in this same frame.
+        self.consume_pending_jumps();
+
         // Compute the body area, optionally splitting off the explorer.
         let (explorer_area, body_area) = match self.explorer.as_ref() {
             Some(ex) => {
@@ -1390,6 +1414,23 @@ impl EditorTab {
             KeyCode::Char(c @ '1'..='9') => {
                 let idx = (c as usize) - ('1' as usize);
                 self.pending_action = Some(TabAction::SwitchTab(idx));
+                true
+            }
+            // LSP go-to-definition (<leader> d). vim convention is `gd`,
+            // but `g` collides with edtui's gg motion; using the leader
+            // chord keeps it consistent with the rest of editor nav.
+            KeyCode::Char('d') => {
+                if let Some(buf) = self.active_buffer_mut() {
+                    buf.request_definition();
+                }
+                true
+            }
+            // LSP code actions (<leader> a) — popup of available actions
+            // at the cursor; Up/Down navigate, Enter applies.
+            KeyCode::Char('a') => {
+                if let Some(buf) = self.active_buffer_mut() {
+                    buf.request_code_actions();
+                }
                 true
             }
             _ => false,

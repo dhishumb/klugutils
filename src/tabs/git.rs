@@ -21,8 +21,8 @@ use crate::{
     config::Config,
     editor::Buffer,
     git::{
-        Branch, Commit, FileStatus, GitOp, GitOutcome, Repo, StatusKind, cmd as gitcmd,
-        discover_repos,
+        Branch, Commit, FileStatus, GitOp, GitOutcome, Pr, PrDetail, Repo, StatusKind,
+        cmd as gitcmd, discover_repos,
         repo::display_label,
     },
 };
@@ -65,9 +65,47 @@ pub struct GitTab {
     /// once $EDITOR exits. Set by the `c` keybind; cleared after the commit
     /// is run (or aborted).
     pending_commit: Option<PathBuf>,
+    /// PR-side equivalent of `pending_commit`. Once $EDITOR exits, the app
+    /// reads the body file and runs the right `gh` subcommand.
+    pending_pr: Option<PendingPrAction>,
     /// One-shot pending TabAction (used by the commit flow's $EDITOR
     /// suspend) so the app shell can pick it up.
     pending_action: Option<super::TabAction>,
+    /// PR popup state. None when closed; otherwise drives the modal.
+    prs: Option<PrUi>,
+}
+
+/// State for the PR popup (toggled by `H`).
+struct PrUi {
+    mode: PrMode,
+    list: Vec<Pr>,
+    cursor: usize,
+    detail: Option<PrDetail>,
+    last_error: Option<String>,
+}
+
+enum PrMode {
+    /// Initial fetch in flight (the `gh pr list` call hasn't returned).
+    Loading,
+    /// PR list visible.
+    List,
+    /// `gh pr view` in flight for `number`.
+    DetailLoading(u64),
+    /// PR detail visible.
+    Detail,
+}
+
+#[derive(Clone)]
+struct PendingPrAction {
+    kind: PrActionKind,
+    number: u64,
+    body_file: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+enum PrActionKind {
+    Approve,
+    Comment,
 }
 
 #[derive(Clone)]
@@ -115,7 +153,9 @@ impl GitTab {
             last_status_msg: None,
             pending_confirm: None,
             pending_commit: None,
+            pending_pr: None,
             pending_action: None,
+            prs: None,
         };
         if tab.repo_idx.is_some() {
             tab.dispatch(GitOp::Refresh);
@@ -152,6 +192,21 @@ impl GitTab {
                             // Any successful write op should refresh the
                             // panes so the user sees the new state.
                             self.dispatch(GitOp::Refresh);
+                        }
+                        GitOutcome::PrList(list) => {
+                            if let Some(ui) = self.prs.as_mut() {
+                                ui.cursor = 0;
+                                ui.list = list;
+                                ui.mode = PrMode::List;
+                                ui.last_error = None;
+                            }
+                        }
+                        GitOutcome::PrDetail(d) => {
+                            if let Some(ui) = self.prs.as_mut() {
+                                ui.detail = Some(d);
+                                ui.mode = PrMode::Detail;
+                                ui.last_error = None;
+                            }
                         }
                     }
                 }
@@ -244,6 +299,22 @@ impl GitTab {
                     });
                 });
             }
+            GitOp::StageAll => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::stage_all(repo.path.clone()).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::UnstageAll => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::unstage_all(repo.path.clone()).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
             GitOp::Discard(path) => {
                 self.rt.spawn(async move {
                     let _ = tx.send(match gitcmd::discard(repo.path.clone(), path).await {
@@ -276,7 +347,144 @@ impl GitTab {
                     });
                 });
             }
+            GitOp::PrList => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::pr_list(repo.path.clone()).await {
+                        Ok(list) => GitOutcome::PrList(list),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::PrView(number) => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::pr_view(repo.path.clone(), number).await {
+                        Ok(d) => GitOutcome::PrDetail(d),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
         }
+    }
+
+    fn open_prs(&mut self) {
+        if self.current_repo().is_none() {
+            self.last_status_msg = Some("no repo selected".into());
+            return;
+        }
+        self.prs = Some(PrUi {
+            mode: PrMode::Loading,
+            list: Vec::new(),
+            cursor: 0,
+            detail: None,
+            last_error: None,
+        });
+        self.dispatch(GitOp::PrList);
+    }
+
+    fn close_prs(&mut self) {
+        self.prs = None;
+    }
+
+    fn pr_back_to_list(&mut self) {
+        if let Some(ui) = self.prs.as_mut() {
+            ui.mode = PrMode::List;
+            ui.detail = None;
+        }
+    }
+
+    fn pr_open_selected(&mut self) {
+        let number = match &self.prs {
+            Some(ui) => ui.list.get(ui.cursor).map(|p| p.number),
+            None => None,
+        };
+        let Some(number) = number else { return };
+        if let Some(ui) = self.prs.as_mut() {
+            ui.mode = PrMode::DetailLoading(number);
+        }
+        self.dispatch(GitOp::PrView(number));
+    }
+
+    /// Suspend → $EDITOR → on resume, run `gh pr review --approve` or
+    /// `gh pr comment` against the body the user just wrote.
+    fn pr_start_action(&mut self, kind: PrActionKind) {
+        let Some(repo) = self.current_repo().cloned() else { return };
+        let Some(ui) = self.prs.as_ref() else { return };
+        let Some(detail) = ui.detail.as_ref() else { return };
+        let number = detail.number;
+        let template = pr_body_template(kind, detail);
+
+        // Stash the body file under .git/ so it stays scoped to the repo
+        // and gets cleaned up by the next `git gc`.
+        let dotgit = repo.path.join(".git");
+        if !dotgit.exists() {
+            self.last_status_msg = Some(format!(".git not found under {}", repo.path.display()));
+            return;
+        }
+        let fname = match kind {
+            PrActionKind::Approve => format!("KLUDGE_PR_{number}_APPROVE.md"),
+            PrActionKind::Comment => format!("KLUDGE_PR_{number}_COMMENT.md"),
+        };
+        let body_file = dotgit.join(fname);
+        if let Err(e) = std::fs::write(&body_file, template) {
+            self.last_status_msg = Some(format!("write {}: {e}", body_file.display()));
+            return;
+        }
+        let (program, mut args) = crate::editor::editor_command();
+        args.push(body_file.display().to_string());
+        self.pending_pr = Some(PendingPrAction {
+            kind,
+            number,
+            body_file: body_file.clone(),
+        });
+        self.pending_action = Some(super::TabAction::SuspendAndRun {
+            program,
+            args,
+            cwd: repo.path.clone(),
+        });
+    }
+
+    fn finalize_pr_action(&mut self, action: PendingPrAction) {
+        let Some(repo) = self.current_repo().cloned() else { return };
+        let raw = std::fs::read_to_string(&action.body_file).unwrap_or_default();
+        let body: String = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('<'))
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if body.trim().is_empty() {
+            self.last_status_msg = Some(format!(
+                "PR #{}: aborted (empty body)",
+                action.number
+            ));
+            return;
+        }
+        let result = match action.kind {
+            PrActionKind::Approve => crate::git::cmd::pr_review_approve_with_file(
+                &repo.path,
+                action.number,
+                &action.body_file,
+            ),
+            PrActionKind::Comment => crate::git::cmd::pr_comment_with_file(
+                &repo.path,
+                action.number,
+                &action.body_file,
+            ),
+        };
+        match result {
+            Ok(msg) => {
+                self.last_status_msg = Some(msg);
+                // Refresh the detail so the new comment shows up.
+                if self.prs.is_some() {
+                    self.dispatch(GitOp::PrView(action.number));
+                    if let Some(ui) = self.prs.as_mut() {
+                        ui.mode = PrMode::DetailLoading(action.number);
+                    }
+                }
+            }
+            Err(e) => self.last_status_msg = Some(e),
+        }
+        let _ = std::fs::remove_file(&action.body_file);
     }
 
     fn select_repo(&mut self, idx: usize) {
@@ -466,6 +674,23 @@ fn clamp_cursor(cursor: &mut usize, len: usize) {
     }
 }
 
+fn pr_body_template(kind: PrActionKind, detail: &PrDetail) -> String {
+    let header = match kind {
+        PrActionKind::Approve => "approve",
+        PrActionKind::Comment => "comment",
+    };
+    let mut out = String::new();
+    out.push('\n');
+    out.push_str(&format!(
+        "<!-- {header} for PR #{} — {} -->\n",
+        detail.number, detail.title
+    ));
+    out.push_str(
+        "<!-- Lines starting with `<` or `#` are stripped. Empty body aborts. -->\n",
+    );
+    out
+}
+
 fn build_repo_error(config: &Config, repos: &[Repo]) -> Option<String> {
     if !config.git.repos.is_empty() && !repos.is_empty() {
         return None;
@@ -509,10 +734,13 @@ impl Tab for GitTab {
         if self.dropdown_open {
             self.render_dropdown(frame, frame.area());
         }
+        if self.prs.is_some() {
+            self.render_prs(frame, frame.area());
+        }
     }
 
     fn captures_input(&self) -> bool {
-        self.dropdown_open || self.pending_confirm.is_some()
+        self.dropdown_open || self.pending_confirm.is_some() || self.prs.is_some()
     }
 
     fn take_pending_action(&mut self) -> Option<super::TabAction> {
@@ -524,11 +752,20 @@ impl Tab for GitTab {
         if let Some(msg_path) = self.pending_commit.take() {
             self.finalize_commit(msg_path);
         }
+        if let Some(action) = self.pending_pr.take() {
+            self.finalize_pr_action(action);
+        }
     }
 
     fn handle_event(&mut self, event: &Event) {
         let Event::Key(key) = event else { return };
         if !key.is_press() {
+            return;
+        }
+
+        // PR popup intercepts before the normal Git tab keymap.
+        if self.prs.is_some() {
+            self.handle_pr_key(key.code);
             return;
         }
 
@@ -607,6 +844,14 @@ impl Tab for GitTab {
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
             KeyCode::Char('s') => self.stage_at_cursor(),
             KeyCode::Char('u') => self.unstage_at_cursor(),
+            KeyCode::Char('A') => {
+                self.dispatch(GitOp::StageAll);
+                self.last_status_msg = Some("staging all…".into());
+            }
+            KeyCode::Char('U') => {
+                self.dispatch(GitOp::UnstageAll);
+                self.last_status_msg = Some("unstaging all…".into());
+            }
             KeyCode::Char('d') => self.discard_at_cursor(),
             KeyCode::Char('c') => self.start_commit(),
             KeyCode::Char('P') => {
@@ -617,6 +862,7 @@ impl Tab for GitTab {
                 self.dispatch(GitOp::Pull);
                 self.last_status_msg = Some("pulling…".into());
             }
+            KeyCode::Char('H') => self.open_prs(),
             KeyCode::Enter => match self.focus {
                 Pane::Branches => self.checkout_at_cursor(),
                 _ => self.focused_diff_request(),
@@ -642,9 +888,11 @@ impl Tab for GitTab {
         match self.focus {
             Pane::Status => vec![
                 ("s/u/d", "stage/unstage/discard"),
+                ("A/U", "stage all / unstage all"),
                 ("c", "commit"),
                 ("Enter", "diff"),
                 ("P/p", "push/pull"),
+                ("H", "PRs"),
                 ("r/R", "repo/refresh"),
                 ("B/S/L/D", "focus"),
             ],
@@ -688,6 +936,8 @@ impl Tab for GitTab {
                 bindings: vec![
                     ("s", "Stage the file at the cursor (Status pane)"),
                     ("u", "Unstage"),
+                    ("A", "Stage everything (`git add -A`)"),
+                    ("U", "Unstage everything (`git restore --staged .`)"),
                     ("d", "Discard (y/N confirm)"),
                     ("c", "Commit — opens $EDITOR on .git/COMMIT_EDITMSG; on save, runs `git commit -F`"),
                 ],
@@ -701,11 +951,22 @@ impl Tab for GitTab {
                 ],
             },
             HelpSection {
+                title: "Git tab — pull requests (requires `gh`)",
+                bindings: vec![
+                    ("H", "Open the PR popup (`gh pr list`)"),
+                    ("Enter (in list)", "View detail (`gh pr view`)"),
+                    ("a (in detail)", "Approve — opens $EDITOR for the body"),
+                    ("c (in detail)", "Comment — opens $EDITOR for the body"),
+                    ("o (in detail)", "Open in browser (`gh pr view --web`)"),
+                    ("h / Backspace", "Back from detail to list"),
+                    ("q / Esc", "Close the PR popup"),
+                ],
+            },
+            HelpSection {
                 title: "Git tab — out of v1 scope",
                 bindings: vec![
                     ("stage hunks", "v2"),
                     ("interactive rebase / conflict resolve", "v2"),
-                    ("PRs / issues via gh", "v2"),
                 ],
             },
         ]
@@ -848,20 +1109,55 @@ impl GitTab {
 
     fn render_status(&self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Pane::Status;
+        let staged = self.status.iter().filter(|f| f.is_staged()).count();
+        let unstaged = self.status.iter().filter(|f| f.is_unstaged()).count();
+        let title = format!(" Status  staged {staged} · unstaged {unstaged} ");
         let items: Vec<Row> = self
             .status
             .iter()
             .map(|f| {
-                let (sym, color) = status_symbol(f.kind);
+                let (x_glyph, x_color) = staged_glyph(f.xy.0);
+                let (y_glyph, y_color) = unstaged_glyph(f.xy.1);
+                let (label, label_color) = state_label(f);
+                let path_color = if f.is_unstaged() && !f.is_staged() {
+                    Color::Gray
+                } else if f.is_staged() && f.is_unstaged() {
+                    Color::LightYellow
+                } else if f.is_staged() {
+                    Color::LightGreen
+                } else {
+                    Color::Gray
+                };
                 Row::new(vec![
-                    Cell::from(Span::styled(sym, Style::default().fg(color).bold())),
-                    Cell::from(f.path.clone()),
+                    // [X][Y] — left = index (staged), right = working tree.
+                    Cell::from(Line::from(vec![
+                        Span::styled(
+                            x_glyph.to_string(),
+                            Style::default().fg(x_color).bold(),
+                        ),
+                        Span::styled(
+                            y_glyph.to_string(),
+                            Style::default().fg(y_color).bold(),
+                        ),
+                    ])),
+                    Cell::from(Span::styled(
+                        label,
+                        Style::default().fg(label_color),
+                    )),
+                    Cell::from(Span::styled(
+                        f.path.clone(),
+                        Style::default().fg(path_color),
+                    )),
                 ])
             })
             .collect();
-        let widths = [Constraint::Length(3), Constraint::Fill(1)];
+        let widths = [
+            Constraint::Length(2),
+            Constraint::Length(11),
+            Constraint::Fill(1),
+        ];
         let table = Table::new(items, widths)
-            .block(pane_block(" Status ", focused))
+            .block(pane_block(&title, focused))
             .row_highlight_style(highlight(focused))
             .highlight_symbol("▌ ");
         let mut state = TableState::default();
@@ -968,6 +1264,199 @@ impl GitTab {
         }
         frame.render_stateful_widget(list, inner, &mut state);
     }
+
+    fn handle_pr_key(&mut self, code: KeyCode) {
+        let Some(ui) = self.prs.as_mut() else { return };
+        // Navigation common to both modes.
+        match code {
+            KeyCode::Esc => {
+                if matches!(ui.mode, PrMode::Detail | PrMode::DetailLoading(_)) {
+                    self.pr_back_to_list();
+                } else {
+                    self.close_prs();
+                }
+                return;
+            }
+            KeyCode::Char('q') => {
+                self.close_prs();
+                return;
+            }
+            _ => {}
+        }
+        match ui.mode {
+            PrMode::Loading | PrMode::DetailLoading(_) => {
+                // No interactions while waiting on gh.
+            }
+            PrMode::List => match code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if !ui.list.is_empty() {
+                        ui.cursor = (ui.cursor + 1) % ui.list.len();
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if !ui.list.is_empty() {
+                        ui.cursor = (ui.cursor + ui.list.len() - 1) % ui.list.len();
+                    }
+                }
+                KeyCode::Char('R') => {
+                    ui.mode = PrMode::Loading;
+                    self.dispatch(GitOp::PrList);
+                }
+                KeyCode::Enter | KeyCode::Char('l') => self.pr_open_selected(),
+                _ => {}
+            },
+            PrMode::Detail => match code {
+                KeyCode::Char('h') | KeyCode::Backspace => self.pr_back_to_list(),
+                KeyCode::Char('a') => self.pr_start_action(PrActionKind::Approve),
+                KeyCode::Char('c') => self.pr_start_action(PrActionKind::Comment),
+                KeyCode::Char('o') => {
+                    if let Some(detail) = ui.detail.as_ref() {
+                        let number = detail.number;
+                        let Some(repo) = self.current_repo().cloned() else { return };
+                        let res = std::process::Command::new("gh")
+                            .args(["pr", "view", &number.to_string(), "--web"])
+                            .current_dir(&repo.path)
+                            .status();
+                        match res {
+                            Ok(s) if s.success() => {
+                                self.last_status_msg =
+                                    Some(format!("PR #{number}: opened in browser"));
+                            }
+                            Ok(_) => {
+                                self.last_status_msg =
+                                    Some(format!("PR #{number}: gh pr view --web failed"));
+                            }
+                            Err(e) => {
+                                self.last_status_msg = Some(format!("spawn gh: {e}"));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn render_prs(&self, frame: &mut Frame, full: Rect) {
+        let Some(ui) = self.prs.as_ref() else { return };
+        let area = centered(full, 80, 80);
+        frame.render_widget(Clear, area);
+        let title = match &ui.mode {
+            PrMode::Loading => " PRs · loading… ".to_string(),
+            PrMode::List => format!(" PRs · {} open ", ui.list.len()),
+            PrMode::DetailLoading(n) => format!(" PR #{n} · loading… "),
+            PrMode::Detail => match ui.detail.as_ref() {
+                Some(d) => format!(" PR #{} · {} ", d.number, d.title),
+                None => " PR ".to_string(),
+            },
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(
+                title,
+                Style::default().fg(Color::LightMagenta).bold(),
+            ))
+            .border_style(Style::default().fg(Color::LightMagenta));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let footer_text = match ui.mode {
+            PrMode::Loading | PrMode::DetailLoading(_) => "Esc closes",
+            PrMode::List => "j/k select · Enter open · R refresh · q/Esc close",
+            PrMode::Detail => "a approve · c comment · o open in browser · h/Esc back",
+        };
+        let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
+        match &ui.mode {
+            PrMode::Loading => {
+                let p = Paragraph::new("running `gh pr list`…")
+                    .style(Style::default().fg(Color::DarkGray));
+                frame.render_widget(p, v[0]);
+            }
+            PrMode::DetailLoading(n) => {
+                let p = Paragraph::new(format!("running `gh pr view {n}`…"))
+                    .style(Style::default().fg(Color::DarkGray));
+                frame.render_widget(p, v[0]);
+            }
+            PrMode::List => {
+                if ui.list.is_empty() {
+                    let msg = if let Some(err) = &ui.last_error {
+                        format!("error: {err}")
+                    } else {
+                        "no open PRs".to_string()
+                    };
+                    let p =
+                        Paragraph::new(msg).style(Style::default().fg(Color::DarkGray));
+                    frame.render_widget(p, v[0]);
+                } else {
+                    let rows: Vec<Row> = ui
+                        .list
+                        .iter()
+                        .map(|p| {
+                            Row::new(vec![
+                                Cell::from(Span::styled(
+                                    format!("#{}", p.number),
+                                    Style::default().fg(Color::LightYellow).bold(),
+                                )),
+                                Cell::from(Span::styled(
+                                    p.state.clone(),
+                                    Style::default().fg(Color::DarkGray),
+                                )),
+                                Cell::from(Span::styled(
+                                    p.title.clone(),
+                                    Style::default().fg(Color::Gray),
+                                )),
+                                Cell::from(Span::styled(
+                                    p.author.login.clone(),
+                                    Style::default().fg(Color::DarkGray),
+                                )),
+                                Cell::from(Span::styled(
+                                    p.head_ref.clone(),
+                                    Style::default().fg(Color::LightCyan),
+                                )),
+                            ])
+                        })
+                        .collect();
+                    let widths = [
+                        Constraint::Length(7),
+                        Constraint::Length(8),
+                        Constraint::Fill(1),
+                        Constraint::Length(20),
+                        Constraint::Length(28),
+                    ];
+                    let table = Table::new(rows, widths)
+                        .row_highlight_style(highlight(true))
+                        .highlight_symbol("▌ ");
+                    let mut state = TableState::default();
+                    state.select(Some(ui.cursor.min(ui.list.len() - 1)));
+                    frame.render_stateful_widget(table, v[0], &mut state);
+                }
+            }
+            PrMode::Detail => {
+                if let Some(d) = ui.detail.as_ref() {
+                    let mut text = String::new();
+                    text.push_str(&format!(
+                        "#{} · {} · @{} · {}\n",
+                        d.number, d.state, d.author.login, d.head_ref
+                    ));
+                    text.push('\n');
+                    if !d.body.trim().is_empty() {
+                        text.push_str(&d.body);
+                        text.push_str("\n\n");
+                    }
+                    if !d.comments.is_empty() {
+                        text.push_str("--- comments ---\n\n");
+                        for c in &d.comments {
+                            text.push_str(&format!("@{}:\n{}\n\n", c.author.login, c.body));
+                        }
+                    }
+                    let p = Paragraph::new(text).wrap(Wrap { trim: false });
+                    frame.render_widget(p, v[0]);
+                }
+            }
+        }
+        let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
+        frame.render_widget(footer, v[1]);
+    }
 }
 
 fn render_error(frame: &mut Frame, area: Rect, msg: &str) {
@@ -1032,16 +1521,52 @@ fn highlight(focused: bool) -> Style {
     }
 }
 
-fn status_symbol(kind: StatusKind) -> (&'static str, Color) {
-    match kind {
-        StatusKind::Modified => ("M", Color::LightYellow),
-        StatusKind::Added => ("A", Color::LightGreen),
-        StatusKind::Deleted => ("D", Color::LightRed),
-        StatusKind::Renamed => ("R", Color::LightCyan),
-        StatusKind::Untracked => ("?", Color::LightMagenta),
-        StatusKind::Ignored => ("!", Color::DarkGray),
-        StatusKind::Conflict => ("U", Color::LightRed),
-        StatusKind::Other => ("·", Color::Gray),
+/// Glyph + color for the index (staged) column. Green when something is
+/// staged, dim grey when blank — so a quick scan of the left column tells
+/// you what `git commit` would actually pick up.
+fn staged_glyph(c: char) -> (char, Color) {
+    match c {
+        ' ' | '.' => ('·', Color::DarkGray),
+        '?' => ('·', Color::DarkGray),
+        '!' => ('·', Color::DarkGray),
+        'M' => ('M', Color::LightGreen),
+        'A' => ('A', Color::LightGreen),
+        'D' => ('D', Color::LightGreen),
+        'R' => ('R', Color::LightGreen),
+        'C' => ('C', Color::LightGreen),
+        'U' => ('U', Color::LightRed),
+        other => (other, Color::LightGreen),
+    }
+}
+
+/// Glyph + color for the working-tree (unstaged) column. Yellow / red so
+/// uncommitted noise is visible. Untracked uses `?` magenta.
+fn unstaged_glyph(c: char) -> (char, Color) {
+    match c {
+        ' ' | '.' => ('·', Color::DarkGray),
+        'M' => ('M', Color::LightYellow),
+        'D' => ('D', Color::LightRed),
+        'A' => ('A', Color::LightCyan),
+        'R' => ('R', Color::LightCyan),
+        '?' => ('?', Color::LightMagenta),
+        '!' => ('!', Color::DarkGray),
+        'U' => ('U', Color::LightRed),
+        other => (other, Color::LightYellow),
+    }
+}
+
+/// Short human label for the row's overall state.
+fn state_label(f: &FileStatus) -> (String, Color) {
+    let staged = f.is_staged();
+    let unstaged = f.is_unstaged();
+    match (staged, unstaged, f.kind) {
+        (_, _, StatusKind::Untracked) => ("untracked".to_string(), Color::LightMagenta),
+        (_, _, StatusKind::Conflict) => ("conflict".to_string(), Color::LightRed),
+        (_, _, StatusKind::Ignored) => ("ignored".to_string(), Color::DarkGray),
+        (true, true, _) => ("staged+mod".to_string(), Color::LightYellow),
+        (true, false, _) => ("staged".to_string(), Color::LightGreen),
+        (false, true, _) => ("unstaged".to_string(), Color::Gray),
+        (false, false, _) => ("·".to_string(), Color::DarkGray),
     }
 }
 

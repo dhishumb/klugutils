@@ -4,7 +4,12 @@ A terminal workbench. One binary, several tools-as-tabs, a persistent chat
 pane that can talk to multiple coding agents, and a built-in pty terminal
 so you don't have to leave the app.
 
-This page is the index. The detailed guides live in `docs/guides/`.
+> **The full prose user guide now lives in [`../README.md`](../README.md)**
+> at the repo root — it's longer and more current than this page (covers
+> install, the DB tab, LSP completion/hover/go-to-def/code-actions/signature
+> help, the directory map captured by `!index`, etc.). This page is a
+> shorter index that points at the detailed per-feature guides under
+> [`guides/`](guides/).
 
 ## Quick start
 
@@ -34,7 +39,7 @@ First five keys to learn:
 | Key   | Does                                                 |
 | ----- | ---------------------------------------------------- |
 | `?`   | Toggle the help overlay (lists every keybinding)     |
-| `Tab` | Cycle between top-level tabs (Files · HTTP · …)      |
+| `Tab` | Cycle between top-level tabs (Files · HTTP · Editor · Git · DB) |
 | `1`–`9` | Jump straight to tab N                             |
 | `i`   | Focus the chat input · `Esc` to leave                |
 | `q`   | Quit (when not focused on chat or a modal)          |
@@ -42,29 +47,42 @@ First five keys to learn:
 `?` is your friend. The help overlay always knows the current bindings,
 including any shortcuts a focused widget pulls in.
 
+After your first `!index`, jump to **tab 5 (DB)** to browse what got
+persisted — it's a read-only sled viewer with inline vector search
+(`v`).
+
 ## Guides
 
 | Guide                                       | What it covers                                  |
 | ------------------------------------------- | ------------------------------------------------ |
 | [Files tab](guides/files.md)                | Three-pane explorer, marks, previews, editor    |
-| [HTTP tab](guides/http.md)                  | Bruno-style HTTP client with sled persistence   |
-| [Chat & agents](guides/chat.md)             | Configure agents, route, broadcast, !apply      |
+| [HTTP tab](guides/http.md)                  | HTTP client with sled persistence                |
+| [Chat & agents](guides/chat.md)             | Configure agents, route, broadcast, !apply, !tree |
 | [Coding-agent loop](guides/coder.md)        | `!agent` decompose → generate → apply → test → review |
-| [Repo indexing](guides/indexing.md)         | `!index` / `!search` over the local repo        |
+| [Repo indexing](guides/indexing.md)         | `!index` / `!search` / `!tree` over the local repo |
 | [Rules](guides/rules.md)                    | Project + user `rules.toml` schema              |
 | [Inline terminal](guides/terminal.md)       | Embedded pty in the chat slot                    |
 | [Config file](guides/config.md)             | Every key in `~/.kludge/config.toml`             |
 | [Keybinding cheatsheet](guides/keybindings.md) | All bindings on one page                       |
+
+Editor and DB tabs aren't covered in their own guide files yet — see the
+relevant sections in the top-level [`../README.md`](../README.md).
 
 ## Where things live on disk
 
 | Path                              | What                                            |
 | --------------------------------- | ----------------------------------------------- |
 | `~/.kludge/config.toml`           | App config (chat / router / agents / routes)    |
-| `~/.kludge/db/`                   | Sled database (HTTP collections, envs, transcripts) |
+| `~/.kludge/rules.toml`            | Optional user-level coder rules                 |
+| `~/.kludge/db/`                   | Sled database (HTTP, transcripts, workspaces, coder index) |
+| `~/.kludge/*.example/`            | Annotated reference snippets seeded by `scripts/install.sh` |
 
-Both are auto-created on first run. Override the database path with
-`KLUDGE_DB_PATH=…` and the config path with `KLUDGE_CONFIG_PATH=…`.
+All auto-created on first run / first install. Override the database path
+with `KLUDGE_DB_PATH=…` and the config path with `KLUDGE_CONFIG_PATH=…`.
+
+To inspect what's actually in the sled DB, jump to **tab 5 (DB)** in the
+running app — it discovers trees automatically and decodes JSON-shaped
+values pretty-printed.
 
 ## Global keybindings
 

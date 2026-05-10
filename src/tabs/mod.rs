@@ -5,6 +5,7 @@ use std::path::Path;
 use crossterm::event::Event;
 use ratatui::{Frame, layout::Rect};
 
+pub mod db;
 pub mod editor;
 pub mod files;
 pub mod git;

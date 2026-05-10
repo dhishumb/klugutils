@@ -1,0 +1,23 @@
+# Local Ollama via an ACP shim.
+#
+# Run a local LLM through Ollama and talk to it from the chat pane.
+# You'll need:
+#   - `ollama serve` running on http://localhost:11434
+#   - the model pulled (e.g. `ollama pull llama3.1`)
+#   - an ACP shim binary that fronts Ollama (e.g. `ollama-acp`)
+#
+# Ollama is also used (separately) by the embeddings router and the
+# `!index` repo RAG — both default to nomic-embed-text and don't need
+# this agent block.
+
+[[agents]]
+name        = "local"
+kind        = "acp"
+command     = ["ollama-acp", "--model", "llama3.1"]
+roles       = ["chat", "fallback"]
+weight      = 0.5
+description = "local LLM — fast, private, smaller context window"
+timeout_ms  = 30000
+
+[agents.env]
+OLLAMA_HOST = "http://localhost:11434"

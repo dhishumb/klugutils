@@ -10,7 +10,10 @@ Given a free-form utterance ("rename `Foo` to `Bar` everywhere",
 "add a `!todos` chat command that lists every TODO comment in
 `src/`"), kludge:
 
-1. Retrieves relevant code from the local index.
+1. Retrieves relevant code from the local index. The planner also
+   sees the **directory map** captured by the last `!index` (under a
+   `[repo layout — captured by !index]` section in its prompt) so it
+   can reason about file organization in addition to top-k chunks.
 2. Asks the **planner** agent to break the request into ordered, small
    steps; you confirm or trim with `!skip`.
 3. For each step, retrieves a focused set of context, asks the
@@ -39,6 +42,7 @@ agent currently streaming.
 | `!agent <utterance>`             | live     | End-to-end loop: decompose → confirm → per-step generate → `!apply`-style confirm → test → retry-on-fail → reviewer → advance. |
 | `!skip <n> [n...]`               | live     | While a plan is awaiting confirm, mark steps as skipped. |
 | `!unskip <n> [n... \| all]`      | live     | Un-mark previously skipped steps.                       |
+| `!tree`                          | live     | Print the directory map captured by the last `!index` (also injected into every planner prompt). |
 
 ## Configuration (`~/.kludge/config.toml`)
 

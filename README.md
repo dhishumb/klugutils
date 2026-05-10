@@ -4,60 +4,984 @@ A terminal UI workbench of slightly-hacked-together tools. Tabs across
 the top hold independent utilities; a persistent chat agent at the bottom
 can drive any tab.
 
-Built with [Ratatui]. The name is on purpose.
+The name is on purpose.
 
-## Status
+> Built with [Claude](https://claude.ai). Most of the implementation work
+> — and a good chunk of these docs — was driven by Claude pair-programming
+> sessions.
 
-Early but functional. The Files tab has yazi-style browse + preview
-(text with syntax highlighting, images, SVG), a vim-modal in-place editor
-backed by [edtui], LSP integration for diagnostics ([async-lsp]), fzf-driven
-file/text search, and copy/cut/paste/rename/delete. The HTTP tab is still
-a UI scaffold.
+> **Testing this for me?** Read [Quick start](#quick-start) →
+> [First 10 minutes](#first-10-minutes-guided-tour) → keep
+> [Troubleshooting](#troubleshooting) and [Known limitations](#known-limitations--rough-edges)
+> open in another window. If something breaks, see
+> [Filing a useful bug report](#filing-a-useful-bug-report).
 
-## Planned tabs
+## Contents
 
-- **Files** — file explorer with preview, in-place editor, and basic file ops.
-- **HTTP** — Bruno-style HTTP client. Collections, history, and environments
-  persisted in an embedded [sled] database.
-- More to come.
+- [What you get](#what-you-get)
+- [Quick start](#quick-start)
+- [First 10 minutes (guided tour)](#first-10-minutes-guided-tour)
+- [The layout](#the-layout)
+- [Global keybindings](#global-keybindings)
+- [Tab 1 — Files](#tab-1--files)
+- [Tab 2 — HTTP](#tab-2--http)
+- [Tab 3 — Editor](#tab-3--editor)
+- [Tab 4 — Git](#tab-4--git)
+- [The chat pane](#the-chat-pane)
+- [Inline terminal](#inline-terminal)
+- [System / process popup](#system--process-popup)
+- [Configuration](#configuration)
+- [Where things live on disk](#where-things-live-on-disk)
+- [Troubleshooting](#troubleshooting)
+- [Known limitations & rough edges](#known-limitations--rough-edges)
+- [Tips & gotchas](#tips--gotchas)
+- [FAQ](#faq)
+- [Filing a useful bug report](#filing-a-useful-bug-report)
+- [Going deeper](#going-deeper)
 
-The chat pane sits below all tabs and can answer questions or dispatch
-typed commands to the focused tab (e.g. *"GET this URL"*, *"open the parent
-directory"*).
+## What you get
 
-## Run
+A single binary with:
+
+- **Files tab** — three-pane explorer (parent / current / preview) with
+  text/image/SVG preview, a modal in-place editor (LSP diagnostics
+  included), and the usual yank/cut/paste/rename/delete.
+- **HTTP tab** — request builder with method + URL bar, tabs for
+  params / headers / body / auth, and a response pane underneath. UI
+  scaffold today; persistence is the next milestone.
+- **Editor tab** — multi-buffer modal editor with arbitrary recursive
+  splits, a file-explorer sidebar, named workspaces, LSP, syntax
+  highlighting, and a git-aware status line.
+- **Git tab** — read-only-by-default repo browser: branches, status,
+  log, diff, with stage/commit/push/pull on top.
+- **DB tab** — read-only browser for the embedded sled database (chunks,
+  meta, hnsw, transcripts, workspaces, future HTTP collections, …) plus
+  an inline vector-search UI over the indexed code.
+- **Chat pane** — always-on assistant at the bottom that can answer
+  questions or dispatch typed commands to the focused tab.
+- **Inline shell terminal** — backtick-toggle a real shell into the
+  chat slot, so you don't have to leave the app.
+
+## Quick start
+
+### Prerequisites
+
+- **Rust toolchain** — install via <https://rustup.rs>. Edition 2024 is
+  used, so you want a recent stable (1.85+ at time of writing).
+- **A modern terminal** with truecolor support. Image preview also
+  needs a terminal that speaks an inline-graphics protocol (kitty
+  graphics or sixel); without one, image previews fall back to a
+  placeholder.
+- **macOS / Linux** are tested. Windows hasn't been tried; expect
+  rough edges if you do.
+
+### Build & run
 
 ```sh
-cargo run
+git clone https://github.com/dhishumb/kludge
+cd kludge
+cargo run --release
 ```
 
-Recommended external tools (auto-detected, optional):
+First run takes a couple of minutes (release build with link-time
+optimization). Subsequent builds are fast.
 
-- `fzf` — fuzzy file/grep search keys (`f` and `/`)
-- `fd` / `rg` — faster than the `find` / `grep` fallbacks
-- `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server`
-  — LSP diagnostics in the editor
+If you don't want to wait, `cargo run` (debug) works fine — slower
+startup, but identical behavior.
 
-Press `?` inside the app for a full keybind reference, or read
-[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) for the prose version.
+### Install (one-shot)
 
-## Docs
+To put a `kludge` binary on your PATH and seed `~/.kludge/{config.toml,db}`:
 
-| Path                                      | What lives here                                |
-| ----------------------------------------- | ---------------------------------------------- |
-| [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) | Top-level user guide (start here)              |
-| [`docs/guides/files.md`](docs/guides/files.md) | Files-tab walkthrough                       |
-| [`docs/guides/http.md`](docs/guides/http.md)   | HTTP-tab walkthrough                        |
-| [`docs/guides/chat.md`](docs/guides/chat.md)   | Chat pane + multi-agent setup               |
-| [`docs/guides/coder.md`](docs/guides/coder.md) | `!agent` coding-agent loop (in progress)    |
-| [`docs/guides/indexing.md`](docs/guides/indexing.md) | `!index` / `!search` repo RAG          |
-| [`docs/guides/rules.md`](docs/guides/rules.md) | `rules.toml` schema (Phase B)              |
-| [`docs/guides/terminal.md`](docs/guides/terminal.md) | Inline pty terminal                   |
-| [`docs/guides/config.md`](docs/guides/config.md)   | Every key in `~/.kludge/config.toml`     |
-| [`docs/guides/keybindings.md`](docs/guides/keybindings.md) | One-page keybinding cheatsheet   |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)     | Module diagram, data flow                |
-| [`docs/AGENTS.md`](docs/AGENTS.md)         | Multi-agent chat design + phased rollout       |
-| [`docs/CODER.md`](docs/CODER.md)           | Coding-agent layer plan (built on AGENTS.md)   |
+```sh
+./scripts/install.sh
+```
+
+This builds release, installs to `~/.local/bin/kludge` (no sudo), and
+seeds `~/.kludge/`:
+
+```
+~/.kludge/
+├── config.toml             live config (created from examples/config.default.toml)
+├── examples.README.md      index of everything in *.example/
+├── agents.example/         reference: chat-agent definitions (echo, ACP, ollama, broadcast, coder-loop)
+├── routing.example/        reference: router modes (rules / embeddings / tab-aware) + [routes] patterns
+├── rules.example/          reference: rules.toml shape (free-form + machine-checkable lints)
+└── db/                     embedded database (auto-created on first launch)
+```
+
+`config.toml` is left alone if it already exists, so re-running the
+installer is safe. All `*.example/` directories are reference material
+— kludge only reads `config.toml` and `rules.toml`, so nothing in
+there is "live". Re-running the installer rewrites them, so you always
+have the latest samples next to your config.
+
+Open `~/.kludge/examples.README.md` for a guided tour of what each
+sample covers and a suggested order to play with them.
+
+Override targets:
+
+```sh
+PREFIX=/usr/local      ./scripts/install.sh   # /usr/local/bin (needs sudo)
+KLUDGE_CONFIG_DIR=...  ./scripts/install.sh   # different config dir
+SKIP_BUILD=1           ./scripts/install.sh   # reuse target/release/kludge
+```
+
+### Optional helpers (auto-detected, all on `$PATH`)
+
+| Tool                                                                         | Used for                                |
+| ---------------------------------------------------------------------------- | --------------------------------------- |
+| `fzf`                                                                        | Files-tab `f` / `/` fuzzy search        |
+| `fd` / `rg`                                                                  | Faster than `find` / `grep` fallbacks   |
+| `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server` | Editor LSP diagnostics                  |
+| `git`                                                                        | Git tab (shells out)                    |
+| `gh` (logged in via `gh auth login`)                                         | Git tab PR popup (`H`)                  |
+| `ollama` + `nomic-embed-text`                                                | `!index` repo RAG (chat pane)           |
+
+If something isn't installed kludge degrades gracefully — no LSP, no
+fuzzy search, etc. — instead of erroring.
+
+## First 10 minutes (guided tour)
+
+Run this top-to-bottom; it exercises the most-used paths in every tab.
+
+### 0. Sanity check
+
+```sh
+cargo run --release
+```
+
+You should land on the **Files** tab in the directory you launched from.
+Bottom of the screen has the chat pane. If the screen is blank, your
+terminal might be too narrow — kludge needs ~100 cols to be usable.
+
+Press **`?`**. The help overlay should pop up. Any key dismisses it.
+
+### 1. Files tab — browse, preview, search
+
+1. Use `j` / `k` to move the cursor in the middle pane.
+2. `l` (or `→`) to enter a directory. `h` (or `←`) to go up. The right
+   pane previews whatever the cursor is on.
+3. Press `.` — hidden files toggle on/off.
+4. Press `/`. The fuzzy-finder opens and grep matches stream in. Pick
+   one with `Enter`. The Files tab `cd`s to that file's parent and
+   selects it.
+5. Press `f`. Same idea but file names instead of grep.
+6. Move the cursor onto a small text file, press `l`. The right pane
+   becomes a modal editor. Type `:q` to back out (or actually edit
+   it, `:w` to save).
+7. Press `Y` on any file. The full path is now on your system clipboard.
+
+### 2. Editor tab — splits & buffers
+
+1. Press `3` (or `Tab` until you reach Editor).
+2. `:e src/main.rs` (or any path) to open a buffer.
+3. `:vsp src/app.rs` to split vertically. `:sp` for horizontal.
+4. `<space> h` / `<space> l` to bounce between panes (`<space>` is
+   the default leader).
+5. `<space> z` maximizes the current pane; press it again to restore.
+6. `:bn` / `:bp` (or `Tab` / `S-Tab` while in normal mode) cycles
+   buffers in the active pane.
+7. `<space> e` toggles the explorer sidebar. `j` / `k` to move,
+   `Enter` to open a file into the active pane.
+8. `:wsave demo` to save this layout. `:enew`, `<space> z`, mess
+   things up. `:wload demo` puts it back.
+
+If you have a language server on `$PATH`, opening a matching file
+should yield diagnostics within a few seconds — red/yellow underlines,
+plus `E:N W:N` counts in the status line.
+
+### 3. Git tab — status, diff, commit
+
+You need a configured git repo. The simplest config:
+
+```toml
+# ~/.kludge/config.toml
+[git]
+repos = ["~/source"]   # or wherever you keep code
+```
+
+Then:
+
+1. Press `4`.
+2. `r` opens the repo dropdown — pick one. (Auto-rescan happens once
+   per launch; press `r` again to refresh.)
+3. `S` to focus the Status pane. Stage with `s`, unstage with `u`,
+   discard with `d` (`y/N` confirm).
+4. `c` to commit — kludge writes `.git/COMMIT_EDITMSG` with a status
+   template, suspends to `$EDITOR`, then runs `git commit -F` on save.
+5. `L` for the log pane, `Enter` to `git show` the selected commit
+   into the diff pane. Modal motions work in the diff.
+6. `B` for branches, `Enter` to check one out (`y/N` if dirty).
+
+### 4. Chat — ask, attach, run a plan
+
+1. Press **`i`** to focus the chat input (any tab).
+2. Type `!help` and press Enter. The full command list appears.
+3. Type `!agents` — should show the bundled `echo` agent at minimum.
+4. Type a question. Without a real agent configured, you'll get the
+   echo response (it just bounces your text back). That's expected.
+5. Press `Esc` to leave the input.
+6. While unfocused, press `\`. Chat collapses → normal → maximized.
+
+To wire up a real agent, edit `~/.kludge/config.toml` (the default
+file already has commented-out stubs), then `!reload` in chat. See
+[`docs/guides/chat.md`](docs/guides/chat.md).
+
+### 5. Inline terminal & process popup
+
+1. From any tab, press **`` ` ``** (backtick). A real shell opens in the
+   chat slot. Run any command; backtick again to hide it. Backtick a
+   third time to maximize. State is preserved across cycles.
+2. Press **`~`**. The process popup opens — CPU & memory sparklines
+   plus a process list. `/` to filter by name, `K` to SIGTERM (`y/N`
+   confirm). `~` or `Esc` closes it.
+
+### 6. Suspend without quitting
+
+Press `!`. kludge suspends to `$SHELL`. Type `exit` to come back exactly
+where you left off. (No `Ctrl-Z` job-control nonsense — the binary is
+just paused.)
+
+If everything above worked, the build is healthy. If something didn't,
+jump to [Troubleshooting](#troubleshooting).
+
+## The layout
+
+```
++---------------------------------------------------+
+| [1 Files] [2 HTTP] [3 Editor] [4 Git] [5 DB]      |  tab bar
++---------------------------------------------------+
+|                                                   |
+|             active tab body                       |
+|                                                   |
++---------------------------------------------------+
+| > chat input                                      |  chat agent
+| assistant: ...                                    |  (collapsible)
++---------------------------------------------------+
+```
+
+Press `?` at any time for the live keybinding overlay — it always knows
+the current bindings, including any chord/widget context. The hint bar
+between the tab body and the chat input shows the most useful keys for
+where the focus currently is.
+
+## Global keybindings
+
+These work from any tab when no widget is capturing input.
+
+| Key            | Action                                              |
+| -------------- | --------------------------------------------------- |
+| `?`            | Toggle help overlay                                 |
+| `q`            | Quit                                                |
+| `Tab` / `S-Tab`| Cycle tabs                                          |
+| `1`–`9`        | Jump to tab N                                       |
+| `i`            | Focus chat input                                    |
+| `Esc`          | Leave chat / modal / focused widget                 |
+| `\`            | Cycle chat pane: collapsed → normal → maximized     |
+| `` ` ``        | Cycle inline shell terminal (state preserved)       |
+| `!`            | Suspend kludge to `$SHELL`; exit shell to return    |
+| `~`            | Toggle the system / process popup                   |
+
+There are intentionally **no `Ctrl-*` shortcuts** — kludge is meant to
+run inside a terminal multiplexer, and Ctrl combos collide with the
+multiplexer's own keymap.
+
+## Tab 1 — Files
+
+Three panes: parent dir · current dir · preview of the selection. Text
+files preview with syntax highlighting, images render inline (where the
+terminal supports it), SVGs are rasterized, directories show their
+child listing.
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `j` / `k`      | Cursor down / up                        |
+| `h` / `l`      | Up to parent / enter dir or open file   |
+| `g` / `G`      | Top / bottom                            |
+| `.`            | Toggle hidden files                     |
+| `R`            | Re-read directory                       |
+| `e` / `E`      | Open in `$EDITOR` / promote to Editor tab |
+| `o`            | Open in OS default app                  |
+| `Y`            | Copy path to system clipboard           |
+| `f` / `/`      | Fuzzy-find files / fuzzy-grep text      |
+| `y` / `x` / `p`| Yank / cut / paste                      |
+| `a` / `r`      | Add (`name/` for dir) / rename          |
+| `dd`           | Delete (with confirm)                   |
+
+Pressing `l` on a text file drops the right pane into a modal editor —
+`:w`, `:q`, `:wq`, `ZZ`, `ZQ`, `:open` (hand off to `$EDITOR`) all
+work. For real editing, prefer the Editor tab.
+
+### Things to test
+
+- [ ] Browse into a directory you know has lots of files; preview should
+      stay snappy.
+- [ ] Hover over a `.png`, `.jpg`, `.svg` — image renders in the
+      preview pane (terminals without inline-graphics support will show
+      a placeholder; that's expected, not a bug).
+- [ ] `dd` on an empty file or scratch dir; confirm the dialog, watch
+      it disappear.
+- [ ] Yank with `y` then `p` in a different directory.
+- [ ] `Y` on a file, then paste somewhere else — full path arrives.
+
+Detail: [`docs/guides/files.md`](docs/guides/files.md).
+
+## Tab 2 — HTTP
+
+A request builder: collection sidebar on the left, method + URL bar on
+top, tabs in the middle for params / headers / body / auth, response
+pane (status / headers / body) underneath.
+
+Today this is mostly UI scaffolding; persistence into the embedded
+database is in progress. Don't expect end-to-end "save a collection,
+restart, get it back" yet — that's the next milestone.
+
+What works: typing a URL + method, sending a request, seeing the
+response status / headers / body. Use `httpbin.org` or your own
+endpoint to smoke-test it.
+
+Detail: [`docs/guides/http.md`](docs/guides/http.md).
+
+## Tab 3 — Editor
+
+The canonical place to actually edit files. Multi-buffer, arbitrary
+recursive splits, modal editing (normal / insert / visual), LSP
+diagnostics, line-number gutter, and a file-tree sidebar. Inherits the
+host terminal palette — no painted background — so it blends with
+whatever theme you're running.
+
+Open files via `E` on a file in the Files tab, `:e <path>` from any
+buffer, or the explorer sidebar.
+
+| Key                                  | Action                                  |
+| ------------------------------------ | --------------------------------------- |
+| modal motions                        | `h j k l w b 0 $ gg G` etc.             |
+| `i` / `a` / `o`                      | Enter insert mode                       |
+| `Esc`                                | Back to normal mode                     |
+| `:e <path>` / `:enew`                | Open / create scratch buffer            |
+| `:w` / `:q` / `:wq` / `:x`           | Save / close / save+close active buffer |
+| `Tab` / `S-Tab`                      | Cycle active pane through buffer list   |
+| `:b <n>` / `:b <name>`               | Switch to buffer N / by partial path    |
+| `:bn` / `:bp`                        | Next / previous buffer                  |
+| `:bd[!]` / `:bdl` / `:bdr` / `:bdo`  | Close buffer / left / right / others    |
+| `:close[!]`                          | Close active pane (buffer stays in list)|
+| `:sp` / `:vsp` / `:only`             | Horiz / vert split / collapse to one    |
+| `<leader> h/j/k/l`                   | Geometric pane focus (leader = `space`) |
+| `<leader> n` / `<leader> p`          | Cycle through panes                     |
+| `<leader> z`                         | Toggle maximize the active pane         |
+| `<leader> 1..9`                      | Jump to top-level kludge tab N (state preserved) |
+| `Shift + ←/→/↑/↓`                    | Resize the nearest matching divider     |
+| `<leader> e`                         | Toggle the explorer sidebar             |
+| `Y` / `P`                            | Yank line to / paste from system clipboard |
+| `:set nu` / `:set rnu` / `:set nonu` | Line numbers: absolute / relative / off |
+| `:wsave <name>` / `:wload <name>`    | Save / load a named workspace           |
+| `<leader> w n` / `<leader> w p`      | Cycle workspaces                        |
+| `K` (normal mode)                    | LSP hover at the cursor                 |
+| `<leader> d` (normal mode)           | LSP go-to-definition (opens / focuses target file, seeks cursor) |
+| `<leader> a` (normal mode)           | LSP code actions popup                  |
+| `Up` / `Down` (popup open)           | Move selection in completion / code-actions popup |
+| `Enter` (popup open)                 | Accept the selected item                |
+| `Esc` (popup open)                   | Dismiss the popup                       |
+| `(` and `,` (insert mode)            | Auto-trigger LSP signature help         |
+| `:help`                              | Pop the `?` overlay (`?` is search-back in normal mode) |
+
+Workspaces bundle the open buffers + split layout + explorer state +
+line-number mode under a name, persisted across restarts. `:wlist`
+shows them, `:wdel <name>` removes one. `:wload` refuses if any
+current buffer is dirty — save (`:w`) or discard (`:bd!`) first.
+
+Each pane has a status line at the bottom with mode badge, relative
+path, dirty marker, cursor position, current git branch, and LSP
+error/warning counts.
+
+LSP servers spawn lazily per `(language_id, workspace_root)` and are
+reused across files. Diagnostics show as red/yellow underlines plus
+counts in the status line. If the language-server binary isn't on
+`$PATH`, the editor still works as a plain modal editor — no
+diagnostics, but no error either.
+
+**Completion** triggers automatically as you type identifier-like
+characters in insert mode (alphanumerics, `_`, `.`, `:`). A popup
+appears under the cursor; `Up` / `Down` (or `Tab` / `Shift-Tab`) move
+the selection, `Enter` accepts, `Esc` dismisses. When the server
+provides a text edit (most do, including rust-analyzer), the existing
+prefix is replaced cleanly.
+
+**Hover** is `K` in normal mode (the standard vim convention). The
+response renders just above the cursor with a soft cyan border. Any
+keystroke dismisses it.
+
+**Go-to-definition** is `<leader> d` in normal mode. The target file
+opens in the active pane (or the existing buffer is focused if it's
+already open) and the cursor seeks to the symbol. Cross-file jumps
+work the same way.
+
+**Code actions** is `<leader> a` in normal mode. A popup lists the
+available actions at the cursor; `Up`/`Down` navigate, `Enter`
+applies. v1 applies actions whose edit targets the current buffer;
+cross-file edits are reported as "open them and re-run" so nothing
+gets silently rewritten on disk.
+
+**Signature help** auto-triggers in insert mode when you type `(` or
+`,`. A small popup above the cursor shows the function signature with
+the active parameter underlined. Dismissed by `)`, `Esc`, or leaving
+insert mode.
+
+LSP positions are converted between char indices (edtui) and UTF-16
+code units (LSP) on every boundary, so source with non-BMP characters
+(emoji, some CJK) gets the right positions back from servers.
+
+### Things to test
+
+- [ ] Open the same file in two splits, edit one, see the other update
+      (they share the buffer).
+- [ ] `:wsave foo`, quit kludge, relaunch, `:wload foo` — layout
+      restored.
+- [ ] Open a deliberately-broken `.rs` file; LSP underlines should
+      arrive within a few seconds.
+- [ ] In insert mode, start typing an identifier (e.g. `Vec::n`). The
+      completion popup should appear; `Down`/`Enter` to accept.
+- [ ] In normal mode, place the cursor on a function/type name and
+      press `K`. A hover popup with type info / docs appears.
+- [ ] `<space> 1` from inside the editor — flips to Files tab, Editor
+      state preserved when you come back.
+
+## Tab 4 — Git
+
+Read-only-by-default repo browser. Header shows the active repo and
+current branch; three columns stack Branches + Log on the left, Status
+in the middle, Diff on the right (a read-only editor buffer, so modal
+motions work for navigation).
+
+| Key                  | Action                                  |
+| -------------------- | --------------------------------------- |
+| `r` / `R`            | Open repo dropdown / refresh            |
+| `B` / `S` / `L` / `D`| Focus Branches / Status / Log / Diff    |
+| `j` / `k`            | Move cursor in the focused pane         |
+| `Enter` (Status)     | Show diff in the Diff pane              |
+| `Enter` (Log)        | Run `git show` for the selected commit  |
+| `Enter` (Branches)   | Check out the selected branch (`y/N` if dirty) |
+| `s` / `u` / `d`      | Stage / unstage / discard (Status pane) |
+| `A` / `U`            | Stage all / unstage all                 |
+| `c`                  | Commit — opens `$EDITOR` on `.git/COMMIT_EDITMSG`, runs `git commit -F` on save |
+| `P` / `p`            | Push / pull (`--ff-only`)               |
+| `H`                  | Open the PR popup (requires `gh`)       |
+
+Configure repos in `~/.kludge/config.toml`:
+
+```toml
+[git]
+repos = [
+  "~/source/rust",          # parent dir — scanned up to 4 levels deep
+  "~/source/rust/myutils",  # repo itself — included directly
+]
+```
+
+Each path is **either** a repo (if `<path>/.git` exists, included
+directly) **or** a container scanned up to 4 levels deep for `.git`
+markers. `node_modules`, `target`, `build`, and hidden dirs are
+skipped.
+
+When the list is empty (or no `.git` is found under any configured
+path), the tab renders an explicit error pointing back at the config.
+Edit the file and press `r` to rescan without restarting.
+
+### Status indicator
+
+The Status pane uses a two-glyph `XY` column — left is the **index**
+(staged) state, right is the **working tree** (unstaged) state. Reading
+the title bar tells you exactly what `git commit` would pick up:
+
+```
+ Status  staged 2 · unstaged 4
+ ▌  M·  staged       src/main.rs        ← left M = green = staged
+    ·M  unstaged     src/lib.rs         ← right M = yellow = unstaged
+    MM  staged+mod   src/app.rs         ← partial: staged AND new edits
+    ··  ??           untracked          examples/agents/foo.toml
+```
+
+Hit `A` to stage everything in one shot (`git add -A`); `U` to unstage
+everything (`git restore --staged .`).
+
+### Pull requests (`H`)
+
+`H` opens a modal PR list backed by the `gh` CLI (you need `gh` on
+`$PATH` and authed via `gh auth login`).
+
+| Key (in the PR popup)  | Action                                        |
+| ---------------------- | --------------------------------------------- |
+| `j` / `k` (in list)    | Select PR                                     |
+| `Enter` / `l`          | View detail (body + comments)                 |
+| `R`                    | Re-run `gh pr list`                           |
+| `a` (in detail)        | Approve — opens `$EDITOR` for the body, then `gh pr review --approve --body-file` |
+| `c` (in detail)        | Comment — opens `$EDITOR`, then `gh pr comment --body-file` |
+| `o` (in detail)        | Open in browser (`gh pr view --web`)          |
+| `h` / `Backspace`      | Back to the list                              |
+| `q` / `Esc`            | Close the popup                               |
+
+The body editor uses an HTML-comment template — lines starting with
+`<` or `#` are stripped before submit, and an empty body aborts.
+
+Out of v1 scope: hunk-level staging, interactive rebase, conflict
+resolution, stash management, hosted-issue browsing.
+
+### Things to test
+
+- [ ] Edit a tracked file from outside kludge; `R` in the Git tab
+      should pick it up in Status.
+- [ ] `s` to stage, `c` to commit; verify with `git log` outside.
+- [ ] `Enter` on a branch you're not on to check out; `y/N` confirm
+      should appear if you have uncommitted changes.
+- [ ] With several files modified, `A` should stage them all; the title
+      bar should read `staged N · unstaged 0`.
+- [ ] In a repo with open PRs on GitHub, `H` should populate the popup;
+      `Enter` shows the detail; `c` opens `$EDITOR`, save → comment
+      lands on the PR.
+
+## Tab 5 — DB
+
+A read-only browser for the embedded sled database. Three columns:
+**Trees** (every named sled tree on disk) · **Entries** (the keys in
+the focused tree, paginated) · **Detail** (the value at the focused
+key, decoded).
+
+The right-hand pane decodes JSON-shaped values pretty-printed; binary
+values (e.g. the HNSW graph blob) render as `(binary, N bytes)` plus a
+small hex preview. New trees that get added later (HTTP collections,
+saved transcripts, etc.) show up automatically with the same generic
+decoder — no config required.
+
+| Key                  | Action                                          |
+| -------------------- | ----------------------------------------------- |
+| `j` / `k`            | Move cursor in the focused column               |
+| `h` / `l` (or `Tab` / `S-Tab`) | Move focus between Trees / Entries / Detail |
+| `g` / `G`            | Top / bottom of the focused column              |
+| `R`                  | Re-discover trees + reload the focused one      |
+| `M`                  | Load more (next 200 keys, or 2× top-K in vector mode) |
+| `/`                  | Inline filter on the focused tree's keys (Esc cancels) |
+| `v`                  | Vector-search prompt (top-K cosine over indexed chunks) |
+| `Enter` (vector)     | Open the selected chunk's file in the Editor tab |
+
+### Vector search
+
+`v` opens an inline `vector>` prompt at the top of the entries column.
+Type a query, hit `Enter`, and the entries list flips to ranked chunk
+hits with score, path, line range. `M` doubles top-K and re-runs.
+`Esc` returns to plain browsing.
+
+`Enter` on a hit fires `OpenInEditorTab` — the Editor tab opens (or
+focuses) the file. The chunk's repo-relative path is resolved to an
+absolute path by reading `repo_root` from the matching chunk record,
+so this works across repos as long as the index recorded them.
+
+### Things to test
+
+- [ ] Open the tab — Trees column should list `coder/index/{chunks,meta,hnsw}`
+      after a `!index` run, plus `chat/transcripts` if you've saved any.
+- [ ] Move cursor in Entries — Detail should decode JSON entries
+      pretty-printed; the `hnsw/blob` entry should show a hex preview.
+- [ ] `v` → type `parse error handling` (or any query) → results
+      should populate within a second or two.
+- [ ] `Enter` on a vector hit → flips to the Editor tab with the file
+      open.
+- [ ] `M` in browse mode on a big tree (e.g. `coder/index/chunks`) →
+      next 200 keys load.
+
+
+
+Always-on. Press `i` to focus it, `Esc` to leave. `\` cycles the pane
+between collapsed, normal, and maximized.
+
+The agent can answer questions, or dispatch commands to whichever tab
+is focused (e.g. *"GET this URL"*, *"open the parent directory"*).
+
+The pane title shows the current routing decision and running token
+total: `chat (focused) · route: auto→<agent> · ∑12.3k in / 4.2k out`.
+
+### Transcript navigation
+
+While chat is focused:
+
+| Key             | Action                                |
+| --------------- | ------------------------------------- |
+| `↑` / `↓`       | Scroll one line                       |
+| `PgUp` / `PgDn` | Scroll one viewport                   |
+| `Home`          | Top of transcript                     |
+| `End`           | Jump to bottom and re-arm auto-follow |
+
+When you scroll up, a yellow `↓ N more · End to follow` chip pins to
+the bottom-right.
+
+### `@`-picker for ad-hoc context
+
+While the chat input is empty, `@` opens a picker for queueing context
+onto the next turn:
+
+| Chord  | Action                                            |
+| ------ | ------------------------------------------------- |
+| `@p`   | Attach a system / process snapshot                |
+| `@x`   | Clear all queued attachments                      |
+| `@@`   | Toggle **sticky mode** — queued attachments survive across turns until `@x`/`!detach` |
+| `@?`   | Show picker help in the transcript                |
+| `Esc`  | Cancel picker                                     |
+
+The status line above the input shows the queue count and a 📌 marker
+when sticky mode is on.
+
+### Setting up a real agent
+
+Default config ships with one in-process **echo** agent for plumbing
+tests. Real agents speak the Agent Client Protocol (ACP) — kludge
+spawns their binary and talks JSON-RPC 2.0 over stdio.
+
+Drop-in samples live in [`examples/agents/`](examples/agents/) — copy
+what you need into `~/.kludge/config.toml`:
+
+| File                                                                  | Use case                                            |
+| --------------------------------------------------------------------- | --------------------------------------------------- |
+| [`acp-agent.toml`](examples/agents/acp-agent.toml)                    | Generic ACP-over-stdio agent template               |
+| [`ollama-local.toml`](examples/agents/ollama-local.toml)              | Local LLM through an Ollama ACP shim                |
+| [`broadcast.toml`](examples/agents/broadcast.toml)                    | Two agents + fan-out + merge by vote                |
+| [`coder-loop.toml`](examples/agents/coder-loop.toml)                  | Wire planner / coder / reviewer for `!agent`        |
+
+After editing the config:
+
+1. In chat, run `!reload`.
+2. `!agents` — confirm it shows up (`live`/`idle` per-agent).
+3. `!route <name>` pins routing to it for the rest of the session.
+   `!route auto` reverts.
+4. Set `default_routing = "<name>"` in `[chat]` to make it the
+   startup default; `!reload`.
+
+### Common chat commands
+
+| Command                     | Action                                                |
+| --------------------------- | ----------------------------------------------------- |
+| `!help`                     | List all commands in the transcript                   |
+| `!agents`                   | List agents and per-agent session state               |
+| `!route <name>` / `auto`    | Pin / unpin routing                                   |
+| `!broadcast`                | Toggle one-shot fan-out                               |
+| `!attach <path>`            | Queue a file for the next turn                        |
+| `!file <p>[:s[-e]]`         | Read file (with line range) into next-turn context    |
+| `!grep <pattern>`           | Run `rg` (or `grep -rn`); attach output               |
+| `!sh <cmd>`                 | Run `sh -c <cmd>`; attach `cmd / exit / stdout / stderr` |
+| `!ctx`                      | Dump active tab's context into the transcript         |
+| `!reload`                   | Re-read `~/.kludge/config.toml`                       |
+| `!cancel`                   | Send `session/cancel` to every live agent             |
+| `!save <name>` / `!load`    | Persist / restore transcripts                         |
+| `!apply [--yolo]`           | Execute the most recent plan (gates per-step on y/n)  |
+| `!index [path] [--reset]`   | Walk + embed the repo for RAG. Also captures a directory map. |
+| `!search <query>`           | Cosine top-k snippets over the indexed repo           |
+| `!tree`                     | Show the directory map captured by the last `!index`  |
+| `!agent [--dry] <utt>`      | Run the full coder loop                               |
+
+Full reference: [`docs/guides/chat.md`](docs/guides/chat.md).
+
+### Coding-agent loop (one-time setup)
+
+```sh
+ollama serve &
+ollama pull nomic-embed-text       # embedding model for the index
+# uncomment a real ACP agent in ~/.kludge/config.toml
+cargo run
+# in chat (press i):
+!reload
+!index            # walks the repo, embeds chunks, captures a directory map
+!tree             # eyeball the captured map
+!agent <what you want kludge to do>
+```
+
+`!index` does two things in one pass: it embeds text-file chunks into
+the HNSW vector store (drives `!search` + the `!agent` retrieval), and
+it captures the full directory layout (drives `!tree` and gets
+injected into the planner's system context so the agent knows the
+repo shape). Re-runs are incremental — only changed files are re-embedded.
+
+Walkthrough: [`docs/guides/coder.md`](docs/guides/coder.md).
+
+## Inline terminal
+
+Backtick (`` ` ``) cycles a real shell terminal through hidden →
+normal → maximized in the chat slot. State is preserved across cycles,
+so you can leave a long-running command going while you flip back to a
+tab.
+
+Use it for quick `git`, `cargo`, `ls -la` checks without exiting kludge.
+For something that needs the full terminal, use `!` instead — that
+suspends the whole app to `$SHELL`.
+
+Detail: [`docs/guides/terminal.md`](docs/guides/terminal.md).
+
+## System / process popup
+
+`~` from any tab pops a modal overlay: CPU% and used-memory% sparklines
+across the last 60 samples (1 s tick), load averages, total/used
+memory, and a search-filterable list of processes sorted by CPU.
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `j` / `k`      | Select next / previous process          |
+| `/`            | Filter mode (name / pid / cmd)          |
+| `K`            | SIGTERM the selected process (`y/N` confirm) |
+| `g`            | Swap which sparkline is highlighted     |
+| `~` / `Esc`    | Close                                   |
+
+The sampler runs once per second whether the popup is open or not, so
+opening it is instant.
+
+## Configuration
+
+`~/.kludge/config.toml` is auto-created on first run. Common keys:
+
+```toml
+[chat]
+attach_active_tab = true     # auto-attach focused tab's context to each turn
+default_routing   = "auto"   # "auto" | "broadcast" | "<agent name>"
+
+[router]
+mode     = "rules"           # "rules" | "embeddings"
+fallback = "<agent name>"    # optional: re-prompt this agent on timeout
+
+[editor]
+leader       = "space"       # any single character
+line_numbers = "absolute"    # "absolute" | "relative" | "off"
+
+[git]
+repos = ["~/source", "~/work"]
+
+[[agents]]
+name        = "echo"
+kind        = "in-process"
+description = "bounces input back; useful for plumbing tests"
+```
+
+Override paths via:
+
+- `KLUDGE_CONFIG_PATH=…` — config location
+- `KLUDGE_DB_PATH=…`     — embedded database location
+
+Full schema: [`docs/guides/config.md`](docs/guides/config.md).
+
+## Where things live on disk
+
+| Path                          | What                                            |
+| ----------------------------- | ----------------------------------------------- |
+| `~/.kludge/config.toml`       | App config (chat, agents, routes, git repos)    |
+| `~/.kludge/rules.toml`        | Optional — coder-loop rules (user-level)        |
+| `<repo>/.kludge/rules.toml`   | Optional — coder-loop rules (project-level, checked in) |
+| `~/.kludge/examples.README.md`| Index of everything in `*.example/`             |
+| `~/.kludge/agents.example/`   | Reference: chat-agent definitions               |
+| `~/.kludge/routing.example/`  | Reference: router modes + `[routes]` patterns   |
+| `~/.kludge/rules.example/`    | Reference: `rules.toml` shape                   |
+| `~/.kludge/db/`               | Embedded database (HTTP, transcripts, workspaces, coder index) |
+
+`config.toml` and `db/` are auto-created on first launch. The
+`*.example/` folders are only populated by the install script — if
+you ran `cargo run` without it, they won't exist; run
+`./scripts/install.sh` to drop them in (or read the snippets from
+[`examples/`](examples/) in the repo).
+
+To inspect what's actually persisted in `~/.kludge/db/`, jump to the
+**DB tab** (tab 5) inside kludge — it's a read-only sled browser that
+discovers trees automatically.
+
+If kludge ever gets into a weird state, deleting `~/.kludge/db/` is
+safe — you'll lose saved transcripts and named workspaces, but the
+binary will recreate the database on next launch. Don't delete it
+while kludge is running.
+
+## Troubleshooting
+
+### kludge starts up to a black or garbled screen
+
+- Make sure your terminal window is at least ~100 cols × 30 rows.
+- Try a different terminal emulator — some older or minimal terminals
+  don't render well. Use any modern truecolor terminal.
+- If you're inside a multiplexer with `TERM` unset, try
+  `TERM=xterm-256color cargo run --release`.
+
+### "build fails" on first run
+
+- Run `rustup update` and try again — kludge needs Rust 1.85+.
+- On Linux you may need `pkg-config` and `libssl-dev` (or
+  `openssl-devel`) for HTTP/TLS dependencies. The release build uses
+  rustls so this is rare.
+- If a *specific* crate fails, file an issue with the full error
+  output.
+
+### Files tab `f` / `/` does nothing
+
+- Both keys require `fzf` on `$PATH`. `which fzf` to confirm.
+- `f` additionally needs `fd` *or* `find`; `/` needs `rg` *or* `grep`.
+- If the fuzzy-finder exits without a selection (Esc), the keys are a
+  no-op — that's expected.
+
+### Editor: no diagnostics on a `.rs` / `.ts` / `.py` / `.go` file
+
+- Check the language server is on `$PATH`: `which rust-analyzer`,
+  `which gopls`, etc.
+- LSP startup can take 5–15 s on first open; give it a moment.
+- If the workspace root looks wrong, kludge walks up from the file
+  looking for `Cargo.toml` / `package.json` / `.git`. No marker → no
+  workspace → no LSP.
+- LSP failures are silent on purpose (the editor still works as a
+  plain modal editor). Re-launch with
+  `RUST_LOG=async_lsp=debug cargo run --release` for details.
+
+### Git tab says "no repos found"
+
+- `~/.kludge/config.toml` → `[git] repos = [...]` is empty or none of
+  the listed paths actually contain a `.git`.
+- Hidden dirs, `node_modules`, `target`, `build` are skipped during
+  the scan. If your repo is nested under one of those, point at it
+  directly: `repos = ["~/path/to/specific/repo"]`.
+- After editing the config, **press `r`** in the Git tab — no need to
+  restart.
+
+### Chat: "agent xyz: connection refused" / hangs
+
+- For ACP agents, `which <command>` to confirm the binary is on
+  `$PATH`. The `command` array in `[[agents]]` is run literally.
+- `!reset` drops the cached session so the next prompt re-spawns.
+- `!cancel` aborts every in-flight session.
+- For `!index` / embeddings, the embedding service (`ollama serve`)
+  must be running and the model must be pulled
+  (`ollama pull nomic-embed-text`).
+
+### Inline terminal opens but is blank
+
+- Backtick toggles between hidden / normal / maximized — you might
+  have skipped past the size you wanted. Press it again.
+- The shell defaults to `$SHELL` falling back to `/bin/sh`. If
+  `$SHELL` points at something missing, the pty will fail silently.
+
+### "I deleted a file with `dd` and want it back"
+
+There is no undo. The Files tab uses real `unlink` / `rmdir`, not a
+trash can. Use a filesystem snapshot or git.
+
+### kludge ate my keystrokes / focus is stuck
+
+- `Esc` exits most modal states. If chat is focused, `Esc` returns to
+  the tab.
+- If the inline terminal is open and grabby, `` ` `` toggles it.
+- Last resort: `q` quits cleanly. Force-quit with another window:
+  `pkill kludge`.
+
+## Known limitations & rough edges
+
+- **HTTP tab** is mostly UI scaffolding. Sending requests works;
+  saving collections and environments doesn't yet.
+- **Editor**: LSP positions assume UTF-8 == UTF-16 code units. Files
+  with non-BMP characters (emoji, some CJK) will produce incorrect
+  diagnostic ranges. ASCII / BMP source is fine.
+- **Editor**: code actions only apply edits targeting the active
+  buffer (cross-file `WorkspaceEdit::changes` are surfaced as a skip).
+  No `Command`-only actions (those need `workspace/executeCommand`,
+  not wired). No `document_changes` (newer-style versioned edits).
+- **Git tab**: no hunk-level staging, no interactive rebase, no
+  conflict resolution UI, no stash management, no hosted-PR/issue
+  integration.
+- **Files tab editor**: best for quick edits. The Editor tab is the
+  real one.
+- **No `Ctrl-*` shortcuts**, ever — the multiplexer would eat them.
+- **No undo** for destructive Files-tab operations (delete, rename,
+  cut+paste collisions).
+- **Windows** is not tested. Probably broken; PRs welcome.
+- **Image preview** quality depends on terminal: terminals with
+  inline-graphics protocols render images directly; everything else
+  shows a placeholder.
+
+## Tips & gotchas
+
+- **`?` always knows**. The help overlay updates with context — if
+  you're not sure what a key does *here*, hit `?`.
+- **`<leader>` defaults to `space`.** Set it to anything else with
+  `[editor] leader = "<char>"`. `<space>` motions in normal mode
+  still work; the leader only intercepts when followed by a
+  leader-aware key.
+- **`?` is search-backwards in normal mode.** Inside the editor, `?`
+  triggers search instead of the help overlay. Use `:help` (or `:h`)
+  to pop the overlay from inside a buffer.
+- **`!` to suspend** is much friendlier than `Ctrl-Z` — kludge
+  cleanly releases the alternate screen + raw mode, you get your
+  shell back, `exit` returns you exactly where you were.
+- **Workspaces are persisted in the embedded database** — deleting
+  `~/.kludge/db/` wipes them. Saved transcripts live there too.
+- **The chat agent can drive tabs.** Try `i`, then "open the parent
+  directory" while focused on the Files tab. Whether this works
+  depends on the configured agent.
+- **Don't delete `~/.kludge/db/` while kludge is running.** Quit
+  first, then nuke it.
+
+## FAQ
+
+**Q: Is this production-ready?**
+No. Treat it as a hobbyist tool. Filing bugs is welcome.
+
+**Q: Why not just use separate single-purpose tools for each of these?**
+You probably should. kludge exists because keeping all of them in
+one process with one chat agent is a UX I wanted.
+
+**Q: Does it work over SSH?**
+Yes, as long as your local terminal supports the rendering. Image
+previews require a terminal with an inline-graphics protocol reaching
+through the SSH session.
+
+**Q: Does it work inside a terminal multiplexer?**
+Yes — that's the primary use case. There are deliberately no
+`Ctrl-*` shortcuts so it doesn't fight the multiplexer.
+
+**Q: Can I use modal keybinds in chat?**
+No. Chat input is a plain readline-ish field today. The Editor and
+Files-tab editor use real modal editing.
+
+**Q: Why "kludge"?**
+Because it is one. The name's an accurate hazard label.
+
+## Filing a useful bug report
+
+Open an issue at <https://github.com/dhishumb/kludge/issues>. The
+faster I (or anyone) can reproduce, the faster it gets fixed.
+
+Please include:
+
+1. **What you did** — exact keys / commands, in order.
+2. **What you expected** — even if it seems obvious.
+3. **What happened** — error message, screenshot/recording if visual.
+4. **Environment**:
+   - `kludge --version` (or the commit SHA you built from)
+   - OS + version (`uname -a`)
+   - Terminal emulator + version
+   - Inside a multiplexer? (which one, version)
+   - Rust version (`rustc --version`)
+5. **Logs**: relaunch with
+   `RUST_BACKTRACE=1 RUST_LOG=kludge=debug,async_lsp=debug cargo run --release`
+   and paste the relevant tail.
+6. **Config**: `~/.kludge/config.toml` if it's relevant. Redact API
+   keys.
+
+For visual / layout bugs, a terminal recording (`asciinema rec`) or a
+screenshot of the broken state is gold.
+
+## Going deeper
+
+| Path                                              | What lives here                                |
+| ------------------------------------------------- | ---------------------------------------------- |
+| [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)        | Earlier user guide; this README is the up-to-date one |
+| [`docs/guides/files.md`](docs/guides/files.md)    | Files-tab walkthrough                          |
+| [`docs/guides/http.md`](docs/guides/http.md)      | HTTP-tab walkthrough                           |
+| [`docs/guides/chat.md`](docs/guides/chat.md)      | Chat pane + multi-agent setup                  |
+| [`docs/guides/coder.md`](docs/guides/coder.md)    | `!agent` coding-agent loop                     |
+| [`docs/guides/indexing.md`](docs/guides/indexing.md) | `!index` / `!search` repo RAG               |
+| [`docs/guides/rules.md`](docs/guides/rules.md)    | `rules.toml` schema                            |
+| [`docs/guides/terminal.md`](docs/guides/terminal.md) | Inline shell terminal                       |
+| [`docs/guides/config.md`](docs/guides/config.md)  | Every key in `~/.kludge/config.toml`           |
+| [`docs/guides/keybindings.md`](docs/guides/keybindings.md) | One-page keybinding cheatsheet         |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)    | Module diagram, data flow                      |
+| [`docs/AGENTS.md`](docs/AGENTS.md)                | Multi-agent chat design + phased rollout       |
+| [`docs/CODER.md`](docs/CODER.md)                  | Coding-agent layer plan                        |
 
 ## Repo guide
 
@@ -65,7 +989,7 @@ Press `?` inside the app for a full keybind reference, or read
 | -------------------------- | ------------------------------------------------ |
 | `src/`                     | App source. Tabs under `src/tabs/<name>/`.       |
 | `CLAUDE.md`                | Project guidance for AI contributors.            |
-| `.claude/agents/`          | Specialist agents (Ratatui, sled).               |
+| `.claude/agents/`          | Specialist sub-agents used during development.   |
 | `.claude/skills/add-tab/`  | Step-by-step for adding a new tab.               |
 
 ## License
@@ -75,8 +999,4 @@ Copyright (c) Vikram Gupta <dhishumb@users.noreply.github.com>
 This project is licensed under the MIT license ([LICENSE] or
 <http://opensource.org/licenses/MIT>).
 
-[Ratatui]: https://ratatui.rs
-[sled]: https://github.com/spacejam/sled
-[edtui]: https://github.com/preiter93/edtui
-[async-lsp]: https://github.com/oxalica/async-lsp
 [LICENSE]: ./LICENSE

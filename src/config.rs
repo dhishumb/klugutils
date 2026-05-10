@@ -86,6 +86,16 @@ pub struct CoderIndexConfig {
     pub exclude: Vec<String>,
     pub respect_gitignore: bool,
     pub max_file_bytes: u64,
+    /// Cap on the number of directory-tree lines included in the
+    /// planner's prompt. `0` means "no cap" — send the whole tree, no
+    /// matter how large the repo is. Mostly relevant when you have a
+    /// model with a tight context window; large frontier models can
+    /// take the full tree fine.
+    pub max_dir_map_lines: usize,
+    /// Cap on the number of directory-tree lines printed in response
+    /// to `!tree` in chat. `0` means no cap. Independent from the
+    /// planner cap above.
+    pub max_dir_map_chat_lines: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -254,6 +264,12 @@ impl Default for CoderIndexConfig {
             ],
             respect_gitignore: true,
             max_file_bytes: 1_000_000,
+            // 0 = no cap. Default to "send everything" so big repos
+            // don't get a silently-truncated tree in the planner prompt.
+            max_dir_map_lines: 0,
+            // For !tree we still want a sensible default cap so we
+            // don't carpet-bomb the transcript on a 50k-file repo.
+            max_dir_map_chat_lines: 1000,
         }
     }
 }

@@ -21,6 +21,7 @@ use ratatui::{
 use ratatui_image::picker::Picker;
 
 use crate::{
+    agents::index::Index,
     chat::ChatPane,
     config::Config,
     lsp::LspManager,
@@ -28,7 +29,7 @@ use crate::{
     store::Store,
     sysmon::SysMonitor,
     tabs::{
-        HelpSection, Tab, TabAction, editor::EditorTab, files::FilesTab, git::GitTab,
+        HelpSection, Tab, TabAction, db::DbTab, editor::EditorTab, files::FilesTab, git::GitTab,
         http::HttpTab,
     },
     term::TerminalPane,
@@ -88,11 +89,23 @@ impl App {
         config: Arc<Config>,
         config_warning: Option<String>,
     ) -> Self {
+        // The coder index is shared between the chat pane (which writes
+        // it via !index and reads it for !search / !agent) and the new
+        // DB tab (read-only browser + vector search UI). One Arc, two
+        // consumers — keeps the HNSW cache in one place.
+        let embed_client = Arc::new(crate::agents::embeddings::EmbeddingClient::new(
+            config.router.embeddings.clone(),
+        ));
+        let index = Arc::new(
+            Index::open(&store, embed_client, rt.clone(), config.coder.index.clone())
+                .expect("open coder index trees"),
+        );
         let tabs: Vec<Box<dyn Tab>> = vec![
             Box::new(FilesTab::new(picker, lsp.clone())),
             Box::new(HttpTab::new(store.clone(), rt.clone())),
             Box::new(EditorTab::new(lsp, config.clone(), store.clone())),
             Box::new(GitTab::new(rt.clone(), config.clone())),
+            Box::new(DbTab::new(store.clone(), index.clone(), rt.clone())),
         ];
         let editor_idx = 2;
         let sysmon = SysMonitor::spawn(&rt);
@@ -100,7 +113,7 @@ impl App {
             tabs,
             active: 0,
             editor_idx,
-            chat: ChatPane::new(GOAL, config, config_warning, rt, store, sysmon.clone()),
+            chat: ChatPane::new(GOAL, config, config_warning, rt, store, sysmon.clone(), index),
             chat_focused: false,
             chat_state: ChatState::Normal,
             terminal: None,

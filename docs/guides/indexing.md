@@ -26,14 +26,30 @@ isn't pulled. Watch the chat for `embed failed for <path>: …` errors.
 
 | Command                          | Effect                                                         |
 | -------------------------------- | -------------------------------------------------------------- |
-| `!index`                         | Walk the current working directory, embed changed files, report stats. |
+| `!index`                         | Walk the current working directory, embed changed files, capture a directory map, report stats. |
 | `!index <path>`                  | Walk an explicit path instead of cwd.                          |
 | `!index --reset`                 | Drop every stored chunk and meta, then walk + embed from scratch. |
 | `!search <query>`                | Top-`coder.top_k` cosine hits as `score path:start-end first-line`. |
+| `!tree`                          | Print the directory map captured by the last `!index`.         |
 
 `!index` is **incremental** — it tracks each file's mtime in a sled
 side-tree and only re-embeds changed files. Files that vanish between
 runs have their chunks dropped automatically.
+
+## Directory map
+
+Alongside the embedded chunks, every `!index` run captures a sorted
+list of every walked file (binaries / oversized files / excluded paths
+included — the goal is structural completeness, not retrieval). The
+map persists under the `dir_map` key in the `coder/index/meta` tree
+and feeds two consumers:
+
+- **`!tree`** in chat — pretty-prints the captured map. Truncated by
+  `[coder.index] max_dir_map_chat_lines` (default 1000; 0 = unlimited).
+- **The planner prompt** in `!agent` runs — the planner sees the
+  layout under a `[repo layout — captured by !index]` section so it
+  can reason about file organization, not just embeddings. Capped by
+  `[coder.index] max_dir_map_lines` (default 0 = unlimited).
 
 ## What gets indexed
 
@@ -57,11 +73,15 @@ Everything sits under `[coder.index]` in `~/.kludge/config.toml`:
 
 ```toml
 [coder.index]
-chunk_lines       = 80     # window size in lines
-chunk_overlap     = 16     # overlap between adjacent windows
-respect_gitignore = true
-max_file_bytes    = 1000000
-exclude = ["target/", "node_modules/", ".git/", "dist/", "build/", ".kludge/"]
+chunk_lines            = 80      # window size in lines
+chunk_overlap          = 16      # overlap between adjacent windows
+respect_gitignore      = true
+max_file_bytes         = 1000000
+exclude                = ["target/", "node_modules/", ".git/", "dist/", "build/", ".kludge/"]
+# Cap on directory-map lines sent to the planner. 0 = unlimited (default).
+max_dir_map_lines      = 0
+# Cap on directory-map lines printed by !tree. 0 = unlimited.
+max_dir_map_chat_lines = 1000
 ```
 
 Smaller windows → more, finer-grained chunks (better local recall,
@@ -74,11 +94,15 @@ indexing prose.
 | Path                                 | What                                                  |
 | ------------------------------------ | ----------------------------------------------------- |
 | `~/.kludge/db/coder/index/chunks/`   | One JSON record per chunk (path, lines, content, embedding). |
-| `~/.kludge/db/coder/index/meta/`     | Per-file mtime + chunk-ID list for incremental re-embed. |
+| `~/.kludge/db/coder/index/meta/`     | Per-file mtime + chunk-ID list (incremental re-embed) and the persisted directory map (`dir_map` key). |
 | `~/.kludge/db/coder/index/hnsw/`     | Bincoded HNSW blob built by `instant-distance`. Rebuilt at the end of every `!index` run when chunks change. |
 
 Trees inside the same sled DB used by the rest of kludge. Override the
 DB path with `KLUDGE_DB_PATH=…`.
+
+To poke at any of these from inside kludge without leaving the app,
+jump to **tab 5 (DB)** — read-only sled browser with inline vector
+search.
 
 ## Embedding model
 

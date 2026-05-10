@@ -7,5 +7,5 @@
 pub mod cmd;
 pub mod repo;
 
-pub use cmd::{Branch, Commit, FileStatus, GitOp, GitOutcome, StatusKind};
+pub use cmd::{Branch, Commit, FileStatus, GitOp, GitOutcome, Pr, PrDetail, StatusKind};
 pub use repo::{Repo, discover_repos};

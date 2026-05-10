@@ -56,7 +56,7 @@ pub struct ChatPane {
 
     transcripts_tree: sled::Tree,
     ctx_jobs: Vec<CtxJob>,
-    index: Index,
+    index: Arc<Index>,
     rules: Rules,
     coder: Coder,
     coder_run: Option<CoderRun>,
@@ -255,23 +255,12 @@ impl ChatPane {
         rt: Handle,
         store: Arc<Store>,
         sysmon: Arc<crate::sysmon::SysMonitor>,
+        index: Arc<Index>,
     ) -> Self {
         let transcripts_tree = store
             .tree(TREE_TRANSCRIPTS)
             .expect("open chat/transcripts tree");
         let agents = AgentManager::new(config.clone(), rt.clone());
-        let embed_client = std::sync::Arc::new(
-            crate::agents::embeddings::EmbeddingClient::new(
-                config.router.embeddings.clone(),
-            ),
-        );
-        let index = Index::open(
-            &store,
-            embed_client,
-            rt.clone(),
-            config.coder.index.clone(),
-        )
-        .expect("open coder index trees");
         let coder = Coder::new(config.clone());
         let (rules, rule_warnings) = Rules::load();
         let mut transcript: Vec<Entry> = Vec::new();
@@ -1142,6 +1131,7 @@ impl ChatPane {
             "clear" => self.cmd_clear(),
             "index" => self.cmd_index(&rest),
             "search" => self.cmd_search(&rest),
+            "tree" => self.cmd_tree(&rest),
             "rules" => self.cmd_rules(&rest),
             "lint" => self.cmd_lint(&rest),
             "agent" => self.cmd_agent(&rest),
@@ -1465,13 +1455,14 @@ impl ChatPane {
         match self.index.index_repo(&path) {
             Ok(stats) => {
                 self.transcript.push(Entry::System(format!(
-                    "indexed {} file(s) ({} skipped, {} walked); {} chunk(s) added, {} removed; {} total · {} ms",
+                    "indexed {} file(s) ({} skipped, {} walked); {} chunk(s) added, {} removed; {} total · dir map: {} entries · {} ms",
                     stats.files_indexed,
                     stats.files_skipped,
                     stats.files_walked,
                     stats.chunks_added,
                     stats.chunks_removed,
                     self.index.chunk_count(),
+                    stats.dir_map_files,
                     stats.elapsed_ms,
                 )));
             }
@@ -1479,6 +1470,24 @@ impl ChatPane {
                 .transcript
                 .push(Entry::Error(format!("index failed: {e}"))),
         }
+    }
+
+    fn cmd_tree(&mut self, _rest: &[&str]) {
+        let cap = self.config.coder.index.max_dir_map_chat_lines;
+        let body = truncate_tree(&self.index.directory_map_text(), cap);
+        self.transcript.push(Entry::System(body));
+    }
+
+    /// Used to inject the directory map into planner / coder / reviewer
+    /// prompts. Honours `[coder.index] max_dir_map_lines` (0 = unlimited).
+    /// Returns an empty string when no `!index` has been run yet so the
+    /// planner just skips the section.
+    fn dir_map_for_prompt(&self) -> String {
+        let text = self.index.directory_map_text();
+        if text.trim().is_empty() || text.starts_with("(no index yet") {
+            return String::new();
+        }
+        truncate_tree(&text, self.config.coder.index.max_dir_map_lines)
     }
 
     fn cmd_search(&mut self, rest: &[&str]) {
@@ -1652,6 +1661,7 @@ impl ChatPane {
             format!("{} ({})", test.command.join(" "), test.source)
         };
 
+        let dir_map = self.dir_map_for_prompt();
         let prompt_text = build_prompt(&PromptInputs {
             utterance: &utterance,
             rules_block: &self.rules.system_prompt(),
@@ -1662,6 +1672,7 @@ impl ChatPane {
             coder: &coder_label,
             reviewer: &reviewer_label,
             hits: &hits,
+            dir_map: &dir_map,
             max_steps: self.config.coder.iteration.max_steps_total.max(1),
             max_lines_per_hit: 60,
         });
@@ -2959,6 +2970,7 @@ impl ChatPane {
             "!clear               clear the chat transcript (sessions stay live)",
             "!index [path] [--reset]  walk the repo, embed text files, persist for !search",
             "!search <query>      cosine search the index, top-k snippets",
+            "!tree                show the directory map captured by the last !index",
             "!rules [reload]      list (or reload) merged rules + lint count",
             "!lint <path>         run native lints over a single file",
             "!agent [--dry] <utt> coder loop: plan → per-step generate → !apply-style confirm + run",
@@ -3564,6 +3576,25 @@ fn parse_range(s: &str) -> Option<(usize, usize)> {
         }
         Some((n, n))
     }
+}
+
+/// Cap a directory-tree string to `max_lines`. `max_lines == 0` means
+/// "no cap, send everything" — useful for big repos where you want
+/// the planner to see the whole layout. Otherwise adds a one-line
+/// tail with the dropped count so the consumer sees it was truncated.
+fn truncate_tree(text: &str, max_lines: usize) -> String {
+    if max_lines == 0 {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max_lines {
+        return text.to_string();
+    }
+    let head = lines[..max_lines].join("\n");
+    format!(
+        "{head}\n… ({} more entries — full map persisted in the index)",
+        lines.len() - max_lines
+    )
 }
 
 fn clip(s: &str, max: usize) -> String {

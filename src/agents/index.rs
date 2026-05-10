@@ -28,6 +28,7 @@ const CHUNKS_TREE: &str = "coder/index/chunks";
 const META_TREE: &str = "coder/index/meta";
 const HNSW_TREE: &str = "coder/index/hnsw";
 const REPO_META_KEY: &[u8] = b"repo_meta";
+const DIR_MAP_KEY: &[u8] = b"dir_map";
 const HNSW_BLOB_KEY: &[u8] = b"blob";
 const HNSW_FORMAT_VERSION: u8 = 1;
 
@@ -78,6 +79,20 @@ pub struct IndexStats {
     pub chunks_added: usize,
     pub chunks_removed: usize,
     pub elapsed_ms: u128,
+    /// Total entries in the persisted directory map (every file the
+    /// walk surfaced — embedded, skipped-binary, skipped-too-big alike).
+    pub dir_map_files: usize,
+}
+
+/// Persisted directory snapshot, captured during `!index`. Decoupled
+/// from the chunk store so it can be served without scanning HNSW.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DirMap {
+    /// Repo root that produced this map (canonicalised). Used as a
+    /// sanity check on the loader.
+    root: String,
+    /// Repo-relative paths, sorted.
+    files: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +166,10 @@ impl Index {
         let mut chunks_added = 0usize;
         let mut chunks_removed = 0usize;
         let mut still_present: Vec<String> = Vec::new();
+        // Every file the walker surfaced (excluded ones included). Used
+        // to build the persisted directory map so the agent has a
+        // structural picture of the repo without iterating HNSW chunks.
+        let mut all_files: Vec<String> = Vec::new();
 
         for entry in walker {
             let Ok(entry) = entry else { continue };
@@ -167,6 +186,7 @@ impl Index {
             };
             let rel_str = rel.to_string_lossy().into_owned();
             walked += 1;
+            all_files.push(rel_str.clone());
 
             if self.is_excluded(&rel_str) {
                 skipped += 1;
@@ -277,6 +297,15 @@ impl Index {
             let _ = self.rebuild_hnsw();
         }
 
+        all_files.sort();
+        all_files.dedup();
+        let dir_map = DirMap {
+            root: repo_str.clone(),
+            files: all_files,
+        };
+        let dir_map_files = dir_map.files.len();
+        self.store_dir_map(&dir_map)?;
+
         Ok(IndexStats {
             files_walked: walked,
             files_indexed: indexed,
@@ -284,6 +313,7 @@ impl Index {
             chunks_added,
             chunks_removed,
             elapsed_ms: start.elapsed().as_millis(),
+            dir_map_files,
         })
     }
 
@@ -416,6 +446,41 @@ impl Index {
         Ok(())
     }
 
+    /// Sorted list of every file the last `!index` walk surfaced
+    /// (including binaries and excluded paths). Empty when no index has
+    /// been built yet.
+    pub fn file_listing(&self) -> Vec<String> {
+        self.load_dir_map().map(|m| m.files).unwrap_or_default()
+    }
+
+    /// Pretty-printed directory tree built from `file_listing`. Returns
+    /// a friendly placeholder when no index has been run yet so callers
+    /// can render it directly into a transcript.
+    pub fn directory_map_text(&self) -> String {
+        let map = match self.load_dir_map() {
+            Some(m) if !m.files.is_empty() => m,
+            _ => return String::from("(no index yet — run !index)"),
+        };
+        let mut out = String::new();
+        out.push_str(&map.root);
+        out.push('\n');
+        out.push_str(&render_tree(&map.files));
+        out
+    }
+
+    fn store_dir_map(&self, map: &DirMap) -> Result<(), String> {
+        let bytes = serde_json::to_vec(map).map_err(|e| e.to_string())?;
+        self.meta
+            .insert(DIR_MAP_KEY, bytes)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn load_dir_map(&self) -> Option<DirMap> {
+        let bytes = self.meta.get(DIR_MAP_KEY).ok().flatten()?;
+        serde_json::from_slice::<DirMap>(&bytes).ok()
+    }
+
     fn embed_blocking(&self, text: &str) -> Result<Vec<f32>, String> {
         let client = self.embedder.clone();
         let text = text.to_string();
@@ -508,5 +573,57 @@ fn mtime_pair(meta: &std::fs::Metadata) -> (i64, u32) {
 
 fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8000).any(|b| *b == 0)
+}
+
+/// Render a sorted list of relative paths as an ASCII directory tree.
+/// Uses `├──` / `└──` / `│   ` / `    ` glyphs so the result reads like
+/// a familiar `tree` output. Cheap O(n log n) and self-contained.
+fn render_tree(paths: &[String]) -> String {
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Node {
+        children: BTreeMap<String, Node>,
+        is_file: bool,
+    }
+
+    let mut root = Node::default();
+    for p in paths {
+        let mut cur = &mut root;
+        let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+        let last_idx = parts.len().saturating_sub(1);
+        for (i, part) in parts.iter().enumerate() {
+            cur = cur
+                .children
+                .entry((*part).to_string())
+                .or_insert_with(Node::default);
+            if i == last_idx {
+                cur.is_file = true;
+            }
+        }
+    }
+
+    fn walk(node: &Node, prefix: &str, out: &mut String) {
+        let n = node.children.len();
+        for (i, (name, child)) in node.children.iter().enumerate() {
+            let is_last = i + 1 == n;
+            let connector = if is_last { "└── " } else { "├── " };
+            out.push_str(prefix);
+            out.push_str(connector);
+            out.push_str(name);
+            if !child.is_file && !child.children.is_empty() {
+                out.push('/');
+            }
+            out.push('\n');
+            if !child.children.is_empty() {
+                let next_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
+                walk(child, &next_prefix, out);
+            }
+        }
+    }
+
+    let mut out = String::new();
+    walk(&root, "", &mut out);
+    out
 }
 

@@ -1,0 +1,12 @@
+# Echo agent — bundled in-process default.
+#
+# This agent is wired into the binary; you don't need it in your config
+# unless you want to tweak its weight/roles. It bounces input back so
+# you can sanity-check the chat pane without setting up anything.
+
+[[agents]]
+name        = "echo"
+kind        = "echo"
+roles       = ["debug", "fallback"]
+weight      = 0.1
+description = "bounces input back; useful for plumbing tests"
