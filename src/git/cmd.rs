@@ -72,6 +72,10 @@ pub enum GitOp {
     Pull,
     PrList,
     PrView(u64),
+    /// Fetch a PR's cumulative diff via `gh pr diff <n>` and route it
+    /// through `GitOutcome::Diff` so the Diff pane renders it (folding
+    /// + scrolling for free). Used by `D` in the PR detail view.
+    LoadPrDiff(u64),
 }
 
 #[derive(Debug)]
@@ -488,6 +492,29 @@ pub async fn pr_view(repo: PathBuf, number: u64) -> Result<PrDetail, String> {
         ));
     }
     serde_json::from_slice::<PrDetail>(&out.stdout).map_err(|e| format!("parse gh json: {e}"))
+}
+
+/// Async wrapper around `gh pr diff <n>`. Returns the cumulative diff
+/// text for the PR (same as GitHub's "Files changed" tab). Used by the
+/// `D` keybind in the PR popup to route the PR's diff through the
+/// existing Diff pane (which gives us folding + colored rendering for
+/// free).
+pub async fn pr_diff(repo: PathBuf, number: u64) -> Result<String, String> {
+    let out = Command::new("gh")
+        .args(["pr", "diff", &number.to_string()])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn gh pr diff: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh pr diff failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Synchronous `gh pr review <n> --approve --body-file <file>`. Called

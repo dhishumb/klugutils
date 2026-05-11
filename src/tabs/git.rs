@@ -399,6 +399,22 @@ impl GitTab {
                     });
                 });
             }
+            GitOp::LoadPrDiff(number) => {
+                self.rt.spawn(async move {
+                    let label = format!("PR #{number}");
+                    let body = match gitcmd::pr_diff(repo.path.clone(), number).await {
+                        Ok(s) if s.trim().is_empty() => {
+                            format!("(PR #{number} has no diff)")
+                        }
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx.send(GitOutcome::Error(e));
+                            return;
+                        }
+                    };
+                    let _ = tx.send(GitOutcome::Diff { label, body });
+                });
+            }
         }
     }
 
@@ -819,20 +835,12 @@ impl GitTab {
         let primary = self.config.agent_with_role("pr_comment").cloned();
         let (fallback_endpoint, fallback_model) = self.fallback_ollama_endpoint();
 
-        let (intent, system) = match kind {
-            PrActionKind::Approve => (
-                "Write a brief PR approval comment for this PR.",
-                PR_APPROVE_SYSTEM_PROMPT,
-            ),
-            PrActionKind::Comment => (
-                "Write a brief PR review comment for this PR.",
-                PR_COMMENT_SYSTEM_PROMPT,
-            ),
-            // pr_start_create has its own path (template stays, no
-            // draft) — should never reach here.
+        let system = match kind {
+            PrActionKind::Approve => PR_APPROVE_SYSTEM_PROMPT,
+            PrActionKind::Comment => PR_COMMENT_SYSTEM_PROMPT,
+            // pr_start_create has its own path — should never reach here.
             PrActionKind::Create => return,
         };
-        let intent = intent.to_string();
 
         if let Some(modal) = self.body_modal.as_mut() {
             let label = match &primary {
@@ -849,7 +857,15 @@ impl GitTab {
 
         let rt = self.rt.clone();
         rt.spawn(async move {
-            let user_prompt = match build_pr_review_prompt(&repo, number, &intent).await {
+            // Approve doesn't read the diff; comment reads a small slice.
+            // Keeps the prompt fast for the typical "I just want to ship
+            // it" UX.
+            let user_prompt = match kind {
+                PrActionKind::Approve => build_pr_approve_prompt(&repo, number).await,
+                PrActionKind::Comment => build_pr_comment_prompt(&repo, number).await,
+                PrActionKind::Create => unreachable!(),
+            };
+            let user_prompt = match user_prompt {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(DraftMsg::Error(e));
@@ -1414,6 +1430,7 @@ impl Tab for GitTab {
                 PrMode::Detail => vec![
                     ("a", "approve"),
                     ("c", "comment"),
+                    ("D", "view diff"),
                     ("o", "open in browser"),
                     ("h/Esc", "back"),
                 ],
@@ -1502,6 +1519,7 @@ impl Tab for GitTab {
                     ("Enter (in list)", "View detail (`gh pr view`)"),
                     ("a (in detail)", "Approve — inline kludge editor for the body"),
                     ("c (in detail)", "Comment — inline kludge editor for the body"),
+                    ("D (in detail)", "Show PR's full diff in the Diff pane (folds + scrolls)"),
                     ("o (in detail)", "Open in browser (`gh pr view --web`)"),
                     ("h / Backspace", "Back from detail to list"),
                     ("q / Esc", "Close the PR popup"),
@@ -1948,6 +1966,19 @@ impl GitTab {
                 KeyCode::Char('h') | KeyCode::Backspace => self.pr_back_to_list(),
                 KeyCode::Char('a') => self.pr_start_action(PrActionKind::Approve),
                 KeyCode::Char('c') => self.pr_start_action(PrActionKind::Comment),
+                KeyCode::Char('D') | KeyCode::Char('d') => {
+                    // Show the PR's full diff in the main Diff pane.
+                    // Close the popup so the user can scroll / fold it
+                    // like any other diff (`za`, `zM`, `zR`, ⌃d, etc.).
+                    if let Some(detail) = ui.detail.as_ref() {
+                        let n = detail.number;
+                        self.dispatch(GitOp::LoadPrDiff(n));
+                        self.last_status_msg =
+                            Some(format!("PR #{n}: loading diff into Diff pane…"));
+                        self.close_prs();
+                        self.set_focus(Pane::Diff);
+                    }
+                }
                 KeyCode::Char('o') => {
                     if let Some(detail) = ui.detail.as_ref() {
                         let number = detail.number;
@@ -2004,7 +2035,9 @@ impl GitTab {
             PrMode::List => {
                 "j/k select · Enter open · n new (gh pr create) · R refresh · q/Esc close"
             }
-            PrMode::Detail => "a approve · c comment · o open in browser · h/Esc back",
+            PrMode::Detail => {
+                "a approve · c comment · D view diff · o browser · h/Esc back"
+            }
         };
         let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
         match &ui.mode {
@@ -3331,13 +3364,76 @@ async fn build_pr_create_prompt(
     ))
 }
 
-/// Build the user-message prompt for PR review-style drafts (Comment
-/// or Approve). Data source is `gh pr diff <n>` — the cumulative diff
-/// of the PR as GitHub sees it.
-async fn build_pr_review_prompt(
+/// Build the user-message prompt for **PR approval** drafts. Approvals
+/// are short ("LGTM, here's why") and don't need to read every line —
+/// the model just needs to know *what* is being approved. We pull
+/// title + body + file list via `gh pr view --json` (one round-trip
+/// instead of streaming the whole diff). Total prompt ~1–2 KB; primary
+/// path on llama3.1:8b completes in a few seconds.
+async fn build_pr_approve_prompt(
     repo: &PathBuf,
     number: u64,
-    intent: &str,
+) -> Result<String, String> {
+    let out = tokio::process::Command::new("gh")
+        .args([
+            "pr",
+            "view",
+            &number.to_string(),
+            "--json",
+            "title,body,files",
+        ])
+        .current_dir(repo)
+        .output()
+        .await
+        .map_err(|e| format!("spawn gh pr view: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh pr view {number} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("gh pr view decode: {e}"))?;
+    let title = json
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("(no title)");
+    let body = json
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("(no description)")
+        .trim();
+    let files: Vec<String> = json
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| f.get("path").and_then(|p| p.as_str()))
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let file_list = if files.is_empty() {
+        "(no files)".to_string()
+    } else {
+        files.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")
+    };
+    Ok(format!(
+        "Write a brief PR approval for PR #{number}.\n\n\
+         === TITLE ===\n{title}\n\n\
+         === DESCRIPTION ===\n{body}\n\n\
+         === FILES CHANGED ({}) ===\n{file_list}",
+        files.len()
+    ))
+}
+
+/// Build the user-message prompt for **PR review comments**. Comments
+/// are also short but benefit from some diff visibility so the model
+/// can be specific. Sample tightly: 20 lines from each of up to ~10
+/// files, capped at 300 total. Prompt ~3–5 KB; ~5–10 s on llama3.1:8b.
+async fn build_pr_comment_prompt(
+    repo: &PathBuf,
+    number: u64,
 ) -> Result<String, String> {
     let diff = tokio::process::Command::new("gh")
         .args(["pr", "diff", &number.to_string()])
@@ -3356,18 +3452,19 @@ async fn build_pr_review_prompt(
     if total_lines == 0 {
         return Err(format!("PR #{number}: empty diff"));
     }
-    let (truncated, kept_lines, file_count) = truncate_diff_per_file(&diff_text, 40, 700);
+    let (truncated, kept_lines, file_count) = truncate_diff_per_file(&diff_text, 20, 300);
     let trunc_note = if kept_lines < total_lines {
         format!(
             "\n\n(diff truncated: {kept_lines} of {total_lines} lines, \
-             ~first 40 lines from each of {file_count} files)"
+             ~first 20 lines from each of {file_count} files — enough \
+             to spot patterns, not enough to review every line)"
         )
     } else {
         String::new()
     };
     Ok(format!(
-        "{intent}\n\n\
-         === PR #{number} DIFF ===\n\
+        "Write a brief review comment for PR #{number} based on the diff sample.\n\n\
+         === PR #{number} DIFF SAMPLE ===\n\
          ```diff\n{truncated}\n```{trunc_note}"
     ))
 }
