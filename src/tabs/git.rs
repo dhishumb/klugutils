@@ -77,10 +77,15 @@ pub struct GitTab {
     /// (one [`DraftMsg::Delta`] per ollama chunk, then a terminal
     /// `Done` / `Error`). Drained in `drain()`; deltas replace the body
     /// modal's buffer while it remains pristine.
-    commit_draft_rx: Option<mpsc::Receiver<DraftMsg>>,
+    body_draft_rx: Option<mpsc::Receiver<DraftMsg>>,
     /// Accumulated draft text seen so far on the current
-    /// `commit_draft_rx`. Cleared on every new `spawn_commit_draft`.
-    commit_draft_accum: String,
+    /// `body_draft_rx`. Cleared on every new draft spawn.
+    body_draft_accum: String,
+    /// Text to prepend ahead of the LLM draft when replacing the
+    /// modal buffer. Used by `gh pr create` so its `# Base:` / `# Head:`
+    /// meta lines survive the LLM rewrite. Empty for commit / approve /
+    /// comment flows where the LLM owns the whole buffer.
+    body_draft_preamble: String,
     /// PR popup state. None when closed; otherwise drives the modal.
     prs: Option<PrUi>,
 }
@@ -184,8 +189,9 @@ impl GitTab {
             last_status_msg: None,
             pending_confirm: None,
             body_modal: None,
-            commit_draft_rx: None,
-            commit_draft_accum: String::new(),
+            body_draft_rx: None,
+            body_draft_accum: String::new(),
+            body_draft_preamble: String::new(),
             prs: None,
         };
         if tab.repo_idx.is_some() {
@@ -197,7 +203,7 @@ impl GitTab {
     /// Drain async results from the channel into local state. Called once
     /// per render so the UI stays current without requiring a keystroke.
     fn drain(&mut self) {
-        self.drain_commit_draft();
+        self.drain_body_draft();
         loop {
             match self.rx.try_recv() {
                 Ok(outcome) => {
@@ -468,6 +474,10 @@ impl GitTab {
             PrActionKind::Create => unreachable!(),
         };
         self.open_body_modal(body_file, title, BodyKind::Pr(action));
+        // Kick off an LLM draft in the background. Same pristine-buffer
+        // semantics as commits: the draft replaces the buffer while the
+        // user hasn't typed; once they edit, the stream gets ignored.
+        self.spawn_pr_body_draft(kind, repo.path.clone(), number);
     }
 
     /// Open the inline body modal for `gh pr create`. Convention: first
@@ -479,13 +489,16 @@ impl GitTab {
             self.last_status_msg = Some(format!(".git not found under {}", repo.path.display()));
             return;
         }
-        let branch = self
+        let head: String = self
             .branches
             .iter()
             .find(|b| b.current)
-            .map(|b| b.name.as_str())
-            .unwrap_or("(detached)");
-        let template = pr_create_template(branch);
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| "(detached)".to_string());
+        let base = crate::git::cmd::detect_default_base(&repo.path)
+            .unwrap_or_else(|| "main".to_string());
+        let template = pr_create_template(&head, &base);
+        let preamble = template.clone();
         let body_file = dotgit.join("KLUDGE_PR_CREATE.md");
         if let Err(e) = std::fs::write(&body_file, template) {
             self.last_status_msg = Some(format!("write {}: {e}", body_file.display()));
@@ -501,6 +514,8 @@ impl GitTab {
             "PR · create".to_string(),
             BodyKind::Pr(action),
         );
+        // LLM draft: title + body, with the Base/Head preamble preserved.
+        self.spawn_pr_create_draft(repo.path.clone(), base, head, preamble);
     }
 
     /// Open `path` in an inline kludge-editor popup. The path must already
@@ -579,16 +594,24 @@ impl GitTab {
                         Some(format!("rewrite {}: {e}", action.body_file.display()));
                     return;
                 }
-                let head = self
-                    .branches
-                    .iter()
-                    .find(|b| b.current)
-                    .map(|b| b.name.clone());
+                // Base / Head come from the `# Base:` / `# Head:` lines at
+                // the top of the template — the user can retarget the PR
+                // by editing them inline. Falls back to current branch
+                // for head and "main" for base when the user blanked
+                // one of the fields.
+                let (base, head) = parse_pr_create_meta(&raw);
+                let head = head.or_else(|| {
+                    self.branches
+                        .iter()
+                        .find(|b| b.current)
+                        .map(|b| b.name.clone())
+                });
                 crate::git::cmd::pr_create_with_file(
                     &repo.path,
                     &title,
                     &action.body_file,
                     head.as_deref(),
+                    base.as_deref(),
                 )
             }
         };
@@ -736,8 +759,8 @@ impl GitTab {
 
     /// Spawn an async task that asks the configured "commit"-role agent
     /// (defaults to ollama) for a commit-message draft based on the
-    /// staged diff. The result lands on `commit_draft_rx` and gets
-    /// merged in by `drain_commit_draft` on the next render tick.
+    /// staged diff. The result lands on `body_draft_rx` and gets
+    /// merged in by `drain_body_draft` on the next render tick.
     ///
     /// Only `kind = "ollama"` agents are supported as drafters today.
     /// If the role agent is a different kind, we fall back to the first
@@ -764,12 +787,131 @@ impl GitTab {
         }
 
         let (tx, rx) = mpsc::channel();
-        self.commit_draft_rx = Some(rx);
-        self.commit_draft_accum.clear();
+        self.body_draft_rx = Some(rx);
+        self.body_draft_accum.clear();
+        self.body_draft_preamble.clear();
 
         let rt = self.rt.clone();
         rt.spawn(async move {
-            run_commit_draft(repo, primary, fallback_endpoint, fallback_model, tx).await;
+            let user_prompt = match build_commit_prompt(&repo).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(DraftMsg::Error(e));
+                    return;
+                }
+            };
+            run_body_draft(
+                user_prompt,
+                COMMIT_SYSTEM_PROMPT,
+                primary,
+                fallback_endpoint,
+                fallback_model,
+                tx,
+            )
+            .await;
+        });
+    }
+
+    /// Kick off an LLM draft for a PR review (Approve / Comment). Uses
+    /// the `pr_comment` role to find the primary agent (defaults to
+    /// ollama via the config); diff source is `gh pr diff <n>`.
+    fn spawn_pr_body_draft(&mut self, kind: PrActionKind, repo: PathBuf, number: u64) {
+        let primary = self.config.agent_with_role("pr_comment").cloned();
+        let (fallback_endpoint, fallback_model) = self.fallback_ollama_endpoint();
+
+        let (intent, system) = match kind {
+            PrActionKind::Approve => (
+                "Write a brief PR approval comment for this PR.",
+                PR_APPROVE_SYSTEM_PROMPT,
+            ),
+            PrActionKind::Comment => (
+                "Write a brief PR review comment for this PR.",
+                PR_COMMENT_SYSTEM_PROMPT,
+            ),
+            // pr_start_create has its own path (template stays, no
+            // draft) — should never reach here.
+            PrActionKind::Create => return,
+        };
+        let intent = intent.to_string();
+
+        if let Some(modal) = self.body_modal.as_mut() {
+            let label = match &primary {
+                Some(c) => format!("drafting via {} ({})…", c.name, c.kind),
+                None => format!("drafting via ollama ({fallback_model})…"),
+            };
+            modal.buffer.set_status_info(&label);
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.body_draft_rx = Some(rx);
+        self.body_draft_accum.clear();
+        self.body_draft_preamble.clear();
+
+        let rt = self.rt.clone();
+        rt.spawn(async move {
+            let user_prompt = match build_pr_review_prompt(&repo, number, &intent).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(DraftMsg::Error(e));
+                    return;
+                }
+            };
+            run_body_draft(
+                user_prompt,
+                system,
+                primary,
+                fallback_endpoint,
+                fallback_model,
+                tx,
+            )
+            .await;
+        });
+    }
+
+    /// Kick off an LLM draft for `gh pr create`. The template (Base /
+    /// Head + blank) is preserved as a preamble so the user can still
+    /// retarget the PR after the model writes the title and body.
+    fn spawn_pr_create_draft(
+        &mut self,
+        repo: PathBuf,
+        base: String,
+        head: String,
+        preamble: String,
+    ) {
+        let primary = self.config.agent_with_role("pr_comment").cloned();
+        let (fallback_endpoint, fallback_model) = self.fallback_ollama_endpoint();
+
+        if let Some(modal) = self.body_modal.as_mut() {
+            let label = match &primary {
+                Some(c) => format!("drafting via {} ({})…", c.name, c.kind),
+                None => format!("drafting via ollama ({fallback_model})…"),
+            };
+            modal.buffer.set_status_info(&label);
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.body_draft_rx = Some(rx);
+        self.body_draft_accum.clear();
+        self.body_draft_preamble = preamble;
+
+        let rt = self.rt.clone();
+        rt.spawn(async move {
+            let user_prompt = match build_pr_create_prompt(&repo, &base, &head).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(DraftMsg::Error(e));
+                    return;
+                }
+            };
+            run_body_draft(
+                user_prompt,
+                PR_CREATE_SYSTEM_PROMPT,
+                primary,
+                fallback_endpoint,
+                fallback_model,
+                tx,
+            )
+            .await;
         });
     }
 
@@ -793,8 +935,8 @@ impl GitTab {
     /// is pristine each delta re-renders the buffer with the accumulated
     /// draft + the template footer. If the user has started typing we
     /// stop pushing — their edits win.
-    fn drain_commit_draft(&mut self) {
-        let Some(rx) = self.commit_draft_rx.as_ref() else {
+    fn drain_body_draft(&mut self) {
+        let Some(rx) = self.body_draft_rx.as_ref() else {
             return;
         };
         let mut msgs: Vec<DraftMsg> = Vec::new();
@@ -803,7 +945,7 @@ impl GitTab {
                 Ok(m) => msgs.push(m),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.commit_draft_rx = None;
+                    self.body_draft_rx = None;
                     break;
                 }
             }
@@ -813,11 +955,11 @@ impl GitTab {
         }
 
         let Some(modal) = self.body_modal.as_mut() else {
-            self.commit_draft_rx = None;
+            self.body_draft_rx = None;
             return;
         };
         if !matches!(modal.kind, BodyKind::Commit { .. }) {
-            self.commit_draft_rx = None;
+            self.body_draft_rx = None;
             return;
         }
         let mut had_text = false;
@@ -827,7 +969,7 @@ impl GitTab {
         for m in msgs {
             match m {
                 DraftMsg::Delta(s) => {
-                    self.commit_draft_accum.push_str(&s);
+                    self.body_draft_accum.push_str(&s);
                     had_text = true;
                 }
                 DraftMsg::Notice(s) => {
@@ -845,7 +987,7 @@ impl GitTab {
         if let Some(e) = error {
             modal.buffer.set_status_info(&format!("LLM draft failed: {e}"));
             if done {
-                self.commit_draft_rx = None;
+                self.body_draft_rx = None;
             }
             return;
         }
@@ -853,18 +995,23 @@ impl GitTab {
             modal.buffer.set_status_info(&n);
         }
         if had_text && !modal.buffer.dirty {
-            let cleaned = clean_draft(&self.commit_draft_accum)
+            let cleaned = clean_draft(&self.body_draft_accum)
                 .trim_end()
                 .to_string();
+            let final_content = if self.body_draft_preamble.is_empty() {
+                cleaned
+            } else {
+                format!("{}{}", self.body_draft_preamble, cleaned)
+            };
             let path = modal.buffer.path.clone();
-            modal.buffer.replace(path, cleaned, None);
+            modal.buffer.replace(path, final_content, None);
         } else if had_text && modal.buffer.dirty {
             modal
                 .buffer
                 .set_status_info("LLM draft streaming (your edits kept; :q! to start over)");
         }
         if done {
-            self.commit_draft_rx = None;
+            self.body_draft_rx = None;
             if !modal.buffer.dirty {
                 modal.buffer.set_status_info("LLM draft complete");
             }
@@ -963,21 +1110,44 @@ fn pr_body_template(kind: PrActionKind, detail: &PrDetail) -> String {
     out
 }
 
-/// Template for `gh pr create`. Convention: first non-comment, non-blank
-/// line is the PR **title**; everything after it is the **body**. Lines
-/// starting with `#` are stripped (so the editor's syntax highlighting
-/// for markdown stays sensible — we don't use HTML comments here so users
-/// can paste markdown headings without confusion).
-fn pr_create_template(branch: &str) -> String {
-    let mut out = String::new();
-    out.push_str("\n\n");
-    out.push_str("# ─ PR title (first non-blank line) ────────────────────\n");
-    out.push_str("# ─ blank line ─────────────────────────────────────────\n");
-    out.push_str("# ─ PR body (markdown, multi-line) ─────────────────────\n");
-    out.push_str("#\n");
-    out.push_str(&format!("# Head branch: {branch}\n"));
-    out.push_str("# Lines starting with `#` are stripped. Empty file aborts.\n");
-    out
+/// Template for `gh pr create`. Just two editable comment lines that
+/// survive `#`-stripping at finalize time:
+///
+/// ```text
+/// # Base: main
+/// # Head: feature/x
+///
+/// <PR title / body goes here>
+/// ```
+///
+/// Edit the Base / Head lines to retarget. The LLM-draft pipeline
+/// stores this template as a *preamble* and appends the streamed draft
+/// below it (so the meta stays visible while the user reviews).
+fn pr_create_template(head: &str, base: &str) -> String {
+    format!("# Base: {base}\n# Head: {head}\n\n")
+}
+
+/// Read the original PR-create file *before* `#`-stripping and pull out
+/// the `# Base: …` / `# Head: …` overrides the user typed. Returns
+/// `(base, head)` — either may be `None` if absent.
+fn parse_pr_create_meta(raw: &str) -> (Option<String>, Option<String>) {
+    let mut base: Option<String> = None;
+    let mut head: Option<String> = None;
+    for line in raw.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("# Base:").or_else(|| l.strip_prefix("#Base:")) {
+            let v = rest.trim();
+            if !v.is_empty() {
+                base = Some(v.to_string());
+            }
+        } else if let Some(rest) = l.strip_prefix("# Head:").or_else(|| l.strip_prefix("#Head:")) {
+            let v = rest.trim();
+            if !v.is_empty() {
+                head = Some(v.to_string());
+            }
+        }
+    }
+    (base, head)
 }
 
 fn build_repo_error(config: &Config, repos: &[Repo]) -> Option<String> {
@@ -1328,7 +1498,7 @@ impl Tab for GitTab {
                 title: "Git tab — pull requests (requires `gh`)",
                 bindings: vec![
                     ("H", "Open the PR popup (`gh pr list`)"),
-                    ("n (in list)", "Create a PR — inline kludge editor for title+body, then `gh pr create`"),
+                    ("n (in list)", "Create a PR — inline editor for Base / Head / title / body, then `gh pr create`. Edit `# Base:` / `# Head:` lines to retarget."),
                     ("Enter (in list)", "View detail (`gh pr view`)"),
                     ("a (in detail)", "Approve — inline kludge editor for the body"),
                     ("c (in detail)", "Comment — inline kludge editor for the body"),
@@ -2477,7 +2647,7 @@ impl DiffView {
 /// hit a `diff --git` line — before that, 4-space-indented lines are
 /// commit-message body; after that, leading-space lines are diff context.
 /// One message from the streaming commit drafter, sent on the
-/// `commit_draft_rx` channel. The drain loop accumulates `Delta`s into
+/// `body_draft_rx` channel. The drain loop accumulates `Delta`s into
 /// the modal's buffer (while pristine) and stops on `Done` / `Error`.
 /// `Notice` is for *non-fatal* status updates — e.g. "primary agent
 /// failed, falling back to ollama" — that should flash in the modal's
@@ -2520,29 +2690,63 @@ const COMMIT_SYSTEM_PROMPT: &str =
      - Skip the body ONLY for genuinely trivial single-file \
      changes (typo fixes, dependency bumps).";
 
-/// Top-level orchestrator for the commit-message draft. Builds the
-/// prompt once, attempts the primary agent (whoever has the `commit`
-/// role), and falls back to direct ollama HTTP only if the primary
-/// produced no tokens. The fallback path is the "custom logic as last
-/// resort" the user asked for.
-async fn run_commit_draft(
-    repo: PathBuf,
+/// PR description for `n` in the PR popup. Slightly longer-form than a
+/// commit message — first line is the PR title, then a description that
+/// reads like a GitHub PR body.
+const PR_CREATE_SYSTEM_PROMPT: &str =
+    "You write GitHub pull-request descriptions. Output ONLY the PR \
+     description itself — nothing else. Never write \"Here is\", \"Below \
+     is\", \"The body could be\", \"Title:\", or any meta-explanation. \
+     Never wrap the message in backticks or code fences. Never use \
+     markdown headings (no `#` titles).\n\n\
+     Format exactly:\n\
+     - Line 1: PR title ≤72 chars, imperative mood, no trailing period.\n\
+     - Line 2: blank.\n\
+     - Line 3+: PR body — a brief summary paragraph followed by 3–6 \
+     bullet lines starting with `- ` describing the key changes by \
+     area (e.g. `- git tab: …`, `- chat: …`).\n\n\
+     The body should answer: what does this change? why? what should \
+     reviewers focus on? Use the file list and commit log at the top of \
+     the user message to cover every significant area.";
+
+/// Open-ended PR review comment. Constructive, observational, doesn't
+/// claim to be approving anything.
+const PR_COMMENT_SYSTEM_PROMPT: &str =
+    "You write a brief PR review comment based on the staged diff. \
+     Output ONLY the comment text — no preamble, no \"Here is\", no \
+     markdown headings, no backticks around the whole comment. Keep it \
+     SHORT (1 short paragraph or 3–5 bullets max). Tone: constructive, \
+     specific, observational. Highlight one or two notable areas; don't \
+     summarise every file. If you spot something genuinely concerning, \
+     say so — otherwise note what looks good.";
+
+/// PR approval comment. Should be terse — usually 1–3 sentences with
+/// what's being approved. Never invents concerns.
+const PR_APPROVE_SYSTEM_PROMPT: &str =
+    "You write a brief PR approval comment. Output ONLY the approval \
+     text — no preamble, no \"Here is\", no markdown headings, no \
+     backticks around the whole comment. Tone: positive but specific. \
+     Keep it TERSE: 1–3 sentences. Start by acknowledging what the PR \
+     does (one line), then optionally add one sentence about \
+     what was done well. Don't invent concerns; this is an approval.";
+
+/// Top-level orchestrator for any LLM-drafted body modal (commit
+/// message, PR description, PR review comment, PR approval comment).
+/// Caller hands in the user prompt + system prompt; the function
+/// attempts the configured primary agent and falls back to direct
+/// ollama HTTP only if the primary produced no tokens. Same Notice /
+/// Done / Error contract on `tx` regardless of which flow.
+async fn run_body_draft(
+    user_prompt: String,
+    system: &'static str,
     primary: Option<crate::config::AgentConfig>,
     fallback_endpoint: String,
     fallback_model: String,
     tx: mpsc::Sender<DraftMsg>,
 ) {
-    let user_prompt = match build_commit_prompt(&repo).await {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = tx.send(DraftMsg::Error(e));
-            return;
-        }
-    };
-
     if let Some(cfg) = primary {
         let name = cfg.name.clone();
-        match try_primary_agent(&cfg, &user_prompt, &tx).await {
+        match try_primary_agent(&cfg, system, &user_prompt, &tx).await {
             Ok(()) => return, // primary streamed tokens + Done
             Err(reason) => {
                 let _ = tx.send(DraftMsg::Notice(format!(
@@ -2555,7 +2759,7 @@ async fn run_commit_draft(
 
     // Last-resort path: direct ollama HTTP. Reports DraftMsg::Error +
     // DraftMsg::Done on its own.
-    stream_via_ollama_http(&fallback_endpoint, &fallback_model, &user_prompt, &tx).await;
+    stream_via_ollama_http(&fallback_endpoint, &fallback_model, system, &user_prompt, &tx).await;
 }
 
 /// Run the configured primary agent. Returns `Ok(())` if the agent
@@ -2569,6 +2773,7 @@ async fn run_commit_draft(
 /// for emitting one from the fallback path).
 async fn try_primary_agent(
     cfg: &crate::config::AgentConfig,
+    system: &'static str,
     user_prompt: &str,
     tx: &mpsc::Sender<DraftMsg>,
 ) -> Result<(), String> {
@@ -2582,7 +2787,7 @@ async fn try_primary_agent(
             .model
             .clone()
             .ok_or_else(|| format!("{}: missing model", cfg.name))?;
-        return stream_via_ollama_http_with_outcome(&endpoint, &model, user_prompt, tx).await;
+        return stream_via_ollama_http_with_outcome(&endpoint, &model, system, user_prompt, tx).await;
     }
 
     // Other kinds (acp, echo, …) — spawn a one-shot session through
@@ -2597,7 +2802,7 @@ async fn try_primary_agent(
             text: user_prompt.to_string(),
             ctx: None,
             attachments: vec![],
-            system_prompt: Some(COMMIT_SYSTEM_PROMPT.to_string()),
+            system_prompt: Some(system.to_string()),
         })
         .map_err(|e| format!("send: {e}"))?;
 
@@ -2665,11 +2870,12 @@ fn drain_session_to_draft(
 async fn stream_via_ollama_http_with_outcome(
     endpoint: &str,
     model: &str,
+    system: &str,
     user_prompt: &str,
     tx: &mpsc::Sender<DraftMsg>,
 ) -> Result<(), String> {
     let url = format!("{}/api/chat", endpoint.trim_end_matches('/'));
-    let body = ollama_chat_body(model, user_prompt);
+    let body = ollama_chat_body(model, system, user_prompt);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -2751,11 +2957,11 @@ async fn stream_via_ollama_http_with_outcome(
 
 /// JSON body for `/api/chat`. Shared between the primary-ollama path
 /// and the rescue-fallback path so they emit identical prompts.
-fn ollama_chat_body(model: &str, user_prompt: &str) -> serde_json::Value {
+fn ollama_chat_body(model: &str, system: &str, user_prompt: &str) -> serde_json::Value {
     serde_json::json!({
         "model": model,
         "messages": [
-            { "role": "system", "content": COMMIT_SYSTEM_PROMPT },
+            { "role": "system", "content": system },
             { "role": "user",   "content": user_prompt },
         ],
         "stream": true,
@@ -2772,11 +2978,12 @@ fn ollama_chat_body(model: &str, user_prompt: &str) -> serde_json::Value {
 async fn stream_via_ollama_http(
     endpoint: &str,
     model: &str,
+    system: &str,
     user_prompt: &str,
     tx: &mpsc::Sender<DraftMsg>,
 ) {
     let url = format!("{}/api/chat", endpoint.trim_end_matches('/'));
-    let body = ollama_chat_body(model, user_prompt);
+    let body = ollama_chat_body(model, system, user_prompt);
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -3039,6 +3246,132 @@ async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
     ))
 }
 
+/// Build the user-message prompt for `gh pr create`. Sources:
+///   - `git log <base>..<head>` for commit subjects (shows what's
+///     accumulated on the branch).
+///   - `git diff <base>...<head> --stat` for the file list.
+///   - `git diff <base>...<head>` truncated per-file, for diff context.
+///
+/// The three-dot syntax (`base...head`) computes the merge-base diff —
+/// matches what GitHub shows on the PR.
+async fn build_pr_create_prompt(
+    repo: &PathBuf,
+    base: &str,
+    head: &str,
+) -> Result<String, String> {
+    let range = format!("{base}...{head}");
+
+    let log = tokio::process::Command::new("git")
+        .args([
+            "log",
+            "--no-color",
+            "--pretty=format:%h  %s",
+            &format!("{base}..{head}"),
+        ])
+        .current_dir(repo)
+        .output()
+        .await
+        .map_err(|e| format!("spawn git log: {e}"))?;
+    if !log.status.success() {
+        return Err(format!(
+            "git log {base}..{head} failed: {}",
+            String::from_utf8_lossy(&log.stderr).trim()
+        ));
+    }
+    let log_text = String::from_utf8_lossy(&log.stdout).trim().to_string();
+    if log_text.is_empty() {
+        return Err(format!(
+            "no commits between {base} and {head} — nothing to PR"
+        ));
+    }
+
+    let stat = tokio::process::Command::new("git")
+        .args(["diff", "--stat", "--no-color", &range])
+        .current_dir(repo)
+        .output()
+        .await
+        .map_err(|e| format!("spawn git diff --stat: {e}"))?;
+    if !stat.status.success() {
+        return Err(format!(
+            "git diff --stat {range} failed: {}",
+            String::from_utf8_lossy(&stat.stderr).trim()
+        ));
+    }
+    let stat_text = String::from_utf8_lossy(&stat.stdout).trim().to_string();
+
+    let diff = tokio::process::Command::new("git")
+        .args(["diff", "--no-color", "--no-ext-diff", &range])
+        .current_dir(repo)
+        .output()
+        .await
+        .map_err(|e| format!("spawn git diff: {e}"))?;
+    let diff_text = String::from_utf8_lossy(&diff.stdout);
+    let total_lines = diff_text.lines().count();
+    let (truncated, kept_lines, file_count) = truncate_diff_per_file(&diff_text, 40, 700);
+    let trunc_note = if kept_lines < total_lines {
+        format!(
+            "\n\n(diff truncated: {kept_lines} of {total_lines} lines, \
+             ~first 40 lines from each of {file_count} files — file list \
+             + commit log above cover everything; rely on them)"
+        )
+    } else {
+        String::new()
+    };
+
+    Ok(format!(
+        "Write a GitHub PR description for the change.\n\n\
+         === BASE → HEAD ===\n\
+         {base} ← {head}\n\n\
+         === COMMITS ===\n\
+         {log_text}\n\n\
+         === FILES CHANGED ===\n\
+         {stat_text}\n\n\
+         === DIFF ===\n\
+         ```diff\n{truncated}\n```{trunc_note}"
+    ))
+}
+
+/// Build the user-message prompt for PR review-style drafts (Comment
+/// or Approve). Data source is `gh pr diff <n>` — the cumulative diff
+/// of the PR as GitHub sees it.
+async fn build_pr_review_prompt(
+    repo: &PathBuf,
+    number: u64,
+    intent: &str,
+) -> Result<String, String> {
+    let diff = tokio::process::Command::new("gh")
+        .args(["pr", "diff", &number.to_string()])
+        .current_dir(repo)
+        .output()
+        .await
+        .map_err(|e| format!("spawn gh pr diff: {e}"))?;
+    if !diff.status.success() {
+        return Err(format!(
+            "gh pr diff {number} failed: {}",
+            String::from_utf8_lossy(&diff.stderr).trim()
+        ));
+    }
+    let diff_text = String::from_utf8_lossy(&diff.stdout);
+    let total_lines = diff_text.lines().count();
+    if total_lines == 0 {
+        return Err(format!("PR #{number}: empty diff"));
+    }
+    let (truncated, kept_lines, file_count) = truncate_diff_per_file(&diff_text, 40, 700);
+    let trunc_note = if kept_lines < total_lines {
+        format!(
+            "\n\n(diff truncated: {kept_lines} of {total_lines} lines, \
+             ~first 40 lines from each of {file_count} files)"
+        )
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "{intent}\n\n\
+         === PR #{number} DIFF ===\n\
+         ```diff\n{truncated}\n```{trunc_note}"
+    ))
+}
+
 /// Slice a unified diff so each `diff --git …` section contributes at
 /// most `per_file` lines, with the whole thing capped at `total_cap`.
 /// Returns `(truncated_diff, kept_line_count, file_count_seen)`.
@@ -3132,6 +3465,46 @@ fn classify(text: &str, seen_diff: bool) -> DiffKind {
         return DiffKind::Context;
     }
     DiffKind::Other
+}
+
+#[cfg(test)]
+mod pr_meta_tests {
+    use super::parse_pr_create_meta;
+
+    #[test]
+    fn extracts_base_and_head_from_template() {
+        let raw = "# Base: develop\n# Head: feature/x\n#\n\nshort title\n\nbody.";
+        assert_eq!(
+            parse_pr_create_meta(raw),
+            (Some("develop".into()), Some("feature/x".into()))
+        );
+    }
+
+    #[test]
+    fn missing_lines_return_none() {
+        let raw = "short title\n\nbody.";
+        assert_eq!(parse_pr_create_meta(raw), (None, None));
+    }
+
+    #[test]
+    fn blank_value_treated_as_unset() {
+        let raw = "# Base:   \n# Head: feature/x\n";
+        assert_eq!(
+            parse_pr_create_meta(raw),
+            (None, Some("feature/x".into()))
+        );
+    }
+
+    #[test]
+    fn last_wins_when_duplicated() {
+        // User accidentally duplicates the line — take whichever they
+        // typed last (looks more "edited" intent-wise).
+        let raw = "# Base: main\n# Base: release/v2\n# Head: x\n";
+        assert_eq!(
+            parse_pr_create_meta(raw),
+            (Some("release/v2".into()), Some("x".into()))
+        );
+    }
 }
 
 #[cfg(test)]

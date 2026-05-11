@@ -343,7 +343,7 @@ name        = "ollama"
 kind        = "ollama"
 endpoint    = "http://localhost:11434"
 model       = "llama3.1:8b"
-roles       = ["chat", "help", "explain", "commit", "fallback"]
+roles       = ["chat", "help", "explain", "commit", "pr_comment", "fallback"]
 weight      = 1.0
 description = "Local Ollama 8B model — general questions, kludge usage help, quick explanations."
 

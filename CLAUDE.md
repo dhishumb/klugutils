@@ -535,6 +535,7 @@ actions live in `tabs/git.rs::handle_pr_key` and the data fetches in
 | --------------------- | ------------------------------------------------- |
 | `j` / `k` (list)      | Select PR                                         |
 | `R` (list)            | Re-run `gh pr list`                               |
+| `n` (list)            | Create a PR — inline editor for Base/Head/title/body, then `gh pr create` |
 | `Enter` / `l` (list)  | Detail (`gh pr view`)                             |
 | `a` (detail)          | Approve — body via the inline kludge-editor modal, then `gh pr review --approve --body-file` |
 | `c` (detail)          | Comment — body via the inline kludge-editor modal, then `gh pr comment --body-file` |
@@ -542,14 +543,29 @@ actions live in `tabs/git.rs::handle_pr_key` and the data fetches in
 | `h` / `Backspace`     | Back to list                                      |
 | `q` / `Esc`           | Close                                             |
 
+The **create** template starts with two editable comment lines:
+
+```
+# Base: main            ← detected via `git symbolic-ref refs/remotes/origin/HEAD`
+# Head: feature/x       ← current branch
+#
+# … title and body below …
+```
+
+Edit `# Base:` to retarget the PR (e.g. to `develop`); edit `# Head:`
+to PR from a different branch. `parse_pr_create_meta` extracts them
+from the raw text *before* `#`-stripping, so they survive the comment
+filter that the title / body go through.
+
 Approve / comment / create all share `start_commit`'s **inline body
 modal** flow — write a template under `.git/` (commit message or PR
 body), open it in a kludge `Buffer` popup (no shell-out), and on
 `EditOutcome::Quit` either run the corresponding command (`git commit
 -F`, `gh pr review --approve --body-file`, `gh pr comment --body-file`,
-or `gh pr create --title … --body-file …`) or delete the file and
-abort. Lines starting with `<` or `#` are stripped (the templates use
-HTML-comment / `#`-comment headers so they survive a markdown editor).
+or `gh pr create --title … --body-file … --head … --base …`) or delete
+the file and abort. Lines starting with `<` or `#` are stripped (the
+templates use HTML-comment / `#`-comment headers so they survive a
+markdown editor).
 
 #### Configuration
 
