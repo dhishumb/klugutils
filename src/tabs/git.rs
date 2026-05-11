@@ -946,8 +946,20 @@ impl GitTab {
         head: String,
         preamble: String,
     ) {
+        dlog(
+            "pr.create.spawn",
+            format!("repo={} base={base} head={head}", repo.display()),
+        );
         let primary = self.config.agent_with_role("pr_comment").cloned();
         let (fallback_endpoint, fallback_model) = self.fallback_ollama_endpoint();
+        dlog(
+            "pr.create.spawn",
+            format!(
+                "primary={:?} kind={:?} fallback={fallback_endpoint}/{fallback_model}",
+                primary.as_ref().map(|c| &c.name),
+                primary.as_ref().map(|c| &c.kind),
+            ),
+        );
 
         if let Some(modal) = self.body_modal.as_mut() {
             let label = match &primary {
@@ -970,14 +982,20 @@ impl GitTab {
 
         let rt = self.rt.clone();
         rt.spawn(async move {
+            dlog("pr.create.task", "task started");
             let _ = tx.send(DraftMsg::Notice("reading branch state…".into()));
             let user_prompt = match build_pr_create_prompt(&repo, &base, &head).await {
-                Ok(p) => p,
+                Ok(p) => {
+                    dlog("pr.create.task", format!("prompt built: {} bytes", p.len()));
+                    p
+                }
                 Err(e) => {
+                    dlog("pr.create.task", format!("prompt build failed: {e}"));
                     let _ = tx.send(DraftMsg::Error(e));
                     return;
                 }
             };
+            dlog("pr.create.task", "sending to run_body_draft");
             let _ = tx.send(DraftMsg::Notice("sending prompt to llm…".into()));
             run_body_draft(
                 user_prompt,
@@ -988,6 +1006,7 @@ impl GitTab {
                 tx,
             )
             .await;
+            dlog("pr.create.task", "run_body_draft returned");
         });
     }
 
@@ -1031,13 +1050,18 @@ impl GitTab {
         }
 
         let Some(modal) = self.body_modal.as_mut() else {
+            // Modal closed under us (user pressed :q! before the draft
+            // landed). Drop the receiver so the spawned task exits on
+            // its next send.
             self.body_draft_rx = None;
             return;
         };
-        if !matches!(modal.kind, BodyKind::Commit { .. }) {
-            self.body_draft_rx = None;
-            return;
-        }
+        // No kind-guard here: every BodyKind (Commit + Pr(Approve|
+        // Comment|Create)) is a legitimate target for a streaming
+        // draft. The kind-specific logic (which system prompt, which
+        // diff to send, whether to keep a Base/Head preamble) lives in
+        // the spawn paths; by the time we're draining, the work has
+        // already been kind-aware.
         let mut had_text = false;
         let mut done = false;
         let mut error: Option<String> = None;
@@ -2890,6 +2914,26 @@ const PR_APPROVE_SYSTEM_PROMPT: &str =
 /// attempts the configured primary agent and falls back to direct
 /// ollama HTTP only if the primary produced no tokens. Same Notice /
 /// Done / Error contract on `tx` regardless of which flow.
+/// Diagnostic logger. Appends a timestamped line to
+/// `~/.kludge/draft.log` for every interesting step of the draft
+/// pipeline. Cheap (open/append/close per call) and self-contained —
+/// no global state, no logger crate. Tail it while reproducing a hang
+/// to see exactly where the pipeline stops emitting.
+fn dlog(stage: &str, msg: impl AsRef<str>) {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    let Ok(home) = std::env::var("HOME") else { return };
+    let path = format!("{home}/.kludge/draft.log");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let line = format!("{now}  [{stage:<22}] {}\n", msg.as_ref());
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
 async fn run_body_draft(
     user_prompt: String,
     system: &'static str,
@@ -2898,11 +2942,27 @@ async fn run_body_draft(
     fallback_model: String,
     tx: mpsc::Sender<DraftMsg>,
 ) {
+    dlog(
+        "run_body_draft",
+        format!(
+            "primary={:?} fallback={fallback_endpoint}/{fallback_model} prompt={}b",
+            primary.as_ref().map(|c| &c.name),
+            user_prompt.len()
+        ),
+    );
     if let Some(cfg) = primary {
         let name = cfg.name.clone();
+        dlog("run_body_draft", format!("trying primary {name}"));
         match try_primary_agent(&cfg, system, &user_prompt, &tx).await {
-            Ok(()) => return, // primary streamed tokens + Done
+            Ok(()) => {
+                dlog("run_body_draft", format!("primary {name} ok"));
+                return;
+            }
             Err(reason) => {
+                dlog(
+                    "run_body_draft",
+                    format!("primary {name} failed: {reason}"),
+                );
                 let _ = tx.send(DraftMsg::Notice(format!(
                     "{name} failed ({reason}) — falling back to ollama"
                 )));
@@ -2911,9 +2971,12 @@ async fn run_body_draft(
         }
     }
 
-    // Last-resort path: direct ollama HTTP. Reports DraftMsg::Error +
-    // DraftMsg::Done on its own.
+    dlog(
+        "run_body_draft",
+        format!("falling back to {fallback_endpoint}/{fallback_model}"),
+    );
     stream_via_ollama_http(&fallback_endpoint, &fallback_model, system, &user_prompt, &tx).await;
+    dlog("run_body_draft", "fallback returned");
 }
 
 /// Run the configured primary agent. Returns `Ok(())` if the agent
@@ -2931,6 +2994,10 @@ async fn try_primary_agent(
     user_prompt: &str,
     tx: &mpsc::Sender<DraftMsg>,
 ) -> Result<(), String> {
+    dlog(
+        "try_primary",
+        format!("name={} kind={}", cfg.name, cfg.kind),
+    );
     if cfg.kind == "ollama" {
         // Direct HTTP — keeps the lightweight ollama hot path.
         let endpoint = cfg
@@ -2941,6 +3008,7 @@ async fn try_primary_agent(
             .model
             .clone()
             .ok_or_else(|| format!("{}: missing model", cfg.name))?;
+        dlog("try_primary", format!("ollama path → {endpoint} model={model}"));
         return stream_via_ollama_http_with_outcome(&endpoint, &model, system, user_prompt, tx).await;
     }
 
@@ -3029,17 +3097,26 @@ async fn stream_via_ollama_http_with_outcome(
     tx: &mpsc::Sender<DraftMsg>,
 ) -> Result<(), String> {
     let url = format!("{}/api/chat", endpoint.trim_end_matches('/'));
+    dlog("ollama.http", format!("POST {url} model={model} prompt={}b", user_prompt.len()));
     let body = ollama_chat_body(model, system, user_prompt);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(180))
         .build()
-        .map_err(|e| format!("reqwest build: {e}"))?;
+        .map_err(|e| {
+            dlog("ollama.http", format!("client build failed: {e}"));
+            format!("reqwest build: {e}")
+        })?;
+    dlog("ollama.http", "sending request…");
     let resp = client
         .post(&url)
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("POST {url}: {e}"))?;
+        .map_err(|e| {
+            dlog("ollama.http", format!("send failed: {e}"));
+            format!("POST {url}: {e}")
+        })?;
+    dlog("ollama.http", format!("response status {}", resp.status()));
     if !resp.status().is_success() {
         return Err(format!(
             "HTTP {}: {}",
@@ -3087,12 +3164,17 @@ async fn stream_via_ollama_http_with_outcome(
                 .and_then(|c| c.as_str())
                 && !content.is_empty()
             {
+                if !got_any_token {
+                    dlog("ollama.http", "first token");
+                }
                 got_any_token = true;
                 if tx.send(DraftMsg::Delta(content.to_string())).is_err() {
+                    dlog("ollama.http", "drain consumer disconnected");
                     return Ok(());
                 }
             }
             if json.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+                dlog("ollama.http", format!("done=true (any_token={got_any_token})"));
                 if got_any_token {
                     let _ = tx.send(DraftMsg::Done);
                     return Ok(());
@@ -3101,6 +3183,7 @@ async fn stream_via_ollama_http_with_outcome(
             }
         }
     }
+    dlog("ollama.http", format!("stream ended (any_token={got_any_token})"));
     if got_any_token {
         let _ = tx.send(DraftMsg::Done);
         Ok(())
@@ -3417,6 +3500,8 @@ async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
 /// spawned task with zero visible feedback. Routing stdin to null
 /// makes any such case fail fast with a clear stderr message instead.
 async fn git_capture(repo: &PathBuf, args: &[&str]) -> Result<String, String> {
+    let argline = args.join(" ");
+    dlog("git_capture", format!("→ {argline}"));
     let out = tokio::process::Command::new("git")
         .args(args)
         .current_dir(repo)
@@ -3425,14 +3510,21 @@ async fn git_capture(repo: &PathBuf, args: &[&str]) -> Result<String, String> {
         .stderr(std::process::Stdio::piped())
         .output()
         .await
-        .map_err(|e| format!("spawn git {}: {e}", args.join(" ")))?;
+        .map_err(|e| {
+            dlog("git_capture", format!("spawn failed: {argline}: {e}"));
+            format!("spawn git {argline}: {e}")
+        })?;
     if !out.status.success() {
+        dlog(
+            "git_capture",
+            format!("✗ {argline}: {}", String::from_utf8_lossy(&out.stderr).trim()),
+        );
         return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
+            "git {argline} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
+    dlog("git_capture", format!("✓ {argline}: {} bytes", out.stdout.len()));
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
