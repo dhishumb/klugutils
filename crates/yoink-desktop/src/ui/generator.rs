@@ -1,4 +1,4 @@
-use crate::generator::{self, Format, Spec};
+use yoink_core::generator::{self, Format, Spec};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},

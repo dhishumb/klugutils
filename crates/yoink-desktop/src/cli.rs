@@ -1,13 +1,13 @@
-use crate::{
-    clipboard,
-    config::Paths,
-    generator::{self, Spec},
-    model::{Category, Entry},
-    vault, Error, Result,
-};
+use crate::{clipboard, storage::FilesystemStorage};
 use clap::{Args, Parser, Subcommand};
 use std::io::{self, Write};
 use std::time::Duration;
+use yoink_core::{
+    generator::{self, Spec},
+    model::{Category, Entry},
+    storage::VaultReader,
+    vault, Error, Result,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "yoink", version, about = "Local password manager — TUI + CLI")]
@@ -101,15 +101,15 @@ fn prompt(label: &str) -> Result<String> {
     Ok(line.trim_end().to_string())
 }
 
-fn paths() -> Result<Paths> {
-    Paths::discover()
+fn storage() -> Result<FilesystemStorage> {
+    FilesystemStorage::discover()
 }
 
-fn require_vault(paths: &Paths) -> Result<()> {
-    if !paths.vault_exists() {
+fn require_vault(s: &FilesystemStorage) -> Result<()> {
+    if !s.exists() {
         return Err(Error::Msg(format!(
             "no vault at {}. run `yoink init` first.",
-            paths.vault.display()
+            s.vault.display()
         )));
     }
     Ok(())
@@ -125,12 +125,12 @@ fn parse_category(s: &str) -> Category {
 }
 
 fn init() -> Result<()> {
-    let paths = paths()?;
-    paths.ensure_data_dir()?;
-    if paths.vault_exists() {
+    let s = storage()?;
+    s.ensure_data_dir()?;
+    if s.exists() {
         return Err(Error::Msg(format!(
             "vault already exists at {}",
-            paths.vault.display()
+            s.vault.display()
         )));
     }
     let pw1 = read_password("Choose master password: ")?;
@@ -141,16 +141,16 @@ fn init() -> Result<()> {
     if pw1.len() < 8 {
         return Err(Error::Msg("master password must be at least 8 chars".into()));
     }
-    vault::init(&paths, pw1.as_bytes())?;
-    println!("Created vault at {}", paths.vault.display());
+    vault::init(&s, pw1.as_bytes())?;
+    println!("Created vault at {}", s.vault.display());
     Ok(())
 }
 
 fn ls(args: LsArgs) -> Result<()> {
-    let paths = paths()?;
-    require_vault(&paths)?;
+    let s = storage()?;
+    require_vault(&s)?;
     let pw = read_password("Master password: ")?;
-    let v = vault::load(&paths.vault, pw.as_bytes())?;
+    let v = vault::load(&s, pw.as_bytes())?;
     let filter = args.category.as_deref().map(parse_category);
     for e in &v.entries {
         if let Some(c) = &filter {
@@ -166,10 +166,10 @@ fn ls(args: LsArgs) -> Result<()> {
 }
 
 fn get(args: GetArgs) -> Result<()> {
-    let paths = paths()?;
-    require_vault(&paths)?;
+    let s = storage()?;
+    require_vault(&s)?;
     let pw = read_password("Master password: ")?;
-    let v = vault::load(&paths.vault, pw.as_bytes())?;
+    let v = vault::load(&s, pw.as_bytes())?;
     let matches = v.find(&args.query);
     if matches.is_empty() {
         return Err(Error::NotFound);
@@ -201,16 +201,16 @@ fn get(args: GetArgs) -> Result<()> {
 }
 
 fn add(args: AddArgs) -> Result<()> {
-    let paths = paths()?;
-    require_vault(&paths)?;
+    let s = storage()?;
+    require_vault(&s)?;
     let pw = read_password("Master password: ")?;
-    let mut v = vault::load(&paths.vault, pw.as_bytes())?;
+    let mut v = vault::load(&s, pw.as_bytes())?;
     let category = parse_category(&args.category);
     let title = prompt("Title: ")?;
     let mut e = Entry::new(category.clone(), title);
     match category {
         Category::CreditCard => {
-            let mut card = crate::model::CardFields::default();
+            let mut card = yoink_core::model::CardFields::default();
             card.holder = Some(prompt("Cardholder: ")?);
             card.number = Some(read_password("Number: ")?);
             card.expiry = Some(prompt("Expiry (MM/YY): ")?);
@@ -235,16 +235,16 @@ fn add(args: AddArgs) -> Result<()> {
         }
     }
     v.add(e);
-    vault::save(&paths, &v, pw.as_bytes())?;
+    vault::save(&s, &v, pw.as_bytes())?;
     println!("Added.");
     Ok(())
 }
 
 fn rm(args: RmArgs) -> Result<()> {
-    let paths = paths()?;
-    require_vault(&paths)?;
+    let s = storage()?;
+    require_vault(&s)?;
     let pw = read_password("Master password: ")?;
-    let mut v = vault::load(&paths.vault, pw.as_bytes())?;
+    let mut v = vault::load(&s, pw.as_bytes())?;
     let target = v
         .entries
         .iter()
@@ -252,7 +252,7 @@ fn rm(args: RmArgs) -> Result<()> {
         .ok_or(Error::NotFound)?
         .id;
     v.remove(target);
-    vault::save(&paths, &v, pw.as_bytes())?;
+    vault::save(&s, &v, pw.as_bytes())?;
     println!("Removed {target}");
     Ok(())
 }

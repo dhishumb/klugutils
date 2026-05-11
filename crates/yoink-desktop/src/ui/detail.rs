@@ -1,4 +1,4 @@
-use crate::model::{CardFields, Category, Entry};
+use yoink_core::model::{CardFields, Category, Entry};
 use chrono::Utc;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},

@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use yoink_core::{Error, Result};
 use arboard::Clipboard;
 use std::thread;
 use std::time::Duration;

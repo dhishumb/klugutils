@@ -1,0 +1,24 @@
+[package]
+name = "yoink-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Yoink core: vault format, crypto, model, generator"
+
+[dependencies]
+argon2.workspace = true
+chacha20poly1305.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+secrecy.workspace = true
+subtle.workspace = true
+serde.workspace = true
+bincode.workspace = true
+rmp-serde.workspace = true
+base64.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rmpv = "1"

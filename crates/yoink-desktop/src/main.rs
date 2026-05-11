@@ -1,5 +1,6 @@
 use clap::Parser;
-use yoink::{cli, config::Paths, tui, Result};
+use yoink_core::Result;
+use yoink_desktop::{cli, storage::FilesystemStorage, tui};
 
 fn main() {
     if let Err(e) = real_main() {
@@ -13,8 +14,8 @@ fn real_main() -> Result<()> {
     match args.command {
         Some(cmd) => cli::run(cmd),
         None => {
-            let paths = Paths::discover()?;
-            tui::run(paths)
+            let storage = FilesystemStorage::discover()?;
+            tui::run(storage)
         }
     }
 }

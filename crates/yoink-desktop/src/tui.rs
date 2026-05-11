@@ -1,8 +1,6 @@
 use crate::{
     clipboard,
-    config::Paths,
-    generator::{self as gen_lib, Spec},
-    model::{Category, Vault},
+    storage::FilesystemStorage,
     ui::{
         detail::{DetailState, EditMode as DetailEditMode, Mode as DetailMode},
         generator::GeneratorState,
@@ -14,6 +12,11 @@ use crate::{
         },
         unlock::UnlockState,
     },
+};
+use yoink_core::{
+    generator::{self as gen_lib, Spec},
+    model::{Category, Vault},
+    storage::VaultReader,
     vault, Error, Result,
 };
 use crossterm::{
@@ -34,7 +37,7 @@ enum Screen {
 }
 
 struct App {
-    paths: Paths,
+    storage: FilesystemStorage,
     password: Option<String>,
     vault: Vault,
     screen: Screen,
@@ -42,9 +45,9 @@ struct App {
 }
 
 impl App {
-    fn new(paths: Paths) -> Self {
+    fn new(storage: FilesystemStorage) -> Self {
         Self {
-            paths,
+            storage,
             password: None,
             vault: Vault::new(),
             screen: Screen::Unlock(UnlockState::new()),
@@ -77,19 +80,19 @@ impl App {
 
     fn save_vault(&self) -> Result<()> {
         let pw = self.password.as_deref().ok_or(Error::BadPassword)?;
-        vault::save(&self.paths, &self.vault, pw.as_bytes())
+        vault::save(&self.storage, &self.vault, pw.as_bytes())
     }
 
     fn save_vault_with(&self, password: &str) -> Result<()> {
-        vault::save(&self.paths, &self.vault, password.as_bytes())
+        vault::save(&self.storage, &self.vault, password.as_bytes())
     }
 }
 
-pub fn run(paths: Paths) -> Result<()> {
-    if !paths.vault_exists() {
+pub fn run(storage: FilesystemStorage) -> Result<()> {
+    if !storage.exists() {
         return Err(Error::Msg(format!(
             "no vault at {}. run `yoink init` first.",
-            paths.vault.display()
+            storage.vault.display()
         )));
     }
 
@@ -99,7 +102,7 @@ pub fn run(paths: Paths) -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = run_loop(&mut terminal, paths);
+    let result = run_loop(&mut terminal, storage);
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
@@ -108,8 +111,11 @@ pub fn run(paths: Paths) -> Result<()> {
     result
 }
 
-fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, paths: Paths) -> Result<()> {
-    let mut app = App::new(paths);
+fn run_loop(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    storage: FilesystemStorage,
+) -> Result<()> {
+    let mut app = App::new(storage);
 
     loop {
         terminal.draw(|f| {
@@ -120,7 +126,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, paths: Paths) -> 
                 Screen::Detail(s) => crate::ui::detail::render(f, area, s),
                 Screen::Generator(s) => crate::ui::generator::render(f, area, s),
                 Screen::Settings(s) => {
-                    let vault_path = app.paths.vault.display().to_string();
+                    let vault_path = app.storage.vault.display().to_string();
                     let ctx = crate::ui::settings::MenuContext {
                         idle_secs: app.vault.settings.idle_lock_secs,
                         clip_secs: app.vault.settings.clipboard_clear_secs,
@@ -170,7 +176,7 @@ fn handle_unlock(app: &mut App, code: KeyCode) -> Result<bool> {
     };
     match code {
         KeyCode::Esc => return Ok(true),
-        KeyCode::Enter => match vault::load(&app.paths.vault, state.password.as_bytes()) {
+        KeyCode::Enter => match vault::load(&app.storage, state.password.as_bytes()) {
             Ok(v) => {
                 app.vault = v;
                 app.password = Some(std::mem::take(&mut state.password));
@@ -482,7 +488,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
     let current_password = app.password.clone().unwrap_or_default();
     let idle_secs = app.vault.settings.idle_lock_secs;
     let clip_secs = app.vault.settings.clipboard_clear_secs;
-    let vault_path_str = app.paths.vault.display().to_string();
+    let vault_path_str = app.storage.vault.display().to_string();
     let category_count = app.vault.settings.custom_categories.len();
     let categories_snapshot = app.vault.settings.custom_categories.clone();
 
@@ -665,7 +671,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                                 });
                                 state.view = SettingsView::ManageCategories(m_state);
                                 SettingsEffect::None
-                            } else if crate::model::Settings::is_builtin_name(&trimmed) {
+                            } else if yoink_core::model::Settings::is_builtin_name(&trimmed) {
                                 m_state.overlay = Some(CategoryOverlay::Add {
                                     input,
                                     error: Some("name collides with a built-in category".into()),
@@ -811,7 +817,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                 .vault
                 .entries
                 .iter()
-                .any(|e| matches!(&e.category, crate::model::Category::Custom(n) if n == &name));
+                .any(|e| matches!(&e.category, yoink_core::model::Category::Custom(n) if n == &name));
             if in_use {
                 if let Screen::Settings(state) = &mut app.screen {
                     if let SettingsView::ManageCategories(m_state) = &mut state.view {
@@ -855,7 +861,7 @@ fn expand_tilde(s: &str) -> std::path::PathBuf {
 fn relocate_vault(app: &mut App, new_path: std::path::PathBuf) -> Result<String> {
     use std::fs;
 
-    if new_path == app.paths.vault {
+    if new_path == app.storage.vault {
         return Ok(new_path.display().to_string());
     }
     if let Some(parent) = new_path.parent() {
@@ -870,17 +876,17 @@ fn relocate_vault(app: &mut App, new_path: std::path::PathBuf) -> Result<String>
         )));
     }
 
-    let new_paths = crate::config::Paths::from_vault_path(new_path.clone());
+    let new_storage = FilesystemStorage::from_vault_path(new_path.clone());
 
-    if app.paths.vault.exists() {
-        fs::rename(&app.paths.vault, &new_paths.vault)?;
+    if app.storage.vault.exists() {
+        fs::rename(&app.storage.vault, &new_storage.vault)?;
     }
-    if app.paths.backup.exists() {
+    if app.storage.backup.exists() {
         // Best-effort backup rename; if it fails we don't roll back the main file.
-        let _ = fs::rename(&app.paths.backup, &new_paths.backup);
+        let _ = fs::rename(&app.storage.backup, &new_storage.backup);
     }
 
-    app.paths = new_paths;
+    app.storage = new_storage;
 
     let cfg = crate::config::AppConfig { vault_path: Some(new_path.clone()) };
     cfg.save()?;
