@@ -1126,40 +1126,61 @@ fn pr_body_template(kind: PrActionKind, detail: &PrDetail) -> String {
     out
 }
 
-/// Template for `gh pr create`. Just two editable comment lines that
-/// survive `#`-stripping at finalize time:
+/// Template for `gh pr create`. Two editable comment lines that survive
+/// `#`-stripping at finalize time:
 ///
 /// ```text
-/// # Base: main
-/// # Head: feature/x
+/// # Merging into: main         ← gh's `--base`; target of the PR
+/// # From branch:  feature/x    ← gh's `--head`;   source of the PR
 ///
 /// <PR title / body goes here>
 /// ```
 ///
-/// Edit the Base / Head lines to retarget. The LLM-draft pipeline
-/// stores this template as a *preamble* and appends the streamed draft
-/// below it (so the meta stays visible while the user reviews).
+/// Edit either line to retarget the PR. The LLM-draft pipeline stores
+/// this template as a *preamble* and appends the streamed draft below
+/// it, so the meta stays visible while the user reviews.
+///
+/// (The legacy `# Base:` / `# Head:` labels still parse — same field;
+/// kept for back-compat with anyone who memorised the old form.)
 fn pr_create_template(head: &str, base: &str) -> String {
-    format!("# Base: {base}\n# Head: {head}\n\n")
+    format!("# Merging into: {base}\n# From branch:  {head}\n\n")
 }
 
-/// Read the original PR-create file *before* `#`-stripping and pull out
-/// the `# Base: …` / `# Head: …` overrides the user typed. Returns
-/// `(base, head)` — either may be `None` if absent.
+/// Read the original PR-create file *before* `#`-stripping and pull
+/// out the user's Base / Head overrides. Returns `(base, head)`
+/// — either may be `None` if absent.
+///
+/// Accepts both the new friendly labels (`# Merging into: …`,
+/// `# From branch: …`) and the legacy `# Base:` / `# Head:` form, so
+/// muscle memory keeps working.
 fn parse_pr_create_meta(raw: &str) -> (Option<String>, Option<String>) {
+    let base_prefixes = ["# Merging into:", "#Merging into:", "# Base:", "#Base:"];
+    let head_prefixes = ["# From branch:", "#From branch:", "# Head:", "#Head:"];
+
+    let strip_first = |line: &str, prefixes: &[&str]| -> Option<String> {
+        for p in prefixes {
+            if let Some(rest) = line.strip_prefix(p) {
+                let v = rest.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+                return Some(String::new()); // matched but blank — caller filters
+            }
+        }
+        None
+    };
+
     let mut base: Option<String> = None;
     let mut head: Option<String> = None;
     for line in raw.lines() {
         let l = line.trim();
-        if let Some(rest) = l.strip_prefix("# Base:").or_else(|| l.strip_prefix("#Base:")) {
-            let v = rest.trim();
+        if let Some(v) = strip_first(l, &base_prefixes) {
             if !v.is_empty() {
-                base = Some(v.to_string());
+                base = Some(v);
             }
-        } else if let Some(rest) = l.strip_prefix("# Head:").or_else(|| l.strip_prefix("#Head:")) {
-            let v = rest.trim();
+        } else if let Some(v) = strip_first(l, &head_prefixes) {
             if !v.is_empty() {
-                head = Some(v.to_string());
+                head = Some(v);
             }
         }
     }
@@ -3340,11 +3361,15 @@ async fn build_pr_create_prompt(
         .map_err(|e| format!("spawn git diff: {e}"))?;
     let diff_text = String::from_utf8_lossy(&diff.stdout);
     let total_lines = diff_text.lines().count();
-    let (truncated, kept_lines, file_count) = truncate_diff_per_file(&diff_text, 40, 700);
+    // Tight budget: 20 lines/file × 400 total. The model writes the PR
+    // body mostly from the commit log + file list above — the diff is
+    // just flavour. Anything bigger pushes prompt-eval past the model's
+    // patience (we saw 3+ minutes at 700 lines, well past timeout).
+    let (truncated, kept_lines, file_count) = truncate_diff_per_file(&diff_text, 20, 400);
     let trunc_note = if kept_lines < total_lines {
         format!(
             "\n\n(diff truncated: {kept_lines} of {total_lines} lines, \
-             ~first 40 lines from each of {file_count} files — file list \
+             ~first 20 lines from each of {file_count} files — file list \
              + commit log above cover everything; rely on them)"
         )
     } else {
@@ -3352,14 +3377,12 @@ async fn build_pr_create_prompt(
     };
 
     Ok(format!(
-        "Write a GitHub PR description for the change.\n\n\
-         === BASE → HEAD ===\n\
-         {base} ← {head}\n\n\
+        "Write a GitHub PR description for merging `{head}` → `{base}`.\n\n\
          === COMMITS ===\n\
          {log_text}\n\n\
          === FILES CHANGED ===\n\
          {stat_text}\n\n\
-         === DIFF ===\n\
+         === DIFF SAMPLE ===\n\
          ```diff\n{truncated}\n```{trunc_note}"
     ))
 }
@@ -3600,6 +3623,27 @@ mod pr_meta_tests {
         assert_eq!(
             parse_pr_create_meta(raw),
             (Some("release/v2".into()), Some("x".into()))
+        );
+    }
+
+    #[test]
+    fn accepts_friendly_labels() {
+        // New default form the template ships with.
+        let raw = "# Merging into: main\n# From branch:  phase4\n\ntitle\n\nbody.";
+        assert_eq!(
+            parse_pr_create_meta(raw),
+            (Some("main".into()), Some("phase4".into()))
+        );
+    }
+
+    #[test]
+    fn mixes_friendly_and_legacy() {
+        // User started with the new template, then manually edited
+        // using the old `# Head:` syntax. Should still work.
+        let raw = "# Merging into: develop\n# Head: feature/x\n";
+        assert_eq!(
+            parse_pr_create_meta(raw),
+            (Some("develop".into()), Some("feature/x".into()))
         );
     }
 }
