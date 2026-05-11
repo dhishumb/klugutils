@@ -1,0 +1,65 @@
+# Project-level rules — copy into <repo>/.kludge/rules.toml.
+#
+# Checked into the repo so every contributor (and every kludge agent
+# invocation) sees them. Merged on top of ~/.kludge/rules.toml: project
+# wins on conflicts, list entries from both files concat + de-dupe.
+#
+# This sample is shaped for a Rust / TUI codebase, but works as a
+# starting point for anything.
+
+# -------------------------------------------------------------------- #
+# Free-form text rules                                                 #
+# -------------------------------------------------------------------- #
+
+[code.style]
+rules = [
+  "Avoid Ctrl-* shortcuts (project runs inside a terminal multiplexer).",
+  "No new external dependencies without flagging in the PR description.",
+  "Render loop never blocks on I/O; long work goes on the runtime via mpsc.",
+]
+
+[code.patterns]
+rules = [
+  "One module per tab under src/tabs/<name>/.",
+  "All new chat commands get a row in !help and the relevant guides.",
+  "Persistence trees in sled are namespaced by tab: http/collections, http/history, etc.",
+]
+
+[code.tests]
+rules = [
+  "Tests live next to the code they cover (#[cfg(test)] mod tests).",
+  "UI changes need to be exercised in a real terminal — type-check passes don't catch layout regressions.",
+]
+
+[agent_use]
+rules = [
+  "Prefer the long-context planner for cross-file refactors.",
+  "Prefer the focused-edit agent for single-file changes.",
+]
+
+# -------------------------------------------------------------------- #
+# Machine-checkable lints (regex)                                      #
+# -------------------------------------------------------------------- #
+
+[[lints]]
+name     = "no-ctrl-keybind"
+deny     = 'KeyCode::Char\([\x27"][a-z][\x27"]\).*KeyModifiers::CONTROL'
+paths    = ["src/**/*.rs"]
+severity = "warn"
+message  = "Avoid Ctrl-* keybinds; they collide with terminal multiplexers."
+
+[[lints]]
+name     = "no-blocking-io-in-render"
+deny     = '(std::fs::|std::io::stdin|std::process::Command::new\(.*\)\.output)'
+paths    = ["src/tabs/**/*.rs"]
+exclude  = ["**/tests/**"]
+severity = "warn"
+message  = "Long I/O in tab render path — push it onto the runtime instead."
+
+[[lints]]
+name     = "doc-pub-fn"
+require  = '^pub fn .+\)\s*->\s*[^{]+\s*\{'
+preceding = '^\s*(///|//!)'
+paths    = ["src/**/*.rs"]
+severity = "info"
+message  = "Public functions get a one-line doc comment (why, not what)."

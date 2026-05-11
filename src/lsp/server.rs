@@ -14,10 +14,16 @@ use async_lsp::{
     tracing::TracingLayer,
 };
 use lsp_types::{
-    ClientCapabilities, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, InitializeParams, InitializedParams,
-    PublishDiagnosticsParams, TextDocumentContentChangeEvent, TextDocumentIdentifier,
-    TextDocumentItem, Url, VersionedTextDocumentIdentifier, WorkspaceFolder,
+    ClientCapabilities, CodeActionClientCapabilities, CodeActionContext, CodeActionParams,
+    CodeActionResponse, CompletionClientCapabilities, CompletionParams, CompletionResponse,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    GotoCapability, GotoDefinitionParams, GotoDefinitionResponse, Hover,
+    HoverClientCapabilities, HoverParams, InitializeParams, InitializedParams, MarkupKind,
+    PartialResultParams, Position, PublishDiagnosticsParams, Range,
+    SignatureHelp, SignatureHelpClientCapabilities, SignatureHelpContext, SignatureHelpParams,
+    SignatureHelpTriggerKind, TextDocumentClientCapabilities, TextDocumentContentChangeEvent,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, Url,
+    VersionedTextDocumentIdentifier, WorkDoneProgressParams, WorkspaceFolder,
 };
 use tokio::{process::Command, runtime::Handle, sync::mpsc};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -40,6 +46,32 @@ pub enum ServerCmd {
     },
     DidClose {
         uri: Url,
+    },
+    Completion {
+        uri: Url,
+        position: Position,
+        response_tx: std_mpsc::Sender<Option<CompletionResponse>>,
+    },
+    Hover {
+        uri: Url,
+        position: Position,
+        response_tx: std_mpsc::Sender<Option<Hover>>,
+    },
+    Definition {
+        uri: Url,
+        position: Position,
+        response_tx: std_mpsc::Sender<Option<GotoDefinitionResponse>>,
+    },
+    SignatureHelp {
+        uri: Url,
+        position: Position,
+        trigger_char: Option<char>,
+        response_tx: std_mpsc::Sender<Option<SignatureHelp>>,
+    },
+    CodeAction {
+        uri: Url,
+        range: Range,
+        response_tx: std_mpsc::Sender<Option<CodeActionResponse>>,
     },
 }
 
@@ -114,6 +146,35 @@ async fn init_server(
     root: &std::path::Path,
 ) -> Result<(), async_lsp::Error> {
     let uri = Url::from_file_path(root).map_err(|()| async_lsp::Error::Protocol("bad root".into()))?;
+    let caps = ClientCapabilities {
+        text_document: Some(TextDocumentClientCapabilities {
+            completion: Some(CompletionClientCapabilities::default()),
+            hover: Some(HoverClientCapabilities {
+                dynamic_registration: Some(false),
+                content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
+            }),
+            definition: Some(GotoCapability {
+                dynamic_registration: Some(false),
+                link_support: Some(false),
+            }),
+            signature_help: Some(SignatureHelpClientCapabilities {
+                dynamic_registration: Some(false),
+                signature_information: None,
+                context_support: Some(true),
+            }),
+            code_action: Some(CodeActionClientCapabilities {
+                dynamic_registration: Some(false),
+                code_action_literal_support: None,
+                is_preferred_support: Some(true),
+                disabled_support: Some(true),
+                data_support: Some(false),
+                resolve_support: None,
+                honors_change_annotations: Some(false),
+            }),
+            ..Default::default()
+        }),
+        ..ClientCapabilities::default()
+    };
     server
         .initialize(InitializeParams {
             workspace_folders: Some(vec![WorkspaceFolder {
@@ -124,7 +185,7 @@ async fn init_server(
                     .unwrap_or("root")
                     .to_string(),
             }]),
-            capabilities: ClientCapabilities::default(),
+            capabilities: caps,
             ..InitializeParams::default()
         })
         .await?;
@@ -171,7 +232,111 @@ async fn run_actor(
                     text_document: TextDocumentIdentifier { uri },
                 });
             }
+            ServerCmd::Completion {
+                uri,
+                position,
+                response_tx,
+            } => {
+                let mut s = server.clone();
+                tokio::spawn(async move {
+                    let params = CompletionParams {
+                        text_document_position: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri },
+                            position,
+                        },
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        partial_result_params: PartialResultParams::default(),
+                        context: None,
+                    };
+                    let result = s.completion(params).await.ok().flatten();
+                    let _ = response_tx.send(result);
+                });
+            }
+            ServerCmd::Hover {
+                uri,
+                position,
+                response_tx,
+            } => {
+                let mut s = server.clone();
+                tokio::spawn(async move {
+                    let params = HoverParams {
+                        text_document_position_params: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri },
+                            position,
+                        },
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                    };
+                    let result = s.hover(params).await.ok().flatten();
+                    let _ = response_tx.send(result);
+                });
+            }
+            ServerCmd::Definition {
+                uri,
+                position,
+                response_tx,
+            } => {
+                let mut s = server.clone();
+                tokio::spawn(async move {
+                    let params = GotoDefinitionParams {
+                        text_document_position_params: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri },
+                            position,
+                        },
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        partial_result_params: PartialResultParams::default(),
+                    };
+                    let result = s.definition(params).await.ok().flatten();
+                    let _ = response_tx.send(result);
+                });
+            }
+            ServerCmd::SignatureHelp {
+                uri,
+                position,
+                trigger_char,
+                response_tx,
+            } => {
+                let mut s = server.clone();
+                tokio::spawn(async move {
+                    let context = trigger_char.map(|c| SignatureHelpContext {
+                        trigger_kind: SignatureHelpTriggerKind::TRIGGER_CHARACTER,
+                        trigger_character: Some(c.to_string()),
+                        is_retrigger: false,
+                        active_signature_help: None,
+                    });
+                    let params = SignatureHelpParams {
+                        text_document_position_params: TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier { uri },
+                            position,
+                        },
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        context,
+                    };
+                    let result = s.signature_help(params).await.ok().flatten();
+                    let _ = response_tx.send(result);
+                });
+            }
+            ServerCmd::CodeAction {
+                uri,
+                range,
+                response_tx,
+            } => {
+                let mut s = server.clone();
+                tokio::spawn(async move {
+                    let params = CodeActionParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        range,
+                        context: CodeActionContext {
+                            diagnostics: Vec::new(),
+                            only: None,
+                            trigger_kind: None,
+                        },
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        partial_result_params: PartialResultParams::default(),
+                    };
+                    let result = s.code_action(params).await.ok().flatten();
+                    let _ = response_tx.send(result);
+                });
+            }
         }
     }
 }
-

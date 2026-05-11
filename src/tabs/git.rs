@@ -1,14 +1,17 @@
 //! Git tab — lazygit-flavored read-only browser. v0 ships with repo
-//! discovery, branches/status/log panes, and a diff pane backed by a
-//! read-only `editor::Buffer`. v1 will add stage/unstage/commit/push/pull
-//! and a `gh` integration for PRs.
+//! discovery, branches/status/log panes, and a custom colored `DiffView`
+//! pane with vim-style hunk folding. v1 adds stage/unstage/commit/push/
+//! pull (commit message edited inline in a kludge `Buffer` modal) and a
+//! `gh` integration for PRs (list/view/approve/comment/create — bodies
+//! also edited in the inline modal).
 
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::{Arc, mpsc},
 };
 
-use crossterm::event::{Event, KeyCode};
+use crossterm::event::{Event, KeyCode, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
@@ -19,10 +22,10 @@ use ratatui::{
 
 use crate::{
     config::Config,
-    editor::Buffer,
+    editor::{Buffer, EditOutcome},
     git::{
-        Branch, Commit, FileStatus, GitOp, GitOutcome, Repo, StatusKind, cmd as gitcmd,
-        discover_repos,
+        Branch, Commit, FileStatus, GitOp, GitOutcome, Pr, PrDetail, Repo, StatusKind,
+        cmd as gitcmd, discover_repos,
         repo::display_label,
     },
 };
@@ -48,8 +51,12 @@ pub struct GitTab {
     log_cursor: usize,
 
     focus: Pane,
-    diff: Buffer,
-    diff_label: String,
+    /// Whichever of Branches/Log was focused most recently. Used to make
+    /// `h` from Status restore the column-stacked pane the user was last
+    /// in (so quick Diff → Status → ← bounces don't always dump them
+    /// back on Branches).
+    last_left: Pane,
+    diff: DiffView,
 
     dropdown_open: bool,
     dropdown_cursor: usize,
@@ -58,6 +65,85 @@ pub struct GitTab {
     rx: mpsc::Receiver<GitOutcome>,
     in_flight: usize,
     last_status_msg: Option<String>,
+
+    /// Pending y/N confirmation (e.g. discard, checkout-with-dirty-tree).
+    pending_confirm: Option<PendingConfirm>,
+    /// Inline kludge-editor modal for editing a commit message or PR body.
+    /// While `Some`, the tab captures input and routes keys to `buffer`.
+    /// On `EditOutcome::Quit`, the tab calls `finalize_*` (or aborts).
+    body_modal: Option<BodyModal>,
+    /// Pending LLM commit-message draft. Some while a background ollama
+    /// task is running. Messages on the channel stream incrementally
+    /// (one [`DraftMsg::Delta`] per ollama chunk, then a terminal
+    /// `Done` / `Error`). Drained in `drain()`; deltas replace the body
+    /// modal's buffer while it remains pristine.
+    commit_draft_rx: Option<mpsc::Receiver<DraftMsg>>,
+    /// Accumulated draft text seen so far on the current
+    /// `commit_draft_rx`. Cleared on every new `spawn_commit_draft`.
+    commit_draft_accum: String,
+    /// PR popup state. None when closed; otherwise drives the modal.
+    prs: Option<PrUi>,
+}
+
+/// Inline editor modal for commit messages and PR bodies. Owns its own
+/// `Buffer` (no LSP — these are plain markdown) and remembers what it was
+/// opened for so finalize knows whether to run `git commit` or a `gh`
+/// subcommand on save.
+struct BodyModal {
+    buffer: Buffer,
+    title: String,
+    kind: BodyKind,
+}
+
+#[derive(Clone)]
+enum BodyKind {
+    /// Commit message at `.git/COMMIT_EDITMSG`. Saved file is fed straight
+    /// to `git commit -F`.
+    Commit { msg_path: PathBuf },
+    /// PR approve / comment / create. Saved file is processed the same way
+    /// as the previous suspend-to-$EDITOR flow (strip comments, etc.).
+    Pr(PendingPrAction),
+}
+
+/// State for the PR popup (toggled by `H`).
+struct PrUi {
+    mode: PrMode,
+    list: Vec<Pr>,
+    cursor: usize,
+    detail: Option<PrDetail>,
+    last_error: Option<String>,
+}
+
+enum PrMode {
+    /// Initial fetch in flight (the `gh pr list` call hasn't returned).
+    Loading,
+    /// PR list visible.
+    List,
+    /// `gh pr view` in flight for `number`.
+    DetailLoading(u64),
+    /// PR detail visible.
+    Detail,
+}
+
+#[derive(Clone)]
+struct PendingPrAction {
+    kind: PrActionKind,
+    /// PR number for Approve / Comment. Unset (0) for Create.
+    number: u64,
+    body_file: PathBuf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrActionKind {
+    Approve,
+    Comment,
+    Create,
+}
+
+#[derive(Clone)]
+enum PendingConfirm {
+    Discard(String),
+    Checkout(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,18 +171,22 @@ impl GitTab {
             status_cursor: 0,
             log_cursor: 0,
             focus: Pane::Status,
-            diff: Buffer::view_text(
-                PathBuf::from("(diff)"),
-                "Select a file in Status (Enter) or a commit in Log (Enter) to view its diff.".into(),
-                None,
+            last_left: Pane::Branches,
+            diff: DiffView::new(
+                "(diff)",
+                "Select a file in Status (Enter) or a commit in Log (Enter) to view its diff.",
             ),
-            diff_label: "(diff)".into(),
             dropdown_open: false,
             dropdown_cursor: 0,
             tx,
             rx,
             in_flight: 0,
             last_status_msg: None,
+            pending_confirm: None,
+            body_modal: None,
+            commit_draft_rx: None,
+            commit_draft_accum: String::new(),
+            prs: None,
         };
         if tab.repo_idx.is_some() {
             tab.dispatch(GitOp::Refresh);
@@ -107,6 +197,7 @@ impl GitTab {
     /// Drain async results from the channel into local state. Called once
     /// per render so the UI stays current without requiring a keystroke.
     fn drain(&mut self) {
+        self.drain_commit_draft();
         loop {
             match self.rx.try_recv() {
                 Ok(outcome) => {
@@ -121,12 +212,31 @@ impl GitTab {
                             clamp_cursor(&mut self.log_cursor, self.commits.len());
                         }
                         GitOutcome::Diff { label, body } => {
-                            let syntax = Some("diff".to_string());
-                            self.diff.replace(PathBuf::from(label.clone()), body, syntax);
-                            self.diff_label = label;
+                            self.diff.set(label, &body);
                         }
                         GitOutcome::Error(msg) => {
                             self.last_status_msg = Some(msg);
+                        }
+                        GitOutcome::Done(msg) => {
+                            self.last_status_msg = Some(msg);
+                            // Any successful write op should refresh the
+                            // panes so the user sees the new state.
+                            self.dispatch(GitOp::Refresh);
+                        }
+                        GitOutcome::PrList(list) => {
+                            if let Some(ui) = self.prs.as_mut() {
+                                ui.cursor = 0;
+                                ui.list = list;
+                                ui.mode = PrMode::List;
+                                ui.last_error = None;
+                            }
+                        }
+                        GitOutcome::PrDetail(d) => {
+                            if let Some(ui) = self.prs.as_mut() {
+                                ui.detail = Some(d);
+                                ui.mode = PrMode::Detail;
+                                ui.last_error = None;
+                            }
                         }
                     }
                 }
@@ -202,7 +312,312 @@ impl GitTab {
                     let _ = tx.send(GitOutcome::Diff { label, body });
                 });
             }
+            GitOp::Stage(path) => {
+                let path_clone = path.clone();
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::stage(repo.path.clone(), path_clone).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::Unstage(path) => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::unstage(repo.path.clone(), path).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::StageAll => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::stage_all(repo.path.clone()).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::UnstageAll => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::unstage_all(repo.path.clone()).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::Discard(path) => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::discard(repo.path.clone(), path).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::Checkout(branch) => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::checkout(repo.path.clone(), branch).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::Push => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::push(repo.path.clone()).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::Pull => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::pull(repo.path.clone()).await {
+                        Ok(msg) => GitOutcome::Done(msg),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::PrList => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::pr_list(repo.path.clone()).await {
+                        Ok(list) => GitOutcome::PrList(list),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::PrView(number) => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::pr_view(repo.path.clone(), number).await {
+                        Ok(d) => GitOutcome::PrDetail(d),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
         }
+    }
+
+    fn open_prs(&mut self) {
+        if self.current_repo().is_none() {
+            self.last_status_msg = Some("no repo selected".into());
+            return;
+        }
+        self.prs = Some(PrUi {
+            mode: PrMode::Loading,
+            list: Vec::new(),
+            cursor: 0,
+            detail: None,
+            last_error: None,
+        });
+        self.dispatch(GitOp::PrList);
+    }
+
+    fn close_prs(&mut self) {
+        self.prs = None;
+    }
+
+    fn pr_back_to_list(&mut self) {
+        if let Some(ui) = self.prs.as_mut() {
+            ui.mode = PrMode::List;
+            ui.detail = None;
+        }
+    }
+
+    fn pr_open_selected(&mut self) {
+        let number = match &self.prs {
+            Some(ui) => ui.list.get(ui.cursor).map(|p| p.number),
+            None => None,
+        };
+        let Some(number) = number else { return };
+        if let Some(ui) = self.prs.as_mut() {
+            ui.mode = PrMode::DetailLoading(number);
+        }
+        self.dispatch(GitOp::PrView(number));
+    }
+
+    /// Open the inline body modal for `gh pr review --approve` or
+    /// `gh pr comment`. On `:wq` / `ZZ`, the body file the buffer wrote
+    /// is fed straight to `pr_*_with_file`.
+    fn pr_start_action(&mut self, kind: PrActionKind) {
+        let Some(repo) = self.current_repo().cloned() else { return };
+        let Some(ui) = self.prs.as_ref() else { return };
+        let Some(detail) = ui.detail.as_ref() else { return };
+        let number = detail.number;
+        let template = pr_body_template(kind, detail);
+
+        // Stash the body file under .git/ so it stays scoped to the repo
+        // and gets cleaned up by the next `git gc`.
+        let dotgit = repo.path.join(".git");
+        if !dotgit.exists() {
+            self.last_status_msg = Some(format!(".git not found under {}", repo.path.display()));
+            return;
+        }
+        let fname = match kind {
+            PrActionKind::Approve => format!("KLUDGE_PR_{number}_APPROVE.md"),
+            PrActionKind::Comment => format!("KLUDGE_PR_{number}_COMMENT.md"),
+            PrActionKind::Create => "KLUDGE_PR_CREATE.md".to_string(),
+        };
+        let body_file = dotgit.join(fname);
+        if let Err(e) = std::fs::write(&body_file, template) {
+            self.last_status_msg = Some(format!("write {}: {e}", body_file.display()));
+            return;
+        }
+        let action = PendingPrAction { kind, number, body_file: body_file.clone() };
+        let title = match kind {
+            PrActionKind::Approve => format!("PR #{number} · approve"),
+            PrActionKind::Comment => format!("PR #{number} · comment"),
+            PrActionKind::Create => unreachable!(),
+        };
+        self.open_body_modal(body_file, title, BodyKind::Pr(action));
+    }
+
+    /// Open the inline body modal for `gh pr create`. Convention: first
+    /// non-blank line is the title, the rest is the body.
+    fn pr_start_create(&mut self) {
+        let Some(repo) = self.current_repo().cloned() else { return };
+        let dotgit = repo.path.join(".git");
+        if !dotgit.exists() {
+            self.last_status_msg = Some(format!(".git not found under {}", repo.path.display()));
+            return;
+        }
+        let branch = self
+            .branches
+            .iter()
+            .find(|b| b.current)
+            .map(|b| b.name.as_str())
+            .unwrap_or("(detached)");
+        let template = pr_create_template(branch);
+        let body_file = dotgit.join("KLUDGE_PR_CREATE.md");
+        if let Err(e) = std::fs::write(&body_file, template) {
+            self.last_status_msg = Some(format!("write {}: {e}", body_file.display()));
+            return;
+        }
+        let action = PendingPrAction {
+            kind: PrActionKind::Create,
+            number: 0,
+            body_file: body_file.clone(),
+        };
+        self.open_body_modal(
+            body_file,
+            "PR · create".to_string(),
+            BodyKind::Pr(action),
+        );
+    }
+
+    /// Open `path` in an inline kludge-editor popup. The path must already
+    /// exist (callers write the template to disk first). On save+close
+    /// (`:wq` / `ZZ`), the modal calls the right finalize_*; on discard
+    /// (`:q!` / `ZQ`) it reports an abort and removes the file.
+    fn open_body_modal(&mut self, path: PathBuf, title: String, kind: BodyKind) {
+        match Buffer::open_plain(path) {
+            Ok(buffer) => {
+                self.body_modal = Some(BodyModal { buffer, title, kind });
+            }
+            Err(e) => {
+                self.last_status_msg = Some(format!("open editor: {e}"));
+            }
+        }
+    }
+
+    fn finalize_pr_action(&mut self, action: PendingPrAction) {
+        let Some(repo) = self.current_repo().cloned() else { return };
+        let raw = std::fs::read_to_string(&action.body_file).unwrap_or_default();
+        // Strip both `<…>` HTML-comment lines (used by approve/comment
+        // templates) and `#`-prefixed comment lines (used by create).
+        let kept: Vec<&str> = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('<'))
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect();
+
+        let result = match action.kind {
+            PrActionKind::Approve | PrActionKind::Comment => {
+                let body = kept.join("\n");
+                if body.trim().is_empty() {
+                    self.last_status_msg = Some(format!(
+                        "PR #{}: aborted (empty body)",
+                        action.number
+                    ));
+                    let _ = std::fs::remove_file(&action.body_file);
+                    return;
+                }
+                match action.kind {
+                    PrActionKind::Approve => crate::git::cmd::pr_review_approve_with_file(
+                        &repo.path,
+                        action.number,
+                        &action.body_file,
+                    ),
+                    PrActionKind::Comment => crate::git::cmd::pr_comment_with_file(
+                        &repo.path,
+                        action.number,
+                        &action.body_file,
+                    ),
+                    PrActionKind::Create => unreachable!(),
+                }
+            }
+            PrActionKind::Create => {
+                // First non-blank kept line is the title; everything after
+                // it (skipping the immediate blank separator) is the body.
+                let title_idx = kept.iter().position(|l| !l.trim().is_empty());
+                let Some(title_idx) = title_idx else {
+                    self.last_status_msg = Some("PR create aborted (empty)".into());
+                    let _ = std::fs::remove_file(&action.body_file);
+                    return;
+                };
+                let title = kept[title_idx].trim().to_string();
+                let body = kept
+                    .iter()
+                    .skip(title_idx + 1)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .trim()
+                    .to_string();
+                // Rewrite the file to contain only the body so gh's
+                // --body-file picks up exactly what the user wrote.
+                if let Err(e) = std::fs::write(&action.body_file, &body) {
+                    self.last_status_msg =
+                        Some(format!("rewrite {}: {e}", action.body_file.display()));
+                    return;
+                }
+                let head = self
+                    .branches
+                    .iter()
+                    .find(|b| b.current)
+                    .map(|b| b.name.clone());
+                crate::git::cmd::pr_create_with_file(
+                    &repo.path,
+                    &title,
+                    &action.body_file,
+                    head.as_deref(),
+                )
+            }
+        };
+
+        match result {
+            Ok(msg) => {
+                self.last_status_msg = Some(msg);
+                match action.kind {
+                    PrActionKind::Approve | PrActionKind::Comment => {
+                        // Refresh detail so the new comment shows up.
+                        if self.prs.is_some() {
+                            self.dispatch(GitOp::PrView(action.number));
+                            if let Some(ui) = self.prs.as_mut() {
+                                ui.mode = PrMode::DetailLoading(action.number);
+                            }
+                        }
+                    }
+                    PrActionKind::Create => {
+                        // Refresh the PR list so the new PR shows up.
+                        if let Some(ui) = self.prs.as_mut() {
+                            ui.mode = PrMode::Loading;
+                        }
+                        self.dispatch(GitOp::PrList);
+                    }
+                }
+            }
+            Err(e) => self.last_status_msg = Some(e),
+        }
+        let _ = std::fs::remove_file(&action.body_file);
     }
 
     fn select_repo(&mut self, idx: usize) {
@@ -216,12 +631,7 @@ impl GitTab {
         self.branch_cursor = 0;
         self.status_cursor = 0;
         self.log_cursor = 0;
-        self.diff.replace(
-            PathBuf::from("(diff)"),
-            "Loading…".into(),
-            None,
-        );
-        self.diff_label = "(diff)".into();
+        self.diff.set("(diff)", "Loading…");
         self.last_status_msg = None;
         self.dispatch(GitOp::Refresh);
     }
@@ -248,6 +658,240 @@ impl GitTab {
         }
     }
 
+    fn stage_at_cursor(&mut self) {
+        if !matches!(self.focus, Pane::Status) {
+            self.last_status_msg = Some("`s` only works in Status pane (press S)".into());
+            return;
+        }
+        if let Some(f) = self.status.get(self.status_cursor).cloned() {
+            self.dispatch(GitOp::Stage(f.path));
+        }
+    }
+
+    fn unstage_at_cursor(&mut self) {
+        if !matches!(self.focus, Pane::Status) {
+            self.last_status_msg = Some("`u` only works in Status pane (press S)".into());
+            return;
+        }
+        if let Some(f) = self.status.get(self.status_cursor).cloned() {
+            self.dispatch(GitOp::Unstage(f.path));
+        }
+    }
+
+    fn discard_at_cursor(&mut self) {
+        if !matches!(self.focus, Pane::Status) {
+            self.last_status_msg = Some("`d` only works in Status pane (press S)".into());
+            return;
+        }
+        if let Some(f) = self.status.get(self.status_cursor).cloned() {
+            self.pending_confirm = Some(PendingConfirm::Discard(f.path));
+        }
+    }
+
+    fn checkout_at_cursor(&mut self) {
+        let Some(b) = self.branches.get(self.branch_cursor).cloned() else { return };
+        if b.current {
+            self.last_status_msg = Some(format!("already on {}", b.name));
+            return;
+        }
+        if !self.status.is_empty() {
+            self.pending_confirm = Some(PendingConfirm::Checkout(b.name));
+        } else {
+            self.dispatch(GitOp::Checkout(b.name));
+        }
+    }
+
+    fn start_commit(&mut self) {
+        let Some(repo) = self.current_repo().cloned() else { return };
+        let dotgit = repo.path.join(".git");
+        if !dotgit.exists() {
+            self.last_status_msg = Some(format!(".git not found under {}", repo.path.display()));
+            return;
+        }
+        let msg_path = dotgit.join("COMMIT_EDITMSG");
+        // Start with an empty file — the LLM draft (or the user's own
+        // typing) fills it. The previous `#`-comment template just
+        // added visual noise.
+        if let Err(e) = std::fs::write(&msg_path, "") {
+            self.last_status_msg = Some(format!("write COMMIT_EDITMSG: {e}"));
+            return;
+        }
+        let branch = self
+            .branches
+            .iter()
+            .find(|b| b.current)
+            .map(|b| b.name.as_str())
+            .unwrap_or("(detached)");
+        let title = format!("commit · {branch}");
+        self.open_body_modal(
+            msg_path.clone(),
+            title,
+            BodyKind::Commit { msg_path },
+        );
+        // Kick off an LLM draft in the background. The modal stays open
+        // with the template visible; if a draft comes back before the
+        // user starts typing, we replace the buffer contents.
+        self.spawn_commit_draft(repo.path.clone());
+    }
+
+    /// Spawn an async task that asks the configured "commit"-role agent
+    /// (defaults to ollama) for a commit-message draft based on the
+    /// staged diff. The result lands on `commit_draft_rx` and gets
+    /// merged in by `drain_commit_draft` on the next render tick.
+    ///
+    /// Only `kind = "ollama"` agents are supported as drafters today.
+    /// If the role agent is a different kind, we fall back to the first
+    /// ollama-kind agent in config (or hardcoded localhost+llama3.1:8b
+    /// if none exists). Skipping ACP support keeps this off the
+    /// streaming chat path — the draft is one-shot, not a session.
+    fn spawn_commit_draft(&mut self, repo: PathBuf) {
+        // Resolve who drafts: the agent with the `commit` role (any
+        // kind) wins; if none, fall back to the first ollama agent we
+        // find; if none of that, hardcoded localhost+llama3.1:8b. The
+        // fallback ollama details are also used as the *last-resort
+        // backup* when the primary agent fails mid-flight — that's the
+        // "custom logic as last resort" path.
+        let primary = self.config.agent_with_role("commit").cloned();
+        let (fallback_endpoint, fallback_model) = self.fallback_ollama_endpoint();
+
+        // Initial status — names the agent we're trying first.
+        if let Some(modal) = self.body_modal.as_mut() {
+            let label = match &primary {
+                Some(c) => format!("drafting via {} ({})…", c.name, c.kind),
+                None => format!("drafting via ollama ({fallback_model})…"),
+            };
+            modal.buffer.set_status_info(&label);
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.commit_draft_rx = Some(rx);
+        self.commit_draft_accum.clear();
+
+        let rt = self.rt.clone();
+        rt.spawn(async move {
+            run_commit_draft(repo, primary, fallback_endpoint, fallback_model, tx).await;
+        });
+    }
+
+    /// Resolve `(endpoint, model)` for the *last-resort fallback* path.
+    /// Used both as the default when no commit-role agent is configured
+    /// and as the rescue path when the configured agent errors out.
+    fn fallback_ollama_endpoint(&self) -> (String, String) {
+        let default_endpoint = "http://localhost:11434".to_string();
+        let default_model = "llama3.1:8b".to_string();
+        if let Some(a) = self.config.agents.iter().find(|a| a.kind == "ollama") {
+            return (
+                a.endpoint.clone().unwrap_or(default_endpoint),
+                a.model.clone().unwrap_or(default_model),
+            );
+        }
+        (default_endpoint, default_model)
+    }
+
+    /// Drain streamed commit-draft chunks into the modal buffer. Called
+    /// from `drain()` so it runs once per render tick. While the buffer
+    /// is pristine each delta re-renders the buffer with the accumulated
+    /// draft + the template footer. If the user has started typing we
+    /// stop pushing — their edits win.
+    fn drain_commit_draft(&mut self) {
+        let Some(rx) = self.commit_draft_rx.as_ref() else {
+            return;
+        };
+        let mut msgs: Vec<DraftMsg> = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(m) => msgs.push(m),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.commit_draft_rx = None;
+                    break;
+                }
+            }
+        }
+        if msgs.is_empty() {
+            return;
+        }
+
+        let Some(modal) = self.body_modal.as_mut() else {
+            self.commit_draft_rx = None;
+            return;
+        };
+        if !matches!(modal.kind, BodyKind::Commit { .. }) {
+            self.commit_draft_rx = None;
+            return;
+        }
+        let mut had_text = false;
+        let mut done = false;
+        let mut error: Option<String> = None;
+        let mut notice: Option<String> = None;
+        for m in msgs {
+            match m {
+                DraftMsg::Delta(s) => {
+                    self.commit_draft_accum.push_str(&s);
+                    had_text = true;
+                }
+                DraftMsg::Notice(s) => {
+                    notice = Some(s);
+                }
+                DraftMsg::Done => {
+                    done = true;
+                }
+                DraftMsg::Error(e) => {
+                    error = Some(e);
+                    done = true;
+                }
+            }
+        }
+        if let Some(e) = error {
+            modal.buffer.set_status_info(&format!("LLM draft failed: {e}"));
+            if done {
+                self.commit_draft_rx = None;
+            }
+            return;
+        }
+        if let Some(n) = notice {
+            modal.buffer.set_status_info(&n);
+        }
+        if had_text && !modal.buffer.dirty {
+            let cleaned = clean_draft(&self.commit_draft_accum)
+                .trim_end()
+                .to_string();
+            let path = modal.buffer.path.clone();
+            modal.buffer.replace(path, cleaned, None);
+        } else if had_text && modal.buffer.dirty {
+            modal
+                .buffer
+                .set_status_info("LLM draft streaming (your edits kept; :q! to start over)");
+        }
+        if done {
+            self.commit_draft_rx = None;
+            if !modal.buffer.dirty {
+                modal.buffer.set_status_info("LLM draft complete");
+            }
+        }
+    }
+
+    fn finalize_commit(&mut self, msg_path: PathBuf) {
+        let Some(repo) = self.current_repo().cloned() else { return };
+        let raw = std::fs::read_to_string(&msg_path).unwrap_or_default();
+        let body: String = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if body.trim().is_empty() {
+            self.last_status_msg = Some("commit aborted (empty message)".into());
+            return;
+        }
+        match crate::git::cmd::commit_with_message(&repo.path, &msg_path) {
+            Ok(msg) => {
+                self.last_status_msg = Some(msg);
+                self.dispatch(GitOp::Refresh);
+            }
+            Err(e) => self.last_status_msg = Some(e),
+        }
+    }
+
     fn move_cursor(&mut self, delta: i32) {
         let (cursor, len) = match self.focus {
             Pane::Branches => (&mut self.branch_cursor, self.branches.len()),
@@ -262,6 +906,35 @@ impl GitTab {
         let new = (*cursor as i32 + delta).rem_euclid(len as i32) as usize;
         *cursor = new;
     }
+
+    /// Move focus one column to the right (geometric):
+    /// Branches/Log → Status → Diff.
+    fn focus_right(&mut self) {
+        let next = match self.focus {
+            Pane::Branches | Pane::Log => Pane::Status,
+            Pane::Status => Pane::Diff,
+            Pane::Diff => Pane::Diff,
+        };
+        self.set_focus(next);
+    }
+
+    /// Move focus one column to the left (geometric):
+    /// Diff → Status → (whichever of Branches/Log was last focused).
+    fn focus_left(&mut self) {
+        let next = match self.focus {
+            Pane::Diff => Pane::Status,
+            Pane::Status => self.last_left,
+            Pane::Branches | Pane::Log => self.focus,
+        };
+        self.set_focus(next);
+    }
+
+    fn set_focus(&mut self, pane: Pane) {
+        if matches!(pane, Pane::Branches | Pane::Log) {
+            self.last_left = pane;
+        }
+        self.focus = pane;
+    }
 }
 
 fn clamp_cursor(cursor: &mut usize, len: usize) {
@@ -270,6 +943,41 @@ fn clamp_cursor(cursor: &mut usize, len: usize) {
     } else if *cursor >= len {
         *cursor = len - 1;
     }
+}
+
+fn pr_body_template(kind: PrActionKind, detail: &PrDetail) -> String {
+    let header = match kind {
+        PrActionKind::Approve => "approve",
+        PrActionKind::Comment => "comment",
+        PrActionKind::Create => "create",
+    };
+    let mut out = String::new();
+    out.push('\n');
+    out.push_str(&format!(
+        "<!-- {header} for PR #{} — {} -->\n",
+        detail.number, detail.title
+    ));
+    out.push_str(
+        "<!-- Lines starting with `<` or `#` are stripped. Empty body aborts. -->\n",
+    );
+    out
+}
+
+/// Template for `gh pr create`. Convention: first non-comment, non-blank
+/// line is the PR **title**; everything after it is the **body**. Lines
+/// starting with `#` are stripped (so the editor's syntax highlighting
+/// for markdown stays sensible — we don't use HTML comments here so users
+/// can paste markdown headings without confusion).
+fn pr_create_template(branch: &str) -> String {
+    let mut out = String::new();
+    out.push_str("\n\n");
+    out.push_str("# ─ PR title (first non-blank line) ────────────────────\n");
+    out.push_str("# ─ blank line ─────────────────────────────────────────\n");
+    out.push_str("# ─ PR body (markdown, multi-line) ─────────────────────\n");
+    out.push_str("#\n");
+    out.push_str(&format!("# Head branch: {branch}\n"));
+    out.push_str("# Lines starting with `#` are stripped. Empty file aborts.\n");
+    out
 }
 
 fn build_repo_error(config: &Config, repos: &[Repo]) -> Option<String> {
@@ -315,15 +1023,54 @@ impl Tab for GitTab {
         if self.dropdown_open {
             self.render_dropdown(frame, frame.area());
         }
+        if self.prs.is_some() {
+            self.render_prs(frame, frame.area());
+        }
+        if self.body_modal.is_some() {
+            self.render_body_modal(frame, frame.area());
+        }
     }
 
     fn captures_input(&self) -> bool {
         self.dropdown_open
+            || self.pending_confirm.is_some()
+            || self.prs.is_some()
+            || self.body_modal.is_some()
     }
 
     fn handle_event(&mut self, event: &Event) {
         let Event::Key(key) = event else { return };
         if !key.is_press() {
+            return;
+        }
+
+        // Body modal (commit / PR body) intercepts everything — keys go
+        // to its inner kludge editor. Quit outcomes drive finalize.
+        if self.body_modal.is_some() {
+            self.handle_body_modal(event);
+            return;
+        }
+
+        // PR popup intercepts before the normal Git tab keymap.
+        if self.prs.is_some() {
+            self.handle_pr_key(key.code);
+            return;
+        }
+
+        if let Some(confirm) = self.pending_confirm.clone() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.pending_confirm = None;
+                    match confirm {
+                        PendingConfirm::Discard(p) => self.dispatch(GitOp::Discard(p)),
+                        PendingConfirm::Checkout(b) => self.dispatch(GitOp::Checkout(b)),
+                    }
+                }
+                _ => {
+                    self.pending_confirm = None;
+                    self.last_status_msg = Some("cancelled".into());
+                }
+            }
             return;
         }
 
@@ -366,6 +1113,47 @@ impl Tab for GitTab {
             return;
         }
 
+        // When the Diff pane is focused, forward keys to the DiffView so
+        // vim motions / fold chords work. Pane-switch keys (h/←, B/S/L/D)
+        // and repo / refresh shortcuts are intercepted first so the user
+        // can always jump back out.
+        if matches!(self.focus, Pane::Diff) {
+            match key.code {
+                KeyCode::Char('h') | KeyCode::Left => {
+                    self.focus_left();
+                    return;
+                }
+                KeyCode::Char('B') => {
+                    self.set_focus(Pane::Branches);
+                    return;
+                }
+                KeyCode::Char('S') => {
+                    self.set_focus(Pane::Status);
+                    return;
+                }
+                KeyCode::Char('L') => {
+                    self.set_focus(Pane::Log);
+                    return;
+                }
+                KeyCode::Char('R') => {
+                    self.dispatch(GitOp::Refresh);
+                    self.last_status_msg = Some("refreshing…".into());
+                    return;
+                }
+                KeyCode::Char('r') => {
+                    if !self.repos.is_empty() {
+                        self.dropdown_cursor = self.repo_idx.unwrap_or(0);
+                        self.dropdown_open = true;
+                    }
+                    return;
+                }
+                _ => {
+                    self.diff.handle_event(event);
+                    return;
+                }
+            }
+        }
+
         match key.code {
             KeyCode::Char('r') => {
                 if !self.repos.is_empty() {
@@ -377,18 +1165,57 @@ impl Tab for GitTab {
                 self.dispatch(GitOp::Refresh);
                 self.last_status_msg = Some("refreshing…".into());
             }
-            KeyCode::Char('B') => self.focus = Pane::Branches,
-            KeyCode::Char('S') => self.focus = Pane::Status,
-            KeyCode::Char('L') => self.focus = Pane::Log,
-            KeyCode::Char('D') => self.focus = Pane::Diff,
+            KeyCode::Char('h') | KeyCode::Left => self.focus_left(),
+            KeyCode::Char('l') | KeyCode::Right => self.focus_right(),
+            KeyCode::Char('B') => self.set_focus(Pane::Branches),
+            KeyCode::Char('S') => self.set_focus(Pane::Status),
+            KeyCode::Char('L') => self.set_focus(Pane::Log),
+            KeyCode::Char('D') => self.set_focus(Pane::Diff),
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Enter => self.focused_diff_request(),
+            KeyCode::Char('s') => self.stage_at_cursor(),
+            KeyCode::Char('u') => self.unstage_at_cursor(),
+            KeyCode::Char('A') => {
+                self.dispatch(GitOp::StageAll);
+                self.last_status_msg = Some("staging all…".into());
+            }
+            KeyCode::Char('U') => {
+                self.dispatch(GitOp::UnstageAll);
+                self.last_status_msg = Some("unstaging all…".into());
+            }
+            KeyCode::Char('d') => self.discard_at_cursor(),
+            KeyCode::Char('c') => self.start_commit(),
+            KeyCode::Char('P') => {
+                self.dispatch(GitOp::Push);
+                self.last_status_msg = Some("pushing…".into());
+            }
+            KeyCode::Char('p') => {
+                self.dispatch(GitOp::Pull);
+                self.last_status_msg = Some("pulling…".into());
+            }
+            KeyCode::Char('H') => self.open_prs(),
+            KeyCode::Enter => match self.focus {
+                Pane::Branches => self.checkout_at_cursor(),
+                Pane::Status | Pane::Log => {
+                    self.focused_diff_request();
+                    // Auto-focus Diff so the next j/k scrolls the result.
+                    self.focus = Pane::Diff;
+                }
+                Pane::Diff => {}
+            },
             _ => {}
         }
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.body_modal.is_some() {
+            return vec![
+                ("i/a/o", "insert"),
+                ("Esc", "normal"),
+                (":wq / ZZ", "save & finish"),
+                (":q! / ZQ", "abort"),
+            ];
+        }
         if self.dropdown_open {
             return vec![
                 ("j/k", "select"),
@@ -396,37 +1223,125 @@ impl Tab for GitTab {
                 ("Esc", "cancel"),
             ];
         }
+        if self.pending_confirm.is_some() {
+            return vec![("y", "confirm"), ("n/Esc", "cancel")];
+        }
         if self.error.is_some() {
             return vec![("r", "rescan after editing config")];
         }
-        vec![
-            ("r", "repo"),
-            ("R", "refresh"),
-            ("B/S/L/D", "focus pane"),
-            ("j/k", "cursor"),
-            ("Enter", "view diff"),
-        ]
+        if let Some(ui) = self.prs.as_ref() {
+            return match ui.mode {
+                PrMode::Loading | PrMode::DetailLoading(_) => {
+                    vec![("Esc", "close")]
+                }
+                PrMode::List => vec![
+                    ("j/k", "select"),
+                    ("Enter", "view"),
+                    ("n", "new (gh pr create)"),
+                    ("R", "refresh"),
+                    ("q/Esc", "close"),
+                ],
+                PrMode::Detail => vec![
+                    ("a", "approve"),
+                    ("c", "comment"),
+                    ("o", "open in browser"),
+                    ("h/Esc", "back"),
+                ],
+            };
+        }
+        match self.focus {
+            Pane::Status => vec![
+                ("h/l ←/→", "panes"),
+                ("j/k", "cursor"),
+                ("s/u/d", "stage/unstage/discard"),
+                ("A/U", "stage all / unstage all"),
+                ("c", "commit"),
+                ("Enter", "diff"),
+                ("P/p", "push/pull"),
+                ("H", "PRs (list/create)"),
+                ("r/R", "repo/refresh"),
+            ],
+            Pane::Branches => vec![
+                ("h/l ←/→", "panes"),
+                ("j/k", "cursor"),
+                ("Enter", "checkout"),
+                ("L", "→ Log"),
+                ("c", "commit"),
+                ("P/p", "push/pull"),
+                ("H", "PRs (list/create)"),
+                ("r/R", "repo/refresh"),
+            ],
+            Pane::Log => vec![
+                ("h/l ←/→", "panes"),
+                ("j/k", "cursor"),
+                ("Enter", "git show"),
+                ("B", "→ Branches"),
+                ("c", "commit"),
+                ("P/p", "push/pull"),
+                ("H", "PRs (list/create)"),
+                ("r/R", "repo/refresh"),
+            ],
+            Pane::Diff => vec![
+                ("j/k g/G ⌃d/⌃u", "scroll"),
+                ("za", "fold/unfold hunk"),
+                ("zM/zR", "fold all / unfold all"),
+                ("h ←", "leave diff"),
+                ("r/R", "repo/refresh"),
+            ],
+        }
     }
 
     fn help_sections(&self) -> Vec<HelpSection> {
         vec![
             HelpSection {
-                title: "Git tab — v0 (read-only)",
+                title: "Git tab — navigation",
                 bindings: vec![
                     ("r", "Open the repo dropdown (j/k/Enter/Esc inside)"),
                     ("R", "Refresh status / branches / log for the active repo"),
-                    ("B / S / L / D", "Focus Branches, Status, Log, Diff"),
-                    ("j / k", "Move cursor in the focused pane"),
-                    ("Enter", "Show diff (Status) or git show (Log) in the Diff pane"),
+                    ("h / l (← / →)", "Move pane focus geometrically (Branches/Log ↔ Status ↔ Diff). `h` from Status restores whichever left-column pane was last active."),
+                    ("B / S / L / D", "Direct shortcut: focus Branches, Status, Log, Diff"),
+                    ("j / k (↓ / ↑)", "Move cursor within the focused pane"),
+                    ("Enter (Status)", "Show diff in the Diff pane (auto-focuses it)"),
+                    ("Enter (Log)", "Run `git show` for the selected commit (auto-focuses Diff)"),
                 ],
             },
             HelpSection {
-                title: "Git tab — out of v0 scope",
+                title: "Git tab — staging & commit",
                 bindings: vec![
-                    ("stage / unstage", "v1"),
-                    ("commit / push / pull", "v1"),
-                    ("checkout", "v1"),
-                    ("PRs / issues via gh", "v1+"),
+                    ("s", "Stage the file at the cursor (Status pane)"),
+                    ("u", "Unstage"),
+                    ("A", "Stage everything (`git add -A`)"),
+                    ("U", "Unstage everything (`git restore --staged .`)"),
+                    ("d", "Discard (y/N confirm)"),
+                    ("c", "Commit — inline kludge editor on .git/COMMIT_EDITMSG; :wq runs `git commit -F`, :q! aborts"),
+                ],
+            },
+            HelpSection {
+                title: "Git tab — branches & remote",
+                bindings: vec![
+                    ("Enter (Branches)", "Check out the selected branch (y/N confirm if working tree is dirty)"),
+                    ("P", "Push (`git push`)"),
+                    ("p", "Pull (`git pull --ff-only`)"),
+                ],
+            },
+            HelpSection {
+                title: "Git tab — pull requests (requires `gh`)",
+                bindings: vec![
+                    ("H", "Open the PR popup (`gh pr list`)"),
+                    ("n (in list)", "Create a PR — inline kludge editor for title+body, then `gh pr create`"),
+                    ("Enter (in list)", "View detail (`gh pr view`)"),
+                    ("a (in detail)", "Approve — inline kludge editor for the body"),
+                    ("c (in detail)", "Comment — inline kludge editor for the body"),
+                    ("o (in detail)", "Open in browser (`gh pr view --web`)"),
+                    ("h / Backspace", "Back from detail to list"),
+                    ("q / Esc", "Close the PR popup"),
+                ],
+            },
+            HelpSection {
+                title: "Git tab — out of v1 scope",
+                bindings: vec![
+                    ("stage hunks", "v2"),
+                    ("interactive rebase / conflict resolve", "v2"),
                 ],
             },
         ]
@@ -569,20 +1484,55 @@ impl GitTab {
 
     fn render_status(&self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Pane::Status;
+        let staged = self.status.iter().filter(|f| f.is_staged()).count();
+        let unstaged = self.status.iter().filter(|f| f.is_unstaged()).count();
+        let title = format!(" Status  staged {staged} · unstaged {unstaged} ");
         let items: Vec<Row> = self
             .status
             .iter()
             .map(|f| {
-                let (sym, color) = status_symbol(f.kind);
+                let (x_glyph, x_color) = staged_glyph(f.xy.0);
+                let (y_glyph, y_color) = unstaged_glyph(f.xy.1);
+                let (label, label_color) = state_label(f);
+                let path_color = if f.is_unstaged() && !f.is_staged() {
+                    Color::Gray
+                } else if f.is_staged() && f.is_unstaged() {
+                    Color::LightYellow
+                } else if f.is_staged() {
+                    Color::LightGreen
+                } else {
+                    Color::Gray
+                };
                 Row::new(vec![
-                    Cell::from(Span::styled(sym, Style::default().fg(color).bold())),
-                    Cell::from(f.path.clone()),
+                    // [X][Y] — left = index (staged), right = working tree.
+                    Cell::from(Line::from(vec![
+                        Span::styled(
+                            x_glyph.to_string(),
+                            Style::default().fg(x_color).bold(),
+                        ),
+                        Span::styled(
+                            y_glyph.to_string(),
+                            Style::default().fg(y_color).bold(),
+                        ),
+                    ])),
+                    Cell::from(Span::styled(
+                        label,
+                        Style::default().fg(label_color),
+                    )),
+                    Cell::from(Span::styled(
+                        f.path.clone(),
+                        Style::default().fg(path_color),
+                    )),
                 ])
             })
             .collect();
-        let widths = [Constraint::Length(3), Constraint::Fill(1)];
+        let widths = [
+            Constraint::Length(2),
+            Constraint::Length(11),
+            Constraint::Fill(1),
+        ];
         let table = Table::new(items, widths)
-            .block(pane_block(" Status ", focused))
+            .block(pane_block(&title, focused))
             .row_highlight_style(highlight(focused))
             .highlight_symbol("▌ ");
         let mut state = TableState::default();
@@ -620,26 +1570,136 @@ impl GitTab {
 
     fn render_diff(&mut self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Pane::Diff;
-        // Use a thin block for focus styling, then render the buffer inside.
-        let block = pane_block(&format!(" {} ", self.diff_label), focused);
+        let block = pane_block(&format!(" {} ", self.diff.label()), focused);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        self.diff.render(frame, inner);
+        self.diff.render(frame, inner, focused);
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
-        let line = match (&self.last_status_msg, self.in_flight) {
-            (Some(msg), _) => Line::from(Span::styled(
-                format!(" {msg}"),
-                Style::default().fg(Color::LightYellow),
-            )),
-            (None, n) if n > 0 => Line::from(Span::styled(
-                format!(" {n} task(s) running"),
-                Style::default().fg(Color::DarkGray),
-            )),
-            _ => Line::raw(""),
+        let line = if let Some(confirm) = &self.pending_confirm {
+            let prompt = match confirm {
+                PendingConfirm::Discard(p) => format!("discard `{p}` ? "),
+                PendingConfirm::Checkout(b) => {
+                    format!("checkout `{b}` (working tree dirty) ? ")
+                }
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!(" {prompt}"),
+                    Style::default().fg(Color::Black).bg(Color::LightRed).bold(),
+                ),
+                Span::raw("  "),
+                Span::styled("y/N", Style::default().fg(Color::LightRed).bold()),
+            ])
+        } else {
+            match (&self.last_status_msg, self.in_flight) {
+                (Some(msg), _) => Line::from(Span::styled(
+                    format!(" {msg}"),
+                    Style::default().fg(Color::LightYellow),
+                )),
+                (None, n) if n > 0 => Line::from(Span::styled(
+                    format!(" {n} task(s) running"),
+                    Style::default().fg(Color::DarkGray),
+                )),
+                _ => Line::raw(""),
+            }
         };
         frame.render_widget(Paragraph::new(line), area);
+    }
+
+    /// Forward an event into the body-modal's inner buffer and act on
+    /// any `EditOutcome::Quit` it emits.
+    ///
+    /// `Quit { force: false }` means "saved or never dirty" — finalize
+    /// (run `git commit -F` or the corresponding `gh` subcommand). On a
+    /// pristine template the finalize sees an empty body and aborts
+    /// gracefully, so opening the modal and immediately `:q`-ing is safe.
+    /// `Quit { force: true }` means `:q!` / `ZQ` — discard and clean up.
+    fn handle_body_modal(&mut self, event: &Event) {
+        let Some(modal) = self.body_modal.as_mut() else { return };
+        let outcome = modal.buffer.handle_event(event);
+        match outcome {
+            EditOutcome::Continue => {}
+            EditOutcome::Command(cmd) => {
+                // Buffer didn't recognize this ex command; we don't have
+                // splits or buffer-list semantics in the modal, so just
+                // surface a tip instead of silently dropping.
+                modal.buffer.set_status_info(&format!(
+                    "{cmd}: not available here (use :wq to finish, :q! to abort)"
+                ));
+            }
+            EditOutcome::QuitAndRun(_) => {
+                // `:open` / `:e!` would punt to $EDITOR — but the whole
+                // point of this modal is to keep editing in-app, so
+                // reject it.
+                modal.buffer.set_status_info(
+                    ":open isn't supported in the inline modal — use :wq to finish",
+                );
+            }
+            EditOutcome::Quit { force } => {
+                let modal = self.body_modal.take().expect("modal must still be set");
+                if force {
+                    self.cancel_body_modal(modal);
+                } else {
+                    self.finalize_body_modal(modal);
+                }
+            }
+        }
+    }
+
+    fn finalize_body_modal(&mut self, modal: BodyModal) {
+        match modal.kind {
+            BodyKind::Commit { msg_path } => self.finalize_commit(msg_path),
+            BodyKind::Pr(action) => self.finalize_pr_action(action),
+        }
+    }
+
+    fn cancel_body_modal(&mut self, modal: BodyModal) {
+        match modal.kind {
+            BodyKind::Commit { msg_path } => {
+                let _ = std::fs::remove_file(&msg_path);
+                self.last_status_msg = Some("commit aborted".into());
+            }
+            BodyKind::Pr(action) => {
+                let _ = std::fs::remove_file(&action.body_file);
+                let label = match action.kind {
+                    PrActionKind::Approve => format!("PR #{} approve", action.number),
+                    PrActionKind::Comment => format!("PR #{} comment", action.number),
+                    PrActionKind::Create => "PR create".to_string(),
+                };
+                self.last_status_msg = Some(format!("{label} aborted"));
+            }
+        }
+    }
+
+    fn render_body_modal(&mut self, frame: &mut Frame, full: Rect) {
+        let Some(modal) = self.body_modal.as_mut() else { return };
+        let area = centered(full, 80, 70);
+        frame.render_widget(Clear, area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(
+                format!(" {} ", modal.title),
+                Style::default().fg(Color::LightMagenta).bold(),
+            ))
+            .border_style(Style::default().fg(Color::LightMagenta));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
+        modal.buffer.render_with_focus(frame, v[0], true);
+        let footer = Paragraph::new(Line::from(vec![
+            Span::styled(":wq", Style::default().fg(Color::LightMagenta)),
+            Span::styled(" save+finish · ", Style::default().fg(Color::DarkGray)),
+            Span::styled("ZZ", Style::default().fg(Color::LightMagenta)),
+            Span::styled(" same · ", Style::default().fg(Color::DarkGray)),
+            Span::styled(":q!", Style::default().fg(Color::LightMagenta)),
+            Span::styled(" abort · ", Style::default().fg(Color::DarkGray)),
+            Span::styled("i", Style::default().fg(Color::LightMagenta)),
+            Span::styled(" insert (vim modes)", Style::default().fg(Color::DarkGray)),
+        ]));
+        frame.render_widget(footer, v[1]);
     }
 
     fn render_dropdown(&self, frame: &mut Frame, full: Rect) {
@@ -671,6 +1731,202 @@ impl GitTab {
             state.select(Some(self.dropdown_cursor.min(self.repos.len() - 1)));
         }
         frame.render_stateful_widget(list, inner, &mut state);
+    }
+
+    fn handle_pr_key(&mut self, code: KeyCode) {
+        let Some(ui) = self.prs.as_mut() else { return };
+        // Navigation common to both modes.
+        match code {
+            KeyCode::Esc => {
+                if matches!(ui.mode, PrMode::Detail | PrMode::DetailLoading(_)) {
+                    self.pr_back_to_list();
+                } else {
+                    self.close_prs();
+                }
+                return;
+            }
+            KeyCode::Char('q') => {
+                self.close_prs();
+                return;
+            }
+            _ => {}
+        }
+        match ui.mode {
+            PrMode::Loading | PrMode::DetailLoading(_) => {
+                // No interactions while waiting on gh.
+            }
+            PrMode::List => match code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if !ui.list.is_empty() {
+                        ui.cursor = (ui.cursor + 1) % ui.list.len();
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if !ui.list.is_empty() {
+                        ui.cursor = (ui.cursor + ui.list.len() - 1) % ui.list.len();
+                    }
+                }
+                KeyCode::Char('R') => {
+                    ui.mode = PrMode::Loading;
+                    self.dispatch(GitOp::PrList);
+                }
+                KeyCode::Char('n') => self.pr_start_create(),
+                KeyCode::Enter | KeyCode::Char('l') => self.pr_open_selected(),
+                _ => {}
+            },
+            PrMode::Detail => match code {
+                KeyCode::Char('h') | KeyCode::Backspace => self.pr_back_to_list(),
+                KeyCode::Char('a') => self.pr_start_action(PrActionKind::Approve),
+                KeyCode::Char('c') => self.pr_start_action(PrActionKind::Comment),
+                KeyCode::Char('o') => {
+                    if let Some(detail) = ui.detail.as_ref() {
+                        let number = detail.number;
+                        let Some(repo) = self.current_repo().cloned() else { return };
+                        let res = std::process::Command::new("gh")
+                            .args(["pr", "view", &number.to_string(), "--web"])
+                            .current_dir(&repo.path)
+                            .status();
+                        match res {
+                            Ok(s) if s.success() => {
+                                self.last_status_msg =
+                                    Some(format!("PR #{number}: opened in browser"));
+                            }
+                            Ok(_) => {
+                                self.last_status_msg =
+                                    Some(format!("PR #{number}: gh pr view --web failed"));
+                            }
+                            Err(e) => {
+                                self.last_status_msg = Some(format!("spawn gh: {e}"));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn render_prs(&self, frame: &mut Frame, full: Rect) {
+        let Some(ui) = self.prs.as_ref() else { return };
+        let area = centered(full, 80, 80);
+        frame.render_widget(Clear, area);
+        let title = match &ui.mode {
+            PrMode::Loading => " PRs · loading… ".to_string(),
+            PrMode::List => format!(" PRs · {} open ", ui.list.len()),
+            PrMode::DetailLoading(n) => format!(" PR #{n} · loading… "),
+            PrMode::Detail => match ui.detail.as_ref() {
+                Some(d) => format!(" PR #{} · {} ", d.number, d.title),
+                None => " PR ".to_string(),
+            },
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(
+                title,
+                Style::default().fg(Color::LightMagenta).bold(),
+            ))
+            .border_style(Style::default().fg(Color::LightMagenta));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let footer_text = match ui.mode {
+            PrMode::Loading | PrMode::DetailLoading(_) => "Esc closes",
+            PrMode::List => {
+                "j/k select · Enter open · n new (gh pr create) · R refresh · q/Esc close"
+            }
+            PrMode::Detail => "a approve · c comment · o open in browser · h/Esc back",
+        };
+        let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
+        match &ui.mode {
+            PrMode::Loading => {
+                let p = Paragraph::new("running `gh pr list`…")
+                    .style(Style::default().fg(Color::DarkGray));
+                frame.render_widget(p, v[0]);
+            }
+            PrMode::DetailLoading(n) => {
+                let p = Paragraph::new(format!("running `gh pr view {n}`…"))
+                    .style(Style::default().fg(Color::DarkGray));
+                frame.render_widget(p, v[0]);
+            }
+            PrMode::List => {
+                if ui.list.is_empty() {
+                    let msg = if let Some(err) = &ui.last_error {
+                        format!("error: {err}")
+                    } else {
+                        "no open PRs".to_string()
+                    };
+                    let p =
+                        Paragraph::new(msg).style(Style::default().fg(Color::DarkGray));
+                    frame.render_widget(p, v[0]);
+                } else {
+                    let rows: Vec<Row> = ui
+                        .list
+                        .iter()
+                        .map(|p| {
+                            Row::new(vec![
+                                Cell::from(Span::styled(
+                                    format!("#{}", p.number),
+                                    Style::default().fg(Color::LightYellow).bold(),
+                                )),
+                                Cell::from(Span::styled(
+                                    p.state.clone(),
+                                    Style::default().fg(Color::DarkGray),
+                                )),
+                                Cell::from(Span::styled(
+                                    p.title.clone(),
+                                    Style::default().fg(Color::Gray),
+                                )),
+                                Cell::from(Span::styled(
+                                    p.author.login.clone(),
+                                    Style::default().fg(Color::DarkGray),
+                                )),
+                                Cell::from(Span::styled(
+                                    p.head_ref.clone(),
+                                    Style::default().fg(Color::LightCyan),
+                                )),
+                            ])
+                        })
+                        .collect();
+                    let widths = [
+                        Constraint::Length(7),
+                        Constraint::Length(8),
+                        Constraint::Fill(1),
+                        Constraint::Length(20),
+                        Constraint::Length(28),
+                    ];
+                    let table = Table::new(rows, widths)
+                        .row_highlight_style(highlight(true))
+                        .highlight_symbol("▌ ");
+                    let mut state = TableState::default();
+                    state.select(Some(ui.cursor.min(ui.list.len() - 1)));
+                    frame.render_stateful_widget(table, v[0], &mut state);
+                }
+            }
+            PrMode::Detail => {
+                if let Some(d) = ui.detail.as_ref() {
+                    let mut text = String::new();
+                    text.push_str(&format!(
+                        "#{} · {} · @{} · {}\n",
+                        d.number, d.state, d.author.login, d.head_ref
+                    ));
+                    text.push('\n');
+                    if !d.body.trim().is_empty() {
+                        text.push_str(&d.body);
+                        text.push_str("\n\n");
+                    }
+                    if !d.comments.is_empty() {
+                        text.push_str("--- comments ---\n\n");
+                        for c in &d.comments {
+                            text.push_str(&format!("@{}:\n{}\n\n", c.author.login, c.body));
+                        }
+                    }
+                    let p = Paragraph::new(text).wrap(Wrap { trim: false });
+                    frame.render_widget(p, v[0]);
+                }
+            }
+        }
+        let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
+        frame.render_widget(footer, v[1]);
     }
 }
 
@@ -736,16 +1992,52 @@ fn highlight(focused: bool) -> Style {
     }
 }
 
-fn status_symbol(kind: StatusKind) -> (&'static str, Color) {
-    match kind {
-        StatusKind::Modified => ("M", Color::LightYellow),
-        StatusKind::Added => ("A", Color::LightGreen),
-        StatusKind::Deleted => ("D", Color::LightRed),
-        StatusKind::Renamed => ("R", Color::LightCyan),
-        StatusKind::Untracked => ("?", Color::LightMagenta),
-        StatusKind::Ignored => ("!", Color::DarkGray),
-        StatusKind::Conflict => ("U", Color::LightRed),
-        StatusKind::Other => ("·", Color::Gray),
+/// Glyph + color for the index (staged) column. Green when something is
+/// staged, dim grey when blank — so a quick scan of the left column tells
+/// you what `git commit` would actually pick up.
+fn staged_glyph(c: char) -> (char, Color) {
+    match c {
+        ' ' | '.' => ('·', Color::DarkGray),
+        '?' => ('·', Color::DarkGray),
+        '!' => ('·', Color::DarkGray),
+        'M' => ('M', Color::LightGreen),
+        'A' => ('A', Color::LightGreen),
+        'D' => ('D', Color::LightGreen),
+        'R' => ('R', Color::LightGreen),
+        'C' => ('C', Color::LightGreen),
+        'U' => ('U', Color::LightRed),
+        other => (other, Color::LightGreen),
+    }
+}
+
+/// Glyph + color for the working-tree (unstaged) column. Yellow / red so
+/// uncommitted noise is visible. Untracked uses `?` magenta.
+fn unstaged_glyph(c: char) -> (char, Color) {
+    match c {
+        ' ' | '.' => ('·', Color::DarkGray),
+        'M' => ('M', Color::LightYellow),
+        'D' => ('D', Color::LightRed),
+        'A' => ('A', Color::LightCyan),
+        'R' => ('R', Color::LightCyan),
+        '?' => ('?', Color::LightMagenta),
+        '!' => ('!', Color::DarkGray),
+        'U' => ('U', Color::LightRed),
+        other => (other, Color::LightYellow),
+    }
+}
+
+/// Short human label for the row's overall state.
+fn state_label(f: &FileStatus) -> (String, Color) {
+    let staged = f.is_staged();
+    let unstaged = f.is_unstaged();
+    match (staged, unstaged, f.kind) {
+        (_, _, StatusKind::Untracked) => ("untracked".to_string(), Color::LightMagenta),
+        (_, _, StatusKind::Conflict) => ("conflict".to_string(), Color::LightRed),
+        (_, _, StatusKind::Ignored) => ("ignored".to_string(), Color::DarkGray),
+        (true, true, _) => ("staged+mod".to_string(), Color::LightYellow),
+        (true, false, _) => ("staged".to_string(), Color::LightGreen),
+        (false, true, _) => ("unstaged".to_string(), Color::Gray),
+        (false, false, _) => ("·".to_string(), Color::DarkGray),
     }
 }
 
@@ -760,3 +2052,1202 @@ fn centered(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 
 #[allow(dead_code)]
 fn _silence(_: FileStatus, _: Branch, _: Commit) {}
+
+// ============================================================================
+// DiffView — lazygit-style colored diff viewer with hunk folding.
+// ============================================================================
+
+/// Per-line classification from a quick prefix scan. Drives both color
+/// and folding (only `HunkHeader` lines anchor a hunk).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffKind {
+    /// `commit <sha>` line at the top of `git show`.
+    CommitHeader,
+    /// `Author:` / `Date:` / `Merge:` etc.
+    CommitMeta,
+    /// 4-space-indented commit message lines (only above the first
+    /// `diff --git`).
+    CommitBody,
+    /// Anything that frames a file: `diff --git`, `index`, `+++`, `---`,
+    /// `new file`, `deleted file`, `rename`, `Binary files`, mode lines.
+    FileHeader,
+    /// `@@ -a,b +c,d @@ …` — the start of a hunk; foldable.
+    HunkHeader,
+    /// `+` line (excluding `+++` which is FileHeader).
+    Add,
+    /// `-` line (excluding `---` which is FileHeader).
+    Delete,
+    /// Plain context (` ` prefix).
+    Context,
+    /// Anything we couldn't classify — shown dim.
+    Other,
+}
+
+#[derive(Clone)]
+struct DiffLine {
+    kind: DiffKind,
+    text: String,
+}
+
+/// Custom diff renderer. Stores the diff as parsed lines + a per-line
+/// "which hunk does this belong to" map, which is enough to support
+/// `vim`-style `za`/`zM`/`zR` folding and to give each line kind its own
+/// color when rendering.
+pub(crate) struct DiffView {
+    label: String,
+    lines: Vec<DiffLine>,
+    /// Hunk header positions (indices into `lines`), in source order.
+    hunks: Vec<usize>,
+    /// `(added, deleted)` line counts per hunk, parallel to `hunks`.
+    hunk_counts: Vec<(usize, usize)>,
+    /// `hunk_of[i] = Some(j)` when line `i` is in the *body* of `hunks[j]`
+    /// (i.e. would disappear when that hunk is folded). The hunk header
+    /// itself is `None` so it always renders.
+    hunk_of: Vec<Option<usize>>,
+    /// Indices into `hunks` of currently-folded hunks.
+    folded: BTreeSet<usize>,
+    /// Cursor (index into `lines`). Always points to a visible line.
+    cursor: usize,
+    /// First visible line of the viewport. Always points to a visible
+    /// line (recomputed on render to keep cursor in view).
+    scroll: usize,
+    /// Last viewport height seen by render — used by `Ctrl-d/u/f/b` so
+    /// scroll math doesn't need a layout pass.
+    viewport_h: u16,
+    /// Two-keystroke chord state for `gg` and `z*`.
+    pending_g: bool,
+    pending_z: bool,
+}
+
+impl DiffView {
+    pub fn new(label: impl Into<String>, body: &str) -> Self {
+        let mut v = Self {
+            label: String::new(),
+            lines: Vec::new(),
+            hunks: Vec::new(),
+            hunk_counts: Vec::new(),
+            hunk_of: Vec::new(),
+            folded: BTreeSet::new(),
+            cursor: 0,
+            scroll: 0,
+            viewport_h: 1,
+            pending_g: false,
+            pending_z: false,
+        };
+        v.set(label, body);
+        v
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Replace the diff in-place. Resets cursor + scroll and folds every
+    /// hunk by default — long diffs default to a hunk-summary view, which
+    /// the user can selectively expand with `za` / `zR`.
+    pub fn set(&mut self, label: impl Into<String>, body: &str) {
+        self.label = label.into();
+        self.lines.clear();
+        self.hunks.clear();
+        self.hunk_counts.clear();
+        self.folded.clear();
+        self.pending_g = false;
+        self.pending_z = false;
+
+        // Pass 1: classify each line. `seen_diff` distinguishes the
+        // commit-message preamble (4-space-indented body) from in-diff
+        // context lines that happen to start with spaces.
+        let mut seen_diff = false;
+        for raw in body.lines() {
+            if raw.starts_with("diff --git") {
+                seen_diff = true;
+            }
+            let kind = classify(raw, seen_diff);
+            self.lines.push(DiffLine {
+                kind,
+                text: raw.to_string(),
+            });
+        }
+
+        // Pass 2: walk lines and attribute each to the active hunk so
+        // folding can hide bodies in O(1).
+        self.hunk_of.resize(self.lines.len(), None);
+        let mut current: Option<usize> = None;
+        for (i, l) in self.lines.iter().enumerate() {
+            match l.kind {
+                DiffKind::HunkHeader => {
+                    self.hunks.push(i);
+                    self.hunk_counts.push((0, 0));
+                    current = Some(self.hunks.len() - 1);
+                }
+                DiffKind::FileHeader => {
+                    current = None;
+                }
+                _ => {
+                    if let Some(h) = current {
+                        self.hunk_of[i] = Some(h);
+                        match l.kind {
+                            DiffKind::Add => self.hunk_counts[h].0 += 1,
+                            DiffKind::Delete => self.hunk_counts[h].1 += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // Default: every hunk folded. Headers + commit metadata stay
+        // visible so the user gets a one-glance summary of the change.
+        self.folded = (0..self.hunks.len()).collect();
+        self.cursor = self.first_visible().unwrap_or(0);
+        self.scroll = 0;
+    }
+
+    fn is_visible(&self, idx: usize) -> bool {
+        match self.hunk_of.get(idx).copied().flatten() {
+            Some(h) => !self.folded.contains(&h),
+            None => true,
+        }
+    }
+
+    fn first_visible(&self) -> Option<usize> {
+        (0..self.lines.len()).find(|&i| self.is_visible(i))
+    }
+
+    fn last_visible(&self) -> Option<usize> {
+        (0..self.lines.len()).rev().find(|&i| self.is_visible(i))
+    }
+
+    fn next_visible(&self, from: usize) -> Option<usize> {
+        ((from + 1)..self.lines.len()).find(|&i| self.is_visible(i))
+    }
+
+    fn prev_visible(&self, from: usize) -> Option<usize> {
+        (0..from).rev().find(|&i| self.is_visible(i))
+    }
+
+    fn move_cursor(&mut self, delta: i32) {
+        let abs = delta.unsigned_abs() as usize;
+        for _ in 0..abs {
+            let next = if delta >= 0 {
+                self.next_visible(self.cursor)
+            } else {
+                self.prev_visible(self.cursor)
+            };
+            match next {
+                Some(i) => self.cursor = i,
+                None => break,
+            }
+        }
+    }
+
+    /// Hunk index for the line under the cursor, whether the cursor is
+    /// on the header itself or somewhere in its body.
+    fn cursor_hunk(&self) -> Option<usize> {
+        if let Some(line) = self.lines.get(self.cursor) {
+            if line.kind == DiffKind::HunkHeader {
+                return self.hunks.iter().position(|&h| h == self.cursor);
+            }
+        }
+        self.hunk_of.get(self.cursor).copied().flatten()
+    }
+
+    fn toggle_fold(&mut self) {
+        if let Some(h) = self.cursor_hunk() {
+            if !self.folded.insert(h) {
+                self.folded.remove(&h);
+            } else if !self.is_visible(self.cursor) {
+                // Cursor was inside the hunk we just folded — bounce to
+                // its header so the user doesn't visually "lose" their
+                // place.
+                self.cursor = self.hunks[h];
+            }
+        }
+    }
+
+    fn close_fold(&mut self) {
+        if let Some(h) = self.cursor_hunk() {
+            self.folded.insert(h);
+            if !self.is_visible(self.cursor) {
+                self.cursor = self.hunks[h];
+            }
+        }
+    }
+
+    fn open_fold(&mut self) {
+        if let Some(h) = self.cursor_hunk() {
+            self.folded.remove(&h);
+        }
+    }
+
+    fn fold_all(&mut self) {
+        self.folded = (0..self.hunks.len()).collect();
+        if !self.is_visible(self.cursor) {
+            if let Some(h) = self.hunk_of[self.cursor] {
+                self.cursor = self.hunks[h];
+            }
+        }
+    }
+
+    fn unfold_all(&mut self) {
+        self.folded.clear();
+    }
+
+    pub fn handle_event(&mut self, event: &Event) {
+        let Event::Key(key) = event else { return };
+        if !key.is_press() {
+            return;
+        }
+
+        // `gg` chord: previous keystroke was `g`.
+        if self.pending_g {
+            self.pending_g = false;
+            if matches!(key.code, KeyCode::Char('g')) {
+                if let Some(i) = self.first_visible() {
+                    self.cursor = i;
+                }
+                return;
+            }
+        }
+
+        // `z*` chord: previous keystroke was `z`.
+        if self.pending_z {
+            self.pending_z = false;
+            match key.code {
+                KeyCode::Char('a') => {
+                    self.toggle_fold();
+                    return;
+                }
+                KeyCode::Char('o') => {
+                    self.open_fold();
+                    return;
+                }
+                KeyCode::Char('c') => {
+                    self.close_fold();
+                    return;
+                }
+                KeyCode::Char('M') => {
+                    self.fold_all();
+                    return;
+                }
+                KeyCode::Char('R') => {
+                    self.unfold_all();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let half = (self.viewport_h.max(2) / 2).max(1) as i32;
+        let full = self.viewport_h.max(1) as i32;
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('j'), _) | (KeyCode::Down, _) => self.move_cursor(1),
+            (KeyCode::Char('k'), _) | (KeyCode::Up, _) => self.move_cursor(-1),
+            (KeyCode::Char('g'), m) if m == KeyModifiers::NONE => self.pending_g = true,
+            (KeyCode::Char('G'), _) | (KeyCode::End, _) => {
+                if let Some(i) = self.last_visible() {
+                    self.cursor = i;
+                }
+            }
+            (KeyCode::Home, _) => {
+                if let Some(i) = self.first_visible() {
+                    self.cursor = i;
+                }
+            }
+            (KeyCode::Char('z'), _) => self.pending_z = true,
+            (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.move_cursor(half),
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.move_cursor(-half),
+            (KeyCode::Char('f'), KeyModifiers::CONTROL) | (KeyCode::PageDown, _) => {
+                self.move_cursor(full)
+            }
+            (KeyCode::Char('b'), KeyModifiers::CONTROL) | (KeyCode::PageUp, _) => {
+                self.move_cursor(-full)
+            }
+            _ => {}
+        }
+    }
+
+    /// Walk forward from `scroll` counting visible lines until either the
+    /// cursor is in view or we've filled `viewport_h`. If the cursor is
+    /// past the bottom, anchor scroll at the position that puts the
+    /// cursor on the last visible row.
+    fn ensure_cursor_visible(&mut self) {
+        if self.lines.is_empty() {
+            self.scroll = 0;
+            return;
+        }
+        if !self.is_visible(self.scroll) {
+            self.scroll = self.first_visible().unwrap_or(0);
+        }
+        if self.cursor < self.scroll {
+            self.scroll = self.cursor;
+            return;
+        }
+        let h = self.viewport_h.max(1) as usize;
+        // Walk back from cursor counting visible lines; if we count `h`
+        // before reaching `scroll`, the cursor is past the bottom and
+        // `scroll` needs to advance.
+        let mut count = 0usize;
+        let mut anchor = self.cursor;
+        for i in (0..=self.cursor).rev() {
+            if self.is_visible(i) {
+                count += 1;
+                anchor = i;
+                if count == h {
+                    break;
+                }
+            }
+        }
+        if anchor > self.scroll {
+            self.scroll = anchor;
+        }
+    }
+
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
+        self.viewport_h = area.height;
+        self.ensure_cursor_visible();
+
+        let mut rows: Vec<Line<'static>> = Vec::with_capacity(area.height as usize);
+        let mut shown = 0usize;
+        for i in self.scroll..self.lines.len() {
+            if !self.is_visible(i) {
+                continue;
+            }
+            if shown >= area.height as usize {
+                break;
+            }
+            rows.push(self.render_line(i, focused));
+            shown += 1;
+        }
+        frame.render_widget(Paragraph::new(rows), area);
+    }
+
+    fn render_line(&self, idx: usize, focused: bool) -> Line<'static> {
+        let line = &self.lines[idx];
+        let on_cursor = focused && idx == self.cursor;
+        let gutter = if on_cursor {
+            Span::styled(
+                "▌ ",
+                Style::default().fg(Color::LightMagenta).bold(),
+            )
+        } else {
+            Span::raw("  ")
+        };
+
+        let style = match line.kind {
+            DiffKind::CommitHeader => Style::default().fg(Color::LightYellow).bold(),
+            DiffKind::CommitMeta => Style::default().fg(Color::DarkGray),
+            DiffKind::CommitBody => Style::default().fg(Color::Gray),
+            DiffKind::FileHeader => {
+                if line.text.starts_with("diff --git") {
+                    Style::default().fg(Color::LightMagenta).bold()
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                }
+            }
+            DiffKind::HunkHeader => Style::default().fg(Color::LightCyan),
+            DiffKind::Add => Style::default().fg(Color::LightGreen),
+            DiffKind::Delete => Style::default().fg(Color::LightRed),
+            DiffKind::Context => Style::default().fg(Color::Gray),
+            DiffKind::Other => Style::default().fg(Color::DarkGray),
+        };
+
+        let mut spans = vec![gutter, Span::styled(line.text.clone(), style)];
+
+        // For hunk headers, append a `▸ +N -M` (folded) or `▾ +N -M`
+        // (open) summary so `zM`-folded diffs read like a table of
+        // contents.
+        if line.kind == DiffKind::HunkHeader {
+            if let Some(h) = self.hunks.iter().position(|&p| p == idx) {
+                let (added, deleted) = self.hunk_counts[h];
+                let marker = if self.folded.contains(&h) { "▸" } else { "▾" };
+                spans.push(Span::styled(
+                    format!(
+                        "  {marker} +{added} -{deleted}"
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+        }
+        Line::from(spans)
+    }
+}
+
+/// Classify one diff line by its prefix. `seen_diff` is true once we've
+/// hit a `diff --git` line — before that, 4-space-indented lines are
+/// commit-message body; after that, leading-space lines are diff context.
+/// One message from the streaming commit drafter, sent on the
+/// `commit_draft_rx` channel. The drain loop accumulates `Delta`s into
+/// the modal's buffer (while pristine) and stops on `Done` / `Error`.
+/// `Notice` is for *non-fatal* status updates — e.g. "primary agent
+/// failed, falling back to ollama" — that should flash in the modal's
+/// status line without ending the stream.
+enum DraftMsg {
+    Delta(String),
+    Notice(String),
+    Done,
+    Error(String),
+}
+
+/// System prompt used for *every* commit-message draft, regardless of
+/// which agent the router picked. Ollama agents see this as a proper
+/// `system` role message; ACP agents see it prefixed with `[system]`
+/// in front of the user prompt (see `acp::run_acp_loop`).
+const COMMIT_SYSTEM_PROMPT: &str =
+    "You write git commit messages. Output ONLY the commit \
+     message itself — nothing else. Never write \"Here is\", \
+     \"Below is\", \"The body could be\", \"Subject:\", \
+     \"Body:\", or any explanation about what you're \
+     writing. Never wrap the message in backticks or code \
+     fences. Never use markdown. Never quote the diff back.\n\n\
+     Format exactly:\n\
+     - Line 1: subject ≤72 chars, imperative mood, \
+     lowercase first word unless a proper noun, no trailing period.\n\
+     - Line 2: blank.\n\
+     - Line 3+: body wrapping at 72 columns, explaining *what* \
+     changed and *why*.\n\n\
+     WHEN TO INCLUDE A BODY:\n\
+     - If more than ONE file changed, you MUST include a body.\n\
+     - If a new feature or non-trivial behaviour change \
+     landed, you MUST include a body.\n\
+     - The body should summarise the change as a short \
+     paragraph or 3–6 bullet lines starting with `- `, \
+     each naming the area that changed (e.g. `- git tab: …`, \
+     `- chat: …`). Use the file list at the top of the \
+     user message to make sure you cover every significant \
+     area — don't fixate on whichever file appears first \
+     in the diff slice.\n\
+     - Skip the body ONLY for genuinely trivial single-file \
+     changes (typo fixes, dependency bumps).";
+
+/// Top-level orchestrator for the commit-message draft. Builds the
+/// prompt once, attempts the primary agent (whoever has the `commit`
+/// role), and falls back to direct ollama HTTP only if the primary
+/// produced no tokens. The fallback path is the "custom logic as last
+/// resort" the user asked for.
+async fn run_commit_draft(
+    repo: PathBuf,
+    primary: Option<crate::config::AgentConfig>,
+    fallback_endpoint: String,
+    fallback_model: String,
+    tx: mpsc::Sender<DraftMsg>,
+) {
+    let user_prompt = match build_commit_prompt(&repo).await {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = tx.send(DraftMsg::Error(e));
+            return;
+        }
+    };
+
+    if let Some(cfg) = primary {
+        let name = cfg.name.clone();
+        match try_primary_agent(&cfg, &user_prompt, &tx).await {
+            Ok(()) => return, // primary streamed tokens + Done
+            Err(reason) => {
+                let _ = tx.send(DraftMsg::Notice(format!(
+                    "{name} failed ({reason}) — falling back to ollama"
+                )));
+                // Fall through to the rescue path.
+            }
+        }
+    }
+
+    // Last-resort path: direct ollama HTTP. Reports DraftMsg::Error +
+    // DraftMsg::Done on its own.
+    stream_via_ollama_http(&fallback_endpoint, &fallback_model, &user_prompt, &tx).await;
+}
+
+/// Run the configured primary agent. Returns `Ok(())` if the agent
+/// emitted at least one token (we treat that as "succeeded — the user
+/// got something usable"). Returns `Err(reason)` only when the agent
+/// produced no output, so the caller can fall back without overwriting
+/// or duplicating useful work.
+///
+/// **Important:** `Ok(()`) implies a `DraftMsg::Done` was sent on the
+/// channel. `Err(_)` implies no `Done` was sent (caller is responsible
+/// for emitting one from the fallback path).
+async fn try_primary_agent(
+    cfg: &crate::config::AgentConfig,
+    user_prompt: &str,
+    tx: &mpsc::Sender<DraftMsg>,
+) -> Result<(), String> {
+    if cfg.kind == "ollama" {
+        // Direct HTTP — keeps the lightweight ollama hot path.
+        let endpoint = cfg
+            .endpoint
+            .clone()
+            .unwrap_or_else(|| "http://localhost:11434".to_string());
+        let model = cfg
+            .model
+            .clone()
+            .ok_or_else(|| format!("{}: missing model", cfg.name))?;
+        return stream_via_ollama_http_with_outcome(&endpoint, &model, user_prompt, tx).await;
+    }
+
+    // Other kinds (acp, echo, …) — spawn a one-shot session through
+    // the agent layer. Off the chat transcript: this session lives
+    // only inside this task and is destroyed once we drain it.
+    let rt = tokio::runtime::Handle::current();
+    let session = crate::agents::spawn_session(cfg, &rt)
+        .map_err(|e| format!("spawn: {e}"))?;
+    session
+        .user_tx
+        .send(crate::agents::UserMsg::Prompt {
+            text: user_prompt.to_string(),
+            ctx: None,
+            attachments: vec![],
+            system_prompt: Some(COMMIT_SYSTEM_PROMPT.to_string()),
+        })
+        .map_err(|e| format!("send: {e}"))?;
+
+    // Drain in a blocking task — std::sync::mpsc::Receiver doesn't
+    // play with .await. 120 s outer timeout on the whole attempt; an
+    // ACP child that wedges otherwise hangs the modal forever.
+    let tx_clone = tx.clone();
+    let drain = tokio::task::spawn_blocking(move || drain_session_to_draft(session, tx_clone));
+    match tokio::time::timeout(std::time::Duration::from_secs(120), drain).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(join_err)) => Err(format!("task join: {join_err}")),
+        Err(_) => Err("timeout after 120s".into()),
+    }
+}
+
+/// Drain agent events from a one-shot session, translating to
+/// `DraftMsg`. Same Ok/Err contract as `try_primary_agent`: Ok iff at
+/// least one token was sent AND a `Done` was emitted.
+fn drain_session_to_draft(
+    session: crate::agents::Session,
+    tx: mpsc::Sender<DraftMsg>,
+) -> Result<(), String> {
+    let mut got_any_token = false;
+    loop {
+        match session.event_rx.recv() {
+            Ok(crate::agents::AgentEvent::Token(t)) => {
+                got_any_token = true;
+                if tx.send(DraftMsg::Delta(t)).is_err() {
+                    return Ok(()); // drain consumer gave up; treat as success
+                }
+            }
+            Ok(crate::agents::AgentEvent::Done { .. }) => {
+                if got_any_token {
+                    let _ = tx.send(DraftMsg::Done);
+                    return Ok(());
+                }
+                return Err("agent emitted Done with no tokens".into());
+            }
+            Ok(crate::agents::AgentEvent::Error(e)) => {
+                if got_any_token {
+                    // Partial response is better than fallback that
+                    // overwrites it — emit Done and accept.
+                    let _ = tx.send(DraftMsg::Done);
+                    return Ok(());
+                }
+                return Err(e);
+            }
+            Ok(crate::agents::AgentEvent::System(_)) => continue,
+            Err(_) => {
+                // Session disconnected without Done.
+                if got_any_token {
+                    let _ = tx.send(DraftMsg::Done);
+                    return Ok(());
+                }
+                return Err("session ended without response".into());
+            }
+        }
+    }
+}
+
+/// Direct ollama HTTP streamer with the strict
+/// "Ok iff at least one token + Done emitted" contract. Used as the
+/// primary path for `kind = "ollama"` agents — the caller can fall
+/// back cleanly if this returns `Err`.
+async fn stream_via_ollama_http_with_outcome(
+    endpoint: &str,
+    model: &str,
+    user_prompt: &str,
+    tx: &mpsc::Sender<DraftMsg>,
+) -> Result<(), String> {
+    let url = format!("{}/api/chat", endpoint.trim_end_matches('/'));
+    let body = ollama_chat_body(model, user_prompt);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("reqwest build: {e}"))?;
+    let resp = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("POST {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "HTTP {}: {}",
+            resp.status(),
+            resp.text().await.unwrap_or_default().trim()
+        ));
+    }
+    let mut got_any_token = false;
+    let mut tail = String::new();
+    let mut stream = resp;
+    loop {
+        let chunk = match stream.chunk().await {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(e) => {
+                if got_any_token {
+                    let _ = tx.send(DraftMsg::Done);
+                    return Ok(());
+                }
+                return Err(format!("read: {e}"));
+            }
+        };
+        let Ok(s) = std::str::from_utf8(&chunk) else { continue };
+        tail.push_str(s);
+        while let Some(nl) = tail.find('\n') {
+            let line: String = tail.drain(..=nl).collect();
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                continue;
+            }
+            let json: serde_json::Value = match serde_json::from_str(line) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if let Some(err) = json.get("error").and_then(|v| v.as_str()) {
+                if got_any_token {
+                    let _ = tx.send(DraftMsg::Done);
+                    return Ok(());
+                }
+                return Err(err.to_string());
+            }
+            if let Some(content) = json
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+                && !content.is_empty()
+            {
+                got_any_token = true;
+                if tx.send(DraftMsg::Delta(content.to_string())).is_err() {
+                    return Ok(());
+                }
+            }
+            if json.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if got_any_token {
+                    let _ = tx.send(DraftMsg::Done);
+                    return Ok(());
+                }
+                return Err("model returned empty content".into());
+            }
+        }
+    }
+    if got_any_token {
+        let _ = tx.send(DraftMsg::Done);
+        Ok(())
+    } else {
+        Err("stream ended without a response".into())
+    }
+}
+
+/// JSON body for `/api/chat`. Shared between the primary-ollama path
+/// and the rescue-fallback path so they emit identical prompts.
+fn ollama_chat_body(model: &str, user_prompt: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": COMMIT_SYSTEM_PROMPT },
+            { "role": "user",   "content": user_prompt },
+        ],
+        "stream": true,
+        "options": {
+            "num_predict": 400,
+            "temperature": 0.2
+        },
+    })
+}
+
+/// Rescue fallback: direct ollama HTTP that reports its own
+/// `DraftMsg::Error` + `DraftMsg::Done`. Different contract from
+/// `_with_outcome` — this one is terminal; nobody falls back from it.
+async fn stream_via_ollama_http(
+    endpoint: &str,
+    model: &str,
+    user_prompt: &str,
+    tx: &mpsc::Sender<DraftMsg>,
+) {
+    let url = format!("{}/api/chat", endpoint.trim_end_matches('/'));
+    let body = ollama_chat_body(model, user_prompt);
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(DraftMsg::Error(format!("reqwest build: {e}")));
+            return;
+        }
+    };
+    let resp = match client.post(&url).json(&body).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tx.send(DraftMsg::Error(format!("ollama POST {url}: {e}")));
+            return;
+        }
+    };
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let txt = resp.text().await.unwrap_or_default();
+        let _ = tx.send(DraftMsg::Error(format!(
+            "ollama HTTP {status}: {}",
+            txt.trim()
+        )));
+        return;
+    }
+
+    // NDJSON streaming — buffer chunks across `\n` boundaries since
+    // `chunk()` can split a JSON object in two.
+    let mut tail = String::new();
+    let mut stream = resp;
+    loop {
+        let chunk = match stream.chunk().await {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(e) => {
+                let _ = tx.send(DraftMsg::Error(format!("ollama read: {e}")));
+                return;
+            }
+        };
+        let Ok(s) = std::str::from_utf8(&chunk) else {
+            continue;
+        };
+        tail.push_str(s);
+        while let Some(nl) = tail.find('\n') {
+            let line: String = tail.drain(..=nl).collect();
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                continue;
+            }
+            let json: serde_json::Value = match serde_json::from_str(line) {
+                Ok(v) => v,
+                Err(_) => continue, // skip malformed; keep streaming
+            };
+            if let Some(err) = json.get("error").and_then(|v| v.as_str()) {
+                let _ = tx.send(DraftMsg::Error(format!("ollama: {err}")));
+                return;
+            }
+            if let Some(content) = json
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+                && !content.is_empty()
+            {
+                if tx.send(DraftMsg::Delta(content.to_string())).is_err() {
+                    return;
+                }
+            }
+            if json.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let _ = tx.send(DraftMsg::Done);
+                return;
+            }
+        }
+    }
+    let _ = tx.send(DraftMsg::Done);
+}
+
+/// Scrub common LLM artifacts from a commit-message draft. Models —
+/// especially smaller chat-tuned ones — like to:
+///
+/// 1. Open with a preamble: `Here is a possible commit message:`, `Below
+///    is the commit message…`, `Sure — try this:`. Drop those leading
+///    lines until we hit the actual message.
+/// 2. Wrap the subject and / or body in `\`backticks\`` or `\`\`\``
+///    code fences. Strip pair-wrapping backticks at line level.
+/// 3. Add helpful "section labels" between the parts:
+///    `Subject:`, `The body of the commit message could be:`, `Body:`.
+///    Drop label-only lines; strip the `Subject:` prefix from a line
+///    that has actual content after it.
+/// 4. Pile on extra blank lines or stray-whitespace lines. Collapse 2+
+///    consecutive blanks to a single one — vim/git both treat one
+///    blank as the subject/body separator.
+fn clean_draft(raw: &str) -> String {
+    let preambles: &[&str] = &[
+        "here is",
+        "here's",
+        "here are",
+        "below is",
+        "below are",
+        "the following",
+        "this is the",
+        "this is a",
+        "a possible",
+        "sure",
+        "okay",
+        "of course",
+        "certainly",
+    ];
+    let label_drop: &[&str] = &[
+        "the body",
+        "body:",
+        "the subject",
+        "the commit",
+        "commit message:",
+    ];
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut started = false;
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim().to_string();
+        let lower = trimmed.to_ascii_lowercase();
+
+        // Skip leading blanks + leading preamble lines until we hit
+        // something that looks like the actual message.
+        if !started {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if preambles.iter().any(|p| lower.starts_with(p)) {
+                continue;
+            }
+            started = true;
+        }
+
+        // Drop section-label lines anywhere in the output.
+        if label_drop.iter().any(|p| lower.starts_with(p)) {
+            continue;
+        }
+
+        // Drop empty bullet markers — `-`, `- `, `*`, `* `, `1.`,
+        // `1. `. Chat-tuned models sometimes start a bullet, run out
+        // of content, and emit just the marker before pivoting to a
+        // paragraph. Better to drop than to ship a blank bullet.
+        if matches!(
+            trimmed.as_str(),
+            "-" | "*" | "•"
+        ) {
+            continue;
+        }
+        let after_marker = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+            .map(str::trim)
+            .unwrap_or(trimmed.as_str());
+        if (trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("• "))
+            && after_marker.is_empty()
+        {
+            continue;
+        }
+
+        // Strip a leading `Subject:` / `subject -` style label, keeping
+        // whatever follows it on the same line.
+        let stripped_label =
+            if let Some(rest) = trimmed.strip_prefix("Subject:").or_else(|| trimmed.strip_prefix("subject:")) {
+                rest.trim().to_string()
+            } else {
+                trimmed
+            };
+
+        // Strip wrapping backticks. Triple-backticks first (code fence
+        // markers usually live on their own line — drop them entirely),
+        // then a single matched pair around the whole line.
+        let mut text = stripped_label;
+        if text == "```" || text.starts_with("```") && text.ends_with("```") && text.len() <= 6 {
+            continue;
+        }
+        if text.starts_with('`') && text.ends_with('`') && text.len() >= 2 {
+            text = text[1..text.len() - 1].trim().to_string();
+        }
+
+        lines.push(text);
+    }
+
+    // Collapse runs of blank lines down to a single blank — preserves
+    // the subject/body separator without piling on noise.
+    let mut out: Vec<String> = Vec::new();
+    let mut prev_blank = false;
+    for l in lines {
+        let blank = l.is_empty();
+        if blank && prev_blank {
+            continue;
+        }
+        prev_blank = blank;
+        out.push(l);
+    }
+    out.join("\n").trim_end().to_string()
+}
+
+/// Build the user-message prompt: a short `--stat` summary + a
+/// **truncated** diff. Big diffs would otherwise slow llama3.1:8b's
+/// prompt-processing step by an order of magnitude.
+async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
+    let stat = tokio::process::Command::new("git")
+        .args(["diff", "--cached", "--stat", "--no-color"])
+        .current_dir(repo)
+        .output()
+        .await
+        .map_err(|e| format!("spawn git diff --stat: {e}"))?;
+    if !stat.status.success() {
+        return Err(format!(
+            "git diff --cached --stat failed: {}",
+            String::from_utf8_lossy(&stat.stderr).trim()
+        ));
+    }
+    let stat_text = String::from_utf8_lossy(&stat.stdout).trim().to_string();
+    if stat_text.is_empty() {
+        return Err("nothing staged".into());
+    }
+
+    let diff = tokio::process::Command::new("git")
+        .args(["diff", "--cached", "--no-color", "--no-ext-diff"])
+        .current_dir(repo)
+        .output()
+        .await
+        .map_err(|e| format!("spawn git diff: {e}"))?;
+    if !diff.status.success() {
+        return Err(format!(
+            "git diff --cached failed: {}",
+            String::from_utf8_lossy(&diff.stderr).trim()
+        ));
+    }
+    let diff_text = String::from_utf8_lossy(&diff.stdout);
+    let total_lines = diff_text.lines().count();
+    // Per-file slice rather than naïve total truncation. A 12-file
+    // commit with 2500 diff lines would otherwise spend the entire
+    // budget on the alphabetically-first 2–3 files and the model
+    // would never see the others. 50 lines/file × 12 files keeps
+    // every file represented while holding the total prompt around
+    // 5–8K tokens — fast enough for prompt-eval on llama3.1:8b.
+    let (truncated, kept_lines, file_count) = truncate_diff_per_file(&diff_text, 50, 800);
+    let trunc_note = if kept_lines < total_lines {
+        format!(
+            "\n\n(diff truncated: {kept_lines} of {total_lines} lines shown, \
+             ~first 50 lines from each of {file_count} files — the file list \
+             above covers every changed file, rely on it to make sure your \
+             body mentions every area)"
+        )
+    } else {
+        String::new()
+    };
+
+    Ok(format!(
+        "Write a commit message for the staged change.\n\n\
+         === FILES CHANGED ({}) ===\n\
+         {stat_text}\n\n\
+         === DIFF ===\n\
+         ```diff\n{truncated}\n```{trunc_note}",
+        stat_text.lines().count().saturating_sub(1) // last line of --stat is "N files changed, …"
+    ))
+}
+
+/// Slice a unified diff so each `diff --git …` section contributes at
+/// most `per_file` lines, with the whole thing capped at `total_cap`.
+/// Returns `(truncated_diff, kept_line_count, file_count_seen)`.
+///
+/// This biases toward **coverage**: a 12-file commit always shows
+/// every file's header + first hunk, instead of dumping all the budget
+/// into the first 2–3 alphabetical files. Means the model can write a
+/// body bullet per area without us blowing prompt-eval time on lines
+/// it doesn't need to see.
+fn truncate_diff_per_file(
+    diff: &str,
+    per_file: usize,
+    total_cap: usize,
+) -> (String, usize, usize) {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut file_lines_taken = 0usize;
+    let mut files = 0usize;
+    let mut in_any_section = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            files += 1;
+            file_lines_taken = 0;
+            in_any_section = true;
+        }
+        if !in_any_section {
+            // Pre-first-section preamble (rare with `git diff`); fold
+            // it in until we hit the first header.
+        }
+        if file_lines_taken < per_file {
+            kept.push(line);
+            file_lines_taken += 1;
+        }
+        if kept.len() >= total_cap {
+            break;
+        }
+    }
+    let kept_count = kept.len();
+    (kept.join("\n"), kept_count, files)
+}
+
+fn classify(text: &str, seen_diff: bool) -> DiffKind {
+    if !seen_diff {
+        if text.starts_with("commit ")
+            && text.len() > 7
+            && text[7..].chars().next().map_or(false, |c| c.is_ascii_hexdigit())
+        {
+            return DiffKind::CommitHeader;
+        }
+        if text.starts_with("Author:")
+            || text.starts_with("AuthorDate:")
+            || text.starts_with("Commit:")
+            || text.starts_with("CommitDate:")
+            || text.starts_with("Date:")
+            || text.starts_with("Merge:")
+        {
+            return DiffKind::CommitMeta;
+        }
+        if text.starts_with("    ") {
+            return DiffKind::CommitBody;
+        }
+        if text.is_empty() {
+            return DiffKind::Other;
+        }
+    }
+    if text.starts_with("diff --git")
+        || text.starts_with("index ")
+        || text.starts_with("+++ ")
+        || text.starts_with("--- ")
+        || text.starts_with("new file")
+        || text.starts_with("deleted file")
+        || text.starts_with("rename ")
+        || text.starts_with("similarity ")
+        || text.starts_with("dissimilarity ")
+        || text.starts_with("Binary files")
+        || text.starts_with("old mode ")
+        || text.starts_with("new mode ")
+        || text.starts_with("copy ")
+    {
+        return DiffKind::FileHeader;
+    }
+    if text.starts_with("@@") {
+        return DiffKind::HunkHeader;
+    }
+    if text.starts_with('+') {
+        return DiffKind::Add;
+    }
+    if text.starts_with('-') {
+        return DiffKind::Delete;
+    }
+    if text.starts_with(' ') || text.is_empty() {
+        return DiffKind::Context;
+    }
+    DiffKind::Other
+}
+
+#[cfg(test)]
+mod truncate_diff_tests {
+    use super::truncate_diff_per_file;
+
+    fn sample_diff() -> String {
+        // Three files, each with a `diff --git` header and 8 body
+        // lines (header + 7 contents) — enough to test per-file
+        // slicing without contrived padding.
+        let mut s = String::new();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            s.push_str(&format!("diff --git a/{name} b/{name}\n"));
+            for i in 0..7 {
+                s.push_str(&format!("+ {name} line {i}\n"));
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn covers_every_file_within_per_file_cap() {
+        let (out, kept, files) = truncate_diff_per_file(&sample_diff(), 4, 100);
+        assert_eq!(files, 3);
+        // 4 lines per file × 3 files = 12 lines kept.
+        assert_eq!(kept, 12);
+        // Every file's header survives — the whole point of per-file
+        // truncation is "no file disappears entirely".
+        assert!(out.contains("diff --git a/a.rs"));
+        assert!(out.contains("diff --git a/b.rs"));
+        assert!(out.contains("diff --git a/c.rs"));
+    }
+
+    #[test]
+    fn total_cap_stops_early_but_keeps_started_files() {
+        let (out, kept, files) = truncate_diff_per_file(&sample_diff(), 10, 9);
+        // 9-line cap means we get 8 lines of file a (per-file cap = 10
+        // but the per-file counter ticked the header into the budget
+        // too) and the first line of file b before hitting the cap.
+        assert!(kept <= 9);
+        assert_eq!(files, 2);
+        assert!(out.contains("diff --git a/a.rs"));
+        assert!(out.contains("diff --git a/b.rs"));
+    }
+}
+
+#[cfg(test)]
+mod commit_clean_tests {
+    use super::clean_draft;
+
+    #[test]
+    fn strips_real_world_preamble_and_backticks() {
+        // Verbatim output the user pasted from a real llama3.1:8b run —
+        // exactly the failure mode we want this to stop being painful.
+        let raw = r#"Here is a possible commit message for the staged change:
+
+`add ollama agent and chat pane features`
+
+
+
+The body of the commit message could be:
+
+`Add native ollama agent, which posts to a local ollama server's /api/chat endpoint and streams the response back as Token events. Also add features to the chat pane.`"#;
+        let cleaned = clean_draft(raw);
+        let expected = "add ollama agent and chat pane features\n\nAdd native ollama agent, which posts to a local ollama server's /api/chat endpoint and streams the response back as Token events. Also add features to the chat pane.";
+        assert_eq!(cleaned, expected);
+    }
+
+    #[test]
+    fn keeps_already_clean_message() {
+        let raw = "fix: handle empty diff in commit drafter\n\nThe streamer used to hang when nothing was staged.";
+        assert_eq!(clean_draft(raw), raw);
+    }
+
+    #[test]
+    fn strips_code_fence_markers() {
+        let raw = "```\nupdate readme\n```";
+        assert_eq!(clean_draft(raw), "update readme");
+    }
+
+    #[test]
+    fn collapses_runs_of_blank_lines() {
+        let raw = "subject\n\n\n\nbody line 1\n\n\nbody line 2";
+        assert_eq!(clean_draft(raw), "subject\n\nbody line 1\n\nbody line 2");
+    }
+
+    #[test]
+    fn strips_subject_label() {
+        let raw = "Subject: refactor commit drafter\n\nfaster streaming.";
+        assert_eq!(
+            clean_draft(raw),
+            "refactor commit drafter\n\nfaster streaming."
+        );
+    }
+
+    #[test]
+    fn drops_empty_bullets() {
+        // Real failure mode from llama3.1:8b on a 12-file commit: it
+        // tries to start a bullet list, runs out of steam, and emits
+        // just `- ` before pivoting to paragraphs.
+        let raw = "add user keymap support and ollama integration\n\n- \n\n\nuser keymaps: optional file.\n\nollama agent: native.";
+        assert_eq!(
+            clean_draft(raw),
+            "add user keymap support and ollama integration\n\nuser keymaps: optional file.\n\nollama agent: native."
+        );
+    }
+
+    #[test]
+    fn keeps_real_bullets() {
+        // The opposite — make sure we don't nuke actual bullets with
+        // content after them.
+        let raw = "refactor commit drafter\n\n- speeds up by 5x\n- caps output at 400 tokens";
+        assert_eq!(
+            clean_draft(raw),
+            "refactor commit drafter\n\n- speeds up by 5x\n- caps output at 400 tokens"
+        );
+    }
+}
+

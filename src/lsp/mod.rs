@@ -4,7 +4,10 @@ use std::{
     sync::{Mutex, mpsc as std_mpsc},
 };
 
-use lsp_types::{Diagnostic, Url};
+use lsp_types::{
+    CodeActionOrCommand, CodeActionResponse, CompletionItem, CompletionResponse, Diagnostic,
+    GotoDefinitionResponse, Hover, Location, Position, Range, SignatureHelp, Url,
+};
 use tokio::runtime::Handle;
 
 mod lang;
@@ -62,6 +65,11 @@ impl LspManager {
             version: 0,
             diag_rx,
             last_diags: Vec::new(),
+            completion_rx: None,
+            hover_rx: None,
+            definition_rx: None,
+            sig_help_rx: None,
+            code_action_rx: None,
         })
     }
 }
@@ -73,6 +81,11 @@ pub struct LspDoc {
     version: i32,
     diag_rx: std_mpsc::Receiver<Vec<Diagnostic>>,
     last_diags: Vec<Diagnostic>,
+    completion_rx: Option<std_mpsc::Receiver<Option<CompletionResponse>>>,
+    hover_rx: Option<std_mpsc::Receiver<Option<Hover>>>,
+    definition_rx: Option<std_mpsc::Receiver<Option<GotoDefinitionResponse>>>,
+    sig_help_rx: Option<std_mpsc::Receiver<Option<SignatureHelp>>>,
+    code_action_rx: Option<std_mpsc::Receiver<Option<CodeActionResponse>>>,
 }
 
 impl LspDoc {
@@ -98,6 +111,197 @@ impl LspDoc {
 
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.last_diags
+    }
+
+    /// Fire a `textDocument/completion` request at `(line, character)`.
+    /// Replaces any in-flight request — `poll_completion` returns the
+    /// most recent reply only.
+    pub fn request_completion(&mut self, line: u32, character: u32) {
+        let (tx, rx) = std_mpsc::channel();
+        if self
+            .handle
+            .cmd_tx
+            .send(ServerCmd::Completion {
+                uri: self.uri.clone(),
+                position: Position { line, character },
+                response_tx: tx,
+            })
+            .is_ok()
+        {
+            self.completion_rx = Some(rx);
+        }
+    }
+
+    /// Non-blocking poll for the latest completion response. Flattens
+    /// `CompletionResponse::{Array,List}` to a flat `Vec<CompletionItem>`.
+    pub fn poll_completion(&mut self) -> Option<Vec<CompletionItem>> {
+        let rx = self.completion_rx.as_ref()?;
+        let resp = match rx.try_recv() {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        self.completion_rx = None;
+        let items = match resp? {
+            CompletionResponse::Array(items) => items,
+            CompletionResponse::List(list) => list.items,
+        };
+        Some(items)
+    }
+
+    pub fn cancel_completion(&mut self) {
+        self.completion_rx = None;
+    }
+
+    /// Fire a `textDocument/hover` request at `(line, character)`.
+    pub fn request_hover(&mut self, line: u32, character: u32) {
+        let (tx, rx) = std_mpsc::channel();
+        if self
+            .handle
+            .cmd_tx
+            .send(ServerCmd::Hover {
+                uri: self.uri.clone(),
+                position: Position { line, character },
+                response_tx: tx,
+            })
+            .is_ok()
+        {
+            self.hover_rx = Some(rx);
+        }
+    }
+
+    pub fn poll_hover(&mut self) -> Option<Hover> {
+        let rx = self.hover_rx.as_ref()?;
+        let resp = match rx.try_recv() {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        self.hover_rx = None;
+        resp
+    }
+
+    /// Fire `textDocument/definition` at `(line, character)`.
+    pub fn request_definition(&mut self, line: u32, character: u32) {
+        let (tx, rx) = std_mpsc::channel();
+        if self
+            .handle
+            .cmd_tx
+            .send(ServerCmd::Definition {
+                uri: self.uri.clone(),
+                position: Position { line, character },
+                response_tx: tx,
+            })
+            .is_ok()
+        {
+            self.definition_rx = Some(rx);
+        }
+    }
+
+    /// Non-blocking poll. Flattens `Scalar` / `Array` / `Link` into a
+    /// uniform `Vec<Location>` so the editor doesn't care which form
+    /// the server returned.
+    pub fn poll_definition(&mut self) -> Option<Vec<Location>> {
+        let rx = self.definition_rx.as_ref()?;
+        let resp = match rx.try_recv() {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        self.definition_rx = None;
+        let locs = match resp? {
+            GotoDefinitionResponse::Scalar(loc) => vec![loc],
+            GotoDefinitionResponse::Array(v) => v,
+            GotoDefinitionResponse::Link(links) => links
+                .into_iter()
+                .map(|l| Location {
+                    uri: l.target_uri,
+                    range: l.target_selection_range,
+                })
+                .collect(),
+        };
+        Some(locs)
+    }
+
+    /// Fire `textDocument/signatureHelp`. `trigger_char` is `Some('(')`
+    /// or `Some(',')` when the user just typed one of those, otherwise
+    /// `None` for a cursor-position retrigger.
+    pub fn request_signature_help(
+        &mut self,
+        line: u32,
+        character: u32,
+        trigger_char: Option<char>,
+    ) {
+        let (tx, rx) = std_mpsc::channel();
+        if self
+            .handle
+            .cmd_tx
+            .send(ServerCmd::SignatureHelp {
+                uri: self.uri.clone(),
+                position: Position { line, character },
+                trigger_char,
+                response_tx: tx,
+            })
+            .is_ok()
+        {
+            self.sig_help_rx = Some(rx);
+        }
+    }
+
+    pub fn poll_signature_help(&mut self) -> Option<SignatureHelp> {
+        let rx = self.sig_help_rx.as_ref()?;
+        let resp = match rx.try_recv() {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        self.sig_help_rx = None;
+        resp
+    }
+
+    pub fn cancel_signature_help(&mut self) {
+        self.sig_help_rx = None;
+    }
+
+    /// Fire `textDocument/codeAction` over a 1-character range at the
+    /// cursor (sufficient for the "what can I do here?" prompt). For
+    /// real selection-aware code actions we'd thread the visual range
+    /// through — TODO when visual mode lands.
+    pub fn request_code_actions(&mut self, line: u32, character: u32) {
+        let (tx, rx) = std_mpsc::channel();
+        let pos = Position { line, character };
+        let range = Range {
+            start: pos,
+            end: pos,
+        };
+        if self
+            .handle
+            .cmd_tx
+            .send(ServerCmd::CodeAction {
+                uri: self.uri.clone(),
+                range,
+                response_tx: tx,
+            })
+            .is_ok()
+        {
+            self.code_action_rx = Some(rx);
+        }
+    }
+
+    /// Non-blocking poll. Filters out `Command`-only actions for v1
+    /// (we don't run `workspace/executeCommand` yet); only actions
+    /// carrying an embedded `WorkspaceEdit` come back.
+    pub fn poll_code_actions(&mut self) -> Option<Vec<lsp_types::CodeAction>> {
+        let rx = self.code_action_rx.as_ref()?;
+        let resp = match rx.try_recv() {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        self.code_action_rx = None;
+        let actions = resp?
+            .into_iter()
+            .filter_map(|item| match item {
+                CodeActionOrCommand::CodeAction(a) if a.edit.is_some() => Some(a),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        Some(actions)
     }
 }
 

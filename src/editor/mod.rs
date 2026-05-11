@@ -5,4 +5,4 @@
 
 mod buffer;
 
-pub use buffer::{Buffer, EditOutcome, StatusKind, editor_command};
+pub use buffer::{Buffer, EditOutcome, PendingJump, StatusKind, editor_command};

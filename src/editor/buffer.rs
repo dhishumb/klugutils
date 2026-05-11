@@ -3,18 +3,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crossterm::event::{Event, KeyCode};
+use crossterm::event::{Event, KeyCode, KeyModifiers};
 use edtui::{
-    EditorEventHandler, EditorMode, EditorState, EditorView, Highlight, Index2, Lines,
-    SyntaxHighlighter,
+    EditorEventHandler, EditorMode, EditorState, EditorTheme, EditorView, Highlight, Index2,
+    Lines, SyntaxHighlighter,
 };
-use lsp_types::{Diagnostic, DiagnosticSeverity};
+use lsp_types::{
+    CompletionItem, CompletionItemKind, CompletionTextEdit, Diagnostic, DiagnosticSeverity, Hover,
+    HoverContents, MarkedString,
+};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Layout, Position as ScreenPosition, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
 use crate::{lsp::LspDoc, tabs::TabAction};
@@ -36,6 +39,58 @@ pub struct Buffer {
     /// Read-only buffer (e.g. Git diff/show output). Mutating keys and `:w`
     /// are dropped; `path` is treated as a label, not a write target.
     pub readonly: bool,
+    /// Cached git branch (or short detached-HEAD sha) for the file's repo.
+    /// Computed lazily on open / replace; surfaced in the modeline.
+    pub git_branch: Option<String>,
+    /// LSP completion popup (insert mode). Populated when a completion
+    /// response arrives; cleared on accept / dismiss.
+    pub completion: Option<CompletionUi>,
+    /// LSP hover popup (normal mode, `K`). Populated when a hover response
+    /// arrives; cleared on the next keystroke.
+    pub hover: Option<HoverUi>,
+    /// LSP signature-help popup (insert mode, after `(` or `,`). Cleared
+    /// on `)` / Esc / cursor leaving the call expression.
+    pub signature_help: Option<SignatureHelpUi>,
+    /// LSP code-actions popup (normal mode, `<leader> a`). Same UX as
+    /// completion: Up/Down navigate, Enter applies, Esc dismisses.
+    pub code_actions: Option<CodeActionUi>,
+    /// Cross-file jump produced by go-to-definition. EditorTab consumes
+    /// this from `render_leaf` and opens the target file.
+    pub pending_jump: Option<PendingJump>,
+}
+
+/// Selection state for the completion popup.
+pub struct CompletionUi {
+    pub items: Vec<CompletionItem>,
+    pub selected: usize,
+}
+
+/// Hover popup contents.
+pub struct HoverUi {
+    pub text: String,
+}
+
+/// Signature-help popup state. We render `signatures[active_signature]`
+/// with the active parameter range underlined.
+pub struct SignatureHelpUi {
+    pub label: String,
+    pub active_param: Option<(u32, u32)>,
+}
+
+/// Code-actions popup state.
+pub struct CodeActionUi {
+    pub items: Vec<lsp_types::CodeAction>,
+    pub selected: usize,
+}
+
+/// Pending cross-file jump from go-to-definition. EditorTab opens the
+/// file in the active pane (or focuses an existing buffer) and seeks
+/// the cursor to (line, col).
+#[derive(Clone, Debug)]
+pub struct PendingJump {
+    pub path: PathBuf,
+    pub line: u32,
+    pub col: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -46,7 +101,10 @@ pub enum StatusKind {
 
 pub enum EditOutcome {
     Continue,
-    Quit,
+    /// User asked to close the buffer / inline editor. `force = true` means
+    /// `:q!` (discard dirty content); `force = false` means the buffer
+    /// already passed its own dirty check (or wasn't dirty).
+    Quit { force: bool },
     QuitAndRun(TabAction),
     /// Buffer didn't recognize this ex command — host tab routes it
     /// (used for multi-buffer / split / set commands the EditorTab handles).
@@ -55,17 +113,24 @@ pub enum EditOutcome {
 
 impl Buffer {
     /// Open `path` in a fresh buffer, kicking off an LSP `didOpen` if a
-    /// language server is registered for the extension.
+    /// language server is registered for the extension. If the file does
+    /// not exist yet the buffer starts empty and `:w` will create it (vim
+    /// convention).
     pub fn open(
         lsp: &crate::lsp::LspManager,
         path: PathBuf,
     ) -> std::io::Result<Self> {
-        let content = fs::read_to_string(&path)?;
+        let content = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
         let syntax_ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_lowercase());
         let lsp_doc = lsp.open_doc(&path, &content);
+        let git_branch = detect_git_branch(&path);
         Ok(Self {
             editor: EditorState::new(Lines::from(content.as_str())),
             handler: EditorEventHandler::vim_mode(),
@@ -79,34 +144,87 @@ impl Buffer {
             syntax_ext,
             lsp: lsp_doc,
             readonly: false,
+            git_branch,
+            completion: None,
+            hover: None,
+            signature_help: None,
+            code_actions: None,
+            pending_jump: None,
         })
     }
 
-    /// Build a read-only buffer from in-memory text. `label` is shown in
-    /// the title; `syntax_ext` (e.g. "diff") drives syntect highlighting.
-    /// No LSP, no on-disk write target.
-    pub fn view_text(label: impl Into<PathBuf>, text: String, syntax_ext: Option<String>) -> Self {
-        Self {
-            editor: EditorState::new(Lines::from(text.as_str())),
+    /// Open `path` without an LSP — used by inline modals (commit message,
+    /// PR body) where language-server features would be irrelevant. Same
+    /// vim-modal editing as `open`; `:w` writes to disk.
+    pub fn open_plain(path: PathBuf) -> std::io::Result<Self> {
+        let content = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        let syntax_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_lowercase());
+        Ok(Self {
+            editor: EditorState::new(Lines::from(content.as_str())),
             handler: EditorEventHandler::vim_mode(),
-            path: label.into(),
-            last_sent_text: text.clone(),
-            original_text: text,
+            path,
+            last_sent_text: content.clone(),
+            original_text: content,
             dirty: false,
             command: None,
             z_pending: false,
             status: None,
             syntax_ext,
             lsp: None,
-            readonly: true,
+            readonly: false,
+            git_branch: None,
+            completion: None,
+            hover: None,
+            signature_help: None,
+            code_actions: None,
+            pending_jump: None,
+        })
+    }
+
+    /// Build an empty unnamed scratch buffer. `:w` on a scratch refuses
+    /// (the label-style path isn't a sensible filename); use `:w <path>`
+    /// to give it a name and save.
+    pub fn scratch(label: String) -> Self {
+        Self {
+            editor: EditorState::new(Lines::from("")),
+            handler: EditorEventHandler::vim_mode(),
+            path: PathBuf::from(label),
+            last_sent_text: String::new(),
+            original_text: String::new(),
+            dirty: false,
+            command: None,
+            z_pending: false,
+            status: None,
+            syntax_ext: None,
+            lsp: None,
+            readonly: false,
+            git_branch: None,
+            completion: None,
+            hover: None,
+            signature_help: None,
+            code_actions: None,
+            pending_jump: None,
         }
     }
 
-    /// Replace the buffer's contents in-place (used by the Git tab when
-    /// the user navigates to a different file or commit). Keeps the same
+    fn is_scratch(&self) -> bool {
+        let s = self.path.to_string_lossy();
+        s.starts_with('[') && s.ends_with(']')
+    }
+
+    /// Replace the buffer's contents in-place. Keeps the same
     /// readonly flag. Resets cursor to the top.
     pub fn replace(&mut self, label: impl Into<PathBuf>, text: String, syntax_ext: Option<String>) {
-        self.path = label.into();
+        let label_path: PathBuf = label.into();
+        self.git_branch = detect_git_branch(&label_path);
+        self.path = label_path;
         self.editor = EditorState::new(Lines::from(text.as_str()));
         self.last_sent_text = text.clone();
         self.original_text = text;
@@ -116,6 +234,11 @@ impl Buffer {
         self.status = None;
         self.syntax_ext = syntax_ext;
         self.lsp = None;
+        self.completion = None;
+        self.hover = None;
+        self.signature_help = None;
+        self.code_actions = None;
+        self.pending_jump = None;
     }
 
     pub fn handle_event(&mut self, event: &Event) -> EditOutcome {
@@ -126,6 +249,101 @@ impl Buffer {
             return EditOutcome::Continue;
         }
         self.status = None;
+
+        // Hover is ephemeral — any keystroke clears it before doing anything
+        // else (including the keystroke that opened it, which is filtered
+        // out below before reaching this point).
+        self.hover = None;
+
+        // Code-actions popup intercepts in NORMAL mode (we triggered it
+        // from <leader> a). Up/Down navigate, Enter applies the
+        // selected action's WorkspaceEdit, Esc dismisses.
+        if matches!(self.editor.mode, EditorMode::Normal) && self.code_actions.is_some() {
+            match key.code {
+                KeyCode::Up | KeyCode::BackTab => {
+                    if let Some(c) = self.code_actions.as_mut() {
+                        if c.selected == 0 {
+                            c.selected = c.items.len().saturating_sub(1);
+                        } else {
+                            c.selected -= 1;
+                        }
+                    }
+                    return EditOutcome::Continue;
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    if let Some(c) = self.code_actions.as_mut() {
+                        c.selected = (c.selected + 1) % c.items.len().max(1);
+                    }
+                    return EditOutcome::Continue;
+                }
+                KeyCode::Enter => {
+                    if let Some(c) = self.code_actions.take() {
+                        if let Some(action) = c.items.get(c.selected).cloned() {
+                            self.apply_code_action(&action);
+                        }
+                    }
+                    return EditOutcome::Continue;
+                }
+                KeyCode::Esc => {
+                    self.code_actions = None;
+                    return EditOutcome::Continue;
+                }
+                _ => {}
+            }
+        }
+
+        // Completion popup intercepts in INSERT mode. Up/Down navigate, Enter
+        // accepts, Esc dismisses (one tap dismisses only — second tap leaves
+        // insert mode the usual way).
+        if matches!(self.editor.mode, EditorMode::Insert) && self.completion.is_some() {
+            match key.code {
+                KeyCode::Up | KeyCode::BackTab => {
+                    if let Some(c) = self.completion.as_mut() {
+                        if c.selected == 0 {
+                            c.selected = c.items.len().saturating_sub(1);
+                        } else {
+                            c.selected -= 1;
+                        }
+                    }
+                    return EditOutcome::Continue;
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    if let Some(c) = self.completion.as_mut() {
+                        c.selected = (c.selected + 1) % c.items.len().max(1);
+                    }
+                    return EditOutcome::Continue;
+                }
+                KeyCode::Enter => {
+                    if let Some(c) = self.completion.take() {
+                        if let Some(item) = c.items.get(c.selected).cloned() {
+                            self.accept_completion(&item);
+                        }
+                    }
+                    return EditOutcome::Continue;
+                }
+                KeyCode::Esc => {
+                    self.completion = None;
+                    if let Some(doc) = self.lsp.as_mut() {
+                        doc.cancel_completion();
+                    }
+                    return EditOutcome::Continue;
+                }
+                _ => {}
+            }
+        }
+
+        // Normal-mode `K` (Shift+k) requests hover at the cursor.
+        if matches!(self.editor.mode, EditorMode::Normal)
+            && key.modifiers == KeyModifiers::SHIFT
+            && matches!(key.code, KeyCode::Char('K'))
+        {
+            let (row, col) = self.lsp_position_at_cursor();
+            if let Some(doc) = self.lsp.as_mut() {
+                doc.request_hover(row, col);
+                self.set_status_info("hover…");
+            }
+            return EditOutcome::Continue;
+        }
 
         // In read-only mode only motion / ex-commands run; insert and visual
         // mutations are silently dropped. `:w` returns a status, never writes.
@@ -185,34 +403,314 @@ impl Buffer {
             self.z_pending = false;
         }
 
+        let mode_before = self.editor.mode;
         self.handler.on_event(event.clone(), &mut self.editor);
         let new_text = String::from(self.editor.lines.clone());
+        let text_changed = new_text != self.last_sent_text;
         if !self.readonly {
             self.dirty = new_text != self.original_text;
-            if new_text != self.last_sent_text {
+            if text_changed {
                 if let Some(doc) = self.lsp.as_mut() {
                     doc.did_change(new_text.clone());
                 }
                 self.last_sent_text = new_text;
             }
         }
+
+        // Auto-trigger completion: in INSERT mode, after a keystroke that
+        // mutated the text (typing a char, backspace). Anything else
+        // (cursor moves, mode changes) dismisses any open popup.
+        let now_insert = matches!(self.editor.mode, EditorMode::Insert);
+        if now_insert && text_changed && self.lsp.is_some() && !self.readonly {
+            if completion_trigger_char(key.code) {
+                let (row, col) = self.lsp_position_at_cursor();
+                if let Some(doc) = self.lsp.as_mut() {
+                    doc.request_completion(row, col);
+                }
+            } else {
+                self.completion = None;
+            }
+        } else if !now_insert || !matches!(mode_before, EditorMode::Insert) {
+            // Left insert mode (or never entered it) → drop any popup.
+            self.completion = None;
+            if let Some(doc) = self.lsp.as_mut() {
+                doc.cancel_completion();
+            }
+        }
+
+        // Auto-trigger signature help on `(` and `,` in INSERT mode;
+        // dismiss on `)` or when leaving insert mode.
+        if now_insert && text_changed && self.lsp.is_some() && !self.readonly {
+            match key.code {
+                KeyCode::Char(c @ ('(' | ',')) => {
+                    let (row, col) = self.lsp_position_at_cursor();
+                    if let Some(doc) = self.lsp.as_mut() {
+                        doc.request_signature_help(row, col, Some(c));
+                    }
+                }
+                KeyCode::Char(')') => {
+                    self.signature_help = None;
+                    if let Some(doc) = self.lsp.as_mut() {
+                        doc.cancel_signature_help();
+                    }
+                }
+                _ => {}
+            }
+        } else if !now_insert {
+            self.signature_help = None;
+            if let Some(doc) = self.lsp.as_mut() {
+                doc.cancel_signature_help();
+            }
+        }
+
         EditOutcome::Continue
     }
 
     pub fn refresh_lsp(&mut self) {
-        if let Some(doc) = self.lsp.as_mut()
-            && doc.poll_diagnostics()
-        {
-            apply_diagnostic_highlights(&mut self.editor, doc.diagnostics());
+        if let Some(doc) = self.lsp.as_mut() {
+            if doc.poll_diagnostics() {
+                apply_diagnostic_highlights(&mut self.editor, doc.diagnostics());
+            }
+            if let Some(items) = doc.poll_completion() {
+                if items.is_empty() {
+                    self.completion = None;
+                } else {
+                    let prev = self.completion.as_ref().map(|c| c.selected).unwrap_or(0);
+                    let selected = prev.min(items.len() - 1);
+                    self.completion = Some(CompletionUi { items, selected });
+                }
+            }
+            if let Some(h) = doc.poll_hover() {
+                let text = render_hover_contents(&h);
+                if !text.trim().is_empty() {
+                    self.hover = Some(HoverUi { text });
+                }
+                self.status = None;
+            }
+            if let Some(locs) = doc.poll_definition() {
+                if let Some(loc) = locs.into_iter().next() {
+                    if let Ok(path) = loc.uri.to_file_path() {
+                        self.pending_jump = Some(PendingJump {
+                            path,
+                            line: loc.range.start.line,
+                            col: loc.range.start.character,
+                        });
+                        self.status = None;
+                    }
+                } else {
+                    self.status = Some(("no definition".into(), StatusKind::Info));
+                }
+            }
+            if let Some(sh) = doc.poll_signature_help() {
+                self.signature_help = build_signature_help_ui(&sh);
+            }
+            if let Some(actions) = doc.poll_code_actions() {
+                if actions.is_empty() {
+                    self.code_actions = None;
+                    self.status = Some(("no code actions".into(), StatusKind::Info));
+                } else {
+                    self.code_actions = Some(CodeActionUi {
+                        items: actions,
+                        selected: 0,
+                    });
+                }
+            }
         }
     }
 
-    fn execute_command(&mut self, cmd: &str) -> EditOutcome {
-        match cmd {
-            ":w" => {
-                self.save();
-                EditOutcome::Continue
+    /// Fire `textDocument/definition` at the cursor. The response lands
+    /// asynchronously and `refresh_lsp` populates `pending_jump`.
+    pub fn request_definition(&mut self) {
+        let (row, col) = self.lsp_position_at_cursor();
+        if let Some(doc) = self.lsp.as_mut() {
+            doc.request_definition(row, col);
+            self.set_status_info("go-to-definition…");
+        } else {
+            self.set_status_info("no LSP for this buffer");
+        }
+    }
+
+    /// Fire `textDocument/codeAction` at the cursor. Same lifecycle as
+    /// completion: response → popup → Up/Down/Enter to apply.
+    pub fn request_code_actions(&mut self) {
+        let (row, col) = self.lsp_position_at_cursor();
+        if let Some(doc) = self.lsp.as_mut() {
+            doc.request_code_actions(row, col);
+            self.set_status_info("code actions…");
+        } else {
+            self.set_status_info("no LSP for this buffer");
+        }
+    }
+
+    /// `(line, utf16_col)` for the editor's current cursor — the form
+    /// LSP requests want by default. All `request_*` paths funnel
+    /// through here so non-ASCII source produces correct positions.
+    fn lsp_position_at_cursor(&self) -> (u32, u32) {
+        let row = self.editor.cursor.row;
+        let col = self.editor.cursor.col;
+        (
+            row as u32,
+            char_col_to_utf16(&self.editor.lines, row, col),
+        )
+    }
+
+    /// Pop the cross-file jump out of the buffer (so the EditorTab can
+    /// open the target without re-jumping next render).
+    pub fn take_pending_jump(&mut self) -> Option<PendingJump> {
+        self.pending_jump.take()
+    }
+
+    /// Apply a CodeAction's embedded WorkspaceEdit. v1 scope: only
+    /// edits targeting THIS buffer's URI are applied. Cross-file edits
+    /// surface a clear skip status — the user can re-run from the
+    /// other buffer.
+    fn apply_code_action(&mut self, action: &lsp_types::CodeAction) {
+        use lsp_types::Url;
+        let Some(edit) = action.edit.as_ref() else {
+            self.status = Some((
+                "code action has no edit (commands not supported yet)".into(),
+                StatusKind::Error,
+            ));
+            return;
+        };
+        let Some(changes) = edit.changes.as_ref() else {
+            self.status = Some((
+                "code action uses document_changes — not supported yet".into(),
+                StatusKind::Error,
+            ));
+            return;
+        };
+
+        let my_uri = Url::from_file_path(&self.path).ok();
+        let mut applied = 0usize;
+        let mut skipped_other_files = 0usize;
+        for (uri, edits) in changes.iter() {
+            if Some(uri) != my_uri.as_ref() {
+                skipped_other_files += edits.len();
+                continue;
             }
+            // Apply in reverse-document order so earlier ranges keep
+            // their positions valid as later text is rewritten.
+            let mut sorted = edits.clone();
+            sorted.sort_by(|a, b| {
+                b.range
+                    .start
+                    .line
+                    .cmp(&a.range.start.line)
+                    .then_with(|| b.range.start.character.cmp(&a.range.start.character))
+            });
+            for te in sorted {
+                let char_range = lsp_range_to_char_range(&self.editor.lines, te.range);
+                let new_cursor = replace_range_in_lines(&mut self.editor.lines, char_range, &te.new_text);
+                self.editor.cursor = new_cursor;
+                applied += 1;
+            }
+        }
+
+        if applied > 0 {
+            let new_text = String::from(self.editor.lines.clone());
+            self.dirty = new_text != self.original_text;
+            if let Some(doc) = self.lsp.as_mut() {
+                doc.did_change(new_text.clone());
+            }
+            self.last_sent_text = new_text;
+        }
+
+        let title = action.title.as_str();
+        let msg = match (applied, skipped_other_files) {
+            (0, 0) => format!("\"{title}\": no edits"),
+            (n, 0) => format!("\"{title}\": applied {n} edit(s)"),
+            (0, m) => format!("\"{title}\": {m} edit(s) target other files — open them and re-run"),
+            (n, m) => format!("\"{title}\": applied {n}, skipped {m} (other files)"),
+        };
+        self.status = Some((msg, StatusKind::Info));
+    }
+
+    pub(crate) fn set_status_info(&mut self, msg: &str) {
+        self.status = Some((msg.to_string(), StatusKind::Info));
+    }
+
+    /// Apply a completion item: replace the appropriate range with the
+    /// item's text, move the cursor to the end of the inserted text,
+    /// notify the LSP, and recompute dirty state.
+    fn accept_completion(&mut self, item: &CompletionItem) {
+        let cursor = self.editor.cursor;
+        let row = cursor.row as u32;
+        let col = cursor.col as u32;
+
+        // Resolve the (range, new_text) pair. Prefer the server's own
+        // text edit when present — rust-analyzer in particular embeds
+        // the exact range to replace, including any prefix the user has
+        // typed. Otherwise fall back to "replace the identifier
+        // immediately before the cursor".
+        let (range, new_text) = match item.text_edit.as_ref() {
+            Some(CompletionTextEdit::Edit(te)) => (
+                lsp_range_to_char_range(&self.editor.lines, te.range),
+                te.new_text.clone(),
+            ),
+            Some(CompletionTextEdit::InsertAndReplace(ire)) => (
+                lsp_range_to_char_range(&self.editor.lines, ire.replace),
+                ire.new_text.clone(),
+            ),
+            None => {
+                let text = item
+                    .insert_text
+                    .clone()
+                    .unwrap_or_else(|| item.label.clone());
+                let word_start = current_word_start_col(&self.editor.lines, cursor.row, cursor.col);
+                let range = lsp_types::Range {
+                    start: lsp_types::Position {
+                        line: row,
+                        character: word_start as u32,
+                    },
+                    end: lsp_types::Position {
+                        line: row,
+                        character: col,
+                    },
+                };
+                (range, text)
+            }
+        };
+
+        let new_cursor = replace_range_in_lines(&mut self.editor.lines, range, &new_text);
+        self.editor.cursor = new_cursor;
+
+        let new_text_str = String::from(self.editor.lines.clone());
+        self.dirty = new_text_str != self.original_text;
+        if let Some(doc) = self.lsp.as_mut() {
+            doc.did_change(new_text_str.clone());
+        }
+        self.last_sent_text = new_text_str;
+    }
+
+    fn execute_command(&mut self, cmd: &str) -> EditOutcome {
+        // `:w` and `:w <path>` (save-as).
+        if cmd == ":w" || cmd == ":write" {
+            self.save();
+            return EditOutcome::Continue;
+        }
+        if let Some(rest) = cmd
+            .strip_prefix(":w ")
+            .or_else(|| cmd.strip_prefix(":write "))
+            .or_else(|| cmd.strip_prefix(":saveas "))
+        {
+            let target = rest.trim();
+            if target.is_empty() {
+                self.status = Some((":w needs a path".into(), StatusKind::Error));
+                return EditOutcome::Continue;
+            }
+            self.path = PathBuf::from(target);
+            // Recompute syntax extension for the new name so highlighting
+            // updates after `:w foo.rs` on a scratch.
+            self.syntax_ext = self
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_lowercase());
+            self.save();
+            return EditOutcome::Continue;
+        }
+        match cmd {
             ":q" => {
                 if self.dirty {
                     self.status = Some((
@@ -221,13 +719,13 @@ impl Buffer {
                     ));
                     EditOutcome::Continue
                 } else {
-                    EditOutcome::Quit
+                    EditOutcome::Quit { force: false }
                 }
             }
-            ":q!" => EditOutcome::Quit,
+            ":q!" => EditOutcome::Quit { force: true },
             ":wq" | ":x" => {
                 if self.save() {
-                    EditOutcome::Quit
+                    EditOutcome::Quit { force: false }
                 } else {
                     EditOutcome::Continue
                 }
@@ -258,6 +756,13 @@ impl Buffer {
             self.status = Some(("read-only buffer".into(), StatusKind::Error));
             return false;
         }
+        if self.is_scratch() {
+            self.status = Some((
+                "scratch buffer — use `:w <path>` to save it under a name".into(),
+                StatusKind::Error,
+            ));
+            return false;
+        }
         let text = String::from(self.editor.lines.clone());
         match fs::write(&self.path, &text) {
             Ok(()) => {
@@ -276,19 +781,26 @@ impl Buffer {
         }
     }
 
-    /// Render the buffer into `area`. The chrome (border, mode/status line)
-    /// uses the terminal palette — no fixed background — so the editor
-    /// inherits the host terminal's look.
+    /// Render the buffer into `area`. Lighter chrome — a thin border for
+    /// pane separation, no per-pane title; file path lives in the modeline
+    /// at the bottom along with mode, line:col, git branch, and LSP
+    /// diagnostics. Inherits the terminal palette.
     pub fn render(&mut self, frame: &mut Frame, area: Rect) {
-        let dirty_marker = if self.dirty { " [+]" } else { "" };
-        let title_line = format!(" {}{} ", self.path.display(), dirty_marker);
+        // Subtle border just for pane separation. Color picked by the
+        // host (focused vs. unfocused) via Buffer::render_with_focus —
+        // direct callers default to a quiet DarkGray. The host (EditorTab)
+        // calls render_with_focus to bump it for the active pane.
+        self.render_with_focus(frame, area, false)
+    }
+
+    pub fn render_with_focus(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
+        // Border stays a quiet DarkGray regardless of focus — the
+        // focus indicator lives in the modeline's mode-badge background
+        // colour, which is already vivid when focused and grey when
+        // not. A bright magenta border on top of that was too loud.
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(Span::styled(
-                title_line,
-                Style::default().fg(Color::LightMagenta).bold(),
-            ))
-            .border_style(Style::default().fg(Color::LightMagenta));
+            .border_style(Style::default().fg(Color::DarkGray));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -298,25 +810,99 @@ impl Buffer {
             .syntax_ext
             .as_deref()
             .and_then(|e| SyntaxHighlighter::new("dracula", e).ok());
-        let view = EditorView::new(&mut self.editor).syntax_highlighter(highlighter);
+        // Disable edtui's built-in status line — the kludge modeline below
+        // is the single source of mode/path/git info, so the duplicate "--
+        // INSERT --" overlay would just add noise.
+        let theme = EditorTheme::default()
+            .base(Style::default())
+            .line_numbers_style(Style::default().fg(Color::DarkGray))
+            .hide_status_line();
+        let view = EditorView::new(&mut self.editor)
+            .theme(theme)
+            .syntax_highlighter(highlighter);
         frame.render_widget(view, layout[0]);
 
+        frame.render_widget(
+            Paragraph::new(self.modeline(focused)),
+            layout[1],
+        );
+
+        // Overlay popups go on top of the buffer view. They only render in
+        // the focused pane — popups in unfocused panes would just be noise.
+        if focused {
+            let cursor = self.editor.cursor_screen_position();
+            if let Some(ui) = self.signature_help.as_ref() {
+                render_signature_popup(frame, layout[0], cursor, ui);
+            }
+            if let Some(ui) = self.completion.as_ref() {
+                render_completion_popup(frame, layout[0], cursor, ui);
+            }
+            if let Some(ui) = self.code_actions.as_ref() {
+                render_code_actions_popup(frame, layout[0], cursor, ui);
+            }
+            if let Some(ui) = self.hover.as_ref() {
+                render_hover_popup(frame, layout[0], cursor, &ui.text);
+            }
+        }
+    }
+
+    /// Build the bottom-of-pane modeline. Vim/emacs-style: mode badge,
+    /// path (relative to cwd if possible), dirty marker, line:col, git
+    /// branch when in a repo, LSP diagnostic counts.
+    fn modeline(&self, focused: bool) -> Line<'static> {
         let mode_label = match self.editor.mode {
             EditorMode::Normal => ("NORMAL", Color::LightCyan),
             EditorMode::Insert => ("INSERT", Color::LightGreen),
             EditorMode::Visual => ("VISUAL", Color::LightYellow),
             EditorMode::Search => ("SEARCH", Color::LightMagenta),
         };
-        let mut spans: Vec<Span<'static>> = vec![
-            Span::styled(
-                format!(" {} ", mode_label.0),
-                Style::default().fg(Color::Black).bg(mode_label.1).bold(),
-            ),
-            Span::raw(" "),
-        ];
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mode_bg = if focused { mode_label.1 } else { Color::DarkGray };
+        spans.push(Span::styled(
+            format!(" {} ", mode_label.0),
+            Style::default().fg(Color::Black).bg(mode_bg).bold(),
+        ));
+        spans.push(Span::raw(" "));
 
+        // Path: relative to cwd when possible.
+        let path_label = display_path(&self.path);
+        let path_color = if focused { Color::Gray } else { Color::DarkGray };
+        spans.push(Span::styled(path_label, Style::default().fg(path_color)));
+        if self.dirty {
+            spans.push(Span::styled(
+                " [+]",
+                Style::default().fg(Color::LightYellow).bold(),
+            ));
+        }
+        if self.readonly {
+            spans.push(Span::styled(
+                " [RO]",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        spans.push(Span::raw("  "));
+
+        // Cursor row:col (1-based for human eyes).
+        let row = self.editor.cursor.row + 1;
+        let col = self.editor.cursor.col + 1;
+        spans.push(Span::styled(
+            format!("{row}:{col}"),
+            Style::default().fg(Color::DarkGray),
+        ));
+
+        // Git branch.
+        if let Some(branch) = &self.git_branch {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                format!("⎇ {branch}"),
+                Style::default().fg(Color::LightMagenta),
+            ));
+        }
+
+        // LSP diagnostics.
         if let Some(doc) = self.lsp.as_ref() {
             let (errs, warns) = count_diagnostics(doc.diagnostics());
+            spans.push(Span::raw("  "));
             if errs > 0 {
                 spans.push(Span::styled(
                     format!("E:{errs} "),
@@ -331,18 +917,21 @@ impl Buffer {
             }
             if errs == 0 && warns == 0 {
                 spans.push(Span::styled(
-                    "LSP ✓ ",
+                    "LSP ✓",
                     Style::default().fg(Color::LightGreen),
                 ));
             }
         }
 
+        // Right-of-modeline status: in-progress command or last-message.
         if let Some(cmd) = &self.command {
+            spans.push(Span::raw("  "));
             spans.push(Span::styled(
                 cmd.clone(),
                 Style::default().fg(Color::White),
             ));
         } else if let Some((msg, kind)) = &self.status {
+            spans.push(Span::raw("  "));
             let color = match kind {
                 StatusKind::Info => Color::LightGreen,
                 StatusKind::Error => Color::LightRed,
@@ -351,19 +940,48 @@ impl Buffer {
         } else if let Some(diag_msg) = self
             .lsp
             .as_ref()
-            .and_then(|d| diag_at_cursor(d.diagnostics(), self.editor.cursor))
+            .and_then(|d| diag_at_cursor(&self.editor.lines, d.diagnostics(), self.editor.cursor))
         {
+            spans.push(Span::raw("  "));
             spans.push(Span::styled(
                 diag_msg,
                 Style::default().fg(Color::LightRed).italic(),
             ));
-        } else {
-            spans.push(Span::styled(
-                ":w · :q · :wq · :open $EDITOR · ZZ",
-                Style::default().fg(Color::DarkGray),
-            ));
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)), layout[1]);
+
+        Line::from(spans)
+    }
+}
+
+/// Render `path` relative to the current working directory when possible —
+/// otherwise display as-is. Keeps the modeline tight on long absolute paths.
+fn display_path(path: &Path) -> String {
+    if let Ok(cwd) = std::env::current_dir()
+        && let Ok(rel) = path.strip_prefix(&cwd)
+    {
+        return rel.display().to_string();
+    }
+    path.display().to_string()
+}
+
+/// Walk up from `file_path`'s parent looking for `.git/HEAD`. Returns the
+/// branch name (`refs/heads/<X>`), or a 7-char prefix of the SHA when in
+/// detached-HEAD state. None if no git repo is found.
+fn detect_git_branch(file_path: &Path) -> Option<String> {
+    let mut dir = file_path.parent()?.to_path_buf();
+    loop {
+        let head = dir.join(".git").join("HEAD");
+        if head.is_file() {
+            let s = fs::read_to_string(head).ok()?;
+            let s = s.trim();
+            if let Some(rest) = s.strip_prefix("ref: refs/heads/") {
+                return Some(rest.to_string());
+            }
+            return Some(s.chars().take(7).collect());
+        }
+        if !dir.pop() {
+            return None;
+        }
     }
 }
 
@@ -380,14 +998,14 @@ fn count_diagnostics(diags: &[Diagnostic]) -> (usize, usize) {
     (errs, warns)
 }
 
-fn diag_at_cursor(diags: &[Diagnostic], cursor: Index2) -> Option<String> {
+fn diag_at_cursor(lines: &Lines, diags: &[Diagnostic], cursor: Index2) -> Option<String> {
     let row = cursor.row as u32;
     let col = cursor.col as u32;
     diags
         .iter()
         .find(|d| {
-            let s = &d.range.start;
-            let e = &d.range.end;
+            let s = lsp_range_to_char_range(lines, d.range).start;
+            let e = lsp_range_to_char_range(lines, d.range).end;
             if row < s.line || row > e.line {
                 return false;
             }
@@ -416,10 +1034,458 @@ fn apply_diagnostic_highlights(editor: &mut EditorState, diags: &[Diagnostic]) {
                 .fg(Color::LightCyan)
                 .add_modifier(Modifier::UNDERLINED),
         };
-        let start = Index2::new(d.range.start.line as usize, d.range.start.character as usize);
-        let end_col = (d.range.end.character as usize).saturating_sub(1);
-        let end = Index2::new(d.range.end.line as usize, end_col);
+        let char_range = lsp_range_to_char_range(&editor.lines, d.range);
+        let start = Index2::new(char_range.start.line as usize, char_range.start.character as usize);
+        let end_col = (char_range.end.character as usize).saturating_sub(1);
+        let end = Index2::new(char_range.end.line as usize, end_col);
         editor.highlights.push(Highlight::new(start, end, style));
+    }
+}
+
+/// LSP positions use UTF-16 code units by default. edtui stores chars
+/// (one Vec<char> per row) and the cursor `col` is a char index. These
+/// helpers convert between the two, so we round-trip correctly when
+/// the source contains characters outside the BMP (most emoji, some
+/// CJK ranges).
+
+/// Char index → UTF-16 code-unit offset within `row`.
+fn char_col_to_utf16(lines: &Lines, row: usize, char_col: usize) -> u32 {
+    let mut sum = 0u32;
+    for c in 0..char_col {
+        match lines.get(Index2::new(row, c)) {
+            Some(ch) => sum += ch.len_utf16() as u32,
+            None => break,
+        }
+    }
+    sum
+}
+
+/// UTF-16 code-unit offset → char index within `row`. Stops at the
+/// row's edge.
+fn utf16_col_to_char(lines: &Lines, row: usize, utf16_col: u32) -> usize {
+    let mut sum = 0u32;
+    let mut col = 0usize;
+    while sum < utf16_col {
+        match lines.get(Index2::new(row, col)) {
+            Some(ch) => {
+                sum += ch.len_utf16() as u32;
+                col += 1;
+            }
+            None => break,
+        }
+    }
+    col
+}
+
+/// Convert an LSP Range (UTF-16 character offsets) into one expressed
+/// in char indices, suitable for `replace_range_in_lines` and friends.
+fn lsp_range_to_char_range(lines: &Lines, range: lsp_types::Range) -> lsp_types::Range {
+    lsp_types::Range {
+        start: lsp_types::Position {
+            line: range.start.line,
+            character: utf16_col_to_char(lines, range.start.line as usize, range.start.character) as u32,
+        },
+        end: lsp_types::Position {
+            line: range.end.line,
+            character: utf16_col_to_char(lines, range.end.line as usize, range.end.character) as u32,
+        },
+    }
+}
+
+/// Whether a keystroke in INSERT mode should kick off (or refresh) a
+/// completion request. Identifier characters and the common member-access
+/// punctuation trigger; everything else dismisses any open popup.
+fn completion_trigger_char(code: KeyCode) -> bool {
+    match code {
+        KeyCode::Char(c) => c.is_alphanumeric() || c == '_' || c == '.' || c == ':',
+        KeyCode::Backspace => true,
+        _ => false,
+    }
+}
+
+/// Walk back along `row` from `col` while characters look like identifier
+/// chars; return the column of the first non-identifier character (i.e.
+/// the start of the word the user is currently typing).
+fn current_word_start_col(lines: &Lines, row: usize, col: usize) -> usize {
+    let mut c = col;
+    while c > 0 {
+        match lines.get(Index2::new(row, c - 1)) {
+            Some(ch) if ch.is_alphanumeric() || *ch == '_' => c -= 1,
+            _ => break,
+        }
+    }
+    c
+}
+
+/// Replace the LSP range `[range.start, range.end)` in `lines` with
+/// `new_text`. Returns the cursor position at the end of the inserted
+/// text. Multi-line inserts (e.g. snippet-style completions delivered as
+/// plain text) are handled.
+fn replace_range_in_lines(
+    lines: &mut Lines,
+    range: lsp_types::Range,
+    new_text: &str,
+) -> Index2 {
+    let s_line = range.start.line as usize;
+    let s_char = range.start.character as usize;
+    let e_line = range.end.line as usize;
+    let e_char = range.end.character as usize;
+
+    let buf = String::from(lines.clone());
+    let original_lines: Vec<&str> = buf.split('\n').collect();
+
+    let mut out = String::new();
+    for (i, line) in original_lines.iter().enumerate() {
+        if i > 0 && i <= s_line {
+            out.push('\n');
+        }
+        if i < s_line {
+            out.push_str(line);
+        } else if i == s_line {
+            let prefix: String = line.chars().take(s_char).collect();
+            out.push_str(&prefix);
+            out.push_str(new_text);
+            if e_line == s_line {
+                let suffix: String = line.chars().skip(e_char).collect();
+                out.push_str(&suffix);
+            }
+        } else if i > s_line && i < e_line {
+            // skip — these lines fall inside the deleted range
+        } else if i == e_line && e_line > s_line {
+            let suffix: String = line.chars().skip(e_char).collect();
+            out.push_str(&suffix);
+        } else if i > e_line {
+            out.push('\n');
+            out.push_str(line);
+        }
+    }
+
+    *lines = Lines::from(out.as_str());
+
+    let inserted: Vec<&str> = new_text.split('\n').collect();
+    let new_row = s_line + inserted.len() - 1;
+    let new_col = if inserted.len() == 1 {
+        s_char + inserted[0].chars().count()
+    } else {
+        inserted.last().unwrap().chars().count()
+    };
+    Index2::new(new_row, new_col)
+}
+
+/// Render the LSP completion popup as an overlay anchored under the
+/// cursor (or above when there isn't enough room below). Falls back to
+/// a corner of `area` when the cursor's screen position isn't known.
+fn render_completion_popup(
+    frame: &mut Frame,
+    area: Rect,
+    cursor: Option<ScreenPosition>,
+    ui: &CompletionUi,
+) {
+    let max_label = ui
+        .items
+        .iter()
+        .map(|i| i.label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let detail_width = ui
+        .items
+        .iter()
+        .filter_map(|i| i.detail.as_ref().map(|d| d.chars().count()))
+        .max()
+        .unwrap_or(0);
+    let kind_width = 4; // " fn ", " var", etc.
+    let inner_width = (max_label + 1 + kind_width + 1 + detail_width).max(20);
+    let popup_w = (inner_width as u16 + 2).min(area.width.saturating_sub(2)).min(80);
+    let popup_h = (ui.items.len() as u16 + 2).min(10).min(area.height);
+
+    let (anchor_x, anchor_y) = match cursor {
+        Some(p) => (p.x as u16, p.y as u16),
+        None => (area.x + 2, area.y + 2),
+    };
+    // Prefer below-and-to-the-right of the cursor; flip up if no room.
+    let mut x = anchor_x;
+    if x + popup_w > area.x + area.width {
+        x = (area.x + area.width).saturating_sub(popup_w);
+    }
+    let below_y = anchor_y.saturating_add(1);
+    let y = if below_y + popup_h <= area.y + area.height {
+        below_y
+    } else {
+        anchor_y.saturating_sub(popup_h)
+    };
+    let popup = Rect {
+        x,
+        y,
+        width: popup_w,
+        height: popup_h,
+    };
+
+    let items: Vec<ListItem> = ui
+        .items
+        .iter()
+        .map(|item| {
+            let kind = kind_short(item.kind);
+            let detail = item.detail.as_deref().unwrap_or("");
+            let line = Line::from(vec![
+                Span::styled(format!(" {:<3} ", kind), Style::default().fg(Color::DarkGray)),
+                Span::raw(item.label.clone()),
+                Span::raw("  "),
+                Span::styled(detail.to_string(), Style::default().fg(Color::DarkGray)),
+            ]);
+            ListItem::new(line)
+        })
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::LightCyan));
+    let list = List::new(items).block(block).highlight_style(
+        Style::default()
+            .bg(Color::DarkGray)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut state = ListState::default();
+    state.select(Some(ui.selected));
+    frame.render_widget(Clear, popup);
+    frame.render_stateful_widget(list, popup, &mut state);
+}
+
+/// Render the LSP hover popup. Anchored just above the cursor (where
+/// reading order naturally lands) with a soft cyan border.
+fn render_hover_popup(
+    frame: &mut Frame,
+    area: Rect,
+    cursor: Option<ScreenPosition>,
+    text: &str,
+) {
+    let lines: Vec<&str> = text.lines().collect();
+    let max_w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(20);
+    let popup_w = (max_w as u16 + 2).min(area.width.saturating_sub(2)).min(80);
+    let popup_h = (lines.len() as u16 + 2).min(area.height).min(15);
+
+    let (anchor_x, anchor_y) = match cursor {
+        Some(p) => (p.x as u16, p.y as u16),
+        None => (area.x + 2, area.y + 2),
+    };
+    let mut x = anchor_x;
+    if x + popup_w > area.x + area.width {
+        x = (area.x + area.width).saturating_sub(popup_w);
+    }
+    let above_y = anchor_y.saturating_sub(popup_h);
+    let y = if anchor_y >= popup_h && above_y >= area.y {
+        above_y
+    } else {
+        anchor_y.saturating_add(1)
+    };
+    let popup = Rect {
+        x,
+        y,
+        width: popup_w,
+        height: popup_h,
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::LightCyan))
+        .title(Span::styled(" hover ", Style::default().fg(Color::LightCyan).bold()));
+    let para = Paragraph::new(text.to_string())
+        .block(block)
+        .wrap(Wrap { trim: false });
+    frame.render_widget(Clear, popup);
+    frame.render_widget(para, popup);
+}
+
+/// Render the signature-help popup. A single-row line above the
+/// cursor showing `signature(label)` with the active parameter
+/// underlined. Uses the same anchoring math as the hover popup.
+fn render_signature_popup(
+    frame: &mut Frame,
+    area: Rect,
+    cursor: Option<ScreenPosition>,
+    ui: &SignatureHelpUi,
+) {
+    let label_chars = ui.label.chars().count() as u16;
+    let popup_w = (label_chars + 2).min(area.width.saturating_sub(2)).min(120);
+    let popup_h = 3u16;
+    let (anchor_x, anchor_y) = match cursor {
+        Some(p) => (p.x, p.y),
+        None => (area.x + 2, area.y + 2),
+    };
+    let mut x = anchor_x;
+    if x + popup_w > area.x + area.width {
+        x = (area.x + area.width).saturating_sub(popup_w);
+    }
+    let above_y = anchor_y.saturating_sub(popup_h);
+    let y = if anchor_y >= popup_h && above_y >= area.y {
+        above_y
+    } else {
+        anchor_y.saturating_add(1)
+    };
+    let popup = Rect {
+        x,
+        y,
+        width: popup_w,
+        height: popup_h,
+    };
+
+    // Build the line: highlight the active-parameter slice in bold/yellow.
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if let Some((s, e)) = ui.active_param {
+        let s = s as usize;
+        let e = e as usize;
+        let chars: Vec<char> = ui.label.chars().collect();
+        let pre: String = chars.iter().take(s.min(chars.len())).collect();
+        let mid: String = chars
+            .iter()
+            .skip(s.min(chars.len()))
+            .take(e.saturating_sub(s).min(chars.len().saturating_sub(s)))
+            .collect();
+        let post: String = chars.iter().skip(e.min(chars.len())).collect();
+        spans.push(Span::styled(pre, Style::default().fg(Color::Gray)));
+        spans.push(Span::styled(
+            mid,
+            Style::default()
+                .fg(Color::LightYellow)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        ));
+        spans.push(Span::styled(post, Style::default().fg(Color::Gray)));
+    } else {
+        spans.push(Span::styled(ui.label.clone(), Style::default().fg(Color::Gray)));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let para = Paragraph::new(Line::from(spans)).block(block);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(para, popup);
+}
+
+/// Render the code-actions popup. Same shape as completion but the
+/// rows are `<index>  <kind>  <title>` and there's no
+/// kind-abbreviation column.
+fn render_code_actions_popup(
+    frame: &mut Frame,
+    area: Rect,
+    cursor: Option<ScreenPosition>,
+    ui: &CodeActionUi,
+) {
+    let max_title = ui
+        .items
+        .iter()
+        .map(|a| a.title.chars().count())
+        .max()
+        .unwrap_or(0);
+    let popup_w = ((max_title + 6) as u16).min(area.width.saturating_sub(2)).min(80);
+    let popup_h = (ui.items.len() as u16 + 2).min(10).min(area.height);
+    let (anchor_x, anchor_y) = match cursor {
+        Some(p) => (p.x, p.y),
+        None => (area.x + 2, area.y + 2),
+    };
+    let mut x = anchor_x;
+    if x + popup_w > area.x + area.width {
+        x = (area.x + area.width).saturating_sub(popup_w);
+    }
+    let below_y = anchor_y.saturating_add(1);
+    let y = if below_y + popup_h <= area.y + area.height {
+        below_y
+    } else {
+        anchor_y.saturating_sub(popup_h)
+    };
+    let popup = Rect {
+        x,
+        y,
+        width: popup_w,
+        height: popup_h,
+    };
+
+    let items: Vec<ListItem> = ui
+        .items
+        .iter()
+        .map(|a| ListItem::new(Line::from(vec![Span::raw(a.title.clone())])))
+        .collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            " code actions ",
+            Style::default().fg(Color::LightGreen).bold(),
+        ))
+        .border_style(Style::default().fg(Color::LightGreen));
+    let list = List::new(items).block(block).highlight_style(
+        Style::default()
+            .bg(Color::DarkGray)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut state = ListState::default();
+    state.select(Some(ui.selected));
+    frame.render_widget(Clear, popup);
+    frame.render_stateful_widget(list, popup, &mut state);
+}
+
+/// Build the UI state for a SignatureHelp response. We pick the
+/// active signature (or 0) and capture the active-parameter range so
+/// the popup can underline it. Returns None when the server returned
+/// an empty list.
+fn build_signature_help_ui(sh: &lsp_types::SignatureHelp) -> Option<SignatureHelpUi> {
+    use lsp_types::ParameterLabel;
+    let active_sig = sh.active_signature.unwrap_or(0) as usize;
+    let sig = sh.signatures.get(active_sig)?;
+    let label = sig.label.clone();
+    // Per-signature active_parameter overrides the top-level one.
+    let active_param_idx = sig
+        .active_parameter
+        .or(sh.active_parameter)
+        .map(|i| i as usize);
+    let active_param = active_param_idx.and_then(|i| {
+        let p = sig.parameters.as_ref()?.get(i)?;
+        match &p.label {
+            ParameterLabel::LabelOffsets(o) => Some((o[0], o[1])),
+            ParameterLabel::Simple(s) => {
+                let start = label.find(s)? as u32;
+                Some((start, start + s.chars().count() as u32))
+            }
+        }
+    });
+    Some(SignatureHelpUi { label, active_param })
+}
+
+/// Flatten LSP `Hover` contents into plain text for display. Markdown
+/// is shown verbatim — terminals don't do bold/italic over markdown
+/// syntax, but the structure is still readable.
+fn render_hover_contents(h: &Hover) -> String {
+    match &h.contents {
+        HoverContents::Scalar(MarkedString::String(s)) => s.clone(),
+        HoverContents::Scalar(MarkedString::LanguageString(ls)) => ls.value.clone(),
+        HoverContents::Array(v) => v
+            .iter()
+            .map(|m| match m {
+                MarkedString::String(s) => s.clone(),
+                MarkedString::LanguageString(ls) => ls.value.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        HoverContents::Markup(mc) => mc.value.clone(),
+    }
+}
+
+/// Three-letter abbreviation for the completion item kind. Keeps the
+/// popup narrow and consistent with how vim/coc displays them.
+fn kind_short(kind: Option<CompletionItemKind>) -> &'static str {
+    match kind {
+        Some(CompletionItemKind::FUNCTION | CompletionItemKind::METHOD) => "fn",
+        Some(CompletionItemKind::VARIABLE) => "var",
+        Some(CompletionItemKind::FIELD | CompletionItemKind::PROPERTY) => "fld",
+        Some(CompletionItemKind::CLASS | CompletionItemKind::STRUCT) => "cls",
+        Some(CompletionItemKind::ENUM) => "enm",
+        Some(CompletionItemKind::ENUM_MEMBER) => "ev",
+        Some(CompletionItemKind::INTERFACE) => "if",
+        Some(CompletionItemKind::MODULE) => "mod",
+        Some(CompletionItemKind::CONSTANT) => "cst",
+        Some(CompletionItemKind::KEYWORD) => "kw",
+        Some(CompletionItemKind::SNIPPET) => "sn",
+        Some(CompletionItemKind::TYPE_PARAMETER) => "typ",
+        Some(_) | None => "·",
     }
 }
 

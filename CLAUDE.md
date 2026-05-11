@@ -30,6 +30,11 @@ one consistent interface:
   log, and a diff view backed by a read-only `editor::Buffer`. Shells
   out to the user's `git` binary; v1 will add stage/unstage/commit/
   push/pull and `gh` integration for PRs.
+- **Tab 5 — DB.** Read-only browser over the embedded sled DB. Three
+  columns: tree picker, entries (paginated, filterable with `/`), and
+  decoded value (JSON pretty-print or hex preview). `v` opens an
+  inline vector-search prompt over the coder index; `Enter` on a hit
+  routes the file to the Editor tab via `OpenInEditorTab`.
 - **Bottom chat pane.** Always-on chat agent that can answer questions and
   dispatch commands to whichever tab is active (e.g. "GET this URL", "open
   the parent directory").
@@ -43,7 +48,7 @@ one consistent interface:
 | Terminal backend     | `crossterm` 0.29            |                                         |
 | Error reporting      | `color-eyre` 0.6            |                                         |
 | Embedded KV store    | `sled` 0.34                 | HTTP collections / envs / chat transcripts / coder index |
-| HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama embedding calls |
+| HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama (embeddings + native chat agent) |
 | Async runtime        | `tokio` 1                   | Worker thread for HTTP / LSP / pty / coder loop |
 | Serialization        | `serde` + `serde_json`      | Request/response models, sled values    |
 | TOML config          | `toml` 0.8                  | `~/.kludge/config.toml`, `rules.toml`   |
@@ -66,7 +71,7 @@ Add dependencies only when a tab actually needs them — keep the binary lean.
 
 ```
 +---------------------------------------------------+
-| [1 Files] [2 HTTP] [+]                            |  tab bar
+| [1 Files] [2 HTTP] [3 Editor] [4 Git] [5 DB] [+]  |  tab bar
 +---------------------------------------------------+
 |                                                   |
 |             active tab body                       |
@@ -92,7 +97,9 @@ See `docs/ARCHITECTURE.md` for the module diagram and data flow.
   and LLM calls run on worker tasks; results come back through a channel and
   are merged into state on the next tick.
 - **Persistence trees in sled** are namespaced by tab: `http/collections`,
-  `http/history`, `http/envs`, etc.
+  `http/history`, `http/envs`, etc. The DB tab discovers trees via
+  `db.tree_names()` so anything new shows up automatically — no
+  registration needed.
 - **Keep `main.rs` thin** — wire up the terminal, construct the app, run the
   loop. All real logic lives in modules.
 - **Async runtime sits on a dedicated thread** (`src/runtime.rs`). The TUI
@@ -116,6 +123,34 @@ markers (e.g. `Cargo.toml`, `package.json`, `.git`).
   via a `std::sync::mpsc` channel, and are converted to `edtui::Highlight`
   spans (red/yellow underline). Status line shows `E:N W:N` counts plus the
   diagnostic message under the cursor.
+- **Completion**: triggered automatically in insert mode after identifier
+  characters / `.` / `:`. The actor clones `ServerSocket` per request and
+  spawns a task that awaits the response, sending it back via
+  `std::sync::mpsc`. The `Buffer` polls in `refresh_lsp` and renders a
+  popup anchored under the cursor (using `EditorState::cursor_screen_position`).
+  Accept honours `CompletionItem::text_edit` when present, otherwise replaces
+  the identifier prefix immediately before the cursor.
+- **Hover**: `K` in normal mode requests `textDocument/hover`. Same actor /
+  channel pattern as completion. Renders a bordered popup just above the
+  cursor; any keystroke dismisses.
+- **Go-to-definition**: `<leader> d` in normal mode (vim's `gd` would fight
+  edtui's `gg` motion). Response sets `Buffer::pending_jump`; the
+  `EditorTab::render` consumes it via `consume_pending_jumps`, opening or
+  focusing the target file and seeking the cursor. Cross-buffer jumps reuse
+  `open_or_focus`.
+- **Code actions**: `<leader> a` in normal mode. Popup of available actions;
+  Up/Down navigate, Enter applies the embedded `WorkspaceEdit`. v1 only
+  applies edits targeting the active buffer (cross-file edits are surfaced
+  as a status-line skip with the file count). `Command`-only actions and
+  `document_changes`-style edits are not yet wired.
+- **Signature help**: auto-triggers in insert mode on `(` and `,`. Inline
+  popup above the cursor with the active parameter underlined. Dismissed
+  by `)`, leaving insert mode, or any non-text-changing keystroke.
+- **UTF-16 ↔ char**: `char_col_to_utf16` / `utf16_col_to_char` /
+  `lsp_range_to_char_range` round-trip between edtui's char-based cursor
+  and the LSP spec's UTF-16 positions. Applied at every boundary —
+  request build, completion accept, code-action apply, diagnostic
+  highlighting, and the cursor-vs-diagnostic check.
 - **Shutdown**: `LspDoc::drop` sends `didClose`. Servers stay alive across
   documents; tokio's `kill_on_drop` cleans them up on app exit.
 - **Missing servers**: if the language server binary isn't on `PATH`, the
@@ -127,10 +162,12 @@ Currently registered: rust (`rust-analyzer`), typescript/javascript
 Add new languages in `src/lsp/lang.rs::server_for_ext`.
 
 Known gaps (not yet implemented):
-- Completion popup
-- Hover, go-to-definition, code actions
-- LSP positions assume UTF-8 == UTF-16 code units; non-BMP characters will
-  produce incorrect ranges. Fine for ASCII source, fix when it bites.
+- Code actions: `Command`-only items (need `workspace/executeCommand`),
+  and the newer `document_changes` style of `WorkspaceEdit`.
+- Go-to-definition cross-file jump: the cursor seeks to (line, char) using
+  the LSP-reported `character` field as a char index — for non-BMP source
+  the target file's content would need to be loaded to convert UTF-16
+  back to chars. ASCII / BMP source is fine.
 - No client-side `shutdown`/`exit` handshake at app quit (relies on
   `kill_on_drop`).
 
@@ -155,6 +192,57 @@ A persistent hint bar sits between the active tab body and the chat pane,
 showing the most useful keys for the current context (browse vs editor vs
 chat-focused). The full reference lives in the `?` overlay; press any key
 to dismiss. Tabs feed both via `Tab::hints()` and `Tab::help_sections()`.
+
+### User keymaps (`~/.kludge/keymaps.toml`)
+
+Optional file. **Additive only** — every built-in keybinding above keeps
+working, the user file just adds extra keys for the same actions. If a
+user binding clashes with a built-in, the built-in wins (its arm in
+`App::handle_event` runs first, the user map is only consulted on the
+default fall-through).
+
+```toml
+[global]
+"F1"      = "help"
+"Alt+1"   = "tab.1"
+"Alt+2"   = "tab.2"
+"Ctrl+P"  = "tab.1"        # second key for the Files tab
+"Ctrl+\\" = "chat.cycle"
+```
+
+Supported keys: `A-Z`, `0-9`, `F1`-`F12`, `Enter`/`Tab`/`Esc`/`Space`/
+`Backspace`/`Delete`/`Insert`, `Up`/`Down`/`Left`/`Right`,
+`Home`/`End`/`PgUp`/`PgDn`, plus any single punctuation char. Modifiers
+`Ctrl`/`Alt`/`Shift` are joined with `+` and may appear in any order /
+casing. Letter keys are case-insensitive (lower-cased internally so
+`Ctrl+P` and `Ctrl+p` mean the same thing).
+
+Supported actions: `help`, `process`, `quit`, `chat.focus`, `chat.cycle`,
+`terminal.cycle`, `shell.suspend`, `tab.next`, `tab.prev`, `tab.1`…`tab.9`.
+Per-tab keys (vim motions, `:wq`, fold chords, etc.) are intentionally
+out of scope for the user keymap layer — they live inside each tab's
+own dispatch.
+
+Parse failures are not fatal: bad lines surface as red `keymaps: …`
+warnings at the top of the chat transcript on startup; the rest of the
+file still loads.
+
+### Chat — `@`-picker for ad-hoc context
+
+While the chat input is empty, `@` opens a one-shot picker for queueing
+context onto the next turn. The next keystroke is the action:
+
+| Chord  | Action                                            |
+| ------ | ------------------------------------------------- |
+| `@p`   | Attach a system / process snapshot (top 10 by CPU + load avg) |
+| `@x`   | Clear all queued attachments                      |
+| `@@`   | Toggle **sticky mode** — queued attachments survive across turns until `@x`/`!detach` |
+| `@?`   | Show picker help in the transcript                |
+| `Esc`  | Cancel picker                                     |
+
+The status line above the input shows the queue count and a 📌 marker
+when sticky mode is on. Auto-attach of the active tab's `chat_context`
+is unaffected (still controlled by `[chat] attach_active_tab`).
 
 ### System / process popup (`~`)
 
@@ -248,10 +336,43 @@ name, and a `●` dirty marker. The active pane's buffer is highlighted.
 | `:w` / `:q` / `:wq` / `:x`| Save / close / save+close               |
 | `:open` / `:e!`           | Hand off to `$EDITOR` (saves first)     |
 | `ZZ` / `ZQ`               | Save+close / discard+close              |
-| `:e <path>`               | Open a file (or focus if already open)  |
-| `:bn` / `:bp`             | Next / previous buffer in active pane   |
+| `:e <path>`               | Open a file (or focus if already open; creates if missing) |
+| `:enew` / `:new`          | Empty unnamed scratch buffer (`:w <path>` to save) |
+| `:w <path>`               | Save-as: rename buffer to `<path>` and write |
+| `:bn` / `:bp` / `Tab` / `S-Tab` | Cycle the active pane through the buffer list |
 | `:b <n>` / `:b <name>`    | Switch active pane to buffer N (or partial path) |
-| `:bd` / `:close`          | Close active pane (drops buffer if last reference) |
+| `:q` / `:bd`              | Close the active **buffer** (the tab); pane stays open showing the next buffer. Last buffer → editor goes empty. |
+| `:q!` / `:bd!`            | Force close — discard unsaved changes  |
+| `:wq` / `:x`              | Save then close active buffer           |
+| `:close` / `:close!`      | Close the active **pane** (the buffer is kept "hidden" in the list — bring it back with `:b N`) |
+| `:bdl` / `:bdr` / `:bdo`  | Close all buffers to the left / right / except active |
+| Append `!`                | Force form for any of the above (`bdl!`, `bdr!`, `bdo!`) |
+| `K` (normal)              | LSP hover at the cursor                 |
+| `<leader> d` (normal)     | LSP go-to-definition                    |
+| `<leader> a` (normal)     | LSP code-actions popup                  |
+| `Up` / `Down` (popup open)| Navigate completion / code-actions popup |
+| `Enter` (popup open)      | Accept selected item                    |
+| `Esc` (popup open)        | Dismiss popup                           |
+| `(` / `,` (insert)        | Auto-trigger LSP signature help         |
+
+#### Modeline
+
+Each pane has a vim/emacs-style modeline at its bottom:
+
+```
+[ NORMAL ]  src/app.rs [+]  42:7  ⎇ phase4  E:0 W:1
+```
+
+- **Mode badge** colored by mode (NORMAL/INSERT/VISUAL/SEARCH).
+- **Path** relative to cwd when possible (so long absolute paths don't blow out the line).
+- `[+]` dirty marker, `[RO]` for read-only buffers.
+- **Cursor position** (1-based row:col).
+- **Git branch** when the file lives under a `.git` repo (walks up looking for `.git/HEAD`; shows `⎇ <branch>` or a 7-char SHA in detached HEAD).
+- **LSP** error/warning counts, or `LSP ✓` when clean.
+
+The pane border itself is intentionally subtle (DarkGray for unfocused, LightMagenta for focused) — most of the visual identification work happens in the modeline rather than in a heavy bordered title.
+
+`:help` (or `:h`) pops up the global `?` overlay from inside the editor — useful since the editor captures `?` as the vim search-backward motion.
 
 #### Splits (recursive)
 
@@ -261,9 +382,11 @@ name, and a `●` dirty marker. The active pane's buffer is highlighted.
 | `:vsp [path]`             | Vertical split (left / right)           |
 | `:only`                   | Close all panes except the active one   |
 | `<leader> h/j/k/l`        | Geometric pane focus (leader = `space` by default; configurable) |
-| `Tab` / `S-Tab`           | Depth-first cycle through panes (works in maximized too) |
+| `<leader> Tab` / `<leader> S-Tab` | Depth-first cycle through **panes** (works in maximized too) |
+| `<leader> n` / `<leader> p` | Same as above (n / p = next / previous pane) |
 | `Shift + ←/→/↑/↓`         | Resize the nearest matching ancestor divider by 5% |
 | `<leader> z`              | Toggle maximize the active pane         |
+| `<leader> 1..9`           | Jump to top-level kludge tab N. Editor state (open buffers, splits, explorer, workspace) is kept — switching back returns you exactly where you were. |
 
 `<leader>` only intercepts in NORMAL mode and only when followed by a
 leader-aware key (`h/j/k/l/z`); single-pane usage of `<space>` motion is
@@ -292,16 +415,57 @@ Defaults to absolute. `:set nu` (absolute), `:set rnu` (relative — counts
 distance from cursor), `:set nonu` to hide. Width auto-sizes to the file's
 line count.
 
-To open a file: press `E` (capital) on it in the Files tab, or `:e <path>`
-from any buffer. Files-tab `l`/Enter still does the in-place preview-edit
-in the Files tab itself — choose whichever fits the moment.
+#### File explorer sidebar
 
-### Git tab (v0 — read-only)
+`<leader> e` (or `:Lex`) toggles a tree-view sidebar on the left rooted
+at the current working directory. `:Lex <path>` roots the tree elsewhere.
+
+| Key                 | Action                                  |
+| ------------------- | --------------------------------------- |
+| `<leader> e`        | Toggle the explorer (focuses it on open) |
+| `<leader> h`        | Focus explorer from the leftmost pane   |
+| `<leader> l`        | Leave explorer → focus first pane       |
+| `Esc` (in explorer) | Same as `<leader> l`                    |
+| `j` / `k`           | Move cursor in the tree                 |
+| `l` / `o` / `Enter` | Open file (in active pane), or expand dir |
+| `h`                 | Collapse dir, or move to parent         |
+| `g` / `G`           | Top / bottom of tree                    |
+| `R`                 | Refresh tree from disk                  |
+| `.`                 | Toggle hidden files                     |
+| `Shift + ←/→`       | Resize sidebar (12..80 columns)         |
+
+The tree expands inline (▸ closed, ▾ open). Multiple directories can be
+open at once; collapse with `h` or `Enter` on an open dir.
+
+#### Workspaces (sessions)
+
+A workspace bundles the open buffers + split layout + explorer state +
+line-number mode under a name. Persisted in sled (`editor/workspaces`
+tree) so they survive across kludge restarts.
+
+| Command              | Action                                   |
+| -------------------- | ---------------------------------------- |
+| `:wsave <name>`      | Save the current state under `<name>`. Scratch buffers are skipped (only on-disk paths persist). |
+| `:wload <name>`      | Restore. Refuses if any current buffer is dirty — save (`:w`) or discard (`:bd!`) first. |
+| `:wlist`             | Show all saved workspace names           |
+| `:wdel <name>`       | Delete a workspace                       |
+| `<leader> w n`       | Cycle to next workspace (sorted by name). Starts from current if loaded, else first. |
+| `<leader> w p`       | Cycle to previous workspace              |
+| `<leader> w` then `Esc` | Cancel the chord                      |
+
+To open a file: press `E` (capital) on it in the Files tab, or `:e <path>`
+from any buffer, or use the explorer sidebar. Files-tab `l`/Enter still
+does the in-place preview-edit in the Files tab itself — choose whichever
+fits the moment.
+
+### Git tab (v1)
 
 A lazygit-style browser for any repo configured under `[git] repos`. The
 header shows the active repo and current branch; three columns stack
 Branches + Log on the left, Status in the middle, and a Diff pane on the
-right (a read-only `editor::Buffer`, so vim motions work for navigation).
+right (a colored `DiffView` with vim-style hunk folding — see below).
+
+#### Navigation
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
@@ -309,22 +473,174 @@ right (a read-only `editor::Buffer`, so vim motions work for navigation).
 | `R`            | Refresh status / branches / log         |
 | `B` / `S` / `L` / `D` | Focus Branches / Status / Log / Diff |
 | `j` / `k`      | Move cursor in the focused pane         |
-| `Enter`        | Show diff (in Status) or `git show` (in Log) |
+| `Enter` (Status) | Show diff in the Diff pane (auto-focuses it) |
+| `Enter` (Log)  | Run `git show` for the selected commit (auto-focuses Diff) |
+
+#### Diff pane (colored, foldable)
+
+A custom renderer — not the kludge `Buffer` — so each line gets explicit
+colors (green `+`, red `-`, cyan `@@`, magenta `diff --git`, dim context,
+yellow `commit <sha>` for `git show`). Hunks default to **all folded**:
+the pane reads like a table of contents — file headers + `@@` lines +
+per-hunk `▸ +N -M` summaries — and the user expands what's interesting.
+
+| Key                     | Action                                |
+| ----------------------- | ------------------------------------- |
+| `j` / `k` / `↓` / `↑`   | Move cursor (skips folded bodies)     |
+| `gg` / `G`              | Top / bottom                          |
+| `Home` / `End`          | Top / bottom                          |
+| `Ctrl-d` / `Ctrl-u`     | Half-page down / up                   |
+| `Ctrl-f` / `Ctrl-b`, `PgDn` / `PgUp` | Full page down / up      |
+| `za`                    | Toggle the hunk under the cursor      |
+| `zo` / `zc`             | Open / close the hunk under the cursor |
+| `zM` / `zR`             | Fold all / unfold all                 |
+| `B` / `S` / `L`         | Leave the diff pane (focus Branches/Status/Log) |
+
+#### Staging & commit
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `s` (Status)   | Stage the file at the cursor (`git add`) |
+| `u` (Status)   | Unstage (`git restore --staged`, falls back to `git reset HEAD`) |
+| `A` (Status)   | Stage all (`git add -A`)                |
+| `U` (Status)   | Unstage all (`git restore --staged .`, falls back to `git reset HEAD`) |
+| `d` (Status)   | Discard (`y/N` confirm). Tracked → `git restore`; untracked → `rm`. |
+| `c`            | Commit — opens an **inline kludge-editor modal** on `.git/COMMIT_EDITMSG` (vim modes, no shell-out). `:wq` / `ZZ` runs `git commit -F`; `:q!` / `ZQ` aborts. Empty (post-comment-strip) message aborts. |
+
+Status pane uses a two-glyph `XY` column (left = staged / index, right
+= unstaged / working tree) backed by `FileStatus.xy`. The title bar
+shows live counts (`staged N · unstaged M`) so the user can verify
+what `git commit` would pick up at a glance.
+
+#### Branches & remote
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `Enter` (Branches) | Check out the selected branch. `y/N` confirm if the working tree has uncommitted changes. |
+| `P`            | Push (`git push`)                       |
+| `p`            | Pull (`git pull --ff-only`)             |
+
+After any successful write op, the tab refreshes status/branches/log so
+the UI reflects the new state. Failures land in the footer status line.
+
+#### Pull requests (via `gh`)
+
+`H` opens a modal PR popup that shells out to the `gh` CLI. Two modes
+inside the popup: list (`gh pr list`) and detail (`gh pr view`). All
+actions live in `tabs/git.rs::handle_pr_key` and the data fetches in
+`git/cmd.rs` (`pr_list`, `pr_view`, `pr_review_approve_with_file`,
+`pr_comment_with_file`).
+
+| Key (in popup)        | Action                                            |
+| --------------------- | ------------------------------------------------- |
+| `j` / `k` (list)      | Select PR                                         |
+| `R` (list)            | Re-run `gh pr list`                               |
+| `Enter` / `l` (list)  | Detail (`gh pr view`)                             |
+| `a` (detail)          | Approve — body via the inline kludge-editor modal, then `gh pr review --approve --body-file` |
+| `c` (detail)          | Comment — body via the inline kludge-editor modal, then `gh pr comment --body-file` |
+| `o` (detail)          | `gh pr view --web`                                |
+| `h` / `Backspace`     | Back to list                                      |
+| `q` / `Esc`           | Close                                             |
+
+Approve / comment / create all share `start_commit`'s **inline body
+modal** flow — write a template under `.git/` (commit message or PR
+body), open it in a kludge `Buffer` popup (no shell-out), and on
+`EditOutcome::Quit` either run the corresponding command (`git commit
+-F`, `gh pr review --approve --body-file`, `gh pr comment --body-file`,
+or `gh pr create --title … --body-file …`) or delete the file and
+abort. Lines starting with `<` or `#` are stripped (the templates use
+HTML-comment / `#`-comment headers so they survive a markdown editor).
+
+#### Configuration
 
 Configure repos in `~/.kludge/config.toml`:
 
 ```toml
 [git]
-repos = ["~/source/rust", "~/work"]   # one level scanned for .git
+repos = [
+  "~/source/rust",          # parent dir — scanned for child repos
+  "~/source/rust/myutils",  # repo itself — included directly
+  "~/work",                 # any depth (up to 4 levels) of nesting
+]
 ```
 
+Each configured path is treated as **either** a repo itself (if
+`<path>/.git` exists, it's included) **or** a container whose subtree
+is walked up to 4 levels deep looking for `.git`. We stop descending
+into a directory once a `.git` is found there, so `~/source` containing
+`~/source/rust/myutils/` works. Hidden dirs and `node_modules`/`target`/
+`build` are skipped to keep scans cheap.
+
 When the list is empty (or no `.git` directory is found under any of the
-configured roots), the tab renders an explicit error pointing the user
+configured paths), the tab renders an explicit error pointing the user
 back to the config file. After editing the file, press `r` to rescan
 without restarting kludge.
 
-Out of v0 scope: stage/unstage, commit, push/pull, checkout, conflict
-resolution, stashes, `gh` PRs/issues. v1 work.
+Out of v1 scope: hunk-level staging, interactive rebase, conflict
+resolution UI, stash management. `gh` PR list/view/approve/comment
+landed in this iteration; richer PR review (per-file comments,
+suggestions, threading) is queued for v2.
+
+### DB tab
+
+A read-only browser over the embedded sled DB plus a vector-search
+front end for the coder index. Three columns: **Trees** (left, ~22%) ·
+**Entries** (middle, ~33%) · **Detail** (right, fill).
+
+Trees are discovered via `db.tree_names()` so anything new shows up on
+refresh — no per-tab registration. Names containing `/` indent under
+their parent (e.g. `coder/index/chunks` nests under `coder/index/…`),
+and each row shows the cached `tree.len()` count. Keys load lazily in
+batches of 200; `M` fetches the next batch. Only the value at the
+focused key is decoded, so big trees stay snappy.
+
+The Detail column tries JSON first (pretty-printed), and falls back to
+a 256-byte hex+ascii preview with a `(binary, N bytes)` header for
+non-JSON payloads (e.g. the HNSW bincode blob).
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `j` / `k` (or `↓` / `↑`) | Move cursor in the focused column |
+| `h` / `l` (or `←` / `→`) | Move focus left / right between Trees ↔ Entries ↔ Detail |
+| `Tab` / `S-Tab`| Cycle focus through the three panes     |
+| `g` / `G`      | Top / bottom of the focused column      |
+| `R`            | Re-discover trees from sled and reload current tree |
+| `M`            | Browse mode: load next 200 keys. Vector mode: double top-K (capped at 200) and re-run. |
+| `/`            | Open inline filter prompt — live substring filter (case-insensitive) on keys; `Esc` cancels, `Enter` confirms (filter persists) |
+| `v`            | Open vector-search prompt over the coder index |
+| `Enter` (vector mode) | Open the focused chunk's file in the Editor tab (via `TabAction::OpenInEditorTab`) |
+| `Esc` (vector mode)   | Close the vector overlay and return to browse |
+
+#### Vector search
+
+`v` overlays a `vector>` prompt in the Entries column. Type a query;
+`Enter` runs `Index::search(query, top_k)` on the tokio runtime
+(default `top_k = 10`) and switches to a results list ranked by
+cosine score. Each hit shows `score · path:start-end`; the Detail
+pane shows the chunk's snippet plus its score. `M` doubles K and
+re-runs (10 → 20 → 40 …, capped at 200). `Enter` resolves the hit's
+relative `path` to absolute via the chunks tree's recorded
+`repo_root` and emits `OpenInEditorTab` so the chat shell routes it
+to the Editor tab. `Esc` closes the overlay; results that arrive
+late from a previous query are dropped (keyed by `(query, top_k)`).
+
+#### Filter prompt
+
+`/` overlays a `filter>` prompt above the list. Filtering is **live**
+— each keystroke narrows the visible keys (substring match against
+the lossy-utf8 form). `Esc` cancels and clears; `Enter` keeps the
+filter in place but closes the prompt. Backspace works as expected.
+Filter is per-tree and clears when you switch trees.
+
+#### Chat context
+
+The DB tab contributes a `ChatContext { kind: "db", … }` summary
+showing the tree count and the currently-viewed tree. When a Detail
+value is loaded, it's attached as `Attachment::Text` so chat queries
+about "this entry" have the decoded body in scope.
+
+Out of v1 scope: write operations (no `put`/`delete`), tree-level
+exports, schema-aware decoders per tree, multi-key selection.
 
 ### Fuzzy search (`f` and `/`)
 

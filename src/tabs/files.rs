@@ -916,7 +916,7 @@ impl Tab for FilesTab {
         if let Some(edit) = self.edit.as_mut() {
             match edit.handle_event(event) {
                 EditOutcome::Continue => {}
-                EditOutcome::Quit => {
+                EditOutcome::Quit { .. } => {
                     self.edit = None;
                     self.update_preview();
                 }

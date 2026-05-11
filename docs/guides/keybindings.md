@@ -13,13 +13,14 @@ shows the same data, scoped to the current focused widget.
 | -------------- | --------------------------------------------------- |
 | `?`            | Toggle help overlay                                 |
 | `q`            | Quit                                                |
-| `Tab` / `S-Tab`| Cycle tabs                                          |
+| `Tab` / `S-Tab`| Cycle tabs (Files · HTTP · Editor · Git · DB)       |
 | `1`–`9`        | Jump to tab N                                       |
 | `i`            | Focus chat input                                    |
 | `Esc`          | Leave chat / terminal focus                         |
 | `\`            | Cycle chat pane: collapsed → normal → maximized     |
 | `` ` ``        | Cycle inline pty terminal: hidden → normal → maximized (state preserved) |
 | `!`            | Suspend kludge to `$SHELL`                          |
+| `~`            | Toggle the system / process popup                   |
 
 ## Files tab — browse
 
@@ -140,6 +141,97 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | -------------------------- | --------------------------------------- |
 | `h` / `l` / `H` / `L`      | Cycle sub-tab (Body / Headers / Cookies / Logs) |
 
+## Editor tab (tab 3)
+
+`<leader>` defaults to `Space` — set in `[editor] leader`.
+
+### Buffers + ex commands
+
+| Key                                  | Action                                  |
+| ------------------------------------ | --------------------------------------- |
+| vim motions                          | `h j k l w b 0 $ gg G` etc.             |
+| `i` / `a` / `o`                      | Insert mode                             |
+| `Esc`                                | Insert/visual → normal                  |
+| `:e <path>` / `:enew`                | Open / scratch buffer                   |
+| `:w` / `:q` / `:wq` / `:x`           | Save / close / save+close active buffer |
+| `:b <n>` / `:b <name>`               | Switch active pane to buffer N / partial path |
+| `:bn` / `:bp` / `Tab` / `S-Tab`      | Cycle the active pane through the buffer list |
+| `:bd[!]` / `:bdl` / `:bdr` / `:bdo`  | Close buffer / left / right / others    |
+| `:close[!]`                          | Close active pane (buffer kept hidden)  |
+| `Y` / `P`                            | Yank line to / paste from system clipboard |
+| `:set nu` / `:set rnu` / `:set nonu` | Line numbers absolute / relative / off  |
+| `:wsave <name>` / `:wload <name>`    | Save / load a named workspace           |
+| `:help` / `:h`                       | Pop the global `?` help overlay         |
+
+### Splits + leader chords
+
+| Key                       | Action                                  |
+| ------------------------- | --------------------------------------- |
+| `:sp` / `:vsp` / `:only`  | Horiz / vert split / collapse to one    |
+| `<leader> h/j/k/l`        | Geometric pane focus                    |
+| `<leader> n` / `<leader> p` / `<leader> Tab` / `<leader> S-Tab` | Cycle through panes |
+| `<leader> z`              | Toggle maximize active pane             |
+| `Shift + ←/→/↑/↓`         | Resize the nearest matching divider     |
+| `<leader> e`              | Toggle the explorer sidebar             |
+| `<leader> w n` / `<leader> w p` | Cycle workspaces                  |
+| `<leader> 1..9`           | Jump to top-level kludge tab N (state preserved) |
+
+### LSP
+
+| Key                          | Action                                       |
+| ---------------------------- | -------------------------------------------- |
+| `K` (normal)                 | Hover popup at the cursor                    |
+| `<leader> d` (normal)        | Go to definition (opens / focuses target)    |
+| `<leader> a` (normal)        | Code-actions popup                           |
+| `Up` / `Down` (popup open)   | Navigate completion / code-actions popup     |
+| `Tab` / `S-Tab` (insert, completion popup open) | Same as Down / Up         |
+| `Enter` (popup open)         | Accept selected item                         |
+| `Esc` (popup open)           | Dismiss popup                                |
+| `(` and `,` (insert)         | Auto-trigger signature help                  |
+
+Completion auto-triggers on identifier characters / `.` / `:` in insert mode.
+
+## Git tab (tab 4)
+
+| Key                  | Action                                  |
+| -------------------- | --------------------------------------- |
+| `r` / `R`            | Open repo dropdown / refresh            |
+| `B` / `S` / `L` / `D`| Focus Branches / Status / Log / Diff    |
+| `j` / `k` / `Enter`  | Move cursor / open                      |
+| `s` / `u` / `d`      | Stage / unstage / discard (Status)      |
+| `A` / `U`            | Stage all / unstage all                 |
+| `c`                  | Commit (opens `$EDITOR` on `.git/COMMIT_EDITMSG`) |
+| `P` / `p`            | Push / pull (`--ff-only`)               |
+| `H`                  | Open the PR popup (requires `gh`)       |
+
+PR popup keys (after `H`):
+
+| Key                  | Action                                       |
+| -------------------- | -------------------------------------------- |
+| `j` / `k`            | Select PR                                    |
+| `Enter` / `l`        | Detail (`gh pr view`)                        |
+| `R`                  | Re-run `gh pr list`                          |
+| `a` (detail)         | Approve — body via `$EDITOR`                 |
+| `c` (detail)         | Comment — body via `$EDITOR`                 |
+| `o` (detail)         | Open in browser (`gh pr view --web`)         |
+| `h` / `Backspace`    | Back to list                                 |
+| `q` / `Esc`          | Close                                        |
+
+## DB tab (tab 5)
+
+Read-only browser over the embedded sled DB + inline vector search.
+
+| Key                            | Action                                     |
+| ------------------------------ | ------------------------------------------ |
+| `j` / `k`                      | Move cursor in the focused column          |
+| `h` / `l` (or `Tab` / `S-Tab`) | Move focus between Trees / Entries / Detail |
+| `g` / `G`                      | Top / bottom of the focused column         |
+| `R`                            | Re-discover trees                          |
+| `M`                            | Load more (next 200 keys, or 2× top-K in vector mode) |
+| `/`                            | Inline filter on the focused tree's keys (Esc cancels) |
+| `v`                            | Vector-search prompt (Esc cancels)         |
+| `Enter` (vector hit)           | Open the chunk's file in the Editor tab    |
+
 ## Chat (focused via `i`)
 
 ### Commands (typed into the input)
@@ -165,8 +257,9 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `!load <name>`            | Append a saved transcript                             |
 | `!transcripts`            | List saved transcripts                                |
 | `!clear`                  | Clear the transcript view                             |
-| `!index [path] [--reset]` | Walk + embed the repo for !search / Coder layer       |
+| `!index [path] [--reset]` | Walk + embed the repo, capture a directory map        |
 | `!search <query>`         | Cosine top-k snippets                                 |
+| `!tree`                   | Show the directory map captured by the last `!index`  |
 | `!rules` / `!rules reload`| List / reload merged rules                            |
 | `!lint <path>`            | Run native lints over one file in the worktree        |
 | `!agent [--dry] <utt>`    | Full coder loop: decompose → confirm → per-step coder + !apply + test (with retry) + reviewer. `--dry` is snapshot only. |

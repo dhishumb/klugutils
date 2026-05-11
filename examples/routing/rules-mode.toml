@@ -1,0 +1,41 @@
+# Rules-based routing — predictable, no LLM needed for routing itself.
+#
+# Each [routes] entry maps a comma-separated condition key to a list
+# of agent names. **All** conditions in a key must match; first
+# matching rule wins. If nothing matches, the router falls back to a
+# role heuristic (fix/bug → edit agents, explain/review → review/plan
+# agents) and ultimately to [router] fallback.
+
+[router]
+mode     = "rules"
+fallback = "echo"             # must exist in [[agents]]
+
+# These agents are referenced by name in [routes] below. Make sure each
+# name appears in your [[agents]] blocks (see ../agents/).
+
+[routes]
+# Per-tab routing
+"tab:files"          = ["aider"]
+"tab:http"           = ["claude"]
+"tab:git"            = ["claude"]
+"tab:editor"         = ["aider"]
+
+# File-extension routing (matches on attached files)
+"tab:files,ext:rs"   = ["aider", "claude"]
+"tab:files,ext:ts"   = ["aider"]
+"tab:files,ext:py"   = ["aider"]
+"tab:files,ext:md"   = ["claude"]
+
+# Keyword routing (matches lowercased prompt)
+"contains:explain"   = ["claude"]
+"contains:design"    = ["claude"]
+"contains:review"    = ["claude"]
+"contains:plan"      = ["claude"]
+"contains:fix"       = ["aider"]
+"contains:bug"       = ["aider"]
+"contains:refactor"  = ["aider", "claude"]
+
+# Catch-all combinations — first match wins, so order in TOML matters
+# only as far as TOML preserves it (which most parsers do).
+"contains:test"      = ["aider"]
+"contains:docs"      = ["claude"]

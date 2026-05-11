@@ -5,6 +5,7 @@ use std::path::Path;
 use crossterm::event::Event;
 use ratatui::{Frame, layout::Rect};
 
+pub mod db;
 pub mod editor;
 pub mod files;
 pub mod git;
@@ -64,6 +65,13 @@ pub enum TabAction {
     /// Switch focus to the Editor tab and open `path` there as a fresh
     /// buffer. The originating tab keeps its own state.
     OpenInEditorTab(PathBuf),
+    /// Pop up the global `?` help overlay. Used by ex commands like
+    /// `:help` from inside a tab that captures input.
+    OpenHelp,
+    /// Switch to top-level kludge tab `idx` (zero-based, clamped). Used
+    /// by tabs that capture input so the user can still jump out without
+    /// losing per-tab state.
+    SwitchTab(usize),
 }
 
 pub trait Tab {

@@ -8,7 +8,7 @@ optionally dispatch typed commands to whichever tab is focused.
 
 ```
 ┌────────────────────────────────────────────────────────────┐
-│ [1 Files]  [2 HTTP]  [+]                                   │  TabBar (1 row)
+│ [1 Files] [2 HTTP] [3 Editor] [4 Git] [5 DB]               │  TabBar (1 row)
 ├────────────────────────────────────────────────────────────┤
 │                                                            │
 │                                                            │
@@ -77,6 +77,52 @@ expanded / `Length(1)` when collapsed, tab area = `Fill(1)`.
 - **Bottom** — response viewer: status line + tabs for Body · Headers ·
   Cookies. Split is roughly 50/50, draggable later.
 
+### Tab 3 — Editor (multi-buffer modal)
+
+Recursive splits, vim-style modal editing via `edtui`, syntect
+highlighting, line-number gutter, file-tree explorer sidebar, and a
+full LSP integration: diagnostics, completion (auto-trigger in insert
+mode), hover (`K`), go-to-definition (`<leader> d`), code actions
+(`<leader> a`), signature help (auto on `(` / `,`). Per-pane modeline
+with mode badge / path / dirty marker / cursor / git branch / LSP
+counts. Workspaces (named buffer + split snapshots) persist in sled.
+
+### Tab 4 — Git (lazygit-flavored)
+
+Header with active repo + branch; three columns stacking
+Branches + Log on the left, Status in the middle, Diff on the right
+(read-only `editor::Buffer`). Stage/unstage/discard/commit on the
+Status pane; `A` / `U` for stage-all / unstage-all; the Status title
+shows live `staged N · unstaged M` counts and the rows render an
+explicit `XY` glyph pair (left = index, right = working tree). `H`
+opens a modal PR popup that shells out to `gh` (list / view / approve
+/ comment / open-in-browser).
+
+### Tab 5 — DB (sled browser + vector search)
+
+```
+┌────────────────┬─────────────────────────┬───────────────────────────┐
+│ Trees          │ coder/index/chunks      │ { "path": "src/app.rs",   │
+│   coder/index  │ ▌ sha256:a3f…           │   "start_line": 42,       │
+│     chunks (12)│   sha256:b91…           │   "embedding": [0.12, …], │
+│     meta (2)   │   …                     │   "content": "fn render…" │
+│     hnsw (1)   │                         │ }                         │
+│   chat         │                         │                           │
+│     transcripts│                         │                           │
+└────────────────┴─────────────────────────┴───────────────────────────┘
+   trees (22%)         entries (33%)              detail (Fill)
+```
+
+Read-only browser. Trees are discovered from `db.tree_names()` so
+anything new shows up automatically — no per-tree registration. Keys
+load lazily in batches of 200 (`M` to load more). Values decode
+JSON-shaped → pretty-print, otherwise hex preview. `v` opens an
+inline vector-search prompt (results replace the entries column,
+`Enter` jumps to the chunk's file in the Editor tab via
+`OpenInEditorTab` + the same `pending_jump` plumbing the LSP
+go-to-definition uses). The vector search shares the `Arc<Index>`
+with the chat pane so its HNSW cache is warm.
+
 ## Module diagram
 
 ```mermaid
@@ -90,8 +136,11 @@ flowchart TB
     term[term.rs<br/>portable-pty + vt100 + tui-term]
 
     subgraph tabs[src/tabs/]
-        files[files.rs<br/>file explorer + LSP editor]
+        files[files.rs<br/>file explorer + inline editor]
         http[http.rs<br/>HTTP client]
+        editor[editor.rs<br/>multi-buffer modal editor + LSP]
+        git[git.rs<br/>repo browser + gh PRs]
+        db[db.rs<br/>sled browser + vector search]
     end
 
     subgraph chat[src/chat.rs]
@@ -116,14 +165,22 @@ flowchart TB
     app --> tabs
     app --> chat
     app --> term
+    app --> index
     chat --> agents
     chat --> rules
     chat --> store
     chat --> runtime
+    chat --> index
+    db --> index
     tabs --> store
     tabs --> runtime
     agents --> runtime
 ```
+
+`Arc<Index>` is constructed once in `app.rs` and shared between the
+chat pane (writes via `!index`, reads for `!search` / `!agent`) and
+the DB tab (read-only browser + vector search) — keeps the HNSW cache
+in one place.
 
 ## Data flow: a key press
 
@@ -162,14 +219,19 @@ All trees live in a single sled DB at `~/.kludge/db/` (override with
 | Subsystem     | Tree namespace            | Notes                                              |
 | ------------- | ------------------------- | -------------------------------------------------- |
 | Files tab     | (none today)              | May add `files/bookmarks` later                    |
-| HTTP client   | `http/collections`        | One blob per Bruno-style collection (vars + requests) |
+| HTTP client   | `http/collections`        | One blob per collection (vars + requests)          |
 |               | `http/envs`               | Named variable sets + per-env cookie jar           |
 |               | `http/history`            | Per-send log keyed by epoch micros (cap 1024)      |
 |               | `http/meta`               | `active_env` pointer                               |
+| Editor tab    | `editor/workspaces`       | Named buffer + split + explorer snapshots          |
 | Chat          | `chat/transcripts`        | `!save <name>` snapshots                           |
 | Coder index   | `coder/index/chunks`      | One JSON blob per chunk (path + content + embedding) |
-|               | `coder/index/meta`        | Per-file mtime + chunk-id list (incremental re-embed) |
+|               | `coder/index/meta`        | Per-file mtime + chunk-id list (incremental re-embed) and the `dir_map` snapshot captured during `!index` |
 |               | `coder/index/hnsw`        | Single bincoded `instant-distance` HnswMap blob   |
+
+The DB tab (tab 5) discovers all of the above via `db.tree_names()`
+and renders them with a generic JSON / hex-preview decoder, so anything
+new persistence-wise shows up automatically without code changes there.
 
 See `.claude/agents/sled-db-expert.md` for schema rules.
 

@@ -252,10 +252,25 @@ streams. Transcripts are stored as JSON in sled.
 | `!load <name>`        | Append a saved transcript                             |
 | `!transcripts`        | List saved transcripts                                |
 | `!clear`              | Clear the transcript view (sessions stay live)        |
-| `!index [path] [--reset]` | Walk + embed the repo. See [indexing.md](indexing.md). |
+| `!index [path] [--reset]` | Walk + embed the repo, capture a directory map. See [indexing.md](indexing.md). |
 | `!search <query>`     | Cosine top-k snippets over the indexed repo           |
+| `!tree`                | Show the directory map captured by the last `!index`. Capped by `[coder.index] max_dir_map_chat_lines` (default 1000; 0 = unlimited). |
 | `!rules` / `!rules reload` | List or reload merged rules. See [rules.md](rules.md). |
 | `!lint <path>`        | Run native lints over one file in the worktree        |
 | `!agent [--dry] <utt>`| `--dry` prints a snapshot · without it, runs the full coder loop: planner decomposes, you `y/n/q` the plan card, per-step the coder role generates a diff via `!apply`, then the configured test command runs (with retry-on-fail) and the reviewer leaves advisory notes. |
 | `!skip <n> [n...]`    | While a plan is awaiting confirm, mark steps as skipped. They render `[skipped]` and the loop walks past them. |
 | `!unskip <n> [n... \| all]` | Reverse `!skip`. `all` clears every skip.        |
+
+## Browsing what got persisted (DB tab)
+
+The chat pane writes a few things to the embedded sled DB: saved
+transcripts (`!save`), the coder index (`!index` chunks + meta + HNSW
+blob + directory map), and any session state. To look at what's
+actually there without having to know the schema, hit **tab 5 (DB)** —
+it's a read-only sled browser that discovers trees automatically and
+decodes JSON-shaped values pretty-printed.
+
+The same tab also exposes vector search inline (`v` to prompt, `M` to
+double top-K, `Enter` on a hit to jump to that file in the Editor
+tab). It's the visual sibling of `!search`: same backing index,
+different surface.

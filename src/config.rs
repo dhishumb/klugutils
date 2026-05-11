@@ -86,6 +86,16 @@ pub struct CoderIndexConfig {
     pub exclude: Vec<String>,
     pub respect_gitignore: bool,
     pub max_file_bytes: u64,
+    /// Cap on the number of directory-tree lines included in the
+    /// planner's prompt. `0` means "no cap" — send the whole tree, no
+    /// matter how large the repo is. Mostly relevant when you have a
+    /// model with a tight context window; large frontier models can
+    /// take the full tree fine.
+    pub max_dir_map_lines: usize,
+    /// Cap on the number of directory-tree lines printed in response
+    /// to `!tree` in chat. `0` means no cap. Independent from the
+    /// planner cap above.
+    pub max_dir_map_chat_lines: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,6 +161,14 @@ pub struct AgentConfig {
     /// Optional system prompt prepended to every user turn before send.
     #[serde(default)]
     pub system_prompt: Option<String>,
+    /// HTTP endpoint for `kind = "ollama"`. Ignored otherwise. Defaults
+    /// to `http://localhost:11434` when missing.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Model tag for `kind = "ollama"` (e.g. `llama3.1:8b`). Ignored
+    /// otherwise. Required when `kind = "ollama"`.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl Default for ChatConfig {
@@ -170,7 +188,7 @@ impl Default for RouterConfig {
     fn default() -> Self {
         Self {
             mode: "rules".into(),
-            fallback: "echo".into(),
+            fallback: "ollama".into(),
             embeddings: EmbeddingsConfig::default(),
         }
     }
@@ -200,6 +218,8 @@ impl Default for AgentConfig {
             description: String::new(),
             timeout_ms: 0,
             system_prompt: None,
+            endpoint: None,
+            model: None,
         }
     }
 }
@@ -254,6 +274,12 @@ impl Default for CoderIndexConfig {
             ],
             respect_gitignore: true,
             max_file_bytes: 1_000_000,
+            // 0 = no cap. Default to "send everything" so big repos
+            // don't get a silently-truncated tree in the planner prompt.
+            max_dir_map_lines: 0,
+            // For !tree we still want a sensible default cap so we
+            // don't carpet-bomb the transcript on a 50k-file repo.
+            max_dir_map_chat_lines: 1000,
         }
     }
 }
@@ -294,7 +320,7 @@ broadcast_threshold = 0.5
 
 [router]
 mode     = "rules"            # "rules" | "embeddings"  (llm: tbd)
-fallback = "echo"
+fallback = "ollama"           # local 8B catches anything the rules miss
 
 # Used only when router.mode = "embeddings". Calls a local Ollama instance
 # to embed the prompt + each agent's description; picks top_k by cosine
@@ -305,21 +331,50 @@ model      = "nomic-embed-text"
 timeout_ms = 1500
 top_k      = 1
 
-# In-process echo agent — handy for testing the chat plumbing without a
-# real backend. Always present; remove only if you really mean it.
+# Local Ollama 8B — general-purpose chat + answers kludge usage questions.
+# `roles = [..., "help", ...]` opts this agent into the auto-generated
+# kludge-help system prompt (current keymap + tab descriptions are
+# stitched in at startup). The `"commit"` role makes this the default
+# drafter for the Git tab's `c` (commit message) flow — move that role
+# to another agent in `[[agents]]` if you'd rather claude / aider write
+# commits.
+[[agents]]
+name        = "ollama"
+kind        = "ollama"
+endpoint    = "http://localhost:11434"
+model       = "llama3.1:8b"
+roles       = ["chat", "help", "explain", "commit", "fallback"]
+weight      = 1.0
+description = "Local Ollama 8B model — general questions, kludge usage help, quick explanations."
+
+# Anthropic Claude over the ACP shim. Heavyweight; preferred for
+# planning, design review, and long-context analysis.
+[[agents]]
+name        = "claude"
+kind        = "acp"
+command     = ["claude-code-acp"]
+roles       = ["plan", "review", "explain", "long-context", "edit"]
+weight      = 1.0
+description = "Anthropic Claude Code via ACP — planning, code review, long-context reasoning."
+
+# GitHub Copilot over the ACP shim. Best for short snippets and
+# completion-style edits.
+[[agents]]
+name        = "copilot"
+kind        = "acp"
+command     = ["gh-copilot-acp"]
+roles       = ["snippet", "completion", "edit"]
+weight      = 0.8
+description = "GitHub Copilot via ACP — snippets, completions, fast edits."
+
+# In-process echo agent — kept for debug; never routed to by default.
 [[agents]]
 name    = "echo"
 kind    = "echo"
-roles   = ["debug", "fallback"]
+roles   = ["debug"]
 weight  = 0.1
 
-# Uncomment and adjust to taste once each agent's ACP binary is on $PATH.
-#
-# [[agents]]
-# name    = "claude"
-# kind    = "acp"
-# command = ["claude-code-acp"]
-# roles   = ["plan", "review", "long-context"]
+# Uncomment as you install more ACP-backed agents.
 #
 # [[agents]]
 # name    = "aider"
@@ -332,24 +387,38 @@ weight  = 0.1
 # kind    = "acp"
 # command = ["opencode", "serve", "--acp"]
 # roles   = ["edit", "node", "ts"]
-#
-# [[agents]]
-# name    = "copilot"
-# kind    = "acp"
-# command = ["gh-copilot-acp"]
-# roles   = ["snippet", "completion"]
-#
-# [[agents]]
-# name    = "ollama-local"
-# kind    = "acp"
-# command = ["ollama-acp", "--model", "qwen2.5-coder:14b"]
-# roles   = ["fast", "offline", "snippet"]
 
-# [routes]
-# "tab:files,ext:rs" = ["aider", "claude"]
-# "tab:http"         = ["claude"]
-# "contains:explain" = ["claude"]
-# "contains:fix"     = ["aider", "ollama-local"]
+# Routing rules — first match wins. The router silently drops agents you
+# haven't configured yet, so a rule like ["aider", "claude", "ollama"]
+# falls through to ollama until you add aider. Order is alphabetical
+# (BTreeMap), so prefix keys with `00-`/`10-`/etc. if you want a stricter
+# evaluation order; the names below sort sensibly as-is.
+[routes]
+# Code edit / refactor / fix → aider (when configured) → claude → ollama.
+"contains:fix"      = ["aider", "claude", "ollama"]
+"contains:refactor" = ["aider", "claude", "ollama"]
+"contains:patch"    = ["aider", "claude", "ollama"]
+"contains:bug"      = ["aider", "claude", "ollama"]
+# Explanation / planning / review → claude → ollama.
+"contains:explain"  = ["claude", "ollama"]
+"contains:why"      = ["claude", "ollama"]
+"contains:review"   = ["claude", "ollama"]
+"contains:plan"     = ["claude", "ollama"]
+"contains:design"   = ["claude", "ollama"]
+# Snippet / completion → copilot → ollama.
+"contains:complete" = ["copilot", "ollama"]
+"contains:snippet"  = ["copilot", "ollama"]
+"contains:autocomplete" = ["copilot", "ollama"]
+# kludge usage questions → ollama (it has the keymap as system prompt).
+"contains:how do"   = ["ollama"]
+"contains:how to"   = ["ollama"]
+"contains:help"     = ["ollama"]
+"contains:keybind"  = ["ollama"]
+"contains:shortcut" = ["ollama"]
+"contains:kludge"   = ["ollama"]
+# Tab-scoped fallbacks: editor + Rust files lean on the coding stack.
+"tab:editor"        = ["claude", "aider", "ollama"]
+"tab:files,ext:rs"  = ["claude", "aider", "ollama"]
 
 # Coder layer — `!agent` decompose → generate → apply → test → review.
 # See docs/guides/coder.md for the full walkthrough.
@@ -386,12 +455,12 @@ max_steps_total      = 12
 max_retries_per_step = 3
 fail_open            = true
 
-# Git tab — lazygit-style read-only browser (v0). Each entry is a directory
-# whose immediate children are scanned for `.git`. Tilde expands to $HOME.
-# An empty list (or no matches) makes the tab render a "configure repos"
-# error instead of a blank UI.
+# Git tab — lazygit-style browser. Each entry is either a repo itself
+# (if it has a `.git`) or a container whose subtree is walked up to 4
+# levels for `.git` directories. Tilde expands to $HOME. node_modules /
+# target / build / hidden dirs are skipped during the scan.
 [git]
-# repos = ["~/source", "~/work"]
+# repos = ["~/source", "~/work", "~/projects/specific-repo"]
 repos = []
 
 # Editor tab — vim-modal multi-buffer editor with recursive splits.
@@ -453,6 +522,17 @@ impl Config {
 
     pub fn agent(&self, name: &str) -> Option<&AgentConfig> {
         self.agents.iter().find(|a| a.name == name)
+    }
+
+    /// First agent (in config order) whose `roles` list contains `role`.
+    /// Used by features that delegate to a role-tagged agent — e.g. the
+    /// Git tab asks for the agent with role `"commit"` to draft commit
+    /// messages, falling back to whichever the user assigned the role
+    /// to (defaults to ollama).
+    pub fn agent_with_role(&self, role: &str) -> Option<&AgentConfig> {
+        self.agents
+            .iter()
+            .find(|a| a.roles.iter().any(|r| r == role))
     }
 
     /// Return the name of the agent the chat should default to when no

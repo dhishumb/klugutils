@@ -1,0 +1,33 @@
+# ACP agent template
+#
+# kludge spawns the binary in `command` and speaks JSON-RPC 2.0 over
+# stdio (the Agent Client Protocol). Any agent that exposes an ACP
+# stdio shim drops in here — fill in `name`, `command`, and the
+# description. Common shims live on $PATH after their respective install
+# (e.g. via `npm i -g <pkg>` or `pipx install <pkg>`).
+
+[[agents]]
+name        = "primary"            # change this — used by `!route <name>`
+kind        = "acp"
+command     = ["acp-agent-binary"] # the binary name on $PATH
+roles       = ["plan", "code", "review"]
+weight      = 1.0
+description = "general-purpose long-context coding agent"
+timeout_ms  = 60000                # 0 disables
+
+# Optional system prompt prepended to every turn. Useful for nudging
+# the agent into the kludge plan-card format:
+#
+# system_prompt = """
+# When you return a plan, wrap it in <plan>{...}</plan> at the very
+# end of the response. Keys: summary, confidence, steps[], touches[].
+# Each step has: kind ("edit"|"run"|"test"|"read"|"question"|"other"),
+# target (path), description, content (full new file body for edits),
+# command (for run/test).
+# """
+
+# Optional env vars passed through to the child process. Use ${VAR} to
+# pull from the parent shell (kludge expands these at spawn time).
+# [agents.env]
+# OPENAI_API_KEY    = "${OPENAI_API_KEY}"
+# ANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY}"

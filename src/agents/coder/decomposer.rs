@@ -72,6 +72,9 @@ pub struct PromptInputs<'a> {
     pub coder: &'a str,
     pub reviewer: &'a str,
     pub hits: &'a [Hit],
+    /// Optional directory tree (from Index::directory_map_text). Empty
+    /// string when no `!index` has been run yet.
+    pub dir_map: &'a str,
     pub max_steps: usize,
     pub max_lines_per_hit: usize,
 }
@@ -113,6 +116,15 @@ pub fn build_prompt(input: &PromptInputs<'_>) -> String {
     out.push_str(&format!("- coder role:   {}\n", input.coder));
     out.push_str(&format!("- reviewer role: {}\n", input.reviewer));
     out.push('\n');
+
+    if !input.dir_map.trim().is_empty() {
+        out.push_str("[repo layout — captured by !index]\n");
+        out.push_str(input.dir_map);
+        if !input.dir_map.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+    }
 
     if !input.hits.is_empty() {
         out.push_str(&format!(

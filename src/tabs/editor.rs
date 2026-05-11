@@ -15,6 +15,7 @@
 
 use std::{
     collections::HashMap,
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -25,13 +26,15 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     config::Config,
     editor::{Buffer, EditOutcome, StatusKind},
     lsp::LspManager,
+    store::Store,
 };
 
 use super::{Attachment, ChatContext, HelpSection, Tab, TabAction};
@@ -48,6 +51,22 @@ pub struct EditorTab {
     pending_action: Option<TabAction>,
     lsp: Arc<LspManager>,
     status: Option<(String, StatusKind)>,
+    /// Tab-level ex-command line. Used when there's no buffer to host the
+    /// `:` prompt itself (empty state) so the user can `:e <path>` to open
+    /// the first file.
+    command: Option<String>,
+    /// Optional file-explorer sidebar on the left (Phase C).
+    explorer: Option<Explorer>,
+    /// True when the explorer has input focus instead of the active pane.
+    explorer_focused: bool,
+    /// Persistence handle for `:wsave` / `:wload` (Phase D).
+    store: Option<Arc<Store>>,
+    /// Name of the most-recently saved/loaded workspace; used by the
+    /// `<leader> w n/p` cycle to remember position in the sorted list.
+    current_workspace: Option<String>,
+    /// Two-stage chord state: true after `<leader> w`, awaiting `n` or `p`
+    /// (or Esc / any other key cancels).
+    leader_w_pending: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,7 +117,7 @@ enum Side {
 }
 
 impl EditorTab {
-    pub fn new(lsp: Arc<LspManager>, config: Arc<Config>) -> Self {
+    pub fn new(lsp: Arc<LspManager>, config: Arc<Config>, store: Arc<Store>) -> Self {
         Self {
             buffers: Vec::new(),
             layout: None,
@@ -111,6 +130,12 @@ impl EditorTab {
             pending_action: None,
             lsp,
             status: None,
+            command: None,
+            explorer: None,
+            explorer_focused: false,
+            store: Some(store),
+            current_workspace: None,
+            leader_w_pending: false,
         }
     }
 
@@ -141,10 +166,34 @@ impl EditorTab {
         self.status = Some((msg, kind));
     }
 
-    fn focus_leaf(&mut self, id: u32) {
-        if let Some(layout) = self.layout.as_ref() {
-            if find_leaf(layout, id).is_some() {
-                self.active_leaf = id;
+    /// Append an empty unnamed scratch buffer and focus it. The label is
+    /// `[scratch]`, `[scratch 2]`, … so multiple scratches stay unique.
+    fn open_scratch(&mut self) {
+        let n = self
+            .buffers
+            .iter()
+            .filter(|b| {
+                let s = b.path.to_string_lossy();
+                s.starts_with("[scratch")
+            })
+            .count();
+        let label = if n == 0 {
+            "[scratch]".to_string()
+        } else {
+            format!("[scratch {}]", n + 1)
+        };
+        self.buffers.push(Buffer::scratch(label));
+        let buf_idx = self.buffers.len() - 1;
+        match self.layout.take() {
+            None => {
+                let id = self.alloc_leaf_id();
+                self.set_layout(SplitTree::Leaf(Leaf { id, buf: buf_idx }));
+            }
+            Some(mut tree) => {
+                if let Some(leaf) = find_leaf_mut(&mut tree, self.active_leaf) {
+                    leaf.buf = buf_idx;
+                }
+                self.layout = Some(tree);
             }
         }
     }
@@ -185,6 +234,25 @@ impl EditorTab {
         }
     }
 
+    /// Drain LSP go-to-definition jumps from any open buffer (not just
+    /// the active one — a stale response from a backgrounded pane is
+    /// still meaningful). For each: open or focus the target file,
+    /// then seek the cursor on the now-active buffer.
+    fn consume_pending_jumps(&mut self) {
+        let mut jumps: Vec<crate::editor::PendingJump> = Vec::new();
+        for buf in self.buffers.iter_mut() {
+            if let Some(j) = buf.take_pending_jump() {
+                jumps.push(j);
+            }
+        }
+        for j in jumps {
+            self.open_or_focus(j.path);
+            if let Some(buf) = self.active_buffer_mut() {
+                buf.editor.cursor = edtui::Index2::new(j.line as usize, j.col as usize);
+            }
+        }
+    }
+
     /// Split the active leaf in `dir`. If `path` is given, the new pane
     /// opens that path; otherwise it duplicates the active buffer.
     fn split_active(&mut self, dir: SplitDir, path: Option<PathBuf>) {
@@ -221,16 +289,13 @@ impl EditorTab {
         self.active_leaf = new_id;
     }
 
-    /// Close the active pane. Drops the buffer if no other leaf still
-    /// references it. If the last pane closes, the layout becomes empty.
+    /// Close the active pane (the split window), regardless of buffer
+    /// state. The buffer it was showing stays in the global buffer list —
+    /// it's "hidden" until brought back via `:b N` or `:bn`/`:bp`. Use
+    /// `:q` (or `:bd`) instead to drop the buffer.
     fn close_active_pane(&mut self) {
         let Some(mut tree) = self.layout.take() else { return };
-        let active = self.active_leaf;
-
-        // Closed buffer index, for later GC.
-        let closed_buf = find_leaf(&tree, active).map(|l| l.buf);
-
-        match remove_leaf(&mut tree, active) {
+        match remove_leaf(&mut tree, self.active_leaf) {
             RemoveResult::Replaced(new_active) => {
                 self.layout = Some(tree);
                 self.active_leaf = new_active;
@@ -243,29 +308,55 @@ impl EditorTab {
                 self.layout = Some(tree);
             }
         }
-        if let Some(buf_idx) = closed_buf {
-            self.gc_buffer(buf_idx);
-        }
     }
 
-    /// Drop a buffer if no leaf in the current layout still points at it.
-    /// Adjusts every leaf's buf index to account for the shifted vector.
-    fn gc_buffer(&mut self, buf_idx: usize) {
-        let still_used = self
-            .layout
-            .as_ref()
-            .map(|t| iter_leaves(t).any(|l| l.buf == buf_idx))
-            .unwrap_or(false);
-        if still_used {
+    /// Close the active buffer (the focused tab) — VS Code-style. The pane
+    /// survives if other buffers remain; it switches to the next buffer in
+    /// the global list. If this was the last buffer, all panes close and
+    /// the editor goes back to the empty state. Refuses on dirty buffer
+    /// unless `force`.
+    fn close_active_buffer(&mut self, force: bool) {
+        let Some(removing) = self.active_buf_idx() else {
+            self.set_status("no active buffer".into(), StatusKind::Error);
+            return;
+        };
+        if !force && self.buffers[removing].dirty {
+            self.set_status(
+                format!(
+                    "buffer {} (`{}`) has unsaved changes — `:q!` / `:bd!` to discard, `:close` to keep buffer",
+                    removing,
+                    self.buffers[removing].path.display()
+                ),
+                StatusKind::Error,
+            );
             return;
         }
-        if buf_idx >= self.buffers.len() {
+        // Pick a fallback buffer (in OLD index space) for panes that were
+        // showing the closed buffer. Prefer next, fall back to prev. None
+        // means we're closing the last buffer.
+        let fallback_old: Option<usize> = if self.buffers.len() <= 1 {
+            None
+        } else if removing < self.buffers.len() - 1 {
+            Some(removing + 1)
+        } else {
+            Some(removing - 1)
+        };
+
+        self.buffers.remove(removing);
+
+        let Some(fallback) = fallback_old else {
+            // No buffers left — clear the layout entirely.
+            self.layout = None;
+            self.active_leaf = 0;
             return;
-        }
-        self.buffers.remove(buf_idx);
+        };
+        // Translate fallback to the post-removal index space.
+        let fallback_new = if fallback > removing { fallback - 1 } else { fallback };
         if let Some(t) = self.layout.as_mut() {
             for_each_leaf_mut(t, &mut |l| {
-                if l.buf > buf_idx {
+                if l.buf == removing {
+                    l.buf = fallback_new;
+                } else if l.buf > removing {
                     l.buf -= 1;
                 }
             });
@@ -296,6 +387,86 @@ impl EditorTab {
         {
             leaf.buf = idx;
         }
+    }
+
+    /// Close a contiguous range of buffers relative to the active one.
+    /// `force` discards dirty buffers; without it, any dirty buffer in the
+    /// range aborts the operation. After removal, panes that pointed to a
+    /// closed buffer are repointed to the (now post-shift) active buffer.
+    fn close_buffer_range(&mut self, range: BufferRange, force: bool) {
+        let Some(active) = self.active_buf_idx() else {
+            self.set_status("no active buffer".into(), StatusKind::Error);
+            return;
+        };
+        let mut keep: Vec<bool> = vec![true; self.buffers.len()];
+        match range {
+            BufferRange::Left => {
+                for i in 0..active {
+                    keep[i] = false;
+                }
+            }
+            BufferRange::Right => {
+                for i in (active + 1)..self.buffers.len() {
+                    keep[i] = false;
+                }
+            }
+            BufferRange::OthersOnly => {
+                for i in 0..self.buffers.len() {
+                    if i != active {
+                        keep[i] = false;
+                    }
+                }
+            }
+        }
+        if !force {
+            for (i, k) in keep.iter().enumerate() {
+                if !k && self.buffers[i].dirty {
+                    self.set_status(
+                        format!(
+                            "buffer {i} (`{}`) is dirty — append `!` to discard",
+                            self.buffers[i].path.display()
+                        ),
+                        StatusKind::Error,
+                    );
+                    return;
+                }
+            }
+        }
+        // Build remap: old_index → new_index.
+        let mut new_idx = vec![0usize; self.buffers.len()];
+        let mut next = 0;
+        for (i, k) in keep.iter().enumerate() {
+            if *k {
+                new_idx[i] = next;
+                next += 1;
+            }
+        }
+        let active_new = new_idx[active];
+
+        // Drop the buffers we don't keep.
+        let bufs = std::mem::take(&mut self.buffers);
+        self.buffers = bufs
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| keep[*i])
+            .map(|(_, b)| b)
+            .collect();
+
+        // Re-point every leaf. Closed-buffer leaves adopt the active buffer.
+        if let Some(t) = self.layout.as_mut() {
+            for_each_leaf_mut(t, &mut |l| {
+                if keep.get(l.buf).copied().unwrap_or(false) {
+                    l.buf = new_idx[l.buf];
+                } else {
+                    l.buf = active_new;
+                }
+            });
+        }
+        let removed = keep.iter().filter(|k| !**k).count();
+        self.set_status(
+            format!("closed {removed} buffer(s)"),
+            StatusKind::Info,
+        );
     }
 
     /// `:only` — keep only the active pane.
@@ -333,15 +504,26 @@ impl EditorTab {
     }
 
     fn cycle_pane(&mut self, delta: i32) {
-        let Some(layout) = self.layout.as_ref() else { return };
+        let Some(layout) = self.layout.as_ref() else {
+            self.set_status("no panes open".into(), StatusKind::Info);
+            return;
+        };
         let leaves: Vec<u32> = iter_leaves(layout).map(|l| l.id).collect();
-        if leaves.is_empty() {
+        if leaves.len() <= 1 {
+            self.set_status(
+                "only one pane — `:vsp` / `:sp` to add another, then <leader> Tab cycles".into(),
+                StatusKind::Info,
+            );
             return;
         }
         let pos = leaves.iter().position(|id| *id == self.active_leaf).unwrap_or(0);
         let len = leaves.len() as i32;
         let new = (pos as i32 + delta).rem_euclid(len) as usize;
         self.active_leaf = leaves[new];
+        self.set_status(
+            format!("pane {}/{}", new + 1, leaves.len()),
+            StatusKind::Info,
+        );
     }
 
     /// Move focus geometrically. `dir` is one of Left / Right / Up / Down.
@@ -446,11 +628,16 @@ impl EditorTab {
         if cmd.is_empty() {
             return;
         }
+        // :enew — empty unnamed scratch buffer.
+        if cmd == ":enew" || cmd == ":new" {
+            self.open_scratch();
+            return;
+        }
         // :e <path>, :edit <path>
         if let Some(rest) = strip_prefix_word(cmd, ":e").or_else(|| strip_prefix_word(cmd, ":edit")) {
             let p = rest.trim();
             if p.is_empty() {
-                self.set_status(":e needs a path".into(), StatusKind::Error);
+                self.set_status(":e needs a path (or :enew for an empty buffer)".into(), StatusKind::Error);
             } else {
                 self.open_or_focus(PathBuf::from(p));
             }
@@ -481,8 +668,43 @@ impl EditorTab {
             }
             return;
         }
-        if cmd == ":bd" || cmd == ":bdelete" || cmd == ":close" {
+        // :bd / :bdelete close the active BUFFER (a buffer-tab), like :q.
+        // Pane stays open showing the next buffer. Only :close removes the
+        // pane itself (the buffer survives in the list as "hidden").
+        if cmd == ":bd" || cmd == ":bdelete" {
+            self.close_active_buffer(false);
+            return;
+        }
+        if cmd == ":bd!" || cmd == ":bdelete!" {
+            self.close_active_buffer(true);
+            return;
+        }
+        if cmd == ":close" || cmd == ":close!" {
             self.close_active_pane();
+            return;
+        }
+        if cmd == ":bdl" || cmd == ":bdleft" {
+            self.close_buffer_range(BufferRange::Left, false);
+            return;
+        }
+        if cmd == ":bdl!" || cmd == ":bdleft!" {
+            self.close_buffer_range(BufferRange::Left, true);
+            return;
+        }
+        if cmd == ":bdr" || cmd == ":bdright" {
+            self.close_buffer_range(BufferRange::Right, false);
+            return;
+        }
+        if cmd == ":bdr!" || cmd == ":bdright!" {
+            self.close_buffer_range(BufferRange::Right, true);
+            return;
+        }
+        if cmd == ":bdo" || cmd == ":bdonly" {
+            self.close_buffer_range(BufferRange::OthersOnly, false);
+            return;
+        }
+        if cmd == ":bdo!" || cmd == ":bdonly!" {
+            self.close_buffer_range(BufferRange::OthersOnly, true);
             return;
         }
         if cmd == ":only" || cmd == ":on" {
@@ -499,6 +721,13 @@ impl EditorTab {
             self.split_active(SplitDir::Horizontal, (!p.is_empty()).then(|| PathBuf::from(p)));
             return;
         }
+        // `:help` / `:h` opens the global `?` overlay. Inside the editor
+        // we capture all keypresses so the global `?` shortcut can't fire;
+        // this is the way to surface the help reference.
+        if cmd == ":help" || cmd == ":h" {
+            self.pending_action = Some(TabAction::OpenHelp);
+            return;
+        }
         if let Some(rest) = strip_prefix_word(cmd, ":set") {
             let arg = rest.trim();
             match arg {
@@ -509,7 +738,259 @@ impl EditorTab {
             }
             return;
         }
+        // Phase C — explorer
+        if cmd == ":Lex" || cmd == ":Lexplore" || cmd == ":Tex" {
+            self.toggle_explorer();
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":Lex").or_else(|| strip_prefix_word(cmd, ":Lexplore")) {
+            // `:Lex <path>` roots the tree at <path> and opens it.
+            let p = rest.trim();
+            if !p.is_empty() {
+                let root = PathBuf::from(p);
+                if root.is_dir() {
+                    self.explorer = Some(Explorer::new(root));
+                    self.explorer_focused = true;
+                } else {
+                    self.set_status(format!(":Lex — not a directory: {p}"), StatusKind::Error);
+                }
+            } else {
+                self.toggle_explorer();
+            }
+            return;
+        }
+        // Phase D — workspaces
+        if let Some(rest) = strip_prefix_word(cmd, ":wsave") {
+            self.workspace_save(rest.trim());
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":wload") {
+            self.workspace_load(rest.trim());
+            return;
+        }
+        if cmd == ":wlist" || cmd == ":ws" {
+            self.workspace_list();
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":wdel") {
+            self.workspace_delete(rest.trim());
+            return;
+        }
         self.set_status(format!("not an editor command: {cmd}"), StatusKind::Error);
+    }
+
+    // ---- Phase D: workspace save / load / list / delete ----
+
+    fn ws_tree(&self) -> Option<sled::Tree> {
+        self.store.as_ref().and_then(|s| s.tree(WORKSPACES_TREE).ok())
+    }
+
+    fn workspace_save(&mut self, name: &str) {
+        if name.is_empty() {
+            self.set_status(":wsave needs a name".into(), StatusKind::Error);
+            return;
+        }
+        let Some(tree) = self.ws_tree() else {
+            self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
+            return;
+        };
+        let buffers: Vec<String> = self
+            .buffers
+            .iter()
+            .filter(|b| {
+                let s = b.path.to_string_lossy();
+                !(s.starts_with('[') && s.ends_with(']'))
+            })
+            .map(|b| b.path.display().to_string())
+            .collect();
+        let layout = self.layout.as_ref().map(SerializedTree::from_runtime);
+        let line_numbers = match self.line_numbers {
+            LineNumberMode::Absolute => "absolute",
+            LineNumberMode::Relative => "relative",
+            LineNumberMode::Off => "off",
+        };
+        let data = WorkspaceData {
+            name: name.to_string(),
+            buffers,
+            layout,
+            line_numbers: line_numbers.to_string(),
+            explorer_root: self
+                .explorer
+                .as_ref()
+                .map(|e| e.root.display().to_string()),
+            explorer_open: self.explorer.is_some(),
+            explorer_width: self
+                .explorer
+                .as_ref()
+                .map(|e| e.width)
+                .unwrap_or(EXPLORER_DEFAULT_WIDTH),
+        };
+        match serde_json::to_vec(&data) {
+            Ok(bytes) => {
+                if tree.insert(name.as_bytes(), bytes).is_ok() {
+                    let _ = tree.flush();
+                    self.current_workspace = Some(name.to_string());
+                    self.set_status(
+                        format!("saved workspace `{name}` ({} buffers)", data.buffers.len()),
+                        StatusKind::Info,
+                    );
+                } else {
+                    self.set_status("workspace save failed".into(), StatusKind::Error);
+                }
+            }
+            Err(e) => self.set_status(format!("serialize: {e}"), StatusKind::Error),
+        }
+    }
+
+    /// Cycle through saved workspaces in sorted order. Bound to
+    /// `<leader> w n` (delta = +1) and `<leader> w p` (delta = -1).
+    fn cycle_workspace(&mut self, delta: i32) {
+        let Some(tree) = self.ws_tree() else {
+            self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
+            return;
+        };
+        let mut names: Vec<String> = tree
+            .iter()
+            .keys()
+            .filter_map(|k| k.ok())
+            .map(|k| String::from_utf8_lossy(&k).into_owned())
+            .collect();
+        names.sort();
+        if names.is_empty() {
+            self.set_status("no workspaces saved".into(), StatusKind::Info);
+            return;
+        }
+        let pos = self
+            .current_workspace
+            .as_ref()
+            .and_then(|n| names.iter().position(|x| x == n))
+            .unwrap_or(0);
+        let len = names.len() as i32;
+        let new_pos = (pos as i32 + delta).rem_euclid(len) as usize;
+        let target = names[new_pos].clone();
+        // Refuse if any current buffer is dirty — same guard as :wload.
+        if self.buffers.iter().any(|b| b.dirty) {
+            self.set_status(
+                "buffers are dirty — :w or :bd! before cycling workspaces".into(),
+                StatusKind::Error,
+            );
+            return;
+        }
+        self.workspace_load(&target);
+    }
+
+    fn workspace_load(&mut self, name: &str) {
+        if name.is_empty() {
+            self.set_status(":wload needs a name".into(), StatusKind::Error);
+            return;
+        }
+        let Some(tree) = self.ws_tree() else {
+            self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
+            return;
+        };
+        let bytes = match tree.get(name.as_bytes()) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                self.set_status(format!("no workspace `{name}`"), StatusKind::Error);
+                return;
+            }
+            Err(e) => {
+                self.set_status(format!("workspace read: {e}"), StatusKind::Error);
+                return;
+            }
+        };
+        let data: WorkspaceData = match serde_json::from_slice(&bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_status(format!("workspace decode: {e}"), StatusKind::Error);
+                return;
+            }
+        };
+        // Refuse if any current buffer is dirty.
+        if self.buffers.iter().any(|b| b.dirty) {
+            self.set_status(
+                "current buffers are dirty — save or :bd! before :wload".into(),
+                StatusKind::Error,
+            );
+            return;
+        }
+        // Wipe current state and rebuild.
+        self.buffers.clear();
+        self.layout = None;
+        self.active_leaf = 0;
+        for path in &data.buffers {
+            let _ = self.open_buffer(PathBuf::from(path));
+        }
+        self.line_numbers = LineNumberMode::from_config(&data.line_numbers);
+        if let Some(serialized) = data.layout {
+            let mut next = self.next_leaf_id;
+            let mut alloc = || {
+                let id = next;
+                next += 1;
+                id
+            };
+            let tree = serialized.to_runtime(&mut alloc);
+            self.next_leaf_id = next;
+            let active = first_leaf_id(&tree).unwrap_or(0);
+            self.layout = Some(tree);
+            self.active_leaf = active;
+        }
+        if data.explorer_open {
+            let root = data
+                .explorer_root
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let mut ex = Explorer::new(root);
+            ex.width = data.explorer_width.clamp(EXPLORER_MIN_WIDTH, EXPLORER_MAX_WIDTH);
+            self.explorer = Some(ex);
+        } else {
+            self.explorer = None;
+        }
+        self.current_workspace = Some(name.to_string());
+        self.set_status(format!("loaded workspace `{name}`"), StatusKind::Info);
+    }
+
+    fn workspace_list(&mut self) {
+        let Some(tree) = self.ws_tree() else {
+            self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
+            return;
+        };
+        let names: Vec<String> = tree
+            .iter()
+            .keys()
+            .filter_map(|k| k.ok())
+            .map(|k| String::from_utf8_lossy(&k).into_owned())
+            .collect();
+        if names.is_empty() {
+            self.set_status("no workspaces saved yet".into(), StatusKind::Info);
+        } else {
+            self.set_status(
+                format!("workspaces: {}", names.join(", ")),
+                StatusKind::Info,
+            );
+        }
+    }
+
+    fn workspace_delete(&mut self, name: &str) {
+        if name.is_empty() {
+            self.set_status(":wdel needs a name".into(), StatusKind::Error);
+            return;
+        }
+        let Some(tree) = self.ws_tree() else {
+            self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
+            return;
+        };
+        match tree.remove(name.as_bytes()) {
+            Ok(Some(_)) => {
+                let _ = tree.flush();
+                if self.current_workspace.as_deref() == Some(name) {
+                    self.current_workspace = None;
+                }
+                self.set_status(format!("deleted workspace `{name}`"), StatusKind::Info);
+            }
+            Ok(None) => self.set_status(format!("no workspace `{name}`"), StatusKind::Error),
+            Err(e) => self.set_status(format!("delete failed: {e}"), StatusKind::Error),
+        }
     }
 }
 
@@ -521,31 +1002,128 @@ enum GeomDir {
     Down,
 }
 
+#[derive(Clone, Copy)]
+enum BufferRange {
+    Left,
+    Right,
+    OthersOnly,
+}
+
 impl Tab for EditorTab {
     fn name(&self) -> &str {
         "Editor"
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
+        // Drain any pending LSP go-to-definition jumps from the active
+        // buffer before laying out. open_or_focus may add a new buffer
+        // / split, which we want reflected in this same frame.
+        self.consume_pending_jumps();
+
+        // Compute the body area, optionally splitting off the explorer.
+        let (explorer_area, body_area) = match self.explorer.as_ref() {
+            Some(ex) => {
+                let cols = Layout::horizontal([
+                    Constraint::Length(ex.width),
+                    Constraint::Fill(1),
+                ])
+                .split(area);
+                (Some(cols[0]), cols[1])
+            }
+            None => (None, area),
+        };
+
+        if let (Some(rect), Some(ex)) = (explorer_area, self.explorer.as_ref()) {
+            ex.render(frame, rect, self.explorer_focused);
+        }
+
         if self.layout.is_none() {
-            self.render_empty(frame, area);
+            let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)])
+                .split(body_area);
+            self.render_empty(frame, v[0]);
+            self.render_status(frame, v[1]);
             return;
         }
 
         let v = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)])
-            .split(area);
+            .split(body_area);
         self.render_buffer_bar(frame, v[0]);
         self.render_layout(frame, v[1]);
         self.render_status(frame, v[2]);
     }
 
     fn captures_input(&self) -> bool {
-        self.layout.is_some()
+        // Empty state captures input only while the user is typing a
+        // tab-level `:` command, OR while the explorer is focused (so j/k
+        // navigate the tree). Otherwise global keys (q, 1..9, Tab) work
+        // normally so the user can leave a stuck-empty tab.
+        self.layout.is_some() || self.command.is_some() || self.explorer_focused
     }
 
     fn handle_event(&mut self, event: &Event) {
         let Event::Key(key) = event else { return };
         if !key.is_press() {
+            return;
+        }
+
+        // Two-stage workspace cycle chord — `<leader> w` set this; now we
+        // expect `n` or `p` (or anything else cancels).
+        if self.leader_w_pending {
+            self.leader_w_pending = false;
+            match key.code {
+                KeyCode::Char('n') => self.cycle_workspace(1),
+                KeyCode::Char('p') => self.cycle_workspace(-1),
+                KeyCode::Esc => self.set_status("cancelled".into(), StatusKind::Info),
+                _ => self.set_status("workspace cycle cancelled".into(), StatusKind::Info),
+            }
+            return;
+        }
+
+        // Tab-level command mode (used in the empty state). When a buffer
+        // is open the buffer owns the `:` prompt; this only fires when
+        // there's no buffer to receive the colon.
+        if let Some(cmd) = self.command.as_mut() {
+            match key.code {
+                KeyCode::Esc => self.command = None,
+                KeyCode::Backspace => {
+                    cmd.pop();
+                    if cmd.is_empty() {
+                        self.command = None;
+                    }
+                }
+                KeyCode::Enter => {
+                    let raw = self.command.take().unwrap_or_default();
+                    self.handle_command(&raw);
+                }
+                KeyCode::Char(c) => cmd.push(c),
+                _ => {}
+            }
+            return;
+        }
+        if self.layout.is_none() && matches!(key.code, KeyCode::Char(':')) {
+            self.command = Some(":".into());
+            self.status = None;
+            return;
+        }
+
+        // Explorer-focused input dispatch — j/k cursor, l/Enter activate,
+        // h ascend, o expand-or-open, R refresh, . toggle hidden,
+        // Shift+arrow resize, Esc unfocus.
+        if self.explorer_focused {
+            // Leader handling first so `<leader> l` returns focus to panes.
+            if self.leader_pending {
+                self.leader_pending = false;
+                if self.handle_leader_key_explorer(key.code) {
+                    return;
+                }
+            } else if let KeyCode::Char(c) = key.code
+                && c == self.leader_char
+                && key.modifiers == KeyModifiers::NONE
+            {
+                self.leader_pending = true;
+                return;
+            }
+            self.handle_explorer_key(key);
             return;
         }
 
@@ -567,13 +1145,14 @@ impl Tab for EditorTab {
             }
         }
 
-        // Pane cycling — Tab / S-Tab — works regardless of maximize.
+        // Buffer cycling — Tab / S-Tab — VS Code style. Pane cycling is
+        // `<leader> Tab` / `<leader> S-Tab` (or `<leader> n` / `<leader> p`).
         if matches!(key.code, KeyCode::Tab) && key.modifiers.is_empty() && self.is_normal_mode() {
-            self.cycle_pane(1);
+            self.cycle_buffer(1);
             return;
         }
         if matches!(key.code, KeyCode::BackTab) && self.is_normal_mode() {
-            self.cycle_pane(-1);
+            self.cycle_buffer(-1);
             return;
         }
 
@@ -610,9 +1189,12 @@ impl Tab for EditorTab {
         let Some(buf) = self.active_buffer_mut() else { return };
         match buf.handle_event(event) {
             EditOutcome::Continue => {}
-            EditOutcome::Quit => self.close_active_pane(),
+            EditOutcome::Quit { force } => self.close_active_buffer(force),
             EditOutcome::QuitAndRun(action) => {
-                self.close_active_pane();
+                // `:open` / `:e!` saves and hands off to $EDITOR — drop
+                // the buffer entirely on the way out (its contents will
+                // live in the external editor from here).
+                self.close_active_buffer(true);
                 self.pending_action = Some(action);
             }
             EditOutcome::Command(cmd) => self.handle_command(&cmd),
@@ -628,18 +1210,37 @@ impl Tab for EditorTab {
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.explorer_focused {
+            return vec![
+                ("j/k", "cursor"),
+                ("l/⏎", "open / expand"),
+                ("h", "collapse / parent"),
+                ("R", "refresh"),
+                (".", "hidden"),
+                ("Sft+←/→", "resize"),
+                ("Esc", "leave explorer"),
+            ];
+        }
         if self.layout.is_none() {
-            return vec![("E (Files)", "promote to editor"), (":e <path>", "open file")];
+            return vec![
+                ("E (Files)", "promote to editor"),
+                (":", "command line"),
+                (":e <path>", "open file"),
+                (":enew", "empty buffer"),
+                ("<ldr>e", "explorer"),
+            ];
         }
         let mut h = vec![
+            ("Tab", "cycle buf"),
             ("<ldr>hjkl", "focus pane"),
+            ("<ldr>Tab", "cycle pane"),
+            ("<ldr>e", "explorer"),
             ("Sft+arrow", "resize"),
-            ("Tab", "cycle pane"),
             ("<ldr>z", "max"),
             (":vsp/:sp", "split"),
-            (":bd/:close", "close pane"),
-            (":bn/:bp", "next/prev buf"),
-            ("Y/P", "clip yank/paste"),
+            (":q/:bd", "close buf"),
+            (":close", "close pane"),
+            ("Y/P", "clip"),
         ];
         if self.maximized {
             h.insert(0, ("MAX", "maximized"));
@@ -652,10 +1253,16 @@ impl Tab for EditorTab {
             HelpSection {
                 title: "Editor — buffers",
                 bindings: vec![
-                    (":e <path>", "Open file (or focus if already open)"),
+                    (":e <path>", "Open file (or focus if already open; creates if missing)"),
+                    (":enew / :new", "New empty unnamed scratch buffer (`:w <path>` to save)"),
+                    (":w <path>", "Save-as: rename the buffer's path and write"),
                     (":bn / :bp", "Next / previous buffer in active pane"),
                     (":b <n>", "Switch active pane to buffer N (or partial path match)"),
-                    (":bd / :close", "Close active pane (drops buffer if last reference)"),
+                    (":q / :bd", "Close active buffer (pane stays open, switches to next)"),
+                    (":q! / :bd!", "Force close — discard unsaved changes"),
+                    (":close / :close!", "Close active pane (buffer stays in list)"),
+                    (":bdl / :bdr / :bdo", "Close left / right / others"),
+                    (":help / :h", "Pop up the global `?` help overlay"),
                 ],
             },
             HelpSection {
@@ -671,6 +1278,13 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
+                title: "Editor — leaving the editor",
+                bindings: vec![
+                    ("<leader> 1..9", "Jump to top-level kludge tab N (state preserved)"),
+                    ("Esc → :q!", "Discard buffer first if you want a clean slate"),
+                ],
+            },
+            HelpSection {
                 title: "Editor — clipboard / display",
                 bindings: vec![
                     ("Y", "Yank current line to system clipboard"),
@@ -678,6 +1292,32 @@ impl Tab for EditorTab {
                     (":set nu", "Absolute line numbers (default)"),
                     (":set rnu", "Relative line numbers"),
                     (":set nonu", "Hide line numbers"),
+                ],
+            },
+            HelpSection {
+                title: "Editor — file explorer (sidebar)",
+                bindings: vec![
+                    ("<leader> e", "Toggle the explorer sidebar"),
+                    (":Lex / :Lex <path>", "Toggle (or root the tree at <path>)"),
+                    ("<leader> h", "Focus explorer (from leftmost pane)"),
+                    ("<leader> l", "Leave explorer → focus first pane"),
+                    ("j / k", "Move cursor in the tree"),
+                    ("l / o / Enter", "Open file (in active pane) or expand dir"),
+                    ("h", "Collapse dir, or move to parent"),
+                    (".", "Toggle hidden files"),
+                    ("R", "Refresh tree from disk"),
+                    ("Shift + ← / →", "Resize sidebar width"),
+                ],
+            },
+            HelpSection {
+                title: "Editor — workspaces",
+                bindings: vec![
+                    (":wsave <name>", "Save current buffers + layout + explorer"),
+                    (":wload <name>", "Restore (refuses if any buffer is dirty)"),
+                    (":wlist", "List saved workspaces"),
+                    (":wdel <name>", "Delete a workspace"),
+                    ("<leader> w n", "Cycle to next workspace (sorted by name)"),
+                    ("<leader> w p", "Cycle to previous workspace"),
                 ],
             },
         ]
@@ -715,8 +1355,25 @@ impl EditorTab {
     fn handle_leader_key(&mut self, code: KeyCode) -> bool {
         let area = Rect::new(0, 0, 200, 60); // best-effort; resize-aware nav uses last frame's area
         match code {
+            KeyCode::Char('w') => {
+                // Two-stage chord: `<leader> w n` / `<leader> w p` cycle
+                // saved workspaces by name. Esc / anything else cancels.
+                self.leader_w_pending = true;
+                self.set_status(
+                    "workspace: n = next · p = previous · Esc = cancel".into(),
+                    StatusKind::Info,
+                );
+                true
+            }
             KeyCode::Char('h') => {
-                self.move_focus(GeomDir::Left, area);
+                // If we're in the leftmost pane and the explorer is open,
+                // `<leader> h` focuses the explorer. Otherwise normal pane
+                // nav.
+                if self.explorer.is_some() && self.is_in_leftmost_leaf() {
+                    self.explorer_focused = true;
+                } else {
+                    self.move_focus(GeomDir::Left, area);
+                }
                 true
             }
             KeyCode::Char('j') => {
@@ -735,14 +1392,147 @@ impl EditorTab {
                 self.maximized = !self.maximized;
                 true
             }
+            KeyCode::Char('e') => {
+                self.toggle_explorer();
+                true
+            }
+            // Pane cycling under the leader so it works in maximized view
+            // (where geometric h/j/k/l can't tell anything since there's
+            // only one rect on screen).
+            KeyCode::Tab | KeyCode::Char('n') => {
+                self.cycle_pane(1);
+                true
+            }
+            KeyCode::BackTab | KeyCode::Char('p') => {
+                self.cycle_pane(-1);
+                true
+            }
+            // <leader> 1..9 — jump to top-level kludge tab. The editor
+            // captures all input when a buffer is open, so the global
+            // `1..9` digit-jump can't fire on its own; this preserves
+            // per-tab state and lets the user move freely.
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = (c as usize) - ('1' as usize);
+                self.pending_action = Some(TabAction::SwitchTab(idx));
+                true
+            }
+            // LSP go-to-definition (<leader> d). vim convention is `gd`,
+            // but `g` collides with edtui's gg motion; using the leader
+            // chord keeps it consistent with the rest of editor nav.
+            KeyCode::Char('d') => {
+                if let Some(buf) = self.active_buffer_mut() {
+                    buf.request_definition();
+                }
+                true
+            }
+            // LSP code actions (<leader> a) — popup of available actions
+            // at the cursor; Up/Down navigate, Enter applies.
+            KeyCode::Char('a') => {
+                if let Some(buf) = self.active_buffer_mut() {
+                    buf.request_code_actions();
+                }
+                true
+            }
             _ => false,
         }
     }
 
+    fn handle_leader_key_explorer(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Char('l') => {
+                // Return focus to the panes (first leaf).
+                self.explorer_focused = false;
+                if let Some(layout) = self.layout.as_ref()
+                    && let Some(id) = first_leaf_id(layout)
+                {
+                    self.active_leaf = id;
+                }
+                true
+            }
+            KeyCode::Char('e') => {
+                self.toggle_explorer();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_explorer_key(&mut self, key: &KeyEvent) {
+        let Some(ex) = self.explorer.as_mut() else { return };
+
+        // Shift+arrow resize when explorer is focused.
+        if key.modifiers.contains(KeyModifiers::SHIFT) {
+            match key.code {
+                KeyCode::Right => {
+                    ex.width = (ex.width + 2).min(EXPLORER_MAX_WIDTH);
+                    return;
+                }
+                KeyCode::Left => {
+                    ex.width = ex.width.saturating_sub(2).max(EXPLORER_MIN_WIDTH);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.explorer_focused = false;
+                if let Some(layout) = self.layout.as_ref()
+                    && let Some(id) = first_leaf_id(layout)
+                {
+                    self.active_leaf = id;
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => ex.move_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => ex.move_cursor(-1),
+            KeyCode::Char('g') => ex.cursor = 0,
+            KeyCode::Char('G') => {
+                if !ex.entries.is_empty() {
+                    ex.cursor = ex.entries.len() - 1;
+                }
+            }
+            KeyCode::Char('h') => ex.ascend(),
+            KeyCode::Char('l') | KeyCode::Char('o') | KeyCode::Enter => {
+                if let Some(path) = ex.activate() {
+                    // It's a file — open it in the active pane.
+                    self.open_or_focus(path);
+                    self.explorer_focused = false;
+                }
+            }
+            KeyCode::Char('R') => ex.refresh(),
+            KeyCode::Char('.') => ex.toggle_hidden(),
+            _ => {}
+        }
+    }
+
+    fn toggle_explorer(&mut self) {
+        if self.explorer.is_some() {
+            self.explorer = None;
+            self.explorer_focused = false;
+        } else {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            self.explorer = Some(Explorer::new(cwd));
+            self.explorer_focused = true;
+        }
+    }
+
+    fn is_in_leftmost_leaf(&self) -> bool {
+        let Some(layout) = self.layout.as_ref() else { return false };
+        let area = Rect::new(0, 0, 200, 60);
+        let mut rects = HashMap::new();
+        compute_rects(layout, area, &mut rects);
+        let Some(cur) = rects.get(&self.active_leaf) else { return false };
+        rects.values().all(|r| r.x >= cur.x)
+    }
+
+    /// True only when the active buffer is in plain Normal mode — i.e. NOT
+    /// in the middle of typing a `:` ex-command. This is what gates the
+    /// leader so spaces inside `:w /tmp/foo` aren't hijacked.
     fn is_normal_mode(&self) -> bool {
         self.active_buf_idx()
             .and_then(|i| self.buffers.get(i))
-            .map(|b| matches!(b.editor.mode, edtui::EditorMode::Normal))
+            .map(|b| matches!(b.editor.mode, edtui::EditorMode::Normal) && b.command.is_none())
             .unwrap_or(true)
     }
 
@@ -783,7 +1573,18 @@ impl EditorTab {
     fn render_buffer_bar(&self, frame: &mut Frame, area: Rect) {
         let active = self.active_buf_idx();
         let mut spans: Vec<Span<'static>> = Vec::new();
+        let sep = || {
+            Span::styled(
+                "│",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::DIM),
+            )
+        };
         for (i, b) in self.buffers.iter().enumerate() {
+            if i > 0 {
+                spans.push(sep());
+            }
             let name = b
                 .path
                 .file_name()
@@ -796,13 +1597,15 @@ impl EditorTab {
                     .fg(Color::Black)
                     .bg(Color::LightMagenta)
                     .add_modifier(Modifier::BOLD)
+            } else if b.dirty {
+                Style::default().fg(Color::LightYellow)
             } else {
                 Style::default().fg(Color::Gray)
             };
             spans.push(Span::styled(label, style));
-            spans.push(Span::raw(" "));
         }
         if self.maximized {
+            spans.push(Span::raw("  "));
             spans.push(Span::styled(
                 " MAX ",
                 Style::default()
@@ -852,35 +1655,33 @@ impl EditorTab {
         let _ = leaf_id;
         let Some(buf) = self.buffers.get_mut(buf_idx) else { return };
 
-        let border_color = if focused { Color::LightMagenta } else { Color::DarkGray };
-        let title_color = if focused { Color::LightMagenta } else { Color::DarkGray };
-        let dirty_marker = if buf.dirty { " [+]" } else { "" };
-        let title = format!(" {}{} ", buf.path.display(), dirty_marker);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(Span::styled(title, Style::default().fg(title_color).bold()))
-            .border_style(Style::default().fg(border_color));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        // Optional line-number gutter to the left of the buffer.
+        // No outer Block here. The Buffer's own `render_with_focus`
+        // draws a thin pane border, and its modeline carries path /
+        // dirty / branch / LSP / focus indication — wrapping it in a
+        // second titled Block produced a double border + duplicate
+        // path. Pane focus is shown by the modeline's mode badge color.
         let body = if matches!(line_mode, LineNumberMode::Off) {
-            inner
+            area
         } else {
             let total_lines = String::from(buf.editor.lines.clone()).lines().count().max(1);
             let width = (total_lines.to_string().len() as u16 + 2).min(8);
             let parts = Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)])
-                .split(inner);
+                .split(area);
             render_gutter(frame, parts[0], buf, line_mode, focused);
             parts[1]
         };
 
         buf.refresh_lsp();
-        buf.render(frame, body);
+        buf.render_with_focus(frame, body, focused);
     }
 
     fn render_status(&self, frame: &mut Frame, area: Rect) {
-        let line = if let Some((msg, kind)) = &self.status {
+        let line = if let Some(cmd) = &self.command {
+            Line::from(vec![Span::styled(
+                cmd.clone(),
+                Style::default().fg(Color::White).bold(),
+            )])
+        } else if let Some((msg, kind)) = &self.status {
             let color = match kind {
                 StatusKind::Info => Color::LightGreen,
                 StatusKind::Error => Color::LightRed,
@@ -890,6 +1691,11 @@ impl EditorTab {
             Line::from(Span::styled(
                 " leader pending… h/j/k/l focus · z max",
                 Style::default().fg(Color::LightCyan),
+            ))
+        } else if self.layout.is_none() {
+            Line::from(Span::styled(
+                " press `:` to open the command line — try `:e Cargo.toml`",
+                Style::default().fg(Color::DarkGray),
             ))
         } else {
             Line::raw("")
@@ -1203,3 +2009,307 @@ fn centered(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 
 #[allow(dead_code)]
 fn _silence(_: KeyEvent) {}
+
+// ---------------------------------------------------------------------------
+// Phase C — file explorer sidebar
+// ---------------------------------------------------------------------------
+
+const EXPLORER_DEFAULT_WIDTH: u16 = 28;
+const EXPLORER_MIN_WIDTH: u16 = 12;
+const EXPLORER_MAX_WIDTH: u16 = 80;
+
+struct Explorer {
+    /// Root the tree displays from.
+    root: PathBuf,
+    /// Flat list with depth info; expandable directories add child rows.
+    entries: Vec<TreeEntry>,
+    cursor: usize,
+    width: u16,
+    show_hidden: bool,
+}
+
+#[derive(Clone)]
+struct TreeEntry {
+    path: PathBuf,
+    name: String,
+    depth: usize,
+    is_dir: bool,
+    is_open: bool,
+}
+
+impl Explorer {
+    fn new(root: PathBuf) -> Self {
+        let mut me = Self {
+            root: root.clone(),
+            entries: Vec::new(),
+            cursor: 0,
+            width: EXPLORER_DEFAULT_WIDTH,
+            show_hidden: false,
+        };
+        me.entries = read_dir_entries(&root, 0, false);
+        me
+    }
+
+    fn refresh(&mut self) {
+        // Walk the existing entries, preserving open dirs, but rebuild
+        // the children of each open dir from the filesystem.
+        let snapshot: Vec<TreeEntry> = self.entries.clone();
+        let mut out: Vec<TreeEntry> = Vec::new();
+        // Top level always re-read.
+        let top = read_dir_entries(&self.root, 0, self.show_hidden);
+        for e in top {
+            // If this entry was open before, splice in children recursively.
+            let was_open = snapshot.iter().any(|s| s.path == e.path && s.is_open);
+            let mut entry = e.clone();
+            entry.is_open = was_open;
+            out.push(entry);
+            if was_open {
+                let kids = read_dir_entries(&e.path, e.depth + 1, self.show_hidden);
+                // Recursively splice their children if they were open too.
+                expand_recursive(&e.path, &kids, &snapshot, &mut out, self.show_hidden);
+            }
+        }
+        self.entries = out;
+        if self.cursor >= self.entries.len() {
+            self.cursor = self.entries.len().saturating_sub(1);
+        }
+    }
+
+    fn move_cursor(&mut self, delta: i32) {
+        if self.entries.is_empty() {
+            self.cursor = 0;
+            return;
+        }
+        let len = self.entries.len() as i32;
+        self.cursor = (self.cursor as i32 + delta).rem_euclid(len) as usize;
+    }
+
+    /// Toggle expand / collapse for the directory at `cursor`. Returns the
+    /// path of the selected file IF it's a file (signals the host to open
+    /// it), else None.
+    fn activate(&mut self) -> Option<PathBuf> {
+        let Some(entry) = self.entries.get(self.cursor).cloned() else {
+            return None;
+        };
+        if !entry.is_dir {
+            return Some(entry.path);
+        }
+        if entry.is_open {
+            // Collapse: drop child rows beneath the cursor.
+            let depth = entry.depth;
+            let mut end = self.cursor + 1;
+            while end < self.entries.len() && self.entries[end].depth > depth {
+                end += 1;
+            }
+            self.entries.drain(self.cursor + 1..end);
+            self.entries[self.cursor].is_open = false;
+        } else {
+            let kids = read_dir_entries(&entry.path, entry.depth + 1, self.show_hidden);
+            for (i, k) in kids.into_iter().enumerate() {
+                self.entries.insert(self.cursor + 1 + i, k);
+            }
+            self.entries[self.cursor].is_open = true;
+        }
+        None
+    }
+
+    /// `h` — collapse the current dir, or move cursor to its parent.
+    fn ascend(&mut self) {
+        let Some(entry) = self.entries.get(self.cursor).cloned() else { return };
+        if entry.is_dir && entry.is_open {
+            self.activate();
+            return;
+        }
+        // Walk back to find parent (depth - 1).
+        if entry.depth == 0 {
+            return;
+        }
+        let target = entry.depth - 1;
+        for i in (0..self.cursor).rev() {
+            if self.entries[i].depth == target {
+                self.cursor = i;
+                return;
+            }
+        }
+    }
+
+    fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.refresh();
+    }
+
+    fn render(&self, frame: &mut Frame, area: Rect, focused: bool) {
+        // Match the buffer panes: DarkGray border always; focus is
+        // shown by the highlighted selection row, not by colouring the
+        // whole pane edge magenta.
+        let _ = focused; // border colour no longer depends on focus
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let body = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
+
+        let highlight = if focused {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightMagenta)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(Color::DarkGray).fg(Color::Gray)
+        };
+
+        let items: Vec<ListItem> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let indent: String = "  ".repeat(e.depth);
+                let glyph = if e.is_dir {
+                    if e.is_open { "▾ " } else { "▸ " }
+                } else {
+                    "  "
+                };
+                let style = if e.is_dir {
+                    Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                ListItem::new(Line::from(vec![
+                    Span::raw(indent),
+                    Span::styled(glyph, style),
+                    Span::styled(e.name.clone(), style),
+                ]))
+            })
+            .collect();
+        let list = List::new(items).highlight_style(highlight);
+        let mut state = ListState::default();
+        if !self.entries.is_empty() {
+            state.select(Some(self.cursor.min(self.entries.len() - 1)));
+        }
+        frame.render_stateful_widget(list, body[0], &mut state);
+
+        // Dim footer with truncated root path — moves the "where am I?"
+        // info out of the visually-dominant title position.
+        let foot = format!(
+            "📁 {}",
+            short_path(&self.root, body[1].width.saturating_sub(3) as usize)
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                foot,
+                Style::default().fg(Color::DarkGray),
+            ))),
+            body[1],
+        );
+    }
+}
+
+fn read_dir_entries(path: &Path, depth: usize, show_hidden: bool) -> Vec<TreeEntry> {
+    let Ok(rd) = fs::read_dir(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<TreeEntry> = rd
+        .filter_map(|r| r.ok())
+        .filter_map(|d| {
+            let name = d.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                return None;
+            }
+            let is_dir = d.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            Some(TreeEntry {
+                path: d.path(),
+                name,
+                depth,
+                is_dir,
+                is_open: false,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    });
+    out
+}
+
+fn expand_recursive(
+    _parent: &Path,
+    kids: &[TreeEntry],
+    snapshot: &[TreeEntry],
+    out: &mut Vec<TreeEntry>,
+    show_hidden: bool,
+) {
+    for k in kids {
+        let was_open = snapshot.iter().any(|s| s.path == k.path && s.is_open);
+        let mut entry = k.clone();
+        entry.is_open = was_open;
+        out.push(entry);
+        if was_open && k.is_dir {
+            let grandkids = read_dir_entries(&k.path, k.depth + 1, show_hidden);
+            expand_recursive(&k.path, &grandkids, snapshot, out, show_hidden);
+        }
+    }
+}
+
+fn short_path(p: &Path, max: usize) -> String {
+    let s = p.display().to_string();
+    if s.len() <= max {
+        s
+    } else {
+        format!("…{}", &s[s.len().saturating_sub(max - 1)..])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase D — workspaces (save/load/list/del)
+// ---------------------------------------------------------------------------
+
+const WORKSPACES_TREE: &str = "editor/workspaces";
+
+#[derive(Serialize, Deserialize)]
+struct WorkspaceData {
+    name: String,
+    /// File paths of open buffers (scratches are skipped).
+    buffers: Vec<String>,
+    layout: Option<SerializedTree>,
+    line_numbers: String,
+    explorer_root: Option<String>,
+    explorer_open: bool,
+    explorer_width: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+enum SerializedTree {
+    Leaf { buf: usize },
+    Split { dir: String, ratio: u16, first: Box<SerializedTree>, second: Box<SerializedTree> },
+}
+
+impl SerializedTree {
+    fn from_runtime(t: &SplitTree) -> Self {
+        match t {
+            SplitTree::Leaf(l) => SerializedTree::Leaf { buf: l.buf },
+            SplitTree::Split(s) => SerializedTree::Split {
+                dir: match s.dir {
+                    SplitDir::Horizontal => "h".into(),
+                    SplitDir::Vertical => "v".into(),
+                },
+                ratio: s.ratio,
+                first: Box::new(Self::from_runtime(&s.first)),
+                second: Box::new(Self::from_runtime(&s.second)),
+            },
+        }
+    }
+    fn to_runtime(&self, alloc: &mut dyn FnMut() -> u32) -> SplitTree {
+        match self {
+            SerializedTree::Leaf { buf } => SplitTree::Leaf(Leaf { id: alloc(), buf: *buf }),
+            SerializedTree::Split { dir, ratio, first, second } => SplitTree::Split(SplitNode {
+                dir: if dir == "v" { SplitDir::Vertical } else { SplitDir::Horizontal },
+                ratio: *ratio,
+                first: Box::new(first.to_runtime(alloc)),
+                second: Box::new(second.to_runtime(alloc)),
+            }),
+        }
+    }
+}

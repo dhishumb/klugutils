@@ -16,6 +16,7 @@ pub mod coder;
 pub mod echo;
 pub mod embeddings;
 pub mod index;
+pub mod ollama;
 pub mod plan;
 pub mod router;
 
@@ -76,6 +77,11 @@ pub struct AgentManager {
     config: Arc<Config>,
     rt: Handle,
     sessions: std::collections::BTreeMap<String, Session>,
+    /// Auto-generated kludge help (keymap + tab descriptions). When set,
+    /// it's prepended to the system prompt of any agent whose `roles`
+    /// list includes `"help"` — so the user can ask "how do I make a
+    /// PR?" and get the actual current keybindings answered back.
+    help_text: Option<Arc<String>>,
 }
 
 impl AgentManager {
@@ -84,7 +90,13 @@ impl AgentManager {
             config,
             rt,
             sessions: Default::default(),
+            help_text: None,
         }
+    }
+
+    /// Install the kludge-help system prompt. See `help_text` field doc.
+    pub fn set_help_text(&mut self, text: Arc<String>) {
+        self.help_text = Some(text);
     }
 
     pub fn config(&self) -> &Config {
@@ -148,10 +160,24 @@ impl AgentManager {
         ctx: Option<ChatContext>,
         attachments: Vec<Attachment>,
     ) -> Result<&Session, String> {
-        let system_prompt = self
-            .config
-            .agent(agent_name)
-            .and_then(|a| a.system_prompt.clone());
+        let cfg = self.config.agent(agent_name);
+        let base_prompt = cfg.and_then(|a| a.system_prompt.clone());
+        let wants_help = cfg
+            .map(|a| a.roles.iter().any(|r| r == "help"))
+            .unwrap_or(false);
+        // Prepend the auto-generated kludge help (keymap + tab descriptions)
+        // for agents that opt in via `roles = [..., "help", ...]`. Coding
+        // agents don't need it muddying their context; the local ollama
+        // `chat` agent does.
+        let system_prompt = match (wants_help, self.help_text.as_deref()) {
+            (true, Some(help)) => match base_prompt {
+                Some(base) if !base.trim().is_empty() => {
+                    Some(format!("{help}\n\n{base}"))
+                }
+                _ => Some(help.clone()),
+            },
+            _ => base_prompt,
+        };
         if !self.sessions.contains_key(agent_name) {
             let cfg = self
                 .config
@@ -198,10 +224,17 @@ impl AgentManager {
     }
 }
 
-fn spawn_session(cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
+/// Spawn a fresh agent session from a config and runtime handle. Used
+/// by [`AgentManager`] for cached chat sessions, and exposed for one-shot
+/// off-the-record use (e.g. the Git tab's commit-message drafter, which
+/// spawns a session, sends one prompt, drains the response, and drops
+/// the session). Errors out for unknown agent kinds and for kind-specific
+/// preconditions (empty `command` for ACP, missing `model` for ollama).
+pub fn spawn_session(cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
     match cfg.kind.as_str() {
         "echo" => Ok(echo::spawn(cfg, rt)),
         "acp" => acp::spawn(cfg, rt),
+        "ollama" => ollama::spawn(cfg, rt),
         other => Err(format!("unknown agent kind: {other}")),
     }
 }
