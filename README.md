@@ -1,2 +1,100 @@
-# yoink
-password manager
+# Yoink
+
+A local-only password manager with a terminal UI and a scriptable CLI.
+Built in Rust. No cloud, no telemetry, one encrypted file on disk.
+
+## Why
+
+- **Local-only.** Your vault never leaves your machine. There is no sync,
+  no account, no server.
+- **Strong encryption at rest.** Argon2id derives the key from your
+  master password; ChaCha20-Poly1305 authenticates every byte. Header
+  is bound as AAD so it cannot be tampered with.
+- **TUI for browsing, CLI for scripting.** Same vault, two interfaces.
+- **Categories, custom categories, tags, search.** Built for everyday
+  use, not just a credential dump.
+- **Atomic writes + rotating backup.** A crash mid-save can never
+  corrupt the vault.
+
+## Threat model
+
+Yoink protects against:
+
+- A stolen disk image / lost laptop (encrypted at rest).
+- Shoulder-surfers (secrets masked by default, auto-clearing clipboard).
+- Casual file-system snooping.
+
+Yoink does **not** protect against:
+
+- Malware running as your user (keyloggers, memory readers).
+- Root-level attackers.
+- An evil-maid attack with persistent physical access.
+
+## Install
+
+You need Rust ≥ 1.75 (uses edition 2024).
+
+```bash
+cd pwdmanager/yoink
+cargo build --release
+# the binary is at ./target/release/yoink
+```
+
+Optionally put it on your PATH:
+
+```bash
+cp target/release/yoink ~/.local/bin/yoink
+```
+
+## Quickstart
+
+```bash
+yoink init               # one-time: create vault, set master password
+yoink                    # launch TUI
+yoink add                # add an entry from the CLI
+yoink ls                 # list everything
+yoink get github -c      # find "github" and copy password (15s auto-clear)
+yoink gen --length 24    # generate a 24-char password
+```
+
+## Where's the vault?
+
+By default it's stored under the OS data dir:
+
+- macOS: `~/Library/Application Support/dev.yoink.yoink/vault.yoink`
+- Linux: `~/.local/share/yoink/vault.yoink`
+- Windows: `%APPDATA%\yoink\yoink\data\vault.yoink`
+
+Plus a rotating `vault.yoink.bak` next to it. You can change the
+location from **Settings → Vault location** inside the TUI; the override
+is stored in `<config-dir>/yoink/config.toml`.
+
+## Vault format
+
+- Argon2id KDF (Argon2 v0x13, m=64 MiB, t=3, p=1) → 32-byte key.
+- ChaCha20-Poly1305 AEAD with a random 24-byte nonce per save.
+- Header (`magic | version | KDF params | salt | nonce`) is bound as AAD.
+- Plaintext is MessagePack-with-named-fields, so adding a new field
+  to the schema doesn't break older vaults.
+- Older bincode-encoded vaults are decoded on load and rewritten in
+  MessagePack on the next save.
+
+## Tests
+
+```bash
+cargo test
+```
+
+The suite covers crypto round-trips (including byte-flip corruption),
+vault I/O, atomic write + rotation, generator formats, settings
+persistence, master-password rotation, vault relocation, custom
+categories, and legacy-format migration. 31 tests at last count.
+
+## User guide
+
+See **[USERGUIDE.md](USERGUIDE.md)** for the full keymap, every screen,
+every CLI subcommand, and troubleshooting.
+
+## License
+
+MIT.
