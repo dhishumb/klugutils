@@ -86,6 +86,13 @@ pub struct GitTab {
     /// meta lines survive the LLM rewrite. Empty for commit / approve /
     /// comment flows where the LLM owns the whole buffer.
     body_draft_preamble: String,
+    /// Debounced auto-load trigger: when the cursor moves in Status or
+    /// Log (or one of those panes gains focus, or Refresh completes
+    /// with new entries), this is set to `Instant::now() + ~120ms`.
+    /// `drain` fires `focused_diff_request` once we reach that instant,
+    /// so holding `j`/`k` coalesces into a single load for the final
+    /// position instead of N flashing-through dispatches.
+    pending_auto_diff: Option<std::time::Instant>,
     /// PR popup state. None when closed; otherwise drives the modal.
     prs: Option<PrUi>,
 }
@@ -192,6 +199,7 @@ impl GitTab {
             body_draft_rx: None,
             body_draft_accum: String::new(),
             body_draft_preamble: String::new(),
+            pending_auto_diff: None,
             prs: None,
         };
         if tab.repo_idx.is_some() {
@@ -204,18 +212,33 @@ impl GitTab {
     /// per render so the UI stays current without requiring a keystroke.
     fn drain(&mut self) {
         self.drain_body_draft();
+        self.fire_auto_diff_if_ready();
         loop {
             match self.rx.try_recv() {
                 Ok(outcome) => {
                     self.in_flight = self.in_flight.saturating_sub(1);
                     match outcome {
-                        GitOutcome::Refreshed { branches, status, commits } => {
+                        GitOutcome::Refreshed { mut branches, status, commits } => {
+                            // Pin the current branch to the top of the
+                            // list. Rest stays in the order git emits
+                            // (which is mostly alphabetical).
+                            if let Some(i) = branches.iter().position(|b| b.current)
+                                && i != 0
+                            {
+                                let cur = branches.remove(i);
+                                branches.insert(0, cur);
+                            }
                             self.branches = branches;
                             self.status = status;
                             self.commits = commits;
                             clamp_cursor(&mut self.branch_cursor, self.branches.len());
                             clamp_cursor(&mut self.status_cursor, self.status.len());
                             clamp_cursor(&mut self.log_cursor, self.commits.len());
+                            // First population — auto-load the diff
+                            // for whatever the cursor lands on.
+                            if matches!(self.focus, Pane::Status | Pane::Log) {
+                                self.schedule_auto_diff();
+                            }
                         }
                         GitOutcome::Diff { label, body } => {
                             self.diff.set(label, &body);
@@ -678,18 +701,35 @@ impl GitTab {
     fn focused_diff_request(&mut self) {
         match self.focus {
             Pane::Status => {
-                if let Some(f) = self.status.get(self.status_cursor) {
-                    let staged = f.kind == StatusKind::Added && false; // v0 always unstaged view
+                if let Some(f) = self.status.get(self.status_cursor).cloned() {
+                    // Pick which diff to show. If the file has unstaged
+                    // changes, that's what the user wants to see (the
+                    // working-tree state). If it's *only* staged
+                    // (modified in the index but clean in the working
+                    // tree), show the cached diff — otherwise `git diff
+                    // <path>` returns empty and we used to fall through
+                    // to dumping the whole file content.
+                    let staged = !f.is_unstaged() && f.is_staged();
+                    let label = if staged {
+                        format!("diff: staged {}", f.path)
+                    } else {
+                        format!("diff: {}", f.path)
+                    };
+                    // Show "loading…" immediately so the user gets
+                    // feedback while the async git command runs.
+                    self.diff.set(label, "loading…");
                     self.dispatch(GitOp::LoadDiff {
-                        path: f.path.clone(),
+                        path: f.path,
                         staged,
                     });
                 }
             }
             Pane::Log => {
-                if let Some(c) = self.commits.get(self.log_cursor) {
+                if let Some(c) = self.commits.get(self.log_cursor).cloned() {
+                    let label = format!("show: {}", c.sha_short);
+                    self.diff.set(label, "loading…");
                     self.dispatch(GitOp::LoadShow {
-                        sha: c.sha_short.clone(),
+                        sha: c.sha_short,
                     });
                 }
             }
@@ -796,7 +836,13 @@ impl GitTab {
         // Initial status — names the agent we're trying first.
         if let Some(modal) = self.body_modal.as_mut() {
             let label = match &primary {
-                Some(c) => format!("drafting via {} ({})…", c.name, c.kind),
+                Some(c) => {
+                    if c.name == c.kind {
+                        format!("drafting via {}…", c.name)
+                    } else {
+                        format!("drafting via {} ({})…", c.name, c.kind)
+                    }
+                }
                 None => format!("drafting via ollama ({fallback_model})…"),
             };
             modal.buffer.set_status_info(&label);
@@ -844,7 +890,13 @@ impl GitTab {
 
         if let Some(modal) = self.body_modal.as_mut() {
             let label = match &primary {
-                Some(c) => format!("drafting via {} ({})…", c.name, c.kind),
+                Some(c) => {
+                    if c.name == c.kind {
+                        format!("drafting via {}…", c.name)
+                    } else {
+                        format!("drafting via {} ({})…", c.name, c.kind)
+                    }
+                }
                 None => format!("drafting via ollama ({fallback_model})…"),
             };
             modal.buffer.set_status_info(&label);
@@ -899,7 +951,13 @@ impl GitTab {
 
         if let Some(modal) = self.body_modal.as_mut() {
             let label = match &primary {
-                Some(c) => format!("drafting via {} ({})…", c.name, c.kind),
+                Some(c) => {
+                    if c.name == c.kind {
+                        format!("drafting via {}…", c.name)
+                    } else {
+                        format!("drafting via {} ({})…", c.name, c.kind)
+                    }
+                }
                 None => format!("drafting via ollama ({fallback_model})…"),
             };
             modal.buffer.set_status_info(&label);
@@ -1056,7 +1114,8 @@ impl GitTab {
     }
 
     fn move_cursor(&mut self, delta: i32) {
-        let (cursor, len) = match self.focus {
+        let pane = self.focus;
+        let (cursor, len) = match pane {
             Pane::Branches => (&mut self.branch_cursor, self.branches.len()),
             Pane::Status => (&mut self.status_cursor, self.status.len()),
             Pane::Log => (&mut self.log_cursor, self.commits.len()),
@@ -1066,8 +1125,43 @@ impl GitTab {
             *cursor = 0;
             return;
         }
+        let old = *cursor;
         let new = (*cursor as i32 + delta).rem_euclid(len as i32) as usize;
         *cursor = new;
+        if old != new && matches!(pane, Pane::Status | Pane::Log) {
+            self.schedule_auto_diff();
+        }
+    }
+
+    /// Mark that a debounced diff auto-load should fire ~120 ms from
+    /// now. The constant is small enough to feel responsive on a single
+    /// keystroke and big enough to coalesce `j`/`k` repeats into one
+    /// dispatch.
+    fn schedule_auto_diff(&mut self) {
+        self.pending_auto_diff =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
+    }
+
+    /// Called from `drain` once per render tick. If a pending auto-diff
+    /// dispatch has reached its scheduled instant, fire it. Latency
+    /// budget is "next render tick" (the event loop polls with a 100ms
+    /// timeout so the user sees the result within ~100ms of debounce
+    /// expiry).
+    fn fire_auto_diff_if_ready(&mut self) {
+        let Some(when) = self.pending_auto_diff else {
+            return;
+        };
+        if std::time::Instant::now() < when {
+            return;
+        }
+        self.pending_auto_diff = None;
+        // Only auto-load if the current focus is a list pane — by the
+        // time we fire, the user might have moved on (to Diff /
+        // Branches / etc.) and we shouldn't surprise them with a stale
+        // load.
+        if matches!(self.focus, Pane::Status | Pane::Log) {
+            self.focused_diff_request();
+        }
     }
 
     /// Move focus one column to the right (geometric):
@@ -1096,7 +1190,11 @@ impl GitTab {
         if matches!(pane, Pane::Branches | Pane::Log) {
             self.last_left = pane;
         }
+        let changed = self.focus != pane;
         self.focus = pane;
+        if changed && matches!(pane, Pane::Status | Pane::Log) {
+            self.schedule_auto_diff();
+        }
     }
 }
 
@@ -2931,7 +3029,7 @@ async fn stream_via_ollama_http_with_outcome(
     let url = format!("{}/api/chat", endpoint.trim_end_matches('/'));
     let body = ollama_chat_body(model, system, user_prompt);
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(180))
         .build()
         .map_err(|e| format!("reqwest build: {e}"))?;
     let resp = client
@@ -3039,7 +3137,7 @@ async fn stream_via_ollama_http(
     let url = format!("{}/api/chat", endpoint.trim_end_matches('/'));
     let body = ollama_chat_body(model, system, user_prompt);
     let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(180))
         .build()
     {
         Ok(c) => c,
@@ -3301,26 +3399,41 @@ async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
 }
 
 /// Build the user-message prompt for `gh pr create`. Sources:
-///   - `git log <base>..<head>` for commit subjects (shows what's
-///     accumulated on the branch).
-///   - `git diff <base>...<head> --stat` for the file list.
-///   - `git diff <base>...<head>` truncated per-file, for diff context.
+///   - `git log <remote_base>..<head>` for commit subjects.
+///   - `git diff <remote_base>...<head> --stat` for the file list.
 ///
-/// The three-dot syntax (`base...head`) computes the merge-base diff —
-/// matches what GitHub shows on the PR.
+/// `remote_base` is `origin/<base>` (or whatever remote the base lives
+/// on) — never the bare local ref. Without that, a local `main` that's
+/// behind `origin/main` produces a wildly oversized "fake" diff that
+/// includes commits already merged upstream. We fetch the base first
+/// to make sure tracking is fresh; failures are non-fatal (offline use,
+/// permission issues, etc.) — we proceed with whatever tracking we have.
 async fn build_pr_create_prompt(
     repo: &PathBuf,
     base: &str,
     head: &str,
 ) -> Result<String, String> {
-    let range = format!("{base}...{head}");
+    // Best-effort: refresh tracking so the comparison matches what
+    // GitHub would see. Ignore failures.
+    let _ = tokio::process::Command::new("git")
+        .args(["fetch", "origin", base, "--quiet"])
+        .current_dir(repo)
+        .output()
+        .await;
+
+    let remote_base = if base.contains('/') {
+        base.to_string() // already qualified (`origin/main`, `upstream/develop`)
+    } else {
+        format!("origin/{base}")
+    };
+    let range = format!("{remote_base}...{head}");
 
     let log = tokio::process::Command::new("git")
         .args([
             "log",
             "--no-color",
             "--pretty=format:%h  %s",
-            &format!("{base}..{head}"),
+            &format!("{remote_base}..{head}"),
         ])
         .current_dir(repo)
         .output()
@@ -3328,14 +3441,14 @@ async fn build_pr_create_prompt(
         .map_err(|e| format!("spawn git log: {e}"))?;
     if !log.status.success() {
         return Err(format!(
-            "git log {base}..{head} failed: {}",
+            "git log {remote_base}..{head} failed: {}",
             String::from_utf8_lossy(&log.stderr).trim()
         ));
     }
     let log_text = String::from_utf8_lossy(&log.stdout).trim().to_string();
     if log_text.is_empty() {
         return Err(format!(
-            "no commits between {base} and {head} — nothing to PR"
+            "no commits between {remote_base} and {head} — nothing to PR"
         ));
     }
 
@@ -3353,37 +3466,21 @@ async fn build_pr_create_prompt(
     }
     let stat_text = String::from_utf8_lossy(&stat.stdout).trim().to_string();
 
-    let diff = tokio::process::Command::new("git")
-        .args(["diff", "--no-color", "--no-ext-diff", &range])
-        .current_dir(repo)
-        .output()
-        .await
-        .map_err(|e| format!("spawn git diff: {e}"))?;
-    let diff_text = String::from_utf8_lossy(&diff.stdout);
-    let total_lines = diff_text.lines().count();
-    // Tight budget: 20 lines/file × 400 total. The model writes the PR
-    // body mostly from the commit log + file list above — the diff is
-    // just flavour. Anything bigger pushes prompt-eval past the model's
-    // patience (we saw 3+ minutes at 700 lines, well past timeout).
-    let (truncated, kept_lines, file_count) = truncate_diff_per_file(&diff_text, 20, 400);
-    let trunc_note = if kept_lines < total_lines {
-        format!(
-            "\n\n(diff truncated: {kept_lines} of {total_lines} lines, \
-             ~first 20 lines from each of {file_count} files — file list \
-             + commit log above cover everything; rely on them)"
-        )
-    } else {
-        String::new()
-    };
-
+    // NB: PR-create does *not* include the diff. For multi-commit
+    // branches the cumulative diff can be 10K+ lines (we measured
+    // 16,560 on a real workload) and llama3.1:8b's prompt-eval blows
+    // past any reasonable timeout. The model writes a good description
+    // from the commit log + per-file stat alone — diff would be noise
+    // at that scale. Approve/Comment paths *do* sample the diff because
+    // they're per-PR (single-commit-ish granularity in practice).
     Ok(format!(
         "Write a GitHub PR description for merging `{head}` → `{base}`.\n\n\
-         === COMMITS ===\n\
+         === COMMITS ON `{head}` (not yet on `{base}`) ===\n\
          {log_text}\n\n\
          === FILES CHANGED ===\n\
          {stat_text}\n\n\
-         === DIFF SAMPLE ===\n\
-         ```diff\n{truncated}\n```{trunc_note}"
+         Use the commit subjects to narrate *what* was done and the file \
+         list to show *where*. Group related changes in the body bullets."
     ))
 }
 

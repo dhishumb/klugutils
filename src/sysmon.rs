@@ -51,12 +51,24 @@ impl SysMonitor {
 
         let task_state = state.clone();
         rt.spawn(async move {
-            let mut sys = System::new();
-            // Prime CPU readings — sysinfo needs two refreshes to compute
-            // per-process deltas, so the first second's numbers are zero.
-            sys.refresh_cpu_all();
-            sys.refresh_memory();
-            sys.refresh_processes(ProcessesToUpdate::All, true);
+            // Prime + per-tick refresh runs on the *blocking* pool, not
+            // on a worker thread. `sysinfo::refresh_processes(All, true)`
+            // is a synchronous syscall storm — on a typical Mac with a
+            // few hundred processes it parks the calling thread for
+            // 200–800 ms. Doing that inside a regular tokio task ties
+            // up a worker for the duration; with only a couple of
+            // workers, the rest of the runtime (git subprocess waits,
+            // reqwest streams, etc.) starves until sysmon yields. Move
+            // it to `spawn_blocking` and the workers stay free.
+            let mut sys = tokio::task::spawn_blocking(|| {
+                let mut sys = System::new();
+                sys.refresh_cpu_all();
+                sys.refresh_memory();
+                sys.refresh_processes(ProcessesToUpdate::All, true);
+                sys
+            })
+            .await
+            .expect("prime sysinfo");
 
             let mut cpu_hist: VecDeque<u64> = VecDeque::with_capacity(HISTORY);
             let mut mem_hist: VecDeque<u64> = VecDeque::with_capacity(HISTORY);
@@ -66,9 +78,21 @@ impl SysMonitor {
             loop {
                 tick.tick().await;
 
-                sys.refresh_cpu_all();
-                sys.refresh_memory();
-                sys.refresh_processes(ProcessesToUpdate::All, true);
+                // Hand the System to the blocking pool, do the heavy
+                // refresh there, then take it back. Workers stay
+                // available for git diff / chat tokens / etc. while
+                // refresh runs.
+                sys = match tokio::task::spawn_blocking(move || {
+                    sys.refresh_cpu_all();
+                    sys.refresh_memory();
+                    sys.refresh_processes(ProcessesToUpdate::All, true);
+                    sys
+                })
+                .await
+                {
+                    Ok(s) => s,
+                    Err(_) => break, // pool gone; exit the loop
+                };
 
                 let cpu_total = sys.global_cpu_usage();
                 let mem_total = sys.total_memory();
