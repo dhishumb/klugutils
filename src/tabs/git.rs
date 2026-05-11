@@ -970,6 +970,7 @@ impl GitTab {
 
         let rt = self.rt.clone();
         rt.spawn(async move {
+            let _ = tx.send(DraftMsg::Notice("reading branch state…".into()));
             let user_prompt = match build_pr_create_prompt(&repo, &base, &head).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -977,6 +978,7 @@ impl GitTab {
                     return;
                 }
             };
+            let _ = tx.send(DraftMsg::Notice("sending prompt to llm…".into()));
             run_body_draft(
                 user_prompt,
                 PR_CREATE_SYSTEM_PROMPT,
@@ -3408,19 +3410,50 @@ async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
 /// includes commits already merged upstream. We fetch the base first
 /// to make sure tracking is fresh; failures are non-fatal (offline use,
 /// permission issues, etc.) — we proceed with whatever tracking we have.
+/// Run a git subprocess and capture its stdout. Always pins stdin to
+/// `/dev/null` so git can never block waiting on the parent's TTY.
+/// kludge runs the terminal in raw mode while drafting; if git tried
+/// to prompt for credentials or read input, it would freeze the
+/// spawned task with zero visible feedback. Routing stdin to null
+/// makes any such case fail fast with a clear stderr message instead.
+async fn git_capture(repo: &PathBuf, args: &[&str]) -> Result<String, String> {
+    let out = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git {}: {e}", args.join(" ")))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 async fn build_pr_create_prompt(
     repo: &PathBuf,
     base: &str,
     head: &str,
 ) -> Result<String, String> {
-    // Best-effort: refresh tracking so the comparison matches what
-    // GitHub would see. Ignore failures.
-    let _ = tokio::process::Command::new("git")
-        .args(["fetch", "origin", base, "--quiet"])
-        .current_dir(repo)
-        .output()
-        .await;
-
+    // Use whatever origin tracking already exists locally — don't
+    // fetch here. Reasons:
+    //   - `git fetch` over HTTPS can prompt for credentials. With
+    //     kludge in raw-TTY mode and stdin inherited, that hangs the
+    //     subprocess silently.
+    //   - On a slow network it can take >10s, blocking the modal with
+    //     no progress feedback.
+    //   - Stale `origin/<base>` is still a much better baseline than
+    //     the local-`<base>` we used to compare against (which could
+    //     be way behind upstream and produce a 16K-line "fake diff").
+    // If the user wants a current view they can `git fetch` from a
+    // real terminal — same advice as for any other repo intelligence
+    // tool.
     let remote_base = if base.contains('/') {
         base.to_string() // already qualified (`origin/main`, `upstream/develop`)
     } else {
@@ -3428,43 +3461,30 @@ async fn build_pr_create_prompt(
     };
     let range = format!("{remote_base}...{head}");
 
-    let log = tokio::process::Command::new("git")
-        .args([
+    let log = git_capture(
+        repo,
+        &[
             "log",
             "--no-color",
             "--pretty=format:%h  %s",
             &format!("{remote_base}..{head}"),
-        ])
-        .current_dir(repo)
-        .output()
-        .await
-        .map_err(|e| format!("spawn git log: {e}"))?;
-    if !log.status.success() {
-        return Err(format!(
-            "git log {remote_base}..{head} failed: {}",
-            String::from_utf8_lossy(&log.stderr).trim()
-        ));
-    }
-    let log_text = String::from_utf8_lossy(&log.stdout).trim().to_string();
-    if log_text.is_empty() {
+        ],
+    )
+    .await?;
+    if log.trim().is_empty() {
         return Err(format!(
             "no commits between {remote_base} and {head} — nothing to PR"
         ));
     }
+    let log_text = log.trim().to_string();
 
-    let stat = tokio::process::Command::new("git")
-        .args(["diff", "--stat", "--no-color", &range])
-        .current_dir(repo)
-        .output()
-        .await
-        .map_err(|e| format!("spawn git diff --stat: {e}"))?;
-    if !stat.status.success() {
-        return Err(format!(
-            "git diff --stat {range} failed: {}",
-            String::from_utf8_lossy(&stat.stderr).trim()
-        ));
-    }
-    let stat_text = String::from_utf8_lossy(&stat.stdout).trim().to_string();
+    let stat_text = git_capture(
+        repo,
+        &["diff", "--stat", "--no-color", &range],
+    )
+    .await?
+    .trim()
+    .to_string();
 
     // NB: PR-create does *not* include the diff. For multi-commit
     // branches the cumulative diff can be 10K+ lines (we measured
