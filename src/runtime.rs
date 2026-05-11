@@ -15,7 +15,15 @@ impl Runtime {
             .name("kludge-tokio".into())
             .spawn(move || {
                 let rt = Builder::new_multi_thread()
-                    .worker_threads(2)
+                    // 4 workers gives breathing room for the common case
+                    // of "git subprocess + reqwest stream + LSP traffic
+                    // + sysmon" running concurrently. The previous 2 was
+                    // tight enough that any single misbehaving task —
+                    // sync calls inside a tokio future, big prompt-eval
+                    // on a slow LLM, an ACP shim blocking on stdin —
+                    // would starve everything else. 4 is still small
+                    // enough not to matter on a laptop.
+                    .worker_threads(4)
                     .enable_all()
                     .thread_name("kludge-tokio-worker")
                     .build()

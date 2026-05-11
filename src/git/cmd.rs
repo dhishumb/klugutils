@@ -1,4 +1,7 @@
-use std::{path::PathBuf, process::Stdio};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
 use serde::Deserialize;
 use tokio::process::Command;
@@ -69,6 +72,10 @@ pub enum GitOp {
     Pull,
     PrList,
     PrView(u64),
+    /// Fetch a PR's cumulative diff via `gh pr diff <n>` and route it
+    /// through `GitOutcome::Diff` so the Diff pane renders it (folding
+    /// + scrolling for free). Used by `D` in the PR detail view.
+    LoadPrDiff(u64),
 }
 
 #[derive(Debug)]
@@ -487,6 +494,29 @@ pub async fn pr_view(repo: PathBuf, number: u64) -> Result<PrDetail, String> {
     serde_json::from_slice::<PrDetail>(&out.stdout).map_err(|e| format!("parse gh json: {e}"))
 }
 
+/// Async wrapper around `gh pr diff <n>`. Returns the cumulative diff
+/// text for the PR (same as GitHub's "Files changed" tab). Used by the
+/// `D` keybind in the PR popup to route the PR's diff through the
+/// existing Diff pane (which gives us folding + colored rendering for
+/// free).
+pub async fn pr_diff(repo: PathBuf, number: u64) -> Result<String, String> {
+    let out = Command::new("gh")
+        .args(["pr", "diff", &number.to_string()])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn gh pr diff: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh pr diff failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Synchronous `gh pr review <n> --approve --body-file <file>`. Called
 /// from `after_resume` once the user has written the body via $EDITOR.
 pub fn pr_review_approve_with_file(
@@ -512,20 +542,27 @@ pub fn pr_review_approve_with_file(
 }
 
 /// Synchronous `gh pr create --title <t> --body-file <file>`. Returns
-/// the URL of the created PR (gh prints it on stdout). When `head_branch`
-/// is `Some`, passes `--head` so gh doesn't re-prompt about which branch
-/// to push.
+/// the URL of the created PR (gh prints it on stdout).
+///
+/// `head_branch` → `--head` so gh doesn't re-prompt; defaults to the
+/// current branch when omitted. `base_branch` → `--base` so the PR
+/// targets the right branch; when omitted, gh picks the repo's default
+/// branch (usually `main`).
 pub fn pr_create_with_file(
     repo: &PathBuf,
     title: &str,
     body_file: &PathBuf,
     head_branch: Option<&str>,
+    base_branch: Option<&str>,
 ) -> Result<String, String> {
     let mut cmd = std::process::Command::new("gh");
     cmd.args(["pr", "create", "--title", title, "--body-file"]);
     cmd.arg(body_file);
     if let Some(head) = head_branch {
         cmd.args(["--head", head]);
+    }
+    if let Some(base) = base_branch {
+        cmd.args(["--base", base]);
     }
     let out = cmd
         .current_dir(repo)
@@ -547,6 +584,26 @@ pub fn pr_create_with_file(
         .unwrap_or_else(|| stdout.trim())
         .trim();
     Ok(format!("PR created: {url}"))
+}
+
+/// Best-effort lookup of the repo's default base branch — usually the
+/// thing PRs target. Reads `git symbolic-ref --short refs/remotes/origin/HEAD`
+/// (cheap, no network) and strips the `origin/` prefix. Returns `None`
+/// if the remote isn't set up or the symbolic ref is missing — caller
+/// should fall back to a sensible default like `main`.
+pub fn detect_default_base(repo: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .current_dir(repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    s.strip_prefix("origin/").map(|x| x.to_string())
 }
 
 /// Synchronous `gh pr comment <n> --body-file <file>`.
