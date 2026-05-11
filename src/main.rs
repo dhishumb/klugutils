@@ -4,6 +4,7 @@ mod chat;
 mod config;
 mod editor;
 mod git;
+mod keymaps;
 mod lsp;
 mod process_view;
 mod rules;
@@ -48,6 +49,7 @@ fn main() -> color_eyre::Result<()> {
         }
     };
     let (config, config_warning) = Config::load_or_default();
+    let (keymap, keymap_warnings) = keymaps::load();
     let config = Arc::new(config);
     let mut app = App::new(
         picker,
@@ -56,6 +58,8 @@ fn main() -> color_eyre::Result<()> {
         runtime.handle().clone(),
         config,
         config_warning,
+        keymap,
+        keymap_warnings,
     );
     ratatui::run(|terminal| app.run(terminal))?;
     Ok(())

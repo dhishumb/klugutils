@@ -153,6 +153,41 @@ impl Buffer {
         })
     }
 
+    /// Open `path` without an LSP — used by inline modals (commit message,
+    /// PR body) where language-server features would be irrelevant. Same
+    /// vim-modal editing as `open`; `:w` writes to disk.
+    pub fn open_plain(path: PathBuf) -> std::io::Result<Self> {
+        let content = match fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        let syntax_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_lowercase());
+        Ok(Self {
+            editor: EditorState::new(Lines::from(content.as_str())),
+            handler: EditorEventHandler::vim_mode(),
+            path,
+            last_sent_text: content.clone(),
+            original_text: content,
+            dirty: false,
+            command: None,
+            z_pending: false,
+            status: None,
+            syntax_ext,
+            lsp: None,
+            readonly: false,
+            git_branch: None,
+            completion: None,
+            hover: None,
+            signature_help: None,
+            code_actions: None,
+            pending_jump: None,
+        })
+    }
+
     /// Build an empty unnamed scratch buffer. `:w` on a scratch refuses
     /// (the label-style path isn't a sensible filename); use `:w <path>`
     /// to give it a name and save.
@@ -184,34 +219,7 @@ impl Buffer {
         s.starts_with('[') && s.ends_with(']')
     }
 
-    /// Build a read-only buffer from in-memory text. `label` is shown in
-    /// the title; `syntax_ext` (e.g. "diff") drives syntect highlighting.
-    /// No LSP, no on-disk write target.
-    pub fn view_text(label: impl Into<PathBuf>, text: String, syntax_ext: Option<String>) -> Self {
-        Self {
-            editor: EditorState::new(Lines::from(text.as_str())),
-            handler: EditorEventHandler::vim_mode(),
-            path: label.into(),
-            last_sent_text: text.clone(),
-            original_text: text,
-            dirty: false,
-            command: None,
-            z_pending: false,
-            status: None,
-            syntax_ext,
-            lsp: None,
-            readonly: true,
-            git_branch: None,
-            completion: None,
-            hover: None,
-            signature_help: None,
-            code_actions: None,
-            pending_jump: None,
-        }
-    }
-
-    /// Replace the buffer's contents in-place (used by the Git tab when
-    /// the user navigates to a different file or commit). Keeps the same
+    /// Replace the buffer's contents in-place. Keeps the same
     /// readonly flag. Resets cursor to the top.
     pub fn replace(&mut self, label: impl Into<PathBuf>, text: String, syntax_ext: Option<String>) {
         let label_path: PathBuf = label.into();
@@ -618,7 +626,7 @@ impl Buffer {
         self.status = Some((msg, StatusKind::Info));
     }
 
-    fn set_status_info(&mut self, msg: &str) {
+    pub(crate) fn set_status_info(&mut self, msg: &str) {
         self.status = Some((msg.to_string(), StatusKind::Info));
     }
 
@@ -786,10 +794,13 @@ impl Buffer {
     }
 
     pub fn render_with_focus(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
-        let border_color = if focused { Color::LightMagenta } else { Color::DarkGray };
+        // Border stays a quiet DarkGray regardless of focus — the
+        // focus indicator lives in the modeline's mode-badge background
+        // colour, which is already vivid when focused and grey when
+        // not. A bright magenta border on top of that was too loud.
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(border_color));
+            .border_style(Style::default().fg(Color::DarkGray));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 

@@ -511,6 +511,44 @@ pub fn pr_review_approve_with_file(
     Ok(format!("PR #{number}: approved"))
 }
 
+/// Synchronous `gh pr create --title <t> --body-file <file>`. Returns
+/// the URL of the created PR (gh prints it on stdout). When `head_branch`
+/// is `Some`, passes `--head` so gh doesn't re-prompt about which branch
+/// to push.
+pub fn pr_create_with_file(
+    repo: &PathBuf,
+    title: &str,
+    body_file: &PathBuf,
+    head_branch: Option<&str>,
+) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("gh");
+    cmd.args(["pr", "create", "--title", title, "--body-file"]);
+    cmd.arg(body_file);
+    if let Some(head) = head_branch {
+        cmd.args(["--head", head]);
+    }
+    let out = cmd
+        .current_dir(repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("spawn gh create: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh pr create failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let url = stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("http"))
+        .unwrap_or_else(|| stdout.trim())
+        .trim();
+    Ok(format!("PR created: {url}"))
+}
+
 /// Synchronous `gh pr comment <n> --body-file <file>`.
 pub fn pr_comment_with_file(
     repo: &PathBuf,

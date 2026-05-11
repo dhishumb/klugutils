@@ -24,6 +24,7 @@ use crate::{
     agents::index::Index,
     chat::ChatPane,
     config::Config,
+    keymaps::{Action, KeyMap},
     lsp::LspManager,
     process_view::{ProcessOutcome, ProcessView},
     store::Store,
@@ -60,6 +61,10 @@ pub struct App {
     sysmon: Arc<SysMonitor>,
     process_view: ProcessView,
     process_open: bool,
+    /// User keymap loaded from `~/.kludge/keymaps.toml`. Looked up only
+    /// after every built-in arm in `handle_event` has had a chance — so
+    /// kludge defaults always win, the user file just adds aliases.
+    keymap: KeyMap,
 }
 
 /// Chat-pane visibility. `\` cycles Collapsed → Normal → Maximized.
@@ -88,6 +93,8 @@ impl App {
         rt: tokio::runtime::Handle,
         config: Arc<Config>,
         config_warning: Option<String>,
+        keymap: KeyMap,
+        keymap_warnings: Vec<String>,
     ) -> Self {
         // The coder index is shared between the chat pane (which writes
         // it via !index and reads it for !search / !agent) and the new
@@ -109,11 +116,18 @@ impl App {
         ];
         let editor_idx = 2;
         let sysmon = SysMonitor::spawn(&rt);
+        let help_text = Arc::new(build_help_text(&tabs));
+        let mut chat =
+            ChatPane::new(GOAL, config, config_warning, rt, store, sysmon.clone(), index);
+        chat.set_help_text(help_text);
+        for w in keymap_warnings {
+            chat.push_startup_warning(format!("keymaps: {w}"));
+        }
         Self {
             tabs,
             active: 0,
             editor_idx,
-            chat: ChatPane::new(GOAL, config, config_warning, rt, store, sysmon.clone(), index),
+            chat,
             chat_focused: false,
             chat_state: ChatState::Normal,
             terminal: None,
@@ -125,6 +139,7 @@ impl App {
             sysmon,
             process_view: ProcessView::new(),
             process_open: false,
+            keymap,
         }
     }
 
@@ -221,17 +236,22 @@ impl App {
                 ChatState::Maximized => unreachable!(),
             }
         };
+        let hint_spans = self.hint_spans();
+        let hint_h = hint_height(&hint_spans, frame.area().width);
         let chunks = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
-            Constraint::Length(1),
+            Constraint::Length(hint_h),
             Constraint::Length(bottom_h),
         ])
         .split(frame.area());
 
         self.render_tab_bar(frame, chunks[0]);
         self.tabs[self.active].render(frame, chunks[1]);
-        self.render_hint_bar(frame, chunks[2]);
+        frame.render_widget(
+            Paragraph::new(Line::from(hint_spans)).wrap(Wrap { trim: false }),
+            chunks[2],
+        );
         if term_visible {
             if let Some(t) = self.terminal.as_mut() {
                 t.render(frame, chunks[3], self.term_focused);
@@ -262,7 +282,7 @@ impl App {
         }
     }
 
-    fn render_hint_bar(&self, frame: &mut Frame, area: Rect) {
+    fn hint_spans(&self) -> Vec<Span<'static>> {
         let mut spans: Vec<Span<'static>> = Vec::new();
         let push = |key: &str, desc: &str, sep: bool, spans: &mut Vec<Span<'static>>| {
             if sep && !spans.is_empty() {
@@ -302,52 +322,11 @@ impl App {
                 push(k, d, true, &mut spans);
             }
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        spans
     }
 
     fn global_help(&self) -> Vec<HelpSection> {
-        vec![
-            HelpSection {
-                title: "Global",
-                bindings: vec![
-                    ("?", "Toggle this help"),
-                    ("~", "Toggle system / process popup"),
-                    ("q", "Quit"),
-                    ("i", "Focus chat input"),
-                    ("Esc", "Defocus chat or terminal → return to tab"),
-                    ("\\", "Cycle chat: collapsed → normal → maximized"),
-                    ("`", "Cycle terminal: hidden → normal → maximized (state preserved)"),
-                    ("!", "Suspend to $SHELL (exit shell to return)"),
-                    ("Tab / S-Tab", "Cycle tabs"),
-                    ("1..9", "Jump to tab N"),
-                ],
-            },
-            HelpSection {
-                title: "System popup (~)",
-                bindings: vec![
-                    ("j / k", "Select process"),
-                    ("/", "Filter (Esc/Enter exits filter input)"),
-                    ("K", "Kill selected (with y/N confirm)"),
-                    ("g", "Toggle CPU/Mem sparkline focus"),
-                    ("~ / Esc", "Close popup"),
-                ],
-            },
-            HelpSection {
-                title: "Chat (when focused)",
-                bindings: vec![
-                    ("Enter", "Send"),
-                    ("Esc", "Leave chat input"),
-                ],
-            },
-            HelpSection {
-                title: "Terminal (when focused)",
-                bindings: vec![
-                    ("Esc", "Leave terminal (stays open)"),
-                    ("`", "Close terminal"),
-                    ("(any)", "Forwarded to the inner shell"),
-                ],
-            },
-        ]
+        global_help_sections()
     }
 
     fn render_tab_bar(&self, frame: &mut Frame, area: Rect) {
@@ -435,7 +414,40 @@ impl App {
                     self.active = idx;
                 }
             }
-            _ => self.tabs[self.active].handle_event(evt),
+            _ => {
+                // No built-in matched. Try the user keymap (additive
+                // only — built-ins always run first). Anything still
+                // unhandled goes to the active tab.
+                if let Some(action) = self.keymap.lookup_global(key) {
+                    self.dispatch_action(action);
+                } else {
+                    self.tabs[self.active].handle_event(evt);
+                }
+            }
+        }
+    }
+
+    /// Run a keymap action. Mirrors the built-in arms in `handle_event`
+    /// — keep the two in sync.
+    fn dispatch_action(&mut self, action: Action) {
+        match action {
+            Action::Help => self.help_open = true,
+            Action::Process => self.process_open = true,
+            Action::Quit => self.quit = true,
+            Action::ChatFocus => self.focus_chat(),
+            Action::ChatCycle => self.cycle_chat_state(),
+            Action::TerminalCycle => self.cycle_terminal_state(),
+            Action::ShellSuspend => self.pending_shell = true,
+            Action::TabNext => self.active = (self.active + 1) % self.tabs.len(),
+            Action::TabPrev => {
+                self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+            }
+            Action::Tab(n) => {
+                let idx = (n as usize).saturating_sub(1);
+                if idx < self.tabs.len() {
+                    self.active = idx;
+                }
+            }
         }
     }
 
@@ -542,6 +554,119 @@ fn render_help_overlay(frame: &mut Frame, global: &[HelpSection], tab: &[HelpSec
     emit(global, &mut lines);
     emit(tab, &mut lines);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+/// Total visible width (in cells) of the hint-bar spans, divided by the
+/// terminal width and clamped, so the bar wraps onto extra rows when long
+/// instead of getting truncated. Capped at 3 to keep the body generous.
+fn hint_height(spans: &[Span<'_>], term_width: u16) -> u16 {
+    if term_width == 0 {
+        return 1;
+    }
+    let total: u16 = spans
+        .iter()
+        .map(|s| {
+            // Use char count rather than byte len so multi-byte glyphs
+            // (·, │, ⌃, …) don't over-estimate.
+            u16::try_from(s.content.chars().count()).unwrap_or(u16::MAX)
+        })
+        .fold(0u16, |a, b| a.saturating_add(b));
+    let needed = total.div_ceil(term_width).max(1);
+    needed.min(3)
+}
+
+/// Static keymap reference shown in the `?` overlay. Pulled out of `App`
+/// so `build_help_text` can stitch it into the chat agent's system prompt
+/// without needing a constructed App.
+fn global_help_sections() -> Vec<HelpSection> {
+    vec![
+        HelpSection {
+            title: "Global",
+            bindings: vec![
+                ("?", "Toggle this help"),
+                ("~", "Toggle system / process popup"),
+                ("q", "Quit"),
+                ("i", "Focus chat input"),
+                ("Esc", "Defocus chat or terminal → return to tab"),
+                ("\\", "Cycle chat: collapsed → normal → maximized"),
+                ("`", "Cycle terminal: hidden → normal → maximized (state preserved)"),
+                ("!", "Suspend to $SHELL (exit shell to return)"),
+                ("Tab / S-Tab", "Cycle tabs"),
+                ("1..9", "Jump to tab N"),
+            ],
+        },
+        HelpSection {
+            title: "System popup (~)",
+            bindings: vec![
+                ("j / k", "Select process"),
+                ("/", "Filter (Esc/Enter exits filter input)"),
+                ("K", "Kill selected (with y/N confirm)"),
+                ("g", "Toggle CPU/Mem sparkline focus"),
+                ("~ / Esc", "Close popup"),
+            ],
+        },
+        HelpSection {
+            title: "Chat (when focused)",
+            bindings: vec![
+                ("Enter", "Send"),
+                ("Esc", "Leave chat input"),
+            ],
+        },
+        HelpSection {
+            title: "Terminal (when focused)",
+            bindings: vec![
+                ("Esc", "Leave terminal (stays open)"),
+                ("`", "Close terminal"),
+                ("(any)", "Forwarded to the inner shell"),
+            ],
+        },
+    ]
+}
+
+/// Build a markdown-style reference block from the global keymap and every
+/// tab's `help_sections()`. Used as the system prompt for the chat agent
+/// so "how do I make a PR?" / "how do I fold a hunk?" type questions get
+/// answered with the actual current keybindings instead of stale training
+/// data. Cheap to call once at startup; the result is interned in an
+/// `Arc<String>` and reused for every prompt.
+fn build_help_text(tabs: &[Box<dyn Tab>]) -> String {
+    let mut out = String::new();
+    out.push_str("# kludge — terminal workbench\n\n");
+    out.push_str(
+        "You are an assistant embedded in `kludge`, a Ratatui-based terminal app with \
+         multiple tabs (Files, HTTP, Editor, Git, DB) and a chat pane (you). When the \
+         user asks how to do something inside kludge, answer using the keybindings and \
+         tab descriptions below — they are the *current* truth. For coding/refactor \
+         tasks the user may have other agents configured (claude, copilot, aider); the \
+         router decides which agent handles each turn, so you only see the prompts the \
+         router routed to you.\n\n",
+    );
+    out.push_str("## Tabs\n");
+    for t in tabs {
+        out.push_str(&format!("- {}\n", t.name()));
+    }
+    out.push('\n');
+    let global = global_help_sections();
+    out.push_str("## Global keys\n");
+    write_help_sections(&mut out, &global);
+    for (i, t) in tabs.iter().enumerate() {
+        let sections = t.help_sections();
+        if sections.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n## {} tab (#{})\n", t.name(), i + 1));
+        write_help_sections(&mut out, &sections);
+    }
+    out
+}
+
+fn write_help_sections(out: &mut String, sections: &[HelpSection]) {
+    for s in sections {
+        out.push_str(&format!("### {}\n", s.title));
+        for (key, desc) in &s.bindings {
+            out.push_str(&format!("- `{key}` — {desc}\n"));
+        }
+    }
 }
 
 fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {

@@ -1655,25 +1655,18 @@ impl EditorTab {
         let _ = leaf_id;
         let Some(buf) = self.buffers.get_mut(buf_idx) else { return };
 
-        let border_color = if focused { Color::LightMagenta } else { Color::DarkGray };
-        let title_color = if focused { Color::LightMagenta } else { Color::DarkGray };
-        let dirty_marker = if buf.dirty { " [+]" } else { "" };
-        let title = format!(" {}{} ", buf.path.display(), dirty_marker);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(Span::styled(title, Style::default().fg(title_color).bold()))
-            .border_style(Style::default().fg(border_color));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        // Optional line-number gutter to the left of the buffer.
+        // No outer Block here. The Buffer's own `render_with_focus`
+        // draws a thin pane border, and its modeline carries path /
+        // dirty / branch / LSP / focus indication — wrapping it in a
+        // second titled Block produced a double border + duplicate
+        // path. Pane focus is shown by the modeline's mode badge color.
         let body = if matches!(line_mode, LineNumberMode::Off) {
-            inner
+            area
         } else {
             let total_lines = String::from(buf.editor.lines.clone()).lines().count().max(1);
             let width = (total_lines.to_string().len() as u16 + 2).min(8);
             let parts = Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)])
-                .split(inner);
+                .split(area);
             render_gutter(frame, parts[0], buf, line_mode, focused);
             parts[1]
         };
@@ -2146,12 +2139,13 @@ impl Explorer {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, focused: bool) {
-        let border_color = if focused { Color::LightMagenta } else { Color::DarkGray };
-        // No full-path title — keep the chrome quiet. The root is shown
-        // (truncated) at the bottom of the sidebar instead.
+        // Match the buffer panes: DarkGray border always; focus is
+        // shown by the highlighted selection row, not by colouring the
+        // whole pane edge magenta.
+        let _ = focused; // border colour no longer depends on focus
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(border_color));
+            .border_style(Style::default().fg(Color::DarkGray));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 

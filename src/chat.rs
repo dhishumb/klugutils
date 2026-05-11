@@ -32,6 +32,25 @@ use crate::tabs::{Attachment, ChatContext};
 const TREE_TRANSCRIPTS: &str = "chat/transcripts";
 const CTX_OUTPUT_LIMIT: usize = 32 * 1024;
 
+/// Cycled in the "thinking…" indicator while waiting for the first
+/// streaming token from the agent. Rotates every 600 ms (see
+/// [`ChatPane::liveness_line`]). Cosmetic only — the point is to prove
+/// the chat isn't frozen.
+const THINKING_LINES: &[&str] = &[
+    "🤔 warming up the silicon…",
+    "🍵 brewing tokens…",
+    "🔮 consulting the oracle…",
+    "🧮 doing the math…",
+    "📡 listening for whispers from the model…",
+    "🪄 rolling the dice on attention heads…",
+    "🐢 the model is thinking (slowly)…",
+    "🧠 neurons firing…",
+    "✨ rearranging the latent space…",
+    "📚 flipping through training data…",
+    "🛠️  assembling sentences…",
+    "🕵️  searching the embedding space…",
+];
+
 pub struct ChatPane {
     goal: String,
     transcript: Vec<Entry>,
@@ -326,6 +345,31 @@ impl ChatPane {
         12
     }
 
+    /// Install the auto-generated kludge help text. Forwarded to the
+    /// agent layer so any `roles = [..., "help", ...]` agent gets the
+    /// keymap as its system prompt.
+    pub fn set_help_text(&mut self, text: Arc<String>) {
+        self.agents.set_help_text(text);
+    }
+
+    /// Append a one-line startup warning to the chat transcript. Used
+    /// for things like keymap-parse failures that should be surfaced
+    /// without blocking startup. Same visual style as config / rules
+    /// warnings (red `Error` entry).
+    pub fn push_startup_warning(&mut self, msg: String) {
+        // Insert above the "kludge chat ready ·" system line if it's
+        // already there, so warnings cluster at the top of the
+        // transcript. Otherwise just append.
+        let ready_idx = self.transcript.iter().position(|e| {
+            matches!(e, Entry::System(s) if s.starts_with("kludge chat ready"))
+        });
+        let entry = Entry::Error(msg);
+        match ready_idx {
+            Some(i) => self.transcript.insert(i, entry),
+            None => self.transcript.push(entry),
+        }
+    }
+
     pub fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
         self.drain_agent_events();
         self.drain_apply();
@@ -377,8 +421,17 @@ impl ChatPane {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let layout =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
+        let thinking = self.liveness_line();
+        let layout = if thinking.is_some() {
+            Layout::vertical([
+                Constraint::Fill(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(inner)
+        } else {
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner)
+        };
 
         let mut lines: Vec<Line<'static>> = Vec::new();
         if self.transcript.is_empty() {
@@ -451,6 +504,15 @@ impl ChatPane {
         } else {
             Color::DarkGray
         };
+        let prompt_idx = if thinking.is_some() {
+            frame.render_widget(
+                Paragraph::new(thinking.unwrap()),
+                layout[1],
+            );
+            2
+        } else {
+            1
+        };
         let prompt = Line::from(vec![
             Span::styled("› ", Style::default().fg(arrow_color).bold()),
             self.input.clone().into(),
@@ -460,7 +522,38 @@ impl ChatPane {
                 Span::raw("")
             },
         ]);
-        frame.render_widget(Paragraph::new(prompt), layout[1]);
+        frame.render_widget(Paragraph::new(prompt), layout[prompt_idx]);
+    }
+
+    /// "Thinking..." line shown while an agent turn is in flight but no
+    /// tokens have streamed back yet. Returns `None` once the first
+    /// token arrives so the indicator doesn't compete with the actual
+    /// response. Rotates every 600 ms through [`THINKING_LINES`] —
+    /// anchored on the earliest in-flight start time so the rotation is
+    /// stable per turn.
+    fn liveness_line(&self) -> Option<Line<'static>> {
+        if self.in_flight.is_empty() {
+            return None;
+        }
+        // Has the most recent streaming reply produced any text yet?
+        let last_streaming = self.transcript.iter().rev().find_map(|e| match e {
+            Entry::Assistant {
+                body, streaming, ..
+            } if *streaming => Some(body.as_str()),
+            _ => None,
+        });
+        let still_waiting = matches!(last_streaming, Some(t) if t.is_empty())
+            || last_streaming.is_none();
+        if !still_waiting {
+            return None;
+        }
+        let anchor = self.in_flight.values().map(|t| t.started).min()?;
+        let elapsed = anchor.elapsed().as_millis();
+        let idx = (elapsed / 600) as usize % THINKING_LINES.len();
+        Some(Line::from(Span::styled(
+            THINKING_LINES[idx].to_string(),
+            Style::default().fg(Color::DarkGray).italic(),
+        )))
     }
 
     /// Handle a key event. The `ctx_provider` closure is invoked at most
@@ -3180,6 +3273,15 @@ impl ChatPane {
     }
 }
 
+/// Brand all assistant responses as `kludgebot(<agent>)` in the
+/// transcript. The point is to make it visually obvious — at a glance —
+/// that the chat surface is kludge itself, with the underlying agent
+/// (ollama / claude / aider / …) as an implementation detail the router
+/// picked. Used for every assistant prefix below.
+fn bot_label(agent: &str) -> String {
+    format!("kludgebot({agent})")
+}
+
 fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
     match entry {
         Entry::User(text) => wrap_block("user", Color::LightBlue, text, false),
@@ -3201,6 +3303,7 @@ fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
                 Some(BroadcastRole::Loser) => Color::DarkGray,
                 _ => Color::LightGreen,
             };
+            let label = bot_label(agent);
             if matches!(broadcast_role, Some(BroadcastRole::Loser)) {
                 let preview = body
                     .split('\n')
@@ -3220,13 +3323,13 @@ fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
                 };
                 lines.push(Line::from(vec![
                     Span::styled(
-                        format!("{agent}: "),
+                        format!("{label}: "),
                         Style::default().fg(agent_color).bold(),
                     ),
                     Span::styled(suffix, Style::default().fg(Color::DarkGray).italic()),
                 ]));
             } else {
-                lines.extend(wrap_block(agent, agent_color, body, *streaming));
+                lines.extend(wrap_block(&label, agent_color, body, *streaming));
                 if let Some(p) = plan
                     && !*streaming
                 {
@@ -3261,17 +3364,18 @@ fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
 }
 
 fn broadcast_badge_line(agent: &str, role: BroadcastRole) -> Line<'static> {
+    let label = bot_label(agent);
     match role {
         BroadcastRole::Pending => Line::from(Span::styled(
-            format!("[broadcast · {agent} · pending]"),
+            format!("[broadcast · {label} · pending]"),
             Style::default().fg(Color::LightYellow).italic(),
         )),
         BroadcastRole::Winner => Line::from(Span::styled(
-            format!("[winner · {agent}]"),
+            format!("[winner · {label}]"),
             Style::default().fg(Color::Black).bg(Color::LightGreen).bold(),
         )),
         BroadcastRole::Loser => Line::from(Span::styled(
-            format!("[loser · {agent} · superseded]"),
+            format!("[loser · {label} · superseded]"),
             Style::default().fg(Color::DarkGray).italic(),
         )),
     }

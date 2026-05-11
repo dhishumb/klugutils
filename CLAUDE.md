@@ -48,7 +48,7 @@ one consistent interface:
 | Terminal backend     | `crossterm` 0.29            |                                         |
 | Error reporting      | `color-eyre` 0.6            |                                         |
 | Embedded KV store    | `sled` 0.34                 | HTTP collections / envs / chat transcripts / coder index |
-| HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama embedding calls |
+| HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama (embeddings + native chat agent) |
 | Async runtime        | `tokio` 1                   | Worker thread for HTTP / LSP / pty / coder loop |
 | Serialization        | `serde` + `serde_json`      | Request/response models, sled values    |
 | TOML config          | `toml` 0.8                  | `~/.kludge/config.toml`, `rules.toml`   |
@@ -192,6 +192,40 @@ A persistent hint bar sits between the active tab body and the chat pane,
 showing the most useful keys for the current context (browse vs editor vs
 chat-focused). The full reference lives in the `?` overlay; press any key
 to dismiss. Tabs feed both via `Tab::hints()` and `Tab::help_sections()`.
+
+### User keymaps (`~/.kludge/keymaps.toml`)
+
+Optional file. **Additive only** — every built-in keybinding above keeps
+working, the user file just adds extra keys for the same actions. If a
+user binding clashes with a built-in, the built-in wins (its arm in
+`App::handle_event` runs first, the user map is only consulted on the
+default fall-through).
+
+```toml
+[global]
+"F1"      = "help"
+"Alt+1"   = "tab.1"
+"Alt+2"   = "tab.2"
+"Ctrl+P"  = "tab.1"        # second key for the Files tab
+"Ctrl+\\" = "chat.cycle"
+```
+
+Supported keys: `A-Z`, `0-9`, `F1`-`F12`, `Enter`/`Tab`/`Esc`/`Space`/
+`Backspace`/`Delete`/`Insert`, `Up`/`Down`/`Left`/`Right`,
+`Home`/`End`/`PgUp`/`PgDn`, plus any single punctuation char. Modifiers
+`Ctrl`/`Alt`/`Shift` are joined with `+` and may appear in any order /
+casing. Letter keys are case-insensitive (lower-cased internally so
+`Ctrl+P` and `Ctrl+p` mean the same thing).
+
+Supported actions: `help`, `process`, `quit`, `chat.focus`, `chat.cycle`,
+`terminal.cycle`, `shell.suspend`, `tab.next`, `tab.prev`, `tab.1`…`tab.9`.
+Per-tab keys (vim motions, `:wq`, fold chords, etc.) are intentionally
+out of scope for the user keymap layer — they live inside each tab's
+own dispatch.
+
+Parse failures are not fatal: bad lines surface as red `keymaps: …`
+warnings at the top of the chat transcript on startup; the rest of the
+file still loads.
 
 ### Chat — `@`-picker for ad-hoc context
 
@@ -429,7 +463,7 @@ fits the moment.
 A lazygit-style browser for any repo configured under `[git] repos`. The
 header shows the active repo and current branch; three columns stack
 Branches + Log on the left, Status in the middle, and a Diff pane on the
-right (a read-only `editor::Buffer`, so vim motions work for navigation).
+right (a colored `DiffView` with vim-style hunk folding — see below).
 
 #### Navigation
 
@@ -439,8 +473,28 @@ right (a read-only `editor::Buffer`, so vim motions work for navigation).
 | `R`            | Refresh status / branches / log         |
 | `B` / `S` / `L` / `D` | Focus Branches / Status / Log / Diff |
 | `j` / `k`      | Move cursor in the focused pane         |
-| `Enter` (Status) | Show diff in the Diff pane           |
-| `Enter` (Log)  | Run `git show` for the selected commit  |
+| `Enter` (Status) | Show diff in the Diff pane (auto-focuses it) |
+| `Enter` (Log)  | Run `git show` for the selected commit (auto-focuses Diff) |
+
+#### Diff pane (colored, foldable)
+
+A custom renderer — not the kludge `Buffer` — so each line gets explicit
+colors (green `+`, red `-`, cyan `@@`, magenta `diff --git`, dim context,
+yellow `commit <sha>` for `git show`). Hunks default to **all folded**:
+the pane reads like a table of contents — file headers + `@@` lines +
+per-hunk `▸ +N -M` summaries — and the user expands what's interesting.
+
+| Key                     | Action                                |
+| ----------------------- | ------------------------------------- |
+| `j` / `k` / `↓` / `↑`   | Move cursor (skips folded bodies)     |
+| `gg` / `G`              | Top / bottom                          |
+| `Home` / `End`          | Top / bottom                          |
+| `Ctrl-d` / `Ctrl-u`     | Half-page down / up                   |
+| `Ctrl-f` / `Ctrl-b`, `PgDn` / `PgUp` | Full page down / up      |
+| `za`                    | Toggle the hunk under the cursor      |
+| `zo` / `zc`             | Open / close the hunk under the cursor |
+| `zM` / `zR`             | Fold all / unfold all                 |
+| `B` / `S` / `L`         | Leave the diff pane (focus Branches/Status/Log) |
 
 #### Staging & commit
 
@@ -451,7 +505,7 @@ right (a read-only `editor::Buffer`, so vim motions work for navigation).
 | `A` (Status)   | Stage all (`git add -A`)                |
 | `U` (Status)   | Unstage all (`git restore --staged .`, falls back to `git reset HEAD`) |
 | `d` (Status)   | Discard (`y/N` confirm). Tracked → `git restore`; untracked → `rm`. |
-| `c`            | Commit — kludge writes `.git/COMMIT_EDITMSG` with a status template, suspends to `$EDITOR` for the message, then runs `git commit -F` on save. Empty (post-comment-strip) message aborts. |
+| `c`            | Commit — opens an **inline kludge-editor modal** on `.git/COMMIT_EDITMSG` (vim modes, no shell-out). `:wq` / `ZZ` runs `git commit -F`; `:q!` / `ZQ` aborts. Empty (post-comment-strip) message aborts. |
 
 Status pane uses a two-glyph `XY` column (left = staged / index, right
 = unstaged / working tree) backed by `FileStatus.xy`. The title bar
@@ -482,17 +536,20 @@ actions live in `tabs/git.rs::handle_pr_key` and the data fetches in
 | `j` / `k` (list)      | Select PR                                         |
 | `R` (list)            | Re-run `gh pr list`                               |
 | `Enter` / `l` (list)  | Detail (`gh pr view`)                             |
-| `a` (detail)          | Approve — body via `$EDITOR`, then `gh pr review --approve --body-file` |
-| `c` (detail)          | Comment — body via `$EDITOR`, then `gh pr comment --body-file` |
+| `a` (detail)          | Approve — body via the inline kludge-editor modal, then `gh pr review --approve --body-file` |
+| `c` (detail)          | Comment — body via the inline kludge-editor modal, then `gh pr comment --body-file` |
 | `o` (detail)          | `gh pr view --web`                                |
 | `h` / `Backspace`     | Back to list                                      |
 | `q` / `Esc`           | Close                                             |
 
-Approve / comment use the same `pending_action` + `after_resume` flow
-as `start_commit` — write a body file under `.git/`, suspend to
-`$EDITOR`, on resume read + send + delete the file. Lines starting
-with `<` or `#` are stripped (the template uses an HTML-comment header
-so it survives a markdown editor).
+Approve / comment / create all share `start_commit`'s **inline body
+modal** flow — write a template under `.git/` (commit message or PR
+body), open it in a kludge `Buffer` popup (no shell-out), and on
+`EditOutcome::Quit` either run the corresponding command (`git commit
+-F`, `gh pr review --approve --body-file`, `gh pr comment --body-file`,
+or `gh pr create --title … --body-file …`) or delete the file and
+abort. Lines starting with `<` or `#` are stripped (the templates use
+HTML-comment / `#`-comment headers so they survive a markdown editor).
 
 #### Configuration
 

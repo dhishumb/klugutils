@@ -446,16 +446,9 @@ impl Index {
         Ok(())
     }
 
-    /// Sorted list of every file the last `!index` walk surfaced
-    /// (including binaries and excluded paths). Empty when no index has
-    /// been built yet.
-    pub fn file_listing(&self) -> Vec<String> {
-        self.load_dir_map().map(|m| m.files).unwrap_or_default()
-    }
-
-    /// Pretty-printed directory tree built from `file_listing`. Returns
-    /// a friendly placeholder when no index has been run yet so callers
-    /// can render it directly into a transcript.
+    /// Pretty-printed directory tree built from the persisted dir map.
+    /// Returns a friendly placeholder when no index has been run yet so
+    /// callers can render it directly into a transcript.
     pub fn directory_map_text(&self) -> String {
         let map = match self.load_dir_map() {
             Some(m) if !m.files.is_empty() => m,
