@@ -1,0 +1,6 @@
+[package]
+name = "kludge-tab-notes"
+version = "0.1.0"
+edition = "2024"
+description = "kludge Notes tab — vector-searchable markdown + images (addon, feature `tab-notes`)"
+license = "MIT"

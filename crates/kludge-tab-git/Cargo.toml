@@ -1,0 +1,6 @@
+[package]
+name = "kludge-tab-git"
+version = "0.1.0"
+edition = "2024"
+description = "kludge Git tab — lazygit-flavoured browser + LLM commit drafter (core)"
+license = "MIT"

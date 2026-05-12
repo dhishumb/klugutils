@@ -1,0 +1,6 @@
+[package]
+name = "kludge-buffer"
+version = "0.1.0"
+edition = "2024"
+description = "Vim-modal text buffer used by every kludge editing surface"
+license = "MIT"

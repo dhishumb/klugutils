@@ -1,0 +1,6 @@
+[package]
+name = "kludge-tab-db"
+version = "0.1.0"
+edition = "2024"
+description = "kludge DB tab — read-only browser + vector search (addon, feature `tab-db`)"
+license = "MIT"

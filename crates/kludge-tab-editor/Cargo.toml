@@ -1,0 +1,6 @@
+[package]
+name = "kludge-tab-editor"
+version = "0.1.0"
+edition = "2024"
+description = "kludge Editor tab — multi-buffer vim-modal editor (core, always built)"
+license = "MIT"

@@ -1,0 +1,6 @@
+[package]
+name = "kludge-storage"
+version = "0.1.0"
+edition = "2024"
+description = "Storage layer for kludge — KV + vector traits, backed by LanceDB"
+license = "MIT"

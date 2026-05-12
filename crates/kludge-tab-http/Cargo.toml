@@ -1,0 +1,6 @@
+[package]
+name = "kludge-tab-http"
+version = "0.1.0"
+edition = "2024"
+description = "kludge HTTP tab — Bruno-style request browser (addon, feature `tab-http`)"
+license = "MIT"
