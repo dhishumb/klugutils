@@ -133,13 +133,17 @@ mod tests {
     }
 
     fn tempfile_dir() -> PathBuf {
+        // Atomic counter so concurrent tests get unique paths even if
+        // they're created in the same nanosecond.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let base = std::env::temp_dir();
         let pid = std::process::id();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        base.join(format!("kludge-sled-test-{pid}-{nanos}"))
+        base.join(format!("kludge-sled-test-{pid}-{nanos}-{n}"))
     }
 
     #[test]

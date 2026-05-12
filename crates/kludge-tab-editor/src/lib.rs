@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use kludge_buffer::{Buffer, EditOutcome, StatusKind};
 use kludge_config::Config;
 use kludge_lsp::LspManager;
-use kludge_storage::Store;
+use kludge_storage::KvStore;
 use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction, TabRole};
 
 pub struct EditorTab {
@@ -57,7 +57,7 @@ pub struct EditorTab {
     /// True when the explorer has input focus instead of the active pane.
     explorer_focused: bool,
     /// Persistence handle for `:wsave` / `:wload` (Phase D).
-    store: Option<Arc<Store>>,
+    kv: Option<Arc<dyn KvStore>>,
     /// Name of the most-recently saved/loaded workspace; used by the
     /// `<leader> w n/p` cycle to remember position in the sorted list.
     current_workspace: Option<String>,
@@ -114,7 +114,7 @@ enum Side {
 }
 
 impl EditorTab {
-    pub fn new(lsp: Arc<LspManager>, config: Arc<Config>, store: Arc<Store>) -> Self {
+    pub fn new(lsp: Arc<LspManager>, config: Arc<Config>, kv: Arc<dyn KvStore>) -> Self {
         Self {
             buffers: Vec::new(),
             layout: None,
@@ -130,7 +130,7 @@ impl EditorTab {
             command: None,
             explorer: None,
             explorer_focused: false,
-            store: Some(store),
+            kv: Some(kv),
             current_workspace: None,
             leader_w_pending: false,
         }
@@ -778,8 +778,8 @@ impl EditorTab {
 
     // ---- Phase D: workspace save / load / list / delete ----
 
-    fn ws_tree(&self) -> Option<sled::Tree> {
-        self.store.as_ref().and_then(|s| s.tree(WORKSPACES_TREE).ok())
+    fn ws_kv(&self) -> Option<&dyn KvStore> {
+        self.kv.as_deref()
     }
 
     fn workspace_save(&mut self, name: &str) {
@@ -787,7 +787,7 @@ impl EditorTab {
             self.set_status(":wsave needs a name".into(), StatusKind::Error);
             return;
         }
-        let Some(tree) = self.ws_tree() else {
+        let Some(kv) = self.ws_kv() else {
             self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
             return;
         };
@@ -823,18 +823,17 @@ impl EditorTab {
                 .unwrap_or(EXPLORER_DEFAULT_WIDTH),
         };
         match serde_json::to_vec(&data) {
-            Ok(bytes) => {
-                if tree.insert(name.as_bytes(), bytes).is_ok() {
-                    let _ = tree.flush();
+            Ok(bytes) => match kv.put(WORKSPACES_TREE, name.as_bytes(), &bytes) {
+                Ok(_) => {
+                    let _ = kv.flush();
                     self.current_workspace = Some(name.to_string());
                     self.set_status(
                         format!("saved workspace `{name}` ({} buffers)", data.buffers.len()),
                         StatusKind::Info,
                     );
-                } else {
-                    self.set_status("workspace save failed".into(), StatusKind::Error);
                 }
-            }
+                Err(e) => self.set_status(format!("workspace save: {e}"), StatusKind::Error),
+            },
             Err(e) => self.set_status(format!("serialize: {e}"), StatusKind::Error),
         }
     }
@@ -842,14 +841,14 @@ impl EditorTab {
     /// Cycle through saved workspaces in sorted order. Bound to
     /// `<leader> w n` (delta = +1) and `<leader> w p` (delta = -1).
     fn cycle_workspace(&mut self, delta: i32) {
-        let Some(tree) = self.ws_tree() else {
+        let Some(kv) = self.ws_kv() else {
             self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
             return;
         };
-        let mut names: Vec<String> = tree
-            .iter()
-            .keys()
-            .filter_map(|k| k.ok())
+        let mut names: Vec<String> = kv
+            .iter_keys(WORKSPACES_TREE, 0, usize::MAX)
+            .unwrap_or_default()
+            .into_iter()
             .map(|k| String::from_utf8_lossy(&k).into_owned())
             .collect();
         names.sort();
@@ -881,11 +880,11 @@ impl EditorTab {
             self.set_status(":wload needs a name".into(), StatusKind::Error);
             return;
         }
-        let Some(tree) = self.ws_tree() else {
+        let Some(kv) = self.ws_kv() else {
             self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
             return;
         };
-        let bytes = match tree.get(name.as_bytes()) {
+        let bytes = match kv.get(WORKSPACES_TREE, name.as_bytes()) {
             Ok(Some(b)) => b,
             Ok(None) => {
                 self.set_status(format!("no workspace `{name}`"), StatusKind::Error);
@@ -948,14 +947,14 @@ impl EditorTab {
     }
 
     fn workspace_list(&mut self) {
-        let Some(tree) = self.ws_tree() else {
+        let Some(kv) = self.ws_kv() else {
             self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
             return;
         };
-        let names: Vec<String> = tree
-            .iter()
-            .keys()
-            .filter_map(|k| k.ok())
+        let names: Vec<String> = kv
+            .iter_keys(WORKSPACES_TREE, 0, usize::MAX)
+            .unwrap_or_default()
+            .into_iter()
             .map(|k| String::from_utf8_lossy(&k).into_owned())
             .collect();
         if names.is_empty() {
@@ -973,19 +972,25 @@ impl EditorTab {
             self.set_status(":wdel needs a name".into(), StatusKind::Error);
             return;
         }
-        let Some(tree) = self.ws_tree() else {
+        let Some(kv) = self.ws_kv() else {
             self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
             return;
         };
-        match tree.remove(name.as_bytes()) {
-            Ok(Some(_)) => {
-                let _ = tree.flush();
+        // `delete` is idempotent on the trait — to report "no such
+        // workspace" we have to check first.
+        let exists = matches!(kv.get(WORKSPACES_TREE, name.as_bytes()), Ok(Some(_)));
+        if !exists {
+            self.set_status(format!("no workspace `{name}`"), StatusKind::Error);
+            return;
+        }
+        match kv.delete(WORKSPACES_TREE, name.as_bytes()) {
+            Ok(()) => {
+                let _ = kv.flush();
                 if self.current_workspace.as_deref() == Some(name) {
                     self.current_workspace = None;
                 }
                 self.set_status(format!("deleted workspace `{name}`"), StatusKind::Info);
             }
-            Ok(None) => self.set_status(format!("no workspace `{name}`"), StatusKind::Error),
             Err(e) => self.set_status(format!("delete failed: {e}"), StatusKind::Error),
         }
     }

@@ -487,13 +487,15 @@ mod tests {
     use super::*;
 
     fn tmp_dir() -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let base = std::env::temp_dir();
         let pid = std::process::id();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        base.join(format!("kludge-lance-test-{pid}-{nanos}"))
+        base.join(format!("kludge-lance-test-{pid}-{nanos}-{n}"))
     }
 
     fn store_on_rt() -> (LanceStore, tokio::runtime::Runtime) {

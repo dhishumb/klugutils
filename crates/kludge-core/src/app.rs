@@ -117,15 +117,16 @@ impl App {
             Index::open(&store, embed_client, rt.clone(), config.coder.index.clone())
                 .expect("open coder index trees"),
         );
+        // Shared KvStore handle for every consumer that has migrated
+        // off the raw sled wrapper. Coerced from the same SledStore
+        // arc — sled is still the backing store until the cutover at
+        // the end of Phase 2.
+        let kv: Arc<dyn KvStore> = store.clone();
         let mut tabs: Vec<Box<dyn Tab>> = Vec::new();
         tabs.push(Box::new(ExplorerTab::new(picker, lsp.clone())));
         #[cfg(feature = "tab-http")]
         tabs.push(Box::new(HttpTab::new(store.clone(), rt.clone())));
-        tabs.push(Box::new(EditorTab::new(
-            lsp,
-            config.clone(),
-            store.clone(),
-        )));
+        tabs.push(Box::new(EditorTab::new(lsp, config.clone(), kv.clone())));
         tabs.push(Box::new(GitTab::new(rt.clone(), config.clone())));
         #[cfg(feature = "tab-db")]
         tabs.push(Box::new(DbTab::new(store.clone(), index.clone(), rt.clone())));
@@ -141,12 +142,15 @@ impl App {
         }
         let sysmon = SysMonitor::spawn(&rt);
         let help_text = Arc::new(build_help_text(&tabs));
-        // Pass the same SledStore handle to chat via the KvStore trait
-        // object. Other tabs still take `Arc<Store>` directly — they
-        // migrate to the trait in subsequent commits.
-        let kv: Arc<dyn KvStore> = store.clone();
-        let mut chat =
-            ChatPane::new(GOAL, config, config_warning, rt, kv, sysmon.clone(), index);
+        let mut chat = ChatPane::new(
+            GOAL,
+            config,
+            config_warning,
+            rt,
+            kv.clone(),
+            sysmon.clone(),
+            index,
+        );
         chat.set_help_text(help_text);
         for w in keymap_warnings {
             chat.push_startup_warning(format!("keymaps: {w}"));
