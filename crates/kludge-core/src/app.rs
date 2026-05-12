@@ -23,7 +23,7 @@ use ratatui_image::picker::Picker;
 use kludge_agents::index::Index;
 use kludge_config::Config;
 use kludge_lsp::LspManager;
-use kludge_storage::KvStore;
+use kludge_storage::{KvStore, VectorStore};
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
 use kludge_tab_api::{HelpSection, Tab, TabAction, TabRole};
@@ -100,6 +100,7 @@ impl App {
         picker: Picker,
         lsp: Arc<LspManager>,
         kv: Arc<dyn KvStore>,
+        vec: Arc<dyn VectorStore>,
         rt: tokio::runtime::Handle,
         config: Arc<Config>,
         config_warning: Option<String>,
@@ -114,8 +115,14 @@ impl App {
             config.router.embeddings.clone(),
         ));
         let index = Arc::new(
-            Index::open(kv.clone(), embed_client, rt.clone(), config.coder.index.clone())
-                .expect("open coder index trees"),
+            Index::open(
+                kv.clone(),
+                vec.clone(),
+                embed_client,
+                rt.clone(),
+                config.coder.index.clone(),
+            )
+            .expect("open coder index"),
         );
         let mut tabs: Vec<Box<dyn Tab>> = Vec::new();
         tabs.push(Box::new(ExplorerTab::new(picker, lsp.clone())));

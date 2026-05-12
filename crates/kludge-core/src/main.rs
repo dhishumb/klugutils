@@ -12,7 +12,7 @@ use std::sync::Arc;
 use app::App;
 use kludge_config::Config;
 use kludge_lsp::LspManager;
-use kludge_storage::{KvStore, LanceStore, SledStore};
+use kludge_storage::{KvStore, LanceStore, SledStore, VectorStore};
 use ratatui_image::picker::Picker;
 use runtime::Runtime;
 
@@ -38,32 +38,15 @@ fn main() -> color_eyre::Result<()> {
     let runtime = Runtime::spawn();
     let lsp = Arc::new(LspManager::new(runtime.handle().clone()));
 
-    let kv: Arc<dyn KvStore> = match select_backend() {
-        Backend::Lance => {
-            let lance = LanceStore::open_default(runtime.handle().clone())
-                .map_err(|e| color_eyre::eyre::eyre!("lance open: {e}"))?;
-            Arc::new(lance)
-        }
-        Backend::Sled => match SledStore::open() {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                if is_lock_error(&e) {
-                    eprintln!(
-                        "kludge: another kludge process is holding the sled lock at \
-                         ~/.kludge/db/db.\n\
-                         \n\
-                         Recover with:    pkill kludge\n\
-                         Then re-run:     cargo run\n\
-                         \n\
-                         (This usually happens after `!` to a shell when the \
-                         terminal got closed before the shell exited cleanly.)"
-                    );
-                    std::process::exit(1);
-                }
-                return Err(e.into());
-            }
-        },
-    };
+    // LanceDB is the only live backend. One Arc satisfies both
+    // KvStore and VectorStore — coerced into two trait objects so
+    // consumers can ask for the slice they need.
+    let lance = Arc::new(
+        LanceStore::open_default(runtime.handle().clone())
+            .map_err(|e| color_eyre::eyre::eyre!("lance open: {e}"))?,
+    );
+    let kv: Arc<dyn KvStore> = lance.clone();
+    let vec: Arc<dyn VectorStore> = lance;
 
     let (config, config_warning) = Config::load_or_default();
     let (keymap, keymap_warnings) = keymaps::load();
@@ -72,6 +55,7 @@ fn main() -> color_eyre::Result<()> {
         picker,
         lsp,
         kv,
+        vec,
         runtime.handle().clone(),
         config,
         config_warning,
@@ -82,32 +66,13 @@ fn main() -> color_eyre::Result<()> {
     Ok(())
 }
 
-enum Backend {
-    Sled,
-    Lance,
-}
-
-/// Backend selection: `KLUDGE_BACKEND=lance` opts in to LanceDB,
-/// anything else (including unset) keeps the legacy sled backend.
-/// Default flips to lance in the cutover commit at the end of Phase
-/// 2 — for now sled is still authoritative.
-fn select_backend() -> Backend {
-    match std::env::var("KLUDGE_BACKEND")
-        .ok()
-        .as_deref()
-    {
-        Some("lance") => Backend::Lance,
-        _ => Backend::Sled,
-    }
-}
-
 fn print_help() {
     eprintln!(
         "kludge — terminal workbench\n\
          \n\
          USAGE:\n  \
-             kludge                        Launch the TUI.\n  \
-             kludge migrate-sled [opts]    Copy data from sled → LanceDB.\n  \
+             kludge                        Launch the TUI (backed by LanceDB at ~/.kludge/lance).\n  \
+             kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \
              kludge --help                 Show this help.\n\
          \n\
          migrate-sled options:\n  \
@@ -116,9 +81,7 @@ fn print_help() {
              --dry-run         Report tree counts, don't write.\n  \
              --yes             Skip the interactive confirmation prompt.\n\
          \n\
-         Backend selection:\n  \
-             KLUDGE_BACKEND=lance kludge   Run the TUI against LanceDB.\n  \
-                                           (Default backend is sled.)"
+         Override the LanceDB location with KLUDGE_LANCE_PATH=/path."
     );
 }
 
@@ -217,18 +180,6 @@ fn run_migrate_sled(
     }
     eprintln!("done — {copied} rows copied into {}", to.display());
     Ok(())
-}
-
-/// Sled returns IO errors via `sled::Error::Io`. Code 35 on macOS / 11 on
-/// Linux is `EAGAIN` / `EWOULDBLOCK`, which sled emits when another process
-/// holds the lock on the database directory.
-fn is_lock_error(err: &sled::Error) -> bool {
-    if let sled::Error::Io(io) = err
-        && io.kind() == std::io::ErrorKind::WouldBlock
-    {
-        return true;
-    }
-    err.to_string().contains("could not acquire lock")
 }
 
 /// Restore the terminal on panic so the user isn't left with a broken

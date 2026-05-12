@@ -3054,21 +3054,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "instant-distance"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c619cdaa30bb84088963968bee12a45ea5fbbf355f2c021bcd15589f5ca494a"
-dependencies = [
- "num_cpus",
- "ordered-float 3.9.2",
- "parking_lot 0.12.5",
- "rand 0.8.6",
- "rayon",
- "serde",
- "serde-big-array",
-]
-
-[[package]]
 name = "interpolate_name"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3217,9 +3202,7 @@ dependencies = [
 name = "kludge-agents"
 version = "0.1.0"
 dependencies = [
- "bincode",
  "ignore",
- "instant-distance",
  "kludge-config",
  "kludge-storage",
  "kludge-tab-api",
@@ -3259,7 +3242,6 @@ dependencies = [
  "arboard",
  "async-lsp",
  "base64",
- "bincode",
  "color-eyre",
  "crossterm",
  "dirs 5.0.1",
@@ -3268,7 +3250,6 @@ dependencies = [
  "globset",
  "ignore",
  "image",
- "instant-distance",
  "kludge-agents",
  "kludge-buffer",
  "kludge-config",
@@ -3294,7 +3275,6 @@ dependencies = [
  "sha2",
  "shell-words",
  "similar",
- "sled",
  "syntect",
  "sysinfo",
  "tokio",
@@ -4782,15 +4762,6 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "ordered-float"
-version = "3.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1e1c390732d15f1d48471625cd92d154e66db2c56645e29a9cd26f4699f72dc"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
-name = "ordered-float"
 version = "4.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7bb71e1b3fa6ca1c61f383464aaf2bb0e2f8e772a1f01d486832464de363b951"
@@ -6148,15 +6119,6 @@ checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
 dependencies = [
  "serde_core",
  "serde_derive",
-]
-
-[[package]]
-name = "serde-big-array"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11fc7cc2c76d73e0f27ee52abbd64eec84d46f370c88371120433196934e4b7f"
-dependencies = [
- "serde",
 ]
 
 [[package]]

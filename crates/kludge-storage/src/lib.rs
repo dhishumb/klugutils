@@ -1,14 +1,17 @@
 //! Storage layer for kludge.
 //!
-//! Phase 2 introduces the [`KvStore`] + [`VectorStore`] traits and a
-//! LanceDB-backed implementation. The legacy sled-backed [`SledStore`]
-//! still exists so the `kludge migrate-sled` subcommand can read from
-//! it; it'll be removed in the cutover commit at the end of Phase 2.
+//! Two trait surfaces — [`KvStore`] for byte-level namespaced KV
+//! tables and [`VectorStore`] for embedding-indexed tables. Both are
+//! satisfied by [`LanceStore`], the live backend.
+//!
+//! [`SledStore`] sticks around purely so the `kludge migrate-sled`
+//! one-shot can still read an existing `~/.kludge/db`. Nothing in the
+//! running TUI touches it.
 //!
 //! Trait API is **sync** — most kludge call sites are sync (Ratatui
-//! render loop, ex-commands), so backends with async APIs (LanceDB)
-//! `block_on` internally via a [`tokio::runtime::Handle`] they hold
-//! at construction time.
+//! render loop, ex-commands), so the LanceDB-backed impl `block_on`s
+//! its async API on a [`tokio::runtime::Handle`] passed in at
+//! construction.
 
 mod sled_store;
 mod lance_store;
@@ -20,8 +23,3 @@ pub use traits::{
     KvHandle, KvStore, SearchHit, StorageError, StorageResult, VectorHandle, VectorRow,
     VectorStore,
 };
-
-// Legacy alias kept so existing call sites (and the rest of Phase 1)
-// keep compiling. Removed when consumers migrate to the trait
-// objects in step 2.4.
-pub use sled_store::SledStore as Store;
