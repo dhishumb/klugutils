@@ -14,12 +14,13 @@ name = "kludge"
 path = "src/main.rs"
 
 [features]
-# Default features mirror the current monolithic build. Later phases
-# wire each addon tab to its own crate behind these gates.
+# Default features mirror the current monolithic build. Each addon tab
+# is wired to its own crate so `--no-default-features` produces a slim
+# build of just the core tabs (Explorer, Editor, Git).
 default = ["tab-http", "tab-db", "tab-notes"]
-tab-http = []
-tab-db = []
-tab-notes = []
+tab-http  = ["dep:kludge-tab-http"]
+tab-db    = ["dep:kludge-tab-db"]
+tab-notes = ["dep:kludge-tab-notes"]
 
 [dependencies]
 # Workspace members
@@ -31,8 +32,9 @@ kludge-config  = { path = "../kludge-config" }
 kludge-tab-explorer = { path = "../kludge-tab-explorer" }
 kludge-tab-editor   = { path = "../kludge-tab-editor" }
 kludge-tab-git      = { path = "../kludge-tab-git" }
-kludge-tab-http     = { path = "../kludge-tab-http" }
-kludge-tab-db       = { path = "../kludge-tab-db" }
+kludge-tab-http     = { path = "../kludge-tab-http",  optional = true }
+kludge-tab-db       = { path = "../kludge-tab-db",    optional = true }
+kludge-tab-notes    = { path = "../kludge-tab-notes", optional = true }
 kludge-agents       = { path = "../kludge-agents" }
 
 # External

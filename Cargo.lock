@@ -1749,6 +1749,7 @@ dependencies = [
  "kludge-tab-explorer",
  "kludge-tab-git",
  "kludge-tab-http",
+ "kludge-tab-notes",
  "lsp-types",
  "portable-pty",
  "ratatui",

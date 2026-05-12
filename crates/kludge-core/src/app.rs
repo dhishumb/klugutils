@@ -27,8 +27,10 @@ use kludge_storage::Store;
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
 use kludge_tab_api::{HelpSection, Tab, TabAction, TabRole};
-use kludge_tab_db::DbTab;
 use kludge_tab_git::GitTab;
+#[cfg(feature = "tab-db")]
+use kludge_tab_db::DbTab;
+#[cfg(feature = "tab-http")]
 use kludge_tab_http::HttpTab;
 
 use crate::{
@@ -115,13 +117,21 @@ impl App {
             Index::open(&store, embed_client, rt.clone(), config.coder.index.clone())
                 .expect("open coder index trees"),
         );
-        let tabs: Vec<Box<dyn Tab>> = vec![
-            Box::new(ExplorerTab::new(picker, lsp.clone())),
-            Box::new(HttpTab::new(store.clone(), rt.clone())),
-            Box::new(EditorTab::new(lsp, config.clone(), store.clone())),
-            Box::new(GitTab::new(rt.clone(), config.clone())),
-            Box::new(DbTab::new(store.clone(), index.clone(), rt.clone())),
-        ];
+        let mut tabs: Vec<Box<dyn Tab>> = Vec::new();
+        tabs.push(Box::new(ExplorerTab::new(picker, lsp.clone())));
+        #[cfg(feature = "tab-http")]
+        tabs.push(Box::new(HttpTab::new(store.clone(), rt.clone())));
+        tabs.push(Box::new(EditorTab::new(
+            lsp,
+            config.clone(),
+            store.clone(),
+        )));
+        tabs.push(Box::new(GitTab::new(rt.clone(), config.clone())));
+        #[cfg(feature = "tab-db")]
+        tabs.push(Box::new(DbTab::new(store.clone(), index.clone(), rt.clone())));
+        // Silence unused-when-feature-off lints for inputs that only
+        // some tabs consume.
+        let _ = (&store, &index);
         let mut roles: HashMap<TabRole, usize> = HashMap::new();
         for (i, tab) in tabs.iter().enumerate() {
             let r = tab.role();
