@@ -462,6 +462,59 @@ impl VectorStore for LanceStore {
         })
     }
 
+    fn list(
+        &self,
+        table: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<(String, serde_json::Value)>> {
+        self.block_on(async {
+            let tbl = match self.conn.open_table(&sanitize_table(table)).execute().await {
+                Ok(t) => t,
+                Err(lancedb::Error::TableNotFound { .. }) => return Ok(Vec::new()),
+                Err(e) => return Err(format!("lance list: open {table}: {e}")),
+            };
+            let total = tbl
+                .count_rows(None)
+                .await
+                .map_err(|e| format!("lance list: count {table}: {e}"))?;
+            let wanted = limit.min(total).min(i64::MAX as usize);
+            let mut stream = tbl
+                .query()
+                .select(lancedb::query::Select::columns(&["id", "payload_json"]))
+                .limit(wanted.max(1))
+                .execute()
+                .await
+                .map_err(|e| format!("lance list: query {table}: {e}"))?;
+            let mut out: Vec<(String, serde_json::Value)> =
+                Vec::with_capacity(wanted.min(4096));
+            while let Some(b) = stream
+                .try_next()
+                .await
+                .map_err(|e| format!("lance list: stream {table}: {e}"))?
+            {
+                let ids = b
+                    .column_by_name("id")
+                    .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+                let payloads = b
+                    .column_by_name("payload_json")
+                    .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+                let (Some(ids), Some(payloads)) = (ids, payloads) else {
+                    continue;
+                };
+                for i in 0..b.num_rows() {
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                    let id = ids.value(i).to_string();
+                    let payload = serde_json::from_str(payloads.value(i))
+                        .unwrap_or(serde_json::Value::Null);
+                    out.push((id, payload));
+                }
+            }
+            Ok(out)
+        })
+    }
+
     fn count(&self, table: &str) -> StorageResult<usize> {
         <Self as KvStore>::len(self, table)
     }

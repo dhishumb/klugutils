@@ -83,6 +83,12 @@ pub trait VectorStore: Send + Sync {
     fn upsert(&self, table: &str, rows: &[VectorRow]) -> StorageResult<()>;
     fn delete(&self, table: &str, ids: &[String]) -> StorageResult<()>;
     fn search(&self, table: &str, embedding: &[f32], k: usize) -> StorageResult<Vec<SearchHit>>;
+    /// Unfiltered scan — every (id, payload) in `table`, capped at
+    /// `limit`. Skips the embedding column entirely so this stays
+    /// cheap when the UI just wants to enumerate things (Notes tab
+    /// list pane, future bulk-export). Order is whatever the backend
+    /// returns; callers that need ordering sort the payload.
+    fn list(&self, table: &str, limit: usize) -> StorageResult<Vec<(String, serde_json::Value)>>;
     fn count(&self, table: &str) -> StorageResult<usize>;
     fn clear(&self, table: &str) -> StorageResult<()>;
 }

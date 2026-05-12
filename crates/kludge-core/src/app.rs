@@ -32,6 +32,8 @@ use kludge_tab_git::GitTab;
 use kludge_tab_db::DbTab;
 #[cfg(feature = "tab-http")]
 use kludge_tab_http::HttpTab;
+#[cfg(feature = "tab-notes")]
+use kludge_tab_notes::NotesTab;
 
 use crate::{
     chat::ChatPane,
@@ -118,7 +120,7 @@ impl App {
             Index::open(
                 kv.clone(),
                 vec.clone(),
-                embed_client,
+                embed_client.clone(),
                 rt.clone(),
                 config.coder.index.clone(),
             )
@@ -132,9 +134,16 @@ impl App {
         tabs.push(Box::new(GitTab::new(rt.clone(), config.clone())));
         #[cfg(feature = "tab-db")]
         tabs.push(Box::new(DbTab::new(kv.clone(), index.clone(), rt.clone())));
+        #[cfg(feature = "tab-notes")]
+        tabs.push(Box::new(NotesTab::new(
+            kv.clone(),
+            vec.clone(),
+            embed_client.clone(),
+            rt.clone(),
+        )));
         // Silence unused-when-feature-off lints for inputs that only
         // some tabs consume.
-        let _ = (&kv, &index);
+        let _ = (&kv, &vec, &embed_client, &index);
         let mut roles: HashMap<TabRole, usize> = HashMap::new();
         for (i, tab) in tabs.iter().enumerate() {
             let r = tab.role();
