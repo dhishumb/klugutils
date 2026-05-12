@@ -125,7 +125,7 @@ impl App {
         let mut tabs: Vec<Box<dyn Tab>> = Vec::new();
         tabs.push(Box::new(ExplorerTab::new(picker, lsp.clone())));
         #[cfg(feature = "tab-http")]
-        tabs.push(Box::new(HttpTab::new(store.clone(), rt.clone())));
+        tabs.push(Box::new(HttpTab::new(kv.clone(), rt.clone())));
         tabs.push(Box::new(EditorTab::new(lsp, config.clone(), kv.clone())));
         tabs.push(Box::new(GitTab::new(rt.clone(), config.clone())));
         #[cfg(feature = "tab-db")]

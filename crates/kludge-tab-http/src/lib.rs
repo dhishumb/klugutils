@@ -15,7 +15,7 @@ use ratatui::{
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 
-use kludge_storage::Store;
+use kludge_storage::KvStore;
 use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab};
 
 const REQUEST_TABS: &[&str] =
@@ -616,12 +616,7 @@ struct ScriptSpec {
 }
 
 pub struct HttpTab {
-    #[allow(dead_code)]
-    store: Arc<Store>,
-    collections_tree: sled::Tree,
-    envs_tree: sled::Tree,
-    meta_tree: sled::Tree,
-    history_tree: sled::Tree,
+    kv: Arc<dyn KvStore>,
     rt: Handle,
 
     collections: Vec<Collection>,
@@ -699,23 +694,14 @@ enum StatusKind {
 }
 
 impl HttpTab {
-    pub fn new(store: Arc<Store>, rt: Handle) -> Self {
-        let collections_tree = store.tree(TREE_COLLECTIONS).expect("open collections tree");
-        let envs_tree = store.tree(TREE_ENVS).expect("open envs tree");
-        let meta_tree = store.tree(TREE_META).expect("open meta tree");
-        let history_tree = store.tree(TREE_HISTORY).expect("open history tree");
-
-        let collections = load_collections(&collections_tree);
-        let envs = load_envs(&envs_tree);
-        let active_env = read_active_env(&meta_tree, &envs);
+    pub fn new(kv: Arc<dyn KvStore>, rt: Handle) -> Self {
+        let collections = load_collections(&*kv);
+        let envs = load_envs(&*kv);
+        let active_env = read_active_env(&*kv, &envs);
         let expanded = vec![true; collections.len()];
 
         Self {
-            store,
-            collections_tree,
-            envs_tree,
-            meta_tree,
-            history_tree,
+            kv,
             rt,
             collections,
             expanded,
@@ -813,7 +799,7 @@ impl HttpTab {
             .zip(self.expanded.iter())
             .map(|(c, e)| (c.name.clone(), *e))
             .collect();
-        self.collections = load_collections(&self.collections_tree);
+        self.collections = load_collections(&*self.kv);
         self.expanded = self
             .collections
             .iter()
@@ -828,7 +814,7 @@ impl HttpTab {
     }
 
     fn refresh_envs(&mut self) {
-        self.envs = load_envs(&self.envs_tree);
+        self.envs = load_envs(&*self.kv);
         if let Some(active) = self.active_env
             && active >= self.envs.len()
         {
@@ -837,8 +823,8 @@ impl HttpTab {
         if self.active_env.is_none() && !self.envs.is_empty() {
             self.active_env = Some(0);
             let _ = self
-                .meta_tree
-                .insert(META_ACTIVE_ENV, self.envs[0].name.as_bytes());
+                .kv
+                .put(TREE_META, META_ACTIVE_ENV, self.envs[0].name.as_bytes());
         }
         self.clamp_vars_cursor();
     }
@@ -862,20 +848,20 @@ impl HttpTab {
     fn save_collection(&mut self, idx: usize) -> Result<(), String> {
         let c = &self.collections[idx];
         let bytes = serde_json::to_vec(c).map_err(|e| e.to_string())?;
-        self.collections_tree
-            .insert(c.name.as_bytes(), bytes)
+        self.kv
+            .put(TREE_COLLECTIONS, c.name.as_bytes(), &bytes)
             .map_err(|e| e.to_string())?;
-        let _ = self.collections_tree.flush();
+        let _ = self.kv.flush();
         Ok(())
     }
 
     fn save_env(&mut self, idx: usize) -> Result<(), String> {
         let e = &self.envs[idx];
         let bytes = serde_json::to_vec(e).map_err(|e| e.to_string())?;
-        self.envs_tree
-            .insert(e.name.as_bytes(), bytes)
+        self.kv
+            .put(TREE_ENVS, e.name.as_bytes(), &bytes)
             .map_err(|e| e.to_string())?;
-        let _ = self.envs_tree.flush();
+        let _ = self.kv.flush();
         Ok(())
     }
 
@@ -1116,9 +1102,9 @@ impl HttpTab {
         self.active_env = Some(next);
         self.vars_cursor = 0;
         let _ = self
-            .meta_tree
-            .insert(META_ACTIVE_ENV, self.envs[next].name.as_bytes());
-        let _ = self.meta_tree.flush();
+            .kv
+            .put(TREE_META, META_ACTIVE_ENV, self.envs[next].name.as_bytes());
+        let _ = self.kv.flush();
         self.set_status(
             format!("env: {}", self.envs[next].name),
             StatusKind::Info,
@@ -1270,8 +1256,8 @@ impl HttpTab {
                 self.refresh_envs();
                 if let Some(i) = self.envs.iter().position(|e| e.name == name) {
                     self.active_env = Some(i);
-                    let _ = self.meta_tree.insert(META_ACTIVE_ENV, name.as_bytes());
-                    let _ = self.meta_tree.flush();
+                    let _ = self.kv.put(TREE_META, META_ACTIVE_ENV, name.as_bytes());
+                    let _ = self.kv.flush();
                 }
                 self.set_status(format!("env: {name}"), StatusKind::Info);
             }
@@ -1309,8 +1295,8 @@ impl HttpTab {
                             self.collections[col].name = old_name;
                             return;
                         }
-                        let _ = self.collections_tree.remove(old_name.as_bytes());
-                        let _ = self.collections_tree.flush();
+                        let _ = self.kv.delete(TREE_COLLECTIONS, old_name.as_bytes());
+                        let _ = self.kv.flush();
                         self.refresh_collections();
                         self.select_collection(&new_name);
                         self.set_status(format!("renamed → {new_name}"), StatusKind::Info);
@@ -1357,8 +1343,8 @@ impl HttpTab {
                         return;
                     }
                     let name = self.collections[col].name.clone();
-                    let _ = self.collections_tree.remove(name.as_bytes());
-                    let _ = self.collections_tree.flush();
+                    let _ = self.kv.delete(TREE_COLLECTIONS, name.as_bytes());
+                    let _ = self.kv.flush();
                     if matches!(self.current, Some(SidebarRef::Request { col: c, .. }) if c == col)
                         || matches!(self.current, Some(SidebarRef::Collection { col: c }) if c == col)
                     {
@@ -2702,29 +2688,25 @@ impl HttpTab {
         };
         let Ok(bytes) = serde_json::to_vec(&entry) else { return };
         let key = entry.ts.to_be_bytes();
-        let _ = self.history_tree.insert(key, bytes);
+        let _ = self.kv.put(TREE_HISTORY, &key, &bytes);
         // Trim oldest entries past the cap.
-        let len = self.history_tree.len();
+        let len = self.kv.len(TREE_HISTORY).unwrap_or(0);
         if len > HISTORY_LIMIT {
             let drop_count = len - HISTORY_LIMIT;
-            let stale: Vec<sled::IVec> = self
-                .history_tree
-                .iter()
-                .keys()
-                .take(drop_count)
-                .filter_map(|r| r.ok())
-                .collect();
+            let stale = self
+                .kv
+                .iter_keys(TREE_HISTORY, 0, drop_count)
+                .unwrap_or_default();
             for k in stale {
-                let _ = self.history_tree.remove(k);
+                let _ = self.kv.delete(TREE_HISTORY, &k);
             }
         }
-        let _ = self.history_tree.flush();
+        let _ = self.kv.flush();
     }
 
     fn load_history(&self) -> Vec<HistoryEntry> {
         let mut out: Vec<HistoryEntry> = Vec::new();
-        for r in self.history_tree.iter() {
-            let Ok((_, v)) = r else { continue };
+        for (_, v) in self.kv.iter(TREE_HISTORY, 0, usize::MAX).unwrap_or_default() {
             if let Ok(entry) = serde_json::from_slice::<HistoryEntry>(&v) {
                 out.push(entry);
             }
@@ -2766,8 +2748,8 @@ impl HttpTab {
             KeyCode::Char('d') => {
                 if let Some(entry) = self.history_cache.get(self.history_cursor) {
                     let key = entry.ts.to_be_bytes();
-                    let _ = self.history_tree.remove(key);
-                    let _ = self.history_tree.flush();
+                    let _ = self.kv.delete(TREE_HISTORY, &key);
+                    let _ = self.kv.flush();
                     self.history_cache.remove(self.history_cursor);
                     if self.history_cursor >= self.history_cache.len()
                         && !self.history_cache.is_empty()
@@ -5901,13 +5883,12 @@ fn pretty_json(body: &str, headers: &[(String, String)]) -> Option<String> {
     serde_json::to_string_pretty(&value).ok()
 }
 
-fn load_collections(tree: &sled::Tree) -> Vec<Collection> {
+fn load_collections(kv: &dyn KvStore) -> Vec<Collection> {
     let mut out: Vec<Collection> = Vec::new();
     let mut legacy_default: Option<Collection> = None;
-    let mut legacy_keys: Vec<sled::IVec> = Vec::new();
+    let mut legacy_keys: Vec<Vec<u8>> = Vec::new();
 
-    for entry in tree.iter() {
-        let Ok((k, v)) = entry else { continue };
+    for (k, v) in kv.iter(TREE_COLLECTIONS, 0, usize::MAX).unwrap_or_default() {
         if let Ok(c) = serde_json::from_slice::<Collection>(&v) {
             if !c.name.is_empty() {
                 out.push(c);
@@ -5927,26 +5908,25 @@ fn load_collections(tree: &sled::Tree) -> Vec<Collection> {
 
     if let Some(def) = legacy_default {
         for k in legacy_keys {
-            let _ = tree.remove(k);
+            let _ = kv.delete(TREE_COLLECTIONS, &k);
         }
         if let Ok(bytes) = serde_json::to_vec(&def) {
-            let _ = tree.insert(def.name.as_bytes(), bytes);
+            let _ = kv.put(TREE_COLLECTIONS, def.name.as_bytes(), &bytes);
         }
         if !out.iter().any(|c| c.name == def.name) {
             out.push(def);
         }
-        let _ = tree.flush();
+        let _ = kv.flush();
     }
 
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
 }
 
-fn load_envs(tree: &sled::Tree) -> Vec<Env> {
+fn load_envs(kv: &dyn KvStore) -> Vec<Env> {
     let mut out: Vec<Env> = Vec::new();
     let mut to_resave: Vec<Env> = Vec::new();
-    for entry in tree.iter() {
-        let Ok((_, v)) = entry else { continue };
+    for (_, v) in kv.iter(TREE_ENVS, 0, usize::MAX).unwrap_or_default() {
         if let Ok(e) = serde_json::from_slice::<Env>(&v) {
             if !e.name.is_empty() {
                 out.push(e);
@@ -5975,18 +5955,18 @@ fn load_envs(tree: &sled::Tree) -> Vec<Env> {
     }
     for e in to_resave {
         if let Ok(bytes) = serde_json::to_vec(&e) {
-            let _ = tree.insert(e.name.as_bytes(), bytes);
+            let _ = kv.put(TREE_ENVS, e.name.as_bytes(), &bytes);
         }
     }
     if !out.is_empty() {
-        let _ = tree.flush();
+        let _ = kv.flush();
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
 }
 
-fn read_active_env(meta: &sled::Tree, envs: &[Env]) -> Option<usize> {
-    let v = meta.get(META_ACTIVE_ENV).ok().flatten()?;
+fn read_active_env(kv: &dyn KvStore, envs: &[Env]) -> Option<usize> {
+    let v = kv.get(TREE_META, META_ACTIVE_ENV).ok().flatten()?;
     let name = String::from_utf8_lossy(&v).into_owned();
     envs.iter().position(|e| e.name == name)
 }
