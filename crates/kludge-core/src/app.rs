@@ -23,7 +23,7 @@ use ratatui_image::picker::Picker;
 use kludge_agents::index::Index;
 use kludge_config::Config;
 use kludge_lsp::LspManager;
-use kludge_storage::Store;
+use kludge_storage::{KvStore, Store};
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
 use kludge_tab_api::{HelpSection, Tab, TabAction, TabRole};
@@ -141,8 +141,12 @@ impl App {
         }
         let sysmon = SysMonitor::spawn(&rt);
         let help_text = Arc::new(build_help_text(&tabs));
+        // Pass the same SledStore handle to chat via the KvStore trait
+        // object. Other tabs still take `Arc<Store>` directly — they
+        // migrate to the trait in subsequent commits.
+        let kv: Arc<dyn KvStore> = store.clone();
         let mut chat =
-            ChatPane::new(GOAL, config, config_warning, rt, store, sysmon.clone(), index);
+            ChatPane::new(GOAL, config, config_warning, rt, kv, sysmon.clone(), index);
         chat.set_help_text(help_text);
         for w in keymap_warnings {
             chat.push_startup_warning(format!("keymaps: {w}"));

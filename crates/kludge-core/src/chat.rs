@@ -24,7 +24,7 @@ use kludge_agents::index::Index;
 use kludge_agents::plan::{Plan, PlanSource, extract_plan};
 use kludge_agents::router::{MatchInput, route};
 use kludge_agents::{AgentEvent, AgentManager, Usage};
-use kludge_storage::Store;
+use kludge_storage::KvStore;
 
 use kludge_config::Config;
 use crate::rules::{Rules, Severity};
@@ -74,7 +74,7 @@ pub struct ChatPane {
 
     apply: Option<ApplyState>,
 
-    transcripts_tree: sled::Tree,
+    kv: Arc<dyn KvStore>,
     ctx_jobs: Vec<CtxJob>,
     index: Arc<Index>,
     rules: Rules,
@@ -273,13 +273,10 @@ impl ChatPane {
         config: Arc<Config>,
         config_warning: Option<String>,
         rt: Handle,
-        store: Arc<Store>,
+        kv: Arc<dyn KvStore>,
         sysmon: Arc<crate::sysmon::SysMonitor>,
         index: Arc<Index>,
     ) -> Self {
-        let transcripts_tree = store
-            .tree(TREE_TRANSCRIPTS)
-            .expect("open chat/transcripts tree");
         let agents = AgentManager::new(config.clone(), rt.clone());
         let coder = Coder::new(config.clone());
         let (rules, rule_warnings) = Rules::load();
@@ -313,7 +310,7 @@ impl ChatPane {
             next_turn_id: 1,
             embeddings: None,
             apply: None,
-            transcripts_tree,
+            kv,
             ctx_jobs: Vec::new(),
             index,
             rules,
@@ -1458,9 +1455,9 @@ impl ChatPane {
                 return;
             }
         };
-        match self.transcripts_tree.insert(name.as_bytes(), bytes) {
+        match self.kv.put(TREE_TRANSCRIPTS, name.as_bytes(), &bytes) {
             Ok(_) => {
-                let _ = self.transcripts_tree.flush();
+                let _ = self.kv.flush();
                 self.transcript.push(Entry::System(format!(
                     "saved transcript: {name} ({} entries)",
                     saved.entries.len()
@@ -1478,7 +1475,7 @@ impl ChatPane {
                 .push(Entry::Error("usage: !load <name>".into()));
             return;
         };
-        let bytes = match self.transcripts_tree.get(name.as_bytes()) {
+        let bytes = match self.kv.get(TREE_TRANSCRIPTS, name.as_bytes()) {
             Ok(Some(b)) => b,
             Ok(None) => {
                 self.transcript
@@ -2681,10 +2678,10 @@ impl ChatPane {
 
     fn cmd_transcripts(&mut self) {
         let names: Vec<String> = self
-            .transcripts_tree
-            .iter()
-            .keys()
-            .filter_map(|k| k.ok())
+            .kv
+            .iter_keys(TREE_TRANSCRIPTS, 0, usize::MAX)
+            .unwrap_or_default()
+            .into_iter()
             .map(|k| String::from_utf8_lossy(&k).into_owned())
             .collect();
         if names.is_empty() {
