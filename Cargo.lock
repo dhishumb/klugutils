@@ -1725,6 +1725,7 @@ dependencies = [
  "kludge-lsp",
  "kludge-storage",
  "kludge-tab-api",
+ "kludge-tab-editor",
  "kludge-tab-explorer",
  "lsp-types",
  "portable-pty",
@@ -1786,6 +1787,20 @@ version = "0.1.0"
 [[package]]
 name = "kludge-tab-editor"
 version = "0.1.0"
+dependencies = [
+ "arboard",
+ "crossterm",
+ "edtui",
+ "kludge-buffer",
+ "kludge-config",
+ "kludge-lsp",
+ "kludge-storage",
+ "kludge-tab-api",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "sled",
+]
 
 [[package]]
 name = "kludge-tab-explorer"

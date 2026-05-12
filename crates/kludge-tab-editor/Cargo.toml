@@ -4,3 +4,21 @@ version = "0.1.0"
 edition = "2024"
 description = "kludge Editor tab — multi-buffer vim-modal editor (core, always built)"
 license = "MIT"
+
+[dependencies]
+kludge-buffer  = { path = "../kludge-buffer" }
+kludge-config  = { path = "../kludge-config" }
+kludge-lsp     = { path = "../kludge-lsp" }
+kludge-storage = { path = "../kludge-storage" }
+kludge-tab-api = { path = "../kludge-tab-api" }
+
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+edtui = "0.11.3"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.149"
+# Workspace persistence still reaches into the raw sled::Tree; Phase 2
+# replaces this with a trait on `kludge-storage`.
+sled = "0.34.7"
+# System clipboard for Y/P (yank-to-clipboard / paste-from-clipboard).
+arboard = "3"

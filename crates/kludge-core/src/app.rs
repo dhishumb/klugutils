@@ -23,6 +23,7 @@ use ratatui_image::picker::Picker;
 use kludge_config::Config;
 use kludge_lsp::LspManager;
 use kludge_storage::Store;
+use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
 
 use crate::{
@@ -31,9 +32,7 @@ use crate::{
     keymaps::{Action, KeyMap},
     process_view::{ProcessOutcome, ProcessView},
     sysmon::SysMonitor,
-    tabs::{
-        HelpSection, Tab, TabAction, db::DbTab, editor::EditorTab, git::GitTab, http::HttpTab,
-    },
+    tabs::{HelpSection, Tab, TabAction, db::DbTab, git::GitTab, http::HttpTab},
     term::TerminalPane,
 };
 use std::sync::Arc;

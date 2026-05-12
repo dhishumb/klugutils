@@ -13,6 +13,5 @@
 pub use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction};
 
 pub mod db;
-pub mod editor;
 pub mod git;
 pub mod http;

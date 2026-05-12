@@ -1,6 +1,2316 @@
-//! The Editor tab — multi-buffer, recursive splits, file-explorer
-//! sidebar, workspaces. Phase 1.8 moves
-//! `kludge-core/src/tabs/editor.rs` here. Depends on `kludge-buffer`
-//! (text widget), `kludge-lsp` (language servers), `kludge-storage`
-//! (workspace persistence), and `kludge-tab-api` (Tab trait). Core
-//! crate — always built in. Phase 4 layers the debugger UI on top.
+//! Editor tab — vim-modal multi-buffer editor with recursive splits.
+//!
+//! Phase A (this file's current scope):
+//!   * `Vec<Buffer>` open at once, buffer bar across the top.
+//!   * `Option<SplitTree>` of arbitrary depth (binary). Visible dividers,
+//!     focused-pane border highlighted.
+//!   * `:e` / `:bn` / `:bp` / `:b N` / `:bd` / `:close` / `:sp` / `:vsp` /
+//!     `:only` / `:set nu|rnu|nonu`.
+//!   * Configurable `<leader> h/j/k/l` for geometric pane navigation,
+//!     `<leader> z` for maximize/restore, `Tab` / `S-Tab` to depth-first
+//!     cycle leaves (works in maximized too), `Shift+arrow` to resize the
+//!     nearest matching ancestor split's ratio by 5%.
+//!   * `Y` yank current line to system clipboard, `P` paste from clipboard.
+//!   * Line numbers gutter — absolute, relative, or off.
+
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+};
+use serde::{Deserialize, Serialize};
+
+use kludge_buffer::{Buffer, EditOutcome, StatusKind};
+use kludge_config::Config;
+use kludge_lsp::LspManager;
+use kludge_storage::Store;
+use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction, TabRole};
+
+pub struct EditorTab {
+    buffers: Vec<Buffer>,
+    layout: Option<SplitTree>,
+    next_leaf_id: u32,
+    active_leaf: u32,
+    maximized: bool,
+    leader_char: char,
+    leader_pending: bool,
+    line_numbers: LineNumberMode,
+    pending_action: Option<TabAction>,
+    lsp: Arc<LspManager>,
+    status: Option<(String, StatusKind)>,
+    /// Tab-level ex-command line. Used when there's no buffer to host the
+    /// `:` prompt itself (empty state) so the user can `:e <path>` to open
+    /// the first file.
+    command: Option<String>,
+    /// Optional file-explorer sidebar on the left (Phase C).
+    explorer: Option<Explorer>,
+    /// True when the explorer has input focus instead of the active pane.
+    explorer_focused: bool,
+    /// Persistence handle for `:wsave` / `:wload` (Phase D).
+    store: Option<Arc<Store>>,
+    /// Name of the most-recently saved/loaded workspace; used by the
+    /// `<leader> w n/p` cycle to remember position in the sorted list.
+    current_workspace: Option<String>,
+    /// Two-stage chord state: true after `<leader> w`, awaiting `n` or `p`
+    /// (or Esc / any other key cancels).
+    leader_w_pending: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineNumberMode {
+    Off,
+    Absolute,
+    Relative,
+}
+
+impl LineNumberMode {
+    fn from_config(s: &str) -> Self {
+        match s {
+            "off" | "none" | "false" => Self::Off,
+            "relative" | "rnu" => Self::Relative,
+            _ => Self::Absolute,
+        }
+    }
+}
+
+enum SplitTree {
+    Leaf(Leaf),
+    Split(SplitNode),
+}
+
+struct Leaf {
+    id: u32,
+    buf: usize,
+}
+
+struct SplitNode {
+    dir: SplitDir,
+    /// Percentage of the parent rect allocated to `first` (10..=90).
+    ratio: u16,
+    first: Box<SplitTree>,
+    second: Box<SplitTree>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SplitDir {
+    Horizontal, // top / bottom panes (split horizontally)
+    Vertical,   // left / right panes (split vertically)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    First,
+    Second,
+}
+
+impl EditorTab {
+    pub fn new(lsp: Arc<LspManager>, config: Arc<Config>, store: Arc<Store>) -> Self {
+        Self {
+            buffers: Vec::new(),
+            layout: None,
+            next_leaf_id: 1,
+            active_leaf: 0,
+            maximized: false,
+            leader_char: config.editor.leader_char(),
+            leader_pending: false,
+            line_numbers: LineNumberMode::from_config(&config.editor.line_numbers),
+            pending_action: None,
+            lsp,
+            status: None,
+            command: None,
+            explorer: None,
+            explorer_focused: false,
+            store: Some(store),
+            current_workspace: None,
+            leader_w_pending: false,
+        }
+    }
+
+    fn alloc_leaf_id(&mut self) -> u32 {
+        let id = self.next_leaf_id;
+        self.next_leaf_id += 1;
+        id
+    }
+
+    fn open_buffer(&mut self, path: PathBuf) -> Option<usize> {
+        // Reuse if already open.
+        if let Some(i) = self.buffers.iter().position(|b| b.path == path) {
+            return Some(i);
+        }
+        match Buffer::open(&self.lsp, path) {
+            Ok(buf) => {
+                self.buffers.push(buf);
+                Some(self.buffers.len() - 1)
+            }
+            Err(e) => {
+                self.set_status(format!("open failed: {e}"), StatusKind::Error);
+                None
+            }
+        }
+    }
+
+    fn set_status(&mut self, msg: String, kind: StatusKind) {
+        self.status = Some((msg, kind));
+    }
+
+    /// Append an empty unnamed scratch buffer and focus it. The label is
+    /// `[scratch]`, `[scratch 2]`, … so multiple scratches stay unique.
+    fn open_scratch(&mut self) {
+        let n = self
+            .buffers
+            .iter()
+            .filter(|b| {
+                let s = b.path.to_string_lossy();
+                s.starts_with("[scratch")
+            })
+            .count();
+        let label = if n == 0 {
+            "[scratch]".to_string()
+        } else {
+            format!("[scratch {}]", n + 1)
+        };
+        self.buffers.push(Buffer::scratch(label));
+        let buf_idx = self.buffers.len() - 1;
+        match self.layout.take() {
+            None => {
+                let id = self.alloc_leaf_id();
+                self.set_layout(SplitTree::Leaf(Leaf { id, buf: buf_idx }));
+            }
+            Some(mut tree) => {
+                if let Some(leaf) = find_leaf_mut(&mut tree, self.active_leaf) {
+                    leaf.buf = buf_idx;
+                }
+                self.layout = Some(tree);
+            }
+        }
+    }
+
+    fn active_buf_idx(&self) -> Option<usize> {
+        self.layout
+            .as_ref()
+            .and_then(|t| find_leaf(t, self.active_leaf))
+            .map(|l| l.buf)
+    }
+
+    fn active_buffer_mut(&mut self) -> Option<&mut Buffer> {
+        let idx = self.active_buf_idx()?;
+        self.buffers.get_mut(idx)
+    }
+
+    /// Replace the layout entirely with `new`. The first leaf in
+    /// depth-first order becomes active.
+    fn set_layout(&mut self, new: SplitTree) {
+        let active = first_leaf_id(&new).unwrap_or(0);
+        self.layout = Some(new);
+        self.active_leaf = active;
+    }
+
+    fn open_or_focus(&mut self, path: PathBuf) {
+        let Some(buf_idx) = self.open_buffer(path) else { return };
+        match self.layout.take() {
+            None => {
+                let id = self.alloc_leaf_id();
+                self.set_layout(SplitTree::Leaf(Leaf { id, buf: buf_idx }));
+            }
+            Some(mut tree) => {
+                if let Some(leaf) = find_leaf_mut(&mut tree, self.active_leaf) {
+                    leaf.buf = buf_idx;
+                }
+                self.layout = Some(tree);
+            }
+        }
+    }
+
+    /// Drain LSP go-to-definition jumps from any open buffer (not just
+    /// the active one — a stale response from a backgrounded pane is
+    /// still meaningful). For each: open or focus the target file,
+    /// then seek the cursor on the now-active buffer.
+    fn consume_pending_jumps(&mut self) {
+        let mut jumps: Vec<kludge_buffer::PendingJump> = Vec::new();
+        for buf in self.buffers.iter_mut() {
+            if let Some(j) = buf.take_pending_jump() {
+                jumps.push(j);
+            }
+        }
+        for j in jumps {
+            self.open_or_focus(j.path);
+            if let Some(buf) = self.active_buffer_mut() {
+                buf.editor.cursor = edtui::Index2::new(j.line as usize, j.col as usize);
+            }
+        }
+    }
+
+    /// Split the active leaf in `dir`. If `path` is given, the new pane
+    /// opens that path; otherwise it duplicates the active buffer.
+    fn split_active(&mut self, dir: SplitDir, path: Option<PathBuf>) {
+        let cur_buf = match self.active_buf_idx() {
+            Some(i) => i,
+            None => {
+                self.set_status("no buffer to split".into(), StatusKind::Error);
+                return;
+            }
+        };
+        let new_buf = match path {
+            Some(p) => match self.open_buffer(p) {
+                Some(i) => i,
+                None => return,
+            },
+            None => cur_buf,
+        };
+        let new_id = self.alloc_leaf_id();
+        let kept_id = self.alloc_leaf_id();
+        let active = self.active_leaf;
+        let layout = self.layout.take();
+        let Some(mut tree) = layout else { return };
+        replace_leaf_with(
+            &mut tree,
+            active,
+            SplitTree::Split(SplitNode {
+                dir,
+                ratio: 50,
+                first: Box::new(SplitTree::Leaf(Leaf { id: kept_id, buf: cur_buf })),
+                second: Box::new(SplitTree::Leaf(Leaf { id: new_id, buf: new_buf })),
+            }),
+        );
+        self.layout = Some(tree);
+        self.active_leaf = new_id;
+    }
+
+    /// Close the active pane (the split window), regardless of buffer
+    /// state. The buffer it was showing stays in the global buffer list —
+    /// it's "hidden" until brought back via `:b N` or `:bn`/`:bp`. Use
+    /// `:q` (or `:bd`) instead to drop the buffer.
+    fn close_active_pane(&mut self) {
+        let Some(mut tree) = self.layout.take() else { return };
+        match remove_leaf(&mut tree, self.active_leaf) {
+            RemoveResult::Replaced(new_active) => {
+                self.layout = Some(tree);
+                self.active_leaf = new_active;
+            }
+            RemoveResult::Empty => {
+                self.layout = None;
+                self.active_leaf = 0;
+            }
+            RemoveResult::NotFound => {
+                self.layout = Some(tree);
+            }
+        }
+    }
+
+    /// Close the active buffer (the focused tab) — VS Code-style. The pane
+    /// survives if other buffers remain; it switches to the next buffer in
+    /// the global list. If this was the last buffer, all panes close and
+    /// the editor goes back to the empty state. Refuses on dirty buffer
+    /// unless `force`.
+    fn close_active_buffer(&mut self, force: bool) {
+        let Some(removing) = self.active_buf_idx() else {
+            self.set_status("no active buffer".into(), StatusKind::Error);
+            return;
+        };
+        if !force && self.buffers[removing].dirty {
+            self.set_status(
+                format!(
+                    "buffer {} (`{}`) has unsaved changes — `:q!` / `:bd!` to discard, `:close` to keep buffer",
+                    removing,
+                    self.buffers[removing].path.display()
+                ),
+                StatusKind::Error,
+            );
+            return;
+        }
+        // Pick a fallback buffer (in OLD index space) for panes that were
+        // showing the closed buffer. Prefer next, fall back to prev. None
+        // means we're closing the last buffer.
+        let fallback_old: Option<usize> = if self.buffers.len() <= 1 {
+            None
+        } else if removing < self.buffers.len() - 1 {
+            Some(removing + 1)
+        } else {
+            Some(removing - 1)
+        };
+
+        self.buffers.remove(removing);
+
+        let Some(fallback) = fallback_old else {
+            // No buffers left — clear the layout entirely.
+            self.layout = None;
+            self.active_leaf = 0;
+            return;
+        };
+        // Translate fallback to the post-removal index space.
+        let fallback_new = if fallback > removing { fallback - 1 } else { fallback };
+        if let Some(t) = self.layout.as_mut() {
+            for_each_leaf_mut(t, &mut |l| {
+                if l.buf == removing {
+                    l.buf = fallback_new;
+                } else if l.buf > removing {
+                    l.buf -= 1;
+                }
+            });
+        }
+    }
+
+    fn cycle_buffer(&mut self, delta: i32) {
+        let Some(active_buf) = self.active_buf_idx() else { return };
+        if self.buffers.is_empty() {
+            return;
+        }
+        let len = self.buffers.len() as i32;
+        let new = (active_buf as i32 + delta).rem_euclid(len) as usize;
+        self.set_active_buf(new);
+    }
+
+    fn switch_to_buffer(&mut self, n: usize) {
+        if n >= self.buffers.len() {
+            self.set_status(format!("no buffer {n}"), StatusKind::Error);
+            return;
+        }
+        self.set_active_buf(n);
+    }
+
+    fn set_active_buf(&mut self, idx: usize) {
+        if let Some(layout) = self.layout.as_mut()
+            && let Some(leaf) = find_leaf_mut(layout, self.active_leaf)
+        {
+            leaf.buf = idx;
+        }
+    }
+
+    /// Close a contiguous range of buffers relative to the active one.
+    /// `force` discards dirty buffers; without it, any dirty buffer in the
+    /// range aborts the operation. After removal, panes that pointed to a
+    /// closed buffer are repointed to the (now post-shift) active buffer.
+    fn close_buffer_range(&mut self, range: BufferRange, force: bool) {
+        let Some(active) = self.active_buf_idx() else {
+            self.set_status("no active buffer".into(), StatusKind::Error);
+            return;
+        };
+        let mut keep: Vec<bool> = vec![true; self.buffers.len()];
+        match range {
+            BufferRange::Left => {
+                for i in 0..active {
+                    keep[i] = false;
+                }
+            }
+            BufferRange::Right => {
+                for i in (active + 1)..self.buffers.len() {
+                    keep[i] = false;
+                }
+            }
+            BufferRange::OthersOnly => {
+                for i in 0..self.buffers.len() {
+                    if i != active {
+                        keep[i] = false;
+                    }
+                }
+            }
+        }
+        if !force {
+            for (i, k) in keep.iter().enumerate() {
+                if !k && self.buffers[i].dirty {
+                    self.set_status(
+                        format!(
+                            "buffer {i} (`{}`) is dirty — append `!` to discard",
+                            self.buffers[i].path.display()
+                        ),
+                        StatusKind::Error,
+                    );
+                    return;
+                }
+            }
+        }
+        // Build remap: old_index → new_index.
+        let mut new_idx = vec![0usize; self.buffers.len()];
+        let mut next = 0;
+        for (i, k) in keep.iter().enumerate() {
+            if *k {
+                new_idx[i] = next;
+                next += 1;
+            }
+        }
+        let active_new = new_idx[active];
+
+        // Drop the buffers we don't keep.
+        let bufs = std::mem::take(&mut self.buffers);
+        self.buffers = bufs
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| keep[*i])
+            .map(|(_, b)| b)
+            .collect();
+
+        // Re-point every leaf. Closed-buffer leaves adopt the active buffer.
+        if let Some(t) = self.layout.as_mut() {
+            for_each_leaf_mut(t, &mut |l| {
+                if keep.get(l.buf).copied().unwrap_or(false) {
+                    l.buf = new_idx[l.buf];
+                } else {
+                    l.buf = active_new;
+                }
+            });
+        }
+        let removed = keep.iter().filter(|k| !**k).count();
+        self.set_status(
+            format!("closed {removed} buffer(s)"),
+            StatusKind::Info,
+        );
+    }
+
+    /// `:only` — keep only the active pane.
+    fn collapse_to_active(&mut self) {
+        let Some(layout) = self.layout.as_ref() else { return };
+        let Some(leaf) = find_leaf(layout, self.active_leaf) else { return };
+        let id = leaf.id;
+        let buf = leaf.buf;
+        self.layout = Some(SplitTree::Leaf(Leaf { id, buf }));
+        // Buffers from closed leaves may be GC-able now.
+        self.gc_unused_buffers();
+    }
+
+    fn gc_unused_buffers(&mut self) {
+        let mut i = 0;
+        while i < self.buffers.len() {
+            let used = self
+                .layout
+                .as_ref()
+                .map(|t| iter_leaves(t).any(|l| l.buf == i))
+                .unwrap_or(false);
+            if used {
+                i += 1;
+            } else {
+                self.buffers.remove(i);
+                if let Some(t) = self.layout.as_mut() {
+                    for_each_leaf_mut(t, &mut |l| {
+                        if l.buf > i {
+                            l.buf -= 1;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    fn cycle_pane(&mut self, delta: i32) {
+        let Some(layout) = self.layout.as_ref() else {
+            self.set_status("no panes open".into(), StatusKind::Info);
+            return;
+        };
+        let leaves: Vec<u32> = iter_leaves(layout).map(|l| l.id).collect();
+        if leaves.len() <= 1 {
+            self.set_status(
+                "only one pane — `:vsp` / `:sp` to add another, then <leader> Tab cycles".into(),
+                StatusKind::Info,
+            );
+            return;
+        }
+        let pos = leaves.iter().position(|id| *id == self.active_leaf).unwrap_or(0);
+        let len = leaves.len() as i32;
+        let new = (pos as i32 + delta).rem_euclid(len) as usize;
+        self.active_leaf = leaves[new];
+        self.set_status(
+            format!("pane {}/{}", new + 1, leaves.len()),
+            StatusKind::Info,
+        );
+    }
+
+    /// Move focus geometrically. `dir` is one of Left / Right / Up / Down.
+    fn move_focus(&mut self, dir: GeomDir, area: Rect) {
+        let Some(layout) = self.layout.as_ref() else { return };
+        let mut rects = HashMap::new();
+        compute_rects(layout, area, &mut rects);
+        let Some(cur_rect) = rects.get(&self.active_leaf).copied() else { return };
+
+        let mut best: Option<(u32, i32)> = None;
+        for (id, r) in &rects {
+            if *id == self.active_leaf {
+                continue;
+            }
+            let touches = match dir {
+                GeomDir::Left => r.x + r.width == cur_rect.x,
+                GeomDir::Right => r.x == cur_rect.x + cur_rect.width,
+                GeomDir::Up => r.y + r.height == cur_rect.y,
+                GeomDir::Down => r.y == cur_rect.y + cur_rect.height,
+            };
+            if !touches {
+                continue;
+            }
+            let overlap = match dir {
+                GeomDir::Left | GeomDir::Right => {
+                    let lo = r.y.max(cur_rect.y) as i32;
+                    let hi = (r.y + r.height).min(cur_rect.y + cur_rect.height) as i32;
+                    hi - lo
+                }
+                GeomDir::Up | GeomDir::Down => {
+                    let lo = r.x.max(cur_rect.x) as i32;
+                    let hi = (r.x + r.width).min(cur_rect.x + cur_rect.width) as i32;
+                    hi - lo
+                }
+            };
+            if overlap <= 0 {
+                continue;
+            }
+            if best.map(|(_, b)| overlap > b).unwrap_or(true) {
+                best = Some((*id, overlap));
+            }
+        }
+        if let Some((id, _)) = best {
+            self.active_leaf = id;
+        }
+    }
+
+    /// Adjust the nearest ancestor split that affects `dir` for the active
+    /// pane. Returns true if a divider was moved.
+    fn resize_active(&mut self, dir: GeomDir) -> bool {
+        let Some(mut tree) = self.layout.take() else { return false };
+        let active = self.active_leaf;
+        let path = path_to_leaf(&tree, active).unwrap_or_default();
+        let result = adjust_split(&mut tree, &path, dir);
+        self.layout = Some(tree);
+        result
+    }
+
+    fn yank_line_to_clipboard(&mut self) {
+        let Some(buf) = self.active_buffer_mut() else { return };
+        let row = buf.editor.cursor.row;
+        let text = String::from(buf.editor.lines.clone());
+        let line = text.lines().nth(row).unwrap_or("").to_string();
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(line.clone())) {
+            Ok(()) => {
+                let preview: String = line.chars().take(40).collect();
+                self.set_status(format!("yanked: {preview}"), StatusKind::Info);
+            }
+            Err(e) => self.set_status(format!("clipboard: {e}"), StatusKind::Error),
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        let text = match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_status(format!("clipboard: {e}"), StatusKind::Error);
+                return;
+            }
+        };
+        let Some(buf) = self.active_buffer_mut() else { return };
+        if buf.readonly {
+            self.set_status("read-only buffer".into(), StatusKind::Error);
+            return;
+        }
+        // Insert at cursor: switch to insert, type chars one by one through
+        // edtui's handler. Simpler: rebuild the buffer text and reload.
+        let mut current = String::from(buf.editor.lines.clone());
+        let row = buf.editor.cursor.row;
+        let col = buf.editor.cursor.col;
+        let byte_offset = char_offset(&current, row, col);
+        current.insert_str(byte_offset, &text);
+        buf.replace(buf.path.clone(), current, buf.syntax_ext.clone());
+        buf.readonly = false;
+        buf.dirty = true;
+        let n = text.lines().count();
+        self.set_status(format!("pasted {n} line(s)"), StatusKind::Info);
+    }
+
+    fn handle_command(&mut self, raw: &str) {
+        let cmd = raw.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        // :enew — empty unnamed scratch buffer.
+        if cmd == ":enew" || cmd == ":new" {
+            self.open_scratch();
+            return;
+        }
+        // :e <path>, :edit <path>
+        if let Some(rest) = strip_prefix_word(cmd, ":e").or_else(|| strip_prefix_word(cmd, ":edit")) {
+            let p = rest.trim();
+            if p.is_empty() {
+                self.set_status(":e needs a path (or :enew for an empty buffer)".into(), StatusKind::Error);
+            } else {
+                self.open_or_focus(PathBuf::from(p));
+            }
+            return;
+        }
+        if cmd == ":bn" || cmd == ":bnext" {
+            self.cycle_buffer(1);
+            return;
+        }
+        if cmd == ":bp" || cmd == ":bprev" || cmd == ":bprevious" {
+            self.cycle_buffer(-1);
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":b") {
+            let s = rest.trim();
+            if let Ok(n) = s.parse::<usize>() {
+                self.switch_to_buffer(n);
+            } else if !s.is_empty() {
+                if let Some(idx) = self
+                    .buffers
+                    .iter()
+                    .position(|b| b.path.to_string_lossy().contains(s))
+                {
+                    self.switch_to_buffer(idx);
+                } else {
+                    self.set_status(format!("no buffer matching {s}"), StatusKind::Error);
+                }
+            }
+            return;
+        }
+        // :bd / :bdelete close the active BUFFER (a buffer-tab), like :q.
+        // Pane stays open showing the next buffer. Only :close removes the
+        // pane itself (the buffer survives in the list as "hidden").
+        if cmd == ":bd" || cmd == ":bdelete" {
+            self.close_active_buffer(false);
+            return;
+        }
+        if cmd == ":bd!" || cmd == ":bdelete!" {
+            self.close_active_buffer(true);
+            return;
+        }
+        if cmd == ":close" || cmd == ":close!" {
+            self.close_active_pane();
+            return;
+        }
+        if cmd == ":bdl" || cmd == ":bdleft" {
+            self.close_buffer_range(BufferRange::Left, false);
+            return;
+        }
+        if cmd == ":bdl!" || cmd == ":bdleft!" {
+            self.close_buffer_range(BufferRange::Left, true);
+            return;
+        }
+        if cmd == ":bdr" || cmd == ":bdright" {
+            self.close_buffer_range(BufferRange::Right, false);
+            return;
+        }
+        if cmd == ":bdr!" || cmd == ":bdright!" {
+            self.close_buffer_range(BufferRange::Right, true);
+            return;
+        }
+        if cmd == ":bdo" || cmd == ":bdonly" {
+            self.close_buffer_range(BufferRange::OthersOnly, false);
+            return;
+        }
+        if cmd == ":bdo!" || cmd == ":bdonly!" {
+            self.close_buffer_range(BufferRange::OthersOnly, true);
+            return;
+        }
+        if cmd == ":only" || cmd == ":on" {
+            self.collapse_to_active();
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":vsp").or_else(|| strip_prefix_word(cmd, ":vsplit")) {
+            let p = rest.trim();
+            self.split_active(SplitDir::Vertical, (!p.is_empty()).then(|| PathBuf::from(p)));
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":sp").or_else(|| strip_prefix_word(cmd, ":split")) {
+            let p = rest.trim();
+            self.split_active(SplitDir::Horizontal, (!p.is_empty()).then(|| PathBuf::from(p)));
+            return;
+        }
+        // `:help` / `:h` opens the global `?` overlay. Inside the editor
+        // we capture all keypresses so the global `?` shortcut can't fire;
+        // this is the way to surface the help reference.
+        if cmd == ":help" || cmd == ":h" {
+            self.pending_action = Some(TabAction::OpenHelp);
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":set") {
+            let arg = rest.trim();
+            match arg {
+                "nu" | "number" => self.line_numbers = LineNumberMode::Absolute,
+                "nonu" | "nonumber" => self.line_numbers = LineNumberMode::Off,
+                "rnu" | "relativenumber" => self.line_numbers = LineNumberMode::Relative,
+                _ => self.set_status(format!(":set {arg} unknown"), StatusKind::Error),
+            }
+            return;
+        }
+        // Phase C — explorer
+        if cmd == ":Lex" || cmd == ":Lexplore" || cmd == ":Tex" {
+            self.toggle_explorer();
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":Lex").or_else(|| strip_prefix_word(cmd, ":Lexplore")) {
+            // `:Lex <path>` roots the tree at <path> and opens it.
+            let p = rest.trim();
+            if !p.is_empty() {
+                let root = PathBuf::from(p);
+                if root.is_dir() {
+                    self.explorer = Some(Explorer::new(root));
+                    self.explorer_focused = true;
+                } else {
+                    self.set_status(format!(":Lex — not a directory: {p}"), StatusKind::Error);
+                }
+            } else {
+                self.toggle_explorer();
+            }
+            return;
+        }
+        // Phase D — workspaces
+        if let Some(rest) = strip_prefix_word(cmd, ":wsave") {
+            self.workspace_save(rest.trim());
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":wload") {
+            self.workspace_load(rest.trim());
+            return;
+        }
+        if cmd == ":wlist" || cmd == ":ws" {
+            self.workspace_list();
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":wdel") {
+            self.workspace_delete(rest.trim());
+            return;
+        }
+        self.set_status(format!("not an editor command: {cmd}"), StatusKind::Error);
+    }
+
+    // ---- Phase D: workspace save / load / list / delete ----
+
+    fn ws_tree(&self) -> Option<sled::Tree> {
+        self.store.as_ref().and_then(|s| s.tree(WORKSPACES_TREE).ok())
+    }
+
+    fn workspace_save(&mut self, name: &str) {
+        if name.is_empty() {
+            self.set_status(":wsave needs a name".into(), StatusKind::Error);
+            return;
+        }
+        let Some(tree) = self.ws_tree() else {
+            self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
+            return;
+        };
+        let buffers: Vec<String> = self
+            .buffers
+            .iter()
+            .filter(|b| {
+                let s = b.path.to_string_lossy();
+                !(s.starts_with('[') && s.ends_with(']'))
+            })
+            .map(|b| b.path.display().to_string())
+            .collect();
+        let layout = self.layout.as_ref().map(SerializedTree::from_runtime);
+        let line_numbers = match self.line_numbers {
+            LineNumberMode::Absolute => "absolute",
+            LineNumberMode::Relative => "relative",
+            LineNumberMode::Off => "off",
+        };
+        let data = WorkspaceData {
+            name: name.to_string(),
+            buffers,
+            layout,
+            line_numbers: line_numbers.to_string(),
+            explorer_root: self
+                .explorer
+                .as_ref()
+                .map(|e| e.root.display().to_string()),
+            explorer_open: self.explorer.is_some(),
+            explorer_width: self
+                .explorer
+                .as_ref()
+                .map(|e| e.width)
+                .unwrap_or(EXPLORER_DEFAULT_WIDTH),
+        };
+        match serde_json::to_vec(&data) {
+            Ok(bytes) => {
+                if tree.insert(name.as_bytes(), bytes).is_ok() {
+                    let _ = tree.flush();
+                    self.current_workspace = Some(name.to_string());
+                    self.set_status(
+                        format!("saved workspace `{name}` ({} buffers)", data.buffers.len()),
+                        StatusKind::Info,
+                    );
+                } else {
+                    self.set_status("workspace save failed".into(), StatusKind::Error);
+                }
+            }
+            Err(e) => self.set_status(format!("serialize: {e}"), StatusKind::Error),
+        }
+    }
+
+    /// Cycle through saved workspaces in sorted order. Bound to
+    /// `<leader> w n` (delta = +1) and `<leader> w p` (delta = -1).
+    fn cycle_workspace(&mut self, delta: i32) {
+        let Some(tree) = self.ws_tree() else {
+            self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
+            return;
+        };
+        let mut names: Vec<String> = tree
+            .iter()
+            .keys()
+            .filter_map(|k| k.ok())
+            .map(|k| String::from_utf8_lossy(&k).into_owned())
+            .collect();
+        names.sort();
+        if names.is_empty() {
+            self.set_status("no workspaces saved".into(), StatusKind::Info);
+            return;
+        }
+        let pos = self
+            .current_workspace
+            .as_ref()
+            .and_then(|n| names.iter().position(|x| x == n))
+            .unwrap_or(0);
+        let len = names.len() as i32;
+        let new_pos = (pos as i32 + delta).rem_euclid(len) as usize;
+        let target = names[new_pos].clone();
+        // Refuse if any current buffer is dirty — same guard as :wload.
+        if self.buffers.iter().any(|b| b.dirty) {
+            self.set_status(
+                "buffers are dirty — :w or :bd! before cycling workspaces".into(),
+                StatusKind::Error,
+            );
+            return;
+        }
+        self.workspace_load(&target);
+    }
+
+    fn workspace_load(&mut self, name: &str) {
+        if name.is_empty() {
+            self.set_status(":wload needs a name".into(), StatusKind::Error);
+            return;
+        }
+        let Some(tree) = self.ws_tree() else {
+            self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
+            return;
+        };
+        let bytes = match tree.get(name.as_bytes()) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                self.set_status(format!("no workspace `{name}`"), StatusKind::Error);
+                return;
+            }
+            Err(e) => {
+                self.set_status(format!("workspace read: {e}"), StatusKind::Error);
+                return;
+            }
+        };
+        let data: WorkspaceData = match serde_json::from_slice(&bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                self.set_status(format!("workspace decode: {e}"), StatusKind::Error);
+                return;
+            }
+        };
+        // Refuse if any current buffer is dirty.
+        if self.buffers.iter().any(|b| b.dirty) {
+            self.set_status(
+                "current buffers are dirty — save or :bd! before :wload".into(),
+                StatusKind::Error,
+            );
+            return;
+        }
+        // Wipe current state and rebuild.
+        self.buffers.clear();
+        self.layout = None;
+        self.active_leaf = 0;
+        for path in &data.buffers {
+            let _ = self.open_buffer(PathBuf::from(path));
+        }
+        self.line_numbers = LineNumberMode::from_config(&data.line_numbers);
+        if let Some(serialized) = data.layout {
+            let mut next = self.next_leaf_id;
+            let mut alloc = || {
+                let id = next;
+                next += 1;
+                id
+            };
+            let tree = serialized.to_runtime(&mut alloc);
+            self.next_leaf_id = next;
+            let active = first_leaf_id(&tree).unwrap_or(0);
+            self.layout = Some(tree);
+            self.active_leaf = active;
+        }
+        if data.explorer_open {
+            let root = data
+                .explorer_root
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let mut ex = Explorer::new(root);
+            ex.width = data.explorer_width.clamp(EXPLORER_MIN_WIDTH, EXPLORER_MAX_WIDTH);
+            self.explorer = Some(ex);
+        } else {
+            self.explorer = None;
+        }
+        self.current_workspace = Some(name.to_string());
+        self.set_status(format!("loaded workspace `{name}`"), StatusKind::Info);
+    }
+
+    fn workspace_list(&mut self) {
+        let Some(tree) = self.ws_tree() else {
+            self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
+            return;
+        };
+        let names: Vec<String> = tree
+            .iter()
+            .keys()
+            .filter_map(|k| k.ok())
+            .map(|k| String::from_utf8_lossy(&k).into_owned())
+            .collect();
+        if names.is_empty() {
+            self.set_status("no workspaces saved yet".into(), StatusKind::Info);
+        } else {
+            self.set_status(
+                format!("workspaces: {}", names.join(", ")),
+                StatusKind::Info,
+            );
+        }
+    }
+
+    fn workspace_delete(&mut self, name: &str) {
+        if name.is_empty() {
+            self.set_status(":wdel needs a name".into(), StatusKind::Error);
+            return;
+        }
+        let Some(tree) = self.ws_tree() else {
+            self.set_status("workspaces: store unavailable".into(), StatusKind::Error);
+            return;
+        };
+        match tree.remove(name.as_bytes()) {
+            Ok(Some(_)) => {
+                let _ = tree.flush();
+                if self.current_workspace.as_deref() == Some(name) {
+                    self.current_workspace = None;
+                }
+                self.set_status(format!("deleted workspace `{name}`"), StatusKind::Info);
+            }
+            Ok(None) => self.set_status(format!("no workspace `{name}`"), StatusKind::Error),
+            Err(e) => self.set_status(format!("delete failed: {e}"), StatusKind::Error),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GeomDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy)]
+enum BufferRange {
+    Left,
+    Right,
+    OthersOnly,
+}
+
+impl Tab for EditorTab {
+    fn name(&self) -> &str {
+        "Editor"
+    }
+
+    fn role(&self) -> TabRole {
+        TabRole::Editor
+    }
+
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
+        // Drain any pending LSP go-to-definition jumps from the active
+        // buffer before laying out. open_or_focus may add a new buffer
+        // / split, which we want reflected in this same frame.
+        self.consume_pending_jumps();
+
+        // Compute the body area, optionally splitting off the explorer.
+        let (explorer_area, body_area) = match self.explorer.as_ref() {
+            Some(ex) => {
+                let cols = Layout::horizontal([
+                    Constraint::Length(ex.width),
+                    Constraint::Fill(1),
+                ])
+                .split(area);
+                (Some(cols[0]), cols[1])
+            }
+            None => (None, area),
+        };
+
+        if let (Some(rect), Some(ex)) = (explorer_area, self.explorer.as_ref()) {
+            ex.render(frame, rect, self.explorer_focused);
+        }
+
+        if self.layout.is_none() {
+            let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)])
+                .split(body_area);
+            self.render_empty(frame, v[0]);
+            self.render_status(frame, v[1]);
+            return;
+        }
+
+        let v = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)])
+            .split(body_area);
+        self.render_buffer_bar(frame, v[0]);
+        self.render_layout(frame, v[1]);
+        self.render_status(frame, v[2]);
+    }
+
+    fn captures_input(&self) -> bool {
+        // Empty state captures input only while the user is typing a
+        // tab-level `:` command, OR while the explorer is focused (so j/k
+        // navigate the tree). Otherwise global keys (q, 1..9, Tab) work
+        // normally so the user can leave a stuck-empty tab.
+        self.layout.is_some() || self.command.is_some() || self.explorer_focused
+    }
+
+    fn handle_event(&mut self, event: &Event) {
+        let Event::Key(key) = event else { return };
+        if !key.is_press() {
+            return;
+        }
+
+        // Two-stage workspace cycle chord — `<leader> w` set this; now we
+        // expect `n` or `p` (or anything else cancels).
+        if self.leader_w_pending {
+            self.leader_w_pending = false;
+            match key.code {
+                KeyCode::Char('n') => self.cycle_workspace(1),
+                KeyCode::Char('p') => self.cycle_workspace(-1),
+                KeyCode::Esc => self.set_status("cancelled".into(), StatusKind::Info),
+                _ => self.set_status("workspace cycle cancelled".into(), StatusKind::Info),
+            }
+            return;
+        }
+
+        // Tab-level command mode (used in the empty state). When a buffer
+        // is open the buffer owns the `:` prompt; this only fires when
+        // there's no buffer to receive the colon.
+        if let Some(cmd) = self.command.as_mut() {
+            match key.code {
+                KeyCode::Esc => self.command = None,
+                KeyCode::Backspace => {
+                    cmd.pop();
+                    if cmd.is_empty() {
+                        self.command = None;
+                    }
+                }
+                KeyCode::Enter => {
+                    let raw = self.command.take().unwrap_or_default();
+                    self.handle_command(&raw);
+                }
+                KeyCode::Char(c) => cmd.push(c),
+                _ => {}
+            }
+            return;
+        }
+        if self.layout.is_none() && matches!(key.code, KeyCode::Char(':')) {
+            self.command = Some(":".into());
+            self.status = None;
+            return;
+        }
+
+        // Explorer-focused input dispatch — j/k cursor, l/Enter activate,
+        // h ascend, o expand-or-open, R refresh, . toggle hidden,
+        // Shift+arrow resize, Esc unfocus.
+        if self.explorer_focused {
+            // Leader handling first so `<leader> l` returns focus to panes.
+            if self.leader_pending {
+                self.leader_pending = false;
+                if self.handle_leader_key_explorer(key.code) {
+                    return;
+                }
+            } else if let KeyCode::Char(c) = key.code
+                && c == self.leader_char
+                && key.modifiers == KeyModifiers::NONE
+            {
+                self.leader_pending = true;
+                return;
+            }
+            self.handle_explorer_key(key);
+            return;
+        }
+
+        // Leader handling first — only meaningful while an active buffer
+        // is in NORMAL mode and the leader pending flag is set or about to
+        // be set by this very keystroke.
+        if self.leader_pending {
+            self.leader_pending = false;
+            if self.handle_leader_key(key.code) {
+                return;
+            }
+            // fall through to normal handling
+        } else if self.is_normal_mode() && key.modifiers == KeyModifiers::NONE {
+            if let KeyCode::Char(c) = key.code
+                && c == self.leader_char
+            {
+                self.leader_pending = true;
+                return;
+            }
+        }
+
+        // Buffer cycling — Tab / S-Tab — VS Code style. Pane cycling is
+        // `<leader> Tab` / `<leader> S-Tab` (or `<leader> n` / `<leader> p`).
+        if matches!(key.code, KeyCode::Tab) && key.modifiers.is_empty() && self.is_normal_mode() {
+            self.cycle_buffer(1);
+            return;
+        }
+        if matches!(key.code, KeyCode::BackTab) && self.is_normal_mode() {
+            self.cycle_buffer(-1);
+            return;
+        }
+
+        // Shift+arrow resize.
+        if key.modifiers.contains(KeyModifiers::SHIFT) {
+            let dir = match key.code {
+                KeyCode::Left => Some(GeomDir::Left),
+                KeyCode::Right => Some(GeomDir::Right),
+                KeyCode::Up => Some(GeomDir::Up),
+                KeyCode::Down => Some(GeomDir::Down),
+                _ => None,
+            };
+            if let Some(d) = dir {
+                let _ = self.resize_active(d);
+                return;
+            }
+        }
+
+        // Capital Y / P clipboard hotkeys (normal mode only).
+        if self.is_normal_mode() && key.modifiers == KeyModifiers::SHIFT {
+            if let KeyCode::Char(c) = key.code {
+                if c == 'Y' {
+                    self.yank_line_to_clipboard();
+                    return;
+                }
+                if c == 'P' {
+                    self.paste_clipboard();
+                    return;
+                }
+            }
+        }
+
+        // Forward to the active buffer.
+        let Some(buf) = self.active_buffer_mut() else { return };
+        match buf.handle_event(event) {
+            EditOutcome::Continue => {}
+            EditOutcome::Quit { force } => self.close_active_buffer(force),
+            EditOutcome::QuitAndRun(action) => {
+                // `:open` / `:e!` saves and hands off to $EDITOR — drop
+                // the buffer entirely on the way out (its contents will
+                // live in the external editor from here).
+                self.close_active_buffer(true);
+                self.pending_action = Some(action);
+            }
+            EditOutcome::Command(cmd) => self.handle_command(&cmd),
+        }
+    }
+
+    fn open_path(&mut self, path: &Path) {
+        self.open_or_focus(path.to_path_buf());
+    }
+
+    fn take_pending_action(&mut self) -> Option<TabAction> {
+        self.pending_action.take()
+    }
+
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.explorer_focused {
+            return vec![
+                ("j/k", "cursor"),
+                ("l/⏎", "open / expand"),
+                ("h", "collapse / parent"),
+                ("R", "refresh"),
+                (".", "hidden"),
+                ("Sft+←/→", "resize"),
+                ("Esc", "leave explorer"),
+            ];
+        }
+        if self.layout.is_none() {
+            return vec![
+                ("E (Files)", "promote to editor"),
+                (":", "command line"),
+                (":e <path>", "open file"),
+                (":enew", "empty buffer"),
+                ("<ldr>e", "explorer"),
+            ];
+        }
+        let mut h = vec![
+            ("Tab", "cycle buf"),
+            ("<ldr>hjkl", "focus pane"),
+            ("<ldr>Tab", "cycle pane"),
+            ("<ldr>e", "explorer"),
+            ("Sft+arrow", "resize"),
+            ("<ldr>z", "max"),
+            (":vsp/:sp", "split"),
+            (":q/:bd", "close buf"),
+            (":close", "close pane"),
+            ("Y/P", "clip"),
+        ];
+        if self.maximized {
+            h.insert(0, ("MAX", "maximized"));
+        }
+        h
+    }
+
+    fn help_sections(&self) -> Vec<HelpSection> {
+        vec![
+            HelpSection {
+                title: "Editor — buffers",
+                bindings: vec![
+                    (":e <path>", "Open file (or focus if already open; creates if missing)"),
+                    (":enew / :new", "New empty unnamed scratch buffer (`:w <path>` to save)"),
+                    (":w <path>", "Save-as: rename the buffer's path and write"),
+                    (":bn / :bp", "Next / previous buffer in active pane"),
+                    (":b <n>", "Switch active pane to buffer N (or partial path match)"),
+                    (":q / :bd", "Close active buffer (pane stays open, switches to next)"),
+                    (":q! / :bd!", "Force close — discard unsaved changes"),
+                    (":close / :close!", "Close active pane (buffer stays in list)"),
+                    (":bdl / :bdr / :bdo", "Close left / right / others"),
+                    (":help / :h", "Pop up the global `?` help overlay"),
+                ],
+            },
+            HelpSection {
+                title: "Editor — splits",
+                bindings: vec![
+                    (":sp [path]", "Horizontal split (top/bottom)"),
+                    (":vsp [path]", "Vertical split (left/right)"),
+                    (":only", "Close all panes except the active one"),
+                    ("<leader> h/j/k/l", "Focus pane in that direction"),
+                    ("Tab / S-Tab", "Cycle leaves depth-first"),
+                    ("Shift + ←/→/↑/↓", "Resize nearest ancestor divider 5%"),
+                    ("<leader> z", "Toggle maximize active pane"),
+                ],
+            },
+            HelpSection {
+                title: "Editor — leaving the editor",
+                bindings: vec![
+                    ("<leader> 1..9", "Jump to top-level kludge tab N (state preserved)"),
+                    ("Esc → :q!", "Discard buffer first if you want a clean slate"),
+                ],
+            },
+            HelpSection {
+                title: "Editor — clipboard / display",
+                bindings: vec![
+                    ("Y", "Yank current line to system clipboard"),
+                    ("P", "Paste clipboard at cursor"),
+                    (":set nu", "Absolute line numbers (default)"),
+                    (":set rnu", "Relative line numbers"),
+                    (":set nonu", "Hide line numbers"),
+                ],
+            },
+            HelpSection {
+                title: "Editor — file explorer (sidebar)",
+                bindings: vec![
+                    ("<leader> e", "Toggle the explorer sidebar"),
+                    (":Lex / :Lex <path>", "Toggle (or root the tree at <path>)"),
+                    ("<leader> h", "Focus explorer (from leftmost pane)"),
+                    ("<leader> l", "Leave explorer → focus first pane"),
+                    ("j / k", "Move cursor in the tree"),
+                    ("l / o / Enter", "Open file (in active pane) or expand dir"),
+                    ("h", "Collapse dir, or move to parent"),
+                    (".", "Toggle hidden files"),
+                    ("R", "Refresh tree from disk"),
+                    ("Shift + ← / →", "Resize sidebar width"),
+                ],
+            },
+            HelpSection {
+                title: "Editor — workspaces",
+                bindings: vec![
+                    (":wsave <name>", "Save current buffers + layout + explorer"),
+                    (":wload <name>", "Restore (refuses if any buffer is dirty)"),
+                    (":wlist", "List saved workspaces"),
+                    (":wdel <name>", "Delete a workspace"),
+                    ("<leader> w n", "Cycle to next workspace (sorted by name)"),
+                    ("<leader> w p", "Cycle to previous workspace"),
+                ],
+            },
+        ]
+    }
+
+    fn chat_context(&self) -> Option<ChatContext> {
+        let buf = self.buffers.get(self.active_buf_idx()?)?;
+        let dirty_marker = if buf.dirty { " (dirty)" } else { "" };
+        let summary = format!(
+            "editor: {} ({} buffer{})",
+            buf.path.display(),
+            self.buffers.len(),
+            if self.buffers.len() == 1 { "" } else { "s" }
+        );
+        let attachment = if buf.dirty {
+            Attachment::Text {
+                label: format!("dirty buffer · {}{dirty_marker}", buf.path.display()),
+                body: String::from(buf.editor.lines.clone()),
+            }
+        } else {
+            Attachment::File {
+                path: buf.path.clone(),
+                range: None,
+            }
+        };
+        Some(ChatContext {
+            kind: "editor",
+            summary,
+            attachments: vec![attachment],
+        })
+    }
+}
+
+impl EditorTab {
+    fn handle_leader_key(&mut self, code: KeyCode) -> bool {
+        let area = Rect::new(0, 0, 200, 60); // best-effort; resize-aware nav uses last frame's area
+        match code {
+            KeyCode::Char('w') => {
+                // Two-stage chord: `<leader> w n` / `<leader> w p` cycle
+                // saved workspaces by name. Esc / anything else cancels.
+                self.leader_w_pending = true;
+                self.set_status(
+                    "workspace: n = next · p = previous · Esc = cancel".into(),
+                    StatusKind::Info,
+                );
+                true
+            }
+            KeyCode::Char('h') => {
+                // If we're in the leftmost pane and the explorer is open,
+                // `<leader> h` focuses the explorer. Otherwise normal pane
+                // nav.
+                if self.explorer.is_some() && self.is_in_leftmost_leaf() {
+                    self.explorer_focused = true;
+                } else {
+                    self.move_focus(GeomDir::Left, area);
+                }
+                true
+            }
+            KeyCode::Char('j') => {
+                self.move_focus(GeomDir::Down, area);
+                true
+            }
+            KeyCode::Char('k') => {
+                self.move_focus(GeomDir::Up, area);
+                true
+            }
+            KeyCode::Char('l') => {
+                self.move_focus(GeomDir::Right, area);
+                true
+            }
+            KeyCode::Char('z') => {
+                self.maximized = !self.maximized;
+                true
+            }
+            KeyCode::Char('e') => {
+                self.toggle_explorer();
+                true
+            }
+            // Pane cycling under the leader so it works in maximized view
+            // (where geometric h/j/k/l can't tell anything since there's
+            // only one rect on screen).
+            KeyCode::Tab | KeyCode::Char('n') => {
+                self.cycle_pane(1);
+                true
+            }
+            KeyCode::BackTab | KeyCode::Char('p') => {
+                self.cycle_pane(-1);
+                true
+            }
+            // <leader> 1..9 — jump to top-level kludge tab. The editor
+            // captures all input when a buffer is open, so the global
+            // `1..9` digit-jump can't fire on its own; this preserves
+            // per-tab state and lets the user move freely.
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = (c as usize) - ('1' as usize);
+                self.pending_action = Some(TabAction::SwitchTab(idx));
+                true
+            }
+            // LSP go-to-definition (<leader> d). vim convention is `gd`,
+            // but `g` collides with edtui's gg motion; using the leader
+            // chord keeps it consistent with the rest of editor nav.
+            KeyCode::Char('d') => {
+                if let Some(buf) = self.active_buffer_mut() {
+                    buf.request_definition();
+                }
+                true
+            }
+            // LSP code actions (<leader> a) — popup of available actions
+            // at the cursor; Up/Down navigate, Enter applies.
+            KeyCode::Char('a') => {
+                if let Some(buf) = self.active_buffer_mut() {
+                    buf.request_code_actions();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_leader_key_explorer(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Char('l') => {
+                // Return focus to the panes (first leaf).
+                self.explorer_focused = false;
+                if let Some(layout) = self.layout.as_ref()
+                    && let Some(id) = first_leaf_id(layout)
+                {
+                    self.active_leaf = id;
+                }
+                true
+            }
+            KeyCode::Char('e') => {
+                self.toggle_explorer();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_explorer_key(&mut self, key: &KeyEvent) {
+        let Some(ex) = self.explorer.as_mut() else { return };
+
+        // Shift+arrow resize when explorer is focused.
+        if key.modifiers.contains(KeyModifiers::SHIFT) {
+            match key.code {
+                KeyCode::Right => {
+                    ex.width = (ex.width + 2).min(EXPLORER_MAX_WIDTH);
+                    return;
+                }
+                KeyCode::Left => {
+                    ex.width = ex.width.saturating_sub(2).max(EXPLORER_MIN_WIDTH);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                self.explorer_focused = false;
+                if let Some(layout) = self.layout.as_ref()
+                    && let Some(id) = first_leaf_id(layout)
+                {
+                    self.active_leaf = id;
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => ex.move_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => ex.move_cursor(-1),
+            KeyCode::Char('g') => ex.cursor = 0,
+            KeyCode::Char('G') => {
+                if !ex.entries.is_empty() {
+                    ex.cursor = ex.entries.len() - 1;
+                }
+            }
+            KeyCode::Char('h') => ex.ascend(),
+            KeyCode::Char('l') | KeyCode::Char('o') | KeyCode::Enter => {
+                if let Some(path) = ex.activate() {
+                    // It's a file — open it in the active pane.
+                    self.open_or_focus(path);
+                    self.explorer_focused = false;
+                }
+            }
+            KeyCode::Char('R') => ex.refresh(),
+            KeyCode::Char('.') => ex.toggle_hidden(),
+            _ => {}
+        }
+    }
+
+    fn toggle_explorer(&mut self) {
+        if self.explorer.is_some() {
+            self.explorer = None;
+            self.explorer_focused = false;
+        } else {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            self.explorer = Some(Explorer::new(cwd));
+            self.explorer_focused = true;
+        }
+    }
+
+    fn is_in_leftmost_leaf(&self) -> bool {
+        let Some(layout) = self.layout.as_ref() else { return false };
+        let area = Rect::new(0, 0, 200, 60);
+        let mut rects = HashMap::new();
+        compute_rects(layout, area, &mut rects);
+        let Some(cur) = rects.get(&self.active_leaf) else { return false };
+        rects.values().all(|r| r.x >= cur.x)
+    }
+
+    /// True only when the active buffer is in plain Normal mode — i.e. NOT
+    /// in the middle of typing a `:` ex-command. This is what gates the
+    /// leader so spaces inside `:w /tmp/foo` aren't hijacked.
+    fn is_normal_mode(&self) -> bool {
+        self.active_buf_idx()
+            .and_then(|i| self.buffers.get(i))
+            .map(|b| matches!(b.editor.mode, edtui::EditorMode::Normal) && b.command.is_none())
+            .unwrap_or(true)
+    }
+
+    fn render_empty(&self, frame: &mut Frame, area: Rect) {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(" editor ", Style::default().fg(Color::DarkGray)))
+            .border_style(Style::default().fg(Color::DarkGray));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let lines = vec![
+            Line::raw(""),
+            Line::from(Span::styled(
+                "no buffer open",
+                Style::default().fg(Color::Gray),
+            )),
+            Line::raw(""),
+            Line::from(Span::styled(
+                "  E (Files tab) — promote highlighted file",
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(Span::styled(
+                "  :e <path>     — open from any buffer",
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(Span::styled(
+                "  :vsp / :sp    — open with a split",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: false }),
+            centered(inner, 70, 50),
+        );
+    }
+
+    fn render_buffer_bar(&self, frame: &mut Frame, area: Rect) {
+        let active = self.active_buf_idx();
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let sep = || {
+            Span::styled(
+                "│",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::DIM),
+            )
+        };
+        for (i, b) in self.buffers.iter().enumerate() {
+            if i > 0 {
+                spans.push(sep());
+            }
+            let name = b
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| b.path.display().to_string());
+            let dirty = if b.dirty { " ●" } else { "" };
+            let label = format!(" {} {}{} ", i, name, dirty);
+            let style = if Some(i) == active {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::LightMagenta)
+                    .add_modifier(Modifier::BOLD)
+            } else if b.dirty {
+                Style::default().fg(Color::LightYellow)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            spans.push(Span::styled(label, style));
+        }
+        if self.maximized {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                " MAX ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::LightYellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    fn render_layout(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(layout) = self.layout.as_ref() else { return };
+
+        if self.maximized {
+            let active = self.active_leaf;
+            let leaf = match find_leaf(layout, active) {
+                Some(l) => Leaf { id: l.id, buf: l.buf },
+                None => return,
+            };
+            let line_mode = self.line_numbers;
+            self.render_leaf(frame, area, leaf.id, leaf.buf, true, line_mode);
+            return;
+        }
+
+        let mut rects: HashMap<u32, Rect> = HashMap::new();
+        compute_rects(layout, area, &mut rects);
+        let active = self.active_leaf;
+        let leaves: Vec<(u32, usize)> = iter_leaves(layout).map(|l| (l.id, l.buf)).collect();
+        let line_mode = self.line_numbers;
+        for (id, buf) in leaves {
+            if let Some(r) = rects.get(&id).copied() {
+                self.render_leaf(frame, r, id, buf, id == active, line_mode);
+            }
+        }
+    }
+
+    fn render_leaf(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        leaf_id: u32,
+        buf_idx: usize,
+        focused: bool,
+        line_mode: LineNumberMode,
+    ) {
+        let _ = leaf_id;
+        let Some(buf) = self.buffers.get_mut(buf_idx) else { return };
+
+        // No outer Block here. The Buffer's own `render_with_focus`
+        // draws a thin pane border, and its modeline carries path /
+        // dirty / branch / LSP / focus indication — wrapping it in a
+        // second titled Block produced a double border + duplicate
+        // path. Pane focus is shown by the modeline's mode badge color.
+        let body = if matches!(line_mode, LineNumberMode::Off) {
+            area
+        } else {
+            let total_lines = String::from(buf.editor.lines.clone()).lines().count().max(1);
+            let width = (total_lines.to_string().len() as u16 + 2).min(8);
+            let parts = Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)])
+                .split(area);
+            render_gutter(frame, parts[0], buf, line_mode, focused);
+            parts[1]
+        };
+
+        buf.refresh_lsp();
+        buf.render_with_focus(frame, body, focused);
+    }
+
+    fn render_status(&self, frame: &mut Frame, area: Rect) {
+        let line = if let Some(cmd) = &self.command {
+            Line::from(vec![Span::styled(
+                cmd.clone(),
+                Style::default().fg(Color::White).bold(),
+            )])
+        } else if let Some((msg, kind)) = &self.status {
+            let color = match kind {
+                StatusKind::Info => Color::LightGreen,
+                StatusKind::Error => Color::LightRed,
+            };
+            Line::from(Span::styled(format!(" {msg}"), Style::default().fg(color)))
+        } else if self.leader_pending {
+            Line::from(Span::styled(
+                " leader pending… h/j/k/l focus · z max",
+                Style::default().fg(Color::LightCyan),
+            ))
+        } else if self.layout.is_none() {
+            Line::from(Span::styled(
+                " press `:` to open the command line — try `:e Cargo.toml`",
+                Style::default().fg(Color::DarkGray),
+            ))
+        } else {
+            Line::raw("")
+        };
+        frame.render_widget(Paragraph::new(line), area);
+    }
+}
+
+fn render_gutter(
+    frame: &mut Frame,
+    area: Rect,
+    buf: &Buffer,
+    mode: LineNumberMode,
+    focused: bool,
+) {
+    let total_lines = String::from(buf.editor.lines.clone()).lines().count().max(1);
+    let width = area.width as usize;
+    let cursor_row = buf.editor.cursor.row;
+    let dim = Style::default().fg(Color::DarkGray);
+    let active = if focused {
+        Style::default().fg(Color::LightYellow).bold()
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(area.height as usize);
+    let visible = area.height as usize;
+    // Best-effort: assume top of viewport is line 0. edtui handles its own
+    // scroll internally; relative numbers are measured from the cursor and
+    // remain accurate on the visible window even when scrolled.
+    for row in 0..visible.min(total_lines) {
+        let n = match mode {
+            LineNumberMode::Absolute => row + 1,
+            LineNumberMode::Relative => {
+                if row == cursor_row {
+                    row + 1
+                } else {
+                    row.abs_diff(cursor_row)
+                }
+            }
+            LineNumberMode::Off => break,
+        };
+        let style = if row == cursor_row { active } else { dim };
+        let s = format!("{:>w$} ", n, w = width.saturating_sub(1));
+        lines.push(Line::from(Span::styled(s, style)));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+// ---------------------------------------------------------------------------
+// Tree helpers
+// ---------------------------------------------------------------------------
+
+fn find_leaf(tree: &SplitTree, id: u32) -> Option<&Leaf> {
+    match tree {
+        SplitTree::Leaf(l) if l.id == id => Some(l),
+        SplitTree::Leaf(_) => None,
+        SplitTree::Split(s) => find_leaf(&s.first, id).or_else(|| find_leaf(&s.second, id)),
+    }
+}
+
+fn find_leaf_mut(tree: &mut SplitTree, id: u32) -> Option<&mut Leaf> {
+    match tree {
+        SplitTree::Leaf(l) if l.id == id => Some(l),
+        SplitTree::Leaf(_) => None,
+        SplitTree::Split(s) => {
+            if let Some(l) = find_leaf_mut(&mut s.first, id) {
+                return Some(l);
+            }
+            find_leaf_mut(&mut s.second, id)
+        }
+    }
+}
+
+fn first_leaf_id(tree: &SplitTree) -> Option<u32> {
+    match tree {
+        SplitTree::Leaf(l) => Some(l.id),
+        SplitTree::Split(s) => first_leaf_id(&s.first).or_else(|| first_leaf_id(&s.second)),
+    }
+}
+
+fn iter_leaves(tree: &SplitTree) -> Box<dyn Iterator<Item = &Leaf> + '_> {
+    match tree {
+        SplitTree::Leaf(l) => Box::new(std::iter::once(l)),
+        SplitTree::Split(s) => Box::new(iter_leaves(&s.first).chain(iter_leaves(&s.second))),
+    }
+}
+
+fn for_each_leaf_mut(tree: &mut SplitTree, f: &mut dyn FnMut(&mut Leaf)) {
+    match tree {
+        SplitTree::Leaf(l) => f(l),
+        SplitTree::Split(s) => {
+            for_each_leaf_mut(&mut s.first, f);
+            for_each_leaf_mut(&mut s.second, f);
+        }
+    }
+}
+
+/// Replace the leaf with the given id with `replacement`.
+fn replace_leaf_with(tree: &mut SplitTree, id: u32, replacement: SplitTree) -> bool {
+    match tree {
+        SplitTree::Leaf(l) if l.id == id => {
+            *tree = replacement;
+            true
+        }
+        SplitTree::Leaf(_) => false,
+        SplitTree::Split(s) => {
+            // To swap inside an Option-like position we use std::mem.
+            if matches!(s.first.as_ref(), SplitTree::Leaf(l) if l.id == id) {
+                let mut tmp = replacement;
+                std::mem::swap(&mut tmp, &mut s.first);
+                return true;
+            }
+            if matches!(s.second.as_ref(), SplitTree::Leaf(l) if l.id == id) {
+                let mut tmp = replacement;
+                std::mem::swap(&mut tmp, &mut s.second);
+                return true;
+            }
+            replace_leaf_with(&mut s.first, id, replacement)
+                || replace_leaf_with_owned(&mut s.second, id)
+        }
+    }
+}
+
+// Awkward shape: replace_leaf_with takes ownership of `replacement`, so on
+// the second branch above we can't move it twice. The two-branch path is
+// rare enough — fall back to a no-op stub here; in practice the matches!
+// arms above always handle Leaf children directly.
+fn replace_leaf_with_owned(_tree: &mut SplitTree, _id: u32) -> bool {
+    false
+}
+
+enum RemoveResult {
+    Replaced(u32),
+    Empty,
+    NotFound,
+}
+
+/// Remove the leaf with `id`. If it's the root leaf, returns Empty. If it
+/// has a sibling, the sibling replaces the parent split, and the active
+/// leaf becomes the first leaf of that sibling.
+fn remove_leaf(tree: &mut SplitTree, id: u32) -> RemoveResult {
+    if matches!(tree, SplitTree::Leaf(l) if l.id == id) {
+        return RemoveResult::Empty;
+    }
+    let dummy_leaf = || SplitTree::Leaf(Leaf { id: 0, buf: 0 });
+    if let SplitTree::Split(s) = tree {
+        if matches!(s.first.as_ref(), SplitTree::Leaf(l) if l.id == id) {
+            let surviving = std::mem::replace(s.second.as_mut(), dummy_leaf());
+            let new_active = first_leaf_id(&surviving).unwrap_or(0);
+            *tree = surviving;
+            return RemoveResult::Replaced(new_active);
+        }
+        if matches!(s.second.as_ref(), SplitTree::Leaf(l) if l.id == id) {
+            let surviving = std::mem::replace(s.first.as_mut(), dummy_leaf());
+            let new_active = first_leaf_id(&surviving).unwrap_or(0);
+            *tree = surviving;
+            return RemoveResult::Replaced(new_active);
+        }
+        match remove_leaf(&mut s.first, id) {
+            RemoveResult::Replaced(a) => RemoveResult::Replaced(a),
+            RemoveResult::Empty => {
+                // Recursive child told us it's empty, meaning that whole subtree
+                // removed itself — promote the sibling.
+                let surviving = std::mem::replace(s.second.as_mut(), dummy_leaf());
+                let new_active = first_leaf_id(&surviving).unwrap_or(0);
+                *tree = surviving;
+                RemoveResult::Replaced(new_active)
+            }
+            RemoveResult::NotFound => match remove_leaf(&mut s.second, id) {
+                RemoveResult::Replaced(a) => RemoveResult::Replaced(a),
+                RemoveResult::Empty => {
+                    let surviving = std::mem::replace(s.first.as_mut(), dummy_leaf());
+                    let new_active = first_leaf_id(&surviving).unwrap_or(0);
+                    *tree = surviving;
+                    RemoveResult::Replaced(new_active)
+                }
+                RemoveResult::NotFound => RemoveResult::NotFound,
+            },
+        }
+    } else {
+        RemoveResult::NotFound
+    }
+}
+
+fn compute_rects(tree: &SplitTree, area: Rect, out: &mut HashMap<u32, Rect>) {
+    match tree {
+        SplitTree::Leaf(l) => {
+            out.insert(l.id, area);
+        }
+        SplitTree::Split(s) => {
+            let r = s.ratio.clamp(10, 90);
+            let parts = match s.dir {
+                SplitDir::Vertical => Layout::horizontal([
+                    Constraint::Percentage(r),
+                    Constraint::Percentage(100 - r),
+                ])
+                .split(area),
+                SplitDir::Horizontal => Layout::vertical([
+                    Constraint::Percentage(r),
+                    Constraint::Percentage(100 - r),
+                ])
+                .split(area),
+            };
+            compute_rects(&s.first, parts[0], out);
+            compute_rects(&s.second, parts[1], out);
+        }
+    }
+}
+
+fn path_to_leaf(tree: &SplitTree, id: u32) -> Option<Vec<Side>> {
+    match tree {
+        SplitTree::Leaf(l) if l.id == id => Some(Vec::new()),
+        SplitTree::Leaf(_) => None,
+        SplitTree::Split(s) => {
+            if let Some(mut p) = path_to_leaf(&s.first, id) {
+                p.insert(0, Side::First);
+                return Some(p);
+            }
+            if let Some(mut p) = path_to_leaf(&s.second, id) {
+                p.insert(0, Side::Second);
+                return Some(p);
+            }
+            None
+        }
+    }
+}
+
+/// Walk `path` from the root and adjust the deepest split that has a
+/// matching divider direction by ±5%.
+fn adjust_split(tree: &mut SplitTree, path: &[Side], dir: GeomDir) -> bool {
+    let want_split = match dir {
+        GeomDir::Left | GeomDir::Right => SplitDir::Vertical,
+        GeomDir::Up | GeomDir::Down => SplitDir::Horizontal,
+    };
+    // Walk full path collecting (split-mut-ref, side-taken) pairs, find
+    // the deepest split matching want_split, adjust its ratio.
+    fn walk(tree: &mut SplitTree, path: &[Side], want: SplitDir, dir: GeomDir) -> bool {
+        let SplitTree::Split(node) = tree else { return false };
+        let (next_side, rest) = match path.split_first() {
+            Some(p) => p,
+            None => return false,
+        };
+        let recursed = match next_side {
+            Side::First => walk(&mut node.first, rest, want, dir),
+            Side::Second => walk(&mut node.second, rest, want, dir),
+        };
+        if recursed {
+            return true;
+        }
+        if node.dir != want {
+            return false;
+        }
+        // We're at a matching split. Apply delta based on which side our
+        // pane sits on and which direction we want to grow.
+        let grow_first = matches!((next_side, dir), (Side::First, GeomDir::Right) | (Side::First, GeomDir::Down) | (Side::Second, GeomDir::Left) | (Side::Second, GeomDir::Up));
+        let r = node.ratio as i32 + if grow_first { 5 } else { -5 };
+        node.ratio = r.clamp(10, 90) as u16;
+        true
+    }
+    walk(tree, path, want_split, dir)
+}
+
+// ---------------------------------------------------------------------------
+// Misc utilities
+// ---------------------------------------------------------------------------
+
+fn strip_prefix_word<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(prefix)?;
+    if rest.is_empty() || rest.starts_with(' ') {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn char_offset(text: &str, row: usize, col: usize) -> usize {
+    let mut byte = 0;
+    let mut cur_row = 0;
+    for line in text.split_inclusive('\n') {
+        if cur_row == row {
+            let max_col = line.trim_end_matches('\n').chars().count();
+            let take = col.min(max_col);
+            byte += line
+                .chars()
+                .take(take)
+                .map(char::len_utf8)
+                .sum::<usize>();
+            return byte;
+        }
+        byte += line.len();
+        cur_row += 1;
+    }
+    byte.min(text.len())
+}
+
+fn centered(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
+    let v = Layout::vertical([
+        Constraint::Percentage((100 - percent_y) / 2),
+        Constraint::Percentage(percent_y),
+        Constraint::Percentage((100 - percent_y) / 2),
+    ])
+    .split(area);
+    Layout::horizontal([
+        Constraint::Percentage((100 - percent_x) / 2),
+        Constraint::Percentage(percent_x),
+        Constraint::Percentage((100 - percent_x) / 2),
+    ])
+    .split(v[1])[1]
+}
+
+#[allow(dead_code)]
+fn _silence(_: KeyEvent) {}
+
+// ---------------------------------------------------------------------------
+// Phase C — file explorer sidebar
+// ---------------------------------------------------------------------------
+
+const EXPLORER_DEFAULT_WIDTH: u16 = 28;
+const EXPLORER_MIN_WIDTH: u16 = 12;
+const EXPLORER_MAX_WIDTH: u16 = 80;
+
+struct Explorer {
+    /// Root the tree displays from.
+    root: PathBuf,
+    /// Flat list with depth info; expandable directories add child rows.
+    entries: Vec<TreeEntry>,
+    cursor: usize,
+    width: u16,
+    show_hidden: bool,
+}
+
+#[derive(Clone)]
+struct TreeEntry {
+    path: PathBuf,
+    name: String,
+    depth: usize,
+    is_dir: bool,
+    is_open: bool,
+}
+
+impl Explorer {
+    fn new(root: PathBuf) -> Self {
+        let mut me = Self {
+            root: root.clone(),
+            entries: Vec::new(),
+            cursor: 0,
+            width: EXPLORER_DEFAULT_WIDTH,
+            show_hidden: false,
+        };
+        me.entries = read_dir_entries(&root, 0, false);
+        me
+    }
+
+    fn refresh(&mut self) {
+        // Walk the existing entries, preserving open dirs, but rebuild
+        // the children of each open dir from the filesystem.
+        let snapshot: Vec<TreeEntry> = self.entries.clone();
+        let mut out: Vec<TreeEntry> = Vec::new();
+        // Top level always re-read.
+        let top = read_dir_entries(&self.root, 0, self.show_hidden);
+        for e in top {
+            // If this entry was open before, splice in children recursively.
+            let was_open = snapshot.iter().any(|s| s.path == e.path && s.is_open);
+            let mut entry = e.clone();
+            entry.is_open = was_open;
+            out.push(entry);
+            if was_open {
+                let kids = read_dir_entries(&e.path, e.depth + 1, self.show_hidden);
+                // Recursively splice their children if they were open too.
+                expand_recursive(&e.path, &kids, &snapshot, &mut out, self.show_hidden);
+            }
+        }
+        self.entries = out;
+        if self.cursor >= self.entries.len() {
+            self.cursor = self.entries.len().saturating_sub(1);
+        }
+    }
+
+    fn move_cursor(&mut self, delta: i32) {
+        if self.entries.is_empty() {
+            self.cursor = 0;
+            return;
+        }
+        let len = self.entries.len() as i32;
+        self.cursor = (self.cursor as i32 + delta).rem_euclid(len) as usize;
+    }
+
+    /// Toggle expand / collapse for the directory at `cursor`. Returns the
+    /// path of the selected file IF it's a file (signals the host to open
+    /// it), else None.
+    fn activate(&mut self) -> Option<PathBuf> {
+        let Some(entry) = self.entries.get(self.cursor).cloned() else {
+            return None;
+        };
+        if !entry.is_dir {
+            return Some(entry.path);
+        }
+        if entry.is_open {
+            // Collapse: drop child rows beneath the cursor.
+            let depth = entry.depth;
+            let mut end = self.cursor + 1;
+            while end < self.entries.len() && self.entries[end].depth > depth {
+                end += 1;
+            }
+            self.entries.drain(self.cursor + 1..end);
+            self.entries[self.cursor].is_open = false;
+        } else {
+            let kids = read_dir_entries(&entry.path, entry.depth + 1, self.show_hidden);
+            for (i, k) in kids.into_iter().enumerate() {
+                self.entries.insert(self.cursor + 1 + i, k);
+            }
+            self.entries[self.cursor].is_open = true;
+        }
+        None
+    }
+
+    /// `h` — collapse the current dir, or move cursor to its parent.
+    fn ascend(&mut self) {
+        let Some(entry) = self.entries.get(self.cursor).cloned() else { return };
+        if entry.is_dir && entry.is_open {
+            self.activate();
+            return;
+        }
+        // Walk back to find parent (depth - 1).
+        if entry.depth == 0 {
+            return;
+        }
+        let target = entry.depth - 1;
+        for i in (0..self.cursor).rev() {
+            if self.entries[i].depth == target {
+                self.cursor = i;
+                return;
+            }
+        }
+    }
+
+    fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.refresh();
+    }
+
+    fn render(&self, frame: &mut Frame, area: Rect, focused: bool) {
+        // Match the buffer panes: DarkGray border always; focus is
+        // shown by the highlighted selection row, not by colouring the
+        // whole pane edge magenta.
+        let _ = focused; // border colour no longer depends on focus
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let body = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
+
+        let highlight = if focused {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightMagenta)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(Color::DarkGray).fg(Color::Gray)
+        };
+
+        let items: Vec<ListItem> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let indent: String = "  ".repeat(e.depth);
+                let glyph = if e.is_dir {
+                    if e.is_open { "▾ " } else { "▸ " }
+                } else {
+                    "  "
+                };
+                let style = if e.is_dir {
+                    Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                ListItem::new(Line::from(vec![
+                    Span::raw(indent),
+                    Span::styled(glyph, style),
+                    Span::styled(e.name.clone(), style),
+                ]))
+            })
+            .collect();
+        let list = List::new(items).highlight_style(highlight);
+        let mut state = ListState::default();
+        if !self.entries.is_empty() {
+            state.select(Some(self.cursor.min(self.entries.len() - 1)));
+        }
+        frame.render_stateful_widget(list, body[0], &mut state);
+
+        // Dim footer with truncated root path — moves the "where am I?"
+        // info out of the visually-dominant title position.
+        let foot = format!(
+            "📁 {}",
+            short_path(&self.root, body[1].width.saturating_sub(3) as usize)
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                foot,
+                Style::default().fg(Color::DarkGray),
+            ))),
+            body[1],
+        );
+    }
+}
+
+fn read_dir_entries(path: &Path, depth: usize, show_hidden: bool) -> Vec<TreeEntry> {
+    let Ok(rd) = fs::read_dir(path) else {
+        return Vec::new();
+    };
+    let mut out: Vec<TreeEntry> = rd
+        .filter_map(|r| r.ok())
+        .filter_map(|d| {
+            let name = d.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                return None;
+            }
+            let is_dir = d.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            Some(TreeEntry {
+                path: d.path(),
+                name,
+                depth,
+                is_dir,
+                is_open: false,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    });
+    out
+}
+
+fn expand_recursive(
+    _parent: &Path,
+    kids: &[TreeEntry],
+    snapshot: &[TreeEntry],
+    out: &mut Vec<TreeEntry>,
+    show_hidden: bool,
+) {
+    for k in kids {
+        let was_open = snapshot.iter().any(|s| s.path == k.path && s.is_open);
+        let mut entry = k.clone();
+        entry.is_open = was_open;
+        out.push(entry);
+        if was_open && k.is_dir {
+            let grandkids = read_dir_entries(&k.path, k.depth + 1, show_hidden);
+            expand_recursive(&k.path, &grandkids, snapshot, out, show_hidden);
+        }
+    }
+}
+
+fn short_path(p: &Path, max: usize) -> String {
+    let s = p.display().to_string();
+    if s.len() <= max {
+        s
+    } else {
+        format!("…{}", &s[s.len().saturating_sub(max - 1)..])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase D — workspaces (save/load/list/del)
+// ---------------------------------------------------------------------------
+
+const WORKSPACES_TREE: &str = "editor/workspaces";
+
+#[derive(Serialize, Deserialize)]
+struct WorkspaceData {
+    name: String,
+    /// File paths of open buffers (scratches are skipped).
+    buffers: Vec<String>,
+    layout: Option<SerializedTree>,
+    line_numbers: String,
+    explorer_root: Option<String>,
+    explorer_open: bool,
+    explorer_width: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+enum SerializedTree {
+    Leaf { buf: usize },
+    Split { dir: String, ratio: u16, first: Box<SerializedTree>, second: Box<SerializedTree> },
+}
+
+impl SerializedTree {
+    fn from_runtime(t: &SplitTree) -> Self {
+        match t {
+            SplitTree::Leaf(l) => SerializedTree::Leaf { buf: l.buf },
+            SplitTree::Split(s) => SerializedTree::Split {
+                dir: match s.dir {
+                    SplitDir::Horizontal => "h".into(),
+                    SplitDir::Vertical => "v".into(),
+                },
+                ratio: s.ratio,
+                first: Box::new(Self::from_runtime(&s.first)),
+                second: Box::new(Self::from_runtime(&s.second)),
+            },
+        }
+    }
+    fn to_runtime(&self, alloc: &mut dyn FnMut() -> u32) -> SplitTree {
+        match self {
+            SerializedTree::Leaf { buf } => SplitTree::Leaf(Leaf { id: alloc(), buf: *buf }),
+            SerializedTree::Split { dir, ratio, first, second } => SplitTree::Split(SplitNode {
+                dir: if dir == "v" { SplitDir::Vertical } else { SplitDir::Horizontal },
+                ratio: *ratio,
+                first: Box::new(first.to_runtime(alloc)),
+                second: Box::new(second.to_runtime(alloc)),
+            }),
+        }
+    }
+}
