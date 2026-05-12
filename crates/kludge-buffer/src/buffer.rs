@@ -21,8 +21,7 @@ use ratatui::{
 };
 
 use kludge_lsp::LspDoc;
-
-use crate::tabs::TabAction;
+use kludge_tab_api::TabAction;
 
 /// One open file in the kludge editor — an edtui buffer plus the bookkeeping
 /// needed to drive vim ex-commands, dirty tracking, and LSP diagnostics.
@@ -628,7 +627,7 @@ impl Buffer {
         self.status = Some((msg, StatusKind::Info));
     }
 
-    pub(crate) fn set_status_info(&mut self, msg: &str) {
+    pub fn set_status_info(&mut self, msg: &str) {
         self.status = Some((msg.to_string(), StatusKind::Info));
     }
 

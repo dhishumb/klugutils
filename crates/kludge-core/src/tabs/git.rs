@@ -20,9 +20,10 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap},
 };
 
+use kludge_buffer::{Buffer, EditOutcome};
+
 use crate::{
     config::Config,
-    editor::{Buffer, EditOutcome},
     git::{
         Branch, Commit, FileStatus, GitOp, GitOutcome, Pr, PrDetail, Repo, StatusKind,
         cmd as gitcmd, discover_repos,

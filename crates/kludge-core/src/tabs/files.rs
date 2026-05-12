@@ -5,12 +5,10 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use kludge_buffer::{Buffer, EditOutcome, StatusKind, editor_command};
 use kludge_lsp::LspManager;
 
-use crate::{
-    editor::{Buffer, EditOutcome, StatusKind, editor_command},
-    tabs::{Attachment, ChatContext, HelpSection},
-};
+use crate::tabs::{Attachment, ChatContext, HelpSection};
 
 use crossterm::event::{Event, KeyCode};
 use ratatui::{

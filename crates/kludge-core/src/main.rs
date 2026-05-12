@@ -2,7 +2,6 @@ mod agents;
 mod app;
 mod chat;
 mod config;
-mod editor;
 mod git;
 mod keymaps;
 mod process_view;

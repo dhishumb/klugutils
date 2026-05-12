@@ -30,13 +30,11 @@ use ratatui::{
 };
 use serde::{Deserialize, Serialize};
 
+use kludge_buffer::{Buffer, EditOutcome, StatusKind};
 use kludge_lsp::LspManager;
 use kludge_storage::Store;
 
-use crate::{
-    config::Config,
-    editor::{Buffer, EditOutcome, StatusKind},
-};
+use crate::config::Config;
 
 use super::{Attachment, ChatContext, HelpSection, Tab, TabAction};
 
@@ -240,7 +238,7 @@ impl EditorTab {
     /// still meaningful). For each: open or focus the target file,
     /// then seek the cursor on the now-active buffer.
     fn consume_pending_jumps(&mut self) {
-        let mut jumps: Vec<crate::editor::PendingJump> = Vec::new();
+        let mut jumps: Vec<kludge_buffer::PendingJump> = Vec::new();
         for buf in self.buffers.iter_mut() {
             if let Some(j) = buf.take_pending_jump() {
                 jumps.push(j);

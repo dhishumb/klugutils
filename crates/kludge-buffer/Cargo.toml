@@ -4,3 +4,13 @@ version = "0.1.0"
 edition = "2024"
 description = "Vim-modal text buffer used by every kludge editing surface"
 license = "MIT"
+
+[dependencies]
+kludge-lsp = { path = "../kludge-lsp" }
+kludge-tab-api = { path = "../kludge-tab-api" }
+
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+edtui = "0.11.3"
+syntect = "5.3.0"
+lsp-types = "0.95.1"

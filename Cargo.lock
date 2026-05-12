@@ -1684,6 +1684,15 @@ dependencies = [
 [[package]]
 name = "kludge-buffer"
 version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "edtui",
+ "kludge-lsp",
+ "kludge-tab-api",
+ "lsp-types",
+ "ratatui",
+ "syntect",
+]
 
 [[package]]
 name = "kludge-core"
@@ -1702,6 +1711,7 @@ dependencies = [
  "ignore",
  "image",
  "instant-distance",
+ "kludge-buffer",
  "kludge-lsp",
  "kludge-storage",
  "kludge-tab-api",
