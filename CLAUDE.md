@@ -19,7 +19,7 @@ one consistent interface:
   collection tree, top bar with method + URL + send, tabbed middle pane for
   request params/headers/body/auth, and a response pane underneath showing
   status/headers/body. Collections, history, and environments persisted in
-  a [sled] database.
+  the embedded [LanceDB].
 - **Tab 3 — Editor.** Vim-modal text editor (powered by `edtui`) with
   syntect highlighting and an LSP bridge for diagnostics. v0 hosts a
   single buffer; v1 will add a buffer list and horizontal/vertical
@@ -30,11 +30,19 @@ one consistent interface:
   log, and a diff view backed by a read-only `editor::Buffer`. Shells
   out to the user's `git` binary; v1 will add stage/unstage/commit/
   push/pull and `gh` integration for PRs.
-- **Tab 5 — DB.** Read-only browser over the embedded sled DB. Three
-  columns: tree picker, entries (paginated, filterable with `/`), and
-  decoded value (JSON pretty-print or hex preview). `v` opens an
-  inline vector-search prompt over the coder index; `Enter` on a hit
-  routes the file to the Editor tab via `OpenInEditorTab`.
+- **Tab 5 — DB.** Read-only browser over the embedded LanceDB. Three
+  columns: tree picker (KV tables — vector tables show too but their
+  schema differs and `iter` returns empty), entries (paginated,
+  filterable with `/`), and decoded value (JSON pretty-print or hex
+  preview). `v` opens an inline vector-search prompt over the coder
+  index; `Enter` on a hit routes the file to the Editor tab via
+  `OpenInEditorTab`.
+- **Tab 6 — Notes (addon).** Markdown notes persisted as rows in the
+  LanceDB vector table `notes/items` (id / embedding / payload_json:
+  title, body_md, tags, timestamps). List + detail split, `n`/`e` to
+  create/edit via an inline `kludge_buffer::Buffer` popup, `d` to
+  delete, `/` to filter by title, vector search prompt for semantic
+  recall. Gated by the `tab-notes` cargo feature.
 - **Bottom chat pane.** Always-on chat agent that can answer questions and
   dispatch commands to whichever tab is active (e.g. "GET this URL", "open
   the parent directory").
@@ -47,67 +55,113 @@ one consistent interface:
 | TUI framework        | `ratatui` 0.30              |                                         |
 | Terminal backend     | `crossterm` 0.29            |                                         |
 | Error reporting      | `color-eyre` 0.6            |                                         |
-| Embedded KV store    | `sled` 0.34                 | HTTP collections / envs / chat transcripts / coder index |
+| Storage (KV + vec)   | `lancedb` 0.27 + `arrow` 57 | All persistence — chat transcripts, HTTP collections / envs / history, editor workspaces + breakpoints, coder index, notes. KV tables = 2-col binary; vector tables = id + embedding + payload_json |
 | HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama (embeddings + native chat agent) |
-| Async runtime        | `tokio` 1                   | Worker thread for HTTP / LSP / pty / coder loop |
-| Serialization        | `serde` + `serde_json`      | Request/response models, sled values    |
-| TOML config          | `toml` 0.8                  | `~/.kludge/config.toml`, `rules.toml`   |
+| Async runtime        | `tokio` 1                   | Worker thread for HTTP / LSP / DAP / pty / coder loop; LanceDB calls `block_on` against this |
+| Serialization        | `serde` + `serde_json`      | Request/response models, payloads      |
+| TOML config          | `toml` 0.8                  | `~/.kludge/config.toml`, `keymaps.toml`, `debug.toml`, `rules.toml` |
 | Multi-line input     | `tui-textarea` (planned)    | Chat bar + request body editor          |
 | Syntax highlighting  | `syntect` 5                 | Files-tab text preview                  |
 | Inline images        | `ratatui-image` 10 + `image`| Files-tab image preview (chafa off)     |
 | SVG rasterization    | `resvg` 0.47                | Files-tab SVG preview                   |
-| Modal text editor    | `edtui` 0.11                | Files-tab in-place file editor (vim)    |
+| Modal text editor    | `edtui` 0.11                | Editor tab + Git commit / PR / Notes inline editors |
 | LSP client           | `async-lsp` 0.2 + `lsp-types` 0.95 + `tower` 0.5 + `tokio-util` | Editor LSP integration + tokio↔futures bridge |
+| DAP client           | hand-rolled (`kludge-dap`)  | Same `Content-Length:` framing as LSP, but JSON-RPC-style messages with `type:` discriminator. No upstream crate dependency. |
 | Inline pty terminal  | `portable-pty` 0.9 + `vt100` 0.16 + `tui-term` 0.3 | Backtick-toggle terminal in chat slot |
 | Diff rendering       | `similar` 2                 | `!apply` step previews                  |
 | Clipboard            | `arboard` 3                 | Files-tab `Y` copy-path                  |
 | Repo walker          | `ignore` 0.4                | gitignore-aware walk for `!index`       |
-| Embedded vector index| `instant-distance` 0.6 (HNSW) + `sha2` | Coder layer RAG; `bincode` 1 for the persisted blob |
+| Hashing              | `sha2` 0.10                 | Chunk-id derivation + note-id derivation |
 | Lint-rule engine     | `regex` 1 + `globset` 0.4   | `[[lints]]` deny / require regexes      |
+| Legacy sled (migrator only) | `sled` 0.34          | Read-side only for `kludge migrate-sled`; no live TUI dep |
 
 Add dependencies only when a tab actually needs them — keep the binary lean.
+
+## Workspace layout
+
+Cargo workspace; each tab + the shared layers live in their own crate
+under `crates/`. The binary is built from `kludge-core`.
+
+```
+kludge-core/             # bin crate — app shell, main, chat, runtime, sysmon, term
+kludge-tab-api/          # Tab trait, TabAction, ChatContext, Attachment, HelpSection, TabRole
+kludge-storage/          # KvStore + VectorStore traits + LanceStore impl + (legacy) SledStore for the migrator
+kludge-buffer/           # vim-modal Buffer (shared by editor / git / notes inline edits)
+kludge-lsp/              # async-lsp wrapper, server actor, lang registry
+kludge-dap/              # DAP client — protocol, framing, manager actor, config
+kludge-config/           # ~/.kludge/config.toml parsing
+kludge-agents/           # ACP/ollama/echo/copilot/aider router + EmbeddingClient + coder Index
+kludge-tab-explorer/     # core (files / yazi-style)
+kludge-tab-editor/       # core (multi-buffer + splits + LSP + breakpoints)
+kludge-tab-git/          # core (lazygit-flavored + gh PRs)
+kludge-tab-http/         # addon, feature `tab-http` (default-on)
+kludge-tab-db/           # addon, feature `tab-db` (default-on)
+kludge-tab-notes/        # addon, feature `tab-notes` (default-on)
+```
+
+Addon tab crates are pulled in via `optional = true` deps on `kludge-core`,
+gated by `tab-http` / `tab-db` / `tab-notes` features. `cargo check
+-p kludge-core --no-default-features` produces a slim build of just the
+core tabs (Explorer / Editor / Git). No tab crate depends on another
+tab crate — cross-tab communication routes through `TabAction` only.
 
 ## Layout
 
 ```
-+---------------------------------------------------+
-| [1 Files] [2 HTTP] [3 Editor] [4 Git] [5 DB] [+]  |  tab bar
-+---------------------------------------------------+
-|                                                   |
-|             active tab body                       |
-|                                                   |
-+---------------------------------------------------+
-| > chat input                                      |  chat agent
-| assistant: ...                                    |  (collapsible)
-+---------------------------------------------------+
++--------------------------------------------------------+
+| [1 Files] [2 HTTP] [3 Editor] [4 Git] [5 DB] [6 Notes] |  tab bar
++--------------------------------------------------------+
+|                                                        |
+|             active tab body                            |
+|                                                        |
++--------------------------------------------------------+
+| > chat input                                           |  chat agent
+| assistant: ...                                         |  (collapsible)
++--------------------------------------------------------+
 ```
 
 See `docs/ARCHITECTURE.md` for the module diagram and data flow.
 
 ## Code conventions
 
-- **One module per tab** under `src/tabs/<name>/`. Each tab owns its state,
-  rendering, and key handling.
-- **`Tab` trait** (in `src/tabs/mod.rs`) defines the surface every tab exposes
-  to the app shell: `name()`, `render()`, `handle_event()`, optional
-  `handle_chat_command()`.
-- **Chat agent lives in `src/chat/`** and is a sibling of the tabs, not a tab
-  itself. It can dispatch typed commands to the currently-focused tab.
+- **One crate per tab** under `crates/kludge-tab-<name>/`. Each tab owns its
+  state, rendering, and key handling. Cross-tab plumbing goes through
+  `kludge-tab-api`'s `TabAction` — tab crates never depend on each other.
+- **`Tab` trait** (in `kludge-tab-api`) defines the surface every tab exposes
+  to the app shell: `name()`, `render()`, `handle_event()`, `role()`,
+  optional `captures_input()` / `chat_context()` / `hints()` /
+  `help_sections()`.
+- **`TabRole`** tags the role-y tabs (`Editor`, `Explorer`, `Git`) so the
+  app shell can route actions like `OpenInEditorTab` by role lookup instead
+  of by hardcoded index. Addon tabs return `TabRole::Other`.
+- **Chat agent lives in `crates/kludge-core/src/chat.rs`** and is a sibling
+  of the tabs, not a tab itself. It can dispatch typed commands to the
+  currently-focused tab.
 - **No blocking work in the render loop.** HTTP requests, large file reads,
-  and LLM calls run on worker tasks; results come back through a channel and
-  are merged into state on the next tick.
-- **Persistence trees in sled** are namespaced by tab: `http/collections`,
-  `http/history`, `http/envs`, etc. The DB tab discovers trees via
-  `db.tree_names()` so anything new shows up automatically — no
-  registration needed.
+  LLM calls, LanceDB ops, DAP responses all run on worker tasks; results
+  come back through a channel and are merged into state on the next tick.
+- **Persistence tables** are namespaced by tab: `http/collections`,
+  `http/history`, `http/envs`, `chat/transcripts`, `editor/workspaces`,
+  `editor/breakpoints`, `coder/index/chunks` (vector), `coder/index/meta`,
+  `notes/items` (vector). The DB tab discovers them via
+  `KvStore::tables()` so anything new shows up automatically.
+- **Storage trait surface is sync**, even though LanceDB is async-first.
+  The Lance backend holds a tokio `Handle` and `block_on`s internally on
+  every call — keeps the editor / HTTP / DB call sites untouched at the
+  sync/async boundary.
+- **LanceDB table names sanitize `/` → `__sep__`** at the backend
+  boundary (Lance only allows `[A-Za-z0-9_\-\.]`). `KvStore::tables()`
+  reverses the substitution so consumers see the original names.
 - **Keep `main.rs` thin** — wire up the terminal, construct the app, run the
   loop. All real logic lives in modules.
-- **Async runtime sits on a dedicated thread** (`src/runtime.rs`). The TUI
-  event loop stays sync; LSP and other long-running async work runs there.
-  Communicate with sync code via `std::sync::mpsc` and `tokio::sync::mpsc`.
+- **Async runtime sits on a dedicated thread** (`runtime.rs`). The TUI
+  event loop stays sync; LSP / DAP / Lance / ollama / pty / coder work
+  runs there. Communicate with sync code via `std::sync::mpsc` and
+  `tokio::sync::mpsc`.
 - **The event loop polls with a timeout** (`event::poll(Duration::from_millis(100))`)
-  so async results (e.g. LSP diagnostics arriving on a worker thread) get
-  drained and rendered without requiring a keystroke. ~10 fps idle redraw.
+  so async results (e.g. LSP diagnostics or DAP stopped events arriving on
+  a worker thread) get drained and rendered without requiring a keystroke.
+  ~10 fps idle redraw.
 
 ## LSP integration (Files tab editor)
 
@@ -677,7 +731,20 @@ If `fzf` itself is missing the suspend just no-ops; the app keeps running.
 
 ## Adding a new tab
 
-See `.claude/skills/add-tab/SKILL.md` for the step-by-step.
+See `.claude/skills/add-tab/SKILL.md` for the step-by-step. Short
+form, post-workspace-split:
+
+1. `crates/kludge-tab-<name>/` with a `Cargo.toml` depending on
+   `kludge-tab-api` + whichever shared layers you need
+   (`kludge-storage`, `kludge-buffer`, `kludge-lsp`, etc.).
+2. Implement `Tab` on your struct. Override `role()` if the tab
+   fills a `TabRole` slot; default is `Other`.
+3. Add the crate as a workspace member (it's already covered by
+   `members = ["crates/*"]`), then as a dep on `kludge-core`. For
+   core tabs, dep is mandatory; for addons, make it `optional =
+   true` and add a `tab-<name>` feature flag.
+4. Register the tab in `crates/kludge-core/src/app.rs::App::new`,
+   wrapped in `#[cfg(feature = "tab-<name>")]` if it's an addon.
 
 ## Coding-agent layer (`!agent`)
 
@@ -689,21 +756,129 @@ to the configured ACP agents.
 - Plan: `docs/CODER.md`
 - User guides: `docs/guides/{coder,indexing,rules}.md`
 - Status: Phase A (RAG indexing) is shipping. Phases B–F queued.
-- Vector store: `instant-distance` (embedded HNSW) for v1; LanceDB
-  swap when the upstream `lance` crate builds clean again. The
-  `Index` API is opaque so the swap is internal.
+- Vector store: LanceDB native ANN. `Index` no longer maintains its
+  own HNSW — `search()` delegates to `VectorStore::search` (cosine
+  distance) on the `coder/index/chunks` table. Chunks are stored as
+  vector rows: id (sha256-derived) + embedding (FixedSizeList) +
+  payload_json (path / line range / snippet / repo_root /
+  indexed_at).
+
+## Storage layer
+
+All persistence flows through two traits in `kludge-storage`:
+
+- **`KvStore`** — byte-level KV API with a `tables()` discovery
+  method. Tables are namespaced (`http/collections`, `chat/transcripts`,
+  `editor/workspaces`, `editor/breakpoints`, `coder/index/meta`).
+- **`VectorStore`** — `ensure_vector_table(name, dim)` + `upsert` /
+  `delete` / `search(embedding, k)` / `list` / `count` / `clear`. One
+  schema: `(id Utf8, embedding FixedSizeList<Float32, dim>,
+  payload_json Utf8)`. v1 keeps the payload as opaque JSON — typed
+  columns are a v2 concern.
+
+The live backend is `LanceStore` at `~/.kludge/lance/` (override via
+`KLUDGE_LANCE_PATH`). The legacy `SledStore` is kept around purely so
+`kludge migrate-sled` can read existing `~/.kludge/db/` and copy each
+tree's rows into Lance. No live TUI code touches sled — drop the
+crate from `kludge-storage`'s deps once you're confident no users
+need the migrator any more.
+
+LanceDB table names use `/` for hierarchy (e.g. `coder/index/chunks`)
+but Lance only allows `[A-Za-z0-9_\-\.]` in identifiers. The
+`LanceStore` impl sanitizes `/ → __sep__` on every name boundary and
+reverses it in `tables()`, so consumers see the original names. If
+you ever browse the on-disk `~/.kludge/lance/` directly, that's why
+the `.lance` dirs are spelled `coder__sep__index__sep__chunks.lance`.
+
+## DAP integration (Editor tab debugger)
+
+The editor opens a DAP session via `DapManager::start(launch)` and
+holds the returned `DapSession` plus an mpsc receiver for adapter
+events. Manager + per-session actor + Content-Length framing all
+live in `kludge-dap` and mirror the shape of `kludge-lsp`.
+
+- **Adapter discovery**: `kludge-dap::manager::adapter_program` maps
+  the user-facing `adapter` string from `[[launch]]` entries to the
+  binary spawn invocation. Bundled adapters:
+  - `codelldb` → `codelldb --port 0` (Rust / C / C++)
+  - `delve` → `dlv dap` (Go)
+  - `debugpy` → `python -m debugpy.adapter` (Python)
+  - `js-debug` → `js-debug` (JS / TS / Node — assumes a shim)
+- **Config**: `~/.kludge/debug.toml`. `[[launch]]` entries with
+  `name` / `adapter` / `program` / `args` / `cwd` / `env`, plus a
+  nested `[launch.extra]` table whose keys flow through verbatim to
+  the DAP launch request's arguments (e.g. codelldb's `sourceMap`,
+  debugpy's `stopOnEntry`).
+- **Lifecycle**: initialize → launch → wait for `initialized` event
+  → flush every persisted breakpoint via `setBreakpoints` → send
+  `configurationDone` → program runs. The editor reacts to
+  `Stopped` events by capturing `thread_id` for step ops and (when
+  the adapter doesn't embed source/line in the event) requesting a
+  `stackTrace` to find where to seek the active buffer.
+- **Breakpoint persistence**: KV table `editor/breakpoints`, one
+  JSON-encoded `Vec<u32>` (1-based line numbers) per file path key.
+  Loaded once on `EditorTab::new`; rewritten on every toggle.
+- **Known gaps (Phase 5 polish)**: visual gutter dots / execution-line
+  marker (edtui owns the line-number area — needs overlay surgery),
+  launch-config picker popup when multiple `[[launch]]` entries
+  exist, stack / variables / watch sidebar, mid-debug auto-open
+  files not in the buffer list, modeline state indicator.
+
+```toml
+# ~/.kludge/debug.toml — example
+[[launch]]
+name    = "kludge-bin"
+adapter = "codelldb"
+program = "target/debug/kludge"
+args    = []
+cwd     = "."
+
+[launch.extra]
+stopOnEntry = false
+sourceLanguages = ["rust"]
+```
+
+## Notes tab
+
+Markdown notes persisted as rows in the LanceDB vector table
+`notes/items`. Each row's payload_json is `{ title, body_md, tags,
+created_at, updated_at }`; on save the editor re-embeds
+`title + "\n" + body` via the shared `EmbeddingClient` and upserts.
+
+Editor flow uses an inline `kludge_buffer::Buffer` popup. New /
+edit writes a markdown scratchpad to `~/.kludge/notes-work/` so
+the buffer has a real path to save against (a scratch buffer
+refuses `:wq` today); on `EditOutcome::Quit { force: false }` the
+tab reads the file back, parses `# Title` out of the first line,
+and upserts. `force: true` discards.
+
+The `\` keymap conflicts with the global chat-toggle (`app.rs:467`)
+— that's filed in the polish backlog. Until it's renamed, the
+documented vector-search trigger is `\` but the global wins in
+browse mode. Modal contexts (filter, editing, delete confirm)
+capture all input via `Tab::captures_input`, so once you're in a
+modal the conflict is invisible.
 
 ## Working agreements for AI contributors
 
-- Prefer small, focused PRs that touch one tab at a time.
+- Prefer small, focused PRs that touch one crate at a time.
 - Don't add a dependency without flagging it in the PR description.
+- When adding a dep that the LanceDB-via-arrow stack already pulls in
+  (anything in the `arrow-*` / `tokio` / `serde` families), check
+  the version actually used by lancedb first — mismatched arrow
+  versions silently break `Scannable` blanket impls.
 - New public functions get a one-line doc comment; private helpers do not need
   comments unless the *why* is non-obvious.
 - Tests live next to the code they cover (`#[cfg(test)] mod tests`).
+- Cross-tab tests don't belong anywhere — keep tests per-crate and
+  small, exercise integration by running the binary.
 - Before claiming a UI change works, run the binary (`cargo run`) — type checks
   and unit tests do not catch layout regressions.
+- `cargo test --workspace` is the smoke check. `cargo check
+  --no-default-features -p kludge-core` covers the slim-build matrix
+  (no addon tabs); add that before touching feature gating.
 
 [Ratatui]: https://ratatui.rs
-[sled]: https://github.com/spacejam/sled
+[LanceDB]: https://lancedb.github.io/lancedb/
 [yazi]: https://github.com/sxyazi/yazi
 [Bruno]: https://github.com/usebruno/bruno
