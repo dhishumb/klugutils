@@ -83,12 +83,36 @@ enum DapCommand {
         lines: Vec<u32>,
         result_tx: oneshot::Sender<Result<Vec<ResolvedBreakpoint>, String>>,
     },
+    ConfigurationDone,
     Continue,
     Pause,
-    StepOver,
-    StepIn,
-    StepOut,
+    StepOver {
+        thread_id: i64,
+    },
+    StepIn {
+        thread_id: i64,
+    },
+    StepOut {
+        thread_id: i64,
+    },
+    StackTrace {
+        thread_id: i64,
+        result_tx: oneshot::Sender<Result<Vec<StackFrame>, String>>,
+    },
     Terminate,
+}
+
+/// One frame in a stopped thread's stack trace. We strip everything
+/// down to file + line so the editor can seek the active buffer to
+/// the right place. Fuller-fidelity frames (function name, scope,
+/// variables) belong in the debug-panel sidebar that's still
+/// deferred.
+#[derive(Debug, Clone)]
+pub struct StackFrame {
+    pub id: i64,
+    pub name: String,
+    pub file: Option<PathBuf>,
+    pub line: Option<u32>,
 }
 
 /// Sync-side handle the editor holds. Each command is a non-blocking
@@ -134,23 +158,46 @@ impl DapSession {
         sync_rx
     }
 
+    pub fn configuration_done(&self) {
+        let _ = self.cmd_tx.send(DapCommand::ConfigurationDone);
+    }
     pub fn continue_(&self) {
         let _ = self.cmd_tx.send(DapCommand::Continue);
     }
     pub fn pause(&self) {
         let _ = self.cmd_tx.send(DapCommand::Pause);
     }
-    pub fn step_over(&self) {
-        let _ = self.cmd_tx.send(DapCommand::StepOver);
+    pub fn step_over(&self, thread_id: i64) {
+        let _ = self.cmd_tx.send(DapCommand::StepOver { thread_id });
     }
-    pub fn step_in(&self) {
-        let _ = self.cmd_tx.send(DapCommand::StepIn);
+    pub fn step_in(&self, thread_id: i64) {
+        let _ = self.cmd_tx.send(DapCommand::StepIn { thread_id });
     }
-    pub fn step_out(&self) {
-        let _ = self.cmd_tx.send(DapCommand::StepOut);
+    pub fn step_out(&self, thread_id: i64) {
+        let _ = self.cmd_tx.send(DapCommand::StepOut { thread_id });
     }
     pub fn terminate(&self) {
         let _ = self.cmd_tx.send(DapCommand::Terminate);
+    }
+
+    /// Request the stack of `thread_id`. Used by the editor on every
+    /// `Stopped` event so it can seek the active buffer to the right
+    /// file/line.
+    pub fn stack_trace(
+        &self,
+        thread_id: i64,
+    ) -> std_mpsc::Receiver<Result<Vec<StackFrame>, String>> {
+        let (sync_tx, sync_rx) = std_mpsc::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(DapCommand::StackTrace {
+            thread_id,
+            result_tx,
+        });
+        tokio::spawn(async move {
+            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
+            let _ = sync_tx.send(result);
+        });
+        sync_rx
     }
 }
 
@@ -352,6 +399,9 @@ async fn handle_command(
                 }
             }
         }
+        DapCommand::ConfigurationDone => {
+            let _ = send_request(state, stdin, "configurationDone", serde_json::json!({})).await;
+        }
         DapCommand::Continue => {
             let _ = send_request(state, stdin, "continue", serde_json::json!({ "threadId": 1 })).await;
             let _ = event_tx.send(DapEvent::Continued);
@@ -359,14 +409,29 @@ async fn handle_command(
         DapCommand::Pause => {
             let _ = send_request(state, stdin, "pause", serde_json::json!({ "threadId": 1 })).await;
         }
-        DapCommand::StepOver => {
-            let _ = send_request(state, stdin, "next", serde_json::json!({ "threadId": 1 })).await;
+        DapCommand::StepOver { thread_id } => {
+            let _ = send_request(state, stdin, "next", serde_json::json!({ "threadId": thread_id })).await;
         }
-        DapCommand::StepIn => {
-            let _ = send_request(state, stdin, "stepIn", serde_json::json!({ "threadId": 1 })).await;
+        DapCommand::StepIn { thread_id } => {
+            let _ = send_request(state, stdin, "stepIn", serde_json::json!({ "threadId": thread_id })).await;
         }
-        DapCommand::StepOut => {
-            let _ = send_request(state, stdin, "stepOut", serde_json::json!({ "threadId": 1 })).await;
+        DapCommand::StepOut { thread_id } => {
+            let _ = send_request(state, stdin, "stepOut", serde_json::json!({ "threadId": thread_id })).await;
+        }
+        DapCommand::StackTrace { thread_id, result_tx } => {
+            let args = serde_json::json!({
+                "threadId": thread_id,
+                "startFrame": 0,
+                "levels": 20,
+            });
+            match send_request_for_body(state, stdin, "stackTrace", args).await {
+                Ok(body) => {
+                    let _ = result_tx.send(Ok(parse_stack_frames(&body)));
+                }
+                Err(e) => {
+                    let _ = result_tx.send(Err(e));
+                }
+            }
         }
         DapCommand::Terminate => {
             let _ = send_request(state, stdin, "disconnect", serde_json::json!({ "terminateDebuggee": true })).await;
@@ -382,24 +447,14 @@ async fn handle_incoming(
     state: &std::sync::Arc<AsyncMutex<ActorState>>,
     event_tx: &std_mpsc::Sender<DapEvent>,
 ) {
-    match msg {
+    match &msg {
         Message::Response { request_seq, .. } => {
             let pending = {
                 let mut s = state.lock().await;
-                s.pending.remove(&request_seq)
+                s.pending.remove(request_seq)
             };
             if let Some(tx) = pending {
-                // Re-encode the response so the awaiter can read body /
-                // success directly. We re-fetch from `msg` via match
-                // arms below by reconstructing.
-                let _ = tx.send(Message::Response {
-                    seq: 0,
-                    request_seq,
-                    success: true,
-                    command: String::new(),
-                    message: None,
-                    body: Value::Null,
-                });
+                let _ = tx.send(msg);
             }
         }
         Message::Event { event, body, .. } => match event.as_str() {
@@ -512,6 +567,32 @@ fn toml_to_json(v: toml::Value) -> Value {
             Value::Object(m)
         }
     }
+}
+
+fn parse_stack_frames(body: &Value) -> Vec<StackFrame> {
+    let arr = match body.get("stackFrames").and_then(|v| v.as_array()) {
+        Some(a) => a,
+        None => return Vec::new(),
+    };
+    arr.iter()
+        .map(|f| StackFrame {
+            id: f.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+            name: f
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            file: f
+                .get("source")
+                .and_then(|s| s.get("path"))
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from),
+            line: f
+                .get("line")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32),
+        })
+        .collect()
 }
 
 fn parse_resolved_breakpoints(file: &std::path::Path, body: &Value) -> Vec<ResolvedBreakpoint> {

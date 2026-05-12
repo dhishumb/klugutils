@@ -33,7 +33,8 @@ use serde::{Deserialize, Serialize};
 use kludge_buffer::{Buffer, EditOutcome, StatusKind};
 use kludge_config::Config;
 use kludge_lsp::LspManager;
-use kludge_dap::DapManager;
+use kludge_dap::{DapEvent, DapManager, DapSession, StoppedReason};
+use std::sync::mpsc as std_mpsc;
 use kludge_storage::KvStore;
 use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction, TabRole};
 
@@ -65,14 +66,45 @@ pub struct EditorTab {
     /// Two-stage chord state: true after `<leader> w`, awaiting `n` or `p`
     /// (or Esc / any other key cancels).
     leader_w_pending: bool,
-    /// DAP manager shared with the app shell. Phase 4b only consumes
-    /// the breakpoint plumbing; F5/launch/stepping lands in 4c.
-    #[allow(dead_code)]
+    /// DAP manager shared with the app shell. Holds the runtime
+    /// handle for spawning sessions and the parsed debug config.
     dap: Option<Arc<DapManager>>,
+    /// Live session, if any. Cleared on Terminated/Exited.
+    dap_session: Option<DapSession>,
+    /// Receiver the actor sends events on. Drained every render tick.
+    dap_events: Option<std_mpsc::Receiver<DapEvent>>,
+    /// Sticky receiver for an in-flight stack-trace request — when
+    /// the response lands the editor seeks the active buffer to the
+    /// top frame's file/line.
+    dap_stack_rx: Option<std_mpsc::Receiver<Result<Vec<kludge_dap::StackFrame>, String>>>,
+    /// Coarse state shown in the modeline.
+    dap_state: DapState,
     /// Per-file breakpoint state, persisted to KV table `editor/breakpoints`
     /// (one JSON-encoded `Vec<u32>` per file path key). 1-based line numbers
     /// to match the DAP wire format.
     breakpoints: BTreeMap<PathBuf, BTreeSet<u32>>,
+}
+
+/// What state the active debug session (if any) is in. Drives both
+/// the modeline summary and which step keys are safe to send. v1
+/// keeps a single thread; `Stopped.thread_id` is captured so step
+/// commands can target whatever thread the adapter just paused.
+#[derive(Clone, Debug)]
+enum DapState {
+    Idle,
+    Initializing,
+    Running,
+    Stopped {
+        /// Stored for a future modeline indicator that distinguishes
+        /// "stopped at breakpoint" vs. "stopped at exception" vs.
+        /// "stopped after step". v1 already surfaces it in the
+        /// status-line message at the moment of the event.
+        #[allow(dead_code)]
+        reason: StoppedReason,
+        thread_id: i64,
+        file: Option<PathBuf>,
+        line: Option<u32>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,6 +181,10 @@ impl EditorTab {
             current_workspace: None,
             leader_w_pending: false,
             dap,
+            dap_session: None,
+            dap_events: None,
+            dap_stack_rx: None,
+            dap_state: DapState::Idle,
             breakpoints,
         }
     }
@@ -1047,6 +1083,10 @@ impl Tab for EditorTab {
         // buffer before laying out. open_or_focus may add a new buffer
         // / split, which we want reflected in this same frame.
         self.consume_pending_jumps();
+        // Drain DAP events the actor task pushed onto our channel
+        // (initialized, stopped, terminated, …). May set status and
+        // update `dap_state` which the modeline reads.
+        self.drain_dap_events();
 
         // Compute the body area, optionally splitting off the explorer.
         let (explorer_area, body_area) = match self.explorer.as_ref() {
@@ -1359,10 +1399,10 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
-                title: "Editor — debug (Phase 4b)",
+                title: "Editor — debug",
                 bindings: vec![
                     ("F9", "Toggle breakpoint at cursor line"),
-                    ("F5", "Launch debugger (wired in Phase 4c)"),
+                    ("F5", "Launch first config (or continue if stopped)"),
                     ("Shift+F5", "Stop debugging"),
                     ("F10", "Step over"),
                     ("F11", "Step into"),
@@ -2396,36 +2436,270 @@ impl EditorTab {
                         format!("breakpoint {} at {}:{}", if on { "set" } else { "cleared" }, path.display(), line),
                         StatusKind::Info,
                     );
+                    // If a session is live, push the updated
+                    // breakpoint list for this file to the adapter
+                    // immediately so the change takes effect mid-run.
+                    self.push_breakpoints_for(&path);
                 }
                 true
             }
             (KeyCode::F(5), KeyModifiers::NONE) => {
-                self.set_status(
-                    "F5: launch a config (wired in Phase 4c)".into(),
-                    StatusKind::Info,
-                );
+                self.dap_launch_or_continue();
                 true
             }
             (KeyCode::F(5), KeyModifiers::SHIFT) => {
-                self.set_status(
-                    "Shift+F5: stop debugging (Phase 4c)".into(),
-                    StatusKind::Info,
-                );
+                self.dap_terminate();
                 true
             }
             (KeyCode::F(10), KeyModifiers::NONE) => {
-                self.set_status("F10: step over (Phase 4c)".into(), StatusKind::Info);
+                self.dap_step_over();
                 true
             }
             (KeyCode::F(11), KeyModifiers::NONE) => {
-                self.set_status("F11: step into (Phase 4c)".into(), StatusKind::Info);
+                self.dap_step_in();
                 true
             }
             (KeyCode::F(11), KeyModifiers::SHIFT) => {
-                self.set_status("Shift+F11: step out (Phase 4c)".into(), StatusKind::Info);
+                self.dap_step_out();
                 true
             }
             _ => false,
+        }
+    }
+
+    /// F5: continue if stopped, otherwise spawn a session against
+    /// the first launch config in `debug.toml`. v1 picks the first
+    /// matching config; a launch-picker popup is a polish item.
+    fn dap_launch_or_continue(&mut self) {
+        // If we're stopped, treat F5 as resume.
+        if matches!(self.dap_state, DapState::Stopped { .. }) {
+            if let Some(s) = &self.dap_session {
+                s.continue_();
+            }
+            return;
+        }
+        // If we're already running (or initializing), this is a no-op.
+        if !matches!(self.dap_state, DapState::Idle) {
+            return;
+        }
+        let Some(dap) = self.dap.clone() else {
+            self.set_status("dap: not configured".into(), StatusKind::Error);
+            return;
+        };
+        let cfg = match dap.config().launch.first() {
+            Some(c) => c.clone(),
+            None => {
+                self.set_status(
+                    "dap: no [[launch]] entries in ~/.kludge/debug.toml".into(),
+                    StatusKind::Error,
+                );
+                return;
+            }
+        };
+        match dap.start(cfg.clone()) {
+            Ok((session, events)) => {
+                self.dap_session = Some(session);
+                self.dap_events = Some(events);
+                self.dap_state = DapState::Initializing;
+                self.set_status(
+                    format!("dap: launching {} ({})", cfg.name, cfg.adapter),
+                    StatusKind::Info,
+                );
+            }
+            Err(e) => {
+                self.set_status(format!("dap: {e}"), StatusKind::Error);
+            }
+        }
+    }
+
+    fn dap_terminate(&mut self) {
+        if let Some(s) = &self.dap_session {
+            s.terminate();
+        }
+        self.dap_session = None;
+        self.dap_events = None;
+        self.dap_stack_rx = None;
+        self.dap_state = DapState::Idle;
+        self.set_status("dap: stopped".into(), StatusKind::Info);
+    }
+
+    fn dap_step_over(&mut self) {
+        let Some(tid) = self.current_thread_id() else {
+            self.set_status("dap: not stopped".into(), StatusKind::Info);
+            return;
+        };
+        if let Some(s) = &self.dap_session {
+            s.step_over(tid);
+        }
+    }
+    fn dap_step_in(&mut self) {
+        let Some(tid) = self.current_thread_id() else {
+            self.set_status("dap: not stopped".into(), StatusKind::Info);
+            return;
+        };
+        if let Some(s) = &self.dap_session {
+            s.step_in(tid);
+        }
+    }
+    fn dap_step_out(&mut self) {
+        let Some(tid) = self.current_thread_id() else {
+            self.set_status("dap: not stopped".into(), StatusKind::Info);
+            return;
+        };
+        if let Some(s) = &self.dap_session {
+            s.step_out(tid);
+        }
+    }
+
+    fn current_thread_id(&self) -> Option<i64> {
+        match &self.dap_state {
+            DapState::Stopped { thread_id, .. } => Some(*thread_id),
+            _ => None,
+        }
+    }
+
+    fn push_breakpoints_for(&mut self, path: &Path) {
+        let Some(s) = self.dap_session.clone() else { return };
+        let lines = self
+            .breakpoints
+            .get(path)
+            .map(|b| b.iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        // We don't need the resolved list here; the actor forwards a
+        // BreakpointsUpdated event when the adapter replies.
+        let _ = s.set_breakpoints(path.to_path_buf(), lines);
+    }
+
+    /// Called every render tick. Drains DAP events the actor pushed
+    /// onto our channel and updates state accordingly.
+    fn drain_dap_events(&mut self) {
+        if let Some(rx) = self.dap_stack_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(frames)) => {
+                    if let Some(top) = frames.first() {
+                        let file = top.file.clone();
+                        let line = top.line;
+                        if let DapState::Stopped { file: f, line: l, .. } = &mut self.dap_state {
+                            *f = file.clone();
+                            *l = line;
+                        }
+                        // Seek the active buffer if its path matches.
+                        if let (Some(file), Some(line)) = (file, line) {
+                            self.seek_to_stopped(&file, line);
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    // Put it back; response hasn't landed yet.
+                    self.dap_stack_rx = Some(rx);
+                }
+            }
+        }
+        let Some(rx) = self.dap_events.as_ref() else { return };
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        for ev in events {
+            self.apply_dap_event(ev);
+        }
+    }
+
+    fn apply_dap_event(&mut self, ev: DapEvent) {
+        match ev {
+            DapEvent::Initialized => {
+                // Push every persisted breakpoint to the adapter, then
+                // tell it configuration is done so the program can run.
+                let session = self.dap_session.clone();
+                let paths: Vec<PathBuf> = self.breakpoints.keys().cloned().collect();
+                if let Some(s) = session.as_ref() {
+                    for p in &paths {
+                        let lines = self
+                            .breakpoints
+                            .get(p)
+                            .map(|b| b.iter().copied().collect::<Vec<_>>())
+                            .unwrap_or_default();
+                        let _ = s.set_breakpoints(p.clone(), lines);
+                    }
+                    s.configuration_done();
+                }
+                self.dap_state = DapState::Running;
+            }
+            DapEvent::Stopped {
+                reason,
+                thread_id,
+                file,
+                line,
+            } => {
+                self.dap_state = DapState::Stopped {
+                    reason: reason.clone(),
+                    thread_id,
+                    file: file.clone(),
+                    line,
+                };
+                // Adapters often don't carry file/line in `stopped`; if
+                // missing, request a stackTrace so we can seek the
+                // buffer.
+                if file.is_none() || line.is_none() {
+                    if let Some(s) = &self.dap_session {
+                        self.dap_stack_rx = Some(s.stack_trace(thread_id));
+                    }
+                } else if let (Some(file), Some(line)) = (file, line) {
+                    self.seek_to_stopped(&file, line);
+                }
+                self.set_status(
+                    format!("dap: stopped ({:?}) thread {}", reason, thread_id),
+                    StatusKind::Info,
+                );
+            }
+            DapEvent::Continued => {
+                self.dap_state = DapState::Running;
+            }
+            DapEvent::Terminated => {
+                self.dap_session = None;
+                self.dap_events = None;
+                self.dap_stack_rx = None;
+                self.dap_state = DapState::Idle;
+                self.set_status("dap: terminated".into(), StatusKind::Info);
+            }
+            DapEvent::Exited(code) => {
+                self.dap_session = None;
+                self.dap_events = None;
+                self.dap_stack_rx = None;
+                self.dap_state = DapState::Idle;
+                self.set_status(
+                    format!("dap: program exited ({code})"),
+                    StatusKind::Info,
+                );
+            }
+            DapEvent::Output { category, text } => {
+                let trimmed = text.trim_end_matches('\n');
+                if !trimmed.is_empty() {
+                    self.set_status(format!("[{category}] {trimmed}"), StatusKind::Info);
+                }
+            }
+            DapEvent::BreakpointsUpdated(_) => {
+                // v1 doesn't surface adapter-resolved breakpoint
+                // metadata (whether each one verified, etc.). Polish
+                // item: render unverified breakpoints in a different
+                // color in the modeline summary.
+            }
+        }
+    }
+
+    /// Seek the active pane's buffer to `file`:`line` if that buffer
+    /// has the right path open. If no open buffer matches, the
+    /// event is just status-surfaced and we leave the cursor alone
+    /// — v1 doesn't auto-open files mid-debug. (Polish item.)
+    fn seek_to_stopped(&mut self, file: &Path, line: u32) {
+        for buf in self.buffers.iter_mut() {
+            if buf.path == *file {
+                let row = (line as usize).saturating_sub(1);
+                buf.editor.cursor.row = row;
+                buf.editor.cursor.col = 0;
+                break;
+            }
         }
     }
 
