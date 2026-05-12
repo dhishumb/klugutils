@@ -22,10 +22,9 @@ use ratatui::{
 };
 use tokio::{runtime::Handle, sync::mpsc};
 
-use crate::{
-    agents::index::{Hit, Index},
-    store::Store,
-};
+use kludge_storage::Store;
+
+use crate::agents::index::{Hit, Index};
 
 use super::{Attachment, ChatContext, HelpSection, Tab, TabAction};
 

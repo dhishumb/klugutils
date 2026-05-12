@@ -1702,6 +1702,7 @@ dependencies = [
  "ignore",
  "image",
  "instant-distance",
+ "kludge-storage",
  "kludge-tab-api",
  "lsp-types",
  "portable-pty",
@@ -1734,6 +1735,10 @@ version = "0.1.0"
 [[package]]
 name = "kludge-storage"
 version = "0.1.0"
+dependencies = [
+ "dirs",
+ "sled",
+]
 
 [[package]]
 name = "kludge-tab-api"

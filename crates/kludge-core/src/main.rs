@@ -9,7 +9,6 @@ mod lsp;
 mod process_view;
 mod rules;
 mod runtime;
-mod store;
 mod sysmon;
 mod tabs;
 mod term;
@@ -18,10 +17,10 @@ use std::sync::Arc;
 
 use app::App;
 use config::Config;
+use kludge_storage::Store;
 use lsp::LspManager;
 use ratatui_image::picker::Picker;
 use runtime::Runtime;
-use store::Store;
 
 fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;

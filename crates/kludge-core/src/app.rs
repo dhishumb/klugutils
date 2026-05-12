@@ -20,6 +20,8 @@ use ratatui::{
 
 use ratatui_image::picker::Picker;
 
+use kludge_storage::Store;
+
 use crate::{
     agents::index::Index,
     chat::ChatPane,
@@ -27,7 +29,6 @@ use crate::{
     keymaps::{Action, KeyMap},
     lsp::LspManager,
     process_view::{ProcessOutcome, ProcessView},
-    store::Store,
     sysmon::SysMonitor,
     tabs::{
         HelpSection, Tab, TabAction, db::DbTab, editor::EditorTab, files::FilesTab, git::GitTab,

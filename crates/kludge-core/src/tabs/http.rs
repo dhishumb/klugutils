@@ -15,7 +15,7 @@ use ratatui::{
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 
-use crate::store::Store;
+use kludge_storage::Store;
 
 use super::{Attachment, ChatContext, HelpSection, Tab};
 

@@ -24,6 +24,7 @@ tab-notes = []
 [dependencies]
 # Workspace members
 kludge-tab-api = { path = "../kludge-tab-api" }
+kludge-storage = { path = "../kludge-storage" }
 
 # External
 color-eyre = "0.6.3"

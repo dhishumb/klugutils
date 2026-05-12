@@ -24,9 +24,10 @@ use crate::agents::index::Index;
 use crate::agents::plan::{Plan, PlanSource, extract_plan};
 use crate::agents::router::{MatchInput, route};
 use crate::agents::{AgentEvent, AgentManager, Usage};
+use kludge_storage::Store;
+
 use crate::config::Config;
 use crate::rules::{Rules, Severity};
-use crate::store::Store;
 use crate::tabs::{Attachment, ChatContext};
 
 const TREE_TRANSCRIPTS: &str = "chat/transcripts";

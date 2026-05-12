@@ -116,7 +116,7 @@ pub struct Index {
 
 impl Index {
     pub fn open(
-        store: &crate::store::Store,
+        store: &kludge_storage::Store,
         embedder: Arc<EmbeddingClient>,
         rt: Handle,
         cfg: CoderIndexConfig,
