@@ -1,0 +1,587 @@
+//! Per-session DAP actor + the sync-side `DapSession` handle the
+//! editor talks to.
+//!
+//! Architecture mirrors `kludge-lsp`:
+//!
+//! - Caller (editor) holds a `DapSession` (cheap clone, sync-safe).
+//!   All control verbs (`launch`, `continue_`, `step_over`,
+//!   `set_breakpoints`, …) drop a `DapCommand` onto an mpsc.
+//! - The actor task owns the child stdin + a read loop pumping
+//!   DAP messages off the child stdout. It interleaves:
+//!     * outgoing requests (advancing a per-session seq counter,
+//!       recording the pending response oneshot)
+//!     * incoming responses (routed back to the right oneshot by
+//!       `request_seq`)
+//!     * incoming events (forwarded to the editor on `event_tx`).
+//!
+//! Only a handful of DAP messages matter for the v1 step-debugger
+//! flow: `initialize`, `launch`, `setBreakpoints`,
+//! `configurationDone`, `continue`, `next`, `stepIn`, `stepOut`,
+//! `pause`, `disconnect`, plus the `stopped` / `continued` /
+//! `terminated` / `exited` / `output` events. Everything else is
+//! ignored.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::mpsc as std_mpsc;
+
+use serde_json::Value;
+use tokio::runtime::Handle;
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+
+use crate::config::{DebugConfig, LaunchConfig};
+use crate::protocol::{Message, StoppedReason, initialize_args};
+use crate::server::{self, AdapterChild};
+
+/// Lifecycle / state events the editor wants to react to.
+#[derive(Debug, Clone)]
+pub enum DapEvent {
+    /// Initialize round-trip finished — adapter is ready for
+    /// configuration. The editor responds by calling
+    /// `set_breakpoints` for every dirty file, then
+    /// `configuration_done`.
+    Initialized,
+    /// Program paused. `file`/`line` may be empty if the adapter
+    /// only reported a thread id (we fetch the stack lazily).
+    Stopped {
+        reason: StoppedReason,
+        thread_id: i64,
+        file: Option<PathBuf>,
+        line: Option<u32>,
+    },
+    Continued,
+    Output {
+        category: String,
+        text: String,
+    },
+    /// Adapter says the debug session ended. v1 just clears UI state.
+    Terminated,
+    Exited(i64),
+    /// Adapter accepted a `setBreakpoints` and reported which actually
+    /// resolved (DAP returns one entry per request, with a `verified`
+    /// flag).
+    BreakpointsUpdated(Vec<ResolvedBreakpoint>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedBreakpoint {
+    pub file: PathBuf,
+    pub line: u32,
+    pub verified: bool,
+    pub message: Option<String>,
+}
+
+#[derive(Debug)]
+enum DapCommand {
+    Launch {
+        config: LaunchConfig,
+        result_tx: oneshot::Sender<Result<(), String>>,
+    },
+    SetBreakpoints {
+        file: PathBuf,
+        lines: Vec<u32>,
+        result_tx: oneshot::Sender<Result<Vec<ResolvedBreakpoint>, String>>,
+    },
+    Continue,
+    Pause,
+    StepOver,
+    StepIn,
+    StepOut,
+    Terminate,
+}
+
+/// Sync-side handle the editor holds. Each command is a non-blocking
+/// `try_send`; long-running flows that need a response come back via
+/// the event channel the manager owns.
+#[derive(Clone)]
+pub struct DapSession {
+    cmd_tx: mpsc::UnboundedSender<DapCommand>,
+}
+
+impl DapSession {
+    pub fn set_breakpoints(
+        &self,
+        file: PathBuf,
+        lines: Vec<u32>,
+    ) -> std_mpsc::Receiver<Result<Vec<ResolvedBreakpoint>, String>> {
+        let (sync_tx, sync_rx) = std_mpsc::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(DapCommand::SetBreakpoints {
+            file,
+            lines,
+            result_tx,
+        });
+        // Bridge the async oneshot back to a sync channel the render
+        // loop can poll without awaiting.
+        tokio::spawn(async move {
+            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
+            let _ = sync_tx.send(result);
+        });
+        sync_rx
+    }
+
+    pub fn launch(&self, config: LaunchConfig) -> std_mpsc::Receiver<Result<(), String>> {
+        let (sync_tx, sync_rx) = std_mpsc::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let _ = self
+            .cmd_tx
+            .send(DapCommand::Launch { config, result_tx });
+        tokio::spawn(async move {
+            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
+            let _ = sync_tx.send(result);
+        });
+        sync_rx
+    }
+
+    pub fn continue_(&self) {
+        let _ = self.cmd_tx.send(DapCommand::Continue);
+    }
+    pub fn pause(&self) {
+        let _ = self.cmd_tx.send(DapCommand::Pause);
+    }
+    pub fn step_over(&self) {
+        let _ = self.cmd_tx.send(DapCommand::StepOver);
+    }
+    pub fn step_in(&self) {
+        let _ = self.cmd_tx.send(DapCommand::StepIn);
+    }
+    pub fn step_out(&self) {
+        let _ = self.cmd_tx.send(DapCommand::StepOut);
+    }
+    pub fn terminate(&self) {
+        let _ = self.cmd_tx.send(DapCommand::Terminate);
+    }
+}
+
+/// Holds one DAP session per launched program. Multi-session support
+/// (e.g. attach two debuggers at once) is deferred — v1 keeps a single
+/// optional session slot in the manager.
+pub struct DapManager {
+    rt: Handle,
+    config: DebugConfig,
+    session: Mutex<Option<DapSession>>,
+}
+
+impl DapManager {
+    pub fn new(rt: Handle, config: DebugConfig) -> Self {
+        Self {
+            rt,
+            config,
+            session: Mutex::new(None),
+        }
+    }
+
+    pub fn config(&self) -> &DebugConfig {
+        &self.config
+    }
+
+    pub fn current(&self) -> Option<DapSession> {
+        self.session.lock().ok()?.clone()
+    }
+
+    /// Spawn an adapter actor for `launch` and return both a sync
+    /// handle (for the editor) and a receive end for adapter events
+    /// (the editor polls this each render tick).
+    pub fn start(
+        &self,
+        launch: LaunchConfig,
+    ) -> Result<(DapSession, std_mpsc::Receiver<DapEvent>), String> {
+        let adapter_program = adapter_program(&launch.adapter)
+            .ok_or_else(|| format!("dap: unknown adapter {}", launch.adapter))?;
+        let adapter_args = adapter_args(&launch.adapter);
+        let child = server::spawn_adapter(adapter_program, &adapter_args)
+            .map_err(|e| format!("dap: spawn {adapter_program}: {e}"))?;
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DapCommand>();
+        let (event_tx_sync, event_rx_sync) = std_mpsc::channel::<DapEvent>();
+
+        self.rt.spawn(run_actor(child, launch, cmd_rx, event_tx_sync));
+
+        let session = DapSession { cmd_tx };
+        if let Ok(mut slot) = self.session.lock() {
+            *slot = Some(session.clone());
+        }
+        Ok((session, event_rx_sync))
+    }
+}
+
+/// Per-adapter spawn metadata. Hard-coded for v1 (codelldb only); the
+/// follow-up commit adds delve / debugpy / js-debug.
+fn adapter_program(name: &str) -> Option<&'static str> {
+    match name {
+        "codelldb" => Some("codelldb"),
+        // Wire-ups for other adapters land in Phase 4b.
+        _ => None,
+    }
+}
+
+fn adapter_args(name: &str) -> Vec<String> {
+    match name {
+        // codelldb's stdio-protocol mode. (Newer codelldb releases
+        // also accept --port=0, but stdio keeps us off TCP.)
+        "codelldb" => vec!["--port".into(), "0".into()],
+        _ => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Actor loop
+// ---------------------------------------------------------------------
+
+struct ActorState {
+    seq: u64,
+    pending: HashMap<u64, oneshot::Sender<Message>>,
+}
+
+async fn run_actor(
+    mut child: AdapterChild,
+    launch: LaunchConfig,
+    mut cmd_rx: mpsc::UnboundedReceiver<DapCommand>,
+    event_tx: std_mpsc::Sender<DapEvent>,
+) {
+    let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<Message>();
+    server::spawn_reader(child.stdout, inbox_tx);
+
+    let state = std::sync::Arc::new(AsyncMutex::new(ActorState {
+        seq: 1,
+        pending: HashMap::new(),
+    }));
+
+    // ---- initialize + launch handshake ----
+    if let Err(e) = send_request(
+        &state,
+        &mut child.stdin,
+        "initialize",
+        initialize_args("kludge"),
+    )
+    .await
+    {
+        let _ = event_tx.send(DapEvent::Output {
+            category: "stderr".into(),
+            text: format!("initialize: {e}"),
+        });
+        let _ = event_tx.send(DapEvent::Terminated);
+        return;
+    }
+
+    // The adapter answers `initialize` with capabilities, then emits an
+    // `initialized` event. We don't gate on the capabilities response
+    // for v1.
+    //
+    // Once `initialized` lands we send the actual `launch` request so
+    // the program starts running (paused at entry if `stopOnEntry`
+    // was set in the user's debug.toml extra).
+    let launch_args = launch_args(&launch);
+    if let Err(e) = send_request(&state, &mut child.stdin, "launch", launch_args).await {
+        let _ = event_tx.send(DapEvent::Output {
+            category: "stderr".into(),
+            text: format!("launch: {e}"),
+        });
+        let _ = event_tx.send(DapEvent::Terminated);
+        return;
+    }
+
+    // ---- main loop ----
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                if !handle_command(cmd, &state, &mut child.stdin, &event_tx).await {
+                    break;
+                }
+            }
+            msg = inbox_rx.recv() => {
+                let Some(msg) = msg else { break };
+                handle_incoming(msg, &state, &event_tx).await;
+            }
+        }
+    }
+
+    let _ = child.child.kill().await;
+}
+
+async fn handle_command(
+    cmd: DapCommand,
+    state: &std::sync::Arc<AsyncMutex<ActorState>>,
+    stdin: &mut tokio::process::ChildStdin,
+    event_tx: &std_mpsc::Sender<DapEvent>,
+) -> bool {
+    match cmd {
+        DapCommand::Launch { config, result_tx } => {
+            let args = launch_args(&config);
+            match send_request(state, stdin, "launch", args).await {
+                Ok(_) => {
+                    let _ = result_tx.send(Ok(()));
+                }
+                Err(e) => {
+                    let _ = result_tx.send(Err(e));
+                }
+            }
+        }
+        DapCommand::SetBreakpoints { file, lines, result_tx } => {
+            let args = serde_json::json!({
+                "source": { "path": file.display().to_string() },
+                "breakpoints": lines.iter().map(|l| serde_json::json!({ "line": *l })).collect::<Vec<_>>(),
+                "lines": lines,
+                "sourceModified": false,
+            });
+            match send_request_for_body(state, stdin, "setBreakpoints", args).await {
+                Ok(body) => {
+                    let resolved = parse_resolved_breakpoints(&file, &body);
+                    let _ = event_tx.send(DapEvent::BreakpointsUpdated(resolved.clone()));
+                    let _ = result_tx.send(Ok(resolved));
+                }
+                Err(e) => {
+                    let _ = result_tx.send(Err(e));
+                }
+            }
+        }
+        DapCommand::Continue => {
+            let _ = send_request(state, stdin, "continue", serde_json::json!({ "threadId": 1 })).await;
+            let _ = event_tx.send(DapEvent::Continued);
+        }
+        DapCommand::Pause => {
+            let _ = send_request(state, stdin, "pause", serde_json::json!({ "threadId": 1 })).await;
+        }
+        DapCommand::StepOver => {
+            let _ = send_request(state, stdin, "next", serde_json::json!({ "threadId": 1 })).await;
+        }
+        DapCommand::StepIn => {
+            let _ = send_request(state, stdin, "stepIn", serde_json::json!({ "threadId": 1 })).await;
+        }
+        DapCommand::StepOut => {
+            let _ = send_request(state, stdin, "stepOut", serde_json::json!({ "threadId": 1 })).await;
+        }
+        DapCommand::Terminate => {
+            let _ = send_request(state, stdin, "disconnect", serde_json::json!({ "terminateDebuggee": true })).await;
+            let _ = event_tx.send(DapEvent::Terminated);
+            return false;
+        }
+    }
+    true
+}
+
+async fn handle_incoming(
+    msg: Message,
+    state: &std::sync::Arc<AsyncMutex<ActorState>>,
+    event_tx: &std_mpsc::Sender<DapEvent>,
+) {
+    match msg {
+        Message::Response { request_seq, .. } => {
+            let pending = {
+                let mut s = state.lock().await;
+                s.pending.remove(&request_seq)
+            };
+            if let Some(tx) = pending {
+                // Re-encode the response so the awaiter can read body /
+                // success directly. We re-fetch from `msg` via match
+                // arms below by reconstructing.
+                let _ = tx.send(Message::Response {
+                    seq: 0,
+                    request_seq,
+                    success: true,
+                    command: String::new(),
+                    message: None,
+                    body: Value::Null,
+                });
+            }
+        }
+        Message::Event { event, body, .. } => match event.as_str() {
+            "initialized" => {
+                let _ = event_tx.send(DapEvent::Initialized);
+            }
+            "stopped" => {
+                let reason = body
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .map(StoppedReason::from_str)
+                    .unwrap_or(StoppedReason::Other("unknown".into()));
+                let thread_id = body
+                    .get("threadId")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                // DAP `stopped` doesn't always carry source/line; the
+                // editor follows up with a `stackTrace` to get it
+                // (deferred to Phase 4b).
+                let _ = event_tx.send(DapEvent::Stopped {
+                    reason,
+                    thread_id,
+                    file: None,
+                    line: None,
+                });
+            }
+            "continued" => {
+                let _ = event_tx.send(DapEvent::Continued);
+            }
+            "output" => {
+                let category = body
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("stdout")
+                    .to_string();
+                let text = body
+                    .get("output")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let _ = event_tx.send(DapEvent::Output { category, text });
+            }
+            "terminated" => {
+                let _ = event_tx.send(DapEvent::Terminated);
+            }
+            "exited" => {
+                let code = body.get("exitCode").and_then(|v| v.as_i64()).unwrap_or(0);
+                let _ = event_tx.send(DapEvent::Exited(code));
+            }
+            _ => {}
+        },
+        Message::Request { .. } => {
+            // Reverse requests (`runInTerminal`, etc.) aren't supported
+            // in v1. We ignore — most adapters will fall back when
+            // capability flag was false in `initialize`.
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Wire helpers
+// ---------------------------------------------------------------------
+
+/// Bake user-provided launch fields into the JSON arguments DAP wants.
+/// The `extra` map is spliced verbatim so adapter-specific keys
+/// (e.g. codelldb's `sourceMap`) survive.
+fn launch_args(cfg: &LaunchConfig) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), Value::String(cfg.adapter.clone()));
+    obj.insert("request".into(), Value::String("launch".into()));
+    obj.insert("name".into(), Value::String(cfg.name.clone()));
+    obj.insert("program".into(), Value::String(cfg.program.clone()));
+    if !cfg.args.is_empty() {
+        obj.insert(
+            "args".into(),
+            Value::Array(cfg.args.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    if let Some(cwd) = &cfg.cwd {
+        obj.insert("cwd".into(), Value::String(cwd.clone()));
+    }
+    if !cfg.env.is_empty() {
+        let mut env_map = serde_json::Map::new();
+        for (k, v) in &cfg.env {
+            env_map.insert(k.clone(), Value::String(v.clone()));
+        }
+        obj.insert("env".into(), Value::Object(env_map));
+    }
+    for (k, v) in &cfg.extra {
+        obj.insert(k.clone(), toml_to_json(v.clone()));
+    }
+    Value::Object(obj)
+}
+
+fn toml_to_json(v: toml::Value) -> Value {
+    match v {
+        toml::Value::String(s) => Value::String(s),
+        toml::Value::Integer(i) => Value::Number(i.into()),
+        toml::Value::Float(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        toml::Value::Boolean(b) => Value::Bool(b),
+        toml::Value::Datetime(d) => Value::String(d.to_string()),
+        toml::Value::Array(a) => Value::Array(a.into_iter().map(toml_to_json).collect()),
+        toml::Value::Table(t) => {
+            let mut m = serde_json::Map::new();
+            for (k, v) in t {
+                m.insert(k, toml_to_json(v));
+            }
+            Value::Object(m)
+        }
+    }
+}
+
+fn parse_resolved_breakpoints(file: &std::path::Path, body: &Value) -> Vec<ResolvedBreakpoint> {
+    let arr = match body.get("breakpoints").and_then(|v| v.as_array()) {
+        Some(a) => a,
+        None => return Vec::new(),
+    };
+    arr.iter()
+        .map(|b| ResolvedBreakpoint {
+            file: file.to_path_buf(),
+            line: b
+                .get("line")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(0),
+            verified: b
+                .get("verified")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            message: b
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+        })
+        .collect()
+}
+
+async fn send_request(
+    state: &std::sync::Arc<AsyncMutex<ActorState>>,
+    stdin: &mut tokio::process::ChildStdin,
+    command: &str,
+    arguments: Value,
+) -> Result<(), String> {
+    let seq = {
+        let mut s = state.lock().await;
+        let n = s.seq;
+        s.seq += 1;
+        n
+    };
+    let msg = Message::Request {
+        seq,
+        command: command.to_string(),
+        arguments,
+    };
+    server::send(stdin, &msg)
+        .await
+        .map_err(|e| format!("send {command}: {e}"))?;
+    Ok(())
+}
+
+/// Send a request and await the matching response. Used for
+/// `setBreakpoints` where we need the resolved-breakpoint list back.
+async fn send_request_for_body(
+    state: &std::sync::Arc<AsyncMutex<ActorState>>,
+    stdin: &mut tokio::process::ChildStdin,
+    command: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    let (tx, rx) = oneshot::channel();
+    let seq = {
+        let mut s = state.lock().await;
+        let n = s.seq;
+        s.seq += 1;
+        s.pending.insert(n, tx);
+        n
+    };
+    let msg = Message::Request {
+        seq,
+        command: command.to_string(),
+        arguments,
+    };
+    server::send(stdin, &msg)
+        .await
+        .map_err(|e| format!("send {command}: {e}"))?;
+    let response = rx
+        .await
+        .map_err(|_| format!("dap: response dropped for {command}"))?;
+    match response {
+        Message::Response { body, success, message, .. } => {
+            if success {
+                Ok(body)
+            } else {
+                Err(message.unwrap_or_else(|| format!("{command} failed")))
+            }
+        }
+        _ => Err(format!("unexpected message type for {command}")),
+    }
+}

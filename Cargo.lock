@@ -3286,6 +3286,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kludge-dap"
+version = "0.1.0"
+dependencies = [
+ "dirs 5.0.1",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "kludge-lsp"
 version = "0.1.0"
 dependencies = [

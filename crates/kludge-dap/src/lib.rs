@@ -1,0 +1,21 @@
+//! Debug Adapter Protocol client for kludge. Spawns one DAP adapter
+//! per session, drives the protocol on the tokio runtime, and routes
+//! events back to the editor through an mpsc channel the render loop
+//! polls every tick.
+//!
+//! Mirrors the actor / channel pattern in `kludge-lsp` — same
+//! Content-Length framing (DAP uses it verbatim), same "manager
+//! holds the runtime handle, doc holds a clone of the cmd channel"
+//! shape. The wire format is JSON-RPC-style messages, but DAP is a
+//! lighter spec than LSP so we implement framing + the dozen
+//! messages we actually use directly rather than pulling in a
+//! third-party DAP crate.
+
+mod config;
+mod manager;
+mod protocol;
+mod server;
+
+pub use config::{DebugConfig, LaunchConfig, lang_for_ext, load_config};
+pub use manager::{DapEvent, DapManager, DapSession, ResolvedBreakpoint};
+pub use protocol::StoppedReason;
