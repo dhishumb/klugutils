@@ -26,7 +26,7 @@ use kludge_lsp::LspManager;
 use kludge_storage::Store;
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
-use kludge_tab_api::{HelpSection, Tab, TabAction};
+use kludge_tab_api::{HelpSection, Tab, TabAction, TabRole};
 use kludge_tab_db::DbTab;
 use kludge_tab_git::GitTab;
 use kludge_tab_http::HttpTab;
@@ -38,6 +38,7 @@ use crate::{
     sysmon::SysMonitor,
     term::TerminalPane,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const GOAL: &str =
@@ -49,9 +50,13 @@ const GOAL: &str =
 pub struct App {
     tabs: Vec<Box<dyn Tab>>,
     active: usize,
-    /// Index of the Editor tab in `tabs`, used to honor
-    /// `TabAction::OpenInEditorTab` without scanning by name on every action.
-    editor_idx: usize,
+    /// Cached `TabRole → tabs[]` index. Built once at construction by
+    /// walking `Tab::role()` for every registered tab. `TabAction`s like
+    /// `OpenInEditorTab` look up the destination here instead of pinning
+    /// a hardcoded slot — so disabling an addon tab via cargo features
+    /// just drops the key, and reordering the registration block stays
+    /// safe.
+    roles: HashMap<TabRole, usize>,
     chat: ChatPane,
     chat_focused: bool,
     chat_state: ChatState,
@@ -117,7 +122,13 @@ impl App {
             Box::new(GitTab::new(rt.clone(), config.clone())),
             Box::new(DbTab::new(store.clone(), index.clone(), rt.clone())),
         ];
-        let editor_idx = 2;
+        let mut roles: HashMap<TabRole, usize> = HashMap::new();
+        for (i, tab) in tabs.iter().enumerate() {
+            let r = tab.role();
+            if r != TabRole::Other {
+                roles.entry(r).or_insert(i);
+            }
+        }
         let sysmon = SysMonitor::spawn(&rt);
         let help_text = Arc::new(build_help_text(&tabs));
         let mut chat =
@@ -129,7 +140,7 @@ impl App {
         Self {
             tabs,
             active: 0,
-            editor_idx,
+            roles,
             chat,
             chat_focused: false,
             chat_state: ChatState::Normal,
@@ -183,8 +194,10 @@ impl App {
                             self.tabs[self.active].fzf_selected(sel);
                         }
                         TabAction::OpenInEditorTab(path) => {
-                            self.tabs[self.editor_idx].open_path(&path);
-                            self.active = self.editor_idx;
+                            if let Some(&idx) = self.roles.get(&TabRole::Editor) {
+                                self.tabs[idx].open_path(&path);
+                                self.active = idx;
+                            }
                         }
                         TabAction::OpenHelp => {
                             self.help_open = true;
