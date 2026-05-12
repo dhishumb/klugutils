@@ -20,6 +20,8 @@ pub struct Cli {
 pub enum Cmd {
     /// Create a new empty vault.
     Init,
+    /// Adopt an existing vault file (e.g. one synced from your cloud drive).
+    Adopt(AdoptArgs),
     /// List entries, optionally filtered by category.
     Ls(LsArgs),
     /// Find entries matching a query (title / username / url / tag).
@@ -30,6 +32,12 @@ pub enum Cmd {
     Rm(RmArgs),
     /// Generate a password to stdout.
     Gen(GenArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AdoptArgs {
+    /// Path to an existing yoink vault file. Supports `~/`.
+    pub path: String,
 }
 
 #[derive(Debug, Args)]
@@ -81,12 +89,47 @@ pub struct GenArgs {
 pub fn run(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Init => init(),
+        Cmd::Adopt(a) => adopt(a),
         Cmd::Ls(a) => ls(a),
         Cmd::Get(a) => get(a),
         Cmd::Add(a) => add(a),
         Cmd::Rm(a) => rm(a),
         Cmd::Gen(a) => generate(a),
     }
+}
+
+fn adopt(args: AdoptArgs) -> Result<()> {
+    use std::fs;
+    use std::io::Read;
+
+    let path = expand_tilde(&args.path);
+    if !path.exists() {
+        return Err(Error::Msg(format!("no file at {}", path.display())));
+    }
+    if path.is_dir() {
+        return Err(Error::Msg("path points to a directory, not a vault file".into()));
+    }
+    let mut header = [0u8; 8];
+    let mut f = fs::File::open(&path)?;
+    f.read_exact(&mut header).map_err(|_| Error::BadFormat)?;
+    if &header != yoink_core::crypto::MAGIC {
+        return Err(Error::Msg("file is not a yoink vault (wrong magic bytes)".into()));
+    }
+
+    let cfg = crate::config::AppConfig { vault_path: Some(path.clone()) };
+    cfg.save()?;
+    println!("Adopted vault at {}", path.display());
+    println!("Next: run `yoink ls` or launch the TUI to unlock.");
+    Ok(())
+}
+
+fn expand_tilde(s: &str) -> std::path::PathBuf {
+    if let Some(stripped) = s.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home).join(stripped);
+        }
+    }
+    std::path::PathBuf::from(s)
 }
 
 fn read_password(prompt: &str) -> Result<String> {

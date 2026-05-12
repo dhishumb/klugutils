@@ -218,6 +218,17 @@ fn storage_from_vault_path_derives_backup() {
 }
 
 #[test]
+fn vault_file_starts_with_magic() {
+    // `yoink adopt` validates an arbitrary file is a yoink vault by checking
+    // the magic bytes at the start. Verify saves actually produce them.
+    let dir = TempDir::new().unwrap();
+    let s = storage_in(&dir);
+    vault::save(&s, &Vault::new(), b"pw").unwrap();
+    let bytes = fs::read(&s.vault).unwrap();
+    assert!(bytes.starts_with(yoink_core::crypto::MAGIC));
+}
+
+#[test]
 fn wrong_password_after_rotation_does_not_leak_state() {
     let dir = TempDir::new().unwrap();
     let s = storage_in(&dir);

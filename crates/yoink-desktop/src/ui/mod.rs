@@ -1,4 +1,5 @@
 pub mod detail;
+pub mod first_run;
 pub mod generator;
 pub mod list;
 pub mod settings;
