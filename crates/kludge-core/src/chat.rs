@@ -14,16 +14,16 @@ use tokio::runtime::Handle;
 
 use serde::{Deserialize, Serialize};
 
-use crate::agents::coder::decomposer::{
+use kludge_agents::coder::decomposer::{
     CoderPlan, CoderStep, PromptInputs, RetryPromptInputs, ReviewPromptInputs, StepPromptInputs,
     build_prompt, build_retry_prompt, build_review_prompt, build_step_prompt, extract_coder_plan,
 };
-use crate::agents::coder::{Coder, CoderRole, find_repo_root};
-use crate::agents::embeddings::EmbeddingsRouter;
-use crate::agents::index::Index;
-use crate::agents::plan::{Plan, PlanSource, extract_plan};
-use crate::agents::router::{MatchInput, route};
-use crate::agents::{AgentEvent, AgentManager, Usage};
+use kludge_agents::coder::{Coder, CoderRole, find_repo_root};
+use kludge_agents::embeddings::EmbeddingsRouter;
+use kludge_agents::index::Index;
+use kludge_agents::plan::{Plan, PlanSource, extract_plan};
+use kludge_agents::router::{MatchInput, route};
+use kludge_agents::{AgentEvent, AgentManager, Usage};
 use kludge_storage::Store;
 
 use kludge_config::Config;
@@ -2857,7 +2857,7 @@ impl ChatPane {
             return;
         };
 
-        use crate::agents::plan::StepKind;
+        use kludge_agents::plan::StepKind;
         match step.kind {
             StepKind::Run | StepKind::Test => {
                 let Some(cmd) = step.command.as_ref() else {
@@ -3726,8 +3726,8 @@ fn which_or_none(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn step_preview_lines(idx: usize, step: &crate::agents::plan::PlanStep) -> Vec<String> {
-    use crate::agents::plan::StepKind;
+fn step_preview_lines(idx: usize, step: &kludge_agents::plan::PlanStep) -> Vec<String> {
+    use kludge_agents::plan::StepKind;
     let target = step
         .target
         .as_ref()

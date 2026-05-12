@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::agents::index::Hit;
+use crate::index::Hit;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CoderPlan {

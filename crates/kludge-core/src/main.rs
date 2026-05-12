@@ -1,7 +1,5 @@
-mod agents;
 mod app;
 mod chat;
-mod git;
 mod keymaps;
 mod process_view;
 mod rules;

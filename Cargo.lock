@@ -1682,6 +1682,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kludge-agents"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "ignore",
+ "instant-distance",
+ "kludge-config",
+ "kludge-storage",
+ "kludge-tab-api",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sled",
+ "tokio",
+]
+
+[[package]]
 name = "kludge-buffer"
 version = "0.1.0"
 dependencies = [
@@ -1720,6 +1738,7 @@ dependencies = [
  "ignore",
  "image",
  "instant-distance",
+ "kludge-agents",
  "kludge-buffer",
  "kludge-config",
  "kludge-lsp",
@@ -1727,6 +1746,7 @@ dependencies = [
  "kludge-tab-api",
  "kludge-tab-editor",
  "kludge-tab-explorer",
+ "kludge-tab-git",
  "lsp-types",
  "portable-pty",
  "ratatui",
@@ -1824,6 +1844,19 @@ dependencies = [
 [[package]]
 name = "kludge-tab-git"
 version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "dirs",
+ "kludge-agents",
+ "kludge-buffer",
+ "kludge-config",
+ "kludge-tab-api",
+ "ratatui",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "kludge-tab-http"

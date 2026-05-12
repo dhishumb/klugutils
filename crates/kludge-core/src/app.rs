@@ -20,19 +20,20 @@ use ratatui::{
 
 use ratatui_image::picker::Picker;
 
+use kludge_agents::index::Index;
 use kludge_config::Config;
 use kludge_lsp::LspManager;
 use kludge_storage::Store;
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
+use kludge_tab_git::GitTab;
 
 use crate::{
-    agents::index::Index,
     chat::ChatPane,
     keymaps::{Action, KeyMap},
     process_view::{ProcessOutcome, ProcessView},
     sysmon::SysMonitor,
-    tabs::{HelpSection, Tab, TabAction, db::DbTab, git::GitTab, http::HttpTab},
+    tabs::{HelpSection, Tab, TabAction, db::DbTab, http::HttpTab},
     term::TerminalPane,
 };
 use std::sync::Arc;
@@ -100,7 +101,7 @@ impl App {
         // it via !index and reads it for !search / !agent) and the new
         // DB tab (read-only browser + vector search UI). One Arc, two
         // consumers — keeps the HNSW cache in one place.
-        let embed_client = Arc::new(crate::agents::embeddings::EmbeddingClient::new(
+        let embed_client = Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
             config.router.embeddings.clone(),
         ));
         let index = Arc::new(

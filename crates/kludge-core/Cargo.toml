@@ -30,6 +30,8 @@ kludge-buffer  = { path = "../kludge-buffer" }
 kludge-config  = { path = "../kludge-config" }
 kludge-tab-explorer = { path = "../kludge-tab-explorer" }
 kludge-tab-editor   = { path = "../kludge-tab-editor" }
+kludge-tab-git      = { path = "../kludge-tab-git" }
+kludge-agents       = { path = "../kludge-agents" }
 
 # External
 color-eyre = "0.6.3"

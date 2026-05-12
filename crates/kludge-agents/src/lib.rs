@@ -9,7 +9,7 @@ use std::sync::{Arc, mpsc};
 use tokio::runtime::Handle;
 
 use kludge_config::{AgentConfig, Config};
-use crate::tabs::{Attachment, ChatContext};
+use kludge_tab_api::{Attachment, ChatContext};
 
 pub mod acp;
 pub mod coder;
