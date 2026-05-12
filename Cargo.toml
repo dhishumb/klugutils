@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/yoink-core", "crates/yoink-desktop"]
+members = ["crates/yoink-core", "crates/yoink-desktop", "crates/yoink-mobile"]
 
 [workspace.package]
 version = "0.1.0"
