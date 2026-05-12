@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::config::{AgentConfig, Config, EmbeddingsConfig};
+use kludge_config::{AgentConfig, Config, EmbeddingsConfig};
 
 use super::router::{MatchInput, RoutingDecision};
 

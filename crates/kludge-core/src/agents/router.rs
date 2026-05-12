@@ -19,7 +19,7 @@
 
 use tokio::runtime::Handle;
 
-use crate::config::{AgentConfig, Config};
+use kludge_config::{AgentConfig, Config};
 
 use super::embeddings::EmbeddingsRouter;
 

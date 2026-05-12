@@ -1,3 +1,13 @@
+//! User config for kludge. Loaded from `~/.kludge/config.toml` once
+//! at startup, then handed around as `Arc<Config>` to every consumer:
+//! the app shell, the chat / agent layer, and the tab crates that
+//! need sub-config sections (`EditorConfig`, `GitConfig`, …).
+//!
+//! Phase 1.7 lifted this module verbatim from `kludge-core/src/config.rs`.
+//! Living in its own crate (instead of inside the binary) lets the
+//! per-tab crates depend on `kludge-config` directly and keeps the
+//! dependency graph acyclic.
+
 use std::{
     collections::BTreeMap,
     fs,

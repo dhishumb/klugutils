@@ -15,7 +15,7 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc as tmpsc;
 
-use crate::config::AgentConfig;
+use kludge_config::AgentConfig;
 
 use super::{AgentEvent, Session, Usage, UserMsg, estimate_tokens, render_context_block};
 

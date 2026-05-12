@@ -20,13 +20,13 @@ use ratatui::{
 
 use ratatui_image::picker::Picker;
 
+use kludge_config::Config;
 use kludge_lsp::LspManager;
 use kludge_storage::Store;
 
 use crate::{
     agents::index::Index,
     chat::ChatPane,
-    config::Config,
     keymaps::{Action, KeyMap},
     process_view::{ProcessOutcome, ProcessView},
     sysmon::SysMonitor,

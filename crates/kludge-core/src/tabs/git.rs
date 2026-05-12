@@ -21,14 +21,12 @@ use ratatui::{
 };
 
 use kludge_buffer::{Buffer, EditOutcome};
+use kludge_config::Config;
 
-use crate::{
-    config::Config,
-    git::{
-        Branch, Commit, FileStatus, GitOp, GitOutcome, Pr, PrDetail, Repo, StatusKind,
-        cmd as gitcmd, discover_repos,
-        repo::display_label,
-    },
+use crate::git::{
+    Branch, Commit, FileStatus, GitOp, GitOutcome, Pr, PrDetail, Repo, StatusKind,
+    cmd as gitcmd, discover_repos,
+    repo::display_label,
 };
 
 use super::{Attachment, ChatContext, HelpSection, Tab};
@@ -2945,7 +2943,7 @@ fn dlog(stage: &str, msg: impl AsRef<str>) {
 async fn run_body_draft(
     user_prompt: String,
     system: &'static str,
-    primary: Option<crate::config::AgentConfig>,
+    primary: Option<kludge_config::AgentConfig>,
     fallback_endpoint: String,
     fallback_model: String,
     tx: mpsc::Sender<DraftMsg>,
@@ -2997,7 +2995,7 @@ async fn run_body_draft(
 /// channel. `Err(_)` implies no `Done` was sent (caller is responsible
 /// for emitting one from the fallback path).
 async fn try_primary_agent(
-    cfg: &crate::config::AgentConfig,
+    cfg: &kludge_config::AgentConfig,
     system: &'static str,
     user_prompt: &str,
     tx: &mpsc::Sender<DraftMsg>,

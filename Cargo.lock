@@ -1695,6 +1695,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kludge-config"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "kludge-core"
 version = "0.1.0"
 dependencies = [
@@ -1712,6 +1721,7 @@ dependencies = [
  "image",
  "instant-distance",
  "kludge-buffer",
+ "kludge-config",
  "kludge-lsp",
  "kludge-storage",
  "kludge-tab-api",

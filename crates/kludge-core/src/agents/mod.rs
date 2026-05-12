@@ -8,7 +8,7 @@ use std::sync::{Arc, mpsc};
 
 use tokio::runtime::Handle;
 
-use crate::config::{AgentConfig, Config};
+use kludge_config::{AgentConfig, Config};
 use crate::tabs::{Attachment, ChatContext};
 
 pub mod acp;

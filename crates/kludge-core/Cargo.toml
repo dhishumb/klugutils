@@ -27,6 +27,7 @@ kludge-tab-api = { path = "../kludge-tab-api" }
 kludge-storage = { path = "../kludge-storage" }
 kludge-lsp     = { path = "../kludge-lsp" }
 kludge-buffer  = { path = "../kludge-buffer" }
+kludge-config  = { path = "../kludge-config" }
 
 # External
 color-eyre = "0.6.3"

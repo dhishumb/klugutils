@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::runtime::Handle;
 
-use crate::config::AgentConfig;
+use kludge_config::AgentConfig;
 
 use super::{AgentEvent, Session, Usage, UserMsg, estimate_tokens, render_context_block};
 

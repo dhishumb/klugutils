@@ -34,7 +34,7 @@ use kludge_buffer::{Buffer, EditOutcome, StatusKind};
 use kludge_lsp::LspManager;
 use kludge_storage::Store;
 
-use crate::config::Config;
+use kludge_config::Config;
 
 use super::{Attachment, ChatContext, HelpSection, Tab, TabAction};
 

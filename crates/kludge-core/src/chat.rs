@@ -26,7 +26,7 @@ use crate::agents::router::{MatchInput, route};
 use crate::agents::{AgentEvent, AgentManager, Usage};
 use kludge_storage::Store;
 
-use crate::config::Config;
+use kludge_config::Config;
 use crate::rules::{Rules, Severity};
 use crate::tabs::{Attachment, ChatContext};
 

@@ -1,7 +1,6 @@
 mod agents;
 mod app;
 mod chat;
-mod config;
 mod git;
 mod keymaps;
 mod process_view;
@@ -14,7 +13,7 @@ mod term;
 use std::sync::Arc;
 
 use app::App;
-use config::Config;
+use kludge_config::Config;
 use kludge_lsp::LspManager;
 use kludge_storage::Store;
 use ratatui_image::picker::Picker;

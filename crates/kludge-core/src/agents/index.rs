@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
 
-use crate::config::CoderIndexConfig;
+use kludge_config::CoderIndexConfig;
 
 use super::embeddings::{EmbeddingClient, cosine};
 

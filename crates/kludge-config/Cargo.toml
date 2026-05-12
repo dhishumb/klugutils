@@ -1,0 +1,11 @@
+[package]
+name = "kludge-config"
+version = "0.1.0"
+edition = "2024"
+description = "User config (~/.kludge/config.toml) for kludge — shared across the workspace"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1.0.219", features = ["derive"] }
+toml = "0.8"
+dirs = "5.0.1"

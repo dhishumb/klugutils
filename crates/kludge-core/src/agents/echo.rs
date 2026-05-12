@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::runtime::Handle;
 
-use crate::config::AgentConfig;
+use kludge_config::AgentConfig;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

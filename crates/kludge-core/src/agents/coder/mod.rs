@@ -8,7 +8,7 @@ pub mod decomposer;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::config::Config;
+use kludge_config::Config;
 
 /// Shared scaffolding for the coding-agent loop. Holds a config handle
 /// and exposes resolution helpers (roles, test command). Per-run state
