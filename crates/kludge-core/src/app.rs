@@ -20,6 +20,7 @@ use ratatui::{
 
 use ratatui_image::picker::Picker;
 
+use kludge_lsp::LspManager;
 use kludge_storage::Store;
 
 use crate::{
@@ -27,7 +28,6 @@ use crate::{
     chat::ChatPane,
     config::Config,
     keymaps::{Action, KeyMap},
-    lsp::LspManager,
     process_view::{ProcessOutcome, ProcessView},
     sysmon::SysMonitor,
     tabs::{

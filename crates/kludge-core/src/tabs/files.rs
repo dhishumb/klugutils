@@ -5,9 +5,10 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+use kludge_lsp::LspManager;
+
 use crate::{
     editor::{Buffer, EditOutcome, StatusKind, editor_command},
-    lsp::LspManager,
     tabs::{Attachment, ChatContext, HelpSection},
 };
 

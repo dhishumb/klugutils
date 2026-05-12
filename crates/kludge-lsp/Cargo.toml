@@ -4,3 +4,11 @@ version = "0.1.0"
 edition = "2024"
 description = "Async-LSP wrapper + per-language adapter registry for kludge"
 license = "MIT"
+
+[dependencies]
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time"] }
+async-lsp = { version = "0.2.4", features = ["tokio"] }
+lsp-types = "0.95.1"
+tower = "0.5.3"
+tokio-util = { version = "0.7.18", features = ["compat"] }
+futures = "0.3.32"

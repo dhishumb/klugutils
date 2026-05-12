@@ -5,7 +5,6 @@ mod config;
 mod editor;
 mod git;
 mod keymaps;
-mod lsp;
 mod process_view;
 mod rules;
 mod runtime;
@@ -17,8 +16,8 @@ use std::sync::Arc;
 
 use app::App;
 use config::Config;
+use kludge_lsp::LspManager;
 use kludge_storage::Store;
-use lsp::LspManager;
 use ratatui_image::picker::Picker;
 use runtime::Runtime;
 

@@ -20,7 +20,9 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-use crate::{lsp::LspDoc, tabs::TabAction};
+use kludge_lsp::LspDoc;
+
+use crate::tabs::TabAction;
 
 /// One open file in the kludge editor — an edtui buffer plus the bookkeeping
 /// needed to drive vim ex-commands, dirty tracking, and LSP diagnostics.
@@ -117,7 +119,7 @@ impl Buffer {
     /// not exist yet the buffer starts empty and `:w` will create it (vim
     /// convention).
     pub fn open(
-        lsp: &crate::lsp::LspManager,
+        lsp: &kludge_lsp::LspManager,
         path: PathBuf,
     ) -> std::io::Result<Self> {
         let content = match fs::read_to_string(&path) {

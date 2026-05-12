@@ -30,12 +30,12 @@ use ratatui::{
 };
 use serde::{Deserialize, Serialize};
 
+use kludge_lsp::LspManager;
 use kludge_storage::Store;
 
 use crate::{
     config::Config,
     editor::{Buffer, EditOutcome, StatusKind},
-    lsp::LspManager,
 };
 
 use super::{Attachment, ChatContext, HelpSection, Tab, TabAction};
