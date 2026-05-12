@@ -36,7 +36,7 @@ You need Rust ≥ 1.75 (uses edition 2024).
 
 ```bash
 cd pwdmanager/yoink
-cargo build --release
+cargo build --release -p yoink-desktop
 # the binary is at ./target/release/yoink
 ```
 
@@ -45,6 +45,19 @@ Optionally put it on your PATH:
 ```bash
 cp target/release/yoink ~/.local/bin/yoink
 ```
+
+## Workspace
+
+This repo is a Cargo workspace with three crates:
+
+- **`yoink-core`** — pure library: vault format, crypto, model,
+  generator. No platform deps. Frontends provide their own storage
+  implementation via the `VaultReader` / `VaultWriter` traits.
+- **`yoink-desktop`** — the TUI + CLI binary that ships as `yoink`.
+- **`yoink-mobile`** — Dioxus read-only UI; runs as a desktop preview
+  today (`cargo run -p yoink-mobile`), targets iOS/Android once the
+  platform bridges land. See
+  [USERGUIDE → Mobile (preview)](USERGUIDE.md#mobile-preview).
 
 ## Quickstart
 

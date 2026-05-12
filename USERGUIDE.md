@@ -23,13 +23,14 @@ with no subcommand launches the TUI; everything else is a CLI command.
    - [Edit screen — INSERT and NORMAL modes](#edit-screen--insert-and-normal-modes)
    - [Generator screen](#generator-screen)
    - [Settings screen](#settings-screen)
-4. [CLI reference](#cli-reference)
-5. [Categories](#categories)
-6. [Generator formats](#generator-formats)
-7. [Backups, atomic writes, and the .bak file](#backups-atomic-writes-and-the-bak-file)
-8. [Migrating from older yoink builds](#migrating-from-older-yoink-builds)
-9. [Troubleshooting](#troubleshooting)
-10. [Keymap cheat sheet](#keymap-cheat-sheet)
+4. [Mobile (preview)](#mobile-preview)
+5. [CLI reference](#cli-reference)
+6. [Categories](#categories)
+7. [Generator formats](#generator-formats)
+8. [Backups, atomic writes, and the .bak file](#backups-atomic-writes-and-the-bak-file)
+9. [Migrating from older yoink builds](#migrating-from-older-yoink-builds)
+10. [Troubleshooting](#troubleshooting)
+11. [Keymap cheat sheet](#keymap-cheat-sheet)
 
 ---
 
@@ -351,6 +352,87 @@ Supports `~/` expansion. On Enter, yoink:
    error; do those manually with `mv` and then update the setting.
 4. Writes the new location to `config.toml` so the override persists
    across launches.
+
+---
+
+## Mobile (preview)
+
+`yoink-mobile` is a separate workspace crate that ships a Dioxus-based
+**read-only** UI on top of the same `yoink-core` library the TUI uses.
+The architectural call: edits happen on the desktop (where you have a
+real keyboard); the phone is for reading and copying.
+
+### Status
+
+- **Desktop preview** — fully functional. Builds on macOS / Linux /
+  Windows, opens a 420×720 window via WebView, walks through the four
+  screens below.
+- **iOS / Android builds** — wired in `Cargo.toml` behind the `mobile`
+  feature; require the `dx` CLI plus Xcode (iOS) or Android Studio +
+  NDK (Android), and a few platform bridges that aren't filled in yet
+  (document picker, biometric unlock, clipboard).
+
+The desktop preview exists because Dioxus components compile unchanged
+across desktop/iOS/Android. Iterating on UX in a desktop window is
+dramatically faster than rebuilding for a simulator every time.
+
+### Running the desktop preview
+
+From the workspace root:
+
+```bash
+cargo run -p yoink-mobile --release
+```
+
+A window opens. You'll walk through:
+
+1. **Pick vault** — system file dialog. Choose your `vault.yoink`. If
+   you sync via a cloud drive, this is the file inside the synced
+   folder.
+2. **Unlock** — master-password input. Press Enter or click Unlock.
+   Decrypts the vault via `yoink_core::vault::load`.
+3. **List** — entries grouped by category in the same order as the
+   TUI (Login → Card → Note → custom-alphabetical), with per-group
+   counts. The search box at the top filters across title, username,
+   URL, and tags.
+4. **Detail** — full-screen view of one entry. Every populated field
+   is rendered with a "copy" button. Passwords and card numbers/CVVs
+   are masked by default; "show"/"hide" toggles reveal them. Copying
+   the password also kicks off a 15-second clipboard auto-clear and
+   pops a toast.
+
+The mobile preview is strictly read-only — there is no add/edit/delete.
+Make those changes on the desktop, save, let the cloud drive sync, then
+refresh on the phone.
+
+### What's not built yet (mobile-target work)
+
+- **System document pickers** for iOS (`UIDocumentPickerViewController`)
+  and Android (Storage Access Framework). The desktop preview uses
+  `rfd` for the file dialog; mobile builds currently stub the picker.
+- **Biometric unlock** — store the master key in the iOS Keychain or
+  Android Keystore behind Face ID / Touch ID / fingerprint, so users
+  don't type the master password on every launch.
+- **Auto-lock + app-switcher privacy** — clear the key after N minutes
+  idle; blur the UI snapshot iOS/Android take for the recent-apps view.
+- **Platform clipboard** — the desktop preview uses `arboard`; mobile
+  needs `UIPasteboard` / Android `ClipboardManager`.
+- **Pull-to-refresh** — re-decrypt when the file mtime changes (e.g.
+  the cloud client just pulled down a newer version).
+
+These are tracked in `crates/yoink-mobile/README.md`.
+
+### Why a separate crate
+
+`yoink-mobile` depends on `yoink-core` (vault format, crypto,
+generator, model) but **not** on `yoink-desktop` (TUI, CLI, filesystem
+storage). The clean separation means:
+
+- Building `yoink` (the desktop binary) doesn't pull in Dioxus or
+  WebView dependencies.
+- The vault format + crypto are tested in one place and shared.
+- Adding a third frontend (browser extension, web vault viewer, etc.)
+  is a new crate depending on `yoink-core` — no churn elsewhere.
 
 ---
 
