@@ -22,6 +22,7 @@ use ratatui_image::picker::Picker;
 
 use kludge_agents::index::Index;
 use kludge_config::Config;
+use kludge_dap::{DapManager, load_config as load_debug_config};
 use kludge_lsp::LspManager;
 use kludge_storage::{KvStore, VectorStore};
 use kludge_tab_editor::EditorTab;
@@ -126,11 +127,25 @@ impl App {
             )
             .expect("open coder index"),
         );
+
+        // DAP manager — parses ~/.kludge/debug.toml at startup and
+        // holds the runtime handle for future session spawns. The
+        // Editor tab takes a clone so F9 breakpoint toggles can be
+        // forwarded to whatever launch starts next; F5 wiring lands
+        // in Phase 4c.
+        let (debug_config, debug_warning) = load_debug_config();
+        let dap = Arc::new(DapManager::new(rt.clone(), debug_config));
+
         let mut tabs: Vec<Box<dyn Tab>> = Vec::new();
         tabs.push(Box::new(ExplorerTab::new(picker, lsp.clone())));
         #[cfg(feature = "tab-http")]
         tabs.push(Box::new(HttpTab::new(kv.clone(), rt.clone())));
-        tabs.push(Box::new(EditorTab::new(lsp, config.clone(), kv.clone())));
+        tabs.push(Box::new(EditorTab::new(
+            lsp,
+            config.clone(),
+            kv.clone(),
+            Some(dap.clone()),
+        )));
         tabs.push(Box::new(GitTab::new(rt.clone(), config.clone())));
         #[cfg(feature = "tab-db")]
         tabs.push(Box::new(DbTab::new(kv.clone(), index.clone(), rt.clone())));
@@ -165,6 +180,9 @@ impl App {
         chat.set_help_text(help_text);
         for w in keymap_warnings {
             chat.push_startup_warning(format!("keymaps: {w}"));
+        }
+        if let Some(w) = debug_warning {
+            chat.push_startup_warning(format!("debug: {w}"));
         }
         Self {
             tabs,

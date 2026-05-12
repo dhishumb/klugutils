@@ -8,6 +8,7 @@ license = "MIT"
 [dependencies]
 kludge-buffer  = { path = "../kludge-buffer" }
 kludge-config  = { path = "../kludge-config" }
+kludge-dap     = { path = "../kludge-dap" }
 kludge-lsp     = { path = "../kludge-lsp" }
 kludge-storage = { path = "../kludge-storage" }
 kludge-tab-api = { path = "../kludge-tab-api" }

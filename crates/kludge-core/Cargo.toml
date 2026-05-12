@@ -29,6 +29,7 @@ kludge-storage = { path = "../kludge-storage" }
 kludge-lsp     = { path = "../kludge-lsp" }
 kludge-buffer  = { path = "../kludge-buffer" }
 kludge-config  = { path = "../kludge-config" }
+kludge-dap     = { path = "../kludge-dap" }
 kludge-tab-explorer = { path = "../kludge-tab-explorer" }
 kludge-tab-editor   = { path = "../kludge-tab-editor" }
 kludge-tab-git      = { path = "../kludge-tab-git" }

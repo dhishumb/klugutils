@@ -14,7 +14,7 @@
 //!   * Line numbers gutter — absolute, relative, or off.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use kludge_buffer::{Buffer, EditOutcome, StatusKind};
 use kludge_config::Config;
 use kludge_lsp::LspManager;
+use kludge_dap::DapManager;
 use kludge_storage::KvStore;
 use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction, TabRole};
 
@@ -64,6 +65,14 @@ pub struct EditorTab {
     /// Two-stage chord state: true after `<leader> w`, awaiting `n` or `p`
     /// (or Esc / any other key cancels).
     leader_w_pending: bool,
+    /// DAP manager shared with the app shell. Phase 4b only consumes
+    /// the breakpoint plumbing; F5/launch/stepping lands in 4c.
+    #[allow(dead_code)]
+    dap: Option<Arc<DapManager>>,
+    /// Per-file breakpoint state, persisted to KV table `editor/breakpoints`
+    /// (one JSON-encoded `Vec<u32>` per file path key). 1-based line numbers
+    /// to match the DAP wire format.
+    breakpoints: BTreeMap<PathBuf, BTreeSet<u32>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,7 +123,13 @@ enum Side {
 }
 
 impl EditorTab {
-    pub fn new(lsp: Arc<LspManager>, config: Arc<Config>, kv: Arc<dyn KvStore>) -> Self {
+    pub fn new(
+        lsp: Arc<LspManager>,
+        config: Arc<Config>,
+        kv: Arc<dyn KvStore>,
+        dap: Option<Arc<DapManager>>,
+    ) -> Self {
+        let breakpoints = load_breakpoints(&*kv);
         Self {
             buffers: Vec::new(),
             layout: None,
@@ -133,6 +148,8 @@ impl EditorTab {
             kv: Some(kv),
             current_workspace: None,
             leader_w_pending: false,
+            dap,
+            breakpoints,
         }
     }
 
@@ -205,6 +222,11 @@ impl EditorTab {
     fn active_buffer_mut(&mut self) -> Option<&mut Buffer> {
         let idx = self.active_buf_idx()?;
         self.buffers.get_mut(idx)
+    }
+
+    fn active_buffer(&self) -> Option<&Buffer> {
+        let idx = self.active_buf_idx()?;
+        self.buffers.get(idx)
     }
 
     /// Replace the layout entirely with `new`. The first leaf in
@@ -1085,6 +1107,16 @@ impl Tab for EditorTab {
             return;
         }
 
+        // Debug controls — VSCode-flavoured F-keys. F9 toggles a
+        // breakpoint at the cursor; F5 / Shift+F5 / F10 / F11 /
+        // Shift+F11 will drive an actual DAP session in Phase 4c. For
+        // now the launch / step keys are stubbed to a status-bar
+        // message so the key flow is testable without an adapter
+        // installed.
+        if self.handle_debug_key(*key) {
+            return;
+        }
+
         // Tab-level command mode (used in the empty state). When a buffer
         // is open the buffer owns the `:` prompt; this only fires when
         // there's no buffer to receive the colon.
@@ -1324,6 +1356,17 @@ impl Tab for EditorTab {
                     (":wdel <name>", "Delete a workspace"),
                     ("<leader> w n", "Cycle to next workspace (sorted by name)"),
                     ("<leader> w p", "Cycle to previous workspace"),
+                ],
+            },
+            HelpSection {
+                title: "Editor — debug (Phase 4b)",
+                bindings: vec![
+                    ("F9", "Toggle breakpoint at cursor line"),
+                    ("F5", "Launch debugger (wired in Phase 4c)"),
+                    ("Shift+F5", "Stop debugging"),
+                    ("F10", "Step over"),
+                    ("F11", "Step into"),
+                    ("Shift+F11", "Step out"),
                 ],
             },
         ]
@@ -2290,6 +2333,122 @@ struct WorkspaceData {
 enum SerializedTree {
     Leaf { buf: usize },
     Split { dir: String, ratio: u16, first: Box<SerializedTree>, second: Box<SerializedTree> },
+}
+
+// -- DAP breakpoint persistence ------------------------------------
+//
+// Stored in the KV table `editor/breakpoints` — one row per file,
+// keyed by absolute path bytes, value is a JSON-encoded `Vec<u32>` of
+// 1-based line numbers. JSON because the DB tab can decode it; a
+// compact binary form would save bytes but not enough to matter at
+// human-scale breakpoint counts.
+
+const BREAKPOINTS_TREE: &str = "editor/breakpoints";
+
+impl EditorTab {
+    /// Toggle a breakpoint at `line` (1-based) of `path`. Persists
+    /// the change to the KV store immediately. Returns true if the
+    /// new state has the line marked.
+    fn toggle_breakpoint(&mut self, path: &Path, line: u32) -> bool {
+        let entry = self.breakpoints.entry(path.to_path_buf()).or_default();
+        let now_set = if entry.contains(&line) {
+            entry.remove(&line);
+            false
+        } else {
+            entry.insert(line);
+            true
+        };
+        if entry.is_empty() {
+            self.breakpoints.remove(path);
+        }
+        self.persist_breakpoints(path);
+        now_set
+    }
+
+    fn persist_breakpoints(&self, path: &Path) {
+        let Some(kv) = self.kv.as_ref() else { return };
+        let key = path.display().to_string();
+        match self.breakpoints.get(path) {
+            Some(lines) if !lines.is_empty() => {
+                let lines_vec: Vec<u32> = lines.iter().copied().collect();
+                if let Ok(bytes) = serde_json::to_vec(&lines_vec) {
+                    let _ = kv.put(BREAKPOINTS_TREE, key.as_bytes(), &bytes);
+                }
+            }
+            _ => {
+                let _ = kv.delete(BREAKPOINTS_TREE, key.as_bytes());
+            }
+        }
+    }
+
+    /// Returns `true` if the key was a debug control and was
+    /// consumed by this handler. Returns `false` otherwise so the
+    /// outer event loop continues dispatching the key.
+    fn handle_debug_key(&mut self, key: KeyEvent) -> bool {
+        match (key.code, key.modifiers) {
+            (KeyCode::F(9), KeyModifiers::NONE) => {
+                let cursor = self
+                    .active_buffer()
+                    .map(|b| (b.path.clone(), b.editor.cursor.row as u32 + 1));
+                if let Some((path, line)) = cursor {
+                    let on = self.toggle_breakpoint(&path, line);
+                    self.set_status(
+                        format!("breakpoint {} at {}:{}", if on { "set" } else { "cleared" }, path.display(), line),
+                        StatusKind::Info,
+                    );
+                }
+                true
+            }
+            (KeyCode::F(5), KeyModifiers::NONE) => {
+                self.set_status(
+                    "F5: launch a config (wired in Phase 4c)".into(),
+                    StatusKind::Info,
+                );
+                true
+            }
+            (KeyCode::F(5), KeyModifiers::SHIFT) => {
+                self.set_status(
+                    "Shift+F5: stop debugging (Phase 4c)".into(),
+                    StatusKind::Info,
+                );
+                true
+            }
+            (KeyCode::F(10), KeyModifiers::NONE) => {
+                self.set_status("F10: step over (Phase 4c)".into(), StatusKind::Info);
+                true
+            }
+            (KeyCode::F(11), KeyModifiers::NONE) => {
+                self.set_status("F11: step into (Phase 4c)".into(), StatusKind::Info);
+                true
+            }
+            (KeyCode::F(11), KeyModifiers::SHIFT) => {
+                self.set_status("Shift+F11: step out (Phase 4c)".into(), StatusKind::Info);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Count of breakpoints in the active buffer's file. Used by the
+    /// modeline overlay and the `:breakpoints` ex-command.
+    #[allow(dead_code)]
+    fn active_breakpoints(&self) -> Option<(PathBuf, Vec<u32>)> {
+        let buf = self.active_buffer()?;
+        let path = buf.path.clone();
+        let lines = self.breakpoints.get(&path)?;
+        Some((path, lines.iter().copied().collect()))
+    }
+}
+
+fn load_breakpoints(kv: &dyn KvStore) -> BTreeMap<PathBuf, BTreeSet<u32>> {
+    let mut out: BTreeMap<PathBuf, BTreeSet<u32>> = BTreeMap::new();
+    for (k, v) in kv.iter(BREAKPOINTS_TREE, 0, usize::MAX).unwrap_or_default() {
+        let path = PathBuf::from(String::from_utf8_lossy(&k).into_owned());
+        if let Ok(lines) = serde_json::from_slice::<Vec<u32>>(&v) {
+            out.insert(path, lines.into_iter().collect());
+        }
+    }
+    out
 }
 
 impl SerializedTree {

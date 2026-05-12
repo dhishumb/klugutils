@@ -206,12 +206,24 @@ impl DapManager {
     }
 }
 
-/// Per-adapter spawn metadata. Hard-coded for v1 (codelldb only); the
-/// follow-up commit adds delve / debugpy / js-debug.
+/// Per-adapter spawn metadata.
+///
+/// All adapters here are assumed to be on `$PATH`. Users with custom
+/// install locations can shim a wrapper script with the same name —
+/// keeping kludge's discovery story simple.
+///
+/// | adapter   | program / spawn                    | language(s)    |
+/// |-----------|------------------------------------|----------------|
+/// | codelldb  | `codelldb --port 0` (stdio mode)   | Rust / C / C++ |
+/// | delve     | `dlv dap`                          | Go             |
+/// | debugpy   | `python -m debugpy.adapter`        | Python         |
+/// | js-debug  | `js-debug` (vscode-js-debug shim)  | JS / TS / Node |
 fn adapter_program(name: &str) -> Option<&'static str> {
     match name {
         "codelldb" => Some("codelldb"),
-        // Wire-ups for other adapters land in Phase 4b.
+        "delve" => Some("dlv"),
+        "debugpy" => Some("python"),
+        "js-debug" => Some("js-debug"),
         _ => None,
     }
 }
@@ -221,6 +233,9 @@ fn adapter_args(name: &str) -> Vec<String> {
         // codelldb's stdio-protocol mode. (Newer codelldb releases
         // also accept --port=0, but stdio keeps us off TCP.)
         "codelldb" => vec!["--port".into(), "0".into()],
+        "delve" => vec!["dap".into()],
+        "debugpy" => vec!["-m".into(), "debugpy.adapter".into()],
+        "js-debug" => Vec::new(),
         _ => Vec::new(),
     }
 }
