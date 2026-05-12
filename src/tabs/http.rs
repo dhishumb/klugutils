@@ -2065,6 +2065,48 @@ impl HttpTab {
         self.edit_cursor = self.edit_buf_len(target);
     }
 
+    /// Text of the currently-edited field, or `None` when no field is
+    /// being edited (or when the target stores something other than a
+    /// `String` — e.g. the numeric settings cells). Mirrors
+    /// `edit_buf_len` but returns the slice instead of just the length.
+    /// Used by the `{{var}}` hover hint.
+    fn current_edit_buf(&self) -> Option<&str> {
+        let target = self.edit_target?;
+        Some(match target {
+            EditTarget::Url => self.url.as_str(),
+            EditTarget::Body => self.body.as_str(),
+            EditTarget::BodyContentType => self.body_content_type.as_str(),
+            EditTarget::PreScript => self.pre_script.as_str(),
+            EditTarget::PostScript => self.post_script.as_str(),
+            EditTarget::AuthBearer => self.auth.bearer_token.as_str(),
+            EditTarget::AuthBasicUsername => self.auth.basic_username.as_str(),
+            EditTarget::AuthBasicPassword => self.auth.basic_password.as_str(),
+            EditTarget::AuthApiKeyName => self.auth.api_key_name.as_str(),
+            EditTarget::AuthApiKeyValue => self.auth.api_key_value.as_str(),
+            EditTarget::OAuth(f) => self.oauth_field_buf(f)?.as_str(),
+            EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => return None,
+            EditTarget::KvCell { which, row, column } => {
+                self.kv_cell_buf(which, row, column)?.as_str()
+            }
+            EditTarget::MultipartCell { row, column } => {
+                self.multipart_cell_buf(row, column)?.as_str()
+            }
+        })
+    }
+
+    /// If the edit cursor is currently inside a `{{varname}}` token,
+    /// return `(name, lookup)` where `lookup` is `Some(value)` from the
+    /// merged collection+env vars or `None` for an unset reference.
+    /// The footer renders this as a hint so the user can see what
+    /// `{{varname}}` will resolve to *before* hitting Send.
+    fn current_var_hover(&self) -> Option<(String, Option<String>)> {
+        let buf = self.current_edit_buf()?;
+        let cursor = self.edit_cursor.min(buf.len());
+        let name = var_at_cursor(buf, cursor)?;
+        let value = self.merged_vars_map().get(&name).cloned();
+        Some((name, value))
+    }
+
     fn edit_buf_len(&self, target: EditTarget) -> usize {
         match target {
             EditTarget::Url => self.url.len(),
@@ -3133,6 +3175,42 @@ impl HttpTab {
                         Style::default().fg(Color::LightRed).bold(),
                     ),
                     Span::styled(" ? (y/n) ", Style::default().fg(Color::DarkGray)),
+                ]),
+            };
+            frame.render_widget(Paragraph::new(line), area);
+            return;
+        }
+        // `{{var}}` hover wins over the empty/idle footer so the value
+        // surfaces while the user is editing — but a real status
+        // message (e.g. "send failed") still takes priority since
+        // those are more urgent.
+        if self.status.is_none()
+            && let Some((name, value)) = self.current_var_hover()
+        {
+            let line = match value {
+                Some(v) => {
+                    let preview: String = v.chars().take(120).collect();
+                    let suffix = if v.chars().count() > 120 { "…" } else { "" };
+                    Line::from(vec![
+                        Span::styled(
+                            format!(" {{{{{name}}}}} = "),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::styled(
+                            format!("{preview}{suffix}"),
+                            Style::default().fg(Color::LightCyan),
+                        ),
+                    ])
+                }
+                None => Line::from(vec![
+                    Span::styled(
+                        format!(" {{{{{name}}}}} "),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        "<unset>",
+                        Style::default().fg(Color::LightRed).italic(),
+                    ),
                 ]),
             };
             frame.render_widget(Paragraph::new(line), area);
@@ -5755,6 +5833,44 @@ fn hex_digit(b: u8) -> Option<u8> {
     }
 }
 
+/// If `cursor` falls inside (or immediately after the closing `}}` of)
+/// a `{{name}}` substring of `text`, return the trimmed `name`.
+/// Whitespace inside the braces (`{{ name }}`) is tolerated — kludge's
+/// `apply_vars` is strict, but it's nice to surface the hover for the
+/// common-typo case so the user can see what they meant.
+fn var_at_cursor(text: &str, cursor: usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            let start = i;
+            let mut j = i + 2;
+            let mut found = false;
+            while j + 1 <= bytes.len() {
+                if j + 1 < bytes.len() && bytes[j] == b'}' && bytes[j + 1] == b'}' {
+                    let end = j + 2;
+                    if cursor >= start && cursor <= end {
+                        let name = text.get(start + 2..j)?.trim();
+                        if !name.is_empty() {
+                            return Some(name.to_string());
+                        }
+                    }
+                    i = end;
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
+                break;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
 fn apply_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
     // Iterate so values may reference other variables. Capped to keep
     // accidental cycles (`{{a}} = {{b}}; {{b}} = {{a}}`) from looping
@@ -6392,5 +6508,67 @@ fn apply_mutations_pre(
 fn apply_mutations_post(env_updates: &mut Vec<(String, String)>, m: ScriptMutations) {
     for (k, v) in m.set_vars {
         env_updates.push((k, v));
+    }
+}
+
+#[cfg(test)]
+mod var_hover_tests {
+    use super::var_at_cursor;
+
+    #[test]
+    fn cursor_inside_braces_finds_name() {
+        // text: "https://api/{{user_id}}/posts"
+        //                    ^ cursor at byte 14 — inside `{{user_id}}`
+        let s = "https://api/{{user_id}}/posts";
+        assert_eq!(var_at_cursor(s, 14), Some("user_id".into()));
+    }
+
+    #[test]
+    fn cursor_at_opening_brace_finds_name() {
+        let s = "https://api/{{user_id}}/posts";
+        let pos = s.find("{{").unwrap();
+        assert_eq!(var_at_cursor(s, pos), Some("user_id".into()));
+    }
+
+    #[test]
+    fn cursor_just_past_closing_brace_finds_name() {
+        // Right after `}}` — still considered inside the token so the
+        // hover stays visible while the user types after it.
+        let s = "{{user_id}}/posts";
+        assert_eq!(var_at_cursor(s, "{{user_id}}".len()), Some("user_id".into()));
+    }
+
+    #[test]
+    fn cursor_outside_returns_none() {
+        let s = "{{a}} plus {{b}}";
+        // Cursor between the two tokens, in the literal " plus " span.
+        let pos = s.find(" plus ").unwrap() + 3;
+        assert_eq!(var_at_cursor(s, pos), None);
+    }
+
+    #[test]
+    fn second_var_in_string_resolves() {
+        let s = "{{a}} plus {{b}}";
+        let pos = s.rfind("{{").unwrap() + 2;
+        assert_eq!(var_at_cursor(s, pos), Some("b".into()));
+    }
+
+    #[test]
+    fn whitespace_in_braces_tolerated() {
+        // `apply_vars` is strict but the hover is forgiving.
+        let s = "{{ user_id }}";
+        assert_eq!(var_at_cursor(s, 5), Some("user_id".into()));
+    }
+
+    #[test]
+    fn unclosed_braces_are_ignored() {
+        let s = "look {{here";
+        assert_eq!(var_at_cursor(s, 7), None);
+    }
+
+    #[test]
+    fn empty_var_is_none() {
+        let s = "{{}}";
+        assert_eq!(var_at_cursor(s, 2), None);
     }
 }

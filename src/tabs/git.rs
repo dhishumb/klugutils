@@ -2117,6 +2117,13 @@ impl GitTab {
                     // like any other diff (`za`, `zM`, `zR`, ⌃d, etc.).
                     if let Some(detail) = ui.detail.as_ref() {
                         let n = detail.number;
+                        // Replace the diff pane content with a fresh
+                        // "loading…" placeholder *before* dispatching
+                        // — otherwise the old diff (if any) lingers
+                        // while `gh pr diff` runs, which looks like the
+                        // border / content is half-stale.
+                        self.diff
+                            .set(format!("PR #{n}"), "loading PR diff…");
                         self.dispatch(GitOp::LoadPrDiff(n));
                         self.last_status_msg =
                             Some(format!("PR #{n}: loading diff into Diff pane…"));
