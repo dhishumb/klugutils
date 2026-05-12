@@ -207,13 +207,24 @@ impl KvStore for LanceStore {
             // (skip + limit) and slice. Bounded callers (DB tab pulls
             // 200 at a time) keep this cheap. Big-table pagination is
             // a v2 concern.
+            //
+            // LanceDB converts the limit to i64 internally — `usize::MAX`
+            // overflows to -1 and the scan rejects "Limit must be non-
+            // negative". Cap at i64::MAX (a row count we will never
+            // see) and at the actual row count if it's smaller.
+            let total = tbl
+                .count_rows(None)
+                .await
+                .map_err(|e| format!("lance iter: count {table}: {e}"))?;
+            let wanted = skip.saturating_add(limit).min(total).min(i64::MAX as usize);
             let mut stream = tbl
                 .query()
-                .limit(skip + limit)
+                .limit(wanted.max(1))
                 .execute()
                 .await
                 .map_err(|e| format!("lance iter: query {table}: {e}"))?;
-            let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(limit);
+            let cap = wanted.saturating_sub(skip).min(4096);
+            let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(cap);
             let mut seen = 0usize;
             while let Some(b) = stream
                 .try_next()
