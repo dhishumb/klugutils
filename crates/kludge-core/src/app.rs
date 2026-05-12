@@ -23,7 +23,7 @@ use ratatui_image::picker::Picker;
 use kludge_agents::index::Index;
 use kludge_config::Config;
 use kludge_lsp::LspManager;
-use kludge_storage::{KvStore, Store};
+use kludge_storage::KvStore;
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
 use kludge_tab_api::{HelpSection, Tab, TabAction, TabRole};
@@ -99,7 +99,7 @@ impl App {
     pub fn new(
         picker: Picker,
         lsp: Arc<LspManager>,
-        store: Arc<Store>,
+        kv: Arc<dyn KvStore>,
         rt: tokio::runtime::Handle,
         config: Arc<Config>,
         config_warning: Option<String>,
@@ -108,16 +108,11 @@ impl App {
     ) -> Self {
         // The coder index is shared between the chat pane (which writes
         // it via !index and reads it for !search / !agent) and the new
-        // DB tab (read-only browser + vector search UI). One Arc, two
-        // consumers — keeps the HNSW cache in one place.
+        // DB tab (read-only browser + vector search UI). One Arc, three
+        // consumers.
         let embed_client = Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
             config.router.embeddings.clone(),
         ));
-        // Shared KvStore handle for every consumer that has migrated
-        // off the raw sled wrapper. Coerced from the same SledStore
-        // arc — sled is still the backing store until the cutover at
-        // the end of Phase 2.
-        let kv: Arc<dyn KvStore> = store.clone();
         let index = Arc::new(
             Index::open(kv.clone(), embed_client, rt.clone(), config.coder.index.clone())
                 .expect("open coder index trees"),
@@ -132,7 +127,7 @@ impl App {
         tabs.push(Box::new(DbTab::new(kv.clone(), index.clone(), rt.clone())));
         // Silence unused-when-feature-off lints for inputs that only
         // some tabs consume.
-        let _ = (&store, &index);
+        let _ = (&kv, &index);
         let mut roles: HashMap<TabRole, usize> = HashMap::new();
         for (i, tab) in tabs.iter().enumerate() {
             let r = tab.role();

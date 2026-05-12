@@ -72,17 +72,18 @@ impl LanceStore {
     }
 
     async fn open_kv_table(&self, table: &str) -> Result<Table, lancedb::Error> {
-        self.conn.open_table(table).execute().await
+        self.conn.open_table(&sanitize_table(table)).execute().await
     }
 
     async fn ensure_kv_table_async(&self, table: &str) -> Result<Table, lancedb::Error> {
-        if let Ok(t) = self.conn.open_table(table).execute().await {
+        let lance_name = sanitize_table(table);
+        if let Ok(t) = self.conn.open_table(&lance_name).execute().await {
             return Ok(t);
         }
         let schema = kv_schema();
         let empty = RecordBatchIterator::new(std::iter::empty(), schema.clone());
         let boxed: Box<dyn RecordBatchReader + Send> = Box::new(empty);
-        self.conn.create_table(table, boxed).execute().await
+        self.conn.create_table(&lance_name, boxed).execute().await
     }
 
     async fn ensure_vector_table_async(
@@ -90,14 +91,27 @@ impl LanceStore {
         table: &str,
         dim: usize,
     ) -> Result<Table, lancedb::Error> {
-        if let Ok(t) = self.conn.open_table(table).execute().await {
+        let lance_name = sanitize_table(table);
+        if let Ok(t) = self.conn.open_table(&lance_name).execute().await {
             return Ok(t);
         }
         let schema = vector_schema(dim);
         let empty = RecordBatchIterator::new(std::iter::empty(), schema.clone());
         let boxed: Box<dyn RecordBatchReader + Send> = Box::new(empty);
-        self.conn.create_table(table, boxed).execute().await
+        self.conn.create_table(&lance_name, boxed).execute().await
     }
+}
+
+/// Map a kludge table name (which may contain `/` for hierarchy) to
+/// a LanceDB-legal identifier. Lance only allows
+/// `[A-Za-z0-9_\-\.]` — we replace `/` with `__sep__` so it round-
+/// trips losslessly via [`desanitize_table`].
+fn sanitize_table(name: &str) -> String {
+    name.replace('/', "__sep__")
+}
+
+fn desanitize_table(name: &str) -> String {
+    name.replace("__sep__", "/")
 }
 
 // -----------------------------------------------------------------
@@ -267,11 +281,13 @@ impl KvStore for LanceStore {
 
     fn tables(&self) -> StorageResult<Vec<String>> {
         self.block_on(async {
-            self.conn
+            let raw = self
+                .conn
                 .table_names()
                 .execute()
                 .await
-                .map_err(|e| format!("lance tables: {e}"))
+                .map_err(|e| format!("lance tables: {e}"))?;
+            Ok(raw.into_iter().map(|n| desanitize_table(&n)).collect())
         })
     }
 
@@ -359,7 +375,7 @@ impl VectorStore for LanceStore {
             return Ok(());
         }
         self.block_on(async {
-            let tbl = match self.conn.open_table(table).execute().await {
+            let tbl = match self.conn.open_table(&sanitize_table(table)).execute().await {
                 Ok(t) => t,
                 Err(lancedb::Error::TableNotFound { .. }) => return Ok(()),
                 Err(e) => return Err(format!("lance del: open {table}: {e}")),
@@ -386,7 +402,7 @@ impl VectorStore for LanceStore {
             return Ok(Vec::new());
         }
         self.block_on(async {
-            let tbl = match self.conn.open_table(table).execute().await {
+            let tbl = match self.conn.open_table(&sanitize_table(table)).execute().await {
                 Ok(t) => t,
                 Err(lancedb::Error::TableNotFound { .. }) => return Ok(Vec::new()),
                 Err(e) => return Err(format!("lance search: open {table}: {e}")),
