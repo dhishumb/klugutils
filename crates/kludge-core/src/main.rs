@@ -5,7 +5,6 @@ mod process_view;
 mod rules;
 mod runtime;
 mod sysmon;
-mod tabs;
 mod term;
 
 use std::sync::Arc;

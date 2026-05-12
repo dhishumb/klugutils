@@ -31,6 +31,8 @@ kludge-config  = { path = "../kludge-config" }
 kludge-tab-explorer = { path = "../kludge-tab-explorer" }
 kludge-tab-editor   = { path = "../kludge-tab-editor" }
 kludge-tab-git      = { path = "../kludge-tab-git" }
+kludge-tab-http     = { path = "../kludge-tab-http" }
+kludge-tab-db       = { path = "../kludge-tab-db" }
 kludge-agents       = { path = "../kludge-agents" }
 
 # External

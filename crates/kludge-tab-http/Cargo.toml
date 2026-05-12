@@ -4,3 +4,21 @@ version = "0.1.0"
 edition = "2024"
 description = "kludge HTTP tab — Bruno-style request browser (addon, feature `tab-http`)"
 license = "MIT"
+
+[dependencies]
+kludge-storage = { path = "../kludge-storage" }
+kludge-tab-api = { path = "../kludge-tab-api" }
+
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.149"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "cookies", "multipart"] }
+serde_urlencoded = "0.7"
+shell-words = "1"
+base64 = "0.22"
+sha2 = "0.10"
+sled = "0.34.7"
+similar = "2"
+arboard = "3"

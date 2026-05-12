@@ -1,4 +1,6573 @@
-//! The HTTP tab — collections / history / environments persisted
-//! through `kludge-storage`; live request editor with `{{var}}` hover.
-//! Phase 1.10 moves `kludge-core/src/tabs/http.rs` here. Addon crate
-//! — gated by the `tab-http` feature on `kludge-core`.
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, mpsc},
+    time::Instant,
+};
+
+use crossterm::event::{Event, KeyCode};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap},
+};
+use serde::{Deserialize, Serialize};
+use tokio::runtime::Handle;
+
+use kludge_storage::Store;
+use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab};
+
+const REQUEST_TABS: &[&str] =
+    &["Params", "Headers", "Body", "Auth", "Vars", "Settings", "Scripts"];
+const RESPONSE_TABS: &[&str] = &["Body", "Headers", "Cookies", "Logs"];
+const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
+const TREE_COLLECTIONS: &str = "http/collections";
+const TREE_ENVS: &str = "http/envs";
+const TREE_META: &str = "http/meta";
+const TREE_HISTORY: &str = "http/history";
+const HISTORY_LIMIT: usize = 1024;
+const META_ACTIVE_ENV: &[u8] = b"active_env";
+
+const RESPONSE_BODY_LIMIT: usize = 256 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Sidebar,
+    Url,
+    Request,
+    Response,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UrlField {
+    Method,
+    Url,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptField {
+    Pre,
+    Post,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptLang {
+    Js,
+    Python,
+}
+
+impl Default for ScriptLang {
+    fn default() -> Self {
+        Self::Js
+    }
+}
+
+impl ScriptLang {
+    fn label(&self) -> &'static str {
+        match self {
+            ScriptLang::Js => "js",
+            ScriptLang::Python => "python",
+        }
+    }
+    fn next(self) -> ScriptLang {
+        match self {
+            ScriptLang::Js => ScriptLang::Python,
+            ScriptLang::Python => ScriptLang::Js,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KvPair {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl KvPair {
+    fn new() -> Self {
+        Self {
+            key: String::new(),
+            value: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct SavedRequest {
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub pre_script: String,
+    #[serde(default)]
+    pub post_script: String,
+    #[serde(default)]
+    pub pre_lang: ScriptLang,
+    #[serde(default)]
+    pub post_lang: ScriptLang,
+    #[serde(default)]
+    pub headers: Vec<KvPair>,
+    #[serde(default)]
+    pub params: Vec<KvPair>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub body_kind: BodyKind,
+    #[serde(default)]
+    pub body_content_type: String,
+    #[serde(default)]
+    pub body_form: Vec<KvPair>,
+    #[serde(default)]
+    pub body_multipart: Vec<MultipartRow>,
+    #[serde(default)]
+    pub auth: Auth,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_follow_redirects")]
+    pub follow_redirects: bool,
+    #[serde(default = "default_max_redirects")]
+    pub max_redirects: u32,
+}
+
+fn default_timeout_ms() -> u64 { 30_000 }
+fn default_follow_redirects() -> bool { true }
+fn default_max_redirects() -> u32 { 10 }
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyKind {
+    #[default]
+    None,
+    Raw,
+    Json,
+    Form,
+    Multipart,
+}
+
+impl BodyKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Raw => "Raw",
+            Self::Json => "JSON",
+            Self::Form => "Form",
+            Self::Multipart => "Multipart",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::None => Self::Raw,
+            Self::Raw => Self::Json,
+            Self::Json => Self::Form,
+            Self::Form => Self::Multipart,
+            Self::Multipart => Self::None,
+        }
+    }
+    fn prev(self) -> Self {
+        match self {
+            Self::None => Self::Multipart,
+            Self::Raw => Self::None,
+            Self::Json => Self::Raw,
+            Self::Form => Self::Json,
+            Self::Multipart => Self::Form,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default, Debug)]
+pub struct MultipartRow {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub is_file: bool,
+    #[serde(default)]
+    pub content_type: String,
+}
+
+impl MultipartRow {
+    fn new() -> Self {
+        Self {
+            enabled: true,
+            name: String::new(),
+            value: String::new(),
+            is_file: false,
+            content_type: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Auth {
+    #[serde(default)]
+    pub kind: AuthKind,
+    #[serde(default)]
+    pub bearer_token: String,
+    #[serde(default)]
+    pub basic_username: String,
+    #[serde(default)]
+    pub basic_password: String,
+    #[serde(default)]
+    pub api_key_name: String,
+    #[serde(default)]
+    pub api_key_value: String,
+    #[serde(default)]
+    pub api_key_in: ApiKeyLocation,
+    #[serde(default)]
+    pub oauth: OAuth2State,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct OAuth2State {
+    #[serde(default)]
+    pub grant: OAuthGrant,
+    #[serde(default)]
+    pub token_url: String,
+    #[serde(default)]
+    pub auth_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub redirect_uri: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub pkce: bool,
+    #[serde(default)]
+    pub auth_code: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub last_state: String,
+    #[serde(default)]
+    pub last_code_verifier: String,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthGrant {
+    #[default]
+    ClientCredentials,
+    Password,
+    AuthorizationCode,
+}
+
+impl OAuthGrant {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ClientCredentials => "Client credentials",
+            Self::Password => "Password",
+            Self::AuthorizationCode => "Authorization code",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::ClientCredentials => Self::Password,
+            Self::Password => Self::AuthorizationCode,
+            Self::AuthorizationCode => Self::ClientCredentials,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthKind {
+    #[default]
+    None,
+    Bearer,
+    Basic,
+    ApiKey,
+    OAuth2,
+}
+
+impl AuthKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Bearer => "Bearer",
+            Self::Basic => "Basic",
+            Self::ApiKey => "API key",
+            Self::OAuth2 => "OAuth 2.0",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::None => Self::Bearer,
+            Self::Bearer => Self::Basic,
+            Self::Basic => Self::ApiKey,
+            Self::ApiKey => Self::OAuth2,
+            Self::OAuth2 => Self::None,
+        }
+    }
+    fn prev(self) -> Self {
+        match self {
+            Self::None => Self::OAuth2,
+            Self::Bearer => Self::None,
+            Self::Basic => Self::Bearer,
+            Self::ApiKey => Self::Basic,
+            Self::OAuth2 => Self::ApiKey,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeyLocation {
+    #[default]
+    Header,
+    Query,
+}
+
+impl ApiKeyLocation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Query => "query",
+        }
+    }
+    fn toggled(self) -> Self {
+        match self {
+            Self::Header => Self::Query,
+            Self::Query => Self::Header,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Collection {
+    pub name: String,
+    #[serde(default)]
+    pub requests: Vec<SavedRequest>,
+    #[serde(default)]
+    pub vars: Vec<KvPair>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Env {
+    pub name: String,
+    #[serde(default)]
+    pub vars: Vec<KvPair>,
+    #[serde(default)]
+    pub cookies: Vec<StoredCookie>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct StoredCookie {
+    pub name: String,
+    pub value: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct LegacyEnv {
+    name: String,
+    #[serde(default)]
+    vars: BTreeMap<String, String>,
+}
+
+enum Prompt {
+    NewRequest(String),
+    NewCollection(String),
+    NewEnv(String),
+    Rename {
+        input: String,
+        target: SidebarRef,
+    },
+    DeleteConfirm(SidebarRef),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KvWhich {
+    Headers,
+    Params,
+    Vars,
+    Form,
+    CollectionVars,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VarsScope {
+    Env,
+    Collection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KvColumn {
+    Key,
+    Value,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MultipartColumn {
+    Name,
+    Value,
+    ContentType,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OAuthField {
+    Grant,
+    TokenUrl,
+    AuthUrl,
+    ClientId,
+    ClientSecret,
+    Username,
+    Password,
+    RedirectUri,
+    Scope,
+    Pkce,
+    AuthCode,
+    AccessToken,
+    RefreshToken,
+}
+
+impl OAuthField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Grant => "Grant",
+            Self::TokenUrl => "Token URL",
+            Self::AuthUrl => "Auth URL",
+            Self::ClientId => "Client ID",
+            Self::ClientSecret => "Client secret",
+            Self::Username => "Username",
+            Self::Password => "Password",
+            Self::RedirectUri => "Redirect URI",
+            Self::Scope => "Scope",
+            Self::Pkce => "PKCE",
+            Self::AuthCode => "Auth code",
+            Self::AccessToken => "Access token",
+            Self::RefreshToken => "Refresh token",
+        }
+    }
+    fn is_editable_text(self) -> bool {
+        !matches!(
+            self,
+            Self::Grant | Self::Pkce | Self::AccessToken | Self::RefreshToken
+        )
+    }
+}
+
+fn oauth_visible_fields(grant: OAuthGrant) -> Vec<OAuthField> {
+    let common_top = vec![OAuthField::Grant];
+    let common_bottom = vec![OAuthField::AccessToken, OAuthField::RefreshToken];
+    let mut v = common_top;
+    match grant {
+        OAuthGrant::ClientCredentials => {
+            v.extend([
+                OAuthField::TokenUrl,
+                OAuthField::ClientId,
+                OAuthField::ClientSecret,
+                OAuthField::Scope,
+            ]);
+        }
+        OAuthGrant::Password => {
+            v.extend([
+                OAuthField::TokenUrl,
+                OAuthField::ClientId,
+                OAuthField::ClientSecret,
+                OAuthField::Username,
+                OAuthField::Password,
+                OAuthField::Scope,
+            ]);
+        }
+        OAuthGrant::AuthorizationCode => {
+            v.extend([
+                OAuthField::AuthUrl,
+                OAuthField::TokenUrl,
+                OAuthField::ClientId,
+                OAuthField::ClientSecret,
+                OAuthField::RedirectUri,
+                OAuthField::Scope,
+                OAuthField::Pkce,
+                OAuthField::AuthCode,
+            ]);
+        }
+    }
+    v.extend(common_bottom);
+    v
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditTarget {
+    Url,
+    Body,
+    BodyContentType,
+    PreScript,
+    PostScript,
+    KvCell {
+        which: KvWhich,
+        row: usize,
+        column: KvColumn,
+    },
+    MultipartCell {
+        row: usize,
+        column: MultipartColumn,
+    },
+    AuthBearer,
+    AuthBasicUsername,
+    AuthBasicPassword,
+    AuthApiKeyName,
+    AuthApiKeyValue,
+    OAuth(OAuthField),
+    SettingsTimeout,
+    SettingsMaxRedirects,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarRef {
+    Collection { col: usize },
+    Request { col: usize, req: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarRow {
+    Collection { col: usize },
+    Request { col: usize, req: usize },
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+struct DoneResponse {
+    method: String,
+    url: String,
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    body: String,
+    truncated: bool,
+    elapsed_ms: u128,
+    size_bytes: usize,
+}
+
+enum ResponseState {
+    None,
+    Pending { method: String, url: String },
+    Done(DoneResponse),
+    Error(String),
+}
+
+#[derive(Clone, Default)]
+struct ScriptOutput {
+    ran: bool,
+    lang: Option<ScriptLang>,
+    stdout: String,
+    stderr: String,
+    status: i32,
+}
+
+#[derive(Default, Clone)]
+struct ScriptLogs {
+    pre: ScriptOutput,
+    post: ScriptOutput,
+}
+
+enum SendMsg {
+    Done {
+        response: DoneResponse,
+        pre_log: ScriptOutput,
+        post_log: ScriptOutput,
+        env_updates: Vec<(String, String)>,
+    },
+    Error {
+        message: String,
+        pre_log: ScriptOutput,
+        post_log: ScriptOutput,
+        env_updates: Vec<(String, String)>,
+    },
+}
+
+struct ScriptSpec {
+    lang: ScriptLang,
+    code: String,
+}
+
+pub struct HttpTab {
+    #[allow(dead_code)]
+    store: Arc<Store>,
+    collections_tree: sled::Tree,
+    envs_tree: sled::Tree,
+    meta_tree: sled::Tree,
+    history_tree: sled::Tree,
+    rt: Handle,
+
+    collections: Vec<Collection>,
+    expanded: Vec<bool>,
+
+    envs: Vec<Env>,
+    active_env: Option<usize>,
+
+    focused: Pane,
+    edit_target: Option<EditTarget>,
+    edit_cursor: usize,
+    history_open: bool,
+    history_cursor: usize,
+    history_cache: Vec<HistoryEntry>,
+
+    method_idx: usize,
+    url: String,
+    headers: Vec<KvPair>,
+    params: Vec<KvPair>,
+    body: String,
+    pre_script: String,
+    post_script: String,
+    pre_lang: ScriptLang,
+    post_lang: ScriptLang,
+    current: Option<SidebarRef>,
+    dirty: bool,
+
+    sidebar_cursor: usize,
+    request_tab: usize,
+    response_tab: usize,
+    headers_cursor: usize,
+    params_cursor: usize,
+    vars_cursor: usize,
+    coll_vars_cursor: usize,
+    form_cursor: usize,
+    auth_cursor: usize,
+    settings_cursor: usize,
+    body_kind: BodyKind,
+    body_content_type: String,
+    body_form: Vec<KvPair>,
+    body_multipart: Vec<MultipartRow>,
+    multipart_cursor: usize,
+    auth: Auth,
+    vars_scope: VarsScope,
+    timeout_ms: u64,
+    follow_redirects: bool,
+    max_redirects: u32,
+
+    url_field: UrlField,
+    script_field: ScriptField,
+
+    response: ResponseState,
+    script_logs: ScriptLogs,
+    send_rx: Option<mpsc::Receiver<SendMsg>>,
+    oauth_rx: Option<mpsc::Receiver<OAuthMsg>>,
+
+    prompt: Option<Prompt>,
+    dd_pending: bool,
+    status: Option<(String, StatusKind)>,
+}
+
+enum OAuthMsg {
+    Done {
+        access_token: String,
+        refresh_token: String,
+        expires_in: i64,
+    },
+    Error(String),
+}
+
+#[derive(Clone, Copy)]
+enum StatusKind {
+    Info,
+    Error,
+}
+
+impl HttpTab {
+    pub fn new(store: Arc<Store>, rt: Handle) -> Self {
+        let collections_tree = store.tree(TREE_COLLECTIONS).expect("open collections tree");
+        let envs_tree = store.tree(TREE_ENVS).expect("open envs tree");
+        let meta_tree = store.tree(TREE_META).expect("open meta tree");
+        let history_tree = store.tree(TREE_HISTORY).expect("open history tree");
+
+        let collections = load_collections(&collections_tree);
+        let envs = load_envs(&envs_tree);
+        let active_env = read_active_env(&meta_tree, &envs);
+        let expanded = vec![true; collections.len()];
+
+        Self {
+            store,
+            collections_tree,
+            envs_tree,
+            meta_tree,
+            history_tree,
+            rt,
+            collections,
+            expanded,
+            envs,
+            active_env,
+            focused: Pane::Sidebar,
+            edit_target: None,
+            edit_cursor: 0,
+            history_open: false,
+            history_cursor: 0,
+            history_cache: Vec::new(),
+            method_idx: 0,
+            url: String::new(),
+            headers: Vec::new(),
+            params: Vec::new(),
+            body: String::new(),
+            pre_script: String::new(),
+            post_script: String::new(),
+            pre_lang: ScriptLang::Js,
+            post_lang: ScriptLang::Js,
+            current: None,
+            dirty: false,
+            sidebar_cursor: 0,
+            request_tab: 0,
+            response_tab: 0,
+            headers_cursor: 0,
+            params_cursor: 0,
+            vars_cursor: 0,
+            coll_vars_cursor: 0,
+            form_cursor: 0,
+            auth_cursor: 0,
+            settings_cursor: 0,
+            body_kind: BodyKind::default(),
+            body_content_type: String::new(),
+            body_form: Vec::new(),
+            body_multipart: Vec::new(),
+            multipart_cursor: 0,
+            auth: Auth::default(),
+            vars_scope: VarsScope::Env,
+            timeout_ms: 30_000,
+            follow_redirects: true,
+            max_redirects: 10,
+            url_field: UrlField::Method,
+            script_field: ScriptField::Pre,
+            response: ResponseState::None,
+            script_logs: ScriptLogs::default(),
+            send_rx: None,
+            oauth_rx: None,
+            prompt: None,
+            dd_pending: false,
+            status: None,
+        }
+    }
+
+    fn flat_rows(&self) -> Vec<SidebarRow> {
+        let mut rows = Vec::new();
+        for (ci, c) in self.collections.iter().enumerate() {
+            rows.push(SidebarRow::Collection { col: ci });
+            if self.expanded.get(ci).copied().unwrap_or(false) {
+                for ri in 0..c.requests.len() {
+                    rows.push(SidebarRow::Request {
+                        col: ci,
+                        req: ri,
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    fn cursor_row(&self) -> Option<SidebarRow> {
+        self.flat_rows().get(self.sidebar_cursor).copied()
+    }
+
+    fn cycle_focus(&mut self, forward: bool) {
+        let order = [Pane::Sidebar, Pane::Url, Pane::Request, Pane::Response];
+        let i = order.iter().position(|p| *p == self.focused).unwrap_or(0);
+        let next = if forward {
+            (i + 1) % order.len()
+        } else {
+            (i + order.len() - 1) % order.len()
+        };
+        self.focused = order[next];
+        self.edit_target = None;
+    }
+
+    fn set_status(&mut self, msg: String, kind: StatusKind) {
+        self.status = Some((msg, kind));
+    }
+
+    fn refresh_collections(&mut self) {
+        let prev_expanded: BTreeMap<String, bool> = self
+            .collections
+            .iter()
+            .zip(self.expanded.iter())
+            .map(|(c, e)| (c.name.clone(), *e))
+            .collect();
+        self.collections = load_collections(&self.collections_tree);
+        self.expanded = self
+            .collections
+            .iter()
+            .map(|c| prev_expanded.get(&c.name).copied().unwrap_or(true))
+            .collect();
+        let total = self.flat_rows().len();
+        if total == 0 {
+            self.sidebar_cursor = 0;
+        } else if self.sidebar_cursor >= total {
+            self.sidebar_cursor = total - 1;
+        }
+    }
+
+    fn refresh_envs(&mut self) {
+        self.envs = load_envs(&self.envs_tree);
+        if let Some(active) = self.active_env
+            && active >= self.envs.len()
+        {
+            self.active_env = None;
+        }
+        if self.active_env.is_none() && !self.envs.is_empty() {
+            self.active_env = Some(0);
+            let _ = self
+                .meta_tree
+                .insert(META_ACTIVE_ENV, self.envs[0].name.as_bytes());
+        }
+        self.clamp_vars_cursor();
+    }
+
+    fn clamp_vars_cursor(&mut self) {
+        let len = self.active_env_len();
+        if len == 0 {
+            self.vars_cursor = 0;
+        } else if self.vars_cursor >= len {
+            self.vars_cursor = len - 1;
+        }
+    }
+
+    fn active_env_len(&self) -> usize {
+        self.active_env
+            .and_then(|i| self.envs.get(i))
+            .map(|e| e.vars.len())
+            .unwrap_or(0)
+    }
+
+    fn save_collection(&mut self, idx: usize) -> Result<(), String> {
+        let c = &self.collections[idx];
+        let bytes = serde_json::to_vec(c).map_err(|e| e.to_string())?;
+        self.collections_tree
+            .insert(c.name.as_bytes(), bytes)
+            .map_err(|e| e.to_string())?;
+        let _ = self.collections_tree.flush();
+        Ok(())
+    }
+
+    fn save_env(&mut self, idx: usize) -> Result<(), String> {
+        let e = &self.envs[idx];
+        let bytes = serde_json::to_vec(e).map_err(|e| e.to_string())?;
+        self.envs_tree
+            .insert(e.name.as_bytes(), bytes)
+            .map_err(|e| e.to_string())?;
+        let _ = self.envs_tree.flush();
+        Ok(())
+    }
+
+    fn save_active_env(&mut self) {
+        let Some(i) = self.active_env else { return };
+        if let Err(e) = self.save_env(i) {
+            self.set_status(format!("env save failed: {e}"), StatusKind::Error);
+        }
+    }
+
+    fn cursor_collection(&self) -> Option<usize> {
+        match self.cursor_row()? {
+            SidebarRow::Collection { col } => Some(col),
+            SidebarRow::Request { col, .. } => Some(col),
+        }
+    }
+
+    fn select_collection(&mut self, name: &str) {
+        let rows = self.flat_rows();
+        for (i, r) in rows.iter().enumerate() {
+            if let SidebarRow::Collection { col } = r
+                && self.collections[*col].name == name
+            {
+                self.sidebar_cursor = i;
+                return;
+            }
+        }
+    }
+
+    fn select_request(&mut self, col: usize, req_name: &str) {
+        if col >= self.expanded.len() {
+            return;
+        }
+        self.expanded[col] = true;
+        let rows = self.flat_rows();
+        for (i, r) in rows.iter().enumerate() {
+            if let SidebarRow::Request { col: c, req } = r
+                && *c == col
+                && self.collections[*c].requests[*req].name == req_name
+            {
+                self.sidebar_cursor = i;
+                return;
+            }
+        }
+    }
+
+    fn load_selected(&mut self) {
+        let Some(row) = self.cursor_row() else {
+            return;
+        };
+        match row {
+            SidebarRow::Collection { col } => {
+                self.expanded[col] = !self.expanded[col];
+                let total = self.flat_rows().len();
+                if self.sidebar_cursor >= total {
+                    self.sidebar_cursor = total.saturating_sub(1);
+                }
+            }
+            SidebarRow::Request { col, req } => {
+                let r = &self.collections[col].requests[req];
+                self.method_idx = METHODS
+                    .iter()
+                    .position(|m| m.eq_ignore_ascii_case(&r.method))
+                    .unwrap_or(0);
+                self.url = r.url.clone();
+                self.headers = r.headers.clone();
+                self.params = r.params.clone();
+                self.body = r.body.clone();
+                self.body_kind = r.body_kind;
+                self.body_content_type = r.body_content_type.clone();
+                self.body_form = r.body_form.clone();
+                self.body_multipart = r.body_multipart.clone();
+                self.auth = r.auth.clone();
+                self.timeout_ms = r.timeout_ms;
+                self.follow_redirects = r.follow_redirects;
+                self.max_redirects = r.max_redirects;
+                // Backward-compat: requests saved before body kinds had a
+                // single text body. Treat any non-empty body with kind
+                // unset as Raw so the user sees / edits what was saved.
+                if r.body_kind == BodyKind::None && !r.body.is_empty() {
+                    self.body_kind = BodyKind::Raw;
+                }
+                self.pre_script = r.pre_script.clone();
+                self.post_script = r.post_script.clone();
+                self.pre_lang = r.pre_lang;
+                self.post_lang = r.post_lang;
+                self.headers_cursor = 0;
+                self.params_cursor = 0;
+                self.form_cursor = 0;
+                self.auth_cursor = 0;
+                self.current = Some(SidebarRef::Request { col, req });
+                self.dirty = false;
+                let label = format!("{}/{}", self.collections[col].name, r.name);
+                self.set_status(format!("loaded: {label}"), StatusKind::Info);
+            }
+        }
+    }
+
+    fn save_current(&mut self) {
+        let Some(SidebarRef::Request { col, req }) = self.current else {
+            self.set_status(
+                "no current request — focus sidebar and press 'a'".into(),
+                StatusKind::Info,
+            );
+            return;
+        };
+        {
+            let r = &mut self.collections[col].requests[req];
+            r.method = METHODS[self.method_idx].to_string();
+            r.url = self.url.clone();
+            r.headers = self.headers.clone();
+            r.params = self.params.clone();
+            r.body = self.body.clone();
+            r.body_kind = self.body_kind;
+            r.body_content_type = self.body_content_type.clone();
+            r.body_form = self.body_form.clone();
+            r.body_multipart = self.body_multipart.clone();
+            r.auth = self.auth.clone();
+            r.timeout_ms = self.timeout_ms;
+            r.follow_redirects = self.follow_redirects;
+            r.max_redirects = self.max_redirects;
+            r.pre_script = self.pre_script.clone();
+            r.post_script = self.post_script.clone();
+            r.pre_lang = self.pre_lang;
+            r.post_lang = self.post_lang;
+        }
+        let label = format!(
+            "{}/{}",
+            self.collections[col].name, self.collections[col].requests[req].name
+        );
+        match self.save_collection(col) {
+            Ok(()) => {
+                self.dirty = false;
+                self.set_status(format!("saved: {label}"), StatusKind::Info);
+            }
+            Err(e) => self.set_status(format!("save failed: {e}"), StatusKind::Error),
+        }
+    }
+
+    fn start_new_request(&mut self) {
+        if self.collections.is_empty() {
+            self.set_status(
+                "no collection — press 'A' to create one first".into(),
+                StatusKind::Info,
+            );
+            return;
+        }
+        self.prompt = Some(Prompt::NewRequest(String::new()));
+    }
+
+    fn start_new_collection(&mut self) {
+        self.prompt = Some(Prompt::NewCollection(String::new()));
+    }
+
+    fn start_new_env(&mut self) {
+        self.prompt = Some(Prompt::NewEnv(String::new()));
+    }
+
+    fn import_curl_from_clipboard(&mut self) {
+        let clip = match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_status(format!("clipboard read failed: {e}"), StatusKind::Error);
+                return;
+            }
+        };
+        let trimmed = clip.trim();
+        if trimmed.is_empty() {
+            self.set_status("clipboard is empty".into(), StatusKind::Error);
+            return;
+        }
+        let parsed = match parse_curl(trimmed) {
+            Some(p) => p,
+            None => {
+                self.set_status(
+                    "couldn't parse a curl command from the clipboard".into(),
+                    StatusKind::Error,
+                );
+                return;
+            }
+        };
+
+        // Apply to the editor.
+        self.method_idx = METHODS
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(&parsed.method))
+            .unwrap_or(0);
+        self.url = parsed.url;
+        self.params = parsed.params;
+        self.headers = parsed.headers;
+        if let Some(body) = parsed.body {
+            self.body_kind = parsed.body_kind.unwrap_or(BodyKind::Raw);
+            self.body = body;
+            if let Some(ct) = parsed.body_content_type {
+                self.body_content_type = ct;
+            }
+        }
+        if let Some(form) = parsed.body_form {
+            self.body_kind = BodyKind::Form;
+            self.body_form = form;
+        }
+        if let (Some(u), Some(p)) = (parsed.basic_user, parsed.basic_pass) {
+            self.auth.kind = AuthKind::Basic;
+            self.auth.basic_username = u;
+            self.auth.basic_password = p;
+        }
+        if let Some(t) = parsed.timeout_ms {
+            self.timeout_ms = t;
+        }
+        if parsed.follow_redirects {
+            self.follow_redirects = true;
+        }
+        self.dirty = true;
+        self.set_status(
+            format!(
+                "curl imported · {} {} · {} header(s) · {} param(s)",
+                METHODS[self.method_idx],
+                if self.url.is_empty() { "(no url)" } else { self.url.as_str() },
+                self.headers.len(),
+                self.params.len()
+            ),
+            StatusKind::Info,
+        );
+    }
+
+    fn cycle_active_env(&mut self) {
+        if self.envs.is_empty() {
+            self.set_status(
+                "no envs — press 'v' to create one".into(),
+                StatusKind::Info,
+            );
+            return;
+        }
+        let next = match self.active_env {
+            Some(i) => (i + 1) % self.envs.len(),
+            None => 0,
+        };
+        self.active_env = Some(next);
+        self.vars_cursor = 0;
+        let _ = self
+            .meta_tree
+            .insert(META_ACTIVE_ENV, self.envs[next].name.as_bytes());
+        let _ = self.meta_tree.flush();
+        self.set_status(
+            format!("env: {}", self.envs[next].name),
+            StatusKind::Info,
+        );
+    }
+
+    fn start_rename(&mut self) {
+        let Some(row) = self.cursor_row() else { return };
+        let (target, current_name) = match row {
+            SidebarRow::Collection { col } => (
+                SidebarRef::Collection { col },
+                self.collections[col].name.clone(),
+            ),
+            SidebarRow::Request { col, req } => (
+                SidebarRef::Request { col, req },
+                self.collections[col].requests[req].name.clone(),
+            ),
+        };
+        self.prompt = Some(Prompt::Rename {
+            input: current_name,
+            target,
+        });
+    }
+
+    fn start_delete(&mut self) {
+        let Some(row) = self.cursor_row() else { return };
+        let target = match row {
+            SidebarRow::Collection { col } => SidebarRef::Collection { col },
+            SidebarRow::Request { col, req } => SidebarRef::Request { col, req },
+        };
+        self.prompt = Some(Prompt::DeleteConfirm(target));
+    }
+
+    fn submit_prompt(&mut self) {
+        let Some(prompt) = self.prompt.take() else {
+            return;
+        };
+        match prompt {
+            Prompt::NewCollection(input) => {
+                let name = input.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                if self
+                    .collections
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(&name))
+                {
+                    self.set_status(format!("exists: {name}"), StatusKind::Error);
+                    return;
+                }
+                let c = Collection {
+                    name: name.clone(),
+                    requests: Vec::new(),
+                    vars: Vec::new(),
+                };
+                self.collections.push(c);
+                self.expanded.push(true);
+                let idx = self.collections.len() - 1;
+                if let Err(e) = self.save_collection(idx) {
+                    self.set_status(format!("save failed: {e}"), StatusKind::Error);
+                    self.collections.pop();
+                    self.expanded.pop();
+                    return;
+                }
+                self.refresh_collections();
+                self.select_collection(&name);
+                self.set_status(format!("collection: {name}"), StatusKind::Info);
+            }
+            Prompt::NewRequest(input) => {
+                let name = input.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                let Some(col) = self.cursor_collection() else {
+                    self.set_status(
+                        "no collection at cursor".into(),
+                        StatusKind::Error,
+                    );
+                    return;
+                };
+                if self.collections[col]
+                    .requests
+                    .iter()
+                    .any(|r| r.name.eq_ignore_ascii_case(&name))
+                {
+                    self.set_status(format!("exists: {name}"), StatusKind::Error);
+                    return;
+                }
+                let req = SavedRequest {
+                    name: name.clone(),
+                    method: METHODS[self.method_idx].to_string(),
+                    url: self.url.clone(),
+                    pre_script: self.pre_script.clone(),
+                    post_script: self.post_script.clone(),
+                    pre_lang: self.pre_lang,
+                    post_lang: self.post_lang,
+                    headers: self.headers.clone(),
+                    params: self.params.clone(),
+                    body: self.body.clone(),
+                    body_kind: self.body_kind,
+                    body_content_type: self.body_content_type.clone(),
+                    body_form: self.body_form.clone(),
+                    body_multipart: self.body_multipart.clone(),
+                    auth: self.auth.clone(),
+                    timeout_ms: self.timeout_ms,
+                    follow_redirects: self.follow_redirects,
+                    max_redirects: self.max_redirects,
+                };
+                self.collections[col].requests.push(req);
+                let req_idx = self.collections[col].requests.len() - 1;
+                if let Err(e) = self.save_collection(col) {
+                    self.set_status(format!("save failed: {e}"), StatusKind::Error);
+                    self.collections[col].requests.pop();
+                    return;
+                }
+                self.expanded[col] = true;
+                self.current = Some(SidebarRef::Request { col, req: req_idx });
+                self.dirty = false;
+                self.refresh_collections();
+                let col_name = self.collections[col].name.clone();
+                self.select_request(col, &name);
+                self.set_status(format!("saved: {col_name}/{name}"), StatusKind::Info);
+            }
+            Prompt::NewEnv(input) => {
+                let name = input.trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                if self
+                    .envs
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case(&name))
+                {
+                    self.set_status(format!("exists: {name}"), StatusKind::Error);
+                    return;
+                }
+                self.envs.push(Env {
+                    name: name.clone(),
+                    vars: Vec::new(),
+                    cookies: Vec::new(),
+                });
+                let idx = self.envs.len() - 1;
+                if let Err(e) = self.save_env(idx) {
+                    self.set_status(format!("save failed: {e}"), StatusKind::Error);
+                    self.envs.pop();
+                    return;
+                }
+                self.refresh_envs();
+                if let Some(i) = self.envs.iter().position(|e| e.name == name) {
+                    self.active_env = Some(i);
+                    let _ = self.meta_tree.insert(META_ACTIVE_ENV, name.as_bytes());
+                    let _ = self.meta_tree.flush();
+                }
+                self.set_status(format!("env: {name}"), StatusKind::Info);
+            }
+            Prompt::Rename { input, target } => {
+                let new_name = input.trim().to_string();
+                if new_name.is_empty() {
+                    return;
+                }
+                match target {
+                    SidebarRef::Collection { col } => {
+                        if col >= self.collections.len() {
+                            return;
+                        }
+                        let old_name = self.collections[col].name.clone();
+                        if new_name == old_name {
+                            return;
+                        }
+                        if self
+                            .collections
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(&new_name))
+                        {
+                            self.set_status(
+                                format!("exists: {new_name}"),
+                                StatusKind::Error,
+                            );
+                            return;
+                        }
+                        self.collections[col].name = new_name.clone();
+                        if let Err(e) = self.save_collection(col) {
+                            self.set_status(
+                                format!("save failed: {e}"),
+                                StatusKind::Error,
+                            );
+                            self.collections[col].name = old_name;
+                            return;
+                        }
+                        let _ = self.collections_tree.remove(old_name.as_bytes());
+                        let _ = self.collections_tree.flush();
+                        self.refresh_collections();
+                        self.select_collection(&new_name);
+                        self.set_status(format!("renamed → {new_name}"), StatusKind::Info);
+                    }
+                    SidebarRef::Request { col, req } => {
+                        if col >= self.collections.len()
+                            || req >= self.collections[col].requests.len()
+                        {
+                            return;
+                        }
+                        let old_name = self.collections[col].requests[req].name.clone();
+                        if new_name == old_name {
+                            return;
+                        }
+                        if self.collections[col]
+                            .requests
+                            .iter()
+                            .any(|r| r.name.eq_ignore_ascii_case(&new_name))
+                        {
+                            self.set_status(
+                                format!("exists: {new_name}"),
+                                StatusKind::Error,
+                            );
+                            return;
+                        }
+                        self.collections[col].requests[req].name = new_name.clone();
+                        if let Err(e) = self.save_collection(col) {
+                            self.set_status(
+                                format!("save failed: {e}"),
+                                StatusKind::Error,
+                            );
+                            self.collections[col].requests[req].name = old_name;
+                            return;
+                        }
+                        self.refresh_collections();
+                        self.select_request(col, &new_name);
+                        self.set_status(format!("renamed → {new_name}"), StatusKind::Info);
+                    }
+                }
+            }
+            Prompt::DeleteConfirm(target) => match target {
+                SidebarRef::Collection { col } => {
+                    if col >= self.collections.len() {
+                        return;
+                    }
+                    let name = self.collections[col].name.clone();
+                    let _ = self.collections_tree.remove(name.as_bytes());
+                    let _ = self.collections_tree.flush();
+                    if matches!(self.current, Some(SidebarRef::Request { col: c, .. }) if c == col)
+                        || matches!(self.current, Some(SidebarRef::Collection { col: c }) if c == col)
+                    {
+                        self.current = None;
+                    }
+                    self.refresh_collections();
+                    self.set_status(format!("deleted: {name}"), StatusKind::Info);
+                }
+                SidebarRef::Request { col, req } => {
+                    if col >= self.collections.len()
+                        || req >= self.collections[col].requests.len()
+                    {
+                        return;
+                    }
+                    let req_name = self.collections[col].requests[req].name.clone();
+                    self.collections[col].requests.remove(req);
+                    if let Err(e) = self.save_collection(col) {
+                        self.set_status(
+                            format!("save failed: {e}"),
+                            StatusKind::Error,
+                        );
+                        return;
+                    }
+                    if matches!(self.current, Some(SidebarRef::Request { col: c, req: r }) if c == col && r == req)
+                    {
+                        self.current = None;
+                    }
+                    self.refresh_collections();
+                    self.set_status(format!("deleted: {req_name}"), StatusKind::Info);
+                }
+            },
+        }
+    }
+
+    fn handle_key(&mut self, event: &Event) {
+        let Event::Key(key) = event else { return };
+        if !key.is_press() {
+            return;
+        }
+
+        if self.prompt.is_some() {
+            self.handle_prompt_key(key.code);
+            return;
+        }
+
+        if let Some(target) = self.edit_target {
+            self.handle_edit_key(target, key.code);
+            return;
+        }
+
+        if self.history_open {
+            self.handle_history_key(key.code);
+            return;
+        }
+
+        if self.dd_pending {
+            self.dd_pending = false;
+            if matches!(key.code, KeyCode::Char('d')) {
+                match self.focused {
+                    Pane::Sidebar => self.start_delete(),
+                    Pane::Request => self.delete_kv_row_in_focus(),
+                    _ => {}
+                }
+                return;
+            }
+        }
+
+        match key.code {
+            KeyCode::Char(']') => self.cycle_focus(true),
+            KeyCode::Char('[') => self.cycle_focus(false),
+            KeyCode::Char('S') => self.save_current(),
+            KeyCode::Char('s') => self.send_request(),
+            KeyCode::Char('A') => self.start_new_collection(),
+            KeyCode::Char('v') => self.start_new_env(),
+            KeyCode::Char('E') => self.cycle_active_env(),
+            KeyCode::Char('I') => self.import_curl_from_clipboard(),
+            KeyCode::Char('\'') => self.open_history(),
+            _ => match self.focused {
+                Pane::Sidebar => self.handle_sidebar_key(key.code),
+                Pane::Url => self.handle_url_normal_key(key.code),
+                Pane::Request => self.handle_request_key(key.code),
+                Pane::Response => self.handle_response_key(key.code),
+            },
+        }
+    }
+
+    fn handle_sidebar_key(&mut self, code: KeyCode) {
+        let total = self.flat_rows().len();
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if total > 0 {
+                    self.sidebar_cursor = (self.sidebar_cursor + 1).min(total - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.sidebar_cursor = self.sidebar_cursor.saturating_sub(1);
+            }
+            KeyCode::Char('g') | KeyCode::Home => self.sidebar_cursor = 0,
+            KeyCode::Char('G') | KeyCode::End => {
+                if total > 0 {
+                    self.sidebar_cursor = total - 1;
+                }
+            }
+            KeyCode::Char('a') => self.start_new_request(),
+            KeyCode::Char('r') => self.start_rename(),
+            KeyCode::Char('d') => self.dd_pending = true,
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Char('o') => self.load_selected(),
+            _ => {}
+        }
+    }
+
+    fn handle_url_normal_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('h') | KeyCode::Left => self.url_field = UrlField::Method,
+            KeyCode::Char('l') | KeyCode::Right => self.url_field = UrlField::Url,
+            KeyCode::Char(' ') | KeyCode::Char('m') => {
+                self.method_idx = (self.method_idx + 1) % METHODS.len();
+                self.dirty = true;
+            }
+            KeyCode::Char('M') => {
+                self.method_idx = (self.method_idx + METHODS.len() - 1) % METHODS.len();
+                self.dirty = true;
+            }
+            KeyCode::Char('e') | KeyCode::Enter => {
+                if matches!(self.url_field, UrlField::Url) {
+                    self.start_edit(EditTarget::Url);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_request_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('H') => {
+                self.request_tab =
+                    (self.request_tab + REQUEST_TABS.len() - 1) % REQUEST_TABS.len();
+            }
+            KeyCode::Char('L') => {
+                self.request_tab = (self.request_tab + 1) % REQUEST_TABS.len();
+            }
+            _ => match REQUEST_TABS[self.request_tab] {
+                "Headers" => self.handle_kv_normal(KvWhich::Headers, code),
+                "Params" => self.handle_kv_normal(KvWhich::Params, code),
+                "Vars" => self.handle_vars_normal(code),
+                "Body" => self.handle_body_normal(code),
+                "Auth" => self.handle_auth_normal(code),
+                "Settings" => self.handle_settings_normal(code),
+                "Scripts" => self.handle_scripts_normal_key(code),
+                _ => {}
+            },
+        }
+    }
+
+    fn kv_rows_len(&self, which: KvWhich) -> usize {
+        match which {
+            KvWhich::Headers => self.headers.len(),
+            KvWhich::Params => self.params.len(),
+            KvWhich::Vars => self.active_env_len(),
+            KvWhich::Form => self.body_form.len(),
+            KvWhich::CollectionVars => self.active_collection_vars_len(),
+        }
+    }
+
+    fn kv_cursor(&self, which: KvWhich) -> usize {
+        match which {
+            KvWhich::Headers => self.headers_cursor,
+            KvWhich::Params => self.params_cursor,
+            KvWhich::Vars => self.vars_cursor,
+            KvWhich::Form => self.form_cursor,
+            KvWhich::CollectionVars => self.coll_vars_cursor,
+        }
+    }
+
+    fn set_kv_cursor(&mut self, which: KvWhich, c: usize) {
+        match which {
+            KvWhich::Headers => self.headers_cursor = c,
+            KvWhich::Params => self.params_cursor = c,
+            KvWhich::Vars => self.vars_cursor = c,
+            KvWhich::Form => self.form_cursor = c,
+            KvWhich::CollectionVars => self.coll_vars_cursor = c,
+        }
+    }
+
+    fn active_collection_idx(&self) -> Option<usize> {
+        match self.current {
+            Some(SidebarRef::Request { col, .. }) => Some(col),
+            Some(SidebarRef::Collection { col }) => Some(col),
+            None => match self.cursor_row() {
+                Some(SidebarRow::Collection { col }) => Some(col),
+                Some(SidebarRow::Request { col, .. }) => Some(col),
+                None => None,
+            },
+        }
+    }
+
+    fn active_collection_vars_len(&self) -> usize {
+        self.active_collection_idx()
+            .and_then(|i| self.collections.get(i))
+            .map(|c| c.vars.len())
+            .unwrap_or(0)
+    }
+
+    fn save_active_collection_vars(&mut self) {
+        let Some(idx) = self.active_collection_idx() else {
+            return;
+        };
+        if let Err(e) = self.save_collection(idx) {
+            self.set_status(format!("collection save failed: {e}"), StatusKind::Error);
+        }
+    }
+
+    fn handle_kv_normal(&mut self, which: KvWhich, code: KeyCode) {
+        let len = self.kv_rows_len(which);
+        let cur = self.kv_cursor(which);
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if len > 0 {
+                    self.set_kv_cursor(which, (cur + 1).min(len - 1));
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.set_kv_cursor(which, cur.saturating_sub(1));
+            }
+            KeyCode::Char('g') | KeyCode::Home => self.set_kv_cursor(which, 0),
+            KeyCode::Char('G') | KeyCode::End => {
+                if len > 0 {
+                    self.set_kv_cursor(which, len - 1);
+                }
+            }
+            KeyCode::Char(' ') => {
+                if len > 0 {
+                    self.toggle_kv_enabled(which, cur);
+                }
+            }
+            KeyCode::Char('a') => self.add_kv_row(which),
+            KeyCode::Char('d') => self.dd_pending = true,
+            KeyCode::Char('e') | KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                if len > 0 {
+                    self.start_edit(EditTarget::KvCell {
+                        which,
+                        row: cur,
+                        column: KvColumn::Key,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn add_kv_row(&mut self, which: KvWhich) {
+        match which {
+            KvWhich::Headers => {
+                self.headers.push(KvPair::new());
+                self.headers_cursor = self.headers.len() - 1;
+                self.start_edit(EditTarget::KvCell {
+                    which,
+                    row: self.headers_cursor,
+                    column: KvColumn::Key,
+                });
+                self.dirty = true;
+            }
+            KvWhich::Params => {
+                self.params.push(KvPair::new());
+                self.params_cursor = self.params.len() - 1;
+                self.start_edit(EditTarget::KvCell {
+                    which,
+                    row: self.params_cursor,
+                    column: KvColumn::Key,
+                });
+                self.dirty = true;
+            }
+            KvWhich::Vars => {
+                let Some(i) = self.active_env else {
+                    self.set_status(
+                        "no active env — press 'v' to create one".into(),
+                        StatusKind::Info,
+                    );
+                    return;
+                };
+                self.envs[i].vars.push(KvPair::new());
+                self.vars_cursor = self.envs[i].vars.len() - 1;
+                self.start_edit(EditTarget::KvCell {
+                    which,
+                    row: self.vars_cursor,
+                    column: KvColumn::Key,
+                });
+            }
+            KvWhich::Form => {
+                self.body_form.push(KvPair::new());
+                self.form_cursor = self.body_form.len() - 1;
+                self.start_edit(EditTarget::KvCell {
+                    which,
+                    row: self.form_cursor,
+                    column: KvColumn::Key,
+                });
+                self.dirty = true;
+            }
+            KvWhich::CollectionVars => {
+                let Some(idx) = self.active_collection_idx() else {
+                    self.set_status(
+                        "no collection · load a request first (or select one in the sidebar)".into(),
+                        StatusKind::Info,
+                    );
+                    return;
+                };
+                self.collections[idx].vars.push(KvPair::new());
+                self.coll_vars_cursor = self.collections[idx].vars.len() - 1;
+                self.start_edit(EditTarget::KvCell {
+                    which,
+                    row: self.coll_vars_cursor,
+                    column: KvColumn::Key,
+                });
+            }
+        }
+    }
+
+    fn delete_kv_row_in_focus(&mut self) {
+        if self.focused != Pane::Request {
+            return;
+        }
+        if REQUEST_TABS[self.request_tab] == "Body" && self.body_kind == BodyKind::Multipart {
+            if !self.body_multipart.is_empty() {
+                let cur = self.multipart_cursor.min(self.body_multipart.len() - 1);
+                self.body_multipart.remove(cur);
+                if self.multipart_cursor >= self.body_multipart.len() {
+                    self.multipart_cursor = self.body_multipart.len().saturating_sub(1);
+                }
+                self.dirty = true;
+            }
+            return;
+        }
+        let which = match REQUEST_TABS[self.request_tab] {
+            "Headers" => KvWhich::Headers,
+            "Params" => KvWhich::Params,
+            "Vars" => match self.vars_scope {
+                VarsScope::Env => KvWhich::Vars,
+                VarsScope::Collection => KvWhich::CollectionVars,
+            },
+            "Body" if self.body_kind == BodyKind::Form => KvWhich::Form,
+            _ => return,
+        };
+        let len = self.kv_rows_len(which);
+        if len == 0 {
+            return;
+        }
+        let cur = self.kv_cursor(which);
+        match which {
+            KvWhich::Headers => {
+                self.headers.remove(cur);
+                self.dirty = true;
+                if self.headers_cursor >= self.headers.len() {
+                    self.headers_cursor = self.headers.len().saturating_sub(1);
+                }
+            }
+            KvWhich::Params => {
+                self.params.remove(cur);
+                self.dirty = true;
+                if self.params_cursor >= self.params.len() {
+                    self.params_cursor = self.params.len().saturating_sub(1);
+                }
+            }
+            KvWhich::Vars => {
+                if let Some(i) = self.active_env {
+                    self.envs[i].vars.remove(cur);
+                    self.save_active_env();
+                }
+                self.clamp_vars_cursor();
+            }
+            KvWhich::Form => {
+                self.body_form.remove(cur);
+                self.dirty = true;
+                if self.form_cursor >= self.body_form.len() {
+                    self.form_cursor = self.body_form.len().saturating_sub(1);
+                }
+            }
+            KvWhich::CollectionVars => {
+                if let Some(idx) = self.active_collection_idx() {
+                    self.collections[idx].vars.remove(cur);
+                    self.save_active_collection_vars();
+                    if self.coll_vars_cursor >= self.collections[idx].vars.len() {
+                        self.coll_vars_cursor =
+                            self.collections[idx].vars.len().saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle_kv_enabled(&mut self, which: KvWhich, row: usize) {
+        match which {
+            KvWhich::Headers => {
+                if let Some(p) = self.headers.get_mut(row) {
+                    p.enabled = !p.enabled;
+                    self.dirty = true;
+                }
+            }
+            KvWhich::Params => {
+                if let Some(p) = self.params.get_mut(row) {
+                    p.enabled = !p.enabled;
+                    self.dirty = true;
+                }
+            }
+            KvWhich::Vars => {
+                if let Some(i) = self.active_env
+                    && let Some(p) = self.envs[i].vars.get_mut(row)
+                {
+                    p.enabled = !p.enabled;
+                    self.save_active_env();
+                }
+            }
+            KvWhich::Form => {
+                if let Some(p) = self.body_form.get_mut(row) {
+                    p.enabled = !p.enabled;
+                    self.dirty = true;
+                }
+            }
+            KvWhich::CollectionVars => {
+                if let Some(idx) = self.active_collection_idx()
+                    && let Some(p) = self.collections[idx].vars.get_mut(row)
+                {
+                    p.enabled = !p.enabled;
+                    self.save_active_collection_vars();
+                }
+            }
+        }
+    }
+
+    fn handle_vars_normal(&mut self, code: KeyCode) {
+        if matches!(code, KeyCode::Char('t') | KeyCode::Char('T')) {
+            self.vars_scope = match self.vars_scope {
+                VarsScope::Env => VarsScope::Collection,
+                VarsScope::Collection => VarsScope::Env,
+            };
+            return;
+        }
+        let which = match self.vars_scope {
+            VarsScope::Env => KvWhich::Vars,
+            VarsScope::Collection => KvWhich::CollectionVars,
+        };
+        self.handle_kv_normal(which, code);
+    }
+
+    fn handle_settings_normal(&mut self, code: KeyCode) {
+        let total = 3usize; // timeout, follow_redirects, max_redirects
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.settings_cursor = (self.settings_cursor + 1).min(total - 1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.settings_cursor = self.settings_cursor.saturating_sub(1);
+            }
+            KeyCode::Char(' ') => {
+                if self.settings_cursor == 1 {
+                    self.follow_redirects = !self.follow_redirects;
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Char('e') | KeyCode::Enter => {
+                let target = match self.settings_cursor {
+                    0 => EditTarget::SettingsTimeout,
+                    2 => EditTarget::SettingsMaxRedirects,
+                    _ => return,
+                };
+                self.start_edit(target);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_body_normal(&mut self, code: KeyCode) {
+        // `t` cycles body kind regardless of which kind we're in.
+        if matches!(code, KeyCode::Char('t')) {
+            self.body_kind = self.body_kind.next();
+            self.dirty = true;
+            return;
+        }
+        if matches!(code, KeyCode::Char('T')) {
+            self.body_kind = self.body_kind.prev();
+            self.dirty = true;
+            return;
+        }
+        match self.body_kind {
+            BodyKind::None => {}
+            BodyKind::Raw => match code {
+                KeyCode::Char('c') => {
+                    self.start_edit(EditTarget::BodyContentType);
+                }
+                KeyCode::Char('e') | KeyCode::Enter => {
+                    self.start_edit(EditTarget::Body);
+                }
+                _ => {}
+            },
+            BodyKind::Json => match code {
+                KeyCode::Char('e') | KeyCode::Enter => {
+                    self.start_edit(EditTarget::Body);
+                }
+                _ => {}
+            },
+            BodyKind::Form => self.handle_kv_normal(KvWhich::Form, code),
+            BodyKind::Multipart => self.handle_multipart_normal(code),
+        }
+    }
+
+    fn handle_auth_normal(&mut self, code: KeyCode) {
+        if matches!(code, KeyCode::Char('t')) {
+            self.auth.kind = self.auth.kind.next();
+            self.auth_cursor = 0;
+            self.dirty = true;
+            return;
+        }
+        if matches!(code, KeyCode::Char('T')) {
+            self.auth.kind = self.auth.kind.prev();
+            self.auth_cursor = 0;
+            self.dirty = true;
+            return;
+        }
+        if self.auth.kind == AuthKind::OAuth2 {
+            self.handle_oauth_normal(code);
+            return;
+        }
+        let n_fields = match self.auth.kind {
+            AuthKind::None => 0,
+            AuthKind::Bearer => 1,
+            AuthKind::Basic => 2,
+            AuthKind::ApiKey => 3,
+            AuthKind::OAuth2 => unreachable!(),
+        };
+        if n_fields == 0 {
+            return;
+        }
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.auth_cursor = (self.auth_cursor + 1).min(n_fields - 1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.auth_cursor = self.auth_cursor.saturating_sub(1);
+            }
+            KeyCode::Char(' ') => {
+                if self.auth.kind == AuthKind::ApiKey && self.auth_cursor == 2 {
+                    self.auth.api_key_in = self.auth.api_key_in.toggled();
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Char('e') | KeyCode::Enter => {
+                let target = match (self.auth.kind, self.auth_cursor) {
+                    (AuthKind::Bearer, 0) => EditTarget::AuthBearer,
+                    (AuthKind::Basic, 0) => EditTarget::AuthBasicUsername,
+                    (AuthKind::Basic, 1) => EditTarget::AuthBasicPassword,
+                    (AuthKind::ApiKey, 0) => EditTarget::AuthApiKeyName,
+                    (AuthKind::ApiKey, 1) => EditTarget::AuthApiKeyValue,
+                    _ => return,
+                };
+                self.start_edit(target);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_oauth_normal(&mut self, code: KeyCode) {
+        let fields = oauth_visible_fields(self.auth.oauth.grant);
+        let n = fields.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.auth_cursor.min(n - 1);
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.auth_cursor = (cur + 1).min(n - 1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.auth_cursor = cur.saturating_sub(1);
+            }
+            KeyCode::Char('g') => {
+                if matches!(fields[cur], OAuthField::Grant) {
+                    // top-of-list jump
+                    self.auth_cursor = 0;
+                } else {
+                    self.start_oauth_authorize();
+                }
+            }
+            KeyCode::Char('G') => self.auth_cursor = n - 1,
+            KeyCode::Char(' ') => match fields[cur] {
+                OAuthField::Grant => {
+                    self.auth.oauth.grant = self.auth.oauth.grant.next();
+                    self.auth_cursor = 0;
+                    self.dirty = true;
+                }
+                OAuthField::Pkce => {
+                    self.auth.oauth.pkce = !self.auth.oauth.pkce;
+                    self.dirty = true;
+                }
+                _ => {}
+            },
+            KeyCode::Char('f') => self.fetch_oauth_token(),
+            KeyCode::Char('o') => {
+                self.auth.oauth.access_token.clear();
+                self.auth.oauth.refresh_token.clear();
+                self.auth.oauth.expires_at = 0;
+                self.auth.oauth.last_state.clear();
+                self.auth.oauth.last_code_verifier.clear();
+                self.dirty = true;
+                self.set_status("oauth: cleared tokens".into(), StatusKind::Info);
+            }
+            KeyCode::Char('e') | KeyCode::Enter => {
+                let f = fields[cur];
+                if f.is_editable_text() {
+                    self.start_edit(EditTarget::OAuth(f));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn edit_oauth_field(&mut self, code: KeyCode) {
+        let Some(EditTarget::OAuth(field)) = self.edit_target else {
+            return;
+        };
+        let cursor = self.edit_cursor;
+        let Some(buf) = self.oauth_field_buf_mut(field) else {
+            self.edit_target = None;
+            return;
+        };
+        let cursor = cursor.min(buf.len());
+        let mut new_cursor = cursor;
+        let mut mutated = false;
+        match code {
+            KeyCode::Esc | KeyCode::Enter => {
+                self.edit_target = None;
+                return;
+            }
+            KeyCode::Left => new_cursor = prev_char_boundary(buf, cursor),
+            KeyCode::Right => new_cursor = next_char_boundary(buf, cursor),
+            KeyCode::Home => new_cursor = 0,
+            KeyCode::End => new_cursor = buf.len(),
+            KeyCode::Backspace => {
+                if cursor > 0 {
+                    let prev = prev_char_boundary(buf, cursor);
+                    buf.replace_range(prev..cursor, "");
+                    new_cursor = prev;
+                    mutated = true;
+                }
+            }
+            KeyCode::Delete => {
+                if cursor < buf.len() {
+                    let next = next_char_boundary(buf, cursor);
+                    buf.replace_range(cursor..next, "");
+                    mutated = true;
+                }
+            }
+            KeyCode::Char(c) => {
+                let mut tmp = [0u8; 4];
+                let s = c.encode_utf8(&mut tmp);
+                buf.insert_str(cursor, s);
+                new_cursor = cursor + s.len();
+                mutated = true;
+            }
+            _ => {}
+        }
+        self.edit_cursor = new_cursor;
+        if mutated {
+            self.dirty = true;
+        }
+    }
+
+    fn handle_scripts_normal_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => self.script_field = ScriptField::Post,
+            KeyCode::Char('k') | KeyCode::Up => self.script_field = ScriptField::Pre,
+            KeyCode::Char('e') | KeyCode::Enter => {
+                self.start_edit(match self.script_field {
+                    ScriptField::Pre => EditTarget::PreScript,
+                    ScriptField::Post => EditTarget::PostScript,
+                });
+            }
+            KeyCode::Char('t') => {
+                match self.script_field {
+                    ScriptField::Pre => self.pre_lang = self.pre_lang.next(),
+                    ScriptField::Post => self.post_lang = self.post_lang.next(),
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_response_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('H') | KeyCode::Char('h') | KeyCode::Left => {
+                self.response_tab =
+                    (self.response_tab + RESPONSE_TABS.len() - 1) % RESPONSE_TABS.len();
+            }
+            KeyCode::Char('L') | KeyCode::Char('l') | KeyCode::Right => {
+                self.response_tab = (self.response_tab + 1) % RESPONSE_TABS.len();
+            }
+            _ => {}
+        }
+    }
+
+    /// Begin editing `target`, parking the cursor at end-of-buffer.
+    fn start_edit(&mut self, target: EditTarget) {
+        self.edit_target = Some(target);
+        self.edit_cursor = self.edit_buf_len(target);
+    }
+
+    /// Text of the currently-edited field, or `None` when no field is
+    /// being edited (or when the target stores something other than a
+    /// `String` — e.g. the numeric settings cells). Mirrors
+    /// `edit_buf_len` but returns the slice instead of just the length.
+    /// Used by the `{{var}}` hover hint.
+    fn current_edit_buf(&self) -> Option<&str> {
+        let target = self.edit_target?;
+        Some(match target {
+            EditTarget::Url => self.url.as_str(),
+            EditTarget::Body => self.body.as_str(),
+            EditTarget::BodyContentType => self.body_content_type.as_str(),
+            EditTarget::PreScript => self.pre_script.as_str(),
+            EditTarget::PostScript => self.post_script.as_str(),
+            EditTarget::AuthBearer => self.auth.bearer_token.as_str(),
+            EditTarget::AuthBasicUsername => self.auth.basic_username.as_str(),
+            EditTarget::AuthBasicPassword => self.auth.basic_password.as_str(),
+            EditTarget::AuthApiKeyName => self.auth.api_key_name.as_str(),
+            EditTarget::AuthApiKeyValue => self.auth.api_key_value.as_str(),
+            EditTarget::OAuth(f) => self.oauth_field_buf(f)?.as_str(),
+            EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => return None,
+            EditTarget::KvCell { which, row, column } => {
+                self.kv_cell_buf(which, row, column)?.as_str()
+            }
+            EditTarget::MultipartCell { row, column } => {
+                self.multipart_cell_buf(row, column)?.as_str()
+            }
+        })
+    }
+
+    /// If the edit cursor is currently inside a `{{varname}}` token,
+    /// return `(name, lookup)` where `lookup` is `Some(value)` from the
+    /// merged collection+env vars or `None` for an unset reference.
+    /// The footer renders this as a hint so the user can see what
+    /// `{{varname}}` will resolve to *before* hitting Send.
+    fn current_var_hover(&self) -> Option<(String, Option<String>)> {
+        let buf = self.current_edit_buf()?;
+        let cursor = self.edit_cursor.min(buf.len());
+        let name = var_at_cursor(buf, cursor)?;
+        let value = self.merged_vars_map().get(&name).cloned();
+        Some((name, value))
+    }
+
+    fn edit_buf_len(&self, target: EditTarget) -> usize {
+        match target {
+            EditTarget::Url => self.url.len(),
+            EditTarget::Body => self.body.len(),
+            EditTarget::BodyContentType => self.body_content_type.len(),
+            EditTarget::PreScript => self.pre_script.len(),
+            EditTarget::PostScript => self.post_script.len(),
+            EditTarget::AuthBearer => self.auth.bearer_token.len(),
+            EditTarget::AuthBasicUsername => self.auth.basic_username.len(),
+            EditTarget::AuthBasicPassword => self.auth.basic_password.len(),
+            EditTarget::AuthApiKeyName => self.auth.api_key_name.len(),
+            EditTarget::AuthApiKeyValue => self.auth.api_key_value.len(),
+            EditTarget::OAuth(f) => self.oauth_field_buf(f).map(|s| s.len()).unwrap_or(0),
+            EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => 0,
+            EditTarget::KvCell { which, row, column } => self
+                .kv_cell_buf(which, row, column)
+                .map(|s| s.len())
+                .unwrap_or(0),
+            EditTarget::MultipartCell { row, column } => self
+                .multipart_cell_buf(row, column)
+                .map(|s| s.len())
+                .unwrap_or(0),
+        }
+    }
+
+    fn oauth_field_buf(&self, f: OAuthField) -> Option<&String> {
+        let o = &self.auth.oauth;
+        Some(match f {
+            OAuthField::TokenUrl => &o.token_url,
+            OAuthField::AuthUrl => &o.auth_url,
+            OAuthField::ClientId => &o.client_id,
+            OAuthField::ClientSecret => &o.client_secret,
+            OAuthField::Username => &o.username,
+            OAuthField::Password => &o.password,
+            OAuthField::RedirectUri => &o.redirect_uri,
+            OAuthField::Scope => &o.scope,
+            OAuthField::AuthCode => &o.auth_code,
+            OAuthField::AccessToken => &o.access_token,
+            OAuthField::RefreshToken => &o.refresh_token,
+            OAuthField::Grant | OAuthField::Pkce => return None,
+        })
+    }
+
+    fn oauth_field_buf_mut(&mut self, f: OAuthField) -> Option<&mut String> {
+        let o = &mut self.auth.oauth;
+        Some(match f {
+            OAuthField::TokenUrl => &mut o.token_url,
+            OAuthField::AuthUrl => &mut o.auth_url,
+            OAuthField::ClientId => &mut o.client_id,
+            OAuthField::ClientSecret => &mut o.client_secret,
+            OAuthField::Username => &mut o.username,
+            OAuthField::Password => &mut o.password,
+            OAuthField::RedirectUri => &mut o.redirect_uri,
+            OAuthField::Scope => &mut o.scope,
+            OAuthField::AuthCode => &mut o.auth_code,
+            OAuthField::AccessToken => &mut o.access_token,
+            OAuthField::RefreshToken => &mut o.refresh_token,
+            OAuthField::Grant | OAuthField::Pkce => return None,
+        })
+    }
+
+    fn multipart_cell_buf(&self, row: usize, column: MultipartColumn) -> Option<&String> {
+        let r = self.body_multipart.get(row)?;
+        Some(match column {
+            MultipartColumn::Name => &r.name,
+            MultipartColumn::Value => &r.value,
+            MultipartColumn::ContentType => &r.content_type,
+        })
+    }
+
+    fn kv_cell_buf(&self, which: KvWhich, row: usize, column: KvColumn) -> Option<&String> {
+        let pair = match which {
+            KvWhich::Headers => self.headers.get(row),
+            KvWhich::Params => self.params.get(row),
+            KvWhich::Vars => self
+                .active_env
+                .and_then(|i| self.envs.get(i))
+                .and_then(|e| e.vars.get(row)),
+            KvWhich::Form => self.body_form.get(row),
+            KvWhich::CollectionVars => self
+                .active_collection_idx()
+                .and_then(|i| self.collections.get(i))
+                .and_then(|c| c.vars.get(row)),
+        }?;
+        Some(match column {
+            KvColumn::Key => &pair.key,
+            KvColumn::Value => &pair.value,
+        })
+    }
+
+    fn handle_edit_key(&mut self, target: EditTarget, code: KeyCode) {
+        match target {
+            EditTarget::Url => self.edit_simple_string(code, false, true),
+            EditTarget::Body => self.edit_simple_string(code, true, false),
+            EditTarget::BodyContentType => self.edit_simple_string(code, false, false),
+            EditTarget::PreScript | EditTarget::PostScript => {
+                self.edit_simple_string(code, true, false)
+            }
+            EditTarget::KvCell { which, row, column } => {
+                self.edit_kv_cell(which, row, column, code);
+            }
+            EditTarget::MultipartCell { row, column } => {
+                self.edit_multipart_cell(row, column, code);
+            }
+            EditTarget::AuthBearer
+            | EditTarget::AuthBasicUsername
+            | EditTarget::AuthBasicPassword
+            | EditTarget::AuthApiKeyName
+            | EditTarget::AuthApiKeyValue => {
+                self.edit_simple_string(code, false, false)
+            }
+            EditTarget::OAuth(_) => self.edit_oauth_field(code),
+            EditTarget::SettingsTimeout => self.edit_settings_number(code, true),
+            EditTarget::SettingsMaxRedirects => self.edit_settings_number(code, false),
+        }
+    }
+
+    fn edit_settings_number(&mut self, code: KeyCode, is_timeout: bool) {
+        match code {
+            KeyCode::Esc | KeyCode::Enter => {
+                self.edit_target = None;
+            }
+            KeyCode::Backspace => {
+                if is_timeout {
+                    self.timeout_ms /= 10;
+                } else {
+                    self.max_redirects /= 10;
+                }
+                self.dirty = true;
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                let d = c.to_digit(10).unwrap() as u64;
+                if is_timeout {
+                    self.timeout_ms = self.timeout_ms.saturating_mul(10).saturating_add(d);
+                } else {
+                    self.max_redirects =
+                        (self.max_redirects as u64).saturating_mul(10).saturating_add(d) as u32;
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn edit_simple_string(&mut self, code: KeyCode, allow_newline: bool, _dirty_track: bool) {
+        let target = self.edit_target.unwrap();
+        let buf: &mut String = match target {
+            EditTarget::Url => &mut self.url,
+            EditTarget::Body => &mut self.body,
+            EditTarget::BodyContentType => &mut self.body_content_type,
+            EditTarget::PreScript => &mut self.pre_script,
+            EditTarget::PostScript => &mut self.post_script,
+            EditTarget::AuthBearer => &mut self.auth.bearer_token,
+            EditTarget::AuthBasicUsername => &mut self.auth.basic_username,
+            EditTarget::AuthBasicPassword => &mut self.auth.basic_password,
+            EditTarget::AuthApiKeyName => &mut self.auth.api_key_name,
+            EditTarget::AuthApiKeyValue => &mut self.auth.api_key_value,
+            _ => return,
+        };
+        let cursor = self.edit_cursor.min(buf.len());
+        match code {
+            KeyCode::Esc => {
+                self.edit_target = None;
+                return;
+            }
+            KeyCode::Enter => {
+                if allow_newline {
+                    buf.insert(cursor, '\n');
+                    self.edit_cursor = cursor + 1;
+                    self.dirty = true;
+                } else {
+                    self.edit_target = None;
+                }
+                return;
+            }
+            KeyCode::Left => {
+                self.edit_cursor = prev_char_boundary(buf, cursor);
+            }
+            KeyCode::Right => {
+                self.edit_cursor = next_char_boundary(buf, cursor);
+            }
+            KeyCode::Home => {
+                self.edit_cursor = 0;
+            }
+            KeyCode::End => {
+                self.edit_cursor = buf.len();
+            }
+            KeyCode::Backspace => {
+                if cursor > 0 {
+                    let prev = prev_char_boundary(buf, cursor);
+                    buf.replace_range(prev..cursor, "");
+                    self.edit_cursor = prev;
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Delete => {
+                if cursor < buf.len() {
+                    let next = next_char_boundary(buf, cursor);
+                    buf.replace_range(cursor..next, "");
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Char(c) => {
+                let mut tmp = [0u8; 4];
+                let s = c.encode_utf8(&mut tmp);
+                buf.insert_str(cursor, s);
+                self.edit_cursor = cursor + s.len();
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn edit_kv_cell(&mut self, which: KvWhich, row: usize, column: KvColumn, code: KeyCode) {
+        match code {
+            KeyCode::Esc => {
+                self.edit_target = None;
+                match which {
+                    KvWhich::Vars => self.save_active_env(),
+                    KvWhich::CollectionVars => self.save_active_collection_vars(),
+                    _ => {}
+                }
+                return;
+            }
+            KeyCode::Enter => {
+                self.edit_target = None;
+                match which {
+                    KvWhich::Vars => self.save_active_env(),
+                    KvWhich::CollectionVars => self.save_active_collection_vars(),
+                    _ => {}
+                }
+                return;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                let next_col = match column {
+                    KvColumn::Key => KvColumn::Value,
+                    KvColumn::Value => KvColumn::Key,
+                };
+                self.start_edit(EditTarget::KvCell {
+                    which,
+                    row,
+                    column: next_col,
+                });
+                return;
+            }
+            _ => {}
+        }
+        let dirty_track = !matches!(which, KvWhich::Vars | KvWhich::CollectionVars);
+        let cursor = self.edit_cursor;
+        let buf: Option<&mut String> = match which {
+            KvWhich::Headers => self.headers.get_mut(row).map(|p| match column {
+                KvColumn::Key => &mut p.key,
+                KvColumn::Value => &mut p.value,
+            }),
+            KvWhich::Params => self.params.get_mut(row).map(|p| match column {
+                KvColumn::Key => &mut p.key,
+                KvColumn::Value => &mut p.value,
+            }),
+            KvWhich::Vars => self.active_env.and_then(|i| {
+                self.envs.get_mut(i).and_then(|e| {
+                    e.vars.get_mut(row).map(|p| match column {
+                        KvColumn::Key => &mut p.key,
+                        KvColumn::Value => &mut p.value,
+                    })
+                })
+            }),
+            KvWhich::Form => self.body_form.get_mut(row).map(|p| match column {
+                KvColumn::Key => &mut p.key,
+                KvColumn::Value => &mut p.value,
+            }),
+            KvWhich::CollectionVars => {
+                let idx = self.active_collection_idx();
+                idx.and_then(|i| self.collections.get_mut(i)).and_then(|c| {
+                    c.vars.get_mut(row).map(|p| match column {
+                        KvColumn::Key => &mut p.key,
+                        KvColumn::Value => &mut p.value,
+                    })
+                })
+            }
+        };
+        let Some(buf) = buf else {
+            self.edit_target = None;
+            return;
+        };
+        let cursor = cursor.min(buf.len());
+        let mut new_cursor = cursor;
+        let mut mutated = false;
+        match code {
+            KeyCode::Left => {
+                new_cursor = prev_char_boundary(buf, cursor);
+            }
+            KeyCode::Right => {
+                new_cursor = next_char_boundary(buf, cursor);
+            }
+            KeyCode::Home => {
+                new_cursor = 0;
+            }
+            KeyCode::End => {
+                new_cursor = buf.len();
+            }
+            KeyCode::Backspace => {
+                if cursor > 0 {
+                    let prev = prev_char_boundary(buf, cursor);
+                    buf.replace_range(prev..cursor, "");
+                    new_cursor = prev;
+                    mutated = true;
+                }
+            }
+            KeyCode::Delete => {
+                if cursor < buf.len() {
+                    let next = next_char_boundary(buf, cursor);
+                    buf.replace_range(cursor..next, "");
+                    mutated = true;
+                }
+            }
+            KeyCode::Char(c) => {
+                let mut tmp = [0u8; 4];
+                let s = c.encode_utf8(&mut tmp);
+                buf.insert_str(cursor, s);
+                new_cursor = cursor + s.len();
+                mutated = true;
+            }
+            _ => {}
+        }
+        self.edit_cursor = new_cursor;
+        if mutated && dirty_track {
+            self.dirty = true;
+        }
+    }
+
+    fn handle_multipart_normal(&mut self, code: KeyCode) {
+        let len = self.body_multipart.len();
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if len > 0 {
+                    self.multipart_cursor = (self.multipart_cursor + 1).min(len - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.multipart_cursor = self.multipart_cursor.saturating_sub(1);
+            }
+            KeyCode::Char('g') | KeyCode::Home => self.multipart_cursor = 0,
+            KeyCode::Char('G') | KeyCode::End => {
+                if len > 0 {
+                    self.multipart_cursor = len - 1;
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(r) = self.body_multipart.get_mut(self.multipart_cursor) {
+                    r.enabled = !r.enabled;
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Char('a') => {
+                self.body_multipart.push(MultipartRow::new());
+                self.multipart_cursor = self.body_multipart.len() - 1;
+                self.start_edit(EditTarget::MultipartCell {
+                    row: self.multipart_cursor,
+                    column: MultipartColumn::Name,
+                });
+                self.dirty = true;
+            }
+            KeyCode::Char('d') => self.dd_pending = true,
+            KeyCode::Char('f') => {
+                if let Some(r) = self.body_multipart.get_mut(self.multipart_cursor) {
+                    r.is_file = !r.is_file;
+                    self.dirty = true;
+                }
+            }
+            KeyCode::Char('c') => {
+                if !self.body_multipart.is_empty() {
+                    self.start_edit(EditTarget::MultipartCell {
+                        row: self.multipart_cursor,
+                        column: MultipartColumn::ContentType,
+                    });
+                }
+            }
+            KeyCode::Char('e') | KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                if !self.body_multipart.is_empty() {
+                    self.start_edit(EditTarget::MultipartCell {
+                        row: self.multipart_cursor,
+                        column: MultipartColumn::Name,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn edit_multipart_cell(&mut self, row: usize, column: MultipartColumn, code: KeyCode) {
+        match code {
+            KeyCode::Esc | KeyCode::Enter => {
+                self.edit_target = None;
+                return;
+            }
+            KeyCode::Tab => {
+                let next = match column {
+                    MultipartColumn::Name => MultipartColumn::Value,
+                    MultipartColumn::Value => MultipartColumn::ContentType,
+                    MultipartColumn::ContentType => MultipartColumn::Name,
+                };
+                self.start_edit(EditTarget::MultipartCell { row, column: next });
+                return;
+            }
+            KeyCode::BackTab => {
+                let prev = match column {
+                    MultipartColumn::Name => MultipartColumn::ContentType,
+                    MultipartColumn::Value => MultipartColumn::Name,
+                    MultipartColumn::ContentType => MultipartColumn::Value,
+                };
+                self.start_edit(EditTarget::MultipartCell { row, column: prev });
+                return;
+            }
+            _ => {}
+        }
+        let cursor = self.edit_cursor;
+        let Some(r) = self.body_multipart.get_mut(row) else {
+            self.edit_target = None;
+            return;
+        };
+        let buf: &mut String = match column {
+            MultipartColumn::Name => &mut r.name,
+            MultipartColumn::Value => &mut r.value,
+            MultipartColumn::ContentType => &mut r.content_type,
+        };
+        let cursor = cursor.min(buf.len());
+        let mut new_cursor = cursor;
+        let mut mutated = false;
+        match code {
+            KeyCode::Left => new_cursor = prev_char_boundary(buf, cursor),
+            KeyCode::Right => new_cursor = next_char_boundary(buf, cursor),
+            KeyCode::Home => new_cursor = 0,
+            KeyCode::End => new_cursor = buf.len(),
+            KeyCode::Backspace => {
+                if cursor > 0 {
+                    let prev = prev_char_boundary(buf, cursor);
+                    buf.replace_range(prev..cursor, "");
+                    new_cursor = prev;
+                    mutated = true;
+                }
+            }
+            KeyCode::Delete => {
+                if cursor < buf.len() {
+                    let next = next_char_boundary(buf, cursor);
+                    buf.replace_range(cursor..next, "");
+                    mutated = true;
+                }
+            }
+            KeyCode::Char(c) => {
+                let mut tmp = [0u8; 4];
+                let s = c.encode_utf8(&mut tmp);
+                buf.insert_str(cursor, s);
+                new_cursor = cursor + s.len();
+                mutated = true;
+            }
+            _ => {}
+        }
+        self.edit_cursor = new_cursor;
+        if mutated {
+            self.dirty = true;
+        }
+    }
+
+    fn handle_prompt_key(&mut self, code: KeyCode) {
+        let Some(prompt) = self.prompt.as_mut() else {
+            return;
+        };
+        match prompt {
+            Prompt::NewRequest(s) | Prompt::NewCollection(s) | Prompt::NewEnv(s) => match code {
+                KeyCode::Char(c) => s.push(c),
+                KeyCode::Backspace => {
+                    s.pop();
+                }
+                KeyCode::Esc => self.prompt = None,
+                KeyCode::Enter => self.submit_prompt(),
+                _ => {}
+            },
+            Prompt::Rename { input, .. } => match code {
+                KeyCode::Char(c) => input.push(c),
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Esc => self.prompt = None,
+                KeyCode::Enter => self.submit_prompt(),
+                _ => {}
+            },
+            Prompt::DeleteConfirm(_) => match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.submit_prompt(),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.prompt = None,
+                _ => {}
+            },
+        }
+    }
+
+    fn active_env_vars_map(&self) -> BTreeMap<String, String> {
+        let Some(i) = self.active_env else {
+            return BTreeMap::new();
+        };
+        let Some(e) = self.envs.get(i) else {
+            return BTreeMap::new();
+        };
+        e.vars
+            .iter()
+            .filter(|p| p.enabled && !p.key.is_empty())
+            .map(|p| (p.key.clone(), p.value.clone()))
+            .collect()
+    }
+
+    /// Cookies from the active env that match the given URL host.
+    /// Domain match is exact-or-suffix; path is ignored for v1.
+    fn cookies_for_url(&self, url: &str) -> Vec<(String, String)> {
+        let host = match host_of(url) {
+            Some(h) => h,
+            None => return Vec::new(),
+        };
+        let now = now_secs();
+        let Some(idx) = self.active_env else {
+            return Vec::new();
+        };
+        let Some(env) = self.envs.get(idx) else {
+            return Vec::new();
+        };
+        env.cookies
+            .iter()
+            .filter(|c| matches_host(&c.domain, &host) && !c.is_expired(now))
+            .map(|c| (c.name.clone(), c.value.clone()))
+            .collect()
+    }
+
+    /// Parse `Set-Cookie` headers from the response into the active
+    /// env's cookie jar. Existing cookies with the same `(name,
+    /// domain)` are replaced; expired cookies are dropped.
+    fn apply_set_cookies(&mut self, request_url: &str, headers: &[(String, String)]) {
+        let Some(idx) = self.active_env else { return };
+        let host = host_of(request_url).unwrap_or_default();
+        let now = now_secs();
+        let Some(env) = self.envs.get_mut(idx) else { return };
+        let mut touched = false;
+        for (k, v) in headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        {
+            let _ = k;
+            if let Some(parsed) = parse_set_cookie(v, &host) {
+                if parsed.is_expired(now) {
+                    env.cookies.retain(|c| {
+                        !(c.name == parsed.name && c.domain == parsed.domain)
+                    });
+                } else {
+                    env.cookies.retain(|c| {
+                        !(c.name == parsed.name && c.domain == parsed.domain)
+                    });
+                    env.cookies.push(parsed);
+                }
+                touched = true;
+            }
+        }
+        if touched {
+            // Drop already-expired stragglers while we're here.
+            env.cookies.retain(|c| !c.is_expired(now));
+            let _ = self.save_env(idx);
+        }
+    }
+
+    fn append_history(
+        &self,
+        method: &str,
+        url: &str,
+        status: u16,
+        elapsed_ms: u128,
+        size_bytes: usize,
+    ) {
+        let request_name = self.current.and_then(|r| match r {
+            SidebarRef::Request { col, req } => Some(format!(
+                "{}/{}",
+                self.collections.get(col)?.name,
+                self.collections[col].requests.get(req)?.name,
+            )),
+            _ => None,
+        });
+        let env_name = self
+            .active_env
+            .and_then(|i| self.envs.get(i))
+            .map(|e| e.name.clone());
+        let entry = HistoryEntry {
+            ts: now_micros(),
+            method: method.to_string(),
+            url: url.to_string(),
+            status,
+            elapsed_ms,
+            size_bytes,
+            request_name,
+            env_name,
+        };
+        let Ok(bytes) = serde_json::to_vec(&entry) else { return };
+        let key = entry.ts.to_be_bytes();
+        let _ = self.history_tree.insert(key, bytes);
+        // Trim oldest entries past the cap.
+        let len = self.history_tree.len();
+        if len > HISTORY_LIMIT {
+            let drop_count = len - HISTORY_LIMIT;
+            let stale: Vec<sled::IVec> = self
+                .history_tree
+                .iter()
+                .keys()
+                .take(drop_count)
+                .filter_map(|r| r.ok())
+                .collect();
+            for k in stale {
+                let _ = self.history_tree.remove(k);
+            }
+        }
+        let _ = self.history_tree.flush();
+    }
+
+    fn load_history(&self) -> Vec<HistoryEntry> {
+        let mut out: Vec<HistoryEntry> = Vec::new();
+        for r in self.history_tree.iter() {
+            let Ok((_, v)) = r else { continue };
+            if let Ok(entry) = serde_json::from_slice::<HistoryEntry>(&v) {
+                out.push(entry);
+            }
+        }
+        out.sort_by(|a, b| b.ts.cmp(&a.ts));
+        out
+    }
+
+    fn open_history(&mut self) {
+        self.history_cache = self.load_history();
+        self.history_cursor = 0;
+        self.history_open = true;
+    }
+
+    fn close_history(&mut self) {
+        self.history_open = false;
+        self.history_cache.clear();
+    }
+
+    fn handle_history_key(&mut self, code: KeyCode) {
+        let len = self.history_cache.len();
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('\'') => self.close_history(),
+            KeyCode::Char('j') | KeyCode::Down => {
+                if len > 0 {
+                    self.history_cursor = (self.history_cursor + 1).min(len - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.history_cursor = self.history_cursor.saturating_sub(1);
+            }
+            KeyCode::Char('g') | KeyCode::Home => self.history_cursor = 0,
+            KeyCode::Char('G') | KeyCode::End => {
+                if len > 0 {
+                    self.history_cursor = len - 1;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('l') => self.load_history_entry(),
+            KeyCode::Char('d') => {
+                if let Some(entry) = self.history_cache.get(self.history_cursor) {
+                    let key = entry.ts.to_be_bytes();
+                    let _ = self.history_tree.remove(key);
+                    let _ = self.history_tree.flush();
+                    self.history_cache.remove(self.history_cursor);
+                    if self.history_cursor >= self.history_cache.len()
+                        && !self.history_cache.is_empty()
+                    {
+                        self.history_cursor = self.history_cache.len() - 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn load_history_entry(&mut self) {
+        let Some(entry) = self.history_cache.get(self.history_cursor).cloned() else {
+            return;
+        };
+        if let Some(idx) = METHODS.iter().position(|m| *m == entry.method) {
+            self.method_idx = idx;
+        }
+        self.url = entry.url.clone();
+        self.dirty = true;
+        self.set_status(
+            format!("loaded {} {} from history", entry.method, entry.url),
+            StatusKind::Info,
+        );
+        self.close_history();
+    }
+
+    /// Build the variable map used at send time. Collection vars are
+    /// the base; env vars override on conflicts.
+    fn merged_vars_map(&self) -> BTreeMap<String, String> {
+        let mut out: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(idx) = self.active_collection_idx() {
+            if let Some(c) = self.collections.get(idx) {
+                for p in &c.vars {
+                    if p.enabled && !p.key.is_empty() {
+                        out.insert(p.key.clone(), p.value.clone());
+                    }
+                }
+            }
+        }
+        for (k, v) in self.active_env_vars_map() {
+            out.insert(k, v);
+        }
+        out
+    }
+
+    fn send_request(&mut self) {
+        if matches!(self.response, ResponseState::Pending { .. }) {
+            self.set_status("send already in flight".into(), StatusKind::Info);
+            return;
+        }
+        let url_raw = self.url.trim().to_string();
+        if url_raw.is_empty() {
+            self.set_status("url is empty".into(), StatusKind::Error);
+            return;
+        }
+
+        let env_vars = self.merged_vars_map();
+        let env_name = self
+            .active_env
+            .and_then(|i| self.envs.get(i))
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        let cookies_to_send = self.cookies_for_url(&apply_vars(&url_raw, &env_vars));
+        let headers = self.headers.clone();
+        let params = self.params.clone();
+        let body = self.body.clone();
+        let body_kind = self.body_kind;
+        let body_content_type = self.body_content_type.clone();
+        let body_form = self.body_form.clone();
+        let body_multipart = self.body_multipart.clone();
+        let auth = self.auth.clone();
+        let method = METHODS[self.method_idx].to_string();
+        let pre_script = if self.pre_script.trim().is_empty() {
+            None
+        } else {
+            Some(ScriptSpec {
+                lang: self.pre_lang,
+                code: self.pre_script.clone(),
+            })
+        };
+        let post_script = if self.post_script.trim().is_empty() {
+            None
+        } else {
+            Some(ScriptSpec {
+                lang: self.post_lang,
+                code: self.post_script.clone(),
+            })
+        };
+
+        let (tx, rx) = mpsc::channel::<SendMsg>();
+        self.send_rx = Some(rx);
+        self.response = ResponseState::Pending {
+            method: method.clone(),
+            url: url_raw.clone(),
+        };
+        self.script_logs = ScriptLogs::default();
+        self.set_status(format!("sending: {method} {url_raw}"), StatusKind::Info);
+
+        let timeout_ms = self.timeout_ms;
+        let follow_redirects = self.follow_redirects;
+        let max_redirects = self.max_redirects;
+        self.rt.spawn(async move {
+            run_send_pipeline(
+                tx, method, url_raw, headers, params, body, body_kind, body_content_type,
+                body_form, body_multipart, auth, cookies_to_send, timeout_ms, follow_redirects,
+                max_redirects, env_name, env_vars, pre_script,
+                post_script,
+            )
+            .await;
+        });
+    }
+
+    fn drain_send(&mut self) {
+        let Some(rx) = self.send_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(msg) => match msg {
+                SendMsg::Done {
+                    response,
+                    pre_log,
+                    post_log,
+                    env_updates,
+                } => {
+                    self.set_status(
+                        format!(
+                            "{} {} · {} ms",
+                            response.status, response.status_text, response.elapsed_ms
+                        ),
+                        StatusKind::Info,
+                    );
+                    self.apply_set_cookies(&response.url, &response.headers);
+                    self.append_history(
+                        &response.method,
+                        &response.url,
+                        response.status,
+                        response.elapsed_ms,
+                        response.size_bytes,
+                    );
+                    self.response = ResponseState::Done(response);
+                    self.script_logs = ScriptLogs {
+                        pre: pre_log,
+                        post: post_log,
+                    };
+                    self.apply_env_updates(env_updates);
+                    self.send_rx = None;
+                }
+                SendMsg::Error {
+                    message,
+                    pre_log,
+                    post_log,
+                    env_updates,
+                } => {
+                    self.set_status(format!("send failed: {message}"), StatusKind::Error);
+                    self.response = ResponseState::Error(message);
+                    self.script_logs = ScriptLogs {
+                        pre: pre_log,
+                        post: post_log,
+                    };
+                    self.apply_env_updates(env_updates);
+                    self.send_rx = None;
+                }
+            },
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.send_rx = None;
+            }
+        }
+    }
+
+    fn drain_oauth(&mut self) {
+        let Some(rx) = self.oauth_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(OAuthMsg::Done {
+                access_token,
+                refresh_token,
+                expires_in,
+            }) => {
+                self.auth.oauth.access_token = access_token;
+                if !refresh_token.is_empty() {
+                    self.auth.oauth.refresh_token = refresh_token;
+                }
+                self.auth.oauth.expires_at = if expires_in > 0 {
+                    now_secs() + expires_in
+                } else {
+                    0
+                };
+                self.dirty = true;
+                self.set_status("oauth: token received".into(), StatusKind::Info);
+                self.oauth_rx = None;
+            }
+            Ok(OAuthMsg::Error(e)) => {
+                self.set_status(format!("oauth failed: {e}"), StatusKind::Error);
+                self.oauth_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.oauth_rx = None;
+            }
+        }
+    }
+
+    fn start_oauth_authorize(&mut self) {
+        if !matches!(self.auth.oauth.grant, OAuthGrant::AuthorizationCode) {
+            self.set_status(
+                "oauth: 'g' is for Authorization code · press `f` to fetch tokens".into(),
+                StatusKind::Info,
+            );
+            return;
+        }
+        let env_vars = self.merged_vars_map();
+        let auth_url = apply_vars(&self.auth.oauth.auth_url, &env_vars);
+        let client_id = apply_vars(&self.auth.oauth.client_id, &env_vars);
+        let redirect_uri = apply_vars(&self.auth.oauth.redirect_uri, &env_vars);
+        let scope = apply_vars(&self.auth.oauth.scope, &env_vars);
+        if auth_url.is_empty() || client_id.is_empty() || redirect_uri.is_empty() {
+            self.set_status(
+                "oauth: Auth URL, Client ID and Redirect URI are required".into(),
+                StatusKind::Error,
+            );
+            return;
+        }
+        let state = random_b64url(16);
+        let mut params: Vec<(String, String)> = vec![
+            ("response_type".into(), "code".into()),
+            ("client_id".into(), client_id),
+            ("redirect_uri".into(), redirect_uri),
+            ("state".into(), state.clone()),
+        ];
+        if !scope.is_empty() {
+            params.push(("scope".into(), scope));
+        }
+        let verifier = if self.auth.oauth.pkce {
+            let v = random_b64url(48);
+            let challenge = pkce_challenge(&v);
+            params.push(("code_challenge".into(), challenge));
+            params.push(("code_challenge_method".into(), "S256".into()));
+            v
+        } else {
+            String::new()
+        };
+        let qs = serde_urlencoded::to_string(&params).unwrap_or_default();
+        let sep = if auth_url.contains('?') { "&" } else { "?" };
+        let full = format!("{}{}{}", auth_url, sep, qs);
+        self.auth.oauth.last_state = state;
+        self.auth.oauth.last_code_verifier = verifier;
+        self.dirty = true;
+        let copied = match arboard::Clipboard::new() {
+            Ok(mut cb) => cb.set_text(&full).is_ok(),
+            Err(_) => false,
+        };
+        let msg = if copied {
+            format!("oauth: auth URL copied to clipboard · {}", full)
+        } else {
+            format!("oauth: open in browser → {}", full)
+        };
+        self.set_status(msg, StatusKind::Info);
+    }
+
+    fn fetch_oauth_token(&mut self) {
+        if self.oauth_rx.is_some() {
+            self.set_status("oauth: fetch already in flight".into(), StatusKind::Info);
+            return;
+        }
+        let env_vars = self.merged_vars_map();
+        let token_url = apply_vars(&self.auth.oauth.token_url, &env_vars);
+        if token_url.is_empty() {
+            self.set_status("oauth: Token URL is required".into(), StatusKind::Error);
+            return;
+        }
+        let client_id = apply_vars(&self.auth.oauth.client_id, &env_vars);
+        let client_secret = apply_vars(&self.auth.oauth.client_secret, &env_vars);
+        let scope = apply_vars(&self.auth.oauth.scope, &env_vars);
+
+        let mut form: Vec<(String, String)> = Vec::new();
+        match self.auth.oauth.grant {
+            OAuthGrant::ClientCredentials => {
+                form.push(("grant_type".into(), "client_credentials".into()));
+                if !scope.is_empty() {
+                    form.push(("scope".into(), scope));
+                }
+            }
+            OAuthGrant::Password => {
+                let username = apply_vars(&self.auth.oauth.username, &env_vars);
+                let password = apply_vars(&self.auth.oauth.password, &env_vars);
+                if username.is_empty() {
+                    self.set_status(
+                        "oauth: Username required for password grant".into(),
+                        StatusKind::Error,
+                    );
+                    return;
+                }
+                form.push(("grant_type".into(), "password".into()));
+                form.push(("username".into(), username));
+                form.push(("password".into(), password));
+                if !scope.is_empty() {
+                    form.push(("scope".into(), scope));
+                }
+            }
+            OAuthGrant::AuthorizationCode => {
+                let raw_code = apply_vars(&self.auth.oauth.auth_code, &env_vars);
+                let redirect_uri = apply_vars(&self.auth.oauth.redirect_uri, &env_vars);
+                let code = extract_oauth_code(&raw_code).unwrap_or(raw_code);
+                if code.is_empty() {
+                    self.set_status(
+                        "oauth: Auth code required (paste from browser redirect)".into(),
+                        StatusKind::Error,
+                    );
+                    return;
+                }
+                form.push(("grant_type".into(), "authorization_code".into()));
+                form.push(("code".into(), code));
+                if !redirect_uri.is_empty() {
+                    form.push(("redirect_uri".into(), redirect_uri));
+                }
+                if self.auth.oauth.pkce && !self.auth.oauth.last_code_verifier.is_empty() {
+                    form.push((
+                        "code_verifier".into(),
+                        self.auth.oauth.last_code_verifier.clone(),
+                    ));
+                }
+            }
+        }
+        if !client_id.is_empty() {
+            form.push(("client_id".into(), client_id.clone()));
+        }
+        if !client_secret.is_empty() {
+            form.push(("client_secret".into(), client_secret.clone()));
+        }
+
+        let (tx, rx) = mpsc::channel::<OAuthMsg>();
+        self.oauth_rx = Some(rx);
+        self.set_status(format!("oauth: fetching from {}", token_url), StatusKind::Info);
+
+        self.rt.spawn(async move {
+            let res = perform_oauth_token_fetch(token_url, form, client_id, client_secret).await;
+            let _ = tx.send(res);
+        });
+    }
+
+    fn apply_env_updates(&mut self, updates: Vec<(String, String)>) {
+        if updates.is_empty() {
+            return;
+        }
+        let Some(i) = self.active_env else { return };
+        let Some(env) = self.envs.get_mut(i) else { return };
+        for (k, v) in updates {
+            if let Some(p) = env.vars.iter_mut().find(|p| p.key == k) {
+                p.value = v;
+            } else {
+                env.vars.push(KvPair {
+                    key: k,
+                    value: v,
+                    enabled: true,
+                });
+            }
+        }
+        self.save_active_env();
+    }
+
+    fn render_footer(&self, frame: &mut Frame, area: Rect) {
+        if let Some(prompt) = &self.prompt {
+            let line = match prompt {
+                Prompt::NewRequest(input) => prompt_line(
+                    " new request ",
+                    Color::LightCyan,
+                    None,
+                    input,
+                    "  (Enter save · Esc cancel)",
+                ),
+                Prompt::NewCollection(input) => prompt_line(
+                    " new collection ",
+                    Color::LightCyan,
+                    None,
+                    input,
+                    "  (Enter save · Esc cancel)",
+                ),
+                Prompt::NewEnv(input) => prompt_line(
+                    " new env ",
+                    Color::LightCyan,
+                    None,
+                    input,
+                    "  (Enter save · Esc cancel)",
+                ),
+                Prompt::Rename { input, target } => prompt_line(
+                    " rename ",
+                    Color::LightYellow,
+                    Some(self.target_name(*target)),
+                    input,
+                    "",
+                ),
+                Prompt::DeleteConfirm(target) => Line::from(vec![
+                    Span::styled(
+                        " delete ",
+                        Style::default().fg(Color::Black).bg(Color::LightRed).bold(),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        self.target_name(*target),
+                        Style::default().fg(Color::LightRed).bold(),
+                    ),
+                    Span::styled(" ? (y/n) ", Style::default().fg(Color::DarkGray)),
+                ]),
+            };
+            frame.render_widget(Paragraph::new(line), area);
+            return;
+        }
+        // `{{var}}` hover wins over the empty/idle footer so the value
+        // surfaces while the user is editing — but a real status
+        // message (e.g. "send failed") still takes priority since
+        // those are more urgent.
+        if self.status.is_none()
+            && let Some((name, value)) = self.current_var_hover()
+        {
+            let line = match value {
+                Some(v) => {
+                    let preview: String = v.chars().take(120).collect();
+                    let suffix = if v.chars().count() > 120 { "…" } else { "" };
+                    Line::from(vec![
+                        Span::styled(
+                            format!(" {{{{{name}}}}} = "),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::styled(
+                            format!("{preview}{suffix}"),
+                            Style::default().fg(Color::LightCyan),
+                        ),
+                    ])
+                }
+                None => Line::from(vec![
+                    Span::styled(
+                        format!(" {{{{{name}}}}} "),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        "<unset>",
+                        Style::default().fg(Color::LightRed).italic(),
+                    ),
+                ]),
+            };
+            frame.render_widget(Paragraph::new(line), area);
+            return;
+        }
+        let line = if let Some((msg, kind)) = &self.status {
+            let color = match kind {
+                StatusKind::Info => Color::LightGreen,
+                StatusKind::Error => Color::LightRed,
+            };
+            Line::from(Span::styled(msg.clone(), Style::default().fg(color)))
+        } else {
+            Line::raw("")
+        };
+        frame.render_widget(Paragraph::new(line), area);
+    }
+
+    fn target_name(&self, t: SidebarRef) -> String {
+        match t {
+            SidebarRef::Collection { col } => self
+                .collections
+                .get(col)
+                .map(|c| c.name.clone())
+                .unwrap_or_default(),
+            SidebarRef::Request { col, req } => self
+                .collections
+                .get(col)
+                .and_then(|c| c.requests.get(req))
+                .map(|r| r.name.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+impl Tab for HttpTab {
+    fn name(&self) -> &str {
+        "HTTP"
+    }
+
+    fn captures_input(&self) -> bool {
+        self.edit_target.is_some() || self.prompt.is_some()
+    }
+
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
+        self.drain_send();
+        self.drain_oauth();
+
+        let footer_visible = self.prompt.is_some() || self.status.is_some();
+        let (body, footer) = if footer_visible {
+            let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(area);
+            (v[0], Some(v[1]))
+        } else {
+            (area, None)
+        };
+
+        let cols =
+            Layout::horizontal([Constraint::Percentage(25), Constraint::Fill(1)]).split(body);
+
+        self.render_sidebar(frame, cols[0]);
+
+        let right = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .split(cols[1]);
+
+        self.render_url_bar(frame, right[0]);
+        self.render_request_pane(frame, right[1]);
+        self.render_response_status(frame, right[2]);
+        self.render_response_pane(frame, right[3]);
+
+        if let Some(footer_area) = footer {
+            self.render_footer(frame, footer_area);
+        }
+
+        if self.history_open {
+            self.render_history_overlay(frame, area);
+        }
+    }
+
+    fn handle_event(&mut self, event: &Event) {
+        if self.prompt.is_none() && self.edit_target.is_none() {
+            self.status = None;
+        }
+        self.handle_key(event);
+    }
+
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        if self.history_open {
+            return vec![
+                ("j/k", "nav"),
+                ("⏎", "load"),
+                ("d", "delete"),
+                ("'/Esc", "close"),
+            ];
+        }
+        if self.prompt.is_some() {
+            return match self.prompt.as_ref().unwrap() {
+                Prompt::DeleteConfirm(_) => vec![("y/n", "confirm/cancel")],
+                _ => vec![("Enter", "submit"), ("Esc", "cancel")],
+            };
+        }
+        if let Some(t) = self.edit_target {
+            return match t {
+                EditTarget::Url
+                | EditTarget::BodyContentType
+                | EditTarget::AuthBearer
+                | EditTarget::AuthBasicUsername
+                | EditTarget::AuthBasicPassword
+                | EditTarget::AuthApiKeyName
+                | EditTarget::AuthApiKeyValue => {
+                    vec![("Esc/⏎", "stop"), ("type", "input")]
+                }
+                EditTarget::Body | EditTarget::PreScript | EditTarget::PostScript => {
+                    vec![("Esc", "stop"), ("⏎", "newline"), ("type", "input")]
+                }
+                EditTarget::KvCell { .. } => vec![
+                    ("Esc/⏎", "stop"),
+                    ("Tab", "swap k/v"),
+                    ("type", "input"),
+                ],
+                EditTarget::MultipartCell { .. } => vec![
+                    ("Esc/⏎", "stop"),
+                    ("Tab", "next column"),
+                    ("type", "input"),
+                ],
+                EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => vec![
+                    ("Esc/⏎", "stop"),
+                    ("digits", "input"),
+                    ("⌫", "del digit"),
+                ],
+                EditTarget::OAuth(_) => vec![("Esc/⏎", "stop"), ("type", "input")],
+            };
+        }
+        let mut v = vec![
+            ("[/]", "pane"),
+            ("s", "send"),
+            ("S", "save"),
+            ("A", "+coll"),
+            ("v", "+env"),
+            ("E", "env"),
+        ];
+        match self.focused {
+            Pane::Sidebar => {
+                v.push(("j/k", "nav"));
+                v.push(("⏎/o", "open"));
+                v.push(("a", "+req"));
+                v.push(("r", "rename"));
+                v.push(("dd", "del"));
+            }
+            Pane::Url => {
+                v.push(("h/l", "method/url"));
+                v.push(("Space", "method"));
+                v.push(("e/⏎", "edit"));
+            }
+            Pane::Request => {
+                v.push(("H/L", "section"));
+                match REQUEST_TABS[self.request_tab] {
+                    "Headers" | "Params" | "Vars" => {
+                        v.push(("j/k", "row"));
+                        v.push(("a", "add"));
+                        v.push(("dd", "del"));
+                        v.push(("Space", "toggle"));
+                        v.push(("e/⏎", "edit"));
+                    }
+                    "Body" => {
+                        v.push(("t/T", "kind"));
+                        match self.body_kind {
+                            BodyKind::None => {}
+                            BodyKind::Raw => {
+                                v.push(("c", "Content-Type"));
+                                v.push(("e/⏎", "edit body"));
+                            }
+                            BodyKind::Json => {
+                                v.push(("e/⏎", "edit body"));
+                            }
+                            BodyKind::Form => {
+                                v.push(("j/k", "row"));
+                                v.push(("a", "add"));
+                                v.push(("dd", "del"));
+                                v.push(("Space", "toggle"));
+                                v.push(("e/⏎", "edit"));
+                            }
+                            BodyKind::Multipart => {
+                                v.push(("j/k", "row"));
+                                v.push(("a", "add"));
+                                v.push(("dd", "del"));
+                                v.push(("Space", "toggle"));
+                                v.push(("f", "file/text"));
+                                v.push(("c", "type"));
+                                v.push(("e/⏎", "edit"));
+                            }
+                        }
+                    }
+                    "Auth" => {
+                        v.push(("t/T", "kind"));
+                        if !matches!(self.auth.kind, AuthKind::None) {
+                            v.push(("j/k", "field"));
+                            v.push(("e/⏎", "edit"));
+                            if matches!(self.auth.kind, AuthKind::ApiKey) {
+                                v.push(("Space", "header/query"));
+                            }
+                            if matches!(self.auth.kind, AuthKind::OAuth2) {
+                                v.push(("Space", "grant/pkce"));
+                                v.push(("f", "fetch"));
+                                v.push(("g", "auth url"));
+                                v.push(("o", "clear"));
+                            }
+                        }
+                    }
+                    "Scripts" => {
+                        v.push(("j/k", "pre/post"));
+                        v.push(("e/⏎", "edit"));
+                        v.push(("t", "lang"));
+                    }
+                    _ => {}
+                }
+            }
+            Pane::Response => v.push(("h/l", "section")),
+        }
+        v
+    }
+
+    fn chat_context(&self) -> Option<ChatContext> {
+        let env_name = self
+            .active_env
+            .and_then(|i| self.envs.get(i))
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| "(none)".into());
+
+        let current_label = self
+            .current
+            .and_then(|r| match r {
+                SidebarRef::Request { col, req } => Some(format!(
+                    "{}/{}",
+                    self.collections.get(col)?.name,
+                    self.collections[col].requests.get(req)?.name
+                )),
+                _ => None,
+            })
+            .unwrap_or_else(|| "(unsaved)".into());
+
+        let summary = format!(
+            "HTTP · {} {} · req: {} · env: {}",
+            METHODS[self.method_idx],
+            if self.url.is_empty() { "(no url)" } else { self.url.as_str() },
+            current_label,
+            env_name
+        );
+
+        let req_summary = serde_json::json!({
+            "method": METHODS[self.method_idx],
+            "url": self.url,
+            "headers": self.headers.iter().filter(|h| h.enabled).map(|h| (h.key.clone(), h.value.clone())).collect::<Vec<_>>(),
+            "params": self.params.iter().filter(|p| p.enabled).map(|p| (p.key.clone(), p.value.clone())).collect::<Vec<_>>(),
+            "body": self.body,
+            "env": env_name,
+        });
+
+        let mut attachments = vec![Attachment::Json {
+            label: "current request".into(),
+            value: req_summary,
+        }];
+
+        if let ResponseState::Done(d) = &self.response {
+            attachments.push(Attachment::Json {
+                label: "last response (truncated to summary)".into(),
+                value: serde_json::json!({
+                    "status": d.status,
+                    "elapsed_ms": d.elapsed_ms,
+                    "size_bytes": d.size_bytes,
+                    "headers": d.headers,
+                }),
+            });
+        }
+
+        Some(ChatContext {
+            kind: "http",
+            summary,
+            attachments,
+        })
+    }
+
+    fn help_sections(&self) -> Vec<HelpSection> {
+        vec![
+            HelpSection {
+                title: "HTTP — focus & global",
+                bindings: vec![
+                    ("] / [", "Cycle focused pane"),
+                    ("s", "Send request"),
+                    ("S", "Save current request"),
+                    ("A", "New collection"),
+                    ("v", "New env"),
+                    ("E", "Cycle active env"),
+                    ("I", "Import curl from clipboard"),
+                    ("'", "Open request history overlay"),
+                    ("Esc", "Stop editing / cancel prompt"),
+                ],
+            },
+            HelpSection {
+                title: "HTTP — sidebar",
+                bindings: vec![
+                    ("j / k", "Cursor up/down"),
+                    ("g / G", "Top / bottom"),
+                    ("Enter / l / o", "Collection: expand · Request: load"),
+                    ("a", "New request in cursor's collection"),
+                    ("r", "Rename selection"),
+                    ("dd", "Delete selection (with confirm)"),
+                ],
+            },
+            HelpSection {
+                title: "HTTP — URL bar",
+                bindings: vec![
+                    ("h / l", "Focus method / URL"),
+                    ("Space / m", "Cycle method forward"),
+                    ("M", "Cycle method back"),
+                    ("e / Enter", "Edit URL"),
+                ],
+            },
+            HelpSection {
+                title: "HTTP — request pane",
+                bindings: vec![
+                    ("H / L", "Cycle request sub-tab"),
+                    ("(KV) j/k", "Move row"),
+                    ("(KV) a", "Add row"),
+                    ("(KV) dd", "Delete row"),
+                    ("(KV) Space", "Toggle enabled"),
+                    ("(KV) e / Enter", "Edit row (key first)"),
+                    ("(KV-edit) Tab", "Swap key↔value"),
+                    ("(KV-edit) Esc / Enter", "Commit & stop"),
+                    ("(Body) t / T", "Cycle kind: None / Raw / JSON / Form / Multipart"),
+                    ("(Body Raw) c", "Edit Content-Type"),
+                    ("(Body Raw/JSON) e / Enter", "Edit body (multiline)"),
+                    ("(Body Form) a / dd / Space / e / Enter", "KV editor"),
+                    ("(Body Multipart) a / dd / Space / e / Enter", "Part editor"),
+                    ("(Body Multipart) f", "Toggle file / text"),
+                    ("(Body Multipart) c", "Edit Content-Type"),
+                    ("(Auth) t / T", "Cycle kind: None / Bearer / Basic / API key / OAuth 2.0"),
+                    ("(Auth) j / k", "Move between fields"),
+                    ("(Auth) e / Enter", "Edit focused field"),
+                    ("(Auth API key) Space", "Toggle Header / Query placement"),
+                    ("(Auth OAuth) Space", "Cycle grant / toggle PKCE on cursor row"),
+                    ("(Auth OAuth) f", "Fetch token (any grant)"),
+                    ("(Auth OAuth) g", "Generate auth URL → clipboard (AuthCode)"),
+                    ("(Auth OAuth) o", "Clear stored access / refresh tokens"),
+                    ("(Scripts) j/k", "Switch pre / post"),
+                    ("(Scripts) e / Enter", "Edit focused script"),
+                    ("(Scripts) t", "Toggle js / python"),
+                ],
+            },
+            HelpSection {
+                title: "HTTP — response pane",
+                bindings: vec![
+                    ("h / l / H / L", "Body · Headers · Cookies · Logs"),
+                ],
+            },
+            HelpSection {
+                title: "HTTP — env vars",
+                bindings: vec![
+                    ("{{name}}", "Substituted in URL/headers/params/body before send"),
+                    ("v", "Create new env"),
+                    ("E", "Cycle active env"),
+                    ("Vars sub-tab", "a / dd / Space / e — edit active env in place"),
+                ],
+            },
+            HelpSection {
+                title: "HTTP — pre/post scripts",
+                bindings: vec![
+                    ("Lang", "js: needs `node` · python: needs `python3`"),
+                    ("Context", "$KLUDGE_CTX = JSON {phase, request, env[, response]}"),
+                    ("Mutations", "stdout JSON: set_vars/set_headers/set_url/set_method/set_body"),
+                    ("Logs", "Captured stdout/stderr appear in response Logs sub-tab"),
+                ],
+            },
+        ]
+    }
+}
+
+impl HttpTab {
+    fn render_sidebar(&self, frame: &mut Frame, area: Rect) {
+        let (border_color, title_color) = pane_colors(self.focused == Pane::Sidebar);
+        let title = Span::styled(" Collections ", Style::default().fg(title_color));
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(border_color));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let split = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
+        let list_area = split[0];
+        let env_area = split[1];
+
+        let rows = self.flat_rows();
+        if rows.is_empty() {
+            let lines = vec![
+                Line::from(Span::styled(
+                    "(empty)",
+                    Style::default().fg(Color::DarkGray).italic(),
+                )),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "press 'A' for new collection",
+                    Style::default().fg(Color::DarkGray),
+                )),
+                Line::from(Span::styled(
+                    "then 'a' for new request",
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines), list_area);
+        } else {
+            let items: Vec<ListItem> = rows
+                .iter()
+                .map(|r| ListItem::new(self.row_line(*r)))
+                .collect();
+            let highlight = if self.focused == Pane::Sidebar {
+                Style::default()
+                    .bg(Color::LightMagenta)
+                    .fg(Color::Black)
+                    .bold()
+            } else {
+                Style::default().bg(Color::DarkGray).fg(Color::Gray)
+            };
+            let list = List::new(items).highlight_style(highlight);
+            let mut state = ListState::default();
+            state.select(Some(self.sidebar_cursor));
+            frame.render_stateful_widget(list, list_area, &mut state);
+        }
+
+        let env_label = match self.active_env {
+            Some(i) if i < self.envs.len() => self.envs[i].name.as_str(),
+            _ => "(none)",
+        };
+        let env_line = Line::from(vec![
+            Span::styled("env: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                env_label.to_string(),
+                Style::default().fg(Color::LightYellow).bold(),
+            ),
+            Span::styled(
+                format!(
+                    "  {}/{}",
+                    self.active_env.map(|i| i + 1).unwrap_or(0),
+                    self.envs.len()
+                ),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                "  E:cycle  v:new",
+                Style::default().fg(Color::DarkGray).italic(),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(env_line), env_area);
+    }
+
+    fn row_line(&self, row: SidebarRow) -> Line<'static> {
+        match row {
+            SidebarRow::Collection { col } => {
+                let c = &self.collections[col];
+                let arrow = if self.expanded.get(col).copied().unwrap_or(false) {
+                    "▾ "
+                } else {
+                    "▸ "
+                };
+                Line::from(vec![
+                    Span::styled(arrow, Style::default().fg(Color::LightMagenta)),
+                    Span::styled(
+                        c.name.clone(),
+                        Style::default().fg(Color::Cyan).bold(),
+                    ),
+                    Span::styled(
+                        format!("  ({})", c.requests.len()),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ])
+            }
+            SidebarRow::Request { col, req } => {
+                let r = &self.collections[col].requests[req];
+                let is_current =
+                    self.current == Some(SidebarRef::Request { col, req });
+                let prefix = if is_current { "  ● " } else { "  ▸ " };
+                let prefix_color = if is_current {
+                    Color::LightGreen
+                } else {
+                    Color::DarkGray
+                };
+                let mc = method_color(&r.method);
+                let mut spans = vec![
+                    Span::styled(prefix, Style::default().fg(prefix_color)),
+                    Span::styled(
+                        format!("{:<6}", r.method),
+                        Style::default().fg(mc).bold(),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(r.name.clone(), Style::default().fg(Color::LightCyan)),
+                ];
+                if is_current && self.dirty {
+                    spans.push(Span::styled(
+                        " [+]",
+                        Style::default().fg(Color::LightYellow),
+                    ));
+                }
+                Line::from(spans)
+            }
+        }
+    }
+
+    fn render_url_bar(&self, frame: &mut Frame, area: Rect) {
+        let (border_color, _) = pane_colors(self.focused == Pane::Url);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_color));
+
+        let method = METHODS[self.method_idx];
+        let method_focused = self.focused == Pane::Url && self.url_field == UrlField::Method;
+        let url_focused = self.focused == Pane::Url && self.url_field == UrlField::Url;
+        let editing_url = self.edit_target == Some(EditTarget::Url);
+
+        let mc = method_color(method);
+        let method_style = if method_focused {
+            Style::default().fg(Color::Black).bg(mc).bold()
+        } else {
+            Style::default().fg(mc).bold()
+        };
+        let url_style = if url_focused {
+            Style::default().fg(Color::LightCyan).bold()
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+
+        let mut spans = vec![
+            Span::styled(format!(" {} ", method), method_style),
+            Span::styled(" ▾  ", Style::default().fg(Color::DarkGray)),
+        ];
+        if self.url.is_empty() && !editing_url {
+            spans.push(Span::styled(
+                "(no url — Enter to edit)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ));
+        } else if editing_url {
+            let cursor = self.edit_cursor.min(self.url.len());
+            let cur_style = Style::default().fg(Color::Black).bg(Color::LightMagenta);
+            spans.push(Span::styled(self.url[..cursor].to_string(), url_style));
+            if cursor < self.url.len() {
+                let end = next_char_boundary(&self.url, cursor);
+                spans.push(Span::styled(self.url[cursor..end].to_string(), cur_style));
+                spans.push(Span::styled(self.url[end..].to_string(), url_style));
+            } else {
+                spans.push(Span::styled(" ", cur_style));
+            }
+        } else {
+            spans.push(Span::styled(self.url.clone(), url_style));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+    }
+
+    fn render_request_pane(&self, frame: &mut Frame, area: Rect) {
+        let (border_color, _) = pane_colors(self.focused == Pane::Request);
+        let v = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let titles: Vec<Line> = REQUEST_TABS.iter().map(|t| Line::from(*t)).collect();
+        let tabs = Tabs::new(titles)
+            .select(self.request_tab)
+            .style(Style::default().fg(Color::DarkGray))
+            .highlight_style(Style::default().fg(Color::LightMagenta).bold());
+        frame.render_widget(tabs, v[0]);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_color));
+
+        match REQUEST_TABS[self.request_tab] {
+            "Scripts" => {
+                let inner = block.inner(v[1]);
+                frame.render_widget(block, v[1]);
+                self.render_scripts(frame, inner);
+            }
+            "Body" => {
+                let inner = block.inner(v[1]);
+                frame.render_widget(block, v[1]);
+                self.render_body(frame, inner);
+            }
+            "Auth" => {
+                let inner = block.inner(v[1]);
+                frame.render_widget(block, v[1]);
+                self.render_auth(frame, inner);
+            }
+            "Headers" => {
+                let inner = block.inner(v[1]);
+                frame.render_widget(block, v[1]);
+                self.render_kv_table(frame, inner, KvWhich::Headers);
+            }
+            "Params" => {
+                let inner = block.inner(v[1]);
+                frame.render_widget(block, v[1]);
+                self.render_kv_table(frame, inner, KvWhich::Params);
+            }
+            "Vars" => {
+                let inner = block.inner(v[1]);
+                frame.render_widget(block, v[1]);
+                self.render_vars(frame, inner);
+            }
+            "Settings" => {
+                let inner = block.inner(v[1]);
+                frame.render_widget(block, v[1]);
+                self.render_settings(frame, inner);
+            }
+            _ => {}
+        }
+    }
+
+    fn render_kv_table(&self, frame: &mut Frame, area: Rect, which: KvWhich) {
+        let pairs: &[KvPair] = match which {
+            KvWhich::Headers => &self.headers,
+            KvWhich::Params => &self.params,
+            KvWhich::Vars => match self.active_env {
+                Some(i) if i < self.envs.len() => &self.envs[i].vars,
+                _ => return self.render_no_active_env(frame, area),
+            },
+            KvWhich::Form => &self.body_form,
+            KvWhich::CollectionVars => match self.active_collection_idx() {
+                Some(i) if i < self.collections.len() => &self.collections[i].vars,
+                _ => {
+                    let lines = vec![Line::from(Span::styled(
+                        "(no collection · load a request or select one in the sidebar)",
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ))];
+                    frame.render_widget(Paragraph::new(lines), area);
+                    return;
+                }
+            },
+        };
+        if pairs.is_empty() {
+            let p = Paragraph::new(vec![
+                Line::from(vec![
+                    Span::styled(
+                        "  on  ",
+                        Style::default().fg(Color::DarkGray).bold(),
+                    ),
+                    Span::styled(
+                        "key                  ",
+                        Style::default().fg(Color::DarkGray).bold(),
+                    ),
+                    Span::styled("value", Style::default().fg(Color::DarkGray).bold()),
+                ]),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "(empty — press 'a' to add a row)",
+                    Style::default().fg(Color::DarkGray).italic(),
+                )),
+            ]);
+            frame.render_widget(p, area);
+            return;
+        }
+
+        let cur = self.kv_cursor(which);
+        let edit_target = self.edit_target;
+
+        let mut rows: Vec<Line<'static>> = Vec::with_capacity(pairs.len() + 1);
+        rows.push(Line::from(vec![
+            Span::styled("  on  ", Style::default().fg(Color::DarkGray).bold()),
+            Span::styled(
+                "key                  ",
+                Style::default().fg(Color::DarkGray).bold(),
+            ),
+            Span::styled("value", Style::default().fg(Color::DarkGray).bold()),
+        ]));
+        for (i, p) in pairs.iter().enumerate() {
+            let selected = self.focused == Pane::Request && i == cur;
+            let editing_key = edit_target
+                == Some(EditTarget::KvCell {
+                    which,
+                    row: i,
+                    column: KvColumn::Key,
+                });
+            let editing_val = edit_target
+                == Some(EditTarget::KvCell {
+                    which,
+                    row: i,
+                    column: KvColumn::Value,
+                });
+            let on_marker = if p.enabled { "[x]" } else { "[ ]" };
+            let on_color = if p.enabled {
+                Color::LightGreen
+            } else {
+                Color::DarkGray
+            };
+            let cursor_prefix = if selected { "▶ " } else { "  " };
+            let key_style = if editing_key {
+                Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+            } else if !p.enabled {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default().fg(Color::LightBlue)
+            };
+            let val_style = if editing_val {
+                Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+            } else if !p.enabled {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default().fg(Color::LightYellow)
+            };
+            let key_text = if p.key.is_empty() && !editing_key {
+                "(key)".into()
+            } else {
+                p.key.clone()
+            };
+            let val_text = if p.value.is_empty() && !editing_val {
+                "(value)".into()
+            } else {
+                p.value.clone()
+            };
+            let prefix_color = if selected {
+                Color::LightMagenta
+            } else {
+                Color::DarkGray
+            };
+            let mut spans = vec![
+                Span::styled(
+                    cursor_prefix,
+                    Style::default().fg(prefix_color).bold(),
+                ),
+                Span::styled(
+                    format!(" {} ", on_marker),
+                    Style::default().fg(on_color),
+                ),
+                Span::raw(" "),
+                Span::styled(format!("{:<20}", key_text), key_style),
+                Span::raw(" "),
+                Span::styled(val_text, val_style),
+            ];
+            if editing_key || editing_val {
+                spans.push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));
+            }
+            rows.push(Line::from(spans));
+        }
+
+        let p = Paragraph::new(rows).wrap(Wrap { trim: false });
+        frame.render_widget(p, area);
+    }
+
+    fn render_multipart_table(&self, frame: &mut Frame, area: Rect) {
+        if self.body_multipart.is_empty() {
+            let p = Paragraph::new(vec![
+                Line::from(vec![
+                    Span::styled("  on  ", Style::default().fg(Color::DarkGray).bold()),
+                    Span::styled("kind  ", Style::default().fg(Color::DarkGray).bold()),
+                    Span::styled(
+                        "name             ",
+                        Style::default().fg(Color::DarkGray).bold(),
+                    ),
+                    Span::styled(
+                        "value (or path)  ",
+                        Style::default().fg(Color::DarkGray).bold(),
+                    ),
+                    Span::styled("content-type", Style::default().fg(Color::DarkGray).bold()),
+                ]),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "(empty — press 'a' to add a part · 'f' on a row toggles file/text)",
+                    Style::default().fg(Color::DarkGray).italic(),
+                )),
+            ]);
+            frame.render_widget(p, area);
+            return;
+        }
+
+        let cur = self.multipart_cursor.min(self.body_multipart.len() - 1);
+        let edit_target = self.edit_target;
+
+        let mut rows: Vec<Line<'static>> = Vec::with_capacity(self.body_multipart.len() + 1);
+        rows.push(Line::from(vec![
+            Span::styled("  on  ", Style::default().fg(Color::DarkGray).bold()),
+            Span::styled("kind  ", Style::default().fg(Color::DarkGray).bold()),
+            Span::styled(
+                "name             ",
+                Style::default().fg(Color::DarkGray).bold(),
+            ),
+            Span::styled(
+                "value (or path)  ",
+                Style::default().fg(Color::DarkGray).bold(),
+            ),
+            Span::styled("content-type", Style::default().fg(Color::DarkGray).bold()),
+        ]));
+
+        for (i, r) in self.body_multipart.iter().enumerate() {
+            let selected = self.focused == Pane::Request && i == cur;
+            let editing_name = edit_target
+                == Some(EditTarget::MultipartCell {
+                    row: i,
+                    column: MultipartColumn::Name,
+                });
+            let editing_val = edit_target
+                == Some(EditTarget::MultipartCell {
+                    row: i,
+                    column: MultipartColumn::Value,
+                });
+            let editing_ct = edit_target
+                == Some(EditTarget::MultipartCell {
+                    row: i,
+                    column: MultipartColumn::ContentType,
+                });
+
+            let on_marker = if r.enabled { "[x]" } else { "[ ]" };
+            let on_color = if r.enabled {
+                Color::LightGreen
+            } else {
+                Color::DarkGray
+            };
+            let kind_marker = if r.is_file { " file " } else { " text " };
+            let kind_color = if r.is_file {
+                Color::LightMagenta
+            } else {
+                Color::LightCyan
+            };
+            let cursor_prefix = if selected { "▶ " } else { "  " };
+            let dim = !r.enabled;
+            let edit_bg = Style::default().fg(Color::Black).bg(Color::LightGreen).bold();
+            let name_style = if editing_name {
+                edit_bg
+            } else if dim {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default().fg(Color::LightBlue)
+            };
+            let val_style = if editing_val {
+                edit_bg
+            } else if dim {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default().fg(Color::LightYellow)
+            };
+            let ct_style = if editing_ct {
+                edit_bg
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            let name_text = if r.name.is_empty() && !editing_name {
+                "(name)".into()
+            } else {
+                r.name.clone()
+            };
+            let val_text = if r.value.is_empty() && !editing_val {
+                if r.is_file {
+                    "(path)".into()
+                } else {
+                    "(value)".into()
+                }
+            } else {
+                r.value.clone()
+            };
+            let ct_text = if r.content_type.is_empty() && !editing_ct {
+                if r.is_file { "(auto)".into() } else { "".into() }
+            } else {
+                r.content_type.clone()
+            };
+
+            rows.push(Line::from(vec![
+                Span::raw(cursor_prefix),
+                Span::styled(format!("{} ", on_marker), Style::default().fg(on_color)),
+                Span::styled(format!("{}", kind_marker), Style::default().fg(kind_color).bold()),
+                Span::raw(" "),
+                Span::styled(format!("{:<17}", truncate(&name_text, 17)), name_style),
+                Span::raw(" "),
+                Span::styled(format!("{:<17}", truncate(&val_text, 17)), val_style),
+                Span::raw(" "),
+                Span::styled(ct_text, ct_style),
+            ]));
+        }
+
+        let p = Paragraph::new(rows).wrap(Wrap { trim: false });
+        frame.render_widget(p, area);
+    }
+
+    fn render_no_active_env(&self, frame: &mut Frame, area: Rect) {
+        let lines = vec![Line::from(Span::styled(
+            "(no active env — press 'v' to create, 'E' to cycle)",
+            Style::default().fg(Color::DarkGray).italic(),
+        ))];
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+
+    fn render_vars(&self, frame: &mut Frame, area: Rect) {
+        // Top: scope selector — Env vs Collection. `t` cycles.
+        let split =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let scope_line = self.vars_scope_selector_line();
+        frame.render_widget(Paragraph::new(scope_line), split[0]);
+
+        match self.vars_scope {
+            VarsScope::Env => self.render_env_vars(frame, split[1]),
+            VarsScope::Collection => self.render_collection_vars(frame, split[1]),
+        }
+    }
+
+    fn vars_scope_selector_line(&self) -> Line<'static> {
+        let mut spans = vec![Span::styled(
+            "scope:  ",
+            Style::default().fg(Color::DarkGray),
+        )];
+        for (label, active) in [
+            ("Env", self.vars_scope == VarsScope::Env),
+            ("Collection", self.vars_scope == VarsScope::Collection),
+        ] {
+            let style = if active {
+                Style::default().fg(Color::Black).bg(Color::LightYellow).bold()
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            spans.push(Span::styled(format!(" {label} "), style));
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(
+            "(`t` toggles)",
+            Style::default().fg(Color::DarkGray).italic(),
+        ));
+        Line::from(spans)
+    }
+
+    fn render_env_vars(&self, frame: &mut Frame, area: Rect) {
+        let Some(i) = self.active_env else {
+            return self.render_no_active_env(frame, area);
+        };
+        if i >= self.envs.len() {
+            return self.render_no_active_env(frame, area);
+        }
+        let header = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let title = Line::from(vec![
+            Span::styled("env: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                self.envs[i].name.clone(),
+                Style::default().fg(Color::LightYellow).bold(),
+            ),
+            Span::styled(
+                "    (env vars · persisted on every commit)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(title), header[0]);
+        self.render_kv_table(frame, header[1], KvWhich::Vars);
+    }
+
+    fn render_collection_vars(&self, frame: &mut Frame, area: Rect) {
+        let Some(idx) = self.active_collection_idx() else {
+            let lines = vec![Line::from(Span::styled(
+                "(no collection · load a request or select one in the sidebar)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ))];
+            frame.render_widget(Paragraph::new(lines), area);
+            return;
+        };
+        if idx >= self.collections.len() {
+            return;
+        }
+        let header = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let title = Line::from(vec![
+            Span::styled("collection: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                self.collections[idx].name.clone(),
+                Style::default().fg(Color::Cyan).bold(),
+            ),
+            Span::styled(
+                "    (collection vars · env vars override on conflict)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(title), header[0]);
+        self.render_kv_table(frame, header[1], KvWhich::CollectionVars);
+    }
+
+    fn render_settings(&self, frame: &mut Frame, area: Rect) {
+        let cur = self.settings_cursor;
+        let editing = self.edit_target;
+        let mark = |i: usize| if cur == i { "▶ " } else { "  " };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+
+        let timeout_editing = editing == Some(EditTarget::SettingsTimeout);
+        lines.push(Line::from(vec![
+            Span::styled(
+                mark(0),
+                Style::default()
+                    .fg(if cur == 0 { Color::LightMagenta } else { Color::DarkGray })
+                    .bold(),
+            ),
+            Span::styled("Timeout (ms)         ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                self.timeout_ms.to_string(),
+                if timeout_editing {
+                    Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+                } else {
+                    Style::default().fg(Color::LightYellow)
+                },
+            ),
+            if timeout_editing {
+                Span::styled("▏", Style::default().fg(Color::LightMagenta))
+            } else {
+                Span::raw("")
+            },
+        ]));
+
+        lines.push(Line::from(vec![
+            Span::styled(
+                mark(1),
+                Style::default()
+                    .fg(if cur == 1 { Color::LightMagenta } else { Color::DarkGray })
+                    .bold(),
+            ),
+            Span::styled("Follow redirects     ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                if self.follow_redirects { "yes" } else { "no" },
+                Style::default()
+                    .fg(if self.follow_redirects {
+                        Color::LightGreen
+                    } else {
+                        Color::LightRed
+                    })
+                    .bold(),
+            ),
+            Span::styled(
+                "    (Space to toggle)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ),
+        ]));
+
+        let mr_editing = editing == Some(EditTarget::SettingsMaxRedirects);
+        lines.push(Line::from(vec![
+            Span::styled(
+                mark(2),
+                Style::default()
+                    .fg(if cur == 2 { Color::LightMagenta } else { Color::DarkGray })
+                    .bold(),
+            ),
+            Span::styled("Max redirects        ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                self.max_redirects.to_string(),
+                if mr_editing {
+                    Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+                } else {
+                    Style::default().fg(Color::LightYellow)
+                },
+            ),
+            if mr_editing {
+                Span::styled("▏", Style::default().fg(Color::LightMagenta))
+            } else {
+                Span::raw("")
+            },
+        ]));
+
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    }
+
+    fn render_body(&self, frame: &mut Frame, area: Rect) {
+        let kinds = [
+            BodyKind::None,
+            BodyKind::Raw,
+            BodyKind::Json,
+            BodyKind::Form,
+            BodyKind::Multipart,
+        ];
+        let header = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let header_line = body_kind_selector_line(self.body_kind, &kinds);
+        frame.render_widget(Paragraph::new(header_line), header[0]);
+
+        let inner = header[1];
+        match self.body_kind {
+            BodyKind::None => {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        "(no body) · press `t` to cycle: None → Raw → JSON → Form → Multipart",
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ))),
+                    inner,
+                );
+            }
+            BodyKind::Raw => self.render_body_raw(frame, inner),
+            BodyKind::Json => self.render_body_text(frame, inner, "application/json"),
+            BodyKind::Form => self.render_kv_table(frame, inner, KvWhich::Form),
+            BodyKind::Multipart => self.render_multipart_table(frame, inner),
+        }
+    }
+
+    fn render_body_raw(&self, frame: &mut Frame, area: Rect) {
+        let split =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let editing_ct = self.edit_target == Some(EditTarget::BodyContentType);
+        let ct_label = if self.body_content_type.is_empty() && !editing_ct {
+            "(none — `c` to set Content-Type)".to_string()
+        } else {
+            self.body_content_type.clone()
+        };
+        let mut ct_spans = vec![
+            Span::styled(
+                "Content-Type: ",
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                ct_label,
+                if editing_ct {
+                    Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+                } else {
+                    Style::default().fg(Color::LightYellow)
+                },
+            ),
+        ];
+        if editing_ct {
+            ct_spans.push(Span::styled(
+                "▏",
+                Style::default().fg(Color::LightMagenta),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(ct_spans)), split[0]);
+        self.render_body_text(frame, split[1], "");
+    }
+
+    fn render_body_text(&self, frame: &mut Frame, area: Rect, hint: &str) {
+        let editing = self.edit_target == Some(EditTarget::Body);
+        let mut lines: Vec<Line<'static>> = if self.body.is_empty() && !editing {
+            let placeholder = if hint.is_empty() {
+                "(empty — Enter to edit, Enter inside inserts newline, Esc to stop)".to_string()
+            } else {
+                format!(
+                    "(empty {hint} body — Enter to edit, Enter inside inserts newline)"
+                )
+            };
+            vec![Line::from(Span::styled(
+                placeholder,
+                Style::default().fg(Color::DarkGray).italic(),
+            ))]
+        } else {
+            self.body
+                .split('\n')
+                .map(|l| Line::from(Span::raw(l.to_string())))
+                .collect()
+        };
+        if editing {
+            if let Some(last) = lines.last_mut() {
+                last.spans
+                    .push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));
+            }
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    }
+
+    fn render_auth(&self, frame: &mut Frame, area: Rect) {
+        let kinds = [
+            AuthKind::None,
+            AuthKind::Bearer,
+            AuthKind::Basic,
+            AuthKind::ApiKey,
+            AuthKind::OAuth2,
+        ];
+        let header =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let header_line = auth_kind_selector_line(self.auth.kind, &kinds);
+        frame.render_widget(Paragraph::new(header_line), header[0]);
+
+        let inner = header[1];
+        let cursor = self.auth_cursor;
+        let editing = self.edit_target;
+        let lines: Vec<Line<'static>> = match self.auth.kind {
+            AuthKind::None => vec![Line::from(Span::styled(
+                "(no auth) · press `t` to cycle: None → Bearer → Basic → API key",
+                Style::default().fg(Color::DarkGray).italic(),
+            ))],
+            AuthKind::Bearer => vec![auth_field_line(
+                "Token",
+                &self.auth.bearer_token,
+                cursor == 0,
+                editing == Some(EditTarget::AuthBearer),
+                false,
+            )],
+            AuthKind::Basic => vec![
+                auth_field_line(
+                    "Username",
+                    &self.auth.basic_username,
+                    cursor == 0,
+                    editing == Some(EditTarget::AuthBasicUsername),
+                    false,
+                ),
+                auth_field_line(
+                    "Password",
+                    &self.auth.basic_password,
+                    cursor == 1,
+                    editing == Some(EditTarget::AuthBasicPassword),
+                    true,
+                ),
+            ],
+            AuthKind::ApiKey => vec![
+                auth_field_line(
+                    "Key name",
+                    &self.auth.api_key_name,
+                    cursor == 0,
+                    editing == Some(EditTarget::AuthApiKeyName),
+                    false,
+                ),
+                auth_field_line(
+                    "Value",
+                    &self.auth.api_key_value,
+                    cursor == 1,
+                    editing == Some(EditTarget::AuthApiKeyValue),
+                    false,
+                ),
+                Line::from(vec![
+                    Span::styled(
+                        if cursor == 2 { "▶ " } else { "  " },
+                        Style::default().fg(Color::LightMagenta).bold(),
+                    ),
+                    Span::styled("Send in    ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        self.auth.api_key_in.label().to_string(),
+                        Style::default().fg(Color::LightYellow).bold(),
+                    ),
+                    Span::styled(
+                        "    (Space to toggle Header / Query)",
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ),
+                ]),
+            ],
+            AuthKind::OAuth2 => self.render_oauth_lines(cursor, editing),
+        };
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    }
+
+    fn render_oauth_lines(&self, cursor: usize, editing: Option<EditTarget>) -> Vec<Line<'static>> {
+        let fields = oauth_visible_fields(self.auth.oauth.grant);
+        let cur = cursor.min(fields.len().saturating_sub(1));
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for (i, f) in fields.iter().copied().enumerate() {
+            let selected = i == cur;
+            let prefix = if selected { "▶ " } else { "  " };
+            let prefix_style = Style::default().fg(Color::LightMagenta).bold();
+            let label_style = Style::default().fg(Color::DarkGray);
+            let label = format!("{:<14}", f.label());
+
+            let mut spans: Vec<Span<'static>> = vec![
+                Span::styled(prefix, prefix_style),
+                Span::styled(label, label_style),
+            ];
+            match f {
+                OAuthField::Grant => {
+                    spans.push(Span::styled(
+                        self.auth.oauth.grant.label().to_string(),
+                        Style::default().fg(Color::LightYellow).bold(),
+                    ));
+                    spans.push(Span::styled(
+                        "  (Space to cycle)",
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ));
+                }
+                OAuthField::Pkce => {
+                    spans.push(Span::styled(
+                        if self.auth.oauth.pkce { "[x]" } else { "[ ]" },
+                        Style::default()
+                            .fg(if self.auth.oauth.pkce {
+                                Color::LightGreen
+                            } else {
+                                Color::DarkGray
+                            })
+                            .bold(),
+                    ));
+                    spans.push(Span::styled(
+                        "  (Space to toggle)",
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ));
+                }
+                OAuthField::AccessToken | OAuthField::RefreshToken => {
+                    let (val, has) = match f {
+                        OAuthField::AccessToken => (
+                            mask_token(&self.auth.oauth.access_token),
+                            !self.auth.oauth.access_token.is_empty(),
+                        ),
+                        OAuthField::RefreshToken => (
+                            mask_token(&self.auth.oauth.refresh_token),
+                            !self.auth.oauth.refresh_token.is_empty(),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    spans.push(Span::styled(
+                        val,
+                        Style::default()
+                            .fg(if has { Color::LightYellow } else { Color::DarkGray })
+                            .italic(),
+                    ));
+                    if matches!(f, OAuthField::AccessToken) && self.auth.oauth.expires_at > 0 {
+                        let now = now_secs();
+                        let secs = self.auth.oauth.expires_at - now;
+                        let exp = if secs <= 0 {
+                            "  (expired)".to_string()
+                        } else if secs < 60 {
+                            format!("  exp in {}s", secs)
+                        } else if secs < 3600 {
+                            format!("  exp in {}m", secs / 60)
+                        } else {
+                            format!("  exp in {}h", secs / 3600)
+                        };
+                        spans.push(Span::styled(
+                            exp,
+                            Style::default().fg(Color::DarkGray).italic(),
+                        ));
+                    }
+                }
+                _ => {
+                    let editing_now = editing == Some(EditTarget::OAuth(f));
+                    let buf = self.oauth_field_buf(f).cloned().unwrap_or_default();
+                    let secret = matches!(
+                        f,
+                        OAuthField::ClientSecret | OAuthField::Password | OAuthField::AuthCode
+                    );
+                    let display = if buf.is_empty() && !editing_now {
+                        "(empty)".to_string()
+                    } else if secret && !editing_now {
+                        mask_token(&buf)
+                    } else {
+                        buf
+                    };
+                    let style = if editing_now {
+                        Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+                    } else if display == "(empty)" {
+                        Style::default().fg(Color::DarkGray).italic()
+                    } else {
+                        Style::default().fg(Color::LightYellow)
+                    };
+                    spans.push(Span::styled(display, style));
+                }
+            }
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "f fetch token · g generate auth URL (AuthCode) · o clear tokens",
+            Style::default().fg(Color::DarkGray).italic(),
+        )));
+        lines
+    }
+
+    fn render_scripts(&self, frame: &mut Frame, area: Rect) {
+        let halves =
+            Layout::vertical([Constraint::Fill(1), Constraint::Fill(1)]).split(area);
+
+        let pane_focused = self.focused == Pane::Request;
+        let pre_focused = pane_focused && self.script_field == ScriptField::Pre;
+        let post_focused = pane_focused && self.script_field == ScriptField::Post;
+        let editing_pre = self.edit_target == Some(EditTarget::PreScript);
+        let editing_post = self.edit_target == Some(EditTarget::PostScript);
+
+        render_script_block(
+            frame,
+            halves[0],
+            "pre-request",
+            self.pre_lang,
+            &self.pre_script,
+            pre_focused,
+            editing_pre,
+        );
+        render_script_block(
+            frame,
+            halves[1],
+            "post-response",
+            self.post_lang,
+            &self.post_script,
+            post_focused,
+            editing_post,
+        );
+    }
+
+    fn render_response_status(&self, frame: &mut Frame, area: Rect) {
+        let line = match &self.response {
+            ResponseState::None => Line::from(Span::styled(
+                " — no response yet — ",
+                Style::default().fg(Color::DarkGray),
+            )),
+            ResponseState::Pending { method, url } => Line::from(vec![
+                Span::styled(
+                    " ⋯ sending ",
+                    Style::default().fg(Color::Black).bg(Color::LightYellow).bold(),
+                ),
+                Span::raw(" "),
+                Span::styled(method.clone(), Style::default().fg(method_color(method)).bold()),
+                Span::raw(" "),
+                Span::styled(url.clone(), Style::default().fg(Color::LightCyan)),
+            ]),
+            ResponseState::Done(d) => {
+                let status_bg = if d.status < 300 {
+                    Color::LightGreen
+                } else if d.status < 400 {
+                    Color::LightCyan
+                } else if d.status < 500 {
+                    Color::LightYellow
+                } else {
+                    Color::LightRed
+                };
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {} {} ", d.status, d.status_text),
+                        Style::default().fg(Color::Black).bg(status_bg).bold(),
+                    ),
+                    Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("{} ms", d.elapsed_ms),
+                        Style::default().fg(Color::LightYellow),
+                    ),
+                    Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format_size(d.size_bytes),
+                        Style::default().fg(Color::LightCyan),
+                    ),
+                ])
+            }
+            ResponseState::Error(e) => Line::from(vec![
+                Span::styled(
+                    " ERROR ",
+                    Style::default().fg(Color::Black).bg(Color::LightRed).bold(),
+                ),
+                Span::raw(" "),
+                Span::styled(e.clone(), Style::default().fg(Color::LightRed)),
+            ]),
+        };
+        frame.render_widget(Paragraph::new(line), area);
+    }
+
+    fn render_history_overlay(&self, frame: &mut Frame, area: Rect) {
+        let w = area.width.saturating_mul(3) / 4;
+        let h = area.height.saturating_mul(3) / 4;
+        let x = area.x + (area.width.saturating_sub(w)) / 2;
+        let y = area.y + (area.height.saturating_sub(h)) / 2;
+        let popup = Rect::new(x, y, w, h);
+
+        frame.render_widget(ratatui::widgets::Clear, popup);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::LightMagenta))
+            .title(Line::from(vec![
+                Span::raw(" history "),
+                Span::styled(
+                    format!("({}) ", self.history_cache.len()),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    "j/k nav · Enter load · d delete · '/Esc close ",
+                    Style::default().fg(Color::DarkGray).italic(),
+                ),
+            ]));
+
+        if self.history_cache.is_empty() {
+            let p = Paragraph::new(Line::from(Span::styled(
+                "(no requests in history yet — send one to populate)",
+                Style::default().fg(Color::DarkGray).italic(),
+            )))
+            .block(block);
+            frame.render_widget(p, popup);
+            return;
+        }
+
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let now = now_secs();
+        let visible = inner.height.saturating_sub(0) as usize;
+        let cur = self.history_cursor.min(self.history_cache.len() - 1);
+        let start = if cur >= visible {
+            cur + 1 - visible
+        } else {
+            0
+        };
+        let end = (start + visible).min(self.history_cache.len());
+
+        let lines: Vec<Line<'static>> = self.history_cache[start..end]
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let idx = start + i;
+                let selected = idx == cur;
+                let row_style = if selected {
+                    Style::default().fg(Color::Black).bg(Color::LightCyan)
+                } else {
+                    Style::default()
+                };
+                let method_color = method_color(&e.method);
+                let when = friendly_age(now, e.ts);
+                let status_style = if e.status >= 200 && e.status < 300 {
+                    Style::default().fg(Color::LightGreen)
+                } else if e.status >= 400 {
+                    Style::default().fg(Color::LightRed)
+                } else {
+                    Style::default().fg(Color::LightYellow)
+                };
+                let mut spans = vec![
+                    Span::styled(format!(" {:>5} ", e.method), Style::default().fg(method_color).bold()),
+                    Span::styled(format!("{:>3} ", e.status), status_style),
+                    Span::styled(
+                        format!("{:>5}ms ", e.elapsed_ms),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        format!("{:>6} ", format_size(e.size_bytes)),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(format!("{:<8} ", when), Style::default().fg(Color::DarkGray)),
+                    Span::styled(e.url.clone(), Style::default().fg(Color::LightYellow)),
+                ];
+                if let Some(name) = &e.request_name {
+                    spans.push(Span::styled(
+                        format!("  [{}]", name),
+                        Style::default().fg(Color::DarkGray).italic(),
+                    ));
+                }
+                Line::from(spans).style(row_style)
+            })
+            .collect();
+
+        let p = Paragraph::new(lines);
+        frame.render_widget(p, inner);
+    }
+
+    fn render_cookie_lines(&self) -> Vec<Line<'static>> {
+        let env = self.active_env.and_then(|i| self.envs.get(i));
+        let Some(env) = env else {
+            return vec![Line::from(Span::styled(
+                "(no active env — press 'v' to create one)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ))];
+        };
+        if env.cookies.is_empty() {
+            return vec![Line::from(Span::styled(
+                "(no cookies in this env's jar)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ))];
+        }
+        let now = now_secs();
+        let mut grouped: BTreeMap<String, Vec<&StoredCookie>> = BTreeMap::new();
+        for c in &env.cookies {
+            grouped
+                .entry(c.domain.clone())
+                .or_default()
+                .push(c);
+        }
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" jar · env: {} · {} cookie(s) ", env.name, env.cookies.len()),
+                Style::default().fg(Color::Black).bg(Color::LightMagenta).bold(),
+            ),
+        ]));
+        lines.push(Line::raw(""));
+        for (domain, cookies) in grouped {
+            lines.push(Line::from(Span::styled(
+                domain,
+                Style::default().fg(Color::LightCyan).bold(),
+            )));
+            for c in cookies {
+                let expired = c.is_expired(now);
+                let exp = match c.expires_at {
+                    Some(_) if expired => " (expired)".to_string(),
+                    Some(ts) => {
+                        let secs = (ts - now).max(0);
+                        if secs < 60 {
+                            format!(" exp in {}s", secs)
+                        } else if secs < 3600 {
+                            format!(" exp in {}m", secs / 60)
+                        } else if secs < 86400 {
+                            format!(" exp in {}h", secs / 3600)
+                        } else {
+                            format!(" exp in {}d", secs / 86400)
+                        }
+                    }
+                    None => " (session)".to_string(),
+                };
+                let mut flags = String::new();
+                if c.secure {
+                    flags.push_str(" secure");
+                }
+                if c.http_only {
+                    flags.push_str(" httponly");
+                }
+                let val_style = if expired {
+                    Style::default().fg(Color::DarkGray).add_modifier(Modifier::CROSSED_OUT)
+                } else {
+                    Style::default().fg(Color::LightYellow)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("{} = ", c.name),
+                        Style::default().fg(Color::LightBlue).bold(),
+                    ),
+                    Span::styled(c.value.clone(), val_style),
+                    Span::styled(exp, Style::default().fg(Color::DarkGray)),
+                    Span::styled(flags, Style::default().fg(Color::DarkGray).italic()),
+                ]));
+            }
+            lines.push(Line::raw(""));
+        }
+        lines
+    }
+
+    fn render_response_pane(&self, frame: &mut Frame, area: Rect) {
+        let (border_color, _) = pane_colors(self.focused == Pane::Response);
+        let v = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+        let titles: Vec<Line> = RESPONSE_TABS.iter().map(|t| Line::from(*t)).collect();
+        let tabs = Tabs::new(titles)
+            .select(self.response_tab)
+            .style(Style::default().fg(Color::DarkGray))
+            .highlight_style(Style::default().fg(Color::LightMagenta).bold());
+        frame.render_widget(tabs, v[0]);
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_color));
+
+        let lines = match (
+            &self.response,
+            RESPONSE_TABS[self.response_tab],
+            &self.script_logs,
+        ) {
+            (_, "Logs", logs) => render_logs_lines(logs),
+            (ResponseState::None, _, _) => vec![Line::from(Span::styled(
+                "(no response — press 's' to send)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ))],
+            (ResponseState::Pending { .. }, _, _) => vec![Line::from(Span::styled(
+                "(waiting for response…)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ))],
+            (ResponseState::Error(e), _, _) => vec![Line::from(Span::styled(
+                e.clone(),
+                Style::default().fg(Color::LightRed),
+            ))],
+            (ResponseState::Done(d), "Body", _) => {
+                let mut lines: Vec<Line<'static>> = d
+                    .body
+                    .lines()
+                    .map(|l| Line::from(Span::raw(l.to_string())))
+                    .collect();
+                if d.truncated {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "… (truncated; showing first {} of {})",
+                            format_size(RESPONSE_BODY_LIMIT),
+                            format_size(d.size_bytes)
+                        ),
+                        Style::default().fg(Color::DarkGray).italic(),
+                    )));
+                }
+                if lines.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "(empty body)",
+                        Style::default().fg(Color::DarkGray).italic(),
+                    )));
+                }
+                lines
+            }
+            (ResponseState::Done(d), "Headers", _) => d
+                .headers
+                .iter()
+                .map(|(k, v)| {
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{}: ", k),
+                            Style::default().fg(Color::LightBlue).bold(),
+                        ),
+                        Span::styled(v.clone(), Style::default().fg(Color::LightYellow)),
+                    ])
+                })
+                .collect(),
+            (ResponseState::Done(_), "Cookies", _) => self.render_cookie_lines(),
+            _ => Vec::new(),
+        };
+
+        let p = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
+        frame.render_widget(p, v[1]);
+    }
+}
+
+fn render_logs_lines(logs: &ScriptLogs) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if !logs.pre.ran && !logs.post.ran {
+        return vec![Line::from(Span::styled(
+            "(no scripts ran on the last send)",
+            Style::default().fg(Color::DarkGray).italic(),
+        ))];
+    }
+    push_log_section(&mut lines, "pre-request", &logs.pre);
+    if logs.pre.ran && logs.post.ran {
+        lines.push(Line::raw(""));
+    }
+    push_log_section(&mut lines, "post-response", &logs.post);
+    lines
+}
+
+fn push_log_section(lines: &mut Vec<Line<'static>>, title: &str, out: &ScriptOutput) {
+    if !out.ran {
+        return;
+    }
+    let lang = out.lang.map(|l| l.label()).unwrap_or("?");
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("── {title} ", ),
+            Style::default().fg(Color::LightMagenta).bold(),
+        ),
+        Span::styled(
+            format!("[{lang}] "),
+            Style::default().fg(Color::LightYellow),
+        ),
+        Span::styled(
+            format!("(exit {})", out.status),
+            Style::default().fg(if out.status == 0 {
+                Color::LightGreen
+            } else {
+                Color::LightRed
+            }),
+        ),
+    ]));
+    if !out.stdout.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "stdout:",
+            Style::default().fg(Color::LightCyan),
+        )));
+        for l in out.stdout.lines() {
+            lines.push(Line::from(Span::raw(l.to_string())));
+        }
+    }
+    if !out.stderr.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "stderr:",
+            Style::default().fg(Color::LightRed),
+        )));
+        for l in out.stderr.lines() {
+            lines.push(Line::from(Span::styled(
+                l.to_string(),
+                Style::default().fg(Color::LightRed),
+            )));
+        }
+    }
+}
+
+fn render_script_block(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    lang: ScriptLang,
+    text: &str,
+    focused: bool,
+    editing: bool,
+) {
+    let border_color = if focused {
+        if editing {
+            Color::LightGreen
+        } else {
+            Color::LightMagenta
+        }
+    } else {
+        Color::DarkGray
+    };
+    let title_color = if focused { Color::LightMagenta } else { Color::DarkGray };
+    let lang_color = match lang {
+        ScriptLang::Js => Color::LightYellow,
+        ScriptLang::Python => Color::LightBlue,
+    };
+    let title_line = vec![
+        Span::styled(format!(" {title} "), Style::default().fg(title_color)),
+        Span::styled(
+            format!("[{}] ", lang.label()),
+            Style::default().fg(lang_color).bold(),
+        ),
+        Span::styled("(t)", Style::default().fg(Color::DarkGray).italic()),
+        Span::raw(" "),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Line::from(title_line))
+        .border_style(Style::default().fg(border_color));
+
+    let mut lines: Vec<Line<'static>> = if text.is_empty() && !editing {
+        vec![Line::from(Span::styled(
+            "(empty — Enter to edit)",
+            Style::default().fg(Color::DarkGray).italic(),
+        ))]
+    } else {
+        text.split('\n')
+            .map(|l| Line::from(Span::raw(l.to_string())))
+            .collect()
+    };
+    if editing {
+        if let Some(last) = lines.last_mut() {
+            last.spans
+                .push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "▏",
+                Style::default().fg(Color::LightMagenta),
+            )));
+        }
+    }
+    let p = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
+    frame.render_widget(p, area);
+}
+
+fn body_kind_selector_line(active: BodyKind, kinds: &[BodyKind]) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        "type:  ",
+        Style::default().fg(Color::DarkGray),
+    )];
+    for (i, k) in kinds.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled("  ", Style::default()));
+        }
+        let style = if *k == active {
+            Style::default().fg(Color::Black).bg(Color::LightYellow).bold()
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        spans.push(Span::styled(format!(" {} ", k.label()), style));
+    }
+    spans.push(Span::styled(
+        "    (`t` next · `T` prev)",
+        Style::default().fg(Color::DarkGray).italic(),
+    ));
+    Line::from(spans)
+}
+
+fn auth_kind_selector_line(active: AuthKind, kinds: &[AuthKind]) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        "type:  ",
+        Style::default().fg(Color::DarkGray),
+    )];
+    for (i, k) in kinds.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled("  ", Style::default()));
+        }
+        let style = if *k == active {
+            Style::default().fg(Color::Black).bg(Color::LightYellow).bold()
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        spans.push(Span::styled(format!(" {} ", k.label()), style));
+    }
+    spans.push(Span::styled(
+        "    (`t` next · `T` prev)",
+        Style::default().fg(Color::DarkGray).italic(),
+    ));
+    Line::from(spans)
+}
+
+fn auth_field_line(
+    label: &str,
+    value: &str,
+    selected: bool,
+    editing: bool,
+    mask: bool,
+) -> Line<'static> {
+    let cursor_prefix = if selected { "▶ " } else { "  " };
+    let label_str = format!("{:<10}", label);
+    let display = if mask && !value.is_empty() {
+        "•".repeat(value.chars().count())
+    } else if value.is_empty() && !editing {
+        "(empty)".to_string()
+    } else {
+        value.to_string()
+    };
+    let value_style = if editing {
+        Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+    } else if value.is_empty() {
+        Style::default().fg(Color::DarkGray).italic()
+    } else {
+        Style::default().fg(Color::LightYellow)
+    };
+    let prefix_color = if selected { Color::LightMagenta } else { Color::DarkGray };
+    let mut spans = vec![
+        Span::styled(cursor_prefix, Style::default().fg(prefix_color).bold()),
+        Span::styled(label_str, Style::default().fg(Color::DarkGray)),
+        Span::styled(display, value_style),
+    ];
+    if editing {
+        spans.push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));
+    }
+    Line::from(spans)
+}
+
+fn pane_colors(focused: bool) -> (Color, Color) {
+    if focused {
+        (Color::LightMagenta, Color::LightMagenta)
+    } else {
+        (Color::DarkGray, Color::LightCyan)
+    }
+}
+
+fn method_color(method: &str) -> Color {
+    match method.to_ascii_uppercase().as_str() {
+        "GET" => Color::LightGreen,
+        "POST" => Color::LightYellow,
+        "PUT" => Color::LightCyan,
+        "PATCH" => Color::LightBlue,
+        "DELETE" => Color::LightRed,
+        "HEAD" => Color::Magenta,
+        "OPTIONS" => Color::Gray,
+        _ => Color::White,
+    }
+}
+
+fn prompt_line(
+    badge: &'static str,
+    bg: Color,
+    target: Option<String>,
+    input: &str,
+    suffix: &'static str,
+) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled(badge, Style::default().fg(Color::Black).bg(bg).bold()),
+        Span::raw(" "),
+    ];
+    if let Some(t) = target {
+        spans.push(Span::styled(t, Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(" → ", Style::default().fg(Color::DarkGray)));
+    }
+    spans.push(Span::raw(input.to_string()));
+    spans.push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));
+    spans.push(Span::styled(
+        suffix,
+        Style::default().fg(Color::DarkGray),
+    ));
+    Line::from(spans)
+}
+
+fn format_size(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    let b = bytes as f64;
+    if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct HistoryEntry {
+    ts: i64,
+    method: String,
+    url: String,
+    status: u16,
+    elapsed_ms: u128,
+    size_bytes: usize,
+    request_name: Option<String>,
+    env_name: Option<String>,
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Display-friendly mask for a token: keeps the first/last few chars,
+/// hides the middle. Empty input returns "(none)".
+fn mask_token(t: &str) -> String {
+    if t.is_empty() {
+        return "(none)".to_string();
+    }
+    let cs: Vec<char> = t.chars().collect();
+    if cs.len() <= 12 {
+        return "•".repeat(cs.len());
+    }
+    let head: String = cs.iter().take(4).collect();
+    let tail: String = cs.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("{}…{}", head, tail)
+}
+
+/// Truncate `s` to at most `max` chars, appending `…` if truncated.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Guess MIME from path extension. Falls back to `application/octet-stream`.
+fn guess_mime_from_path(path: &str) -> &'static str {
+    let p = path.to_ascii_lowercase();
+    let ext = p.rsplit('.').next().unwrap_or("");
+    match ext {
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "txt" | "log" | "md" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" => "application/javascript",
+        "csv" => "text/csv",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "wasm" => "application/wasm",
+        "yaml" | "yml" => "application/yaml",
+        _ => "application/octet-stream",
+    }
+}
+
+/// "5s ago", "2m ago", … from epoch micros.
+fn friendly_age(now_secs_now: i64, ts_micros: i64) -> String {
+    let secs = now_secs_now - ts_micros / 1_000_000;
+    if secs < 0 {
+        return "just now".into();
+    }
+    if secs < 5 {
+        return "just now".into();
+    }
+    if secs < 60 {
+        return format!("{}s ago", secs);
+    }
+    if secs < 3600 {
+        return format!("{}m ago", secs / 60);
+    }
+    if secs < 86400 {
+        return format!("{}h ago", secs / 3600);
+    }
+    format!("{}d ago", secs / 86400)
+}
+
+/// Largest byte index `< byte_idx` that lands on a UTF-8 char boundary.
+fn prev_char_boundary(s: &str, byte_idx: usize) -> usize {
+    if byte_idx == 0 {
+        return 0;
+    }
+    let mut i = byte_idx - 1;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Smallest byte index `> byte_idx` that lands on a UTF-8 char boundary.
+/// Generate a base64url-no-pad random string from `byte_count` random bytes.
+/// Reads `/dev/urandom`; falls back to a time-derived sequence if unavailable.
+fn random_b64url(byte_count: usize) -> String {
+    use base64::Engine;
+    use std::io::Read;
+    let mut buf = vec![0u8; byte_count];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_err() {
+            time_seed_bytes(&mut buf);
+        }
+    } else {
+        time_seed_bytes(&mut buf);
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&buf)
+}
+
+fn time_seed_bytes(buf: &mut [u8]) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = ((nanos >> ((i * 7) % 121)) ^ (i as u128 * 0x9E3779B97F4A7C15)) as u8;
+    }
+}
+
+/// PKCE S256 challenge: base64url-no-pad(SHA-256(verifier)).
+fn pkce_challenge(verifier: &str) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(h.finalize())
+}
+
+/// Extract `code=...` from a pasted redirect URL, or return None if the input
+/// already looks like a bare code (no `?` / `=`).
+fn extract_oauth_code(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if !s.contains('?') && !s.contains('=') {
+        return None;
+    }
+    let q = s.split_once('?').map(|(_, q)| q).unwrap_or(s);
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "code" {
+                return Some(urlencoding_decode(v));
+            }
+        }
+    }
+    None
+}
+
+async fn perform_oauth_token_fetch(
+    token_url: String,
+    form: Vec<(String, String)>,
+    client_id: String,
+    client_secret: String,
+) -> OAuthMsg {
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return OAuthMsg::Error(format!("client: {e}")),
+    };
+    let mut req = client.post(&token_url).form(&form);
+    // Some servers require Basic-auth client credentials in addition to
+    // the form fields (RFC 6749 §2.3.1). Only set when both are non-empty.
+    if !client_id.is_empty() && !client_secret.is_empty() {
+        req = req.basic_auth(&client_id, Some(&client_secret));
+    }
+    req = req.header("accept", "application/json");
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return OAuthMsg::Error(format!("request: {e}")),
+    };
+    let status = resp.status();
+    let text = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => return OAuthMsg::Error(format!("read body: {e}")),
+    };
+    if !status.is_success() {
+        return OAuthMsg::Error(format!("{} {}", status.as_u16(), text));
+    }
+    let json: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => return OAuthMsg::Error(format!("non-json response: {} (body: {})", e, text)),
+    };
+    let access = json
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if access.is_empty() {
+        return OAuthMsg::Error(format!("no access_token in response: {}", text));
+    }
+    let refresh = json
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let expires_in = json
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    OAuthMsg::Done {
+        access_token: access,
+        refresh_token: refresh,
+        expires_in,
+    }
+}
+
+fn next_char_boundary(s: &str, byte_idx: usize) -> usize {
+    let len = s.len();
+    if byte_idx >= len {
+        return len;
+    }
+    let mut i = byte_idx + 1;
+    while i < len && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn now_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+fn host_of(url: &str) -> Option<String> {
+    let after_scheme = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host_part = after_scheme.split('/').next().unwrap_or("");
+    let host = host_part.split('@').last().unwrap_or(host_part);
+    let host = host.split(':').next().unwrap_or(host);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+fn matches_host(cookie_domain: &str, request_host: &str) -> bool {
+    let dom = cookie_domain.trim_start_matches('.').to_ascii_lowercase();
+    if dom.is_empty() {
+        return true;
+    }
+    request_host == dom || request_host.ends_with(&format!(".{dom}"))
+}
+
+impl StoredCookie {
+    fn is_expired(&self, now_secs: i64) -> bool {
+        match self.expires_at {
+            Some(exp) => exp <= now_secs,
+            None => false,
+        }
+    }
+}
+
+fn parse_set_cookie(raw: &str, request_host: &str) -> Option<StoredCookie> {
+    let mut parts = raw.split(';').map(str::trim).filter(|s| !s.is_empty());
+    let first = parts.next()?;
+    let (name, value) = first.split_once('=')?;
+    let mut cookie = StoredCookie {
+        name: name.trim().to_string(),
+        value: value.trim().to_string(),
+        domain: request_host.to_string(),
+        path: "/".into(),
+        secure: false,
+        http_only: false,
+        expires_at: None,
+    };
+    let mut max_age: Option<i64> = None;
+    let mut explicit_expires: Option<i64> = None;
+    for attr in parts {
+        if attr.eq_ignore_ascii_case("secure") {
+            cookie.secure = true;
+            continue;
+        }
+        if attr.eq_ignore_ascii_case("httponly") {
+            cookie.http_only = true;
+            continue;
+        }
+        if let Some((k, v)) = attr.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            match k.to_ascii_lowercase().as_str() {
+                "domain" => cookie.domain = v.trim_start_matches('.').to_ascii_lowercase(),
+                "path" => cookie.path = v.to_string(),
+                "expires" => {
+                    if let Ok(parsed) = parse_http_date(v) {
+                        explicit_expires = Some(parsed);
+                    }
+                }
+                "max-age" => {
+                    if let Ok(secs) = v.parse::<i64>() {
+                        max_age = Some(now_secs().saturating_add(secs));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    cookie.expires_at = max_age.or(explicit_expires);
+    if cookie.name.is_empty() {
+        return None;
+    }
+    Some(cookie)
+}
+
+/// Tiny IMF-fixdate parser. Accepts the canonical "Sun, 06 Nov 1994
+/// 08:49:37 GMT" form. Returns unix-secs on success. Good enough for
+/// cookies; not a general HTTP-date parser.
+fn parse_http_date(s: &str) -> Result<i64, ()> {
+    // We don't pull chrono just for this — rough best-effort: extract
+    // Y/M/D/H/M/S, compute days-since-epoch ourselves.
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 6 {
+        return Err(());
+    }
+    // Format: [Day,] DD Mon YYYY HH:MM:SS GMT
+    let (day_idx, mon_idx, year_idx, time_idx) = if parts[0].ends_with(',') {
+        (1, 2, 3, 4)
+    } else {
+        (0, 1, 2, 3)
+    };
+    let day: i64 = parts.get(day_idx).ok_or(())?.parse().map_err(|_| ())?;
+    let month = match parts.get(mon_idx).ok_or(())?.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return Err(()),
+    };
+    let year: i64 = parts.get(year_idx).ok_or(())?.parse().map_err(|_| ())?;
+    let time = parts.get(time_idx).ok_or(())?;
+    let mut tparts = time.split(':');
+    let h: i64 = tparts.next().ok_or(())?.parse().map_err(|_| ())?;
+    let m: i64 = tparts.next().ok_or(())?.parse().map_err(|_| ())?;
+    let s: i64 = tparts.next().ok_or(())?.parse().map_err(|_| ())?;
+    Ok(days_from_civil(year, month as u32, day as u32) * 86400 + h * 3600 + m * 60 + s)
+}
+
+/// Howard Hinnant's days-from-civil. Good for any year.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let doy =
+        (153u64 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+struct ParsedCurl {
+    method: String,
+    url: String,
+    params: Vec<KvPair>,
+    headers: Vec<KvPair>,
+    body: Option<String>,
+    body_content_type: Option<String>,
+    body_form: Option<Vec<KvPair>>,
+    body_kind: Option<BodyKind>,
+    basic_user: Option<String>,
+    basic_pass: Option<String>,
+    timeout_ms: Option<u64>,
+    follow_redirects: bool,
+}
+
+fn parse_curl(input: &str) -> Option<ParsedCurl> {
+    let collapsed = input.replace("\\\n", " ").replace("\\\r\n", " ");
+    let trimmed = collapsed.trim().trim_start_matches("$ ");
+    let trimmed = trimmed
+        .strip_prefix("curl ")
+        .or_else(|| trimmed.strip_prefix("curl"))
+        .unwrap_or(trimmed)
+        .trim();
+    let tokens = shell_words::split(trimmed).ok()?;
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut method = String::new();
+    let mut url = String::new();
+    let mut headers: Vec<KvPair> = Vec::new();
+    let mut data_pieces: Vec<String> = Vec::new();
+    let mut data_urlencoded: Vec<KvPair> = Vec::new();
+    let mut basic_user: Option<String> = None;
+    let mut basic_pass: Option<String> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut follow_redirects = false;
+    let mut force_get = false;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].clone();
+        let next = || tokens.get(i + 1).cloned();
+        match tok.as_str() {
+            "-X" | "--request" => {
+                if let Some(v) = next() {
+                    method = v.to_uppercase();
+                    i += 2;
+                    continue;
+                }
+            }
+            "-H" | "--header" => {
+                if let Some(v) = next() {
+                    if let Some((k, v)) = v.split_once(':') {
+                        headers.push(KvPair {
+                            key: k.trim().to_string(),
+                            value: v.trim().to_string(),
+                            enabled: true,
+                        });
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" => {
+                if let Some(v) = next() {
+                    data_pieces.push(v);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--data-urlencode" => {
+                if let Some(v) = next() {
+                    if let Some((k, val)) = v.split_once('=') {
+                        data_urlencoded.push(KvPair {
+                            key: k.to_string(),
+                            value: val.to_string(),
+                            enabled: true,
+                        });
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "--json" => {
+                // curl 7.82+: shorthand for `-d <body> -H Content-Type:application/json`.
+                if let Some(v) = next() {
+                    data_pieces.push(v);
+                    headers.push(KvPair {
+                        key: "Content-Type".into(),
+                        value: "application/json".into(),
+                        enabled: true,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            "-u" | "--user" => {
+                if let Some(v) = next() {
+                    if let Some((u, p)) = v.split_once(':') {
+                        basic_user = Some(u.to_string());
+                        basic_pass = Some(p.to_string());
+                    } else {
+                        basic_user = Some(v);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "-G" | "--get" => {
+                force_get = true;
+                i += 1;
+                continue;
+            }
+            "-L" | "--location" | "--location-trusted" => {
+                follow_redirects = true;
+                i += 1;
+                continue;
+            }
+            "--max-time" => {
+                if let Some(v) = next() {
+                    if let Ok(secs) = v.parse::<f64>() {
+                        timeout_ms = Some((secs * 1000.0) as u64);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            "-A" | "--user-agent" => {
+                if let Some(v) = next() {
+                    headers.push(KvPair {
+                        key: "User-Agent".into(),
+                        value: v,
+                        enabled: true,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            "-e" | "--referer" => {
+                if let Some(v) = next() {
+                    headers.push(KvPair {
+                        key: "Referer".into(),
+                        value: v,
+                        enabled: true,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            // Flags we silently accept and ignore.
+            "-k" | "--insecure" | "--compressed" | "-s" | "--silent" | "-i"
+            | "--include" | "-v" | "--verbose" | "-f" | "--fail" => {
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        // Treat anything starting with `-` we don't recognise as
+        // option-with-arg (skip both); plain tokens that look like a
+        // URL go to `url`.
+        if tok.starts_with("--") || (tok.starts_with('-') && tok.len() > 1) {
+            // Accept unknown long flags with =value form too.
+            if tok.contains('=') {
+                i += 1;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        if url.is_empty() {
+            url = tok;
+        }
+        i += 1;
+    }
+
+    if url.is_empty() {
+        return None;
+    }
+
+    // Split url into base + query string so we get `params`.
+    let (base, query) = match url.split_once('?') {
+        Some((b, q)) => (b.to_string(), q.to_string()),
+        None => (url.clone(), String::new()),
+    };
+    let mut params: Vec<KvPair> = Vec::new();
+    if !query.is_empty() {
+        for piece in query.split('&') {
+            let (k, v) = piece.split_once('=').unwrap_or((piece, ""));
+            params.push(KvPair {
+                key: urlencoding_decode(k),
+                value: urlencoding_decode(v),
+                enabled: true,
+            });
+        }
+    }
+
+    let body_text = if data_pieces.is_empty() {
+        None
+    } else {
+        Some(data_pieces.join("&"))
+    };
+
+    // Method defaulting: explicit -X wins. With data and no -X → POST.
+    // -G with data → GET (data goes into the query string).
+    if method.is_empty() {
+        if force_get {
+            method = "GET".into();
+        } else if body_text.is_some() || !data_urlencoded.is_empty() {
+            method = "POST".into();
+        } else {
+            method = "GET".into();
+        }
+    }
+    // -G converts data into params.
+    let mut data_for_body = body_text;
+    if force_get {
+        if let Some(b) = data_for_body.take() {
+            for piece in b.split('&') {
+                let (k, v) = piece.split_once('=').unwrap_or((piece, ""));
+                params.push(KvPair {
+                    key: urlencoding_decode(k),
+                    value: urlencoding_decode(v),
+                    enabled: true,
+                });
+            }
+        }
+        for p in data_urlencoded.drain(..) {
+            params.push(p);
+        }
+    }
+    // Pull Content-Type out of headers for the body kind hint.
+    let body_content_type = headers
+        .iter()
+        .find(|h| h.key.eq_ignore_ascii_case("content-type"))
+        .map(|h| h.value.clone());
+    let body_kind = body_content_type.as_deref().map(|ct| {
+        if ct.contains("application/json") {
+            BodyKind::Json
+        } else if ct.contains("application/x-www-form-urlencoded") {
+            BodyKind::Raw // form-encoded is rendered as Raw text by curl semantics
+        } else {
+            BodyKind::Raw
+        }
+    });
+
+    Some(ParsedCurl {
+        method,
+        url: base,
+        params,
+        headers,
+        body: data_for_body,
+        body_content_type,
+        body_form: if data_urlencoded.is_empty() {
+            None
+        } else {
+            Some(data_urlencoded)
+        },
+        body_kind,
+        basic_user,
+        basic_pass,
+        timeout_ms,
+        follow_redirects,
+    })
+}
+
+fn urlencoding_decode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'+' {
+            out.push(' ');
+            i += 1;
+        } else if b == b'%' && i + 2 < bytes.len() {
+            let hi = hex_digit(bytes[i + 1]);
+            let lo = hex_digit(bytes[i + 2]);
+            match (hi, lo) {
+                (Some(h), Some(l)) => {
+                    out.push(((h << 4) | l) as char);
+                    i += 3;
+                }
+                _ => {
+                    out.push(b as char);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// If `cursor` falls inside (or immediately after the closing `}}` of)
+/// a `{{name}}` substring of `text`, return the trimmed `name`.
+/// Whitespace inside the braces (`{{ name }}`) is tolerated — kludge's
+/// `apply_vars` is strict, but it's nice to surface the hover for the
+/// common-typo case so the user can see what they meant.
+fn var_at_cursor(text: &str, cursor: usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            let start = i;
+            let mut j = i + 2;
+            let mut found = false;
+            while j + 1 <= bytes.len() {
+                if j + 1 < bytes.len() && bytes[j] == b'}' && bytes[j + 1] == b'}' {
+                    let end = j + 2;
+                    if cursor >= start && cursor <= end {
+                        let name = text.get(start + 2..j)?.trim();
+                        if !name.is_empty() {
+                            return Some(name.to_string());
+                        }
+                    }
+                    i = end;
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
+                break;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn apply_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
+    // Iterate so values may reference other variables. Capped to keep
+    // accidental cycles (`{{a}} = {{b}}; {{b}} = {{a}}`) from looping
+    // forever; nested two-three levels deep is the realistic case.
+    let mut prev = input.to_string();
+    for _ in 0..8 {
+        let mut next = prev.clone();
+        for (k, v) in vars {
+            let pat = format!("{{{{{}}}}}", k);
+            next = next.replace(&pat, v);
+        }
+        if next == prev {
+            return next;
+        }
+        prev = next;
+    }
+    prev
+}
+
+fn pretty_json(body: &str, headers: &[(String, String)]) -> Option<String> {
+    let is_json = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type")
+            && v.to_ascii_lowercase().contains("json")
+    });
+    if !is_json {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    serde_json::to_string_pretty(&value).ok()
+}
+
+fn load_collections(tree: &sled::Tree) -> Vec<Collection> {
+    let mut out: Vec<Collection> = Vec::new();
+    let mut legacy_default: Option<Collection> = None;
+    let mut legacy_keys: Vec<sled::IVec> = Vec::new();
+
+    for entry in tree.iter() {
+        let Ok((k, v)) = entry else { continue };
+        if let Ok(c) = serde_json::from_slice::<Collection>(&v) {
+            if !c.name.is_empty() {
+                out.push(c);
+                continue;
+            }
+        }
+        if let Ok(r) = serde_json::from_slice::<SavedRequest>(&v) {
+            let bucket = legacy_default.get_or_insert_with(|| Collection {
+                name: "default".into(),
+                requests: Vec::new(),
+                vars: Vec::new(),
+            });
+            bucket.requests.push(r);
+            legacy_keys.push(k);
+        }
+    }
+
+    if let Some(def) = legacy_default {
+        for k in legacy_keys {
+            let _ = tree.remove(k);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&def) {
+            let _ = tree.insert(def.name.as_bytes(), bytes);
+        }
+        if !out.iter().any(|c| c.name == def.name) {
+            out.push(def);
+        }
+        let _ = tree.flush();
+    }
+
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+fn load_envs(tree: &sled::Tree) -> Vec<Env> {
+    let mut out: Vec<Env> = Vec::new();
+    let mut to_resave: Vec<Env> = Vec::new();
+    for entry in tree.iter() {
+        let Ok((_, v)) = entry else { continue };
+        if let Ok(e) = serde_json::from_slice::<Env>(&v) {
+            if !e.name.is_empty() {
+                out.push(e);
+                continue;
+            }
+        }
+        if let Ok(legacy) = serde_json::from_slice::<LegacyEnv>(&v) {
+            let migrated = Env {
+                name: legacy.name,
+                vars: legacy
+                    .vars
+                    .into_iter()
+                    .map(|(k, v)| KvPair {
+                        key: k,
+                        value: v,
+                        enabled: true,
+                    })
+                    .collect(),
+                cookies: Vec::new(),
+            };
+            if !migrated.name.is_empty() {
+                to_resave.push(migrated.clone());
+                out.push(migrated);
+            }
+        }
+    }
+    for e in to_resave {
+        if let Ok(bytes) = serde_json::to_vec(&e) {
+            let _ = tree.insert(e.name.as_bytes(), bytes);
+        }
+    }
+    if !out.is_empty() {
+        let _ = tree.flush();
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+fn read_active_env(meta: &sled::Tree, envs: &[Env]) -> Option<usize> {
+    let v = meta.get(META_ACTIVE_ENV).ok().flatten()?;
+    let name = String::from_utf8_lossy(&v).into_owned();
+    envs.iter().position(|e| e.name == name)
+}
+
+// ---- send pipeline (runs on tokio runtime thread) -----------------------
+
+async fn run_send_pipeline(
+    tx: mpsc::Sender<SendMsg>,
+    method: String,
+    url: String,
+    headers: Vec<KvPair>,
+    params: Vec<KvPair>,
+    body: String,
+    body_kind: BodyKind,
+    body_content_type: String,
+    body_form: Vec<KvPair>,
+    body_multipart: Vec<MultipartRow>,
+    auth: Auth,
+    cookies_to_send: Vec<(String, String)>,
+    timeout_ms: u64,
+    follow_redirects: bool,
+    max_redirects: u32,
+    env_name: String,
+    env_vars: BTreeMap<String, String>,
+    pre_script: Option<ScriptSpec>,
+    post_script: Option<ScriptSpec>,
+) {
+    let mut state = WorkingState {
+        method,
+        url,
+        headers,
+        params,
+        body,
+        body_kind,
+        body_content_type,
+        body_form,
+        body_multipart,
+        auth,
+    };
+    let mut env_updates: Vec<(String, String)> = Vec::new();
+
+    let pre_log = if let Some(spec) = pre_script {
+        let lang = spec.lang;
+        let ctx = build_pre_context(&env_name, &env_vars, &state);
+        let raw = run_script_async(spec, ctx).await;
+        let mut out = ScriptOutput {
+            ran: true,
+            lang: Some(lang),
+            stdout: raw.stdout.clone(),
+            stderr: raw.stderr.clone(),
+            status: raw.status,
+        };
+        if let Some(mut_set) = parse_mutations(&raw.stdout) {
+            apply_mutations_pre(&mut state, &mut env_updates, mut_set);
+            out.stdout.push_str("\n[applied script mutations]\n");
+        }
+        out
+    } else {
+        ScriptOutput::default()
+    };
+
+    let send_started = Instant::now();
+    let send_outcome = perform_send(
+        &state,
+        &env_vars,
+        &cookies_to_send,
+        timeout_ms,
+        follow_redirects,
+        max_redirects,
+    )
+    .await;
+
+    match send_outcome {
+        Ok(resp) => {
+            let elapsed_ms = send_started.elapsed().as_millis();
+            let DoneResponseRaw {
+                status,
+                status_text,
+                headers,
+                body,
+                truncated,
+                size_bytes,
+            } = resp;
+
+            let post_log = if let Some(spec) = post_script {
+                let lang = spec.lang;
+                let ctx =
+                    build_post_context(&env_name, &env_vars, &state, status, &headers, &body);
+                let raw = run_script_async(spec, ctx).await;
+                let mut out = ScriptOutput {
+                    ran: true,
+                    lang: Some(lang),
+                    stdout: raw.stdout.clone(),
+                    stderr: raw.stderr.clone(),
+                    status: raw.status,
+                };
+                if let Some(mut_set) = parse_mutations(&raw.stdout) {
+                    apply_mutations_post(&mut env_updates, mut_set);
+                    out.stdout.push_str("\n[applied script mutations]\n");
+                }
+                out
+            } else {
+                ScriptOutput::default()
+            };
+
+            let final_resp = DoneResponse {
+                method: state.method.clone(),
+                url: apply_vars(&state.url, &env_vars),
+                status,
+                status_text,
+                headers,
+                body,
+                truncated,
+                elapsed_ms,
+                size_bytes,
+            };
+            let _ = tx.send(SendMsg::Done {
+                response: final_resp,
+                pre_log,
+                post_log,
+                env_updates,
+            });
+        }
+        Err(message) => {
+            let post_log = ScriptOutput::default();
+            let _ = tx.send(SendMsg::Error {
+                message,
+                pre_log,
+                post_log,
+                env_updates,
+            });
+        }
+    }
+}
+
+struct WorkingState {
+    method: String,
+    url: String,
+    headers: Vec<KvPair>,
+    params: Vec<KvPair>,
+    body: String,
+    body_kind: BodyKind,
+    body_content_type: String,
+    body_form: Vec<KvPair>,
+    body_multipart: Vec<MultipartRow>,
+    auth: Auth,
+}
+
+struct DoneResponseRaw {
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    body: String,
+    truncated: bool,
+    size_bytes: usize,
+}
+
+async fn perform_send(
+    state: &WorkingState,
+    env_vars: &BTreeMap<String, String>,
+    cookies_to_send: &[(String, String)],
+    timeout_ms: u64,
+    follow_redirects: bool,
+    max_redirects: u32,
+) -> Result<DoneResponseRaw, String> {
+    let parsed_method = state
+        .method
+        .parse::<reqwest::Method>()
+        .map_err(|e| format!("bad method: {e}"))?;
+    let final_url = apply_vars(&state.url, env_vars);
+    let mut builder = reqwest::Client::builder();
+    if timeout_ms > 0 {
+        builder = builder.timeout(std::time::Duration::from_millis(timeout_ms));
+    }
+    builder = builder.redirect(if follow_redirects {
+        reqwest::redirect::Policy::limited(max_redirects.max(1) as usize)
+    } else {
+        reqwest::redirect::Policy::none()
+    });
+    let client = builder.build().map_err(|e| format!("client: {e}"))?;
+    let mut req_b = client.request(parsed_method, &final_url);
+
+    // params (query string)
+    let mut pairs: Vec<(String, String)> = state
+        .params
+        .iter()
+        .filter(|p| p.enabled && !p.key.is_empty())
+        .map(|p| (apply_vars(&p.key, env_vars), apply_vars(&p.value, env_vars)))
+        .collect();
+
+    // auth — applied first so user headers can override.
+    let mut auth_headers: Vec<(String, String)> = Vec::new();
+    match state.auth.kind {
+        AuthKind::None => {}
+        AuthKind::Bearer => {
+            let token = apply_vars(&state.auth.bearer_token, env_vars);
+            if !token.is_empty() {
+                auth_headers.push(("Authorization".into(), format!("Bearer {token}")));
+            }
+        }
+        AuthKind::Basic => {
+            use base64::{engine::general_purpose::STANDARD as B64, Engine};
+            let user = apply_vars(&state.auth.basic_username, env_vars);
+            let pass = apply_vars(&state.auth.basic_password, env_vars);
+            if !user.is_empty() || !pass.is_empty() {
+                let creds = format!("{user}:{pass}");
+                auth_headers.push((
+                    "Authorization".into(),
+                    format!("Basic {}", B64.encode(creds)),
+                ));
+            }
+        }
+        AuthKind::ApiKey => {
+            let name = apply_vars(&state.auth.api_key_name, env_vars);
+            let value = apply_vars(&state.auth.api_key_value, env_vars);
+            if !name.is_empty() {
+                match state.auth.api_key_in {
+                    ApiKeyLocation::Header => auth_headers.push((name, value)),
+                    ApiKeyLocation::Query => pairs.push((name, value)),
+                }
+            }
+        }
+        AuthKind::OAuth2 => {
+            let token = apply_vars(&state.auth.oauth.access_token, env_vars);
+            if !token.is_empty() {
+                auth_headers.push(("Authorization".into(), format!("Bearer {token}")));
+            }
+        }
+    }
+
+    if !pairs.is_empty() {
+        req_b = req_b.query(&pairs);
+    }
+    for (k, v) in &auth_headers {
+        req_b = req_b.header(k, v);
+    }
+
+    // Cookie jar — skip when the user already set their own Cookie header.
+    let user_set_cookie = state
+        .headers
+        .iter()
+        .any(|h| h.enabled && h.key.eq_ignore_ascii_case("cookie"));
+    if !user_set_cookie && !cookies_to_send.is_empty() {
+        let joined = cookies_to_send
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        req_b = req_b.header("cookie", joined);
+    }
+
+    for h in state.headers.iter().filter(|h| h.enabled && !h.key.is_empty()) {
+        let k = apply_vars(&h.key, env_vars);
+        let v = apply_vars(&h.value, env_vars);
+        req_b = req_b.header(&k, &v);
+    }
+
+    // body — kind drives Content-Type + payload.
+    let user_set_content_type = state
+        .headers
+        .iter()
+        .any(|h| h.enabled && h.key.eq_ignore_ascii_case("content-type"));
+    match state.body_kind {
+        BodyKind::None => {}
+        BodyKind::Raw => {
+            if !state.body.is_empty() {
+                let b = apply_vars(&state.body, env_vars);
+                req_b = req_b.body(b);
+            }
+            if !user_set_content_type && !state.body_content_type.trim().is_empty() {
+                req_b = req_b.header(
+                    "content-type",
+                    apply_vars(state.body_content_type.trim(), env_vars),
+                );
+            }
+        }
+        BodyKind::Json => {
+            let b = apply_vars(&state.body, env_vars);
+            req_b = req_b.body(b);
+            if !user_set_content_type {
+                req_b = req_b.header("content-type", "application/json");
+            }
+        }
+        BodyKind::Form => {
+            let pairs: Vec<(String, String)> = state
+                .body_form
+                .iter()
+                .filter(|p| p.enabled && !p.key.is_empty())
+                .map(|p| (apply_vars(&p.key, env_vars), apply_vars(&p.value, env_vars)))
+                .collect();
+            let body = serde_urlencoded::to_string(&pairs).unwrap_or_default();
+            req_b = req_b.body(body);
+            if !user_set_content_type {
+                req_b = req_b.header(
+                    "content-type",
+                    "application/x-www-form-urlencoded",
+                );
+            }
+        }
+        BodyKind::Multipart => {
+            let mut form = reqwest::multipart::Form::new();
+            for row in state
+                .body_multipart
+                .iter()
+                .filter(|r| r.enabled && !r.name.is_empty())
+            {
+                let name = apply_vars(&row.name, env_vars);
+                let value = apply_vars(&row.value, env_vars);
+                if row.is_file {
+                    let path = std::path::Path::new(&value);
+                    let bytes = match tokio::fs::read(path).await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return Err(format!(
+                                "multipart: failed to read '{}': {}",
+                                value, e
+                            ));
+                        }
+                    };
+                    let filename = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "upload".to_string());
+                    let mut part = reqwest::multipart::Part::bytes(bytes).file_name(filename);
+                    let ct = apply_vars(row.content_type.trim(), env_vars);
+                    let ct = if ct.is_empty() {
+                        guess_mime_from_path(&value).to_string()
+                    } else {
+                        ct
+                    };
+                    part = part
+                        .mime_str(&ct)
+                        .map_err(|e| format!("multipart: bad content-type '{}': {}", ct, e))?;
+                    form = form.part(name, part);
+                } else {
+                    form = form.text(name, value);
+                }
+            }
+            req_b = req_b.multipart(form);
+            // reqwest sets the multipart Content-Type with boundary itself.
+        }
+    }
+    let req = req_b.build().map_err(|e| format!("build: {e}"))?;
+    let resp = client
+        .execute(req)
+        .await
+        .map_err(|e| format!("request: {e}"))?;
+    let status = resp.status();
+    let headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_string(),
+                v.to_str().unwrap_or("<binary>").to_string(),
+            )
+        })
+        .collect();
+    let bytes = resp.bytes().await.map_err(|e| format!("body: {e}"))?;
+    let size_bytes = bytes.len();
+    let truncated = size_bytes > RESPONSE_BODY_LIMIT;
+    let slice = if truncated {
+        &bytes[..RESPONSE_BODY_LIMIT]
+    } else {
+        &bytes[..]
+    };
+    let body = String::from_utf8_lossy(slice).into_owned();
+    let body = pretty_json(&body, &headers).unwrap_or(body);
+    Ok(DoneResponseRaw {
+        status: status.as_u16(),
+        status_text: status.canonical_reason().unwrap_or("").to_string(),
+        headers,
+        body,
+        truncated,
+        size_bytes,
+    })
+}
+
+#[derive(Default, Clone)]
+struct RawScriptOutput {
+    stdout: String,
+    stderr: String,
+    status: i32,
+}
+
+async fn run_script_async(spec: ScriptSpec, ctx_json: String) -> RawScriptOutput {
+    use std::process::Stdio;
+    let (program, flag) = match spec.lang {
+        ScriptLang::Js => ("node", "-e"),
+        ScriptLang::Python => ("python3", "-c"),
+    };
+    let result = tokio::process::Command::new(program)
+        .arg(flag)
+        .arg(&spec.code)
+        .env("KLUDGE_CTX", &ctx_json)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await;
+    match result {
+        Ok(out) => RawScriptOutput {
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            status: out.status.code().unwrap_or(-1),
+        },
+        Err(e) => RawScriptOutput {
+            stdout: String::new(),
+            stderr: format!("spawn '{program}' failed: {e}"),
+            status: -1,
+        },
+    }
+}
+
+fn build_pre_context(
+    env_name: &str,
+    env_vars: &BTreeMap<String, String>,
+    state: &WorkingState,
+) -> String {
+    let ctx = serde_json::json!({
+        "phase": "pre",
+        "request": serialize_request(state),
+        "env": { "name": env_name, "vars": env_vars },
+    });
+    serde_json::to_string(&ctx).unwrap_or_else(|_| "{}".into())
+}
+
+fn build_post_context(
+    env_name: &str,
+    env_vars: &BTreeMap<String, String>,
+    state: &WorkingState,
+    status: u16,
+    headers: &[(String, String)],
+    body: &str,
+) -> String {
+    let parsed_body: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let ctx = serde_json::json!({
+        "phase": "post",
+        "request": serialize_request(state),
+        "env": { "name": env_name, "vars": env_vars },
+        "response": {
+            "status": status,
+            "headers": headers.iter().map(|(k, v)| serde_json::json!([k, v])).collect::<Vec<_>>(),
+            "body": body,
+            "json": parsed_body,
+        },
+    });
+    serde_json::to_string(&ctx).unwrap_or_else(|_| "{}".into())
+}
+
+fn serialize_request(state: &WorkingState) -> serde_json::Value {
+    serde_json::json!({
+        "method": state.method,
+        "url": state.url,
+        "headers": state.headers,
+        "params": state.params,
+        "body": state.body,
+    })
+}
+
+#[derive(Deserialize, Default)]
+struct ScriptMutations {
+    #[serde(default)]
+    set_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    set_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    set_url: Option<String>,
+    #[serde(default)]
+    set_method: Option<String>,
+    #[serde(default)]
+    set_body: Option<String>,
+}
+
+fn parse_mutations(stdout: &str) -> Option<ScriptMutations> {
+    if let Ok(m) = serde_json::from_str::<ScriptMutations>(stdout.trim()) {
+        return Some(m);
+    }
+    let last = stdout
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .last()?;
+    serde_json::from_str::<ScriptMutations>(last).ok()
+}
+
+fn apply_mutations_pre(
+    state: &mut WorkingState,
+    env_updates: &mut Vec<(String, String)>,
+    m: ScriptMutations,
+) {
+    if let Some(u) = m.set_url {
+        state.url = u;
+    }
+    if let Some(meth) = m.set_method {
+        state.method = meth;
+    }
+    if let Some(b) = m.set_body {
+        state.body = b;
+    }
+    for (k, v) in m.set_headers {
+        if let Some(p) = state.headers.iter_mut().find(|p| p.key == k) {
+            p.value = v;
+            p.enabled = true;
+        } else {
+            state.headers.push(KvPair {
+                key: k,
+                value: v,
+                enabled: true,
+            });
+        }
+    }
+    for (k, v) in m.set_vars {
+        env_updates.push((k, v));
+    }
+}
+
+fn apply_mutations_post(env_updates: &mut Vec<(String, String)>, m: ScriptMutations) {
+    for (k, v) in m.set_vars {
+        env_updates.push((k, v));
+    }
+}
+
+#[cfg(test)]
+mod var_hover_tests {
+    use super::var_at_cursor;
+
+    #[test]
+    fn cursor_inside_braces_finds_name() {
+        // text: "https://api/{{user_id}}/posts"
+        //                    ^ cursor at byte 14 — inside `{{user_id}}`
+        let s = "https://api/{{user_id}}/posts";
+        assert_eq!(var_at_cursor(s, 14), Some("user_id".into()));
+    }
+
+    #[test]
+    fn cursor_at_opening_brace_finds_name() {
+        let s = "https://api/{{user_id}}/posts";
+        let pos = s.find("{{").unwrap();
+        assert_eq!(var_at_cursor(s, pos), Some("user_id".into()));
+    }
+
+    #[test]
+    fn cursor_just_past_closing_brace_finds_name() {
+        // Right after `}}` — still considered inside the token so the
+        // hover stays visible while the user types after it.
+        let s = "{{user_id}}/posts";
+        assert_eq!(var_at_cursor(s, "{{user_id}}".len()), Some("user_id".into()));
+    }
+
+    #[test]
+    fn cursor_outside_returns_none() {
+        let s = "{{a}} plus {{b}}";
+        // Cursor between the two tokens, in the literal " plus " span.
+        let pos = s.find(" plus ").unwrap() + 3;
+        assert_eq!(var_at_cursor(s, pos), None);
+    }
+
+    #[test]
+    fn second_var_in_string_resolves() {
+        let s = "{{a}} plus {{b}}";
+        let pos = s.rfind("{{").unwrap() + 2;
+        assert_eq!(var_at_cursor(s, pos), Some("b".into()));
+    }
+
+    #[test]
+    fn whitespace_in_braces_tolerated() {
+        // `apply_vars` is strict but the hover is forgiving.
+        let s = "{{ user_id }}";
+        assert_eq!(var_at_cursor(s, 5), Some("user_id".into()));
+    }
+
+    #[test]
+    fn unclosed_braces_are_ignored() {
+        let s = "look {{here";
+        assert_eq!(var_at_cursor(s, 7), None);
+    }
+
+    #[test]
+    fn empty_var_is_none() {
+        let s = "{{}}";
+        assert_eq!(var_at_cursor(s, 2), None);
+    }
+}

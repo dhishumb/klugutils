@@ -1744,9 +1744,11 @@ dependencies = [
  "kludge-lsp",
  "kludge-storage",
  "kludge-tab-api",
+ "kludge-tab-db",
  "kludge-tab-editor",
  "kludge-tab-explorer",
  "kludge-tab-git",
+ "kludge-tab-http",
  "lsp-types",
  "portable-pty",
  "ratatui",
@@ -1803,6 +1805,16 @@ dependencies = [
 [[package]]
 name = "kludge-tab-db"
 version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "kludge-agents",
+ "kludge-storage",
+ "kludge-tab-api",
+ "ratatui",
+ "serde_json",
+ "sled",
+ "tokio",
+]
 
 [[package]]
 name = "kludge-tab-editor"
@@ -1861,6 +1873,23 @@ dependencies = [
 [[package]]
 name = "kludge-tab-http"
 version = "0.1.0"
+dependencies = [
+ "arboard",
+ "base64",
+ "crossterm",
+ "kludge-storage",
+ "kludge-tab-api",
+ "ratatui",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2",
+ "shell-words",
+ "similar",
+ "sled",
+ "tokio",
+]
 
 [[package]]
 name = "kludge-tab-notes"

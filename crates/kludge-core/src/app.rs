@@ -26,14 +26,16 @@ use kludge_lsp::LspManager;
 use kludge_storage::Store;
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
+use kludge_tab_api::{HelpSection, Tab, TabAction};
+use kludge_tab_db::DbTab;
 use kludge_tab_git::GitTab;
+use kludge_tab_http::HttpTab;
 
 use crate::{
     chat::ChatPane,
     keymaps::{Action, KeyMap},
     process_view::{ProcessOutcome, ProcessView},
     sysmon::SysMonitor,
-    tabs::{HelpSection, Tab, TabAction, db::DbTab, http::HttpTab},
     term::TerminalPane,
 };
 use std::sync::Arc;

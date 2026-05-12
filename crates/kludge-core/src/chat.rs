@@ -28,7 +28,7 @@ use kludge_storage::Store;
 
 use kludge_config::Config;
 use crate::rules::{Rules, Severity};
-use crate::tabs::{Attachment, ChatContext};
+use kludge_tab_api::{Attachment, ChatContext};
 
 const TREE_TRANSCRIPTS: &str = "chat/transcripts";
 const CTX_OUTPUT_LIMIT: usize = 32 * 1024;
