@@ -105,9 +105,7 @@ pub struct Hit {
 }
 
 pub struct Index {
-    chunks: sled::Tree,
-    meta: sled::Tree,
-    hnsw_tree: sled::Tree,
+    kv: Arc<dyn kludge_storage::KvStore>,
     hnsw_cache: Mutex<Option<HnswMap<EmbedVec, String>>>,
     embedder: Arc<EmbeddingClient>,
     rt: Handle,
@@ -116,18 +114,13 @@ pub struct Index {
 
 impl Index {
     pub fn open(
-        store: &kludge_storage::Store,
+        kv: Arc<dyn kludge_storage::KvStore>,
         embedder: Arc<EmbeddingClient>,
         rt: Handle,
         cfg: CoderIndexConfig,
-    ) -> sled::Result<Self> {
-        let chunks = store.tree(CHUNKS_TREE)?;
-        let meta = store.tree(META_TREE)?;
-        let hnsw_tree = store.tree(HNSW_TREE)?;
+    ) -> Result<Self, String> {
         Ok(Self {
-            chunks,
-            meta,
-            hnsw_tree,
+            kv,
             hnsw_cache: Mutex::new(None),
             embedder,
             rt,
@@ -137,7 +130,7 @@ impl Index {
 
     /// Stored chunk count.
     pub fn chunk_count(&self) -> usize {
-        self.chunks.len()
+        self.kv.len(CHUNKS_TREE).unwrap_or(0)
     }
 
     /// Walk `root`, embed and persist every changed file. Returns stats
@@ -227,7 +220,7 @@ impl Index {
             // Drop previous chunks for this file before writing new ones.
             if let Some(p) = prev {
                 for id in p.chunk_ids {
-                    let _ = self.chunks.remove(id.as_bytes());
+                    let _ = self.kv.delete(CHUNKS_TREE, id.as_bytes());
                     chunks_removed += 1;
                 }
             }
@@ -252,8 +245,8 @@ impl Index {
                     indexed_at: now_secs(),
                 };
                 let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-                self.chunks
-                    .insert(id.as_bytes(), bytes)
+                self.kv
+                    .put(CHUNKS_TREE, id.as_bytes(), &bytes)
                     .map_err(|e| e.to_string())?;
                 chunk_ids.push(id);
                 chunks_added += 1;
@@ -281,15 +274,14 @@ impl Index {
         for s in stale {
             if let Some(meta) = repo_meta.files.remove(&s) {
                 for id in meta.chunk_ids {
-                    let _ = self.chunks.remove(id.as_bytes());
+                    let _ = self.kv.delete(CHUNKS_TREE, id.as_bytes());
                     chunks_removed += 1;
                 }
             }
         }
 
         self.store_repo_meta(&repo_meta)?;
-        let _ = self.chunks.flush();
-        let _ = self.meta.flush();
+        let _ = self.kv.flush();
 
         // Rebuild + persist the HNSW from the current chunk set. Cheap
         // for tens of thousands of chunks; we'll incrementalize later.
@@ -320,8 +312,7 @@ impl Index {
     fn rebuild_hnsw(&self) -> Result<(), String> {
         let mut points: Vec<EmbedVec> = Vec::new();
         let mut ids: Vec<String> = Vec::new();
-        for entry in self.chunks.iter() {
-            let Ok((key, value)) = entry else { continue };
+        for (key, value) in self.kv.iter(CHUNKS_TREE, 0, usize::MAX).unwrap_or_default() {
             let Ok(rec) = serde_json::from_slice::<ChunkRecord>(&value) else {
                 continue;
             };
@@ -330,24 +321,24 @@ impl Index {
         }
         if points.is_empty() {
             // Index emptied — drop any stale HNSW blob and clear cache.
-            let _ = self.hnsw_tree.remove(HNSW_BLOB_KEY);
-            let _ = self.hnsw_tree.flush();
+            let _ = self.kv.delete(HNSW_TREE, HNSW_BLOB_KEY);
+            let _ = self.kv.flush();
             *self.hnsw_cache.lock().unwrap() = None;
             return Ok(());
         }
         let map: HnswMap<EmbedVec, String> = HnswBuilder::default().build(points, ids);
         let mut buf = vec![HNSW_FORMAT_VERSION];
         bincode::serialize_into(&mut buf, &map).map_err(|e| e.to_string())?;
-        self.hnsw_tree
-            .insert(HNSW_BLOB_KEY, buf)
+        self.kv
+            .put(HNSW_TREE, HNSW_BLOB_KEY, &buf)
             .map_err(|e| e.to_string())?;
-        let _ = self.hnsw_tree.flush();
+        let _ = self.kv.flush();
         *self.hnsw_cache.lock().unwrap() = Some(map);
         Ok(())
     }
 
     fn load_hnsw(&self) -> Option<HnswMap<EmbedVec, String>> {
-        let bytes = self.hnsw_tree.get(HNSW_BLOB_KEY).ok().flatten()?;
+        let bytes = self.kv.get(HNSW_TREE, HNSW_BLOB_KEY).ok().flatten()?;
         if bytes.first().copied()? != HNSW_FORMAT_VERSION {
             return None;
         }
@@ -391,7 +382,7 @@ impl Index {
         let mut out: Vec<Hit> = Vec::with_capacity(top_k);
         for item in map.search(&probe_q, &mut search).take(top_k) {
             let id = item.value.as_str();
-            let Ok(Some(bytes)) = self.chunks.get(id.as_bytes()) else {
+            let Ok(Some(bytes)) = self.kv.get(CHUNKS_TREE, id.as_bytes()) else {
                 continue;
             };
             let Ok(rec) = serde_json::from_slice::<ChunkRecord>(&bytes) else {
@@ -410,8 +401,7 @@ impl Index {
 
     fn search_brute_force(&self, q: &[f32], top_k: usize) -> Vec<Hit> {
         let mut hits: Vec<Hit> = Vec::new();
-        for entry in self.chunks.iter() {
-            let Ok((_, value)) = entry else { continue };
+        for (_, value) in self.kv.iter(CHUNKS_TREE, 0, usize::MAX).unwrap_or_default() {
             let Ok(rec) = serde_json::from_slice::<ChunkRecord>(&value) else {
                 continue;
             };
@@ -433,13 +423,11 @@ impl Index {
     }
 
     /// Remove every stored chunk and reset the meta. Used by `!index --reset`.
-    pub fn clear(&self) -> sled::Result<()> {
-        self.chunks.clear()?;
-        self.meta.clear()?;
-        self.hnsw_tree.clear()?;
-        self.chunks.flush()?;
-        self.meta.flush()?;
-        self.hnsw_tree.flush()?;
+    pub fn clear(&self) -> Result<(), String> {
+        self.kv.clear(CHUNKS_TREE)?;
+        self.kv.clear(META_TREE)?;
+        self.kv.clear(HNSW_TREE)?;
+        self.kv.flush()?;
         if let Ok(mut guard) = self.hnsw_cache.lock() {
             *guard = None;
         }
@@ -463,14 +451,14 @@ impl Index {
 
     fn store_dir_map(&self, map: &DirMap) -> Result<(), String> {
         let bytes = serde_json::to_vec(map).map_err(|e| e.to_string())?;
-        self.meta
-            .insert(DIR_MAP_KEY, bytes)
+        self.kv
+            .put(META_TREE, DIR_MAP_KEY, &bytes)
             .map_err(|e| e.to_string())?;
         Ok(())
     }
 
     fn load_dir_map(&self) -> Option<DirMap> {
-        let bytes = self.meta.get(DIR_MAP_KEY).ok().flatten()?;
+        let bytes = self.kv.get(META_TREE, DIR_MAP_KEY).ok().flatten()?;
         serde_json::from_slice::<DirMap>(&bytes).ok()
     }
 
@@ -481,7 +469,7 @@ impl Index {
     }
 
     fn load_repo_meta(&self) -> RepoMeta {
-        let bytes = match self.meta.get(REPO_META_KEY) {
+        let bytes = match self.kv.get(META_TREE, REPO_META_KEY) {
             Ok(Some(b)) => b,
             _ => return RepoMeta::default(),
         };
@@ -490,8 +478,8 @@ impl Index {
 
     fn store_repo_meta(&self, meta: &RepoMeta) -> Result<(), String> {
         let bytes = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
-        self.meta
-            .insert(REPO_META_KEY, bytes)
+        self.kv
+            .put(META_TREE, REPO_META_KEY, &bytes)
             .map_err(|e| e.to_string())?;
         Ok(())
     }

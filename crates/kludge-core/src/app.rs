@@ -113,15 +113,15 @@ impl App {
         let embed_client = Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
             config.router.embeddings.clone(),
         ));
-        let index = Arc::new(
-            Index::open(&store, embed_client, rt.clone(), config.coder.index.clone())
-                .expect("open coder index trees"),
-        );
         // Shared KvStore handle for every consumer that has migrated
         // off the raw sled wrapper. Coerced from the same SledStore
         // arc — sled is still the backing store until the cutover at
         // the end of Phase 2.
         let kv: Arc<dyn KvStore> = store.clone();
+        let index = Arc::new(
+            Index::open(kv.clone(), embed_client, rt.clone(), config.coder.index.clone())
+                .expect("open coder index trees"),
+        );
         let mut tabs: Vec<Box<dyn Tab>> = Vec::new();
         tabs.push(Box::new(ExplorerTab::new(picker, lsp.clone())));
         #[cfg(feature = "tab-http")]
