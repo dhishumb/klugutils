@@ -2,9 +2,29 @@
 name = "kludge-storage"
 version = "0.1.0"
 edition = "2024"
-description = "Storage layer for kludge — KV + vector traits, backed by LanceDB"
+description = "Storage layer for kludge — KV + vector traits, sled (legacy) + LanceDB backends"
 license = "MIT"
 
 [dependencies]
+# Legacy backend — kept through Phase 2 step (a) so the migrator can
+# read existing data. Removed in the cutover commit.
 sled = "0.34.7"
+
+# New backend. arrow 57.x matches the version lancedb 0.27 itself
+# uses internally — mismatched arrow versions silently break the
+# `Scannable` blanket impls.
+lancedb = "0.27"
+arrow = "57"
+arrow-array = "57"
+arrow-schema = "57"
+futures = "0.3"
+
+# Async runtime — Lance is async-first, but the rest of kludge is sync,
+# so the LanceStore wraps Handle::block_on internally. Consumers pass
+# the runtime Handle in at construction (same as the index / chat).
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "sync"] }
+
+# Misc
 dirs = "5.0.1"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.149"

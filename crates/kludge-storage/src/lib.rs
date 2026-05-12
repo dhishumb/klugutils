@@ -1,35 +1,27 @@
 //! Storage layer for kludge.
 //!
-//! Phase 1 just hosts the existing sled-backed [`Store`] wrapper (moved
-//! verbatim from `kludge-core/src/store.rs`). Phase 2 introduces
-//! `KvStore` + `VectorStore` traits and a LanceDB implementation; sled
-//! disappears in the cutover commit at the end of Phase 2.
+//! Phase 2 introduces the [`KvStore`] + [`VectorStore`] traits and a
+//! LanceDB-backed implementation. The legacy sled-backed [`SledStore`]
+//! still exists so the `kludge migrate-sled` subcommand can read from
+//! it; it'll be removed in the cutover commit at the end of Phase 2.
+//!
+//! Trait API is **sync** — most kludge call sites are sync (Ratatui
+//! render loop, ex-commands), so backends with async APIs (LanceDB)
+//! `block_on` internally via a [`tokio::runtime::Handle`] they hold
+//! at construction time.
 
-use std::path::PathBuf;
+mod sled_store;
+mod lance_store;
+mod traits;
 
-use sled::Db;
+pub use lance_store::LanceStore;
+pub use sled_store::SledStore;
+pub use traits::{
+    KvHandle, KvStore, SearchHit, StorageError, StorageResult, VectorHandle, VectorRow,
+    VectorStore,
+};
 
-pub struct Store {
-    pub db: Db,
-}
-
-impl Store {
-    pub fn open() -> sled::Result<Self> {
-        let path = db_path();
-        let _ = std::fs::create_dir_all(&path);
-        let db = sled::open(&path)?;
-        Ok(Self { db })
-    }
-
-    pub fn tree(&self, name: &str) -> sled::Result<sled::Tree> {
-        self.db.open_tree(name)
-    }
-}
-
-fn db_path() -> PathBuf {
-    if let Ok(p) = std::env::var("KLUDGE_DB_PATH") {
-        return PathBuf::from(p);
-    }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".kludge").join("db")
-}
+// Legacy alias kept so existing call sites (and the rest of Phase 1)
+// keep compiling. Removed when consumers migrate to the trait
+// objects in step 2.4.
+pub use sled_store::SledStore as Store;
