@@ -57,6 +57,22 @@ yoink get github -c      # find "github" and copy password (15s auto-clear)
 yoink gen --length 24    # generate a 24-char password
 ```
 
+## Onboarding a new machine
+
+Put your `vault.yoink` inside a folder that's already synced by your
+cloud drive client of choice (Drive, iCloud, OneDrive, Dropbox, ...).
+On the new machine:
+
+```bash
+yoink adopt ~/Dropbox/yoink/vault.yoink
+yoink                    # unlock with your master password
+```
+
+…or just launch `yoink` and pick **Use existing vault** from the
+first-run menu. See [USERGUIDE.md](USERGUIDE.md#syncing-across-machines)
+for the details. Yoink never talks to cloud APIs — sync is your cloud
+client's job; yoink just reads the file.
+
 ## Where's the vault?
 
 By default it's stored under the OS data dir:
