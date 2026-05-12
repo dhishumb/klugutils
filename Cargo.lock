@@ -3353,7 +3353,6 @@ dependencies = [
  "kludge-tab-api",
  "ratatui",
  "serde_json",
- "sled",
  "tokio",
 ]
 

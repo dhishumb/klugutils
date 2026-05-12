@@ -23,7 +23,7 @@ use ratatui::{
 use tokio::{runtime::Handle, sync::mpsc};
 
 use kludge_agents::index::{Hit, Index};
-use kludge_storage::Store;
+use kludge_storage::KvStore;
 use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction};
 
 /// Initial batch size for tree-key listing. Big enough that most trees
@@ -38,7 +38,7 @@ const VECTOR_K_DEFAULT: usize = 10;
 const HEX_PREVIEW_BYTES: usize = 256;
 
 pub struct DbTab {
-    store: Arc<Store>,
+    kv: Arc<dyn KvStore>,
     index: Arc<Index>,
     rt: Handle,
 
@@ -140,11 +140,11 @@ enum DbMsg {
 }
 
 impl DbTab {
-    pub fn new(store: Arc<Store>, index: Arc<Index>, rt: Handle) -> Self {
-        let trees = discover_trees(&store);
+    pub fn new(kv: Arc<dyn KvStore>, index: Arc<Index>, rt: Handle) -> Self {
+        let trees = discover_trees(&*kv);
         let (tx, rx) = mpsc::unbounded_channel();
         let mut tab = Self {
-            store,
+            kv,
             index,
             rt,
             trees,
@@ -221,31 +221,23 @@ impl DbTab {
         if tree_name.is_empty() {
             return;
         }
-        let store = self.store.clone();
+        let kv = self.kv.clone();
         let tx = self.tx.clone();
-        // sled iter is lazy; the read is fast even on big trees because
-        // we only pull `KEYS_PAGE` keys (no values) per call.
+        // KvStore::iter_keys is sync; we keep it on a blocking task so
+        // a slow backend (LanceDB scan on a large table) doesn't stall
+        // the render loop.
         self.rt.spawn(async move {
-            let keys_and_total = tokio::task::spawn_blocking(move || {
-                let tree = match store.tree(&tree_name) {
-                    Ok(t) => t,
-                    Err(_) => return None,
-                };
-                let total = tree.len();
-                let keys: Vec<Vec<u8>> = tree
-                    .iter()
-                    .keys()
-                    .skip(skip)
-                    .take(KEYS_PAGE)
-                    .filter_map(|r| r.ok().map(|k| k.to_vec()))
-                    .collect();
+            let result = tokio::task::spawn_blocking(move || {
+                let total = kv.len(&tree_name).unwrap_or(0);
+                let keys = kv
+                    .iter_keys(&tree_name, skip, KEYS_PAGE)
+                    .unwrap_or_default();
                 let has_more = skip + keys.len() < total;
-                Some((keys, total, has_more, tree_name))
+                (keys, total, has_more, tree_name)
             })
             .await
-            .ok()
-            .flatten();
-            if let Some((keys, total, has_more, tree_name)) = keys_and_total {
+            .ok();
+            if let Some((keys, total, has_more, tree_name)) = result {
                 let _ = tx.send(DbMsg::Entries {
                     tree_name,
                     keys,
@@ -334,11 +326,7 @@ impl DbTab {
             self.detail = None;
             return;
         };
-        let Ok(tree) = self.store.tree(&self.entries.tree_name) else {
-            self.detail = None;
-            return;
-        };
-        let Ok(Some(value)) = tree.get(&key) else {
+        let Ok(Some(value)) = self.kv.get(&self.entries.tree_name, &key) else {
             self.detail = Some(DetailView {
                 key_label: render_key(&key),
                 body: "(missing — entry was deleted between load and read)".into(),
@@ -373,9 +361,7 @@ impl DbTab {
         // Walk the chunks tree until we find a record matching `path`
         // and read its `repo_root`. Cheap enough for v1; if it ever
         // matters, cache the (path → abs) lookup.
-        let tree = self.store.tree("coder/index/chunks").ok()?;
-        for entry in tree.iter() {
-            let (_, value) = entry.ok()?;
+        for (_, value) in self.kv.iter("coder/index/chunks", 0, usize::MAX).ok()? {
             let rec: serde_json::Value = serde_json::from_slice(&value).ok()?;
             if rec.get("path").and_then(|p| p.as_str()) == Some(&hit.path) {
                 let root = rec.get("repo_root").and_then(|p| p.as_str())?;
@@ -739,7 +725,7 @@ impl Tab for DbTab {
                 }
             }
             KeyCode::Char('R') => {
-                self.trees = discover_trees(&self.store);
+                self.trees = discover_trees(&*self.kv);
                 self.load_tree_at_cursor();
                 self.last_status = Some("refreshed".into());
             }
@@ -838,24 +824,16 @@ impl EntriesView {
     }
 }
 
-fn discover_trees(store: &Store) -> Vec<TreeNode> {
-    let mut names: Vec<String> = store
-        .db
-        .tree_names()
-        .into_iter()
-        .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
-        // Filter out the default tree; sled exposes it as "__sled__default"
-        // and it's never one we use.
-        .filter(|n| !n.starts_with("__sled__"))
-        .collect();
+fn discover_trees(kv: &dyn KvStore) -> Vec<TreeNode> {
+    let mut names: Vec<String> = kv.tables().unwrap_or_default();
     names.sort();
     names
         .into_iter()
         .map(|name| {
             let depth = name.matches('/').count() as u16;
             let leaf = name.rsplit('/').next().unwrap_or(&name).to_string();
-            // Cache the count once at discovery — sled's len() is cheap.
-            let count = store.tree(&name).ok().map(|t| t.len());
+            // Cache the count once at discovery.
+            let count = kv.len(&name).ok();
             TreeNode {
                 name,
                 leaf,

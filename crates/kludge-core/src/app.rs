@@ -129,7 +129,7 @@ impl App {
         tabs.push(Box::new(EditorTab::new(lsp, config.clone(), kv.clone())));
         tabs.push(Box::new(GitTab::new(rt.clone(), config.clone())));
         #[cfg(feature = "tab-db")]
-        tabs.push(Box::new(DbTab::new(store.clone(), index.clone(), rt.clone())));
+        tabs.push(Box::new(DbTab::new(kv.clone(), index.clone(), rt.clone())));
         // Silence unused-when-feature-off lints for inputs that only
         // some tabs consume.
         let _ = (&store, &index);
