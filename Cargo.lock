@@ -1682,6 +1682,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kludge-buffer"
+version = "0.1.0"
+
+[[package]]
 name = "kludge-core"
 version = "0.1.0"
 dependencies = [
@@ -1698,6 +1702,7 @@ dependencies = [
  "ignore",
  "image",
  "instant-distance",
+ "kludge-tab-api",
  "lsp-types",
  "portable-pty",
  "ratatui",
@@ -1721,6 +1726,47 @@ dependencies = [
  "tui-term",
  "vt100",
 ]
+
+[[package]]
+name = "kludge-lsp"
+version = "0.1.0"
+
+[[package]]
+name = "kludge-storage"
+version = "0.1.0"
+
+[[package]]
+name = "kludge-tab-api"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "ratatui",
+ "serde_json",
+]
+
+[[package]]
+name = "kludge-tab-db"
+version = "0.1.0"
+
+[[package]]
+name = "kludge-tab-editor"
+version = "0.1.0"
+
+[[package]]
+name = "kludge-tab-explorer"
+version = "0.1.0"
+
+[[package]]
+name = "kludge-tab-git"
+version = "0.1.0"
+
+[[package]]
+name = "kludge-tab-http"
+version = "0.1.0"
+
+[[package]]
+name = "kludge-tab-notes"
+version = "0.1.0"
 
 [[package]]
 name = "kurbo"

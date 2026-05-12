@@ -4,3 +4,8 @@ version = "0.1.0"
 edition = "2024"
 description = "Shared types between the kludge app shell and every tab crate"
 license = "MIT"
+
+[dependencies]
+crossterm = "0.29.0"
+ratatui = "0.30.0"
+serde_json = "1.0.149"

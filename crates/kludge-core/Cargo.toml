@@ -22,6 +22,10 @@ tab-db = []
 tab-notes = []
 
 [dependencies]
+# Workspace members
+kludge-tab-api = { path = "../kludge-tab-api" }
+
+# External
 color-eyre = "0.6.3"
 crossterm = "0.29.0"
 ratatui = "0.30.0"
