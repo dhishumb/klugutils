@@ -23,6 +23,7 @@ use ratatui_image::picker::Picker;
 use kludge_config::Config;
 use kludge_lsp::LspManager;
 use kludge_storage::Store;
+use kludge_tab_explorer::ExplorerTab;
 
 use crate::{
     agents::index::Index,
@@ -31,8 +32,7 @@ use crate::{
     process_view::{ProcessOutcome, ProcessView},
     sysmon::SysMonitor,
     tabs::{
-        HelpSection, Tab, TabAction, db::DbTab, editor::EditorTab, files::FilesTab, git::GitTab,
-        http::HttpTab,
+        HelpSection, Tab, TabAction, db::DbTab, editor::EditorTab, git::GitTab, http::HttpTab,
     },
     term::TerminalPane,
 };
@@ -109,7 +109,7 @@ impl App {
                 .expect("open coder index trees"),
         );
         let tabs: Vec<Box<dyn Tab>> = vec![
-            Box::new(FilesTab::new(picker, lsp.clone())),
+            Box::new(ExplorerTab::new(picker, lsp.clone())),
             Box::new(HttpTab::new(store.clone(), rt.clone())),
             Box::new(EditorTab::new(lsp, config.clone(), store.clone())),
             Box::new(GitTab::new(rt.clone(), config.clone())),

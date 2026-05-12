@@ -1725,6 +1725,7 @@ dependencies = [
  "kludge-lsp",
  "kludge-storage",
  "kludge-tab-api",
+ "kludge-tab-explorer",
  "lsp-types",
  "portable-pty",
  "ratatui",
@@ -1789,6 +1790,21 @@ version = "0.1.0"
 [[package]]
 name = "kludge-tab-explorer"
 version = "0.1.0"
+dependencies = [
+ "arboard",
+ "crossterm",
+ "edtui",
+ "ignore",
+ "image",
+ "kludge-buffer",
+ "kludge-lsp",
+ "kludge-tab-api",
+ "ratatui",
+ "ratatui-image",
+ "resvg",
+ "shell-words",
+ "syntect",
+]
 
 [[package]]
 name = "kludge-tab-git"
