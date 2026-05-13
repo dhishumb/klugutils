@@ -383,9 +383,21 @@ impl DapManager {
                 Ok(c) => c,
                 Err(e) => {
                     trace.log_note(&format!("spawn {adapter_program} failed: {e}"));
+                    // ENOENT means the adapter binary isn't on PATH —
+                    // surface the install command for the adapter so
+                    // the user doesn't have to dig through docs.
+                    let mut msg = format!("dap: spawn {adapter_program}: {e}");
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        if let Some(hint) =
+                            install_hint(&launch_for_actor.adapter)
+                        {
+                            msg.push_str("\n  install: ");
+                            msg.push_str(hint);
+                        }
+                    }
                     let _ = event_tx_for_actor.send(DapEvent::Output {
                         category: "stderr".into(),
-                        text: format!("dap: spawn {adapter_program}: {e}"),
+                        text: msg,
                     });
                     let _ = event_tx_for_actor.send(DapEvent::Terminated);
                     return;
@@ -554,6 +566,27 @@ fn adapter_program(name: &str) -> Result<String, String> {
                 .into()
         ),
         _ => Err(format!("unknown adapter {name}")),
+    }
+}
+
+/// One-line install hint per adapter, shown when spawn returns
+/// ENOENT. Plain shell command the user can copy-paste.
+fn install_hint(adapter: &str) -> Option<&'static str> {
+    match adapter {
+        "delve" => Some("go install github.com/go-delve/delve/cmd/dlv@latest"),
+        "debugpy" => Some("uv tool install debugpy   # (or `pipx install debugpy`)"),
+        "js-debug" => Some(
+            "npm install -g js-debug-adapter   \
+             # then set [[launch]].adapter_command = \"js-debug-adapter\"",
+        ),
+        "codelldb" => Some(
+            "download from https://github.com/vadimcn/codelldb/releases, unzip, \
+             and set [[launch]].adapter_command to the unpacked codelldb binary",
+        ),
+        "lldb-dap" | "lldb-vscode" => {
+            Some("install Xcode command-line tools (`xcode-select --install`)")
+        }
+        _ => None,
     }
 }
 
