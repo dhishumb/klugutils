@@ -18,7 +18,6 @@ use runtime::Runtime;
 
 fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;
-    install_panic_hook();
     install_tty_signal_ignores();
 
     // One-shot subcommands run before the TUI starts.
@@ -63,7 +62,17 @@ fn main() -> color_eyre::Result<()> {
         keymap,
         keymap_warnings,
     );
-    ratatui::run(|terminal| app.run(terminal))?;
+    ratatui::run(|terminal| {
+        // Install our panic hook AFTER ratatui::init() has installed
+        // its own. The hook chain runs LIFO on panic — we want ours
+        // to fire FIRST so it can short-circuit (skip the terminal
+        // restore + color-eyre stderr print) for known-caught panics
+        // like async-lsp's `Sender is alive`. If we installed at the
+        // top of main, ratatui's hook would already have run restore()
+        // before ours got a chance to intervene.
+        install_panic_hook();
+        app.run(terminal)
+    })?;
     Ok(())
 }
 
