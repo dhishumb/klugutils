@@ -173,22 +173,27 @@ pub fn spawn_tcp_addr_extract(
     });
 }
 
-/// Try to extract a TCP address from a "DAP server listening" line.
-/// Matches the exact format delve prints:
+/// Try to extract a TCP address from a "listening at" line.
+/// Recognised formats:
 ///
-///   "DAP server listening at: 127.0.0.1:54123"
+///   "DAP server listening at: 127.0.0.1:54123"   (delve)
+///   "Debug server listening at 8123"             (vscode-js-debug)
+///   "Listening at port 8123"                     (other adapters)
 ///
-/// Returns the `host:port` substring on success, `None` otherwise.
+/// The match is "listening at" (case-insensitive), then an optional
+/// colon, then whitespace, then either `host:port` or a bare port —
+/// in which case we assume 127.0.0.1.
 pub fn parse_listening_addr(line: &str) -> Option<String> {
-    let needle = "listening at:";
-    let idx = line.find(needle)?;
-    let rest = line[idx + needle.len()..].trim();
-    // Accept anything that looks like host:port at the start of the
-    // remainder; we want the first token in case there's trailing
-    // text.
+    let lower = line.to_lowercase();
+    let idx = lower.find("listening at")?;
+    let rest_start = idx + "listening at".len();
+    let rest = line[rest_start..]
+        .trim_start_matches(|c: char| c == ':' || c == ' ' || c == '\t');
     let token = rest.split_whitespace().next()?;
     if token.contains(':') {
         Some(token.to_string())
+    } else if token.parse::<u16>().is_ok() {
+        Some(format!("127.0.0.1:{token}"))
     } else {
         None
     }

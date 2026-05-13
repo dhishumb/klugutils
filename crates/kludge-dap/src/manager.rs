@@ -532,6 +532,10 @@ enum AdapterTransport {
 fn adapter_transport(name: &str) -> AdapterTransport {
     match name {
         "delve" => AdapterTransport::Tcp,
+        // vscode-js-debug's dapDebugServer.js is TCP-only — it
+        // accepts a port on argv and listens, then expects the
+        // client to connect over a socket. Stdio mode doesn't exist.
+        "js-debug" => AdapterTransport::Tcp,
         _ => AdapterTransport::Stdio,
     }
 }
@@ -570,14 +574,22 @@ fn adapter_program(name: &str) -> Result<String, String> {
              # or set KLUDGE_DEBUGPY_PYTHON=/path/to/python"
                 .into()
         }),
-        // `js-debug` doesn't have a "canonical" CLI; we use the
-        // community wrapper `js-debug-adapter` (npm) as the default.
-        // Returning Ok here — even though the binary may not be on
-        // PATH — lets the spawn happen, fail with ENOENT, and emit
-        // `AdapterMissing` so the auto-install path can kick in.
-        // Users with a custom setup override via
-        // `[[launch]].adapter_command` / `.adapter_args`.
-        "js-debug" => Ok("js-debug-adapter".into()),
+        // `js-debug` resolves to Microsoft's vscode-js-debug, which
+        // is published as `@vscode/js-debug` on npm but ships no
+        // top-level binary — it's a Node script. Probe `npm root -g`
+        // for the package; if present we spawn `node <…/dapDebugServer.js>`
+        // (the args side is handled by `adapter_args`). If absent,
+        // return a sentinel that will ENOENT on spawn and trigger
+        // the AdapterMissing → auto-install (`npm install -g
+        // @vscode/js-debug`) → retry flow. After the retry,
+        // `find_vscode_js_debug` returns Some and we spawn for real.
+        "js-debug" => Ok(if find_vscode_js_debug().is_some() {
+            "node".into()
+        } else {
+            // Any path that doesn't exist — guaranteed ENOENT,
+            // surfaces the install flow.
+            "@vscode/js-debug".into()
+        }),
         _ => Err(format!("unknown adapter {name}")),
     }
 }
@@ -625,7 +637,40 @@ fn install_command(adapter: &str) -> Option<(&'static str, &'static [&'static st
             &["install", "github.com/go-delve/delve/cmd/dlv@latest"],
         )),
         "debugpy" => Some(("uv", &["tool", "install", "debugpy"])),
+        // Microsoft's vscode-js-debug, published on npm. After the
+        // install succeeds, `find_vscode_js_debug` will resolve the
+        // dapDebugServer.js path inside the npm global root and the
+        // launch retry spawns it via `node`.
+        "js-debug" => Some(("npm", &["install", "-g", "@vscode/js-debug"])),
         _ => None,
+    }
+}
+
+/// Probe the npm global root for `@vscode/js-debug` and return the
+/// absolute path to its `dapDebugServer.js` script if present.
+/// Cached behaviour is on the npm side — we just shell out once per
+/// spawn attempt. Returns None on any error (npm missing, package
+/// missing, etc.) so callers can fall back to the install path.
+fn find_vscode_js_debug() -> Option<String> {
+    let out = std::process::Command::new("npm")
+        .args(["root", "-g"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let root = String::from_utf8(out.stdout).ok()?;
+    let root = root.trim();
+    if root.is_empty() {
+        return None;
+    }
+    let candidate = format!("{root}/@vscode/js-debug/src/dapDebugServer.js");
+    if std::path::Path::new(&candidate).exists() {
+        Some(candidate)
+    } else {
+        None
     }
 }
 
@@ -693,7 +738,17 @@ fn adapter_args(name: &str) -> Vec<String> {
         "codelldb" => vec!["--port".into(), "0".into()],
         "delve" => vec!["dap".into()],
         "debugpy" => vec!["-m".into(), "debugpy.adapter".into()],
-        "js-debug" => Vec::new(),
+        // See `adapter_program("js-debug")` — when @vscode/js-debug
+        // is present we spawn `node <dapDebugServer.js> 0`. The
+        // trailing `0` asks the OS for a free ephemeral port; the
+        // server prints `Debug server listening at <port>` and our
+        // `parse_listening_addr` picks it up. If the probe fails we
+        // return [] (the sentinel program path will ENOENT before
+        // args matter).
+        "js-debug" => match find_vscode_js_debug() {
+            Some(path) => vec![path, "0".into()],
+            None => Vec::new(),
+        },
         _ => Vec::new(),
     }
 }
