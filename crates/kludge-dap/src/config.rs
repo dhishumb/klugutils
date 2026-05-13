@@ -91,6 +91,16 @@ pub struct LaunchConfig {
     /// into the DAP `launch` request's arguments.
     #[serde(default)]
     pub extra: HashMap<String, toml::Value>,
+    /// Optional override for the adapter spawn command. If set,
+    /// kludge spawns this exact binary instead of resolving from
+    /// the `adapter` name. Use for adapters that ship as Node
+    /// scripts (`adapter_command = "node"`, `adapter_args = ["/path/
+    /// to/dapDebugServer.js"]`), pinned codelldb paths, or custom
+    /// wrapper scripts.
+    #[serde(default)]
+    pub adapter_command: Option<String>,
+    #[serde(default)]
+    pub adapter_args: Option<Vec<String>>,
 }
 
 /// Load `~/.kludge/debug.toml` or its sibling at `$KLUDGE_DEBUG_CONFIG`.
@@ -309,6 +319,8 @@ mod tests {
             cwd: Some("${workspaceFolder}".into()),
             env: HashMap::new(),
             extra: HashMap::new(),
+            adapter_command: None,
+            adapter_args: None,
         };
         let vars = LaunchVars::from_file_and_cwd(
             Some(std::path::Path::new("/proj/src/main.py")),
@@ -338,6 +350,8 @@ mod tests {
             cwd: None,
             env: HashMap::new(),
             extra,
+            adapter_command: None,
+            adapter_args: None,
         };
         let vars = LaunchVars::from_file_and_cwd(
             Some(std::path::Path::new("/proj/main.py")),

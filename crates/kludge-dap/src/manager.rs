@@ -327,9 +327,22 @@ impl DapManager {
         &self,
         launch: LaunchConfig,
     ) -> Result<(DapSession, std_mpsc::Receiver<DapEvent>), String> {
-        let adapter_program =
-            adapter_program(&launch.adapter).map_err(|e| format!("dap: {e}"))?;
-        let adapter_args = adapter_args(&launch.adapter);
+        // Per-launch-config override wins over the built-in adapter
+        // table — lets users point at custom builds, npm-installed
+        // scripts (`adapter_command = "node"`, `adapter_args = [
+        // "<dapDebugServer.js>"]`), wrapper shims, etc.
+        let (adapter_program, adapter_args) = if let Some(cmd) =
+            launch.adapter_command.clone()
+        {
+            (
+                cmd,
+                launch.adapter_args.clone().unwrap_or_default(),
+            )
+        } else {
+            let prog = adapter_program(&launch.adapter)
+                .map_err(|e| format!("dap: {e}"))?;
+            (prog, adapter_args(&launch.adapter))
+        };
         // `tokio::process::Command::spawn` panics without a runtime
         // context — it has to register the child's SIGCHLD handler
         // with the reactor. `DapManager::start` is invoked sync from
@@ -527,7 +540,19 @@ fn adapter_program(name: &str) -> Result<String, String> {
              # or set KLUDGE_DEBUGPY_PYTHON=/path/to/python"
                 .into()
         }),
-        "js-debug" => Ok("js-debug".into()),
+        // `js-debug` doesn't ship a standard CLI under that name —
+        // vscode-js-debug is a Node script. Most users won't have a
+        // bare `js-debug` binary on PATH. Fail with a useful hint
+        // pointing at the override + common install paths.
+        "js-debug" => Err(
+            "js-debug: no standard CLI; install vscode-js-debug and\n  \
+             override the spawn in your [[launch]] config:\n  \
+             adapter_command = \"node\"\n  \
+             adapter_args = [\"/path/to/vscode-js-debug/dist/src/dapDebugServer.js\"]\n  \
+             # or install a wrapper:\n  \
+             npm install -g js-debug-adapter   # then: adapter_command = \"js-debug-adapter\""
+                .into()
+        ),
         _ => Err(format!("unknown adapter {name}")),
     }
 }
