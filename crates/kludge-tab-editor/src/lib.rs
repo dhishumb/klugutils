@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use kludge_buffer::{Buffer, EditOutcome, StatusKind};
 use kludge_config::Config;
 use kludge_lsp::LspManager;
-use kludge_dap::{DapEvent, DapManager, DapSession, StoppedReason};
+use kludge_dap::{DapEvent, DapManager, DapSession, LaunchConfig, LaunchVars, StoppedReason};
 use std::sync::mpsc as std_mpsc;
 use kludge_storage::KvStore;
 use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction, TabRole};
@@ -79,10 +79,20 @@ pub struct EditorTab {
     dap_stack_rx: Option<std_mpsc::Receiver<Result<Vec<kludge_dap::StackFrame>, String>>>,
     /// Coarse state shown in the modeline.
     dap_state: DapState,
+    /// Active launch-config picker, opened by F5 when there's no
+    /// running session. Drives an overlay drawn by `render`.
+    dap_picker: Option<DapPickerState>,
     /// Per-file breakpoint state, persisted to KV table `editor/breakpoints`
     /// (one JSON-encoded `Vec<u32>` per file path key). 1-based line numbers
     /// to match the DAP wire format.
     breakpoints: BTreeMap<PathBuf, BTreeSet<u32>>,
+}
+
+/// Open F5 picker. Cursor indexes into `configs` (sourced from
+/// `~/.kludge/debug.toml`'s `[[launch]]` entries, in file order).
+struct DapPickerState {
+    configs: Vec<LaunchConfig>,
+    cursor: usize,
 }
 
 /// What state the active debug session (if any) is in. Drives both
@@ -185,6 +195,7 @@ impl EditorTab {
             dap_events: None,
             dap_stack_rx: None,
             dap_state: DapState::Idle,
+            dap_picker: None,
             breakpoints,
         }
     }
@@ -1118,6 +1129,9 @@ impl Tab for EditorTab {
         self.render_buffer_bar(frame, v[0]);
         self.render_layout(frame, v[1]);
         self.render_status(frame, v[2]);
+        if self.dap_picker.is_some() {
+            self.render_dap_picker(frame, area);
+        }
     }
 
     fn captures_input(&self) -> bool {
@@ -1125,7 +1139,10 @@ impl Tab for EditorTab {
         // tab-level `:` command, OR while the explorer is focused (so j/k
         // navigate the tree). Otherwise global keys (q, 1..9, Tab) work
         // normally so the user can leave a stuck-empty tab.
-        self.layout.is_some() || self.command.is_some() || self.explorer_focused
+        self.layout.is_some()
+            || self.command.is_some()
+            || self.explorer_focused
+            || self.dap_picker.is_some()
     }
 
     fn handle_event(&mut self, event: &Event) {
@@ -1147,12 +1164,15 @@ impl Tab for EditorTab {
             return;
         }
 
+        // Launch picker takes priority once it's open.
+        if self.dap_picker.is_some() && self.handle_dap_picker_key(*key) {
+            return;
+        }
+
         // Debug controls — VSCode-flavoured F-keys. F9 toggles a
-        // breakpoint at the cursor; F5 / Shift+F5 / F10 / F11 /
-        // Shift+F11 will drive an actual DAP session in Phase 4c. For
-        // now the launch / step keys are stubbed to a status-bar
-        // message so the key flow is testable without an adapter
-        // installed.
+        // breakpoint at the cursor, F5 opens the launch picker or
+        // continues a paused program, etc. Handler returns true if
+        // the key was consumed by debug control.
         if self.handle_debug_key(*key) {
             return;
         }
@@ -2469,9 +2489,11 @@ impl EditorTab {
         }
     }
 
-    /// F5: continue if stopped, otherwise spawn a session against
-    /// the first launch config in `debug.toml`. v1 picks the first
-    /// matching config; a launch-picker popup is a polish item.
+    /// F5: continue if stopped, otherwise open the launch picker
+    /// (or status-message when there are no configs). After the
+    /// user picks an entry in the picker, `dap_launch_picked`
+    /// substitutes `${file}` etc. against the current buffer and
+    /// spawns the session.
     fn dap_launch_or_continue(&mut self) {
         // If we're stopped, treat F5 as resume.
         if matches!(self.dap_state, DapState::Stopped { .. }) {
@@ -2488,23 +2510,54 @@ impl EditorTab {
             self.set_status("dap: not configured".into(), StatusKind::Error);
             return;
         };
-        let cfg = match dap.config().launch.first() {
-            Some(c) => c.clone(),
-            None => {
-                self.set_status(
-                    "dap: no [[launch]] entries in ~/.kludge/debug.toml".into(),
-                    StatusKind::Error,
-                );
-                return;
-            }
+        let configs: Vec<LaunchConfig> = dap.config().launch.clone();
+        if configs.is_empty() {
+            self.set_status(
+                "dap: no [[launch]] entries in ~/.kludge/debug.toml".into(),
+                StatusKind::Error,
+            );
+            return;
+        }
+        self.dap_picker = Some(DapPickerState {
+            configs,
+            cursor: 0,
+        });
+    }
+
+    /// Picker confirm — substitute `${file}` etc. against the active
+    /// buffer's path and spawn the session.
+    fn dap_launch_picked(&mut self) {
+        let picker = match self.dap_picker.take() {
+            Some(p) => p,
+            None => return,
         };
-        match dap.start(cfg.clone()) {
+        let Some(cfg) = picker.configs.get(picker.cursor).cloned() else {
+            return;
+        };
+        let Some(dap) = self.dap.clone() else { return };
+        let file_path = self.active_buffer().map(|b| b.path.clone());
+        let cwd = std::env::current_dir().ok();
+        let vars = LaunchVars::from_file_and_cwd(file_path.as_deref(), cwd.as_deref());
+        let resolved = vars.expand(&cfg);
+        // Surface unresolved placeholders rather than letting the
+        // adapter fail with a cryptic error.
+        if resolved.program.contains("${") {
+            self.set_status(
+                format!(
+                    "dap: {}: unresolved placeholder in program — open a file first",
+                    cfg.name
+                ),
+                StatusKind::Error,
+            );
+            return;
+        }
+        match dap.start(resolved.clone()) {
             Ok((session, events)) => {
                 self.dap_session = Some(session);
                 self.dap_events = Some(events);
                 self.dap_state = DapState::Initializing;
                 self.set_status(
-                    format!("dap: launching {} ({})", cfg.name, cfg.adapter),
+                    format!("dap: launching {} ({})", resolved.name, resolved.adapter),
                     StatusKind::Info,
                 );
             }
@@ -2512,6 +2565,116 @@ impl EditorTab {
                 self.set_status(format!("dap: {e}"), StatusKind::Error);
             }
         }
+    }
+
+    fn handle_dap_picker_key(&mut self, key: KeyEvent) -> bool {
+        let picker = match self.dap_picker.as_mut() {
+            Some(p) => p,
+            None => return false,
+        };
+        let n = picker.configs.len();
+        if n == 0 {
+            self.dap_picker = None;
+            return true;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.dap_picker = None;
+            }
+            KeyCode::Enter => {
+                self.dap_launch_picked();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                picker.cursor = (picker.cursor + 1) % n;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                picker.cursor = (picker.cursor + n - 1) % n;
+            }
+            KeyCode::Char('g') | KeyCode::Home => picker.cursor = 0,
+            KeyCode::Char('G') | KeyCode::End => picker.cursor = n - 1,
+            // Number shortcut: 1..9 picks the Nth entry directly.
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = (c as usize) - ('1' as usize);
+                if idx < n {
+                    picker.cursor = idx;
+                    self.dap_launch_picked();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn render_dap_picker(&self, frame: &mut Frame, area: Rect) {
+        let Some(picker) = self.dap_picker.as_ref() else { return };
+        let popup = centered(area, 70, 60);
+        frame.render_widget(ratatui::widgets::Clear, popup);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" debug · pick a launch config ")
+            .border_style(Style::default().fg(Color::LightMagenta));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let file_label = self
+            .active_buffer()
+            .map(|b| {
+                let p = &b.path;
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| p.display().to_string())
+            })
+            .unwrap_or_else(|| "(no buffer open — ${file} will be unresolved)".into());
+
+        let header = Line::from(vec![
+            Span::styled(" ${file} = ", Style::default().fg(Color::DarkGray)),
+            Span::styled(file_label, Style::default().fg(Color::LightCyan)),
+        ]);
+
+        let items: Vec<ListItem> = picker
+            .configs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mark = if i == picker.cursor { "▶" } else { " " };
+                let shortcut = if i < 9 {
+                    format!(" [{}]", i + 1)
+                } else {
+                    "    ".into()
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{mark}{shortcut} "), Style::default().fg(Color::LightMagenta)),
+                    Span::styled(format!("{:<22}", c.name), Style::default().fg(Color::White)),
+                    Span::styled(format!(" {:<10}", c.adapter), Style::default().fg(Color::DarkGray)),
+                    Span::styled(c.program.clone(), Style::default().fg(Color::Gray)),
+                ]))
+            })
+            .collect();
+
+        let layout = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+        frame.render_widget(Paragraph::new(header), layout[0]);
+        let mut state = ListState::default();
+        state.select(Some(picker.cursor));
+        let list = List::new(items).highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        );
+        frame.render_stateful_widget(list, layout[1], &mut state);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![Span::styled(
+                " j/k move · Enter run · 1-9 quick · Esc cancel ",
+                Style::default().fg(Color::DarkGray),
+            )])),
+            layout[2],
+        );
     }
 
     fn dap_terminate(&mut self) {

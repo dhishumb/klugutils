@@ -16,6 +16,6 @@ mod manager;
 mod protocol;
 mod server;
 
-pub use config::{DebugConfig, LaunchConfig, lang_for_ext, load_config};
+pub use config::{DebugConfig, LaunchConfig, LaunchVars, lang_for_ext, load_config};
 pub use manager::{DapEvent, DapManager, DapSession, ResolvedBreakpoint, StackFrame};
 pub use protocol::StoppedReason;
