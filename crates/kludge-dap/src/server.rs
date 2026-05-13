@@ -12,7 +12,10 @@
 use std::process::Stdio;
 
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{
+        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    },
+    net::TcpStream,
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     sync::mpsc,
 };
@@ -22,11 +25,28 @@ use crate::trace::DapTrace;
 
 const HEADER_PREFIX: &str = "Content-Length: ";
 
+/// Boxed trait objects so the actor can talk to either a child-
+/// process pair (stdio adapters: lldb-dap, debugpy) or a TCP socket
+/// (delve, which doesn't speak stdio).
+pub type DapReader = Box<dyn AsyncRead + Unpin + Send>;
+pub type DapWriter = Box<dyn AsyncWrite + Unpin + Send>;
+
 pub struct AdapterChild {
     pub child: Child,
     pub stdin: ChildStdin,
     pub stdout: BufReader<ChildStdout>,
     pub stderr: Option<ChildStderr>,
+}
+
+/// IO + lifecycle for one adapter session. Owns the child process
+/// (we keep it alive for the session) plus the read / write halves
+/// of whatever transport the adapter speaks.
+pub struct AdapterIo {
+    /// Child stays alive for the session lifetime. `kill_on_drop` is
+    /// set so the adapter goes down when the session terminates.
+    pub child: Child,
+    pub reader: BufReader<DapReader>,
+    pub writer: DapWriter,
 }
 
 pub fn spawn_adapter(program: &str, args: &[String]) -> std::io::Result<AdapterChild> {
@@ -66,31 +86,101 @@ pub fn spawn_stderr_tracer(stderr: ChildStderr, trace: DapTrace) {
     });
 }
 
+/// Same as `spawn_stderr_tracer` but with a `tx` channel so the
+/// caller (the `tcp` connect path) can also extract the
+/// `"DAP server listening at: 127.0.0.1:NNNNN"` line that delve
+/// prints to stderr before we know what port to connect to. Sends
+/// the address string (no `127.0.0.1:` prefix) on first match,
+/// then continues forwarding all lines to the trace.
+pub fn spawn_stderr_tracer_with_listener_extract(
+    stderr: ChildStderr,
+    trace: DapTrace,
+    tx: tokio::sync::oneshot::Sender<String>,
+) {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        let mut tx_opt = Some(tx);
+        while let Ok(Some(line)) = reader.next_line().await {
+            trace.log_stderr(&line);
+            if let Some(addr) = parse_listening_addr(&line) {
+                if let Some(t) = tx_opt.take() {
+                    let _ = t.send(addr);
+                }
+            }
+        }
+    });
+}
+
+/// Try to extract a TCP address from a "DAP server listening" line.
+/// Matches the exact format delve prints:
+///
+///   "DAP server listening at: 127.0.0.1:54123"
+///
+/// Returns the `host:port` substring on success, `None` otherwise.
+pub fn parse_listening_addr(line: &str) -> Option<String> {
+    let needle = "listening at:";
+    let idx = line.find(needle)?;
+    let rest = line[idx + needle.len()..].trim();
+    // Accept anything that looks like host:port at the start of the
+    // remainder; we want the first token in case there's trailing
+    // text.
+    let token = rest.split_whitespace().next()?;
+    if token.contains(':') {
+        Some(token.to_string())
+    } else {
+        None
+    }
+}
+
+/// Open a TCP connection to `addr`, returning the same `AdapterIo`
+/// shape the actor consumes regardless of transport.
+pub async fn connect_tcp(
+    child: Child,
+    addr: &str,
+) -> std::io::Result<AdapterIo> {
+    let stream = TcpStream::connect(addr).await?;
+    stream.set_nodelay(true).ok();
+    let (reader, writer) = stream.into_split();
+    Ok(AdapterIo {
+        child,
+        reader: BufReader::new(Box::new(reader) as DapReader),
+        writer: Box::new(writer) as DapWriter,
+    })
+}
+
+
 /// Serialise `msg` and write it as a Content-Length-framed payload
-/// on the adapter's stdin. Trace-logs the outbound message before
-/// the write, so even a failed write shows up in the log.
-pub async fn send(stdin: &mut ChildStdin, msg: &Message, trace: &DapTrace) -> std::io::Result<()> {
+/// on the adapter's transport (child stdin or TCP socket). Trace-
+/// logs the outbound message before the write, so even a failed
+/// write shows up in the log.
+pub async fn send(
+    writer: &mut DapWriter,
+    msg: &Message,
+    trace: &DapTrace,
+) -> std::io::Result<()> {
     trace.log_outbound(msg);
     let body = serde_json::to_vec(msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let header = format!("{HEADER_PREFIX}{}\r\n\r\n", body.len());
-    stdin.write_all(header.as_bytes()).await?;
-    stdin.write_all(&body).await?;
-    stdin.flush().await?;
+    writer.write_all(header.as_bytes()).await?;
+    writer.write_all(&body).await?;
+    writer.flush().await?;
     Ok(())
 }
 
-/// Read one Content-Length-framed message off the adapter's stdout.
-/// Returns `Ok(None)` at clean EOF so the read loop can exit
-/// gracefully on adapter shutdown.
-pub async fn read_one(stdout: &mut BufReader<ChildStdout>) -> std::io::Result<Option<Message>> {
+/// Read one Content-Length-framed message off the adapter's
+/// reader. Returns `Ok(None)` at clean EOF so the read loop can
+/// exit gracefully on adapter shutdown.
+pub async fn read_one(
+    reader: &mut BufReader<DapReader>,
+) -> std::io::Result<Option<Message>> {
     // Header lines until a blank one. The only header we care about
     // is `Content-Length:`; we ignore everything else (some adapters
     // emit `Content-Type:` too).
     let mut content_length: Option<usize> = None;
     loop {
         let mut line = Vec::new();
-        let n = read_line(stdout, &mut line).await?;
+        let n = read_line(reader, &mut line).await?;
         if n == 0 {
             return Ok(None); // EOF mid-headers
         }
@@ -117,18 +207,18 @@ pub async fn read_one(stdout: &mut BufReader<ChildStdout>) -> std::io::Result<Op
         std::io::Error::new(std::io::ErrorKind::InvalidData, "missing Content-Length")
     })?;
     let mut body = vec![0u8; len];
-    stdout.read_exact(&mut body).await?;
+    reader.read_exact(&mut body).await?;
     let msg: Message = serde_json::from_slice(&body)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(Some(msg))
 }
 
 /// Tokio-friendly line reader: reads until LF (inclusive) or EOF.
-async fn read_line(stdout: &mut BufReader<ChildStdout>, out: &mut Vec<u8>) -> std::io::Result<usize> {
+async fn read_line(reader: &mut BufReader<DapReader>, out: &mut Vec<u8>) -> std::io::Result<usize> {
     let mut count = 0;
     let mut byte = [0u8; 1];
     loop {
-        let n = stdout.read(&mut byte).await?;
+        let n = reader.read(&mut byte).await?;
         if n == 0 {
             return Ok(count);
         }
@@ -143,13 +233,13 @@ async fn read_line(stdout: &mut BufReader<ChildStdout>, out: &mut Vec<u8>) -> st
 /// Spawn the read loop that pumps incoming DAP messages onto `inbox`.
 /// Exits silently on adapter close (`Ok(None)`) or any IO error.
 pub fn spawn_reader(
-    mut stdout: BufReader<ChildStdout>,
+    mut reader: BufReader<DapReader>,
     inbox: mpsc::UnboundedSender<Message>,
     trace: DapTrace,
 ) {
     tokio::spawn(async move {
         loop {
-            match read_one(&mut stdout).await {
+            match read_one(&mut reader).await {
                 Ok(Some(msg)) => {
                     trace.log_inbound(&msg);
                     if inbox.send(msg).is_err() {

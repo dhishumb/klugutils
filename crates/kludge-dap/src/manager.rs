@@ -32,7 +32,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use crate::config::{DebugConfig, LaunchConfig};
 use crate::protocol::{Message, StoppedReason, initialize_args};
-use crate::server::{self, AdapterChild};
+use crate::server::{self, AdapterIo};
 
 /// Lifecycle / state events the editor wants to react to.
 #[derive(Debug, Clone)]
@@ -253,37 +253,145 @@ impl DapManager {
         // context alive only for `spawn_adapter`; the Child's IO
         // continues working afterwards because the runtime itself
         // outlives the manager.
-        let mut child = {
-            let _guard = self.rt.enter();
-            server::spawn_adapter(adapter_program, &adapter_args)
-                .map_err(|e| format!("dap: spawn {adapter_program}: {e}"))?
-        };
-
         self.trace.log_note(&format!(
             "session start · adapter={} program={} args={:?} cwd={:?}",
             launch.adapter, launch.program, launch.args, launch.cwd
         ));
-        // Pump adapter stderr into the trace log. Without this, a
-        // misbehaving adapter that bails before its first DAP
-        // response is completely invisible.
-        if let Some(stderr) = child.stderr.take() {
-            let trace = self.trace.clone();
-            let _guard = self.rt.enter();
-            server::spawn_stderr_tracer(stderr, trace);
-        }
 
+        let transport = adapter_transport(&launch.adapter);
+        let trace = self.trace.clone();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DapCommand>();
         let (event_tx_sync, event_rx_sync) = std_mpsc::channel::<DapEvent>();
 
-        let trace = self.trace.clone();
-        self.rt
-            .spawn(run_actor(child, launch, cmd_rx, event_tx_sync, trace));
+        let rt = self.rt.clone();
+        let adapter_program = adapter_program.to_string();
+        let trace_for_actor = trace.clone();
+        // Defer everything to a task so the stdout/TCP wiring can
+        // happen async. The sync caller just gets the receiver and
+        // can start polling immediately.
+        let event_tx_for_actor = event_tx_sync.clone();
+        let launch_for_actor = launch.clone();
+        let _spawn_guard = self.rt.enter();
+        self.rt.spawn(async move {
+            let spawned = server::spawn_adapter(&adapter_program, &adapter_args);
+            let server::AdapterChild { child, stdin, stdout, stderr } = match spawned {
+                Ok(c) => c,
+                Err(e) => {
+                    trace.log_note(&format!("spawn {adapter_program} failed: {e}"));
+                    let _ = event_tx_for_actor.send(DapEvent::Output {
+                        category: "stderr".into(),
+                        text: format!("dap: spawn {adapter_program}: {e}"),
+                    });
+                    let _ = event_tx_for_actor.send(DapEvent::Terminated);
+                    return;
+                }
+            };
+
+            let io = match transport {
+                AdapterTransport::Stdio => {
+                    if let Some(stderr) = stderr {
+                        server::spawn_stderr_tracer(stderr, trace.clone());
+                    }
+                    let reader = tokio::io::BufReader::new(
+                        Box::new(stdout.into_inner()) as server::DapReader,
+                    );
+                    let writer: server::DapWriter = Box::new(stdin);
+                    server::AdapterIo { child, reader, writer }
+                }
+                AdapterTransport::Tcp => {
+                    // delve's `dlv dap` listens on TCP and prints
+                    // "DAP server listening at: 127.0.0.1:NNNNN" to
+                    // stderr. Wait for that line, then connect.
+                    let stderr = match stderr {
+                        Some(s) => s,
+                        None => {
+                            trace.log_note(
+                                "tcp transport requested but no child stderr to read listen address from",
+                            );
+                            let _ = event_tx_for_actor.send(DapEvent::Terminated);
+                            return;
+                        }
+                    };
+                    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<String>();
+                    server::spawn_stderr_tracer_with_listener_extract(
+                        stderr,
+                        trace.clone(),
+                        addr_tx,
+                    );
+                    let addr = match tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        addr_rx,
+                    )
+                    .await
+                    {
+                        Ok(Ok(a)) => a,
+                        Ok(Err(_)) => {
+                            trace.log_note("tcp: stderr extractor dropped before listener line");
+                            let _ = event_tx_for_actor.send(DapEvent::Terminated);
+                            return;
+                        }
+                        Err(_) => {
+                            trace.log_note(
+                                "tcp: timed out waiting for adapter to print listen address",
+                            );
+                            let _ = event_tx_for_actor.send(DapEvent::Output {
+                                category: "stderr".into(),
+                                text:
+                                    "dap: adapter never printed its listen address (timeout)".into(),
+                            });
+                            let _ = event_tx_for_actor.send(DapEvent::Terminated);
+                            return;
+                        }
+                    };
+                    // Drop the now-unused stdin/stdout pipes (delve
+                    // ignores them once it's on TCP) but keep
+                    // `child` alive to terminate the adapter on
+                    // session end via kill_on_drop.
+                    drop(stdin);
+                    drop(stdout);
+                    trace.log_note(&format!("tcp: connecting to {addr}"));
+                    match server::connect_tcp(child, &addr).await {
+                        Ok(io) => io,
+                        Err(e) => {
+                            trace.log_note(&format!("tcp connect to {addr} failed: {e}"));
+                            let _ = event_tx_for_actor.send(DapEvent::Output {
+                                category: "stderr".into(),
+                                text: format!("dap: tcp connect {addr}: {e}"),
+                            });
+                            let _ = event_tx_for_actor.send(DapEvent::Terminated);
+                            return;
+                        }
+                    }
+                }
+            };
+
+            run_actor(io, launch_for_actor, cmd_rx, event_tx_for_actor, trace_for_actor).await;
+        });
+        let _ = rt; // suppress unused warning if compiled without rt-multi-thread
 
         let session = DapSession { cmd_tx };
         if let Ok(mut slot) = self.session.lock() {
             *slot = Some(session.clone());
         }
         Ok((session, event_rx_sync))
+    }
+}
+
+/// Which transport an adapter uses to speak DAP. Most adapters
+/// expose DAP over the child's stdio; delve is the notable
+/// exception — `dlv dap` listens on TCP and prints the chosen
+/// listen address to its stderr, expecting the client to make a
+/// TCP connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdapterTransport {
+    Stdio,
+    Tcp,
+}
+
+fn adapter_transport(name: &str) -> AdapterTransport {
+    match name {
+        "delve" => AdapterTransport::Tcp,
+        _ => AdapterTransport::Stdio,
     }
 }
 
@@ -337,30 +445,48 @@ struct ActorState {
 }
 
 async fn run_actor(
-    mut child: AdapterChild,
+    mut io: AdapterIo,
     launch: LaunchConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<DapCommand>,
     event_tx: std_mpsc::Sender<DapEvent>,
     trace: crate::trace::DapTrace,
 ) {
     let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<Message>();
-    server::spawn_reader(child.stdout, inbox_tx, trace.clone());
+    server::spawn_reader(io.reader, inbox_tx, trace.clone());
 
     let state = std::sync::Arc::new(AsyncMutex::new(ActorState {
         seq: 1,
         pending: HashMap::new(),
     }));
 
-    // ---- initialize + launch handshake ----
-    if let Err(e) = send_request(
+    // ---- spec-compliant handshake ----
+    //
+    // Per the DAP spec, the correct sequence is:
+    //   C → A: initialize
+    //   A → C: initialize response (capabilities)
+    //   C → A: launch
+    //   A → C: launch response
+    //   A → C: initialized event (when adapter is ready to receive config)
+    //   C → A: setBreakpoints (for each source file)
+    //   C → A: configurationDone
+    //   ...   program runs
+    //
+    // We previously fired initialize and launch back-to-back with no
+    // awaits — some adapters (lldb-dap, debugpy) silently stall in
+    // that order. Now we await each response. `setBreakpoints` +
+    // `configurationDone` still happen in the editor's
+    // `DapEvent::Initialized` handler so the breakpoint state is
+    // current at the moment they're sent.
+    if let Err(e) = send_request_for_body(
         &state,
-        &mut child.stdin,
+        &mut io.writer,
         "initialize",
         initialize_args("kludge"),
         &trace,
     )
     .await
     {
+        trace.log_note(&format!("initialize failed: {e}"));
         let _ = event_tx.send(DapEvent::Output {
             category: "stderr".into(),
             text: format!("initialize: {e}"),
@@ -368,16 +494,19 @@ async fn run_actor(
         let _ = event_tx.send(DapEvent::Terminated);
         return;
     }
+    trace.log_note("initialize response received");
 
-    // The adapter answers `initialize` with capabilities, then emits an
-    // `initialized` event. We don't gate on the capabilities response
-    // for v1.
-    //
-    // Once `initialized` lands we send the actual `launch` request so
-    // the program starts running (paused at entry if `stopOnEntry`
-    // was set in the user's debug.toml extra).
-    let launch_args = launch_args(&launch);
-    if let Err(e) = send_request(&state, &mut child.stdin, "launch", launch_args, &trace).await {
+    let launch_args_val = launch_args(&launch);
+    if let Err(e) = send_request_for_body(
+        &state,
+        &mut io.writer,
+        "launch",
+        launch_args_val,
+        &trace,
+    )
+    .await
+    {
+        trace.log_note(&format!("launch failed: {e}"));
         let _ = event_tx.send(DapEvent::Output {
             category: "stderr".into(),
             text: format!("launch: {e}"),
@@ -385,13 +514,14 @@ async fn run_actor(
         let _ = event_tx.send(DapEvent::Terminated);
         return;
     }
+    trace.log_note("launch response received; waiting for initialized event");
 
     // ---- main loop ----
     loop {
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                if !handle_command(cmd, &state, &mut child.stdin, &event_tx, &trace).await {
+                if !handle_command(cmd, &state, &mut io.writer, &event_tx, &trace).await {
                     break;
                 }
             }
@@ -402,20 +532,20 @@ async fn run_actor(
         }
     }
 
-    let _ = child.child.kill().await;
+    let _ = io.child.kill().await;
 }
 
 async fn handle_command(
     cmd: DapCommand,
     state: &std::sync::Arc<AsyncMutex<ActorState>>,
-    stdin: &mut tokio::process::ChildStdin,
+    writer: &mut server::DapWriter,
     event_tx: &std_mpsc::Sender<DapEvent>,
     trace: &crate::trace::DapTrace,
 ) -> bool {
     match cmd {
         DapCommand::Launch { config, result_tx } => {
             let args = launch_args(&config);
-            match send_request(state, stdin, "launch", args, trace).await {
+            match send_request(state, writer, "launch", args, trace).await {
                 Ok(_) => {
                     let _ = result_tx.send(Ok(()));
                 }
@@ -431,7 +561,7 @@ async fn handle_command(
                 "lines": lines,
                 "sourceModified": false,
             });
-            match send_request_for_body(state, stdin, "setBreakpoints", args, trace).await {
+            match send_request_for_body(state, writer, "setBreakpoints", args, trace).await {
                 Ok(body) => {
                     let resolved = parse_resolved_breakpoints(&file, &body);
                     let _ = event_tx.send(DapEvent::BreakpointsUpdated(resolved.clone()));
@@ -443,23 +573,23 @@ async fn handle_command(
             }
         }
         DapCommand::ConfigurationDone => {
-            let _ = send_request(state, stdin, "configurationDone", serde_json::json!({}), trace).await;
+            let _ = send_request(state, writer, "configurationDone", serde_json::json!({}), trace).await;
         }
         DapCommand::Continue => {
-            let _ = send_request(state, stdin, "continue", serde_json::json!({ "threadId": 1 }), trace).await;
+            let _ = send_request(state, writer, "continue", serde_json::json!({ "threadId": 1 }), trace).await;
             let _ = event_tx.send(DapEvent::Continued);
         }
         DapCommand::Pause => {
-            let _ = send_request(state, stdin, "pause", serde_json::json!({ "threadId": 1 }), trace).await;
+            let _ = send_request(state, writer, "pause", serde_json::json!({ "threadId": 1 }), trace).await;
         }
         DapCommand::StepOver { thread_id } => {
-            let _ = send_request(state, stdin, "next", serde_json::json!({ "threadId": thread_id }), trace).await;
+            let _ = send_request(state, writer, "next", serde_json::json!({ "threadId": thread_id }), trace).await;
         }
         DapCommand::StepIn { thread_id } => {
-            let _ = send_request(state, stdin, "stepIn", serde_json::json!({ "threadId": thread_id }), trace).await;
+            let _ = send_request(state, writer, "stepIn", serde_json::json!({ "threadId": thread_id }), trace).await;
         }
         DapCommand::StepOut { thread_id } => {
-            let _ = send_request(state, stdin, "stepOut", serde_json::json!({ "threadId": thread_id }), trace).await;
+            let _ = send_request(state, writer, "stepOut", serde_json::json!({ "threadId": thread_id }), trace).await;
         }
         DapCommand::StackTrace { thread_id, result_tx } => {
             let args = serde_json::json!({
@@ -467,7 +597,7 @@ async fn handle_command(
                 "startFrame": 0,
                 "levels": 20,
             });
-            match send_request_for_body(state, stdin, "stackTrace", args, trace).await {
+            match send_request_for_body(state, writer, "stackTrace", args, trace).await {
                 Ok(body) => {
                     let _ = result_tx.send(Ok(parse_stack_frames(&body)));
                 }
@@ -477,7 +607,7 @@ async fn handle_command(
             }
         }
         DapCommand::Terminate => {
-            let _ = send_request(state, stdin, "disconnect", serde_json::json!({ "terminateDebuggee": true }), trace).await;
+            let _ = send_request(state, writer, "disconnect", serde_json::json!({ "terminateDebuggee": true }), trace).await;
             let _ = event_tx.send(DapEvent::Terminated);
             return false;
         }
@@ -665,7 +795,7 @@ fn parse_resolved_breakpoints(file: &std::path::Path, body: &Value) -> Vec<Resol
 
 async fn send_request(
     state: &std::sync::Arc<AsyncMutex<ActorState>>,
-    stdin: &mut tokio::process::ChildStdin,
+    writer: &mut server::DapWriter,
     command: &str,
     arguments: Value,
     trace: &crate::trace::DapTrace,
@@ -681,7 +811,7 @@ async fn send_request(
         command: command.to_string(),
         arguments,
     };
-    server::send(stdin, &msg, trace)
+    server::send(writer, &msg, trace)
         .await
         .map_err(|e| format!("send {command}: {e}"))?;
     Ok(())
@@ -691,7 +821,7 @@ async fn send_request(
 /// `setBreakpoints` where we need the resolved-breakpoint list back.
 async fn send_request_for_body(
     state: &std::sync::Arc<AsyncMutex<ActorState>>,
-    stdin: &mut tokio::process::ChildStdin,
+    writer: &mut server::DapWriter,
     command: &str,
     arguments: Value,
     trace: &crate::trace::DapTrace,
@@ -709,7 +839,7 @@ async fn send_request_for_body(
         command: command.to_string(),
         arguments,
     };
-    server::send(stdin, &msg, trace)
+    server::send(writer, &msg, trace)
         .await
         .map_err(|e| format!("send {command}: {e}"))?;
     let response = rx
