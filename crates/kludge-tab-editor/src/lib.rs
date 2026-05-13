@@ -131,7 +131,7 @@ pub struct EditorTab {
 }
 
 /// Which half of the debug panel currently has keyboard focus.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DapPaneFocus {
     None,
     Variables,
@@ -836,6 +836,48 @@ impl EditorTab {
         }
         if cmd == ":close" || cmd == ":close!" {
             self.close_active_pane();
+            return;
+        }
+        // Debug control via ex-commands — keyboard-independent
+        // path to step / continue / stop, useful when F-keys are
+        // intercepted by the OS (macOS mute = F10) or terminal.
+        if cmd == ":dapc" || cmd == ":dapcont" || cmd == ":dcont" {
+            self.dap_launch_or_continue();
+            return;
+        }
+        if cmd == ":dapn" || cmd == ":dapnext" || cmd == ":dn" {
+            self.dap_step_over();
+            return;
+        }
+        if cmd == ":dapi" || cmd == ":dapin" || cmd == ":di" {
+            self.dap_step_in();
+            return;
+        }
+        if cmd == ":dapo" || cmd == ":dapout" || cmd == ":do" {
+            self.dap_step_out();
+            return;
+        }
+        if cmd == ":daps" || cmd == ":dapstop" || cmd == ":ds" {
+            self.dap_terminate();
+            return;
+        }
+        if cmd == ":dapb" || cmd == ":dapbreak" || cmd == ":db" {
+            let cursor = self
+                .active_buffer()
+                .map(|b| (b.path.clone(), b.editor.cursor.row as u32 + 1));
+            if let Some((path, line)) = cursor {
+                let on = self.toggle_breakpoint(&path, line);
+                self.set_status(
+                    format!(
+                        "breakpoint {} at {}:{}",
+                        if on { "set" } else { "cleared" },
+                        path.display(),
+                        line
+                    ),
+                    StatusKind::Info,
+                );
+                self.push_breakpoints_for(&path);
+            }
             return;
         }
         if cmd == ":bdl" || cmd == ":bdleft" {
