@@ -225,6 +225,25 @@ fn install_tty_signal_ignores() {}
 fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Detect panics that we've already wrapped in catch_unwind at
+        // the call site, so we know they won't actually take down the
+        // process. For those: log to dap.log and leave the terminal
+        // alone — restoring the alt-screen + raw-mode here would
+        // leave kludge alive but invisible (rendering to a screen
+        // that's no longer active). The catch_unwind site cleans up
+        // its own state; we just don't want the hook to run the
+        // usual "process is about to die" cleanup.
+        //
+        // Currently the only known case is async-lsp 0.2.4 which
+        // panics with `Sender is alive` whenever an LSP server
+        // child exits during MainLoop teardown. typescript-language-
+        // server flakiness on nvm-managed node is the canary.
+        let loc_file = info.location().map(|l| l.file().to_string());
+        let suppress_terminal_restore = loc_file
+            .as_deref()
+            .map(|p| p.contains("async-lsp"))
+            .unwrap_or(false);
+
         // Best-effort dump to dap.log first — we want this in the
         // file even if the terminal restore below fails.
         let log_path = dirs::home_dir()
@@ -249,11 +268,26 @@ fn install_panic_hook() {
             } else {
                 "<opaque panic payload>".to_string()
             };
+            let tag = if suppress_terminal_restore {
+                "[PANIC caught]"
+            } else {
+                "[PANIC]"
+            };
             let _ = writeln!(
                 f,
-                "[PANIC] thread={thread_name} at {loc}: {payload}"
+                "{tag} thread={thread_name} at {loc}: {payload}"
             );
         }
+
+        if suppress_terminal_restore {
+            // catch_unwind at the call site will handle this; kludge
+            // continues running. Do NOT restore the terminal, do NOT
+            // call the original (color_eyre) hook — that would print
+            // the panic to stderr where the user sees it overlaying
+            // the live TUI.
+            return;
+        }
+
         let _ = crossterm::terminal::disable_raw_mode();
         let _ = crossterm::execute!(
             std::io::stdout(),
