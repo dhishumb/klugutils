@@ -67,21 +67,32 @@ pub fn spawn_adapter(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    // Put the adapter (and everything it forks — debugpy.launcher,
-    // the debuggee python, …) into its own process group, detached
-    // from kludge's controlling terminal. Without this, debugpy's
-    // grandchild python tries to read/write /dev/tty, which steals
-    // the foreground process group; kludge then gets SIGTTOU on its
-    // next terminal write and is silently suspended (T state in ps).
-    // From the user's perspective kludge "dies" — render frozen, no
-    // keys reaching it — even though the process is just stopped.
+    // Fully detach the adapter (and everything it forks — debugpy
+    // .launcher, the debuggee python, …) from kludge's controlling
+    // terminal. `process_group(0)` alone is not enough: it only
+    // gives the child a new PGID, but the child still has our
+    // controlling tty and can call `tcsetpgrp` to steal foreground
+    // for itself. debugpy in particular ends up doing this, after
+    // which the user's keystrokes go to the debuggee python, not
+    // to kludge — kludge appears "hung" with no events arriving.
     //
-    // Unix-only. tokio's `process_group(0)` translates to setsid /
-    // setpgid on the child; on Windows we just skip it (DAP on
-    // Windows has its own job-object semantics).
+    // Call `setsid()` from a pre-exec hook: creates a brand new
+    // session in the child, drops the controlling tty, and makes
+    // the child a new process group leader. The adapter and its
+    // descendants are now fully isolated from our terminal. Output
+    // still flows back via the DAP wire (Output events).
+    //
+    // Unix-only; on Windows we rely on default job-object behavior.
     #[cfg(unix)]
-    {
-        cmd.process_group(0);
+    unsafe {
+        cmd.pre_exec(|| {
+            // SAFETY: setsid is async-signal-safe and exactly
+            // what's expected between fork and exec.
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
     let mut child = cmd.spawn()?;
     let stdin = child
