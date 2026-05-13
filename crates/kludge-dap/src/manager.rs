@@ -412,8 +412,8 @@ impl DapManager {
                         if let Some((prog, args)) = install_command(&adapter_name) {
                             let _ = event_tx_for_actor.send(DapEvent::AdapterMissing {
                                 adapter: adapter_name,
-                                install_program: prog.to_string(),
-                                install_args: args.iter().map(|s| (*s).to_string()).collect(),
+                                install_program: prog,
+                                install_args: args,
                             });
                         }
                     }
@@ -633,30 +633,81 @@ fn install_hint(adapter: &str) -> Option<&'static str> {
 /// is an npm package but ships no top-level binary) return `None`;
 /// users get the static `install_hint` text instead and configure
 /// `[[launch]].adapter_command` themselves.
-fn install_command(adapter: &str) -> Option<(&'static str, &'static [&'static str])> {
+fn install_command(adapter: &str) -> Option<(String, Vec<String>)> {
     match adapter {
         "delve" => Some((
-            "go",
-            &["install", "github.com/go-delve/delve/cmd/dlv@latest"],
+            "go".into(),
+            vec!["install".into(), "github.com/go-delve/delve/cmd/dlv@latest".into()],
         )),
-        "debugpy" => Some(("uv", &["tool", "install", "debugpy"])),
-        // vscode-js-debug is NOT published to the npm registry —
-        // Microsoft only distributes it as a VSCode `.vsix`. There's
-        // no clean CLI installer to run; the user has to download
-        // the extension bundle themselves and point
-        // `[[launch]].adapter_command` at the unpacked
-        // `dapDebugServer.js`. We surface this in `install_hint`
-        // instead of auto-running anything.
+        "debugpy" => Some((
+            "uv".into(),
+            vec!["tool".into(), "install".into(), "debugpy".into()],
+        )),
+        // vscode-js-debug isn't on npm. Microsoft does publish
+        // pre-built tarballs on GitHub releases — `js-debug-dap-vX.Y
+        // .Z.tar.gz` extracts to `js-debug/` with a ready-to-run
+        // `src/dapDebugServer.js`. Pull it down via curl + tar into
+        // `~/.kludge/dap/js-debug/`, which `find_vscode_js_debug`
+        // also checks. Version is pinned here — bump it when a new
+        // release ships.
+        "js-debug" => Some(js_debug_install_command()),
         _ => None,
     }
 }
 
-/// Probe the npm global root for `@vscode/js-debug` and return the
-/// absolute path to its `dapDebugServer.js` script if present.
-/// Cached behaviour is on the npm side — we just shell out once per
-/// spawn attempt. Returns None on any error (npm missing, package
-/// missing, etc.) so callers can fall back to the install path.
+/// Pinned vscode-js-debug version. Bump when a new release is out:
+///   https://github.com/microsoft/vscode-js-debug/releases
+const JS_DEBUG_VERSION: &str = "1.94.0";
+
+fn js_debug_install_command() -> (String, Vec<String>) {
+    let v = JS_DEBUG_VERSION;
+    let url = format!(
+        "https://github.com/microsoft/vscode-js-debug/releases/download/\
+         v{v}/js-debug-dap-v{v}.tar.gz"
+    );
+    let home = dirs::home_dir()
+        .map(|h| h.display().to_string())
+        .unwrap_or_else(|| "~".into());
+    let dest = format!("{home}/.kludge/dap");
+    let tarball = format!("{dest}/js-debug-v{v}.tar.gz");
+    // One shell pipeline: ensure dir exists, fetch tarball, untar,
+    // clean up. `set -e` so any step's failure fails the whole
+    // install (kludge's `success: bool` reflects the exit code).
+    let script = format!(
+        "set -e && \
+         mkdir -p {dest:?} && \
+         echo 'kludge: downloading vscode-js-debug v{v}…' && \
+         curl -fL --progress-bar -o {tarball:?} {url:?} && \
+         echo 'kludge: extracting…' && \
+         tar xzf {tarball:?} -C {dest:?} && \
+         rm -f {tarball:?} && \
+         echo 'kludge: installed at {dest}/js-debug/'"
+    );
+    ("sh".into(), vec!["-c".into(), script])
+}
+
+/// Find an installed `vscode-js-debug` and return the absolute path
+/// to its `dapDebugServer.js` script. Search order:
+///
+///  1. `~/.kludge/dap/js-debug/src/dapDebugServer.js` — kludge-managed
+///     install, created by the auto-install flow (curl + tar from
+///     Microsoft's GitHub releases).
+///  2. `$NPM_GLOBAL/@vscode/js-debug/src/dapDebugServer.js` — left in
+///     for users who do happen to have it installed via some npm
+///     fork; harmless probe.
+///
+/// Returns None if neither is found, in which case callers fall back
+/// to the install path.
 fn find_vscode_js_debug() -> Option<String> {
+    if let Some(home) = dirs::home_dir() {
+        let kludge_managed = home
+            .join(".kludge/dap/js-debug/src/dapDebugServer.js")
+            .display()
+            .to_string();
+        if std::path::Path::new(&kludge_managed).exists() {
+            return Some(kludge_managed);
+        }
+    }
     let out = std::process::Command::new("npm")
         .args(["root", "-g"])
         .stdout(std::process::Stdio::piped())
