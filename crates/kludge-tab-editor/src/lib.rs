@@ -928,11 +928,26 @@ impl EditorTab {
             return;
         }
         if cmd == ":where" || cmd == ":pwd" {
-            // Diagnostic — surfaces what the editor thinks the
-            // current project root is. Useful when auto-workspace
-            // switching isn't happening as expected (the most
-            // common cause is a stray `.git` higher up in the
-            // tree capturing files under one root).
+            // Diagnostic. Surfaces:
+            //   - resolved project root (canonicalized)
+            //   - which marker triggered the resolution
+            //     (.git / .kludge / fallback)
+            //   - current auto-workspace name
+            //
+            // Vital before we tie vector indexing to roots: lets
+            // the user verify "this is what kludge sees" against
+            // their actual expectation.
+            let active_buf_path = self
+                .active_buffer()
+                .map(|b| b.path.clone());
+            let detail = active_buf_path
+                .as_deref()
+                .map(project_root_for_detail);
+            let reason = match detail.as_ref().map(|d| &d.reason) {
+                Some(ProjectRootReason::Marker(m)) => format!("marker `{m}`"),
+                Some(ProjectRootReason::Fallback) => "fallback (no VCS marker found)".into(),
+                None => "(no active buffer)".into(),
+            };
             let root = self
                 .current_project_root
                 .as_ref()
@@ -943,7 +958,7 @@ impl EditorTab {
                 .as_deref()
                 .unwrap_or("(none)");
             self.set_status(
-                format!("project root: {root} · workspace: {ws}"),
+                format!("project root: {root} · via {reason} · workspace: {ws}"),
                 StatusKind::Info,
             );
             return;
@@ -1574,49 +1589,42 @@ impl Tab for EditorTab {
     }
 
     fn open_path(&mut self, path: &Path) {
-        // Detect the file's project root (walks up looking for a
-        // version-control or language manifest marker). Opening a
-        // file under a *different* root than the current one
-        // auto-switches to a per-project workspace — preserving the
-        // previous project's buffer list + split layout so the user
-        // can bounce between projects without manual `:wsave`/`wload`.
-        let new_root = project_root_for(path);
+        // Detect the file's project root + reason. Opening a file
+        // under a different root than the current one auto-
+        // switches to a per-project workspace. The reason is
+        // surfaced on every switch so the user sees WHY kludge
+        // picked this root (especially important before vector
+        // indexing ties itself to the same boundary).
+        let detail = project_root_for_detail(path);
+        let new_root = detail.root.clone();
         let switching = match &self.current_project_root {
             Some(cur) => *cur != new_root,
             None => true,
         };
 
         if switching {
-            // Save the OUTGOING project's state under its
-            // auto-workspace name (only if we actually had a project
-            // and we have open buffers).
             if let Some(prev_root) = self.current_project_root.clone() {
                 if !self.buffers.is_empty() {
                     let prev_name = auto_workspace_name(&prev_root);
                     self.workspace_save_silent(&prev_name);
                 }
             }
-            // Clear in-memory state, then load the INCOMING project's
-            // workspace if one was saved before. If not, we leave the
-            // editor empty — the `open_or_focus` below will populate
-            // it with this file.
             let incoming_name = auto_workspace_name(&new_root);
             self.reset_for_workspace_switch();
             if self.workspace_exists(&incoming_name) {
-                // workspace_load handles dirty-buffer refusal, but
-                // reset_for_workspace_switch just cleared everything,
-                // so nothing's dirty.
                 self.workspace_load(&incoming_name);
             }
             self.current_project_root = Some(new_root.clone());
+            let basename = new_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("(root)");
+            let via = match detail.reason {
+                ProjectRootReason::Marker(m) => format!("via {m}"),
+                ProjectRootReason::Fallback => "no VCS root found".into(),
+            };
             self.set_status(
-                format!(
-                    "switched to workspace `{}`",
-                    new_root
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&new_root.display().to_string())
-                ),
+                format!("workspace: {basename} ({via}) · {}", new_root.display()),
                 StatusKind::Info,
             );
         }
@@ -2280,26 +2288,47 @@ fn find_leaf_mut(tree: &mut SplitTree, id: u32) -> Option<&mut Leaf> {
     }
 }
 
-/// Walk upward from `path` looking for a VCS root.
+/// Detection result from `project_root_for_detail`: the resolved
+/// root + the reason (which marker matched, or `Fallback` if none
+/// did). Surfaced via the `:where` command so users can diagnose
+/// why kludge picked the root it did before the vector index gets
+/// tied to that root.
+#[derive(Debug, Clone)]
+struct ProjectRootDetail {
+    root: PathBuf,
+    reason: ProjectRootReason,
+}
+
+#[derive(Debug, Clone)]
+enum ProjectRootReason {
+    Marker(&'static str),
+    Fallback,
+}
+
+/// Walk upward from `path` looking for a VCS root, returning both
+/// the resolved root and the marker that won.
 ///
 /// **Only** `.git` / `.hg` / `.svn` / `.kludge` count — language
 /// manifests like `Cargo.toml` / `package.json` / `go.mod` are
 /// deliberately excluded because monorepos commonly nest those
-/// per-package, and we want one workspace per logical "project,"
-/// not one per package. `.kludge` is the manual escape hatch for
-/// users working in a non-VCS directory who want a stable
-/// workspace root: just `mkdir .kludge` at the project top.
+/// per-package, and we want one workspace per logical project,
+/// not one per package. `.kludge` is the manual escape hatch.
 ///
-/// **Stops at `$HOME`.** A `.git` (or any other marker) located AT
-/// or ABOVE the user's home directory is ignored — this protects
-/// against dotfile repos contaminating workspace detection. Many
-/// users have a `~/.git` for chezmoi/yadm/etc, which would
-/// otherwise classify every file under `~/` as one giant workspace.
+/// **Stops at `$HOME`.** A marker located at or above the user's
+/// home directory is ignored — protects against dotfile repos
+/// (`~/.git` from chezmoi/yadm) classifying every file under `~`
+/// as one giant workspace.
 ///
-/// Falls back to the file's parent directory when no VCS marker is
-/// found below `$HOME`, so behaviour for unrooted files stays sane
-/// (each loose directory becomes its own "project").
-fn project_root_for(path: &Path) -> PathBuf {
+/// **Canonicalizes the resolved root** so symlinks and `..`
+/// components normalize to the same workspace key. The vector
+/// index is keyed off this path; without canonicalization,
+/// `~/source/foo` and `/Users/me/source/foo` (resolved via a
+/// symlink) would be two different workspaces with two duplicate
+/// indexes.
+///
+/// Falls back to the file's parent when no marker is found below
+/// `$HOME`.
+fn project_root_for_detail(path: &Path) -> ProjectRootDetail {
     let start: PathBuf = if path.is_dir() {
         path.to_path_buf()
     } else {
@@ -2307,28 +2336,45 @@ fn project_root_for(path: &Path) -> PathBuf {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."))
     };
+    let start_canon = std::fs::canonicalize(&start).unwrap_or(start.clone());
+
     const MARKERS: &[&str] = &[".kludge", ".git", ".hg", ".svn"];
-    let home = dirs::home_dir();
-    let mut cur = start.as_path();
+    let home = dirs::home_dir().and_then(|h| std::fs::canonicalize(&h).ok().or(Some(h)));
+    let mut cur = start_canon.as_path();
     loop {
-        // Stop searching at HOME — anything found there or above
-        // is almost certainly a dotfiles repo, not the user's
-        // current project.
+        // Stop searching at HOME (or above) — anything found there
+        // is almost certainly a dotfiles repo.
         if let Some(h) = home.as_deref() {
             if cur == h {
-                return start;
+                return ProjectRootDetail {
+                    root: start_canon.clone(),
+                    reason: ProjectRootReason::Fallback,
+                };
             }
         }
         for marker in MARKERS {
             if cur.join(marker).exists() {
-                return cur.to_path_buf();
+                return ProjectRootDetail {
+                    root: cur.to_path_buf(),
+                    reason: ProjectRootReason::Marker(marker),
+                };
             }
         }
         match cur.parent() {
             Some(p) if p != cur => cur = p,
-            _ => return start,
+            _ => {
+                return ProjectRootDetail {
+                    root: start_canon,
+                    reason: ProjectRootReason::Fallback,
+                };
+            }
         }
     }
+}
+
+#[cfg(test)]
+fn project_root_for(path: &Path) -> PathBuf {
+    project_root_for_detail(path).root
 }
 
 /// Auto-workspace key for a project root. Uses the full absolute
