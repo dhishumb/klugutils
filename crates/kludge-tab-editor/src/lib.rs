@@ -3290,6 +3290,26 @@ impl EditorTab {
     /// Key handler invoked when the variables / output panel has
     /// focus. Returns `true` if the key was consumed.
     fn handle_dap_focus_key(&mut self, key: KeyEvent) -> bool {
+        // Debug control keys (F5/F8/F10/F11, with Shift variants)
+        // must NEVER be swallowed by the focused pane — otherwise a
+        // user looking at variables can't step, continue, or restart
+        // without manually leaving focus first. Return false so the
+        // outer dispatch falls through to handle_debug_key. This is
+        // the same set as in `handle_debug_key`.
+        if matches!(
+            (key.code, key.modifiers),
+            (KeyCode::F(5), KeyModifiers::NONE)
+                | (KeyCode::F(5), KeyModifiers::SHIFT)
+                | (KeyCode::F(9), KeyModifiers::NONE)
+                | (KeyCode::F(10), KeyModifiers::NONE)
+                | (KeyCode::F(11), KeyModifiers::NONE)
+                | (KeyCode::F(11), KeyModifiers::SHIFT)
+                | (KeyCode::F(8), KeyModifiers::NONE)
+                | (KeyCode::F(8), KeyModifiers::SHIFT)
+        ) {
+            return false;
+        }
+
         match key.code {
             KeyCode::Esc => {
                 self.dap_pane_focus = DapPaneFocus::None;
