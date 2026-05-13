@@ -9,7 +9,6 @@ mod platform;
 
 use dioxus::prelude::*;
 use platform::BiometricResult;
-use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 use yoink_core::{
@@ -47,8 +46,14 @@ enum Screen {
 
 #[component]
 fn App() -> Element {
-    let screen = use_signal(|| Screen::PickVault);
-    let vault_path = use_signal::<Option<PathBuf>>(|| None);
+    let initial_label = platform::current().last_vault_location();
+    let initial_screen = if initial_label.is_some() {
+        Screen::Unlock
+    } else {
+        Screen::PickVault
+    };
+    let screen = use_signal(|| initial_screen);
+    let vault_path = use_signal::<Option<String>>(|| initial_label);
     let vault = use_signal::<Option<Vault>>(|| None);
     let remember = use_signal(|| false);
 
@@ -77,7 +82,7 @@ fn App() -> Element {
 #[component]
 fn PickVault(
     mut screen: Signal<Screen>,
-    mut vault_path: Signal<Option<PathBuf>>,
+    mut vault_path: Signal<Option<String>>,
 ) -> Element {
     rsx! {
         section { class: "picker",
@@ -88,8 +93,8 @@ fn PickVault(
             button {
                 class: "primary",
                 onclick: move |_| {
-                    if let Some(path) = pick_vault_file() {
-                        vault_path.set(Some(path));
+                    if let Some(label) = platform::current().pick_vault() {
+                        vault_path.set(Some(label));
                         screen.set(Screen::Unlock);
                     }
                 },
@@ -102,17 +107,13 @@ fn PickVault(
 #[component]
 fn Unlock(
     screen: Signal<Screen>,
-    vault_path: Signal<Option<PathBuf>>,
+    vault_path: Signal<Option<String>>,
     vault: Signal<Option<Vault>>,
     remember: Signal<bool>,
 ) -> Element {
     let password = use_signal(String::new);
     let error = use_signal::<Option<String>>(|| None);
-    let path_label = vault_path
-        .read()
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
+    let path_label = vault_path.read().clone().unwrap_or_default();
     let error_msg: Option<String> = error.read().as_ref().cloned();
     let remember_on = *remember.read();
     let biometric_supported = platform::current().biometric_available();
@@ -126,7 +127,7 @@ fn Unlock(
     let _ = use_resource(move || async move {
         match platform::current().retrieve_master_key() {
             BiometricResult::Authenticated(key) => {
-                attempt_unlock_with(screen, vault_path, vault, &key, error);
+                attempt_unlock_with(screen, vault, &key, error);
             }
             _ => {}
         }
@@ -145,7 +146,7 @@ fn Unlock(
                 },
                 onkeydown: move |e| {
                     if e.key() == Key::Enter {
-                        try_unlock(screen, vault_path, vault, password, error, remember);
+                        try_unlock(screen, vault, password, error, remember);
                     }
                 },
             }
@@ -163,7 +164,7 @@ fn Unlock(
             button {
                 class: "primary",
                 onclick: move |_| {
-                    try_unlock(screen, vault_path, vault, password, error, remember);
+                    try_unlock(screen, vault, password, error, remember);
                 },
                 "Unlock"
             }
@@ -176,9 +177,12 @@ fn Unlock(
                     let mut password = password;
                     let mut error = error;
                     let mut screen = screen;
+                    let mut vault_path = vault_path;
                     password.set(String::new());
                     error.set(None);
                     let _ = platform::current().clear_master_key();
+                    let _ = platform::current().clear_vault_location();
+                    vault_path.set(None);
                     screen.set(Screen::PickVault);
                 },
                 "Choose a different file"
@@ -189,39 +193,33 @@ fn Unlock(
 
 fn try_unlock(
     screen: Signal<Screen>,
-    vault_path: Signal<Option<PathBuf>>,
     vault: Signal<Option<Vault>>,
     mut password: Signal<String>,
     error: Signal<Option<String>>,
     remember: Signal<bool>,
 ) {
     let pw_bytes = password.read().as_bytes().to_vec();
-    let was_ok = attempt_unlock_with(screen, vault_path, vault, &pw_bytes, error);
+    let was_ok = attempt_unlock_with(screen, vault, &pw_bytes, error);
     password.set(String::new());
     if was_ok && *remember.read() {
         if let Err(e) = platform::current().store_master_key(&pw_bytes) {
-            // Non-fatal: log via the error toast but still let the user in.
+            // Non-fatal: warn in the error slot but still let the user in.
             let mut error = error;
             error.set(Some(format!("biometric save failed: {e}")));
         }
     }
 }
 
-/// Decrypt the vault at `vault_path` with `pw_bytes`. On success, sets
-/// `vault` and transitions to the list screen; on failure, populates
-/// `error`. Returns whether the unlock succeeded.
+/// Decrypt the vault using bytes pulled from the platform vault picker.
+/// On success, sets `vault` and transitions to the list screen; on
+/// failure, populates `error`.
 fn attempt_unlock_with(
     mut screen: Signal<Screen>,
-    vault_path: Signal<Option<PathBuf>>,
     mut vault: Signal<Option<Vault>>,
     pw_bytes: &[u8],
     mut error: Signal<Option<String>>,
 ) -> bool {
-    let Some(path) = vault_path.read().clone() else {
-        error.set(Some("no vault path selected".into()));
-        return false;
-    };
-    let storage = FileStorage::new(path);
+    let storage = PlatformVaultStorage;
     match vault::load(&storage, pw_bytes) {
         Ok(v) => {
             vault.set(Some(v));
@@ -566,41 +564,20 @@ fn copy_with_autoclear(text: &str) {
     });
 }
 
-/// Minimal `VaultReader` backed by a filesystem path. Mobile builds will
-/// replace this with a reader that drives `NSFileCoordinator` /
-/// `DocumentFile` through a security-scoped bookmark.
-struct FileStorage {
-    path: PathBuf,
-}
+/// `VaultReader` that delegates to the current `Platform` impl.
+/// Desktop reads bytes from a filesystem `PathBuf` stored after the
+/// rfd dialog; Android reads bytes through `ContentResolver` against
+/// a persisted document URI.
+struct PlatformVaultStorage;
 
-impl FileStorage {
-    fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-}
-
-impl VaultReader for FileStorage {
+impl VaultReader for PlatformVaultStorage {
     fn exists(&self) -> bool {
-        self.path.exists()
+        platform::current().last_vault_location().is_some()
     }
 
     fn load_bytes(&self) -> Result<Vec<u8>> {
-        Ok(std::fs::read(&self.path)?)
+        platform::current()
+            .read_vault_bytes()
+            .map_err(yoink_core::Error::Msg)
     }
-}
-
-#[cfg(feature = "desktop")]
-fn pick_vault_file() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .add_filter("yoink vault", &["yoink"])
-        .set_title("Choose vault.yoink")
-        .pick_file()
-}
-
-#[cfg(not(feature = "desktop"))]
-fn pick_vault_file() -> Option<PathBuf> {
-    // Mobile bridge — wired in a later commit. iOS will use
-    // UIDocumentPickerViewController; Android will use the Storage
-    // Access Framework's OPEN_DOCUMENT intent.
-    None
 }

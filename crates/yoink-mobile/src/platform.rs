@@ -24,13 +24,14 @@ pub enum BiometricResult {
 }
 
 pub trait Platform: Send + Sync + 'static {
+    // --- biometric ---------------------------------------------------
+
     /// True if this platform can store a key behind biometric. Desktop
     /// preview returns `false` (we'll fall back to an in-memory cache).
     fn biometric_available(&self) -> bool;
 
-    /// Persist the master key behind a biometric gate (Keychain on iOS,
-    /// AndroidKeyStore on Android). On desktop preview this is a no-op
-    /// or an in-memory cache.
+    /// Persist the master key behind a biometric gate (AndroidKeyStore
+    /// on Android, in-memory cache on the desktop preview).
     fn store_master_key(&self, key: &[u8]) -> Result<(), String>;
 
     /// Retrieve a previously-stored master key, prompting biometric if
@@ -38,9 +39,31 @@ pub trait Platform: Send + Sync + 'static {
     /// stored on this device yet.
     fn retrieve_master_key(&self) -> BiometricResult;
 
-    /// Forget any stored key. Called from a "forget this device"
-    /// action and on explicit lock.
+    /// Forget any stored key. Called from "forget this device" and
+    /// on explicit lock.
     fn clear_master_key(&self) -> Result<(), String>;
+
+    // --- vault picker ------------------------------------------------
+
+    /// Show a native picker for the user to select their vault file.
+    /// Returns a human-readable label for the chosen location (a
+    /// filesystem path on desktop, a content URI on Android). The
+    /// platform is responsible for persisting the selection so
+    /// subsequent calls to [`Self::read_vault_bytes`] succeed without
+    /// re-prompting.
+    fn pick_vault(&self) -> Option<String>;
+
+    /// Read the bytes of the previously-picked vault. Returns an error
+    /// if no vault has been picked yet.
+    fn read_vault_bytes(&self) -> Result<Vec<u8>, String>;
+
+    /// The display label of the last picked vault, if one is known.
+    /// On Android this survives app restarts (URI permission is
+    /// persisted); on desktop it's in-memory only.
+    fn last_vault_location(&self) -> Option<String>;
+
+    /// Forget the picked vault — next launch will show the picker.
+    fn clear_vault_location(&self) -> Result<(), String>;
 }
 
 /// Process-wide platform singleton. Set once in `main`, accessed from
@@ -68,15 +91,20 @@ pub fn current() -> &'static dyn Platform {
 #[cfg(feature = "desktop")]
 pub mod desktop {
     use super::{BiometricResult, Platform};
+    use std::path::PathBuf;
     use std::sync::Mutex;
 
     pub struct DesktopPlatform {
-        cached: Mutex<Option<Vec<u8>>>,
+        cached_key: Mutex<Option<Vec<u8>>>,
+        picked_vault: Mutex<Option<PathBuf>>,
     }
 
     impl DesktopPlatform {
         pub fn new() -> Self {
-            Self { cached: Mutex::new(None) }
+            Self {
+                cached_key: Mutex::new(None),
+                picked_vault: Mutex::new(None),
+            }
         }
     }
 
@@ -94,12 +122,12 @@ pub mod desktop {
         }
 
         fn store_master_key(&self, key: &[u8]) -> Result<(), String> {
-            *self.cached.lock().map_err(|e| e.to_string())? = Some(key.to_vec());
+            *self.cached_key.lock().map_err(|e| e.to_string())? = Some(key.to_vec());
             Ok(())
         }
 
         fn retrieve_master_key(&self) -> BiometricResult {
-            match self.cached.lock() {
+            match self.cached_key.lock() {
                 Ok(g) => match g.clone() {
                     Some(k) => BiometricResult::Authenticated(k),
                     None => BiometricResult::NotStored,
@@ -109,7 +137,40 @@ pub mod desktop {
         }
 
         fn clear_master_key(&self) -> Result<(), String> {
-            *self.cached.lock().map_err(|e| e.to_string())? = None;
+            *self.cached_key.lock().map_err(|e| e.to_string())? = None;
+            Ok(())
+        }
+
+        fn pick_vault(&self) -> Option<String> {
+            let path = rfd::FileDialog::new()
+                .add_filter("yoink vault", &["yoink"])
+                .set_title("Choose vault.yoink")
+                .pick_file()?;
+            let label = path.display().to_string();
+            *self.picked_vault.lock().ok()? = Some(path);
+            Some(label)
+        }
+
+        fn read_vault_bytes(&self) -> Result<Vec<u8>, String> {
+            let path = self
+                .picked_vault
+                .lock()
+                .map_err(|e| e.to_string())?
+                .clone()
+                .ok_or_else(|| "no vault picked".to_string())?;
+            std::fs::read(&path).map_err(|e| e.to_string())
+        }
+
+        fn last_vault_location(&self) -> Option<String> {
+            self.picked_vault
+                .lock()
+                .ok()?
+                .as_ref()
+                .map(|p| p.display().to_string())
+        }
+
+        fn clear_vault_location(&self) -> Result<(), String> {
+            *self.picked_vault.lock().map_err(|e| e.to_string())? = None;
             Ok(())
         }
     }
@@ -223,6 +284,96 @@ pub mod android {
                 Ok(())
             })
         }
+
+        // --- vault picker -------------------------------------------
+
+        fn pick_vault(&self) -> Option<String> {
+            with_env(|env, ctx| {
+                let bridge = picker_class(env)?;
+                let result = env
+                    .call_static_method(
+                        bridge,
+                        "pickVault",
+                        "(Landroid/content/Context;)Ljava/lang/String;",
+                        &[JValue::Object(&ctx)],
+                    )
+                    .map_err(jerr)?;
+                let obj = result.l().map_err(jerr)?;
+                if obj.is_null() {
+                    return Ok(None);
+                }
+                let s: String = env
+                    .get_string(&JString::from(obj))
+                    .map_err(jerr)?
+                    .into();
+                Ok(Some(s))
+            })
+            .ok()
+            .flatten()
+        }
+
+        fn read_vault_bytes(&self) -> Result<Vec<u8>, String> {
+            with_env(|env, ctx| {
+                let bridge = picker_class(env)?;
+                let jv = env
+                    .call_static_method(
+                        bridge,
+                        "readVaultBytes",
+                        "(Landroid/content/Context;)[B",
+                        &[JValue::Object(&ctx)],
+                    )
+                    .map_err(jerr)?;
+                let arr = jv.l().map_err(jerr)?;
+                if arr.is_null() {
+                    return Err("no vault selected".to_string());
+                }
+                env.convert_byte_array(JByteArray::from(arr)).map_err(jerr)
+            })
+        }
+
+        fn last_vault_location(&self) -> Option<String> {
+            with_env(|env, ctx| {
+                let bridge = picker_class(env)?;
+                let result = env
+                    .call_static_method(
+                        bridge,
+                        "lastPickedLabel",
+                        "(Landroid/content/Context;)Ljava/lang/String;",
+                        &[JValue::Object(&ctx)],
+                    )
+                    .map_err(jerr)?;
+                let obj = result.l().map_err(jerr)?;
+                if obj.is_null() {
+                    return Ok(None);
+                }
+                let s: String = env
+                    .get_string(&JString::from(obj))
+                    .map_err(jerr)?
+                    .into();
+                Ok(Some(s))
+            })
+            .ok()
+            .flatten()
+        }
+
+        fn clear_vault_location(&self) -> Result<(), String> {
+            with_env(|env, ctx| {
+                let bridge = picker_class(env)?;
+                env.call_static_method(
+                    bridge,
+                    "clearPickedVault",
+                    "(Landroid/content/Context;)V",
+                    &[JValue::Object(&ctx)],
+                )
+                .map_err(jerr)?;
+                Ok(())
+            })
+        }
+    }
+
+    fn picker_class<'a>(env: &mut JNIEnv<'a>) -> Result<JClass<'a>, String> {
+        env.find_class("dev/yoink/DocumentPickerBridge")
+            .map_err(jerr)
     }
 
     /// Locate the `dev.yoink.BiometricBridge` class through the current

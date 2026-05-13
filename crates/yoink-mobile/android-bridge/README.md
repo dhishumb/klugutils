@@ -6,20 +6,25 @@ with the Rust JNI calls in `src/platform.rs` (the `android` module).
 ## Files
 
 - **`BiometricBridge.kt`** — `dev.yoink.BiometricBridge` object with
-  three `@JvmStatic` methods: `isBiometricAvailable`, `storeMasterKey`,
+  four `@JvmStatic` methods: `isBiometricAvailable`, `storeMasterKey`,
   `retrieveMasterKey`, `clearMasterKey`. Wraps AndroidKeyStore + GCM +
   BiometricPrompt.
+- **`DocumentPickerBridge.kt`** — `dev.yoink.DocumentPickerBridge`
+  object exposing `register`, `pickVault`, `lastPickedLabel`,
+  `readVaultBytes`, `clearPickedVault`. Wraps Storage Access
+  Framework + ContentResolver, persists URI permission across launches.
 
 ## How it gets into the APK
 
 `dx build --platform android` generates an Android Gradle project at
 `gen/android/`. You need to:
 
-1. Copy `BiometricBridge.kt` into the generated project:
+1. Copy both Kotlin files into the generated project:
 
    ```bash
    mkdir -p gen/android/app/src/main/java/dev/yoink
    cp crates/yoink-mobile/android-bridge/BiometricBridge.kt \
+      crates/yoink-mobile/android-bridge/DocumentPickerBridge.kt \
       gen/android/app/src/main/java/dev/yoink/
    ```
 
@@ -31,19 +36,34 @@ with the Rust JNI calls in `src/platform.rs` (the `android` module).
        implementation("androidx.biometric:biometric:1.2.0-alpha05")
        implementation("androidx.fragment:fragment-ktx:1.6.2")
        implementation("androidx.core:core-ktx:1.12.0")
+       implementation("androidx.activity:activity-ktx:1.8.2")
    }
    ```
 
 3. Ensure the launching activity extends `FragmentActivity` (Dioxus's
    default `MainActivity` should — verify in the generated source).
 
-4. Add the biometric permission to `AndroidManifest.xml`:
+4. Wire `DocumentPickerBridge.register(this)` into `MainActivity.onCreate`
+   — it has to happen before the activity reaches STARTED state, or the
+   ActivityResultLauncher registration throws:
+
+   ```kotlin
+   class MainActivity : FragmentActivity() {
+       override fun onCreate(savedInstanceState: Bundle?) {
+           super.onCreate(savedInstanceState)
+           dev.yoink.DocumentPickerBridge.register(this)
+           // ...rest of Dioxus's generated bootstrap
+       }
+   }
+   ```
+
+5. Add the biometric permission to `AndroidManifest.xml`:
 
    ```xml
    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
    ```
 
-5. Rebuild: `dx build --platform android` (or `dx serve --platform android`
+6. Rebuild: `dx build --platform android` (or `dx serve --platform android`
    to deploy + hot-reload onto a connected device).
 
 ## Why this is a separate dir
