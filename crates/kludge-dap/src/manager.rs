@@ -118,9 +118,15 @@ pub struct StackFrame {
 /// Sync-side handle the editor holds. Each command is a non-blocking
 /// `try_send`; long-running flows that need a response come back via
 /// the event channel the manager owns.
+///
+/// Holds a `tokio::runtime::Handle` because the editor calls into
+/// these methods from its sync render loop — outside any runtime
+/// context. `tokio::spawn` would panic there; `handle.spawn` works
+/// from anywhere.
 #[derive(Clone)]
 pub struct DapSession {
     cmd_tx: mpsc::UnboundedSender<DapCommand>,
+    rt: Handle,
 }
 
 impl DapSession {
@@ -138,7 +144,7 @@ impl DapSession {
         });
         // Bridge the async oneshot back to a sync channel the render
         // loop can poll without awaiting.
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
             let _ = sync_tx.send(result);
         });
@@ -151,7 +157,7 @@ impl DapSession {
         let _ = self
             .cmd_tx
             .send(DapCommand::Launch { config, result_tx });
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
             let _ = sync_tx.send(result);
         });
@@ -193,7 +199,7 @@ impl DapSession {
             thread_id,
             result_tx,
         });
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
             let _ = sync_tx.send(result);
         });
@@ -378,7 +384,10 @@ impl DapManager {
         });
         let _ = rt; // suppress unused warning if compiled without rt-multi-thread
 
-        let session = DapSession { cmd_tx };
+        let session = DapSession {
+            cmd_tx,
+            rt: self.rt.clone(),
+        };
         if let Ok(mut slot) = self.session.lock() {
             *slot = Some(session.clone());
         }
