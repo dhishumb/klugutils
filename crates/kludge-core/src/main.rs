@@ -185,9 +185,44 @@ fn run_migrate_sled(
 /// Restore the terminal on panic so the user isn't left with a broken
 /// alt-screen / raw-mode tty. Always called *before* the panic message
 /// is printed, so the message lands on a sane terminal.
+///
+/// Also dumps the panic into `~/.kludge/dap.log` with a `[PANIC]`
+/// prefix — that's the only way to capture panics from background
+/// tokio tasks / DAP actor threads, where `catch_unwind` at the call
+/// site can't reach. Once the half-screen-terminal bug is solved
+/// this extra logging can come back out.
 fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Best-effort dump to dap.log first — we want this in the
+        // file even if the terminal restore below fails.
+        let log_path = dirs::home_dir()
+            .map(|h| h.join(".kludge").join("dap.log"))
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log"));
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let thread = std::thread::current();
+            let thread_name = thread.name().unwrap_or("<unnamed>");
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<no location>".into());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&'static str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<opaque panic payload>".to_string()
+            };
+            let _ = writeln!(
+                f,
+                "[PANIC] thread={thread_name} at {loc}: {payload}"
+            );
+        }
         let _ = crossterm::terminal::disable_raw_mode();
         let _ = crossterm::execute!(
             std::io::stdout(),
