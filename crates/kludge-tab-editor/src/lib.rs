@@ -1299,7 +1299,14 @@ impl Tab for EditorTab {
         // Drain DAP events the actor task pushed onto our channel
         // (initialized, stopped, terminated, …). May set status and
         // update `dap_state` which the modeline reads.
-        self.drain_dap_events();
+        //
+        // Wrapped in catch_unwind because a panic here would tear
+        // down the TUI mid-frame and leave the alternate screen
+        // half-drawn — visually indistinguishable from "the bottom
+        // pane became a terminal", which is exactly the symptom we
+        // were chasing. Any panic gets logged to ~/.kludge/dap.log
+        // with a [PANIC] prefix so we can see what actually blew up.
+        catch_dap("drain_dap_events", || self.drain_dap_events());
 
         // Compute the body area, optionally splitting off the explorer.
         let (explorer_area, body_area) = match self.explorer.as_ref() {
@@ -2370,6 +2377,38 @@ enum ProjectRootReason {
 ///
 /// Falls back to the file's parent when no marker is found below
 /// `$HOME`.
+/// Catch any panic raised inside `f` and log it to `~/.kludge/dap.log`
+/// with a `[PANIC]` prefix, so the kludge process keeps running
+/// instead of being torn down mid-frame (which leaves the alternate
+/// screen half-drawn and looks indistinguishable from "the bottom
+/// pane turned into a terminal"). The trade-off is that we lose the
+/// usual color-eyre report — that's worth it while we're diagnosing
+/// where the panic comes from, and we can rip the wrapping out once
+/// the underlying bug is fixed.
+fn catch_dap<F: FnOnce()>(label: &str, f: F) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let result = catch_unwind(AssertUnwindSafe(f));
+    if let Err(payload) = result {
+        let msg = if let Some(s) = payload.downcast_ref::<&'static str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            format!("non-string panic payload ({:?})", payload.type_id())
+        };
+        let line = format!(
+            "[PANIC] caught in {label}: {msg} (backtrace: set RUST_BACKTRACE=1 and rerun if this repeats)"
+        );
+        let path = dirs::home_dir()
+            .map(|h| h.join(".kludge").join("dap.log"))
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log"));
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
 fn project_root_for_detail(path: &Path) -> ProjectRootDetail {
     let start: PathBuf = if path.is_dir() {
         path.to_path_buf()
@@ -3060,27 +3099,27 @@ impl EditorTab {
                 true
             }
             (KeyCode::F(5), KeyModifiers::NONE) => {
-                self.dap_launch_or_continue();
+                catch_dap("F5/continue", || self.dap_launch_or_continue());
                 true
             }
             (KeyCode::F(5), KeyModifiers::SHIFT) => {
-                self.dap_terminate();
+                catch_dap("Shift+F5/stop", || self.dap_terminate());
                 true
             }
             (KeyCode::F(10), KeyModifiers::NONE) => {
-                self.dap_step_over();
+                catch_dap("F10/step_over", || self.dap_step_over());
                 true
             }
             // F11 is "Show Desktop" on macOS by default. F8 is
             // an alias for step-into so the user doesn't need to
             // reach for the OS keyboard preferences.
             (KeyCode::F(11), KeyModifiers::NONE) | (KeyCode::F(8), KeyModifiers::NONE) => {
-                self.dap_step_in();
+                catch_dap("F11-F8/step_in", || self.dap_step_in());
                 true
             }
             (KeyCode::F(11), KeyModifiers::SHIFT)
             | (KeyCode::F(8), KeyModifiers::SHIFT) => {
-                self.dap_step_out();
+                catch_dap("Shift+F11/step_out", || self.dap_step_out());
                 true
             }
             _ => false,
