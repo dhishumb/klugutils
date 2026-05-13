@@ -49,13 +49,24 @@ pub struct AdapterIo {
     pub writer: DapWriter,
 }
 
-pub fn spawn_adapter(program: &str, args: &[String]) -> std::io::Result<AdapterChild> {
+pub fn spawn_adapter(
+    program: &str,
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+) -> std::io::Result<AdapterChild> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Set the adapter's cwd so build artifacts (delve's
+    // `__debug_bin<hash>`, debugpy's `.pyc`, etc.) land next to
+    // the user's project rather than wherever kludge itself was
+    // invoked.
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     let mut child = cmd.spawn()?;
     let stdin = child
         .stdin

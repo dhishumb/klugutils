@@ -358,7 +358,14 @@ impl DapManager {
         let launch_for_actor = launch.clone();
         let _spawn_guard = self.rt.enter();
         self.rt.spawn(async move {
-            let spawned = server::spawn_adapter(&adapter_program, &adapter_args);
+            // Use the (already variable-substituted) launch cwd so
+            // adapter build artifacts (delve's __debug_bin*, etc.)
+            // land in the user's project, not in kludge's own dir.
+            let spawn_cwd = launch_for_actor
+                .cwd
+                .as_deref()
+                .map(std::path::Path::new);
+            let spawned = server::spawn_adapter(&adapter_program, &adapter_args, spawn_cwd);
             let server::AdapterChild { child, stdin, stdout, stderr } = match spawned {
                 Ok(c) => c,
                 Err(e) => {
