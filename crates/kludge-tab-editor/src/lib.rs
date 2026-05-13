@@ -2259,10 +2259,19 @@ fn find_leaf_mut(tree: &mut SplitTree, id: u32) -> Option<&mut Leaf> {
     }
 }
 
-/// Walk upward from `path` looking for a project-root marker — a
-/// VCS or language-manifest file. Falls back to the file's parent
-/// directory when nothing is found, so behaviour for unrooted files
-/// is reasonable (each directory becomes its own "project").
+/// Walk upward from `path` looking for a VCS root.
+///
+/// **Only** `.git` / `.hg` / `.svn` / `.kludge` count — language
+/// manifests like `Cargo.toml` / `package.json` / `go.mod` are
+/// deliberately excluded because monorepos commonly nest those
+/// per-package, and we want one workspace per logical "project,"
+/// not one per package. `.kludge` is the manual escape hatch for
+/// users working in a non-VCS directory who want a stable
+/// workspace root: just `mkdir .kludge` at the project top.
+///
+/// Falls back to the file's parent directory when no VCS marker is
+/// found, so behaviour for unrooted files stays sane (each loose
+/// directory becomes its own "project").
 fn project_root_for(path: &Path) -> PathBuf {
     let start: PathBuf = if path.is_dir() {
         path.to_path_buf()
@@ -2271,21 +2280,7 @@ fn project_root_for(path: &Path) -> PathBuf {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."))
     };
-    // Markers ordered by reliability — `.git` first (almost always
-    // marks a real project root), then language-specific manifests.
-    // `.kludge` so users can pin a non-vcs directory as a kludge
-    // workspace by `mkdir .kludge` at the root.
-    const MARKERS: &[&str] = &[
-        ".git",
-        ".kludge",
-        "Cargo.toml",
-        "go.mod",
-        "package.json",
-        "pyproject.toml",
-        "deno.json",
-        ".hg",
-        ".svn",
-    ];
+    const MARKERS: &[&str] = &[".kludge", ".git", ".hg", ".svn"];
     let mut cur = start.as_path();
     loop {
         for marker in MARKERS {
