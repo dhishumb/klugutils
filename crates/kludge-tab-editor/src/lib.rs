@@ -3563,9 +3563,13 @@ impl EditorTab {
             ),
         };
         if focused {
-            format!("{base} · j/k scroll · y copy · z zoom · Esc")
+            format!("{base} · j/k scroll · y copy · z zoom · Esc to close")
         } else {
-            base
+            // Unfocused panels still need an obvious escape hatch.
+            // Most users panic the first time the panel pops up,
+            // mistake it for a terminal, and can't find the key to
+            // close it. The title is on screen — put the key there.
+            format!("{base} · <space>o to close")
         }
     }
 
