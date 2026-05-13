@@ -327,8 +327,8 @@ impl DapManager {
         &self,
         launch: LaunchConfig,
     ) -> Result<(DapSession, std_mpsc::Receiver<DapEvent>), String> {
-        let adapter_program = adapter_program(&launch.adapter)
-            .ok_or_else(|| format!("dap: unknown adapter {}", launch.adapter))?;
+        let adapter_program =
+            adapter_program(&launch.adapter).map_err(|e| format!("dap: {e}"))?;
         let adapter_args = adapter_args(&launch.adapter);
         // `tokio::process::Command::spawn` panics without a runtime
         // context — it has to register the child's SIGCHLD handler
@@ -495,9 +495,14 @@ fn adapter_transport(name: &str) -> AdapterTransport {
 
 /// Per-adapter spawn metadata.
 ///
-/// All adapters here are assumed to be on `$PATH`. Users with custom
+/// Most adapters here are assumed to be on `$PATH`. Users with custom
 /// install locations can shim a wrapper script with the same name —
 /// keeping kludge's discovery story simple.
+///
+/// `debugpy` is the exception: we resolve to a *global* python that
+/// has debugpy importable so users don't have to `pip install debugpy`
+/// into every project venv they want to debug. See
+/// [`find_debugpy_python`] for the discovery order.
 ///
 /// | adapter      | program / spawn                    | language(s)    |
 /// |--------------|------------------------------------|----------------|
@@ -505,18 +510,81 @@ fn adapter_transport(name: &str) -> AdapterTransport {
 /// | lldb-vscode  | `lldb-vscode` (stdio)              | predecessor of lldb-dap, older LLVM |
 /// | codelldb     | `codelldb --port 0` (stdio mode)   | Rust / C / C++ — separate install (vsix), rust-friendly formatters |
 /// | delve        | `dlv dap`                          | Go             |
-/// | debugpy      | `python -m debugpy.adapter`        | Python         |
+/// | debugpy      | `<global-py> -m debugpy.adapter`   | Python — discovered, not the project venv |
 /// | js-debug     | `js-debug` (vscode-js-debug shim)  | JS / TS / Node |
-fn adapter_program(name: &str) -> Option<&'static str> {
+fn adapter_program(name: &str) -> Result<String, String> {
     match name {
-        "lldb-dap" => Some("lldb-dap"),
-        "lldb-vscode" => Some("lldb-vscode"),
-        "codelldb" => Some("codelldb"),
-        "delve" => Some("dlv"),
-        "debugpy" => Some("python"),
-        "js-debug" => Some("js-debug"),
-        _ => None,
+        "lldb-dap" => Ok("lldb-dap".into()),
+        "lldb-vscode" => Ok("lldb-vscode".into()),
+        "codelldb" => Ok("codelldb".into()),
+        "delve" => Ok("dlv".into()),
+        "debugpy" => find_debugpy_python().ok_or_else(|| {
+            "debugpy: no global install found. Pick one:\n  \
+             uv tool install debugpy        # uses ~/.local/share/uv/tools/debugpy\n  \
+             pipx install debugpy           # uses ~/.local/pipx/venvs/debugpy\n  \
+             python3 -m venv ~/.kludge/dap/python && \\\n      \
+                 ~/.kludge/dap/python/bin/pip install debugpy\n  \
+             # or set KLUDGE_DEBUGPY_PYTHON=/path/to/python"
+                .into()
+        }),
+        "js-debug" => Ok("js-debug".into()),
+        _ => Err(format!("unknown adapter {name}")),
     }
+}
+
+/// Find a global Python interpreter that has `debugpy` importable.
+/// Search order — first match wins:
+///
+///  1. `$KLUDGE_DEBUGPY_PYTHON` env override.
+///  2. `~/.kludge/dap/python/bin/python` — kludge-managed venv.
+///  3. `~/.local/pipx/venvs/debugpy/bin/python` — `pipx install debugpy`.
+///  4. `~/.local/share/uv/tools/debugpy/bin/python` — `uv tool install debugpy`.
+///
+/// We deliberately do *not* fall back to bare `python`/`python3` on
+/// `$PATH`: that's how you end up depending on a per-project pyenv
+/// having debugpy installed, which is exactly the friction this
+/// resolver is here to remove.
+fn find_debugpy_python() -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(p) = std::env::var("KLUDGE_DEBUGPY_PYTHON") {
+        if !p.is_empty() {
+            candidates.push(p);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(
+            home.join(".kludge/dap/python/bin/python")
+                .display()
+                .to_string(),
+        );
+        candidates.push(
+            home.join(".local/pipx/venvs/debugpy/bin/python")
+                .display()
+                .to_string(),
+        );
+        candidates.push(
+            home.join(".local/share/uv/tools/debugpy/bin/python")
+                .display()
+                .to_string(),
+        );
+    }
+    candidates.into_iter().find(|p| python_has_debugpy(p))
+}
+
+/// Probe `python` by running `python -c "import debugpy"`. Returns
+/// false if the path doesn't exist, isn't executable, or the import
+/// fails. Stdout/stderr suppressed so the probe is silent.
+fn python_has_debugpy(python: &str) -> bool {
+    if !std::path::Path::new(python).exists() {
+        return false;
+    }
+    std::process::Command::new(python)
+        .args(["-c", "import debugpy"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn adapter_args(name: &str) -> Vec<String> {
