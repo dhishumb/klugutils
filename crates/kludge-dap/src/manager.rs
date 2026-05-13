@@ -1237,10 +1237,27 @@ async fn handle_incoming(
             }
             _ => {}
         },
-        Message::Request { .. } => {
-            // Reverse requests (`runInTerminal`, etc.) aren't supported
-            // in v1. We ignore — most adapters will fall back when
-            // capability flag was false in `initialize`.
+        Message::Request {
+            seq, command, ..
+        } => {
+            // Reverse requests come in two flavours we know about:
+            //   - `runInTerminal` (lldb-dap, debugpy with externalTerminal)
+            //   - `startDebugging` (vscode-js-debug's multi-session model)
+            //
+            // Neither is implemented yet. Surface them as Output so the
+            // user sees what's missing, instead of letting the adapter
+            // hang waiting for a response.
+            let _ = event_tx.send(DapEvent::Output {
+                category: "stderr".into(),
+                text: format!(
+                    "dap: ignoring reverse-request `{command}` (kludge doesn't \
+                     support it yet — Node debugging via vscode-js-debug \
+                     needs `startDebugging` support to step through code)"
+                ),
+            });
+            // Add the seq to the unused-vars suppression list mentally;
+            // we'd use it if we sent a Response back.
+            let _ = seq;
         }
     }
 }
