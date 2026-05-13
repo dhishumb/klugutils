@@ -237,8 +237,19 @@ impl DapManager {
         let adapter_program = adapter_program(&launch.adapter)
             .ok_or_else(|| format!("dap: unknown adapter {}", launch.adapter))?;
         let adapter_args = adapter_args(&launch.adapter);
-        let child = server::spawn_adapter(adapter_program, &adapter_args)
-            .map_err(|e| format!("dap: spawn {adapter_program}: {e}"))?;
+        // `tokio::process::Command::spawn` panics without a runtime
+        // context — it has to register the child's SIGCHLD handler
+        // with the reactor. `DapManager::start` is invoked sync from
+        // the editor's event handler, so we explicitly enter the
+        // stored runtime for the spawn. The `_guard` keeps the
+        // context alive only for `spawn_adapter`; the Child's IO
+        // continues working afterwards because the runtime itself
+        // outlives the manager.
+        let child = {
+            let _guard = self.rt.enter();
+            server::spawn_adapter(adapter_program, &adapter_args)
+                .map_err(|e| format!("dap: spawn {adapter_program}: {e}"))?
+        };
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DapCommand>();
         let (event_tx_sync, event_rx_sync) = std_mpsc::channel::<DapEvent>();
