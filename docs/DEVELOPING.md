@@ -310,6 +310,18 @@ cargo run -p yoink-mobile --release
 Default feature `desktop` enables `dioxus/desktop` + `rfd`. Opens a
 WebView window via wry. Use this for UI iteration.
 
+### Local release scripts (the cheap path)
+
+`scripts/release.sh` builds everything on your Mac and uploads to a
+GitHub Release. Free. Targets: `aarch64-apple-darwin`,
+`x86_64-apple-darwin`, `x86_64-pc-windows-gnu`, and optionally the
+Android APK via `dx build --platform android` when `--android` is
+passed. See `scripts/README.md` for the prerequisites and per-flag
+behavior.
+
+This is the recommended path for solo development. The Actions-based
+release workflow is kept as a fallback for clean-runner reproducibility.
+
 ### CI + automated releases
 
 `.github/workflows/` has two jobs:
