@@ -5,7 +5,10 @@
 //! tree compiles for iOS and Android once the platform bridges
 //! (document picker, biometric/keychain) are filled in.
 
+mod platform;
+
 use dioxus::prelude::*;
+use platform::BiometricResult;
 use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
@@ -18,7 +21,23 @@ use yoink_core::{
 const CLIPBOARD_CLEAR_SECS: u64 = 15;
 
 fn main() {
+    install_platform();
     dioxus::launch(App);
+}
+
+fn install_platform() {
+    #[cfg(feature = "desktop")]
+    {
+        platform::install(Box::new(platform::desktop::DesktopPlatform::new()));
+    }
+    #[cfg(all(target_os = "android", feature = "mobile"))]
+    {
+        platform::install(Box::new(platform::android::AndroidPlatform::new()));
+    }
+    #[cfg(all(target_os = "ios", feature = "mobile"))]
+    {
+        platform::install(Box::new(platform::ios::IosPlatform::new()));
+    }
 }
 
 /// Top-level screen the app is showing.
@@ -35,6 +54,7 @@ fn App() -> Element {
     let screen = use_signal(|| Screen::PickVault);
     let vault_path = use_signal::<Option<PathBuf>>(|| None);
     let vault = use_signal::<Option<Vault>>(|| None);
+    let remember = use_signal(|| false);
 
     rsx! {
         style { {include_str!("style.css")} }
@@ -49,7 +69,7 @@ fn App() -> Element {
                 class: "yoink-body",
                 match *screen.read() {
                     Screen::PickVault => rsx! { PickVault { screen, vault_path } },
-                    Screen::Unlock => rsx! { Unlock { screen, vault_path, vault } },
+                    Screen::Unlock => rsx! { Unlock { screen, vault_path, vault, remember } },
                     Screen::List => rsx! { ListView { screen, vault } },
                     Screen::Detail(id) => rsx! { DetailView { screen, vault, entry_id: id } },
                 }
@@ -88,6 +108,7 @@ fn Unlock(
     screen: Signal<Screen>,
     vault_path: Signal<Option<PathBuf>>,
     vault: Signal<Option<Vault>>,
+    remember: Signal<bool>,
 ) -> Element {
     let password = use_signal(String::new);
     let error = use_signal::<Option<String>>(|| None);
@@ -97,6 +118,23 @@ fn Unlock(
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let error_msg: Option<String> = error.read().as_ref().cloned();
+    let remember_on = *remember.read();
+    let biometric_supported = platform::current().biometric_available();
+    let remember_label = if biometric_supported {
+        "use biometric on this device"
+    } else {
+        "remember during this session"
+    };
+
+    // On mount: try a biometric unlock if a key is already stored.
+    let _ = use_resource(move || async move {
+        match platform::current().retrieve_master_key() {
+            BiometricResult::Authenticated(key) => {
+                attempt_unlock_with(screen, vault_path, vault, &key, error);
+            }
+            _ => {}
+        }
+    });
 
     rsx! {
         section { class: "unlock",
@@ -111,14 +149,25 @@ fn Unlock(
                 },
                 onkeydown: move |e| {
                     if e.key() == Key::Enter {
-                        try_unlock(screen, vault_path, vault, password, error);
+                        try_unlock(screen, vault_path, vault, password, error, remember);
                     }
                 },
+            }
+            label { class: "checkbox-row",
+                input {
+                    r#type: "checkbox",
+                    checked: remember_on,
+                    onchange: move |e| {
+                        let mut remember = remember;
+                        remember.set(e.value() == "true");
+                    },
+                }
+                span { "{remember_label}" }
             }
             button {
                 class: "primary",
                 onclick: move |_| {
-                    try_unlock(screen, vault_path, vault, password, error);
+                    try_unlock(screen, vault_path, vault, password, error, remember);
                 },
                 "Unlock"
             }
@@ -133,6 +182,7 @@ fn Unlock(
                     let mut screen = screen;
                     password.set(String::new());
                     error.set(None);
+                    let _ = platform::current().clear_master_key();
                     screen.set(Screen::PickVault);
                 },
                 "Choose a different file"
@@ -142,29 +192,50 @@ fn Unlock(
 }
 
 fn try_unlock(
+    screen: Signal<Screen>,
+    vault_path: Signal<Option<PathBuf>>,
+    vault: Signal<Option<Vault>>,
+    mut password: Signal<String>,
+    error: Signal<Option<String>>,
+    remember: Signal<bool>,
+) {
+    let pw_bytes = password.read().as_bytes().to_vec();
+    let was_ok = attempt_unlock_with(screen, vault_path, vault, &pw_bytes, error);
+    password.set(String::new());
+    if was_ok && *remember.read() {
+        if let Err(e) = platform::current().store_master_key(&pw_bytes) {
+            // Non-fatal: log via the error toast but still let the user in.
+            let mut error = error;
+            error.set(Some(format!("biometric save failed: {e}")));
+        }
+    }
+}
+
+/// Decrypt the vault at `vault_path` with `pw_bytes`. On success, sets
+/// `vault` and transitions to the list screen; on failure, populates
+/// `error`. Returns whether the unlock succeeded.
+fn attempt_unlock_with(
     mut screen: Signal<Screen>,
     vault_path: Signal<Option<PathBuf>>,
     mut vault: Signal<Option<Vault>>,
-    mut password: Signal<String>,
+    pw_bytes: &[u8],
     mut error: Signal<Option<String>>,
-) {
+) -> bool {
     let Some(path) = vault_path.read().clone() else {
         error.set(Some("no vault path selected".into()));
-        return;
+        return false;
     };
-    // Clone the password out before borrowing-mutating any signals.
-    let pw_bytes = password.read().as_bytes().to_vec();
     let storage = FileStorage::new(path);
-    match vault::load(&storage, &pw_bytes) {
+    match vault::load(&storage, pw_bytes) {
         Ok(v) => {
             vault.set(Some(v));
-            password.set(String::new());
             error.set(None);
             screen.set(Screen::List);
+            true
         }
         Err(e) => {
             error.set(Some(e.to_string()));
-            password.set(String::new());
+            false
         }
     }
 }

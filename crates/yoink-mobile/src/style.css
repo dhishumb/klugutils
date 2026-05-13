@@ -276,3 +276,19 @@ button.copy.primary:hover {
   font-size: 13px;
   box-shadow: 0 4px 12px rgba(0,0,0,0.4);
 }
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: #8e8e95;
+  cursor: pointer;
+}
+.checkbox-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: #d678ff;
+  cursor: pointer;
+}
