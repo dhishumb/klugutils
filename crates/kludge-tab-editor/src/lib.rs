@@ -65,6 +65,12 @@ pub struct EditorTab {
     /// Name of the most-recently saved/loaded workspace; used by the
     /// `<leader> w n/p` cycle to remember position in the sorted list.
     current_workspace: Option<String>,
+    /// Project-root of the current auto-workspace. When a new file
+    /// opens from a different root, `open_path` saves the current
+    /// auto-workspace, loads (or creates) the one for the new root,
+    /// then opens the file. Lets the user bounce between projects
+    /// without losing their per-project buffer / layout state.
+    current_project_root: Option<PathBuf>,
     /// Two-stage chord state: true after `<leader> w`, awaiting `n` or `p`
     /// (or Esc / any other key cancels).
     leader_w_pending: bool,
@@ -233,6 +239,7 @@ impl EditorTab {
             explorer_focused: false,
             kv: Some(kv),
             current_workspace: None,
+            current_project_root: None,
             leader_w_pending: false,
             leader_d_pending: false,
             dap,
@@ -972,6 +979,10 @@ impl EditorTab {
                 .as_ref()
                 .map(|e| e.width)
                 .unwrap_or(EXPLORER_DEFAULT_WIDTH),
+            project_root: self
+                .current_project_root
+                .as_ref()
+                .map(|p| p.display().to_string()),
         };
         match serde_json::to_vec(&data) {
             Ok(bytes) => match kv.put(WORKSPACES_TREE, name.as_bytes(), &bytes) {
@@ -1094,6 +1105,10 @@ impl EditorTab {
             self.explorer = None;
         }
         self.current_workspace = Some(name.to_string());
+        // Restore the auto-workspace's project root so future
+        // `open_path` calls within this project don't trigger a
+        // workspace-switch loop.
+        self.current_project_root = data.project_root.as_deref().map(PathBuf::from);
         self.set_status(format!("loaded workspace `{name}`"), StatusKind::Info);
     }
 
@@ -1116,6 +1131,33 @@ impl EditorTab {
                 StatusKind::Info,
             );
         }
+    }
+
+    /// Wipe in-memory editor state so a new workspace can load
+    /// cleanly. Doesn't touch the persisted KV — only the runtime
+    /// view.
+    fn reset_for_workspace_switch(&mut self) {
+        self.buffers.clear();
+        self.layout = None;
+        self.active_leaf = 0;
+        self.next_leaf_id = 1;
+        self.explorer = None;
+        self.explorer_focused = false;
+        self.current_workspace = None;
+    }
+
+    /// Same as `workspace_save` but doesn't emit a status message —
+    /// used by the auto-workspace switch so the user only sees the
+    /// "switched to workspace X" line, not two messages back-to-back.
+    fn workspace_save_silent(&mut self, name: &str) {
+        let prev_status = self.status.take();
+        self.workspace_save(name);
+        self.status = prev_status;
+    }
+
+    fn workspace_exists(&self, name: &str) -> bool {
+        let Some(kv) = self.kv.as_ref() else { return false };
+        matches!(kv.get(WORKSPACES_TREE, name.as_bytes()), Ok(Some(_)))
     }
 
     fn workspace_delete(&mut self, name: &str) {
@@ -1511,36 +1553,78 @@ impl Tab for EditorTab {
     }
 
     fn open_path(&mut self, path: &Path) {
-        // Retarget (or auto-open) the explorer sidebar to the file's
-        // directory so the user can keep browsing siblings without
-        // bouncing back to the Files tab. Lets the Editor act as a
-        // self-contained workspace once a file lands here.
-        if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+        // Detect the file's project root (walks up looking for a
+        // version-control or language manifest marker). Opening a
+        // file under a *different* root than the current one
+        // auto-switches to a per-project workspace — preserving the
+        // previous project's buffer list + split layout so the user
+        // can bounce between projects without manual `:wsave`/`wload`.
+        let new_root = project_root_for(path);
+        let switching = match &self.current_project_root {
+            Some(cur) => *cur != new_root,
+            None => true,
+        };
+
+        if switching {
+            // Save the OUTGOING project's state under its
+            // auto-workspace name (only if we actually had a project
+            // and we have open buffers).
+            if let Some(prev_root) = self.current_project_root.clone() {
+                if !self.buffers.is_empty() {
+                    let prev_name = auto_workspace_name(&prev_root);
+                    self.workspace_save_silent(&prev_name);
+                }
+            }
+            // Clear in-memory state, then load the INCOMING project's
+            // workspace if one was saved before. If not, we leave the
+            // editor empty — the `open_or_focus` below will populate
+            // it with this file.
+            let incoming_name = auto_workspace_name(&new_root);
+            self.reset_for_workspace_switch();
+            if self.workspace_exists(&incoming_name) {
+                // workspace_load handles dirty-buffer refusal, but
+                // reset_for_workspace_switch just cleared everything,
+                // so nothing's dirty.
+                self.workspace_load(&incoming_name);
+            }
+            self.current_project_root = Some(new_root.clone());
+            self.set_status(
+                format!(
+                    "switched to workspace `{}`",
+                    new_root
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&new_root.display().to_string())
+                ),
+                StatusKind::Info,
+            );
+        }
+
+        // Retarget (or auto-open) the explorer sidebar — now ROOTED
+        // AT THE PROJECT, not the file's directory. Lets the user
+        // browse anywhere in the project from this tab.
+        if new_root.is_dir() {
             match self.explorer.as_mut() {
                 Some(ex) => {
-                    if ex.root != parent {
+                    if ex.root != new_root {
                         let width = ex.width;
                         let show_hidden = ex.show_hidden;
-                        let mut new_ex = Explorer::new(parent.to_path_buf());
+                        let mut new_ex = Explorer::new(new_root.clone());
                         new_ex.width = width;
                         new_ex.show_hidden = show_hidden;
                         self.explorer = Some(new_ex);
                     }
                 }
                 None => {
-                    // First file opened — leave the sidebar closed
-                    // by default. The user can `<leader> e` to open
-                    // it; when they do, it'll root here automatically
-                    // because we cached the parent dir below.
-                    // (No-op for now; toggle-time creation handles
-                    // the root via `Explorer::new(cwd)`. Future polish
-                    // could remember the last-opened parent across
-                    // toggles.)
+                    // First file in this workspace — leave the
+                    // sidebar closed; `<leader> e` will root it
+                    // here when toggled.
                 }
             }
         }
         self.open_or_focus(path.to_path_buf());
     }
+
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
         self.pending_action.take()
@@ -2175,6 +2259,58 @@ fn find_leaf_mut(tree: &mut SplitTree, id: u32) -> Option<&mut Leaf> {
     }
 }
 
+/// Walk upward from `path` looking for a project-root marker — a
+/// VCS or language-manifest file. Falls back to the file's parent
+/// directory when nothing is found, so behaviour for unrooted files
+/// is reasonable (each directory becomes its own "project").
+fn project_root_for(path: &Path) -> PathBuf {
+    let start: PathBuf = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    // Markers ordered by reliability — `.git` first (almost always
+    // marks a real project root), then language-specific manifests.
+    // `.kludge` so users can pin a non-vcs directory as a kludge
+    // workspace by `mkdir .kludge` at the root.
+    const MARKERS: &[&str] = &[
+        ".git",
+        ".kludge",
+        "Cargo.toml",
+        "go.mod",
+        "package.json",
+        "pyproject.toml",
+        "deno.json",
+        ".hg",
+        ".svn",
+    ];
+    let mut cur = start.as_path();
+    loop {
+        for marker in MARKERS {
+            if cur.join(marker).exists() {
+                return cur.to_path_buf();
+            }
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => return start,
+        }
+    }
+}
+
+/// Auto-workspace key for a project root. Uses the full absolute
+/// path as the KV key (stable, collision-free across projects with
+/// the same basename). The display name shown to the user in
+/// `:wlist` is the basename via `auto_workspace_label`.
+fn auto_workspace_name(root: &Path) -> String {
+    // Prefix so explicit user `:wsave foo` workspaces sort
+    // separately from auto-saved ones. `.proj` because it's
+    // dot-prefixed (filesystem-style hidden) and short.
+    format!(".proj{}", root.display())
+}
+
 /// Walk the layout looking for any leaf whose buffer index matches
 /// `buf_idx`. Returns the leaf's id so the caller can re-focus.
 fn leaf_for_buffer(tree: &SplitTree, buf_idx: usize) -> Option<u32> {
@@ -2721,6 +2857,13 @@ struct WorkspaceData {
     explorer_root: Option<String>,
     explorer_open: bool,
     explorer_width: u16,
+    /// Absolute path of the project root this workspace was last
+    /// scoped to. Auto-workspaces (one per project, created on
+    /// `open_path`) write this; explicit `:wsave` workspaces leave
+    /// it `None`. Used to look up the right auto-workspace when a
+    /// file from that project is opened again.
+    #[serde(default)]
+    project_root: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
