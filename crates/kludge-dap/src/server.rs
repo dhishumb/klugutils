@@ -177,25 +177,45 @@ pub fn spawn_tcp_addr_extract(
 /// Recognised formats:
 ///
 ///   "DAP server listening at: 127.0.0.1:54123"   (delve)
-///   "Debug server listening at 8123"             (vscode-js-debug)
-///   "Listening at port 8123"                     (other adapters)
+///   "Debug server listening at ::1:58791"        (vscode-js-debug, IPv6)
+///   "Debug server listening at 8123"             (vscode-js-debug, port-only)
+///   "Listening at [::1]:54123"                   (already bracketed)
 ///
-/// The match is "listening at" (case-insensitive), then an optional
-/// colon, then whitespace, then either `host:port` or a bare port —
-/// in which case we assume 127.0.0.1.
+/// Returns a host:port that `TcpStream::connect` accepts. IPv6
+/// addresses are emitted with brackets (`[::1]:NNNN`); IPv4 and
+/// hostnames keep their bare form. A bare port → `127.0.0.1:port`.
 pub fn parse_listening_addr(line: &str) -> Option<String> {
     let lower = line.to_lowercase();
     let idx = lower.find("listening at")?;
-    let rest_start = idx + "listening at".len();
-    let rest = line[rest_start..]
-        .trim_start_matches(|c: char| c == ':' || c == ' ' || c == '\t');
-    let token = rest.split_whitespace().next()?;
-    if token.contains(':') {
-        Some(token.to_string())
-    } else if token.parse::<u16>().is_ok() {
-        Some(format!("127.0.0.1:{token}"))
-    } else {
-        None
+    let after = &line[idx + "listening at".len()..];
+    // Skip exactly ONE optional ':' separator after "at", then any
+    // whitespace. Avoid trim_start_matches because it eats every
+    // leading colon — turning the IPv6 prefix `::1:NNNN` into
+    // `1:NNNN`.
+    let after = after.strip_prefix(':').unwrap_or(after);
+    let after = after.trim_start_matches(|c: char| c.is_whitespace());
+    let token = after.split_whitespace().next()?;
+
+    // Already-bracketed IPv6 (`[::1]:NNNN`) — accept verbatim.
+    if token.starts_with('[') {
+        return Some(token.to_string());
+    }
+    let colon_count = token.bytes().filter(|b| *b == b':').count();
+    match colon_count {
+        // Bare port → loopback.
+        0 if token.parse::<u16>().is_ok() => Some(format!("127.0.0.1:{token}")),
+        0 => None,
+        // Host:port — DNS or IPv4, use as-is.
+        1 => Some(token.to_string()),
+        // Two-or-more colons: unbracketed IPv6 (e.g. `::1:58791`,
+        // `fe80::abcd:58791`). Last `:` separates port from host,
+        // and host gets wrapped in `[ ]`.
+        _ => {
+            let split = token.rfind(':')?;
+            let (host, sep_port) = token.split_at(split);
+            // `host` is the IPv6 literal, `sep_port` is `:NNNN`.
+            Some(format!("[{host}]{sep_port}"))
+        }
     }
 }
 
@@ -349,5 +369,36 @@ mod tests {
         // test exercises only the read_one logic via a parsing helper.
         // (Smoke-tests live in the manager.)
         let _ = (Cursor::new(bytes), m);
+    }
+
+    #[test]
+    fn parse_listening_addr_handles_known_formats() {
+        // delve: with colon, IPv4.
+        assert_eq!(
+            parse_listening_addr("DAP server listening at: 127.0.0.1:54123"),
+            Some("127.0.0.1:54123".into()),
+        );
+        // vscode-js-debug, IPv6 unbracketed — must come out bracketed.
+        assert_eq!(
+            parse_listening_addr("Debug server listening at ::1:58791"),
+            Some("[::1]:58791".into()),
+        );
+        // vscode-js-debug, port-only — assume loopback.
+        assert_eq!(
+            parse_listening_addr("Debug server listening at 8123"),
+            Some("127.0.0.1:8123".into()),
+        );
+        // Already bracketed.
+        assert_eq!(
+            parse_listening_addr("Listening at [::1]:9999 with extra text"),
+            Some("[::1]:9999".into()),
+        );
+        // Non-loopback IPv6.
+        assert_eq!(
+            parse_listening_addr("Listening at fe80::1234:5678:abcd:5050"),
+            Some("[fe80::1234:5678:abcd]:5050".into()),
+        );
+        // Lines without the marker stay None.
+        assert_eq!(parse_listening_addr("hello world"), None);
     }
 }
