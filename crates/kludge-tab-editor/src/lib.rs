@@ -66,6 +66,12 @@ pub struct EditorTab {
     /// Two-stage chord state: true after `<leader> w`, awaiting `n` or `p`
     /// (or Esc / any other key cancels).
     leader_w_pending: bool,
+    /// Two-stage chord state for the debugger. True after
+    /// `<leader> D`, awaiting the next key (`b` / `c` / `n` / `i` /
+    /// `o` / `s` / `r`). Used because F-key debug bindings collide
+    /// with macOS Mission Control on F11 and aren't accessible
+    /// inside zellij either; the leader chord works everywhere.
+    leader_d_pending: bool,
     /// DAP manager shared with the app shell. Holds the runtime
     /// handle for spawning sessions and the parsed debug config.
     dap: Option<Arc<DapManager>>,
@@ -194,6 +200,7 @@ impl EditorTab {
             kv: Some(kv),
             current_workspace: None,
             leader_w_pending: false,
+            leader_d_pending: false,
             dap,
             dap_session: None,
             dap_events: None,
@@ -1221,6 +1228,47 @@ impl Tab for EditorTab {
             return;
         }
 
+        // Two-stage debugger chord — `<leader> D` set this; now we
+        // expect one of the debug action keys. Mirrors VSCode F-key
+        // bindings for users who can't reach F-keys (F11 is Mission
+        // Control on macOS, F-keys are eaten by zellij in some
+        // configs, etc.).
+        if self.leader_d_pending {
+            self.leader_d_pending = false;
+            match key.code {
+                KeyCode::Char('b') => {
+                    let cursor = self
+                        .active_buffer()
+                        .map(|b| (b.path.clone(), b.editor.cursor.row as u32 + 1));
+                    if let Some((path, line)) = cursor {
+                        let on = self.toggle_breakpoint(&path, line);
+                        self.set_status(
+                            format!(
+                                "breakpoint {} at {}:{}",
+                                if on { "set" } else { "cleared" },
+                                path.display(),
+                                line
+                            ),
+                            StatusKind::Info,
+                        );
+                        self.push_breakpoints_for(&path);
+                    }
+                }
+                KeyCode::Char('c') | KeyCode::Enter => self.dap_launch_or_continue(),
+                KeyCode::Char('n') => self.dap_step_over(),
+                KeyCode::Char('i') => self.dap_step_in(),
+                KeyCode::Char('o') => self.dap_step_out(),
+                KeyCode::Char('s') => self.dap_terminate(),
+                KeyCode::Char('p') => self.dap_panel_open = !self.dap_panel_open,
+                KeyCode::Esc => self.set_status("debug chord cancelled".into(), StatusKind::Info),
+                other => self.set_status(
+                    format!("debug chord: unknown key {other:?} — try b/c/n/i/o/s/p"),
+                    StatusKind::Error,
+                ),
+            }
+            return;
+        }
+
         // Launch picker takes priority once it's open.
         if self.dap_picker.is_some() && self.handle_dap_picker_key(*key) {
             return;
@@ -1517,15 +1565,15 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
-                title: "Editor — debug",
+                title: "Editor — debug (F-keys, with leader-D fallback for macOS / zellij)",
                 bindings: vec![
-                    ("F9", "Toggle breakpoint at cursor line"),
-                    ("F5", "Open launch picker (or continue if stopped)"),
-                    ("Shift+F5", "Stop debugging"),
-                    ("F10", "Step over"),
-                    ("F11", "Step into"),
-                    ("Shift+F11", "Step out"),
-                    ("<leader> o", "Toggle debug output panel (auto-opens on F5)"),
+                    ("F9 · <leader> D b", "Toggle breakpoint at cursor line"),
+                    ("F5 · <leader> D c (or ⏎)", "Open launch picker / continue if stopped"),
+                    ("Shift+F5 · <leader> D s", "Stop debugging"),
+                    ("F10 · <leader> D n", "Step over (next)"),
+                    ("F11 · <leader> D i", "Step into  (F11 = Mission Control on macOS — use the chord)"),
+                    ("Shift+F11 · <leader> D o", "Step out"),
+                    ("<leader> o · <leader> D p", "Toggle debug-output panel (auto-opens on F5)"),
                 ],
             },
         ]
@@ -1568,6 +1616,20 @@ impl EditorTab {
             // own stdout/stderr (via DAP Output events).
             KeyCode::Char('o') => {
                 self.dap_panel_open = !self.dap_panel_open;
+                true
+            }
+            KeyCode::Char('D') => {
+                // Two-stage debugger chord: `<leader> D <action>`.
+                //   b = toggle Breakpoint        s = Stop debugging
+                //   c / ⏎ = Continue / launch    n = step over (Next)
+                //   i = step Into                o = step Out
+                //   p = toggle output Panel      Esc = cancel
+                self.leader_d_pending = true;
+                self.set_status(
+                    "debug: b·toggle bp · c·continue · n·next · i·in · o·out · s·stop · p·panel · Esc"
+                        .into(),
+                    StatusKind::Info,
+                );
                 true
             }
             KeyCode::Char('w') => {
@@ -1991,6 +2053,17 @@ fn find_leaf_mut(tree: &mut SplitTree, id: u32) -> Option<&mut Leaf> {
             }
             find_leaf_mut(&mut s.second, id)
         }
+    }
+}
+
+/// Walk the layout looking for any leaf whose buffer index matches
+/// `buf_idx`. Returns the leaf's id so the caller can re-focus.
+fn leaf_for_buffer(tree: &SplitTree, buf_idx: usize) -> Option<u32> {
+    match tree {
+        SplitTree::Leaf(l) if l.buf == buf_idx => Some(l.id),
+        SplitTree::Leaf(_) => None,
+        SplitTree::Split(s) => leaf_for_buffer(&s.first, buf_idx)
+            .or_else(|| leaf_for_buffer(&s.second, buf_idx)),
     }
 }
 
@@ -3116,9 +3189,8 @@ impl EditorTab {
         for buf in self.buffers.iter_mut() {
             buf.set_dap_exec_line(None);
         }
-        // Try to find an existing buffer.
         let mut matched_idx: Option<usize> = None;
-        for (i, buf) in self.buffers.iter_mut().enumerate() {
+        for (i, buf) in self.buffers.iter().enumerate() {
             if buf.path == *file {
                 matched_idx = Some(i);
                 break;
@@ -3130,12 +3202,30 @@ impl EditorTab {
             matched_idx = self.buffers.iter().position(|b| b.path == *file);
         }
         if let Some(idx) = matched_idx {
+            // Switch the active pane to whichever leaf is showing
+            // this buffer so the user lands on the stopped file
+            // (otherwise they might still be looking at the buffer
+            // they had open when F5 fired).
+            if let Some(layout) = self.layout.as_ref() {
+                if let Some(leaf_id) = leaf_for_buffer(layout, idx) {
+                    self.active_leaf = leaf_id;
+                }
+            }
             if let Some(buf) = self.buffers.get_mut(idx) {
                 let row = (line as usize).saturating_sub(1);
                 buf.editor.cursor.row = row;
                 buf.editor.cursor.col = 0;
                 buf.set_dap_exec_line(Some(line));
+                buf.set_status_info(&format!("⏸ stopped at line {line}"));
             }
+            // Surface a tab-level status with the location so it
+            // shows in the bottom status bar too — the buffer
+            // status is per-pane.
+            let path = file.to_path_buf();
+            self.set_status(
+                format!("⏸ DEBUGGER STOPPED at {}:{line}", path.display()),
+                StatusKind::Info,
+            );
         }
     }
 
