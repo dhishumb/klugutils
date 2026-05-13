@@ -58,6 +58,14 @@ pub struct Buffer {
     /// Cross-file jump produced by go-to-definition. EditorTab consumes
     /// this from `render_leaf` and opens the target file.
     pub pending_jump: Option<PendingJump>,
+    /// "Host-persisted" mode — `:w` / `:wq` / `ZZ` skip the built-in
+    /// file-write path and either no-op (for `:w`) or emit
+    /// `EditOutcome::Quit { force: false }` (for `:wq` / `ZZ`).
+    /// The host tab is responsible for reading the buffer text via
+    /// [`Buffer::text`] and persisting it through its own backend
+    /// (Lance, network, …). Used by the Notes tab so editing
+    /// markdown notes doesn't leak `.md` files to disk.
+    pub host_persistence: bool,
 }
 
 /// Selection state for the completion popup.
@@ -151,6 +159,7 @@ impl Buffer {
             signature_help: None,
             code_actions: None,
             pending_jump: None,
+            host_persistence: false,
         })
     }
 
@@ -186,7 +195,33 @@ impl Buffer {
             signature_help: None,
             code_actions: None,
             pending_jump: None,
+            host_persistence: false,
         })
+    }
+
+    /// Build a scratch buffer whose `:w` / `:wq` / `ZZ` flow goes
+    /// through the host tab instead of writing to disk. Used by
+    /// Notes so editing markdown notes doesn't leak `.md` files.
+    /// The host reads the text via [`Buffer::text`] on the
+    /// `Quit { force: false }` outcome and persists through its
+    /// own backend (LanceDB, network, …).
+    ///
+    /// `initial_text` seeds the buffer; `label` is the cosmetic
+    /// path string shown in the modeline (kept in `[...]` form so
+    /// vim conventions still mark it as unnamed).
+    pub fn scratch_host_persisted(label: String, initial_text: String) -> Self {
+        let mut b = Self::scratch(label);
+        b.host_persistence = true;
+        b.editor = EditorState::new(Lines::from(initial_text.as_str()));
+        b.original_text = initial_text;
+        b
+    }
+
+    /// Extract the current text. Cheap (clones the rope-style Lines
+    /// and serialises). Used by host-persisted buffers to read the
+    /// buffer's content out of band of the save flow.
+    pub fn text(&self) -> String {
+        String::from(self.editor.lines.clone())
     }
 
     /// Build an empty unnamed scratch buffer. `:w` on a scratch refuses
@@ -212,6 +247,7 @@ impl Buffer {
             signature_help: None,
             code_actions: None,
             pending_jump: None,
+            host_persistence: false,
         }
     }
 
@@ -685,6 +721,43 @@ impl Buffer {
     }
 
     fn execute_command(&mut self, cmd: &str) -> EditOutcome {
+        // Host-persisted buffers (Notes-tab-style) skip the built-in
+        // file-write path entirely. `:w` flags the buffer clean and
+        // status-messages; `:wq` / `:x` emit `Quit { force: false }`
+        // immediately so the host can read text via `Buffer::text`
+        // and persist however it likes (Lance, network, …).
+        if self.host_persistence {
+            match cmd {
+                ":w" | ":write" => {
+                    // The host writes on `Quit { force: false }`, not
+                    // on `:w` — but vim users hit `:w` for a save-only
+                    // checkpoint all the time. Mark the buffer clean
+                    // so it stops nagging, and surface a status hint.
+                    self.dirty = false;
+                    self.status = Some((
+                        "use :wq to persist (host-managed)".into(),
+                        StatusKind::Info,
+                    ));
+                    return EditOutcome::Continue;
+                }
+                ":wq" | ":x" => {
+                    self.dirty = false;
+                    return EditOutcome::Quit { force: false };
+                }
+                ":q" => {
+                    if self.dirty {
+                        self.status = Some((
+                            "no write since last change (use :q! to discard)".into(),
+                            StatusKind::Error,
+                        ));
+                        return EditOutcome::Continue;
+                    }
+                    return EditOutcome::Quit { force: false };
+                }
+                ":q!" => return EditOutcome::Quit { force: true },
+                _ => {}
+            }
+        }
         // `:w` and `:w <path>` (save-as).
         if cmd == ":w" || cmd == ":write" {
             self.save();

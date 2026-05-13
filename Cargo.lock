@@ -3426,7 +3426,6 @@ name = "kludge-tab-notes"
 version = "0.1.0"
 dependencies = [
  "crossterm",
- "dirs 5.0.1",
  "kludge-agents",
  "kludge-buffer",
  "kludge-storage",

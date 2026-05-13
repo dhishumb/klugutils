@@ -9,7 +9,6 @@
 //! belongs in the polish phase after the text-only flow is in your
 //! hands.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -70,8 +69,6 @@ struct EditState {
     /// Note id; `None` for a brand-new note.
     note_id: Option<String>,
     buffer: Buffer,
-    /// Path the buffer is writing to. Cleaned up on save/discard.
-    body_file: PathBuf,
 }
 
 struct SearchState {
@@ -209,30 +206,12 @@ impl NotesTab {
     // -- actions -----------------------------------------------------
 
     fn start_new(&mut self) {
-        let body_file = match notes_workdir().map(|d| d.join("new-note.md")) {
-            Some(p) => p,
-            None => {
-                self.last_status = Some("no work dir for notes".into());
-                return;
-            }
-        };
-        let template = "# Untitled\n\n";
-        if let Err(e) = std::fs::write(&body_file, template) {
-            self.last_status = Some(format!("write template: {e}"));
-            return;
-        }
-        match Buffer::open_plain(body_file.clone()) {
-            Ok(buffer) => {
-                self.mode = Mode::Editing(EditState {
-                    note_id: None,
-                    buffer,
-                    body_file,
-                });
-            }
-            Err(e) => {
-                self.last_status = Some(format!("open editor: {e}"));
-            }
-        }
+        let template = "# Untitled\n\n".to_string();
+        let buffer = Buffer::scratch_host_persisted("[new note]".into(), template);
+        self.mode = Mode::Editing(EditState {
+            note_id: None,
+            buffer,
+        });
     }
 
     fn start_edit(&mut self) {
@@ -242,41 +221,23 @@ impl NotesTab {
         let Some(detail) = self.detail.clone() else {
             return;
         };
-        let body_file = match notes_workdir().map(|d| d.join(format!("edit-{}.md", summary.id))) {
-            Some(p) => p,
-            None => {
-                self.last_status = Some("no work dir for notes".into());
-                return;
-            }
-        };
         let composed = compose_note_text(&detail.title, &detail.body_md);
-        if let Err(e) = std::fs::write(&body_file, &composed) {
-            self.last_status = Some(format!("write template: {e}"));
-            return;
-        }
-        match Buffer::open_plain(body_file.clone()) {
-            Ok(buffer) => {
-                self.mode = Mode::Editing(EditState {
-                    note_id: Some(summary.id),
-                    buffer,
-                    body_file,
-                });
-            }
-            Err(e) => {
-                self.last_status = Some(format!("open editor: {e}"));
-            }
-        }
+        let buffer = Buffer::scratch_host_persisted(
+            format!("[note: {}]", short_label(&detail.title)),
+            composed,
+        );
+        self.mode = Mode::Editing(EditState {
+            note_id: Some(summary.id),
+            buffer,
+        });
     }
 
     fn finalize_edit(&mut self, state: EditState, force_discard: bool) {
-        let path = state.body_file.clone();
         if force_discard {
-            let _ = std::fs::remove_file(&path);
             self.last_status = Some("note: discarded".into());
             return;
         }
-        let raw = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_file(&path);
+        let raw = state.buffer.text();
         let (title, body) = split_title_and_body(&raw);
         if title.trim().is_empty() && body.trim().is_empty() {
             self.last_status = Some("note: empty, not saved".into());
@@ -888,11 +849,19 @@ fn new_note_id(title: &str, ts: i64) -> String {
     bytes.iter().take(8).map(|b| format!("{:02x}", b)).collect()
 }
 
-fn notes_workdir() -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
-    let dir = home.join(".kludge").join("notes-work");
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir)
+/// Trim a note title down to a short label suitable for the
+/// modeline (the inline editor uses this as the buffer's
+/// "filename"). Empty titles render as `untitled`.
+fn short_label(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "untitled".into();
+    }
+    let mut out: String = trimmed.chars().take(32).collect();
+    if trimmed.chars().count() > 32 {
+        out.push('…');
+    }
+    out
 }
 
 fn border_style(focused: bool) -> Style {
