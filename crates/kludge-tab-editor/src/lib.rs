@@ -103,10 +103,33 @@ pub struct EditorTab {
     /// with `<leader> o` ("output") and auto-shown when a session
     /// starts. Persists across session lifetimes.
     dap_panel_open: bool,
+    /// Which half of the debug panel has keyboard focus. `None`
+    /// means neither — the editor buffers behave normally. When
+    /// focused, j/k navigate the panel and `y` copies the row /
+    /// visible content to the system clipboard.
+    dap_pane_focus: DapPaneFocus,
+    /// Toggle to maximize the focused debug pane (variables or
+    /// output) to fill the whole editor body. Useful when locals
+    /// have long string values that need horizontal room.
+    dap_pane_max: bool,
+    /// Cursor inside the variables panel (row index into
+    /// `dap_variables`). Only meaningful when `dap_pane_focus ==
+    /// Variables`.
+    dap_var_cursor: usize,
+    /// Vertical scroll offset into the trace output panel.
+    dap_output_scroll: usize,
     /// Per-file breakpoint state, persisted to KV table `editor/breakpoints`
     /// (one JSON-encoded `Vec<u32>` per file path key). 1-based line numbers
     /// to match the DAP wire format.
     breakpoints: BTreeMap<PathBuf, BTreeSet<u32>>,
+}
+
+/// Which half of the debug panel currently has keyboard focus.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DapPaneFocus {
+    None,
+    Variables,
+    Output,
 }
 
 /// Open F5 picker. Cursor indexes into `configs` (sourced from
@@ -223,6 +246,10 @@ impl EditorTab {
             dap_state: DapState::Idle,
             dap_picker: None,
             dap_panel_open: false,
+            dap_pane_focus: DapPaneFocus::None,
+            dap_pane_max: false,
+            dap_var_cursor: 0,
+            dap_output_scroll: 0,
             breakpoints,
         };
         tab.refresh_breakpoint_markers();
@@ -1186,19 +1213,28 @@ impl Tab for EditorTab {
         // on its own.
         let show_dap_banner = !matches!(self.dap_state, DapState::Idle);
         let show_dap_panel = self.dap_panel_open && self.dap.is_some();
+        let dap_panel_max =
+            show_dap_panel && self.dap_pane_max && !matches!(self.dap_pane_focus, DapPaneFocus::None);
 
         // Build the constraints dynamically: optional banner →
         // buffer-bar → buffers → optional output panel → status.
+        // When the panel is maximized the buffers collapse to zero
+        // height so the panel takes the entire body.
         let mut constraints: Vec<Constraint> = Vec::with_capacity(5);
         if show_dap_banner {
             constraints.push(Constraint::Length(1)); // banner
         }
-        constraints.push(Constraint::Length(1)); // buffer bar
-        constraints.push(Constraint::Fill(1));    // buffers
-        if show_dap_panel {
-            constraints.push(Constraint::Length(10));
+        if dap_panel_max {
+            // No buffer bar / buffers — give everything to the panel.
+            constraints.push(Constraint::Fill(1)); // panel
+        } else {
+            constraints.push(Constraint::Length(1)); // buffer bar
+            constraints.push(Constraint::Fill(1)); // buffers
+            if show_dap_panel {
+                constraints.push(Constraint::Length(12));
+            }
         }
-        constraints.push(Constraint::Length(1));  // status
+        constraints.push(Constraint::Length(1)); // status
 
         let v = Layout::vertical(constraints).split(body_area);
         let mut idx = 0;
@@ -1206,13 +1242,18 @@ impl Tab for EditorTab {
             self.render_dap_banner(frame, v[idx]);
             idx += 1;
         }
-        self.render_buffer_bar(frame, v[idx]);
-        idx += 1;
-        self.render_layout(frame, v[idx]);
-        idx += 1;
-        if show_dap_panel {
+        if dap_panel_max {
             self.render_dap_panel(frame, v[idx]);
             idx += 1;
+        } else {
+            self.render_buffer_bar(frame, v[idx]);
+            idx += 1;
+            self.render_layout(frame, v[idx]);
+            idx += 1;
+            if show_dap_panel {
+                self.render_dap_panel(frame, v[idx]);
+                idx += 1;
+            }
         }
         self.render_status(frame, v[idx]);
 
@@ -1283,13 +1324,55 @@ impl Tab for EditorTab {
                 KeyCode::Char('o') => self.dap_step_out(),
                 KeyCode::Char('s') => self.dap_terminate(),
                 KeyCode::Char('p') => self.dap_panel_open = !self.dap_panel_open,
+                KeyCode::Char('v') => {
+                    // Focus the variables column (auto-opens the
+                    // panel). Toggle off when already focused.
+                    if self.dap_pane_focus == DapPaneFocus::Variables {
+                        self.dap_pane_focus = DapPaneFocus::None;
+                    } else {
+                        self.dap_panel_open = true;
+                        self.dap_pane_focus = DapPaneFocus::Variables;
+                        self.dap_var_cursor = 0;
+                    }
+                }
+                KeyCode::Char('t') => {
+                    // Focus the trace/output column.
+                    if self.dap_pane_focus == DapPaneFocus::Output {
+                        self.dap_pane_focus = DapPaneFocus::None;
+                    } else {
+                        self.dap_panel_open = true;
+                        self.dap_pane_focus = DapPaneFocus::Output;
+                        self.dap_output_scroll = 0;
+                    }
+                }
+                KeyCode::Char('z') => {
+                    // Maximize the focused pane. No-op without focus.
+                    if !matches!(self.dap_pane_focus, DapPaneFocus::None) {
+                        self.dap_pane_max = !self.dap_pane_max;
+                    } else {
+                        self.set_status(
+                            "<space>Dz: focus a pane first with v or t".into(),
+                            StatusKind::Info,
+                        );
+                    }
+                }
                 KeyCode::Esc => self.set_status("debug chord cancelled".into(), StatusKind::Info),
                 other => self.set_status(
-                    format!("debug chord: unknown key {other:?} — try b/c/n/i/o/s/p"),
+                    format!("debug chord: unknown key {other:?} — try b/c/n/i/o/s/p/v/t/z"),
                     StatusKind::Error,
                 ),
             }
             return;
+        }
+
+        // Debug pane has focus — j/k navigate, y yanks to system
+        // clipboard, Esc returns focus to the editor. Handled here
+        // before the editor's normal key dispatch so the keys don't
+        // leak into edtui.
+        if !matches!(self.dap_pane_focus, DapPaneFocus::None) {
+            if self.handle_dap_focus_key(*key) {
+                return;
+            }
         }
 
         // Launch picker takes priority once it's open.
@@ -1588,15 +1671,28 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
-                title: "Editor — debug (F-keys, with leader-D fallback for macOS / zellij)",
+                title: "Editor — debug (F-keys, with <leader> D fallback)",
                 bindings: vec![
                     ("F9 · <leader> D b", "Toggle breakpoint at cursor line"),
                     ("F5 · <leader> D c (or ⏎)", "Open launch picker / continue if stopped"),
                     ("Shift+F5 · <leader> D s", "Stop debugging"),
                     ("F10 · <leader> D n", "Step over (next)"),
-                    ("F11 · <leader> D i", "Step into  (F11 = Mission Control on macOS — use the chord)"),
-                    ("Shift+F11 · <leader> D o", "Step out"),
+                    ("F11 · F8 · <leader> D i", "Step into  (F8 = alias when macOS eats F11)"),
+                    ("Shift+F11 · Shift+F8 · <leader> D o", "Step out"),
                     ("<leader> o · <leader> D p", "Toggle debug-output panel (auto-opens on F5)"),
+                ],
+            },
+            HelpSection {
+                title: "Editor — debug pane focus + clipboard",
+                bindings: vec![
+                    ("<leader> D v", "Focus variables (Esc / q to leave)"),
+                    ("<leader> D t", "Focus trace output"),
+                    ("<leader> D z", "Toggle maximize / zoom focused pane"),
+                    ("Tab (in focus)", "Swap between variables / trace"),
+                    ("j / k / g / G", "Navigate when a pane is focused"),
+                    ("y (variables)", "Copy `name = value` of selected row to clipboard"),
+                    ("Y (variables)", "Copy entire variables list"),
+                    ("y / Y (trace)", "Copy entire trace history to clipboard"),
                 ],
             },
         ]
@@ -1649,7 +1745,7 @@ impl EditorTab {
                 //   p = toggle output Panel      Esc = cancel
                 self.leader_d_pending = true;
                 self.set_status(
-                    "debug: b·toggle bp · c·continue · n·next · i·in · o·out · s·stop · p·panel · Esc"
+                    "debug: b·bp · c·continue · n·next · i·in · o·out · s·stop · p·panel · v·vars · t·trace · z·zoom · Esc"
                         .into(),
                     StatusKind::Info,
                 );
@@ -2971,69 +3067,219 @@ impl EditorTab {
         );
     }
 
+    /// Key handler invoked when the variables / output panel has
+    /// focus. Returns `true` if the key was consumed.
+    fn handle_dap_focus_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => {
+                self.dap_pane_focus = DapPaneFocus::None;
+                self.dap_pane_max = false;
+                true
+            }
+            KeyCode::Char('q') => {
+                // Same as Esc — vim-style "quit this view".
+                self.dap_pane_focus = DapPaneFocus::None;
+                self.dap_pane_max = false;
+                true
+            }
+            KeyCode::Tab => {
+                // Hop between panes without leaving focus mode.
+                self.dap_pane_focus = match self.dap_pane_focus {
+                    DapPaneFocus::Variables => DapPaneFocus::Output,
+                    DapPaneFocus::Output => DapPaneFocus::Variables,
+                    DapPaneFocus::None => DapPaneFocus::None,
+                };
+                true
+            }
+            KeyCode::Char('z') => {
+                self.dap_pane_max = !self.dap_pane_max;
+                true
+            }
+            // Variables-specific
+            _ if self.dap_pane_focus == DapPaneFocus::Variables => {
+                let n = self.dap_variables.len();
+                if n == 0 {
+                    return true;
+                }
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.dap_var_cursor = (self.dap_var_cursor + 1).min(n - 1);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.dap_var_cursor = self.dap_var_cursor.saturating_sub(1);
+                    }
+                    KeyCode::Char('g') | KeyCode::Home => self.dap_var_cursor = 0,
+                    KeyCode::Char('G') | KeyCode::End => self.dap_var_cursor = n - 1,
+                    KeyCode::Char('y') => {
+                        if let Some(v) = self.dap_variables.get(self.dap_var_cursor) {
+                            let payload = format!(
+                                "{} = {}",
+                                v.name,
+                                v.value
+                            );
+                            self.copy_to_clipboard(&payload, "variable copied");
+                        }
+                    }
+                    KeyCode::Char('Y') => {
+                        // Yank the entire variables list as a
+                        // newline-separated block.
+                        let payload = self
+                            .dap_variables
+                            .iter()
+                            .map(|v| format!("{} = {}", v.name, v.value))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.copy_to_clipboard(&payload, "all variables copied");
+                    }
+                    _ => {}
+                }
+                true
+            }
+            // Output-specific (scrolling + yank).
+            _ if self.dap_pane_focus == DapPaneFocus::Output => {
+                let total_lines = self
+                    .dap
+                    .as_ref()
+                    .map(|d| d.trace().recent_lines(2000).len())
+                    .unwrap_or(0);
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        if self.dap_output_scroll + 1 < total_lines {
+                            self.dap_output_scroll += 1;
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.dap_output_scroll = self.dap_output_scroll.saturating_sub(1);
+                    }
+                    KeyCode::Char('g') | KeyCode::Home => self.dap_output_scroll = 0,
+                    KeyCode::Char('G') | KeyCode::End => {
+                        self.dap_output_scroll = total_lines.saturating_sub(1);
+                    }
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        // Yank all visible trace lines (entire ring,
+                        // capped) — clipboard gets the full debug
+                        // history, not just one row.
+                        if let Some(d) = self.dap.as_ref() {
+                            let lines = d.trace().recent_lines(2000);
+                            self.copy_to_clipboard(
+                                &lines.join("\n"),
+                                "debug output copied",
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn copy_to_clipboard(&mut self, text: &str, ok_msg: &str) {
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())) {
+            Ok(()) => self.set_status(ok_msg.into(), StatusKind::Info),
+            Err(e) => self.set_status(
+                format!("clipboard: {e}"),
+                StatusKind::Error,
+            ),
+        }
+    }
+
     fn render_dap_panel(&self, frame: &mut Frame, area: Rect) {
-        let Some(dap) = self.dap.as_ref() else { return };
-        let trace = dap.trace();
+        let Some(_dap) = self.dap.as_ref() else { return };
+
+        // Maximize: one pane fills the whole area.
+        if self.dap_pane_max {
+            match self.dap_pane_focus {
+                DapPaneFocus::Variables => {
+                    self.render_dap_variables(frame, area, true);
+                    return;
+                }
+                DapPaneFocus::Output => {
+                    self.render_dap_trace(frame, area, true);
+                    return;
+                }
+                DapPaneFocus::None => {}
+            }
+        }
 
         // Split horizontally when we have variables to show.
+        // Width: ~40% of the panel, capped between 35 and 80 cols
+        // so it stays readable on narrow terminals and doesn't
+        // dominate on wide ones.
         let (trace_area, vars_area) = if !self.dap_variables.is_empty() {
-            let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Length(40)])
+            let total = area.width;
+            let vars_w = ((total as u32 * 4 / 10) as u16).clamp(35, 80).min(total.saturating_sub(20));
+            let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Length(vars_w)])
                 .split(area);
             (cols[0], Some(cols[1]))
         } else {
             (area, None)
         };
 
-        // --- trace half ---
-        let cap = trace_area.height.saturating_sub(2) as usize;
-        let lines_raw = trace.recent_lines(cap.max(1) * 2);
-        let lines: Vec<Line> = lines_raw
+        self.render_dap_trace(frame, trace_area, self.dap_pane_focus == DapPaneFocus::Output);
+        if let Some(rect) = vars_area {
+            self.render_dap_variables(
+                frame,
+                rect,
+                self.dap_pane_focus == DapPaneFocus::Variables,
+            );
+        }
+    }
+
+    fn render_dap_trace(&self, frame: &mut Frame, area: Rect, focused: bool) {
+        let Some(dap) = self.dap.as_ref() else { return };
+        let trace = dap.trace();
+        let cap = area.height.saturating_sub(2) as usize;
+        let all_lines = trace.recent_lines(2000);
+        let total = all_lines.len();
+        // When focused and the user has scrolled up, freeze the
+        // view at their scroll offset (counted from the bottom).
+        // When unfocused or at 0 offset, auto-follow the tail.
+        let take_offset = if focused && self.dap_output_scroll > 0 {
+            self.dap_output_scroll
+        } else {
+            0
+        };
+        let end = total.saturating_sub(take_offset);
+        let start = end.saturating_sub(cap.max(1));
+        let lines: Vec<Line> = all_lines[start..end]
             .iter()
-            .rev()
-            .take(cap.max(1))
-            .rev()
             .map(|raw| dap_panel_line(raw))
             .collect();
-        let title = match &self.dap_state {
-            DapState::Idle => "debug · idle (<leader> o to close)".to_string(),
-            DapState::Initializing => "debug · initializing".to_string(),
-            DapState::Running => "debug · running".to_string(),
-            DapState::Stopped { reason, line, .. } => format!(
-                "debug · stopped ({:?}{})",
-                reason,
-                line.map(|l| format!(" :{l}")).unwrap_or_default()
-            ),
-        };
+        let title = self.dap_panel_title(focused);
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title)
-            .border_style(Style::default().fg(Color::DarkGray));
-        let inner = block.inner(trace_area);
-        frame.render_widget(block, trace_area);
+            .border_style(self.dap_pane_border_style(focused));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
         let body = ratatui::text::Text::from(lines);
         frame.render_widget(
             Paragraph::new(body).wrap(Wrap { trim: false }),
             inner,
         );
-
-        // --- variables half ---
-        if let Some(rect) = vars_area {
-            self.render_dap_variables(frame, rect);
-        }
     }
 
-    fn render_dap_variables(&self, frame: &mut Frame, area: Rect) {
-        let scope_label = self
-            .dap_scope_name
-            .as_deref()
-            .unwrap_or("Locals");
-        let title = format!(" {scope_label} ({}) ", self.dap_variables.len());
+    fn render_dap_variables(&self, frame: &mut Frame, area: Rect, focused: bool) {
+        let scope_label = self.dap_scope_name.as_deref().unwrap_or("Locals");
+        let title_text = format!(
+            " {scope_label} ({}) ",
+            self.dap_variables.len()
+        );
+        let title = if focused {
+            format!("{title_text} · y copy · Y all · z zoom · Esc")
+        } else {
+            title_text
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title)
-            .border_style(Style::default().fg(Color::LightYellow));
+            .border_style(self.dap_pane_border_style(focused));
         let inner = block.inner(area);
         frame.render_widget(block, area);
+
+        let avail_w = inner.width as usize;
         let items: Vec<ListItem> = self
             .dap_variables
             .iter()
@@ -3048,8 +3294,14 @@ impl EditorTab {
                         )
                     })
                     .unwrap_or_else(|| Span::raw(""));
-                let value_compact: String = v.value.chars().take(48).collect();
-                let value_suffix = if v.value.chars().count() > 48 { "…" } else { "" };
+                // Truncate the value to the visible width minus the
+                // name + type + " = ". Cheap approximation.
+                let prefix_len = v.name.len()
+                    + v.ty.as_deref().map(|t| t.len() + 2).unwrap_or(0)
+                    + 3; // " = "
+                let max_val = avail_w.saturating_sub(prefix_len).max(8);
+                let value_compact: String = v.value.chars().take(max_val).collect();
+                let value_suffix = if v.value.chars().count() > max_val { "…" } else { "" };
                 ListItem::new(Line::from(vec![
                     Span::styled(
                         v.name.clone(),
@@ -3064,8 +3316,45 @@ impl EditorTab {
                 ]))
             })
             .collect();
-        let list = List::new(items);
-        frame.render_widget(list, inner);
+        let mut state = ListState::default();
+        if focused && !self.dap_variables.is_empty() {
+            state.select(Some(self.dap_var_cursor.min(self.dap_variables.len() - 1)));
+        }
+        let mut list = List::new(items);
+        if focused {
+            list = list.highlight_style(
+                Style::default()
+                    .bg(Color::Rgb(60, 60, 30))
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+        frame.render_stateful_widget(list, inner, &mut state);
+    }
+
+    fn dap_panel_title(&self, focused: bool) -> String {
+        let base = match &self.dap_state {
+            DapState::Idle => "debug · idle".to_string(),
+            DapState::Initializing => "debug · initializing".to_string(),
+            DapState::Running => "debug · running".to_string(),
+            DapState::Stopped { reason, line, .. } => format!(
+                "debug · stopped ({:?}{})",
+                reason,
+                line.map(|l| format!(" :{l}")).unwrap_or_default()
+            ),
+        };
+        if focused {
+            format!("{base} · j/k scroll · y copy · z zoom · Esc")
+        } else {
+            base
+        }
+    }
+
+    fn dap_pane_border_style(&self, focused: bool) -> Style {
+        if focused {
+            Style::default().fg(Color::LightYellow)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        }
     }
 
     fn dap_terminate(&mut self) {
