@@ -62,6 +62,15 @@ pub enum DapEvent {
     /// resolved (DAP returns one entry per request, with a `verified`
     /// flag).
     BreakpointsUpdated(Vec<ResolvedBreakpoint>),
+    /// The adapter binary wasn't on PATH at spawn time. Carries a
+    /// shell command the editor can run to install it. The editor's
+    /// expected flow: suspend kludge, run the install command, then
+    /// re-launch the same `LaunchConfig` automatically.
+    AdapterMissing {
+        adapter: String,
+        install_program: String,
+        install_args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -383,14 +392,11 @@ impl DapManager {
                 Ok(c) => c,
                 Err(e) => {
                     trace.log_note(&format!("spawn {adapter_program} failed: {e}"));
-                    // ENOENT means the adapter binary isn't on PATH —
-                    // surface the install command for the adapter so
-                    // the user doesn't have to dig through docs.
                     let mut msg = format!("dap: spawn {adapter_program}: {e}");
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        if let Some(hint) =
-                            install_hint(&launch_for_actor.adapter)
-                        {
+                    let adapter_name = launch_for_actor.adapter.clone();
+                    let is_missing = e.kind() == std::io::ErrorKind::NotFound;
+                    if is_missing {
+                        if let Some(hint) = install_hint(&adapter_name) {
                             msg.push_str("\n  install: ");
                             msg.push_str(hint);
                         }
@@ -399,6 +405,18 @@ impl DapManager {
                         category: "stderr".into(),
                         text: msg,
                     });
+                    // If we know how to install this adapter, hand the
+                    // command to the editor so it can suspend kludge,
+                    // run the installer, then re-launch on success.
+                    if is_missing {
+                        if let Some((prog, args)) = install_command(&adapter_name) {
+                            let _ = event_tx_for_actor.send(DapEvent::AdapterMissing {
+                                adapter: adapter_name,
+                                install_program: prog.to_string(),
+                                install_args: args.iter().map(|s| (*s).to_string()).collect(),
+                            });
+                        }
+                    }
                     let _ = event_tx_for_actor.send(DapEvent::Terminated);
                     return;
                 }
@@ -586,6 +604,27 @@ fn install_hint(adapter: &str) -> Option<&'static str> {
         "lldb-dap" | "lldb-vscode" => {
             Some("install Xcode command-line tools (`xcode-select --install`)")
         }
+        _ => None,
+    }
+}
+
+/// Programmatic install command per adapter — split into program +
+/// args so kludge can suspend the TUI and run it directly when the
+/// user hits F5 on an uninstalled adapter. Distinct from
+/// `install_hint` because that one returns a human-readable string
+/// with optional follow-up instructions; this returns the exact
+/// argv kludge can hand to `Command::new`. Adapters that don't have
+/// a clean CLI install path (codelldb, lldb-*) return `None` — for
+/// those the user has to install by hand and the static hint
+/// remains the right surface.
+fn install_command(adapter: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match adapter {
+        "delve" => Some((
+            "go",
+            &["install", "github.com/go-delve/delve/cmd/dlv@latest"],
+        )),
+        "debugpy" => Some(("uv", &["tool", "install", "debugpy"])),
+        "js-debug" => Some(("npm", &["install", "-g", "js-debug-adapter"])),
         _ => None,
     }
 }

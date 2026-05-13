@@ -105,6 +105,15 @@ pub struct EditorTab {
     /// Active launch-config picker, opened by F5 when there's no
     /// running session. Drives an overlay drawn by `render`.
     dap_picker: Option<DapPickerState>,
+    /// The launch config we most recently fired at the adapter. Kept
+    /// so that if the adapter binary turns out to be missing and we
+    /// suspend kludge to run the installer, `after_resume` can
+    /// retry the same launch without the user touching F5 again.
+    dap_last_launch: Option<LaunchConfig>,
+    /// Set when an `AdapterMissing` event arrived and we've queued a
+    /// `SuspendAndRun` for the installer. `after_resume` checks this
+    /// and re-launches if the install (presumably) succeeded.
+    dap_retry_after_install: bool,
     /// Whether the bottom debug-output panel is visible. Toggled
     /// with `<leader> o` ("output") and auto-shown when a session
     /// starts. Persists across session lifetimes.
@@ -252,6 +261,8 @@ impl EditorTab {
             dap_scope_name: None,
             dap_state: DapState::Idle,
             dap_picker: None,
+            dap_last_launch: None,
+            dap_retry_after_install: false,
             dap_panel_open: false,
             dap_pane_focus: DapPaneFocus::None,
             dap_pane_max: false,
@@ -1699,6 +1710,40 @@ impl Tab for EditorTab {
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
         self.pending_action.take()
+    }
+
+    fn after_resume(&mut self) {
+        // We just came back from a SuspendAndRun. If it was the
+        // adapter-install path, re-launch the same config — pretend
+        // the user pressed F5 again, now that the installer should
+        // have put the binary on PATH. The new spawn either works
+        // (start session) or hits a different error (we surface it).
+        if std::mem::take(&mut self.dap_retry_after_install) {
+            let Some(launch) = self.dap_last_launch.clone() else {
+                self.set_status(
+                    "dap: install completed but no launch config remembered".into(),
+                    StatusKind::Error,
+                );
+                return;
+            };
+            let Some(dap) = self.dap.clone() else { return };
+            self.set_status(
+                format!("dap: retrying launch {} ({})", launch.name, launch.adapter),
+                StatusKind::Info,
+            );
+            match dap.start(launch.clone()) {
+                Ok((session, events)) => {
+                    self.dap_session = Some(session);
+                    self.dap_events = Some(events);
+                    self.dap_state = DapState::Initializing;
+                    self.dap_panel_open = true;
+                    self.refresh_dap_state_labels();
+                }
+                Err(e) => {
+                    self.set_status(format!("dap: {e}"), StatusKind::Error);
+                }
+            }
+        }
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
@@ -3149,6 +3194,10 @@ impl EditorTab {
             );
             return;
         }
+        // Remember the resolved config so the AdapterMissing /
+        // install-and-retry flow can re-launch it from after_resume
+        // without the user touching F5 a second time.
+        self.dap_last_launch = Some(resolved.clone());
         match dap.start(resolved.clone()) {
             Ok((session, events)) => {
                 self.dap_session = Some(session);
@@ -3965,6 +4014,28 @@ impl EditorTab {
                 // metadata (whether each one verified, etc.). Polish
                 // item: render unverified breakpoints in a different
                 // color in the modeline summary.
+            }
+            DapEvent::AdapterMissing {
+                adapter,
+                install_program,
+                install_args,
+            } => {
+                // The adapter binary wasn't on PATH. We have an
+                // install command for this adapter — suspend kludge,
+                // run it, then re-launch the same config on resume.
+                let pretty = format!(
+                    "{adapter} not installed — running `{install_program} {}` …",
+                    install_args.join(" ")
+                );
+                self.set_status(pretty, StatusKind::Info);
+                self.dap_retry_after_install = true;
+                let cwd = std::env::current_dir()
+                    .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                self.pending_action = Some(TabAction::SuspendAndRun {
+                    program: install_program,
+                    args: install_args,
+                    cwd,
+                });
             }
         }
     }
