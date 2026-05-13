@@ -228,44 +228,42 @@ impl App {
                         .unwrap_or_else(|_| std::path::PathBuf::from("."));
                     suspend_and_run(terminal, &shell, &[], &cwd)?;
                 }
-                if let Some(action) = self.tabs[self.active].take_pending_action() {
-                    match action {
-                        TabAction::SuspendAndRun {
-                            program,
-                            args,
-                            cwd,
-                        } => {
-                            suspend_and_run(terminal, &program, &args, &cwd)?;
-                            self.tabs[self.active].after_resume();
+            }
+            // Pending tab actions get drained every tick, NOT just
+            // after a keystroke. Some are queued async — most
+            // notably `DapEvent::AdapterMissing` schedules a
+            // `SuspendAndRun` for the installer. If we only checked
+            // inside the event::poll branch, the install would never
+            // fire until the user pressed a key.
+            if let Some(action) = self.tabs[self.active].take_pending_action() {
+                match action {
+                    TabAction::SuspendAndRun { program, args, cwd } => {
+                        suspend_and_run(terminal, &program, &args, &cwd)?;
+                        self.tabs[self.active].after_resume();
+                    }
+                    TabAction::FzfSelect { producer, fzf_args, cwd } => {
+                        let sel = run_fzf(terminal, &producer, &fzf_args, &cwd)?;
+                        self.tabs[self.active].fzf_selected(sel);
+                    }
+                    TabAction::OpenInEditorTab(path) => {
+                        if let Some(&idx) = self.roles.get(&TabRole::Editor) {
+                            self.tabs[idx].open_path(&path);
+                            self.active = idx;
                         }
-                        TabAction::FzfSelect {
-                            producer,
-                            fzf_args,
-                            cwd,
-                        } => {
-                            let sel = run_fzf(terminal, &producer, &fzf_args, &cwd)?;
-                            self.tabs[self.active].fzf_selected(sel);
+                    }
+                    TabAction::OpenHelp => {
+                        self.help_open = true;
+                    }
+                    TabAction::SwitchTab(idx) => {
+                        if idx < self.tabs.len() {
+                            self.active = idx;
                         }
-                        TabAction::OpenInEditorTab(path) => {
-                            if let Some(&idx) = self.roles.get(&TabRole::Editor) {
-                                self.tabs[idx].open_path(&path);
-                                self.active = idx;
-                            }
-                        }
-                        TabAction::OpenHelp => {
-                            self.help_open = true;
-                        }
-                        TabAction::SwitchTab(idx) => {
-                            if idx < self.tabs.len() {
-                                self.active = idx;
-                            }
-                        }
-                        TabAction::CycleTab(delta) => {
-                            let n = self.tabs.len() as i32;
-                            if n > 0 {
-                                let next = (self.active as i32 + delta).rem_euclid(n) as usize;
-                                self.active = next;
-                            }
+                    }
+                    TabAction::CycleTab(delta) => {
+                        let n = self.tabs.len() as i32;
+                        if n > 0 {
+                            let next = (self.active as i32 + delta).rem_euclid(n) as usize;
+                            self.active = next;
                         }
                     }
                 }

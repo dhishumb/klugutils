@@ -3984,7 +3984,14 @@ impl EditorTab {
                 for buf in self.buffers.iter_mut() {
                     buf.set_dap_exec_line(None);
                 }
-                self.set_status("dap: terminated".into(), StatusKind::Info);
+                // Don't overwrite the install-in-progress status when
+                // Terminated arrives right after AdapterMissing — the
+                // session "ended" because the spawn failed, but
+                // we're about to retry. Showing "terminated" would
+                // be confusing.
+                if !self.dap_retry_after_install {
+                    self.set_status("dap: terminated".into(), StatusKind::Info);
+                }
             }
             DapEvent::Exited(code) => {
                 self.dap_session = None;
