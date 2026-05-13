@@ -3263,6 +3263,7 @@ dependencies = [
  "kludge-tab-git",
  "kludge-tab-http",
  "kludge-tab-notes",
+ "libc",
  "lsp-types",
  "portable-pty",
  "ratatui",
@@ -3291,6 +3292,7 @@ name = "kludge-dap"
 version = "0.1.0"
 dependencies = [
  "dirs 5.0.1",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
