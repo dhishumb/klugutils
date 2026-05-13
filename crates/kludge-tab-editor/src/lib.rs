@@ -1309,6 +1309,8 @@ impl Tab for EditorTab {
             ];
         }
         let mut h = vec![
+            ("Alt+N", "tab N"),
+            ("<ldr>N", "tab N"),
             ("Tab", "cycle buf"),
             ("<ldr>hjkl", "focus pane"),
             ("<ldr>Tab", "cycle pane"),

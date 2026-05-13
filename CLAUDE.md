@@ -234,8 +234,10 @@ with the multiplexer's keymap.
 | -------------- | --------------------------------------- |
 | `?`            | Toggle help overlay                     |
 | `q`            | Quit (when chat not focused)            |
-| `Tab` / `S-Tab`| Cycle tabs                              |
-| `1`..`9`       | Jump to tab N (when chat not focused)   |
+| `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input) |
+| `Alt+Tab` / `Alt+S-Tab` | Cycle tabs — works even when a tab captures input (editor with buffers, modal popups, …) |
+| `1`..`9`       | Jump to tab N (when active tab doesn't capture input) |
+| `Alt+1`..`Alt+9` | Jump to tab N from anywhere, including from inside an open editor buffer |
 | `i`            | Focus chat input                        |
 | `Esc`          | Defocus chat input → return to tab      |
 | `\`            | Collapse / expand chat pane             |

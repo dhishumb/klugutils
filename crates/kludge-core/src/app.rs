@@ -6,7 +6,7 @@ use std::{
 };
 
 use crossterm::{
-    event::{self, Event, KeyCode},
+    event::{self, Event, KeyCode, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -452,6 +452,33 @@ impl App {
             self.chat
                 .handle_event(evt, || tabs[active].chat_context());
             return;
+        }
+
+        // Tab navigation that works even when the active tab captures
+        // input (editor with buffers open, HTTP with the body prompt,
+        // notes editing modal, …). Alt-modified so edtui / text inputs
+        // don't eat them. Without this the only way out of a buffer-
+        // open editor is `<leader> 1..9` which is hard to discover.
+        if matches!(key.modifiers, KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Char(c @ '1'..='9') => {
+                    let idx = (c as usize) - ('1' as usize);
+                    if idx < self.tabs.len() {
+                        self.active = idx;
+                    }
+                    return;
+                }
+                KeyCode::Tab => {
+                    self.active = (self.active + 1) % self.tabs.len();
+                    return;
+                }
+                KeyCode::BackTab => {
+                    self.active =
+                        (self.active + self.tabs.len() - 1) % self.tabs.len();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         if self.tabs[self.active].captures_input() {
