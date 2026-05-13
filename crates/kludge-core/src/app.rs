@@ -376,8 +376,7 @@ impl App {
         };
 
         if self.term_focused {
-            push("Esc", "leave terminal", true, &mut spans);
-            push("`", "close terminal", true, &mut spans);
+            push("Esc", "hide terminal", true, &mut spans);
         } else if self.chat_focused {
             push("Esc", "leave chat", true, &mut spans);
             push("Enter", "send", true, &mut spans);
@@ -446,7 +445,14 @@ impl App {
         }
 
         if self.term_focused {
+            // Esc is the single-key escape hatch: hide the terminal
+            // entirely and return focus to whatever tab/chat the user
+            // came from. The earlier "Esc un-focuses, ` cycles" model
+            // was undiscoverable (` while focused gets typed into the
+            // shell, not consumed by the toggle) and stranded users
+            // in an un-focused-visible state with no clear exit.
             if matches!(key.code, KeyCode::Esc) {
+                self.terminal_state = TerminalState::Hidden;
                 self.term_focused = false;
                 return;
             }

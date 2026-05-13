@@ -110,11 +110,14 @@ impl TerminalPane {
         };
         let title = if focused {
             Span::styled(
-                " terminal (focused) ",
+                " terminal — Esc to hide ",
                 Style::default().fg(Color::LightMagenta).bold(),
             )
         } else {
-            Span::styled(" terminal (`) ", Style::default().fg(Color::DarkGray))
+            Span::styled(
+                " terminal (` to focus) ",
+                Style::default().fg(Color::DarkGray),
+            )
         };
         let block = Block::default()
             .borders(Borders::ALL)
