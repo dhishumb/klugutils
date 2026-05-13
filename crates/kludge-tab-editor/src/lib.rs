@@ -3003,6 +3003,14 @@ impl EditorTab {
                 // tell it configuration is done so the program can run.
                 let session = self.dap_session.clone();
                 let paths: Vec<PathBuf> = self.breakpoints.keys().cloned().collect();
+                let trace = self.dap.as_ref().map(|d| d.trace());
+                if let Some(t) = trace.as_ref() {
+                    t.log_note(&format!(
+                        "editor: Initialized event received; session={} files_with_breakpoints={}",
+                        if session.is_some() { "Some" } else { "None" },
+                        paths.len()
+                    ));
+                }
                 if let Some(s) = session.as_ref() {
                     for p in &paths {
                         let lines = self
@@ -3010,7 +3018,17 @@ impl EditorTab {
                             .get(p)
                             .map(|b| b.iter().copied().collect::<Vec<_>>())
                             .unwrap_or_default();
+                        if let Some(t) = trace.as_ref() {
+                            t.log_note(&format!(
+                                "editor: flushing {} breakpoint(s) for {}",
+                                lines.len(),
+                                p.display()
+                            ));
+                        }
                         let _ = s.set_breakpoints(p.clone(), lines);
+                    }
+                    if let Some(t) = trace.as_ref() {
+                        t.log_note("editor: dispatching configurationDone");
                     }
                     s.configuration_done();
                 }

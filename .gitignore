@@ -22,3 +22,4 @@ target
 
 # kludge: per-user permission cache
 .claude/settings.local.json
+__debug_bin*
