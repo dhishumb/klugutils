@@ -1,4 +1,4 @@
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::seq::SliceRandom;
 use rand::{Rng, RngCore};
 
@@ -184,7 +184,11 @@ mod tests {
     use super::*;
 
     fn spec(format: Format, length: usize) -> Spec {
-        Spec { format, length, ..Spec::default() }
+        Spec {
+            format,
+            length,
+            ..Spec::default()
+        }
     }
 
     #[test]
@@ -220,7 +224,10 @@ mod tests {
         for &len in &[1usize, 8, 32, 64, 65] {
             let s = generate(spec(Format::Hex, len));
             assert_eq!(s.len(), len.max(1), "len={len}");
-            assert!(s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
+            assert!(
+                s.chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase())
+            );
         }
     }
 
@@ -229,7 +236,10 @@ mod tests {
         for &len in &[1usize, 8, 32, 43] {
             let s = generate(spec(Format::Base64Url, len));
             assert_eq!(s.len(), len.max(1));
-            assert!(s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+            assert!(
+                s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            );
         }
     }
 

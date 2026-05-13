@@ -10,27 +10,29 @@ use crate::{
         generator::GeneratorState,
         list::{ListMode, ListOverlay, ListScreenState},
         settings::{
-            CategoryOverlay, ManageCategoriesState, PasswordChangeState, PasswordStep,
+            CategoryOverlay, MENU_ITEMS, ManageCategoriesState, PasswordChangeState, PasswordStep,
             SettingsState, SettingsView, TimeoutEditState, VaultLocationState, WhichTimeout,
-            MENU_ITEMS,
         },
         unlock::UnlockState,
     },
 };
+use crossterm::{
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    },
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use ratatui::{Terminal, backend::CrosstermBackend};
+use std::io::{self, Stdout};
+use std::time::{Duration, Instant};
 use yoink_core::{
+    Error, Result,
     generator::{self as gen_lib, Spec},
     model::{Category, Vault},
     storage::VaultReader,
-    vault, Error, Result,
+    vault,
 };
-use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
-use ratatui::{backend::CrosstermBackend, Terminal};
-use std::io::{self, Stdout};
-use std::time::{Duration, Instant};
 
 enum Screen {
     FirstRun(FirstRunState),
@@ -109,7 +111,11 @@ pub fn run(storage: FilesystemStorage) -> Result<()> {
     let result = run_loop(&mut terminal, storage);
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
 
     result
@@ -152,7 +158,9 @@ fn run_loop(
         if !event::poll(Duration::from_millis(250))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else { continue };
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
         if key.kind != KeyEventKind::Press {
             continue;
         }
@@ -319,17 +327,23 @@ fn validate_and_adopt(app: &mut App, path: std::path::PathBuf) -> Result<()> {
         return Err(Error::Msg(format!("no file at {}", path.display())));
     }
     if path.is_dir() {
-        return Err(Error::Msg("path points to a directory, not a vault file".into()));
+        return Err(Error::Msg(
+            "path points to a directory, not a vault file".into(),
+        ));
     }
     let mut header = [0u8; 8];
     let mut f = fs::File::open(&path)?;
     f.read_exact(&mut header).map_err(|_| Error::BadFormat)?;
     if &header != yoink_core::crypto::MAGIC {
-        return Err(Error::Msg("file is not a yoink vault (wrong magic bytes)".into()));
+        return Err(Error::Msg(
+            "file is not a yoink vault (wrong magic bytes)".into(),
+        ));
     }
 
     app.storage = FilesystemStorage::from_vault_path(path.clone());
-    let cfg = crate::config::AppConfig { vault_path: Some(path) };
+    let cfg = crate::config::AppConfig {
+        vault_path: Some(path),
+    };
     cfg.save()?;
     app.screen = Screen::Unlock(UnlockState::new());
     Ok(())
@@ -381,9 +395,7 @@ fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool>
     let visible = state.visible(&app.vault);
     let visible_len = visible.len();
     let selected_id = visible.get(state.selected_entry).map(|e| e.id);
-    let selected_title = visible
-        .get(state.selected_entry)
-        .map(|e| e.title.clone());
+    let selected_title = visible.get(state.selected_entry).map(|e| e.title.clone());
 
     match mode {
         ListMode::Normal => match code {
@@ -427,7 +439,9 @@ fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool>
             KeyCode::Char('S') | KeyCode::Char('s') => {
                 app.screen = Screen::Settings(SettingsState::new());
             }
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('\t') => state.move_down(visible_len),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('\t') => {
+                state.move_down(visible_len)
+            }
             KeyCode::Up | KeyCode::Char('k') => state.move_up(),
             _ => {}
         },
@@ -458,37 +472,38 @@ fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<bool>
 
 fn handle_list_overlay(app: &mut App, code: KeyCode, overlay: ListOverlay) -> Result<bool> {
     match overlay {
-        ListOverlay::Picker { mut selected, options } => {
-            match code {
-                KeyCode::Esc => {
-                    if let Screen::List(s) = &mut app.screen {
-                        s.close_overlay();
-                    }
+        ListOverlay::Picker {
+            mut selected,
+            options,
+        } => match code {
+            KeyCode::Esc => {
+                if let Screen::List(s) = &mut app.screen {
+                    s.close_overlay();
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    selected = selected.saturating_sub(1);
-                    if let Screen::List(s) = &mut app.screen {
-                        s.overlay = Some(ListOverlay::Picker { selected, options });
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if selected + 1 < options.len() {
-                        selected += 1;
-                    }
-                    if let Screen::List(s) = &mut app.screen {
-                        s.overlay = Some(ListOverlay::Picker { selected, options });
-                    }
-                }
-                KeyCode::Enter => {
-                    let category: Category = options[selected].clone();
-                    if let Screen::List(s) = &mut app.screen {
-                        s.close_overlay();
-                    }
-                    app.screen = Screen::Detail(DetailState::for_new(category));
-                }
-                _ => {}
             }
-        }
+            KeyCode::Up | KeyCode::Char('k') => {
+                selected = selected.saturating_sub(1);
+                if let Screen::List(s) = &mut app.screen {
+                    s.overlay = Some(ListOverlay::Picker { selected, options });
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if selected + 1 < options.len() {
+                    selected += 1;
+                }
+                if let Screen::List(s) = &mut app.screen {
+                    s.overlay = Some(ListOverlay::Picker { selected, options });
+                }
+            }
+            KeyCode::Enter => {
+                let category: Category = options[selected].clone();
+                if let Screen::List(s) = &mut app.screen {
+                    s.close_overlay();
+                }
+                app.screen = Screen::Detail(DetailState::for_new(category));
+            }
+            _ => {}
+        },
         ListOverlay::Delete { id, .. } => match code {
             KeyCode::Char('y') => {
                 app.vault.remove(id);
@@ -696,9 +711,8 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                             });
                         }
                         3 => {
-                            state.view = SettingsView::ManageCategories(
-                                ManageCategoriesState::default(),
-                            );
+                            state.view =
+                                SettingsView::ManageCategories(ManageCategoriesState::default());
                         }
                         4 => {
                             state.view = SettingsView::EditVaultLocation(VaultLocationState {
@@ -907,9 +921,8 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
                         }
                         KeyCode::Char('d') => {
                             if let Some(name) = categories_snapshot.get(m_state.cursor) {
-                                m_state.overlay = Some(CategoryOverlay::Delete {
-                                    name: name.clone(),
-                                });
+                                m_state.overlay =
+                                    Some(CategoryOverlay::Delete { name: name.clone() });
                                 state.view = SettingsView::ManageCategories(m_state);
                             }
                             SettingsEffect::None
@@ -978,18 +991,15 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<b
             }
         }
         SettingsEffect::DeleteCategory(name) => {
-            let in_use = app
-                .vault
-                .entries
-                .iter()
-                .any(|e| matches!(&e.category, yoink_core::model::Category::Custom(n) if n == &name));
+            let in_use = app.vault.entries.iter().any(
+                |e| matches!(&e.category, yoink_core::model::Category::Custom(n) if n == &name),
+            );
             if in_use {
                 if let Screen::Settings(state) = &mut app.screen {
                     if let SettingsView::ManageCategories(m_state) = &mut state.view {
                         m_state.overlay = None;
                     }
-                    state.status =
-                        Some(format!("can't delete \"{name}\" — entries still use it"));
+                    state.status = Some(format!("can't delete \"{name}\" — entries still use it"));
                 }
             } else {
                 app.vault.settings.custom_categories.retain(|c| c != &name);
@@ -1053,7 +1063,9 @@ fn relocate_vault(app: &mut App, new_path: std::path::PathBuf) -> Result<String>
 
     app.storage = new_storage;
 
-    let cfg = crate::config::AppConfig { vault_path: Some(new_path.clone()) };
+    let cfg = crate::config::AppConfig {
+        vault_path: Some(new_path.clone()),
+    };
     cfg.save()?;
 
     Ok(new_path.display().to_string())

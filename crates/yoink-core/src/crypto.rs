@@ -1,8 +1,8 @@
 use crate::{Error, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit, Payload},
 };
 use rand::RngCore;
 use secrecy::{ExposeSecret, SecretBox};
@@ -24,7 +24,11 @@ pub struct KdfParams {
 }
 
 impl KdfParams {
-    pub const DEFAULT: Self = Self { m_cost: 64 * 1024, t_cost: 3, p_cost: 1 };
+    pub const DEFAULT: Self = Self {
+        m_cost: 64 * 1024,
+        t_cost: 3,
+        p_cost: 1,
+    };
 
     fn to_argon(self) -> Result<Params> {
         Params::new(self.m_cost, self.t_cost, self.p_cost, Some(KEY_LEN))
@@ -47,7 +51,12 @@ impl Header {
         let mut nonce = [0u8; NONCE_LEN];
         rand::thread_rng().fill_bytes(&mut salt);
         rand::thread_rng().fill_bytes(&mut nonce);
-        Self { version: VERSION, kdf, salt, nonce }
+        Self {
+            version: VERSION,
+            kdf,
+            salt,
+            nonce,
+        }
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -83,7 +92,11 @@ impl Header {
         Ok((
             Self {
                 version,
-                kdf: KdfParams { m_cost, t_cost, p_cost },
+                kdf: KdfParams {
+                    m_cost,
+                    t_cost,
+                    p_cost,
+                },
                 salt,
                 nonce,
             },
@@ -94,7 +107,11 @@ impl Header {
 
 /// Derive an encryption key from a password + salt. Returns key material
 /// wrapped in `SecretBox` so it zeroes on drop.
-pub fn derive_key(password: &[u8], salt: &[u8], params: KdfParams) -> Result<SecretBox<[u8; KEY_LEN]>> {
+pub fn derive_key(
+    password: &[u8],
+    salt: &[u8],
+    params: KdfParams,
+) -> Result<SecretBox<[u8; KEY_LEN]>> {
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.to_argon()?);
     let mut key = [0u8; KEY_LEN];
     argon
@@ -112,7 +129,10 @@ pub fn encrypt(password: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     let ciphertext = cipher
         .encrypt(
             XNonce::from_slice(&header.nonce),
-            Payload { msg: plaintext, aad: &header_bytes },
+            Payload {
+                msg: plaintext,
+                aad: &header_bytes,
+            },
         )
         .map_err(|_| Error::Kdf("encryption failed".into()))?;
     let mut out = header_bytes;
@@ -130,7 +150,10 @@ pub fn decrypt(password: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
     cipher
         .decrypt(
             XNonce::from_slice(&header.nonce),
-            Payload { msg: ciphertext, aad: &header_bytes },
+            Payload {
+                msg: ciphertext,
+                aad: &header_bytes,
+            },
         )
         .map_err(|_| Error::BadPassword)
 }
@@ -145,7 +168,11 @@ mod tests {
     use super::*;
 
     fn fast_params() -> KdfParams {
-        KdfParams { m_cost: 8 * 1024, t_cost: 1, p_cost: 1 }
+        KdfParams {
+            m_cost: 8 * 1024,
+            t_cost: 1,
+            p_cost: 1,
+        }
     }
 
     fn encrypt_with(password: &[u8], plaintext: &[u8], params: KdfParams) -> Vec<u8> {
@@ -157,7 +184,10 @@ mod tests {
         let ct = cipher
             .encrypt(
                 XNonce::from_slice(&header.nonce),
-                Payload { msg: plaintext, aad: &header_bytes },
+                Payload {
+                    msg: plaintext,
+                    aad: &header_bytes,
+                },
             )
             .unwrap();
         let mut out = header_bytes;
@@ -183,7 +213,10 @@ mod tests {
         let mut blob = encrypt_with(b"hunter2", b"abcdef", fast_params());
         let last = blob.len() - 1;
         blob[last] ^= 0x01;
-        assert!(matches!(decrypt(b"hunter2", &blob), Err(Error::BadPassword)));
+        assert!(matches!(
+            decrypt(b"hunter2", &blob),
+            Err(Error::BadPassword)
+        ));
     }
 
     #[test]

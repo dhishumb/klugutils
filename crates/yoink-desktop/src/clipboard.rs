@@ -1,7 +1,7 @@
-use yoink_core::{Error, Result};
 use arboard::Clipboard;
 use std::thread;
 use std::time::Duration;
+use yoink_core::{Error, Result};
 
 /// Copy `text` to the system clipboard. After `clear_after`, spawn a
 /// detached thread that overwrites the clipboard with empty content if

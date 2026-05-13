@@ -36,7 +36,9 @@ impl MemoryStorage {
     }
 
     pub fn with_bytes(bytes: Vec<u8>) -> Self {
-        Self { inner: Mutex::new(Some(bytes)) }
+        Self {
+            inner: Mutex::new(Some(bytes)),
+        }
     }
 
     pub fn take(&self) -> Option<Vec<u8>> {

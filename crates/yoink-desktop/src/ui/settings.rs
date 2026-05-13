@@ -1,9 +1,9 @@
 use ratatui::{
+    Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
-    Frame,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,8 +84,13 @@ pub struct ManageCategoriesState {
 
 #[derive(Debug, Clone)]
 pub enum CategoryOverlay {
-    Add { input: String, error: Option<String> },
-    Delete { name: String },
+    Add {
+        input: String,
+        error: Option<String>,
+    },
+    Delete {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -104,7 +109,10 @@ pub struct SettingsState {
 
 impl SettingsState {
     pub fn new() -> Self {
-        Self { view: SettingsView::Menu { cursor: 0 }, status: None }
+        Self {
+            view: SettingsView::Menu { cursor: 0 },
+            status: None,
+        }
     }
 }
 
@@ -133,12 +141,19 @@ pub struct MenuContext<'a> {
 pub fn render(f: &mut Frame, area: Rect, state: &SettingsState, ctx: MenuContext) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
         .split(area);
 
     let header = Paragraph::new(Line::from(vec![Span::styled(
         " settings ",
-        Style::default().bg(Color::Magenta).fg(Color::Black).add_modifier(Modifier::BOLD),
+        Style::default()
+            .bg(Color::Magenta)
+            .fg(Color::Black)
+            .add_modifier(Modifier::BOLD),
     )]));
     f.render_widget(header, chunks[0]);
 
@@ -147,7 +162,9 @@ pub fn render(f: &mut Frame, area: Rect, state: &SettingsState, ctx: MenuContext
         SettingsView::ChangePassword(s) => render_password_change(f, chunks[1], s),
         SettingsView::EditTimeout(s) => render_timeout_edit(f, chunks[1], s),
         SettingsView::EditVaultLocation(s) => render_vault_location(f, chunks[1], s),
-        SettingsView::ManageCategories(s) => render_manage_categories(f, chunks[1], s, ctx.custom_categories),
+        SettingsView::ManageCategories(s) => {
+            render_manage_categories(f, chunks[1], s, ctx.custom_categories)
+        }
     }
 
     let help = match &state.view {
@@ -181,7 +198,10 @@ fn render_menu(f: &mut Frame, area: Rect, cursor: usize, ctx: &MenuContext) {
         .enumerate()
         .flat_map(|(i, item)| {
             let style = if i == cursor {
-                Style::default().fg(Color::Black).bg(Color::Magenta).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::White)
             };
@@ -229,15 +249,27 @@ fn render_password_change(f: &mut Frame, area: Rect, state: &PasswordChangeState
     };
 
     f.render_widget(
-        step_field("current master password", &state.current, state.step == PasswordStep::Current),
+        step_field(
+            "current master password",
+            &state.current,
+            state.step == PasswordStep::Current,
+        ),
         chunks[0],
     );
     f.render_widget(
-        step_field("new master password", &state.new, state.step == PasswordStep::New),
+        step_field(
+            "new master password",
+            &state.new,
+            state.step == PasswordStep::New,
+        ),
         chunks[1],
     );
     f.render_widget(
-        step_field("confirm new password", &state.confirm, state.step == PasswordStep::Confirm),
+        step_field(
+            "confirm new password",
+            &state.confirm,
+            state.step == PasswordStep::Confirm,
+        ),
         chunks[2],
     );
 
@@ -252,7 +284,11 @@ fn render_password_change(f: &mut Frame, area: Rect, state: &PasswordChangeState
 fn render_timeout_edit(f: &mut Frame, area: Rect, state: &TimeoutEditState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(2), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(2),
+            Constraint::Min(0),
+        ])
         .split(area);
 
     let input = Paragraph::new(state.value.as_str()).block(
@@ -316,7 +352,9 @@ fn render_manage_categories(
     state: &ManageCategoriesState,
     categories: &[String],
 ) {
-    let block = Block::default().borders(Borders::ALL).title(" custom categories ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" custom categories ");
     if categories.is_empty() {
         let p = Paragraph::new(vec![
             Line::from(""),
@@ -340,7 +378,9 @@ fn render_manage_categories(
         let list = List::new(items)
             .block(block)
             .highlight_style(
-                Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
             )
             .highlight_symbol("› ");
         let mut ls = ListState::default();
@@ -362,7 +402,9 @@ fn render_category_overlay(f: &mut Frame, area: Rect, overlay: &CategoryOverlay)
                 Line::from(""),
                 Line::from(Span::styled(
                     format!("  {input}_  "),
-                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
                 )),
             ];
             if let Some(err) = error {

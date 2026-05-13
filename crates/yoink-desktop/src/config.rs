@@ -16,8 +16,7 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> Result<PathBuf> {
-        let home = std::env::var_os("HOME")
-            .ok_or_else(|| Error::Msg("$HOME not set".into()))?;
+        let home = std::env::var_os("HOME").ok_or_else(|| Error::Msg("$HOME not set".into()))?;
         Ok(PathBuf::from(home).join(".yoink").join("config.toml"))
     }
 

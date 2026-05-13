@@ -4,11 +4,11 @@
 //! a fresh machine).
 
 use ratatui::{
+    Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
-    Frame,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +92,9 @@ pub fn render(f: &mut Frame, area: Rect, state: &FirstRunState) {
         Line::from(""),
         Line::from(Span::styled(
             "  welcome to yoink",
-            Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
         ))
         .alignment(Alignment::Center),
         Line::from(""),
@@ -105,7 +107,9 @@ pub fn render(f: &mut Frame, area: Rect, state: &FirstRunState) {
     f.render_widget(banner, chunks[0]);
 
     match &state.step {
-        FirstRunStep::Menu { cursor } => render_menu(f, chunks[1], *cursor, &state.default_vault_path),
+        FirstRunStep::Menu { cursor } => {
+            render_menu(f, chunks[1], *cursor, &state.default_vault_path)
+        }
         FirstRunStep::CreateNew(s) => render_create(f, chunks[1], s),
         FirstRunStep::AdoptExisting(s) => render_adopt(f, chunks[1], s),
     }
@@ -124,7 +128,8 @@ pub fn render(f: &mut Frame, area: Rect, state: &FirstRunState) {
 fn render_menu(f: &mut Frame, area: Rect, cursor: usize, default_vault_path: &str) {
     let descriptions = [
         format!("create a new encrypted vault at {default_vault_path}"),
-        "point yoink at an existing vault file (e.g. one synced down from a cloud drive)".to_string(),
+        "point yoink at an existing vault file (e.g. one synced down from a cloud drive)"
+            .to_string(),
     ];
     let lines: Vec<Line> = MENU_ITEMS
         .iter()
@@ -177,11 +182,19 @@ fn render_create(f: &mut Frame, area: Rect, state: &CreateState) {
     };
 
     f.render_widget(
-        masked_field("master password", &state.password, state.step == CreateStep::Password),
+        masked_field(
+            "master password",
+            &state.password,
+            state.step == CreateStep::Password,
+        ),
         chunks[0],
     );
     f.render_widget(
-        masked_field("confirm password", &state.confirm, state.step == CreateStep::Confirm),
+        masked_field(
+            "confirm password",
+            &state.confirm,
+            state.step == CreateStep::Confirm,
+        ),
         chunks[1],
     );
     if let Some(err) = &state.error {

@@ -12,9 +12,10 @@ use platform::BiometricResult;
 use std::time::Duration;
 use uuid::Uuid;
 use yoink_core::{
+    Result,
     model::{Category, Entry, Vault},
     storage::VaultReader,
-    vault, Result,
+    vault,
 };
 
 const CLIPBOARD_CLEAR_SECS: u64 = 15;
@@ -80,10 +81,7 @@ fn App() -> Element {
 }
 
 #[component]
-fn PickVault(
-    mut screen: Signal<Screen>,
-    mut vault_path: Signal<Option<String>>,
-) -> Element {
+fn PickVault(mut screen: Signal<Screen>, mut vault_path: Signal<Option<String>>) -> Element {
     rsx! {
         section { class: "picker",
             p { class: "muted",
@@ -299,11 +297,7 @@ fn EntryRow(mut screen: Signal<Screen>, entry: Entry) -> Element {
 }
 
 #[component]
-fn DetailView(
-    mut screen: Signal<Screen>,
-    vault: Signal<Option<Vault>>,
-    entry_id: Uuid,
-) -> Element {
+fn DetailView(mut screen: Signal<Screen>, vault: Signal<Option<Vault>>, entry_id: Uuid) -> Element {
     // Look up the entry once, then drop the borrow.
     let entry: Option<Entry> = vault
         .read()
@@ -396,12 +390,7 @@ fn BackButton(mut screen: Signal<Screen>) -> Element {
 }
 
 #[component]
-fn Field(
-    label: String,
-    value: String,
-    copyable: bool,
-    toast: Signal<Option<String>>,
-) -> Element {
+fn Field(label: String, value: String, copyable: bool, toast: Signal<Option<String>>) -> Element {
     let display = value.clone();
     let copy_value = value.clone();
     let toast_label = label.clone();
@@ -435,7 +424,11 @@ fn SecretField(
 ) -> Element {
     let revealed = use_signal(|| false);
     let is_revealed = *revealed.read();
-    let display = if is_revealed { value.clone() } else { masked.clone() };
+    let display = if is_revealed {
+        value.clone()
+    } else {
+        masked.clone()
+    };
     let copy_value = value.clone();
     let toast_label = label.clone();
     rsx! {
@@ -469,7 +462,11 @@ fn SecretField(
 fn PasswordField(value: String, title: String, toast: Signal<Option<String>>) -> Element {
     let revealed = use_signal(|| false);
     let is_revealed = *revealed.read();
-    let display = if is_revealed { value.clone() } else { "•".repeat(value.chars().count().min(40)) };
+    let display = if is_revealed {
+        value.clone()
+    } else {
+        "•".repeat(value.chars().count().min(40))
+    };
     let copy_value = value.clone();
     rsx! {
         div { class: "field password-field",
@@ -499,17 +496,18 @@ fn PasswordField(value: String, title: String, toast: Signal<Option<String>>) ->
 }
 
 /// Group filtered entries by category in the order Login → Card → Note → custom.
-fn build_groups(
-    vault: &Signal<Option<Vault>>,
-    query: &str,
-) -> Vec<(String, Vec<Entry>)> {
+fn build_groups(vault: &Signal<Option<Vault>>, query: &str) -> Vec<(String, Vec<Entry>)> {
     let Some(v) = vault.read().as_ref().cloned() else {
         return Vec::new();
     };
     let mut entries: Vec<Entry> = if query.is_empty() {
         v.entries.clone()
     } else {
-        v.entries.iter().filter(|e| e.matches(query)).cloned().collect()
+        v.entries
+            .iter()
+            .filter(|e| e.matches(query))
+            .cloned()
+            .collect()
     };
     entries.sort_by(|a, b| {
         category_order(&a.category)

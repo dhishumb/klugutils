@@ -302,10 +302,7 @@ pub mod android {
                 if obj.is_null() {
                     return Ok(None);
                 }
-                let s: String = env
-                    .get_string(&JString::from(obj))
-                    .map_err(jerr)?
-                    .into();
+                let s: String = env.get_string(&JString::from(obj)).map_err(jerr)?.into();
                 Ok(Some(s))
             })
             .ok()
@@ -346,10 +343,7 @@ pub mod android {
                 if obj.is_null() {
                     return Ok(None);
                 }
-                let s: String = env
-                    .get_string(&JString::from(obj))
-                    .map_err(jerr)?
-                    .into();
+                let s: String = env.get_string(&JString::from(obj)).map_err(jerr)?.into();
                 Ok(Some(s))
             })
             .ok()
@@ -384,9 +378,7 @@ pub mod android {
     }
 
     /// Run `f` with a fresh `JNIEnv` and the Android `Context`.
-    fn with_env<R>(
-        f: impl FnOnce(&mut JNIEnv, JObject) -> Result<R, String>,
-    ) -> Result<R, String> {
+    fn with_env<R>(f: impl FnOnce(&mut JNIEnv, JObject) -> Result<R, String>) -> Result<R, String> {
         let ctx = ndk_context::android_context();
         let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.map_err(jerr)?;
         let mut env = vm.attach_current_thread().map_err(jerr)?;

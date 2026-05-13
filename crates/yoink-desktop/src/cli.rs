@@ -3,10 +3,11 @@ use clap::{Args, Parser, Subcommand};
 use std::io::{self, Write};
 use std::time::Duration;
 use yoink_core::{
+    Error, Result,
     generator::{self, Spec},
     model::{Category, Entry},
     storage::VaultReader,
-    vault, Error, Result,
+    vault,
 };
 
 #[derive(Debug, Parser)]
@@ -107,16 +108,22 @@ fn adopt(args: AdoptArgs) -> Result<()> {
         return Err(Error::Msg(format!("no file at {}", path.display())));
     }
     if path.is_dir() {
-        return Err(Error::Msg("path points to a directory, not a vault file".into()));
+        return Err(Error::Msg(
+            "path points to a directory, not a vault file".into(),
+        ));
     }
     let mut header = [0u8; 8];
     let mut f = fs::File::open(&path)?;
     f.read_exact(&mut header).map_err(|_| Error::BadFormat)?;
     if &header != yoink_core::crypto::MAGIC {
-        return Err(Error::Msg("file is not a yoink vault (wrong magic bytes)".into()));
+        return Err(Error::Msg(
+            "file is not a yoink vault (wrong magic bytes)".into(),
+        ));
     }
 
-    let cfg = crate::config::AppConfig { vault_path: Some(path.clone()) };
+    let cfg = crate::config::AppConfig {
+        vault_path: Some(path.clone()),
+    };
     cfg.save()?;
     println!("Adopted vault at {}", path.display());
     println!("Next: run `yoink ls` or launch the TUI to unlock.");
@@ -182,7 +189,9 @@ fn init() -> Result<()> {
         return Err(Error::Msg("passwords did not match".into()));
     }
     if pw1.len() < 8 {
-        return Err(Error::Msg("master password must be at least 8 chars".into()));
+        return Err(Error::Msg(
+            "master password must be at least 8 chars".into(),
+        ));
     }
     vault::init(&s, pw1.as_bytes())?;
     println!("Created vault at {}", s.vault.display());
@@ -203,7 +212,13 @@ fn ls(args: LsArgs) -> Result<()> {
         }
         let short = &e.id.to_string()[..8];
         let user = e.username.as_deref().unwrap_or("-");
-        println!("{}  {:<12}  {:<28}  {}", short, e.category.label(), e.title, user);
+        println!(
+            "{}  {:<12}  {:<28}  {}",
+            short,
+            e.category.label(),
+            e.title,
+            user
+        );
     }
     Ok(())
 }
