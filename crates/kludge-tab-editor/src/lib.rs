@@ -82,6 +82,10 @@ pub struct EditorTab {
     /// Active launch-config picker, opened by F5 when there's no
     /// running session. Drives an overlay drawn by `render`.
     dap_picker: Option<DapPickerState>,
+    /// Whether the bottom debug-output panel is visible. Toggled
+    /// with `<leader> o` ("output") and auto-shown when a session
+    /// starts. Persists across session lifetimes.
+    dap_panel_open: bool,
     /// Per-file breakpoint state, persisted to KV table `editor/breakpoints`
     /// (one JSON-encoded `Vec<u32>` per file path key). 1-based line numbers
     /// to match the DAP wire format.
@@ -196,6 +200,7 @@ impl EditorTab {
             dap_stack_rx: None,
             dap_state: DapState::Idle,
             dap_picker: None,
+            dap_panel_open: false,
             breakpoints,
         };
         tab.refresh_breakpoint_markers();
@@ -1152,11 +1157,35 @@ impl Tab for EditorTab {
             return;
         }
 
-        let v = Layout::vertical([Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)])
-            .split(body_area);
+        // Reserve a bottom strip for the debug-output panel when
+        // it's toggled on (and we have a DAP trace to read from).
+        // 10 lines is enough to see the last few message
+        // round-trips without dominating the editor.
+        let show_dap_panel = self.dap_panel_open && self.dap.is_some();
+        let v = if show_dap_panel {
+            Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Fill(1),
+                Constraint::Length(10),
+                Constraint::Length(1),
+            ])
+            .split(body_area)
+        } else {
+            Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Fill(1),
+                Constraint::Length(1),
+            ])
+            .split(body_area)
+        };
         self.render_buffer_bar(frame, v[0]);
         self.render_layout(frame, v[1]);
-        self.render_status(frame, v[2]);
+        if show_dap_panel {
+            self.render_dap_panel(frame, v[2]);
+            self.render_status(frame, v[3]);
+        } else {
+            self.render_status(frame, v[2]);
+        }
         if self.dap_picker.is_some() {
             self.render_dap_picker(frame, area);
         }
@@ -1491,11 +1520,12 @@ impl Tab for EditorTab {
                 title: "Editor — debug",
                 bindings: vec![
                     ("F9", "Toggle breakpoint at cursor line"),
-                    ("F5", "Launch first config (or continue if stopped)"),
+                    ("F5", "Open launch picker (or continue if stopped)"),
                     ("Shift+F5", "Stop debugging"),
                     ("F10", "Step over"),
                     ("F11", "Step into"),
                     ("Shift+F11", "Step out"),
+                    ("<leader> o", "Toggle debug output panel (auto-opens on F5)"),
                 ],
             },
         ]
@@ -1533,6 +1563,13 @@ impl EditorTab {
     fn handle_leader_key(&mut self, code: KeyCode) -> bool {
         let area = Rect::new(0, 0, 200, 60); // best-effort; resize-aware nav uses last frame's area
         match code {
+            // `<leader> o` — toggle the debug-output panel that
+            // tails ~/.kludge/dap.log entries plus the program's
+            // own stdout/stderr (via DAP Output events).
+            KeyCode::Char('o') => {
+                self.dap_panel_open = !self.dap_panel_open;
+                true
+            }
             KeyCode::Char('w') => {
                 // Two-stage chord: `<leader> w n` / `<leader> w p` cycle
                 // saved workspaces by name. Esc / anything else cancels.
@@ -2179,6 +2216,33 @@ fn char_offset(text: &str, row: usize, col: usize) -> usize {
     byte.min(text.len())
 }
 
+/// Stylise one DAP trace line for the debug-output panel. Picks
+/// a per-prefix color so `>>` / `<<` / `!! stderr` / `!! note`
+/// each pop visually.
+fn dap_panel_line(raw: &str) -> Line<'static> {
+    // Format: `[HH:MM:SS.mmm] <prefix> <body>`. Split off the
+    // bracketed timestamp and route the rest.
+    let (timestamp, rest) = match raw.find("] ") {
+        Some(i) => (&raw[..=i], raw[i + 2..].to_string()),
+        None => ("", raw.to_string()),
+    };
+    let (style, body): (Style, String) = if let Some(rest) = rest.strip_prefix(">>") {
+        (Style::default().fg(Color::LightGreen), format!(">>{rest}"))
+    } else if let Some(rest) = rest.strip_prefix("<<") {
+        (Style::default().fg(Color::LightCyan), format!("<<{rest}"))
+    } else if let Some(rest) = rest.strip_prefix("!! stderr") {
+        (Style::default().fg(Color::LightRed), format!("!! stderr{rest}"))
+    } else if let Some(rest) = rest.strip_prefix("!! note") {
+        (Style::default().fg(Color::LightMagenta), format!("!! note{rest}"))
+    } else {
+        (Style::default().fg(Color::Gray), rest)
+    };
+    Line::from(vec![
+        Span::styled(timestamp.to_string(), Style::default().fg(Color::DarkGray)),
+        Span::styled(body, style),
+    ])
+}
+
 fn centered(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
     let v = Layout::vertical([
         Constraint::Percentage((100 - percent_y) / 2),
@@ -2632,6 +2696,7 @@ impl EditorTab {
                 self.dap_session = Some(session);
                 self.dap_events = Some(events);
                 self.dap_state = DapState::Initializing;
+                self.dap_panel_open = true;
                 self.refresh_dap_state_labels();
                 self.set_status(
                     format!("dap: launching {} ({})", resolved.name, resolved.adapter),
@@ -2751,6 +2816,41 @@ impl EditorTab {
                 Style::default().fg(Color::DarkGray),
             )])),
             layout[2],
+        );
+    }
+
+    fn render_dap_panel(&self, frame: &mut Frame, area: Rect) {
+        let Some(dap) = self.dap.as_ref() else { return };
+        let trace = dap.trace();
+        let cap = area.height.saturating_sub(2) as usize;
+        let lines_raw = trace.recent_lines(cap.max(1) * 2);
+        let lines: Vec<Line> = lines_raw
+            .iter()
+            .rev()
+            .take(cap.max(1))
+            .rev()
+            .map(|raw| dap_panel_line(raw))
+            .collect();
+        let title = match &self.dap_state {
+            DapState::Idle => "debug · idle (<leader> o to close)".to_string(),
+            DapState::Initializing => "debug · initializing".to_string(),
+            DapState::Running => "debug · running".to_string(),
+            DapState::Stopped { reason, line, .. } => format!(
+                "debug · stopped ({:?}{})",
+                reason,
+                line.map(|l| format!(" :{l}")).unwrap_or_default()
+            ),
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(Color::DarkGray));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let body = ratatui::text::Text::from(lines);
+        frame.render_widget(
+            Paragraph::new(body).wrap(Wrap { trim: false }),
+            inner,
         );
     }
 

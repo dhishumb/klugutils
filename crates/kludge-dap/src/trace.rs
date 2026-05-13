@@ -16,6 +16,7 @@
 //! !! note     internal note (session start, kill, etc.)
 //! ```
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -23,9 +24,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::protocol::Message;
 
+/// Last N lines of the trace kept in-memory for the editor's
+/// debugger-output panel. Older lines roll off the front.
+const IN_MEMORY_RING_CAPACITY: usize = 500;
+
 #[derive(Clone)]
 pub struct DapTrace {
     inner: Arc<Mutex<Option<std::fs::File>>>,
+    /// In-memory tail. Same lines we write to the file, capped at
+    /// `IN_MEMORY_RING_CAPACITY` entries. Read by the editor on
+    /// every render tick via [`DapTrace::recent_lines`].
+    memory: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl DapTrace {
@@ -47,12 +56,14 @@ impl DapTrace {
         };
         Self {
             inner: Arc::new(Mutex::new(file)),
+            memory: Arc::new(Mutex::new(VecDeque::with_capacity(IN_MEMORY_RING_CAPACITY))),
         }
     }
 
     pub fn disabled() -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
+            memory: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -60,18 +71,47 @@ impl DapTrace {
         self.inner.lock().map(|g| g.is_some()).unwrap_or(false)
     }
 
+    /// Snapshot of the in-memory ring — most recent lines last.
+    /// Returns up to `cap` lines. Cheap (clones strings); the
+    /// editor calls this every render tick.
+    pub fn recent_lines(&self, cap: usize) -> Vec<String> {
+        let Ok(g) = self.memory.lock() else { return Vec::new() };
+        let len = g.len();
+        let start = len.saturating_sub(cap);
+        g.range(start..).cloned().collect()
+    }
+
     fn log_raw(&self, prefix: &str, body: &str) {
-        let Ok(mut guard) = self.inner.lock() else { return };
-        let Some(f) = guard.as_mut() else { return };
+        let stamp = iso_now();
         // Iterate per-line so multi-line bodies (formatted JSON,
         // multi-line stderr) stay readable and grep-able.
+        let mut staged: Vec<String> = Vec::new();
         for line in body.lines() {
-            let _ = writeln!(f, "[{}] {prefix} {line}", iso_now());
+            staged.push(format!("[{stamp}] {prefix} {line}"));
         }
-        if !body.ends_with('\n') && body.is_empty() {
-            let _ = writeln!(f, "[{}] {prefix}", iso_now());
+        if body.is_empty() {
+            staged.push(format!("[{stamp}] {prefix}"));
         }
-        let _ = f.flush();
+        // File side (best-effort, no error path).
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(f) = guard.as_mut() {
+                for line in &staged {
+                    let _ = writeln!(f, "{line}");
+                }
+                let _ = f.flush();
+            }
+        }
+        // In-memory ring — always tracked, even when the file path
+        // is None. Lets the editor surface trace lines without
+        // needing the on-disk file.
+        if let Ok(mut g) = self.memory.lock() {
+            for line in staged {
+                if g.len() >= IN_MEMORY_RING_CAPACITY {
+                    g.pop_front();
+                }
+                g.push_back(line);
+            }
+        }
     }
 
     pub fn log_note(&self, msg: &str) {
@@ -83,17 +123,11 @@ impl DapTrace {
     }
 
     pub fn log_outbound(&self, msg: &Message) {
-        if !self.is_enabled() {
-            return;
-        }
         let body = serde_json::to_string(msg).unwrap_or_else(|e| format!("<encode error: {e}>"));
         self.log_raw(">>        ", &body);
     }
 
     pub fn log_inbound(&self, msg: &Message) {
-        if !self.is_enabled() {
-            return;
-        }
         let body = serde_json::to_string(msg).unwrap_or_else(|e| format!("<encode error: {e}>"));
         self.log_raw("<<        ", &body);
     }

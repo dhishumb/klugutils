@@ -231,6 +231,12 @@ impl DapManager {
         &self.config
     }
 
+    /// Cheap clone of the trace writer so the editor can grab
+    /// recent lines for the debug-output panel.
+    pub fn trace(&self) -> crate::trace::DapTrace {
+        self.trace.clone()
+    }
+
     pub fn current(&self) -> Option<DapSession> {
         self.session.lock().ok()?.clone()
     }
