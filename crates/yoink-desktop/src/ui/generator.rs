@@ -1,11 +1,11 @@
-use yoink_core::generator::{self, Format, Spec};
 use ratatui::{
+    Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
-    Frame,
 };
+use yoink_core::generator::{self, Format, Spec};
 
 #[derive(Debug, Clone)]
 pub struct GeneratorState {
@@ -18,7 +18,11 @@ impl GeneratorState {
     pub fn new() -> Self {
         let spec = Spec::default();
         let current = generator::generate(spec);
-        Self { spec, current, status: None }
+        Self {
+            spec,
+            current,
+            status: None,
+        }
     }
 
     pub fn regenerate(&mut self) {
@@ -87,20 +91,30 @@ pub fn render(f: &mut Frame, area: Rect, state: &GeneratorState) {
 
     let header = Paragraph::new("secret generator")
         .alignment(Alignment::Center)
-        .style(Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD));
+        .style(
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        );
     f.render_widget(header, chunks[0]);
 
     let pw = Paragraph::new(state.current.as_str())
         .alignment(Alignment::Center)
         .block(Block::default().borders(Borders::ALL).title(" generated "))
-        .style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD));
+        .style(
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        );
     f.render_widget(pw, chunks[1]);
 
     let format_line = Paragraph::new(Line::from(vec![
         Span::styled("format: ", Style::default().fg(Color::DarkGray)),
         Span::styled(
             state.spec.format.label(),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled("   (Tab to cycle)", Style::default().fg(Color::DarkGray)),
     ]))
@@ -136,10 +150,9 @@ pub fn render(f: &mut Frame, area: Rect, state: &GeneratorState) {
         .style(Style::default().fg(Color::DarkGray));
     f.render_widget(entropy, chunks[5]);
 
-    let help = state
-        .status
-        .clone()
-        .unwrap_or_else(|| "Tab format  +/- length  Space regenerate  y copy  Esc back".to_string());
+    let help = state.status.clone().unwrap_or_else(|| {
+        "Tab format  +/- length  Space regenerate  y copy  Esc back".to_string()
+    });
     let footer = Paragraph::new(help).style(Style::default().fg(Color::DarkGray));
     f.render_widget(footer, chunks[6]);
 }

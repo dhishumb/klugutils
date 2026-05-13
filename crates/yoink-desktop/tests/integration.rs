@@ -1,10 +1,11 @@
 use std::fs;
 use tempfile::TempDir;
 use yoink_core::{
+    Error,
     generator::{self, Format, Spec},
     model::{CardFields, Category, Entry, Settings, Vault},
     storage::VaultReader,
-    vault, Error,
+    vault,
 };
 use yoink_desktop::storage::FilesystemStorage;
 
@@ -64,12 +65,20 @@ fn full_lifecycle_init_add_load_rotate() {
     assert_eq!(gh.url.as_deref(), Some("https://github.example"));
     assert_eq!(gh.tags, vec!["work"]);
 
-    let card = loaded.entries.iter().find(|e| e.category == Category::CreditCard).unwrap();
+    let card = loaded
+        .entries
+        .iter()
+        .find(|e| e.category == Category::CreditCard)
+        .unwrap();
     let cf = card.card.as_ref().unwrap();
     assert_eq!(cf.holder.as_deref(), Some("Vikram Gupta"));
     assert_eq!(cf.cvv.as_deref(), Some("1234"));
 
-    let note = loaded.entries.iter().find(|e| e.category == Category::SecureNote).unwrap();
+    let note = loaded
+        .entries
+        .iter()
+        .find(|e| e.category == Category::SecureNote)
+        .unwrap();
     assert_eq!(note.notes.as_deref(), Some("home: hunter2"));
 
     assert_eq!(loaded.settings.idle_lock_secs, 300);
@@ -99,14 +108,21 @@ fn master_password_rotation() {
 
     vault::init(&s, b"old-master-pw").unwrap();
     let mut v = vault::load(&s, b"old-master-pw").unwrap();
-    v.add(fixture_login("github", "vikram", "secret-data-that-must-survive"));
+    v.add(fixture_login(
+        "github",
+        "vikram",
+        "secret-data-that-must-survive",
+    ));
     vault::save(&s, &v, b"old-master-pw").unwrap();
 
     let v = vault::load(&s, b"old-master-pw").unwrap();
     vault::save(&s, &v, b"shiny-new-pw").unwrap();
 
     let err = vault::load(&s, b"old-master-pw").unwrap_err();
-    assert!(matches!(err, Error::BadPassword), "old password should fail, got {err:?}");
+    assert!(
+        matches!(err, Error::BadPassword),
+        "old password should fail, got {err:?}"
+    );
 
     let after = vault::load(&s, b"shiny-new-pw").unwrap();
     let gh = after.entries.iter().find(|e| e.title == "github").unwrap();
@@ -122,16 +138,33 @@ fn generator_formats_produce_expected_shape() {
     });
     assert_eq!(pw.len(), 24);
 
-    let hex = generator::generate(Spec { format: Format::Hex, length: 64, ..Spec::default() });
+    let hex = generator::generate(Spec {
+        format: Format::Hex,
+        length: 64,
+        ..Spec::default()
+    });
     assert_eq!(hex.len(), 64);
-    assert!(hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
+    assert!(
+        hex.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase())
+    );
 
-    let b64 = generator::generate(Spec { format: Format::Base64Url, length: 43, ..Spec::default() });
+    let b64 = generator::generate(Spec {
+        format: Format::Base64Url,
+        length: 43,
+        ..Spec::default()
+    });
     assert_eq!(b64.len(), 43);
-    assert!(b64.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    assert!(
+        b64.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    );
 
-    let alnum =
-        generator::generate(Spec { format: Format::Alphanumeric, length: 32, ..Spec::default() });
+    let alnum = generator::generate(Spec {
+        format: Format::Alphanumeric,
+        length: 32,
+        ..Spec::default()
+    });
     assert_eq!(alnum.len(), 32);
     assert!(alnum.chars().all(|c| c.is_ascii_alphanumeric()));
 }

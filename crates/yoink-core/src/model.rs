@@ -70,8 +70,14 @@ impl Entry {
     pub fn matches(&self, query: &str) -> bool {
         let q = query.to_lowercase();
         self.title.to_lowercase().contains(&q)
-            || self.username.as_deref().is_some_and(|u| u.to_lowercase().contains(&q))
-            || self.url.as_deref().is_some_and(|u| u.to_lowercase().contains(&q))
+            || self
+                .username
+                .as_deref()
+                .is_some_and(|u| u.to_lowercase().contains(&q))
+            || self
+                .url
+                .as_deref()
+                .is_some_and(|u| u.to_lowercase().contains(&q))
             || self.tags.iter().any(|t| t.to_lowercase().contains(&q))
     }
 }
@@ -115,7 +121,10 @@ impl Settings {
     /// Returns true if `name` matches a built-in category label, case-insensitive.
     pub fn is_builtin_name(name: &str) -> bool {
         let n = name.trim().to_lowercase();
-        matches!(n.as_str(), "login" | "credit card" | "creditcard" | "note" | "securenote")
+        matches!(
+            n.as_str(),
+            "login" | "credit card" | "creditcard" | "note" | "securenote"
+        )
     }
 }
 

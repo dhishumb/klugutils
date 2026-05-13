@@ -1,8 +1,7 @@
 use crate::{
-    crypto,
+    Error, Result, crypto,
     model::{Entry, Settings, Vault},
     storage::{VaultReader, VaultWriter},
-    Error, Result,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +27,10 @@ struct LegacyVaultV2 {
 
 impl From<LegacyVaultV1> for Vault {
     fn from(v: LegacyVaultV1) -> Self {
-        Vault { entries: v.entries, settings: Settings::default() }
+        Vault {
+            entries: v.entries,
+            settings: Settings::default(),
+        }
     }
 }
 
@@ -70,7 +72,9 @@ fn try_decode(bytes: &[u8]) -> Result<Vault> {
     }
     // Surface the MessagePack error so the message is meaningful for
     // current-format corruption.
-    rmp_serde::from_slice::<Vault>(bytes).map(|_| unreachable!()).map_err(Error::from)
+    rmp_serde::from_slice::<Vault>(bytes)
+        .map(|_| unreachable!())
+        .map_err(Error::from)
 }
 
 /// Load and decrypt the vault from the given reader. Transparently
@@ -164,7 +168,10 @@ mod tests {
     fn loads_legacy_v2_vault_pre_custom_categories() {
         let legacy = LegacyVaultV2 {
             entries: vec![],
-            settings: LegacySettingsV1 { idle_lock_secs: 120, clipboard_clear_secs: 5 },
+            settings: LegacySettingsV1 {
+                idle_lock_secs: 120,
+                clipboard_clear_secs: 5,
+            },
         };
         let plaintext = bincode::serialize(&legacy).unwrap();
         let blob = crypto::encrypt(b"pw", &plaintext).unwrap();

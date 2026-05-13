@@ -1,17 +1,20 @@
-use yoink_core::model::{Category, Entry, Vault};
 use ratatui::{
+    Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
-    Frame,
 };
 use uuid::Uuid;
+use yoink_core::model::{Category, Entry, Vault};
 
 #[derive(Debug, Clone)]
 pub enum ListOverlay {
     /// Choose a category before opening the new-entry form.
-    Picker { selected: usize, options: Vec<Category> },
+    Picker {
+        selected: usize,
+        options: Vec<Category>,
+    },
     /// Confirm deleting an entry.
     Delete { id: Uuid, title: String },
     /// Read-only popup showing the entry's fields.
@@ -81,7 +84,10 @@ impl ListScreenState {
     }
 
     pub fn open_picker(&mut self, options: Vec<Category>) {
-        self.overlay = Some(ListOverlay::Picker { selected: 0, options });
+        self.overlay = Some(ListOverlay::Picker {
+            selected: 0,
+            options,
+        });
     }
 
     pub fn open_delete(&mut self, id: Uuid, title: String) {
@@ -148,7 +154,11 @@ fn build_rows<'a>(entries: &[&'a Entry]) -> (Vec<Row<'a>>, Vec<usize>) {
 pub fn render(f: &mut Frame, area: Rect, vault: &Vault, state: &mut ListScreenState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
         .split(area);
 
     let (search_title, search_border) = match state.mode {
@@ -174,16 +184,12 @@ pub fn render(f: &mut Frame, area: Rect, vault: &Vault, state: &mut ListScreenSt
             Row::Header(label, count) => ListItem::new(Line::from(vec![
                 Span::styled(
                     format!("── {label} "),
-                    Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!("({count}) "),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(
-                    "─".repeat(40),
-                    Style::default().fg(Color::DarkGray),
-                ),
+                Span::styled(format!("({count}) "), Style::default().fg(Color::DarkGray)),
+                Span::styled("─".repeat(40), Style::default().fg(Color::DarkGray)),
             ])),
             Row::Entry(e) => {
                 let user = e.username.as_deref().unwrap_or("");
@@ -203,7 +209,9 @@ pub fn render(f: &mut Frame, area: Rect, vault: &Vault, state: &mut ListScreenSt
                 .title(format!(" entries ({visible_count}) ")),
         )
         .highlight_style(
-            Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD),
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("› ");
 
@@ -237,7 +245,10 @@ fn render_overlay(f: &mut Frame, area: Rect, overlay: &ListOverlay, vault: &Vaul
                 .enumerate()
                 .map(|(i, c)| {
                     let style = if i == *selected {
-                        Style::default().fg(Color::Black).bg(Color::Magenta).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(Color::White)
                     };

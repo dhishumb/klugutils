@@ -9,8 +9,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use yoink_core::{
-    storage::{VaultReader, VaultWriter},
     Error, Result,
+    storage::{VaultReader, VaultWriter},
 };
 
 #[derive(Debug, Clone)]
@@ -39,14 +39,22 @@ impl FilesystemStorage {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
         let backup = with_suffix(&vault, ".bak");
-        Self { vault, backup, data_dir }
+        Self {
+            vault,
+            backup,
+            data_dir,
+        }
     }
 
     /// Convenience for tests / temp dirs.
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
         let vault = data_dir.join("vault.yoink");
         let backup = with_suffix(&vault, ".bak");
-        Self { vault, backup, data_dir }
+        Self {
+            vault,
+            backup,
+            data_dir,
+        }
     }
 
     pub fn ensure_data_dir(&self) -> Result<()> {
@@ -91,8 +99,7 @@ impl VaultWriter for FilesystemStorage {
 
 /// Default data directory: `~/.yoink/` (across platforms).
 pub fn default_data_dir() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| Error::Msg("$HOME not set".into()))?;
+    let home = std::env::var_os("HOME").ok_or_else(|| Error::Msg("$HOME not set".into()))?;
     Ok(PathBuf::from(home).join(".yoink"))
 }
 

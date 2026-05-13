@@ -1,13 +1,13 @@
-use yoink_core::model::{CardFields, Category, Entry};
 use chrono::Utc;
 use ratatui::{
+    Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
-    Frame,
 };
 use uuid::Uuid;
+use yoink_core::model::{CardFields, Category, Entry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -146,23 +146,88 @@ fn fields_for_category(category: &Category) -> Vec<FormField> {
     }];
     match category {
         Category::CreditCard => {
-            f.push(FormField { label: "cardholder", value: String::new(), secret: false, reveal: false });
-            f.push(FormField { label: "number", value: String::new(), secret: true, reveal: false });
-            f.push(FormField { label: "expiry", value: String::new(), secret: false, reveal: false });
-            f.push(FormField { label: "cvv", value: String::new(), secret: true, reveal: false });
-            f.push(FormField { label: "notes", value: String::new(), secret: false, reveal: false });
-            f.push(FormField { label: "tags (csv)", value: String::new(), secret: false, reveal: false });
+            f.push(FormField {
+                label: "cardholder",
+                value: String::new(),
+                secret: false,
+                reveal: false,
+            });
+            f.push(FormField {
+                label: "number",
+                value: String::new(),
+                secret: true,
+                reveal: false,
+            });
+            f.push(FormField {
+                label: "expiry",
+                value: String::new(),
+                secret: false,
+                reveal: false,
+            });
+            f.push(FormField {
+                label: "cvv",
+                value: String::new(),
+                secret: true,
+                reveal: false,
+            });
+            f.push(FormField {
+                label: "notes",
+                value: String::new(),
+                secret: false,
+                reveal: false,
+            });
+            f.push(FormField {
+                label: "tags (csv)",
+                value: String::new(),
+                secret: false,
+                reveal: false,
+            });
         }
         Category::SecureNote => {
-            f.push(FormField { label: "notes", value: String::new(), secret: false, reveal: false });
-            f.push(FormField { label: "tags (csv)", value: String::new(), secret: false, reveal: false });
+            f.push(FormField {
+                label: "notes",
+                value: String::new(),
+                secret: false,
+                reveal: false,
+            });
+            f.push(FormField {
+                label: "tags (csv)",
+                value: String::new(),
+                secret: false,
+                reveal: false,
+            });
         }
         _ => {
-            f.push(FormField { label: "username", value: String::new(), secret: false, reveal: false });
-            f.push(FormField { label: "password", value: String::new(), secret: true, reveal: false });
-            f.push(FormField { label: "url", value: String::new(), secret: false, reveal: false });
-            f.push(FormField { label: "notes", value: String::new(), secret: false, reveal: false });
-            f.push(FormField { label: "tags (csv)", value: String::new(), secret: false, reveal: false });
+            f.push(FormField {
+                label: "username",
+                value: String::new(),
+                secret: false,
+                reveal: false,
+            });
+            f.push(FormField {
+                label: "password",
+                value: String::new(),
+                secret: true,
+                reveal: false,
+            });
+            f.push(FormField {
+                label: "url",
+                value: String::new(),
+                secret: false,
+                reveal: false,
+            });
+            f.push(FormField {
+                label: "notes",
+                value: String::new(),
+                secret: false,
+                reveal: false,
+            });
+            f.push(FormField {
+                label: "tags (csv)",
+                value: String::new(),
+                secret: false,
+                reveal: false,
+            });
         }
     }
     f
@@ -178,17 +243,39 @@ fn write_into_fields(fields: &mut [FormField], entry: &Entry) {
             "url" => opt(&entry.url),
             "notes" => opt(&entry.notes),
             "tags (csv)" => entry.tags.join(", "),
-            "cardholder" => entry.card.as_ref().and_then(|c| c.holder.clone()).unwrap_or_default(),
-            "number" => entry.card.as_ref().and_then(|c| c.number.clone()).unwrap_or_default(),
-            "expiry" => entry.card.as_ref().and_then(|c| c.expiry.clone()).unwrap_or_default(),
-            "cvv" => entry.card.as_ref().and_then(|c| c.cvv.clone()).unwrap_or_default(),
+            "cardholder" => entry
+                .card
+                .as_ref()
+                .and_then(|c| c.holder.clone())
+                .unwrap_or_default(),
+            "number" => entry
+                .card
+                .as_ref()
+                .and_then(|c| c.number.clone())
+                .unwrap_or_default(),
+            "expiry" => entry
+                .card
+                .as_ref()
+                .and_then(|c| c.expiry.clone())
+                .unwrap_or_default(),
+            "cvv" => entry
+                .card
+                .as_ref()
+                .and_then(|c| c.cvv.clone())
+                .unwrap_or_default(),
             _ => String::new(),
         };
     }
 }
 
 fn apply_fields(entry: &mut Entry, fields: &[FormField]) {
-    let to_opt = |s: &str| if s.is_empty() { None } else { Some(s.to_string()) };
+    let to_opt = |s: &str| {
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    };
     let mut card = CardFields::default();
     let mut has_card = false;
     for f in fields {
@@ -233,7 +320,11 @@ fn apply_fields(entry: &mut Entry, fields: &[FormField]) {
 pub fn render(f: &mut Frame, area: Rect, state: &DetailState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
         .split(area);
 
     let (mode_label, mode_color) = match (state.mode, state.edit_mode) {
@@ -244,7 +335,10 @@ pub fn render(f: &mut Frame, area: Rect, state: &DetailState) {
     let header = Paragraph::new(Line::from(vec![
         Span::styled(
             format!(" {} ", state.category.label()),
-            Style::default().bg(Color::Magenta).fg(Color::Black).add_modifier(Modifier::BOLD),
+            Style::default()
+                .bg(Color::Magenta)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
         Span::styled(
@@ -253,14 +347,20 @@ pub fn render(f: &mut Frame, area: Rect, state: &DetailState) {
         ),
         Span::raw("  "),
         Span::styled(
-            state.original_id.map(|id| id.to_string()).unwrap_or_else(|| "(new)".into()),
+            state
+                .original_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "(new)".into()),
             Style::default().fg(Color::DarkGray),
         ),
     ]));
     f.render_widget(header, chunks[0]);
 
     let constraints: Vec<Constraint> = state.fields.iter().map(|_| Constraint::Length(3)).collect();
-    let field_chunks = Layout::default().direction(Direction::Vertical).constraints(constraints).split(chunks[1]);
+    let field_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(chunks[1]);
 
     for (i, fld) in state.fields.iter().enumerate() {
         let focused = i == state.cursor;
@@ -270,7 +370,11 @@ pub fn render(f: &mut Frame, area: Rect, state: &DetailState) {
             fld.value.clone()
         };
         let title = if fld.secret {
-            format!(" {} {} ", fld.label, if fld.reveal { "(visible)" } else { "(hidden)" })
+            format!(
+                " {} {} ",
+                fld.label,
+                if fld.reveal { "(visible)" } else { "(hidden)" }
+            )
         } else {
             format!(" {} ", fld.label)
         };
@@ -279,8 +383,12 @@ pub fn render(f: &mut Frame, area: Rect, state: &DetailState) {
         } else {
             Style::default().fg(Color::DarkGray)
         };
-        let para = Paragraph::new(display)
-            .block(Block::default().borders(Borders::ALL).title(title).border_style(border_style));
+        let para = Paragraph::new(display).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(title)
+                .border_style(border_style),
+        );
         if i < field_chunks.len() {
             f.render_widget(para, field_chunks[i]);
         }
@@ -288,18 +396,12 @@ pub fn render(f: &mut Frame, area: Rect, state: &DetailState) {
 
     let help = match (state.mode, state.edit_mode) {
         (Mode::View, _) => "e edit  y copy password  Esc back",
-        (Mode::Edit, EditMode::Insert) => {
-            "type to edit  Tab/↓ next field  ↑ prev  Esc → NORMAL"
-        }
+        (Mode::Edit, EditMode::Insert) => "type to edit  Tab/↓ next field  ↑ prev  Esc → NORMAL",
         (Mode::Edit, EditMode::Normal) => {
             "i insert  j/k nav  r reveal  g generate  s save  q discard"
         }
     };
-    let help_line = state
-        .status
-        .as_deref()
-        .unwrap_or(help)
-        .to_string();
+    let help_line = state.status.as_deref().unwrap_or(help).to_string();
     let footer = Paragraph::new(help_line).style(Style::default().fg(Color::DarkGray));
     f.render_widget(footer, chunks[2]);
 }

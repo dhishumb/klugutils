@@ -310,6 +310,38 @@ cargo run -p yoink-mobile --release
 Default feature `desktop` enables `dioxus/desktop` + `rfd`. Opens a
 WebView window via wry. Use this for UI iteration.
 
+### CI + automated releases
+
+`.github/workflows/` has two jobs:
+
+- **`ci.yml`** — runs on every PR + push to `main`. `cargo test` on
+  macOS and Linux (Linux skips `yoink-mobile` since WebKitGTK isn't
+  installed on the runner), `cargo clippy`, `cargo fmt --check`. No
+  artifacts produced.
+
+- **`release.yml`** — runs on every push to `main` (and via
+  `workflow_dispatch`). Cross-compiles `yoink-desktop` for
+  `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+  `x86_64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc`. Packages
+  each as `yoink-<sha>-<target>.tar.gz` (or `.zip` on Windows) with
+  the README/USERGUIDE/LICENSE bundled, computes SHA-256 checksums,
+  and publishes a GitHub Release tagged `main-<short-sha>`. Recent
+  commits are auto-included as a changelog.
+
+The release workflow needs `contents: write` on `GITHUB_TOKEN` — set
+on the job, no manual secret config needed.
+
+#### Distribution while the repo is private
+
+GitHub Release assets on a private repo still require the downloader
+to have repo access. To share with non-collaborators:
+
+- **Easiest**: invite them as a collaborator (read access is enough).
+- **Anonymous distribution** without making the source public: add a
+  second workflow that uploads the same artifacts to a public
+  location — a separate public repo's Releases, an R2/S3 bucket, etc.
+  The build job stays the same; only the upload step changes.
+
 ### Mobile target (yoink-mobile on Android)
 
 Tooling:

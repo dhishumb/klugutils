@@ -1,9 +1,9 @@
 use ratatui::{
+    Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
-    Frame,
 };
 
 pub struct UnlockState {
@@ -14,7 +14,11 @@ pub struct UnlockState {
 
 impl UnlockState {
     pub fn new() -> Self {
-        Self { password: String::new(), error: None, attempts: 0 }
+        Self {
+            password: String::new(),
+            error: None,
+            attempts: 0,
+        }
     }
 }
 
@@ -63,7 +67,11 @@ pub fn render(f: &mut Frame, area: Rect, state: &UnlockState) {
 
     let mask: String = "•".repeat(state.password.chars().count());
     let input = Paragraph::new(mask)
-        .block(Block::default().borders(Borders::ALL).title(" master password "))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" master password "),
+        )
         .style(Style::default().fg(Color::White));
     f.render_widget(input, chunks[1]);
 
