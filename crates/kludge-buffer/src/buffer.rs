@@ -66,6 +66,20 @@ pub struct Buffer {
     /// (Lance, network, …). Used by the Notes tab so editing
     /// markdown notes doesn't leak `.md` files to disk.
     pub host_persistence: bool,
+    /// 1-based line numbers in this file that have a DAP breakpoint
+    /// set. Rendered as a dim red full-line highlight so the user
+    /// can see them at a glance. Set by `EditorTab` whenever the
+    /// per-file breakpoint set changes.
+    pub dap_breakpoints: std::collections::BTreeSet<u32>,
+    /// 1-based line in this file the debugger is currently stopped
+    /// at. Rendered as a yellow full-line highlight. `None` when
+    /// nothing's paused, the program is paused in a different file,
+    /// or the buffer isn't part of an active session.
+    pub dap_exec_line: Option<u32>,
+    /// Optional debug-state badge appended to the modeline. Set by
+    /// `EditorTab` per render tick from `DapState`. Example:
+    /// `"▶ RUNNING"` / `"⏸ STOPPED 42"` / `None`.
+    pub dap_state_label: Option<String>,
 }
 
 /// Selection state for the completion popup.
@@ -160,6 +174,9 @@ impl Buffer {
             code_actions: None,
             pending_jump: None,
             host_persistence: false,
+            dap_breakpoints: std::collections::BTreeSet::new(),
+            dap_exec_line: None,
+            dap_state_label: None,
         })
     }
 
@@ -196,6 +213,9 @@ impl Buffer {
             code_actions: None,
             pending_jump: None,
             host_persistence: false,
+            dap_breakpoints: std::collections::BTreeSet::new(),
+            dap_exec_line: None,
+            dap_state_label: None,
         })
     }
 
@@ -224,6 +244,44 @@ impl Buffer {
         String::from(self.editor.lines.clone())
     }
 
+    /// Update the set of DAP breakpoint lines for this buffer (1-
+    /// based) and re-paint the highlight overlay. Called by
+    /// `EditorTab` whenever the per-file breakpoint set changes
+    /// (toggle, session-init flush, etc.).
+    pub fn set_dap_breakpoints(&mut self, lines: impl IntoIterator<Item = u32>) {
+        self.dap_breakpoints = lines.into_iter().collect();
+        self.refresh_dap_highlights();
+    }
+
+    /// Set / clear the current execution-line highlight (1-based).
+    /// Pass `None` on `Continued` / `Terminated` / `Exited`.
+    pub fn set_dap_exec_line(&mut self, line: Option<u32>) {
+        self.dap_exec_line = line;
+        self.refresh_dap_highlights();
+    }
+
+    pub fn set_dap_state_label(&mut self, label: Option<String>) {
+        self.dap_state_label = label;
+    }
+
+    fn refresh_dap_highlights(&mut self) {
+        // Re-derive the full highlight set from current diagnostics +
+        // current DAP markers. `editor.highlights` is the shared
+        // sink for both layers, so we have to rebuild as a unit on
+        // every change.
+        let diags: Vec<Diagnostic> = self
+            .lsp
+            .as_ref()
+            .map(|d| d.diagnostics().to_vec())
+            .unwrap_or_default();
+        rebuild_highlights(
+            &mut self.editor,
+            &diags,
+            &self.dap_breakpoints,
+            self.dap_exec_line,
+        );
+    }
+
     /// Build an empty unnamed scratch buffer. `:w` on a scratch refuses
     /// (the label-style path isn't a sensible filename); use `:w <path>`
     /// to give it a name and save.
@@ -248,6 +306,9 @@ impl Buffer {
             code_actions: None,
             pending_jump: None,
             host_persistence: false,
+            dap_breakpoints: std::collections::BTreeSet::new(),
+            dap_exec_line: None,
+            dap_state_label: None,
         }
     }
 
@@ -531,7 +592,12 @@ impl Buffer {
     pub fn refresh_lsp(&mut self) {
         if let Some(doc) = self.lsp.as_mut() {
             if doc.poll_diagnostics() {
-                apply_diagnostic_highlights(&mut self.editor, doc.diagnostics());
+                rebuild_highlights(
+                    &mut self.editor,
+                    doc.diagnostics(),
+                    &self.dap_breakpoints,
+                    self.dap_exec_line,
+                );
             }
             if let Some(items) = doc.poll_completion() {
                 if items.is_empty() {
@@ -1022,6 +1088,34 @@ impl Buffer {
             }
         }
 
+        // DAP state badge. EditorTab sets `dap_state_label` per
+        // render tick from its `DapState`. Always renders to the
+        // right of LSP counts so the eye can scan left→right
+        // through editor / vcs / diagnostics / debugger.
+        if let Some(label) = &self.dap_state_label {
+            spans.push(Span::raw("  "));
+            let color = if label.starts_with("⏸")
+                || label.contains("STOPPED")
+            {
+                Color::LightYellow
+            } else if label.contains("RUNNING") || label.starts_with("▶") {
+                Color::LightGreen
+            } else {
+                Color::LightMagenta
+            };
+            spans.push(Span::styled(
+                label.clone(),
+                Style::default().fg(color).bold(),
+            ));
+        }
+        if !self.dap_breakpoints.is_empty() {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                format!("● {}", self.dap_breakpoints.len()),
+                Style::default().fg(Color::LightRed),
+            ));
+        }
+
         // Right-of-modeline status: in-progress command or last-message.
         if let Some(cmd) = &self.command {
             spans.push(Span::raw("  "));
@@ -1119,8 +1213,16 @@ fn diag_at_cursor(lines: &Lines, diags: &[Diagnostic], cursor: Index2) -> Option
         .map(|d| d.message.lines().next().unwrap_or("").to_string())
 }
 
-fn apply_diagnostic_highlights(editor: &mut EditorState, diags: &[Diagnostic]) {
+fn rebuild_highlights(
+    editor: &mut EditorState,
+    diags: &[Diagnostic],
+    dap_breakpoints: &std::collections::BTreeSet<u32>,
+    dap_exec_line: Option<u32>,
+) {
     editor.highlights.clear();
+    // DAP markers go first so LSP underlines render on top.
+    push_dap_markers(editor, dap_breakpoints, dap_exec_line);
+    // LSP diagnostic underlines.
     for d in diags {
         let style = match d.severity {
             Some(DiagnosticSeverity::ERROR) => Style::default()
@@ -1139,6 +1241,42 @@ fn apply_diagnostic_highlights(editor: &mut EditorState, diags: &[Diagnostic]) {
         let end = Index2::new(char_range.end.line as usize, end_col);
         editor.highlights.push(Highlight::new(start, end, style));
     }
+}
+
+fn push_dap_markers(
+    editor: &mut EditorState,
+    dap_breakpoints: &std::collections::BTreeSet<u32>,
+    dap_exec_line: Option<u32>,
+) {
+    let bp_style = Style::default()
+        .bg(Color::Rgb(60, 18, 20))
+        .fg(Color::LightRed);
+    let exec_style = Style::default()
+        .bg(Color::Rgb(64, 52, 12))
+        .fg(Color::LightYellow)
+        .add_modifier(Modifier::BOLD);
+    let row_count = editor.lines.len();
+    for &line_1based in dap_breakpoints {
+        let row = (line_1based.saturating_sub(1)) as usize;
+        if row >= row_count {
+            continue;
+        }
+        push_full_line_highlight(editor, row, bp_style);
+    }
+    if let Some(exec) = dap_exec_line {
+        let row = (exec.saturating_sub(1)) as usize;
+        if row < row_count {
+            push_full_line_highlight(editor, row, exec_style);
+        }
+    }
+}
+
+fn push_full_line_highlight(editor: &mut EditorState, row: usize, style: Style) {
+    let cols = editor.lines.len_col(row).unwrap_or(0);
+    let end_col = cols.saturating_sub(1);
+    let start = Index2::new(row, 0);
+    let end = Index2::new(row, end_col.max(0));
+    editor.highlights.push(Highlight::new(start, end, style));
 }
 
 /// LSP positions use UTF-16 code units by default. edtui stores chars

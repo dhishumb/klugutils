@@ -172,7 +172,7 @@ impl EditorTab {
         dap: Option<Arc<DapManager>>,
     ) -> Self {
         let breakpoints = load_breakpoints(&*kv);
-        Self {
+        let mut tab = Self {
             buffers: Vec::new(),
             layout: None,
             next_leaf_id: 1,
@@ -197,7 +197,9 @@ impl EditorTab {
             dap_state: DapState::Idle,
             dap_picker: None,
             breakpoints,
-        }
+        };
+        tab.refresh_breakpoint_markers();
+        tab
     }
 
     fn alloc_leaf_id(&mut self) -> u32 {
@@ -298,6 +300,9 @@ impl EditorTab {
                 self.layout = Some(tree);
             }
         }
+        // Newly-opened buffer inherits its breakpoint markers from
+        // the persisted set.
+        self.refresh_breakpoint_markers();
     }
 
     /// Drain LSP go-to-definition jumps from any open buffer (not just
@@ -2627,6 +2632,7 @@ impl EditorTab {
                 self.dap_session = Some(session);
                 self.dap_events = Some(events);
                 self.dap_state = DapState::Initializing;
+                self.refresh_dap_state_labels();
                 self.set_status(
                     format!("dap: launching {} ({})", resolved.name, resolved.adapter),
                     StatusKind::Info,
@@ -2795,15 +2801,59 @@ impl EditorTab {
     }
 
     fn push_breakpoints_for(&mut self, path: &Path) {
-        let Some(s) = self.dap_session.clone() else { return };
-        let lines = self
+        let lines: Vec<u32> = self
             .breakpoints
             .get(path)
-            .map(|b| b.iter().copied().collect::<Vec<_>>())
+            .map(|b| b.iter().copied().collect())
             .unwrap_or_default();
-        // We don't need the resolved list here; the actor forwards a
-        // BreakpointsUpdated event when the adapter replies.
-        let _ = s.set_breakpoints(path.to_path_buf(), lines);
+        // Mirror the per-file breakpoint set into any open buffer
+        // pointing at the same path so the visual marker (full-line
+        // red tint) updates in lockstep with toggling.
+        for buf in self.buffers.iter_mut() {
+            if buf.path == *path {
+                buf.set_dap_breakpoints(lines.iter().copied());
+            }
+        }
+        if let Some(s) = self.dap_session.clone() {
+            // The actor forwards a BreakpointsUpdated event when the
+            // adapter replies; the receiver here is just to avoid
+            // dropping it before the response lands.
+            let _ = s.set_breakpoints(path.to_path_buf(), lines);
+        }
+    }
+
+    /// Push every persisted breakpoint to every buffer so the
+    /// visual marker is in place even before a session starts.
+    /// Called from `new()` (after loading from KV) and after any
+    /// `open_path` so a freshly-opened file inherits its
+    /// breakpoints.
+    fn refresh_breakpoint_markers(&mut self) {
+        for buf in self.buffers.iter_mut() {
+            let lines: Vec<u32> = self
+                .breakpoints
+                .get(&buf.path)
+                .map(|b| b.iter().copied().collect())
+                .unwrap_or_default();
+            buf.set_dap_breakpoints(lines);
+        }
+    }
+
+    /// Update every open buffer's modeline state label to match
+    /// `self.dap_state`. Called from `drain_dap_events` after any
+    /// state transition.
+    fn refresh_dap_state_labels(&mut self) {
+        let label: Option<String> = match &self.dap_state {
+            DapState::Idle => None,
+            DapState::Initializing => Some("⟳ INIT".into()),
+            DapState::Running => Some("▶ RUNNING".into()),
+            DapState::Stopped { reason, line, .. } => {
+                let where_ = line.map(|l| format!(":{l}")).unwrap_or_default();
+                Some(format!("⏸ STOPPED ({reason:?}){where_}"))
+            }
+        };
+        for buf in self.buffers.iter_mut() {
+            buf.set_dap_state_label(label.clone());
+        }
     }
 
     /// Called every render tick. Drains DAP events the actor pushed
@@ -2837,8 +2887,12 @@ impl EditorTab {
         while let Ok(ev) = rx.try_recv() {
             events.push(ev);
         }
+        let had_events = !events.is_empty();
         for ev in events {
             self.apply_dap_event(ev);
+        }
+        if had_events {
+            self.refresh_dap_state_labels();
         }
     }
 
@@ -2891,12 +2945,18 @@ impl EditorTab {
             }
             DapEvent::Continued => {
                 self.dap_state = DapState::Running;
+                for buf in self.buffers.iter_mut() {
+                    buf.set_dap_exec_line(None);
+                }
             }
             DapEvent::Terminated => {
                 self.dap_session = None;
                 self.dap_events = None;
                 self.dap_stack_rx = None;
                 self.dap_state = DapState::Idle;
+                for buf in self.buffers.iter_mut() {
+                    buf.set_dap_exec_line(None);
+                }
                 self.set_status("dap: terminated".into(), StatusKind::Info);
             }
             DapEvent::Exited(code) => {
@@ -2904,6 +2964,9 @@ impl EditorTab {
                 self.dap_events = None;
                 self.dap_stack_rx = None;
                 self.dap_state = DapState::Idle;
+                for buf in self.buffers.iter_mut() {
+                    buf.set_dap_exec_line(None);
+                }
                 self.set_status(
                     format!("dap: program exited ({code})"),
                     StatusKind::Info,
@@ -2924,17 +2987,36 @@ impl EditorTab {
         }
     }
 
-    /// Seek the active pane's buffer to `file`:`line` if that buffer
-    /// has the right path open. If no open buffer matches, the
-    /// event is just status-surfaced and we leave the cursor alone
-    /// — v1 doesn't auto-open files mid-debug. (Polish item.)
+    /// Seek to `file:line` on a `Stopped` event. If a buffer matches
+    /// the file, focus it + move the cursor + paint the
+    /// execution-line marker. If no buffer matches, auto-open the
+    /// file as a new buffer (mirrors what most IDEs do when the
+    /// debugger stops in a file you don't have open).
     fn seek_to_stopped(&mut self, file: &Path, line: u32) {
+        // Clear the previous exec-line marker on every buffer first;
+        // we'll re-set it on the one we land in.
         for buf in self.buffers.iter_mut() {
+            buf.set_dap_exec_line(None);
+        }
+        // Try to find an existing buffer.
+        let mut matched_idx: Option<usize> = None;
+        for (i, buf) in self.buffers.iter_mut().enumerate() {
             if buf.path == *file {
+                matched_idx = Some(i);
+                break;
+            }
+        }
+        if matched_idx.is_none() && file.exists() {
+            // Auto-open the file so the user can see where they are.
+            self.open_or_focus(file.to_path_buf());
+            matched_idx = self.buffers.iter().position(|b| b.path == *file);
+        }
+        if let Some(idx) = matched_idx {
+            if let Some(buf) = self.buffers.get_mut(idx) {
                 let row = (line as usize).saturating_sub(1);
                 buf.editor.cursor.row = row;
                 buf.editor.cursor.col = 0;
-                break;
+                buf.set_dap_exec_line(Some(line));
             }
         }
     }
