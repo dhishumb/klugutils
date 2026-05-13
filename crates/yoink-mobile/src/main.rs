@@ -34,10 +34,6 @@ fn install_platform() {
     {
         platform::install(Box::new(platform::android::AndroidPlatform::new()));
     }
-    #[cfg(all(target_os = "ios", feature = "mobile"))]
-    {
-        platform::install(Box::new(platform::ios::IosPlatform::new()));
-    }
 }
 
 /// Top-level screen the app is showing.

@@ -116,15 +116,32 @@ pub mod desktop {
 }
 
 // ---------------------------------------------------------------------
-// Android implementation — stub for now.
-// Real impl will JNI-call AndroidKeyStore + BiometricPrompt. The plumbing
-// is more involved than iOS because BiometricPrompt is async and needs
-// an Activity context; the Dioxus mobile launcher must hand that off.
+// Android implementation.
+//
+// All the Android API work — AndroidKeyStore key generation, encrypt /
+// decrypt with auth requirement, BiometricPrompt — happens in a
+// companion Kotlin class `dev.yoink.BiometricBridge` (see
+// crates/yoink-mobile/android-bridge/BiometricBridge.kt). This Rust
+// module is a thin JNI wrapper that finds the class, calls its static
+// methods, and marshals the byte arrays.
+//
+// Why a Kotlin helper instead of pure JNI:
+// - BiometricPrompt is async and needs an Activity / FragmentActivity
+//   context plus an Executor. Writing the callback wiring purely in
+//   JNI is painful; Kotlin handles it in 20 lines.
+// - KeyGenParameterSpec and Cipher.init use a lot of Java enums and
+//   builder patterns. JNI-only would be 4× the code.
+//
+// The Activity is provided by Dioxus's mobile entry point and exposed
+// via `ndk_context::android_context()`.
 // ---------------------------------------------------------------------
 
 #[cfg(all(target_os = "android", feature = "mobile"))]
 pub mod android {
     use super::{BiometricResult, Platform};
+    use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
+    use jni::sys::jboolean;
+    use jni::{JNIEnv, JavaVM};
 
     pub struct AndroidPlatform;
 
@@ -136,69 +153,102 @@ pub mod android {
 
     impl Platform for AndroidPlatform {
         fn biometric_available(&self) -> bool {
-            // TODO: JNI call to BiometricManager.canAuthenticate(BIOMETRIC_STRONG).
-            false
+            with_env(|env, ctx| {
+                let bridge = bridge_class(env)?;
+                let result = env.call_static_method(
+                    bridge,
+                    "isBiometricAvailable",
+                    "(Landroid/content/Context;)Z",
+                    &[JValue::Object(&ctx)],
+                );
+                Ok(result.and_then(|v| v.z()).unwrap_or(false))
+            })
+            .unwrap_or(false)
         }
 
-        fn store_master_key(&self, _key: &[u8]) -> Result<(), String> {
-            // TODO: KeyStore.getInstance("AndroidKeyStore"), generate a
-            // symmetric key with setUserAuthenticationRequired(true),
-            // encrypt the master key, persist ciphertext.
-            Err("android biometric not yet implemented".into())
-        }
-
-        fn retrieve_master_key(&self) -> BiometricResult {
-            // TODO: BiometricPrompt.authenticate(...) → on success,
-            // decrypt + return the master key bytes.
-            BiometricResult::Unsupported
-        }
-
-        fn clear_master_key(&self) -> Result<(), String> {
-            // TODO: KeyStore.deleteEntry(alias)
-            Err("android biometric not yet implemented".into())
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
-// iOS implementation — stub for now.
-// Real impl will use security-framework crate or direct Security/
-// LocalAuthentication FFI via objc2.
-// ---------------------------------------------------------------------
-
-#[cfg(all(target_os = "ios", feature = "mobile"))]
-pub mod ios {
-    use super::{BiometricResult, Platform};
-
-    pub struct IosPlatform;
-
-    impl IosPlatform {
-        pub fn new() -> Self {
-            Self
-        }
-    }
-
-    impl Platform for IosPlatform {
-        fn biometric_available(&self) -> bool {
-            // TODO: LAContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics)
-            false
-        }
-
-        fn store_master_key(&self, _key: &[u8]) -> Result<(), String> {
-            // TODO: SecItemAdd with kSecAccessControl
-            // (SecAccessControlCreateWithFlags + kSecAccessControlBiometryCurrentSet).
-            Err("ios biometric not yet implemented".into())
+        fn store_master_key(&self, key: &[u8]) -> Result<(), String> {
+            with_env(|env, ctx| {
+                let bridge = bridge_class(env)?;
+                let bytes = env.byte_array_from_slice(key).map_err(jerr)?;
+                env.call_static_method(
+                    bridge,
+                    "storeMasterKey",
+                    "(Landroid/content/Context;[B)V",
+                    &[JValue::Object(&ctx), JValue::Object(&JObject::from(bytes))],
+                )
+                .map_err(jerr)?;
+                Ok(())
+            })
         }
 
         fn retrieve_master_key(&self) -> BiometricResult {
-            // TODO: SecItemCopyMatching with the same access control;
-            // OS prompts Face ID / Touch ID automatically.
-            BiometricResult::Unsupported
+            match with_env(|env, ctx| {
+                let bridge = bridge_class(env)?;
+                // Static method returns Result<byte[], String>-ish via a
+                // small RetrieveResult wrapper in the Kotlin side; here we
+                // call retrieveMasterKey which returns a byte[] or null,
+                // and falls through to NotStored on null.
+                let jv = env
+                    .call_static_method(
+                        bridge,
+                        "retrieveMasterKey",
+                        "(Landroid/content/Context;)[B",
+                        &[JValue::Object(&ctx)],
+                    )
+                    .map_err(jerr)?;
+                let arr = jv.l().map_err(jerr)?;
+                if arr.is_null() {
+                    return Ok(BiometricResult::NotStored);
+                }
+                let bytes: Vec<u8> = env
+                    .convert_byte_array(JByteArray::from(arr))
+                    .map_err(jerr)?;
+                Ok(BiometricResult::Authenticated(bytes))
+            }) {
+                Ok(r) => r,
+                Err(e) => BiometricResult::Denied(e),
+            }
         }
 
         fn clear_master_key(&self) -> Result<(), String> {
-            // TODO: SecItemDelete
-            Err("ios biometric not yet implemented".into())
+            with_env(|env, ctx| {
+                let bridge = bridge_class(env)?;
+                env.call_static_method(
+                    bridge,
+                    "clearMasterKey",
+                    "(Landroid/content/Context;)V",
+                    &[JValue::Object(&ctx)],
+                )
+                .map_err(jerr)?;
+                Ok(())
+            })
         }
     }
+
+    /// Locate the `dev.yoink.BiometricBridge` class through the current
+    /// JNI environment. The class is loaded automatically because it's
+    /// part of the app's APK.
+    fn bridge_class<'a>(env: &mut JNIEnv<'a>) -> Result<JClass<'a>, String> {
+        env.find_class("dev/yoink/BiometricBridge").map_err(jerr)
+    }
+
+    /// Run `f` with a fresh `JNIEnv` and the Android `Context`.
+    fn with_env<R>(
+        f: impl FnOnce(&mut JNIEnv, JObject) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let ctx = ndk_context::android_context();
+        let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }.map_err(jerr)?;
+        let mut env = vm.attach_current_thread().map_err(jerr)?;
+        // SAFETY: ndk_context guarantees this is a valid Context jobject
+        // for the lifetime of the process.
+        let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+        f(&mut env, activity)
+    }
+
+    fn jerr<E: std::fmt::Display>(e: E) -> String {
+        e.to_string()
+    }
 }
+
+// iOS is not supported. yoink-mobile targets Android for biometric
+// integration; iOS sideloading is out of scope for this project.
