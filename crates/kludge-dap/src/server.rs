@@ -12,12 +12,13 @@
 use std::process::Stdio;
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     sync::mpsc,
 };
 
 use crate::protocol::Message;
+use crate::trace::DapTrace;
 
 const HEADER_PREFIX: &str = "Content-Length: ";
 
@@ -25,6 +26,7 @@ pub struct AdapterChild {
     pub child: Child,
     pub stdin: ChildStdin,
     pub stdout: BufReader<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
 }
 
 pub fn spawn_adapter(program: &str, args: &[String]) -> std::io::Result<AdapterChild> {
@@ -43,16 +45,32 @@ pub fn spawn_adapter(program: &str, args: &[String]) -> std::io::Result<AdapterC
         .stdout
         .take()
         .ok_or_else(|| std::io::Error::other("adapter stdout missing"))?;
+    let stderr = child.stderr.take();
     Ok(AdapterChild {
         child,
         stdin,
         stdout: BufReader::new(stdout),
+        stderr,
     })
 }
 
+/// Spawn a per-adapter task that pumps stderr lines into the trace
+/// log. Adapter stderr is the single biggest debugging signal when
+/// the handshake silently hangs — we never want to be without it.
+pub fn spawn_stderr_tracer(stderr: ChildStderr, trace: DapTrace) {
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            trace.log_stderr(&line);
+        }
+    });
+}
+
 /// Serialise `msg` and write it as a Content-Length-framed payload
-/// on the adapter's stdin.
-pub async fn send(stdin: &mut ChildStdin, msg: &Message) -> std::io::Result<()> {
+/// on the adapter's stdin. Trace-logs the outbound message before
+/// the write, so even a failed write shows up in the log.
+pub async fn send(stdin: &mut ChildStdin, msg: &Message, trace: &DapTrace) -> std::io::Result<()> {
+    trace.log_outbound(msg);
     let body = serde_json::to_vec(msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let header = format!("{HEADER_PREFIX}{}\r\n\r\n", body.len());
@@ -127,17 +145,25 @@ async fn read_line(stdout: &mut BufReader<ChildStdout>, out: &mut Vec<u8>) -> st
 pub fn spawn_reader(
     mut stdout: BufReader<ChildStdout>,
     inbox: mpsc::UnboundedSender<Message>,
+    trace: DapTrace,
 ) {
     tokio::spawn(async move {
         loop {
             match read_one(&mut stdout).await {
                 Ok(Some(msg)) => {
+                    trace.log_inbound(&msg);
                     if inbox.send(msg).is_err() {
                         break; // consumer dropped
                     }
                 }
-                Ok(None) => break,
-                Err(_) => break,
+                Ok(None) => {
+                    trace.log_note("adapter stdout closed (EOF)");
+                    break;
+                }
+                Err(e) => {
+                    trace.log_note(&format!("read error: {e}"));
+                    break;
+                }
             }
         }
     });

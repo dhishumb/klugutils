@@ -19,10 +19,59 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// Top-level `~/.kludge/debug.toml` shape.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugConfig {
+    /// Whether to write every outbound + inbound DAP message and the
+    /// adapter's stderr to the trace file. Default true — debugger
+    /// behaviour is opaque enough that the trace is almost always
+    /// what you reach for first. Set `trace = false` in
+    /// `~/.kludge/debug.toml` if the log churn is unwanted.
+    #[serde(default = "default_trace")]
+    pub trace: bool,
+    /// Trace destination. Default `~/.kludge/dap.log`.
+    #[serde(default)]
+    pub trace_path: Option<String>,
     #[serde(default)]
     pub launch: Vec<LaunchConfig>,
+}
+
+fn default_trace() -> bool {
+    true
+}
+
+impl Default for DebugConfig {
+    fn default() -> Self {
+        Self {
+            trace: default_trace(),
+            trace_path: None,
+            launch: Vec::new(),
+        }
+    }
+}
+
+impl DebugConfig {
+    /// Resolve the trace file path. Defaults to `~/.kludge/dap.log`
+    /// when `trace_path` isn't set. Returns `None` if tracing is
+    /// disabled OR the home directory is unavailable.
+    pub fn resolved_trace_path(&self) -> Option<PathBuf> {
+        if !self.trace {
+            return None;
+        }
+        if let Some(p) = &self.trace_path {
+            return Some(expand_tilde(p));
+        }
+        let home = dirs::home_dir()?;
+        Some(home.join(".kludge").join("dap.log"))
+    }
+}
+
+fn expand_tilde(p: &str) -> PathBuf {
+    if let Some(rest) = p.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(p)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

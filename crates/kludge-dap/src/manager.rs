@@ -207,14 +207,22 @@ impl DapSession {
 pub struct DapManager {
     rt: Handle,
     config: DebugConfig,
+    trace: crate::trace::DapTrace,
     session: Mutex<Option<DapSession>>,
 }
 
 impl DapManager {
     pub fn new(rt: Handle, config: DebugConfig) -> Self {
+        let trace = crate::trace::DapTrace::open(config.resolved_trace_path());
+        trace.log_note(&format!(
+            "kludge-dap manager init (trace={}, {} launch configs)",
+            config.trace,
+            config.launch.len()
+        ));
         Self {
             rt,
             config,
+            trace,
             session: Mutex::new(None),
         }
     }
@@ -245,16 +253,31 @@ impl DapManager {
         // context alive only for `spawn_adapter`; the Child's IO
         // continues working afterwards because the runtime itself
         // outlives the manager.
-        let child = {
+        let mut child = {
             let _guard = self.rt.enter();
             server::spawn_adapter(adapter_program, &adapter_args)
                 .map_err(|e| format!("dap: spawn {adapter_program}: {e}"))?
         };
 
+        self.trace.log_note(&format!(
+            "session start · adapter={} program={} args={:?} cwd={:?}",
+            launch.adapter, launch.program, launch.args, launch.cwd
+        ));
+        // Pump adapter stderr into the trace log. Without this, a
+        // misbehaving adapter that bails before its first DAP
+        // response is completely invisible.
+        if let Some(stderr) = child.stderr.take() {
+            let trace = self.trace.clone();
+            let _guard = self.rt.enter();
+            server::spawn_stderr_tracer(stderr, trace);
+        }
+
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DapCommand>();
         let (event_tx_sync, event_rx_sync) = std_mpsc::channel::<DapEvent>();
 
-        self.rt.spawn(run_actor(child, launch, cmd_rx, event_tx_sync));
+        let trace = self.trace.clone();
+        self.rt
+            .spawn(run_actor(child, launch, cmd_rx, event_tx_sync, trace));
 
         let session = DapSession { cmd_tx };
         if let Ok(mut slot) = self.session.lock() {
@@ -270,14 +293,18 @@ impl DapManager {
 /// install locations can shim a wrapper script with the same name —
 /// keeping kludge's discovery story simple.
 ///
-/// | adapter   | program / spawn                    | language(s)    |
-/// |-----------|------------------------------------|----------------|
-/// | codelldb  | `codelldb --port 0` (stdio mode)   | Rust / C / C++ |
-/// | delve     | `dlv dap`                          | Go             |
-/// | debugpy   | `python -m debugpy.adapter`        | Python         |
-/// | js-debug  | `js-debug` (vscode-js-debug shim)  | JS / TS / Node |
+/// | adapter      | program / spawn                    | language(s)    |
+/// |--------------|------------------------------------|----------------|
+/// | lldb-dap     | `lldb-dap` (stdio)                 | Rust / C / C++ — bundled with Xcode CLI tools |
+/// | lldb-vscode  | `lldb-vscode` (stdio)              | predecessor of lldb-dap, older LLVM |
+/// | codelldb     | `codelldb --port 0` (stdio mode)   | Rust / C / C++ — separate install (vsix), rust-friendly formatters |
+/// | delve        | `dlv dap`                          | Go             |
+/// | debugpy      | `python -m debugpy.adapter`        | Python         |
+/// | js-debug     | `js-debug` (vscode-js-debug shim)  | JS / TS / Node |
 fn adapter_program(name: &str) -> Option<&'static str> {
     match name {
+        "lldb-dap" => Some("lldb-dap"),
+        "lldb-vscode" => Some("lldb-vscode"),
         "codelldb" => Some("codelldb"),
         "delve" => Some("dlv"),
         "debugpy" => Some("python"),
@@ -288,6 +315,8 @@ fn adapter_program(name: &str) -> Option<&'static str> {
 
 fn adapter_args(name: &str) -> Vec<String> {
     match name {
+        // lldb-dap / lldb-vscode run on stdio by default.
+        "lldb-dap" | "lldb-vscode" => Vec::new(),
         // codelldb's stdio-protocol mode. (Newer codelldb releases
         // also accept --port=0, but stdio keeps us off TCP.)
         "codelldb" => vec!["--port".into(), "0".into()],
@@ -312,9 +341,10 @@ async fn run_actor(
     launch: LaunchConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<DapCommand>,
     event_tx: std_mpsc::Sender<DapEvent>,
+    trace: crate::trace::DapTrace,
 ) {
     let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<Message>();
-    server::spawn_reader(child.stdout, inbox_tx);
+    server::spawn_reader(child.stdout, inbox_tx, trace.clone());
 
     let state = std::sync::Arc::new(AsyncMutex::new(ActorState {
         seq: 1,
@@ -327,6 +357,7 @@ async fn run_actor(
         &mut child.stdin,
         "initialize",
         initialize_args("kludge"),
+        &trace,
     )
     .await
     {
@@ -346,7 +377,7 @@ async fn run_actor(
     // the program starts running (paused at entry if `stopOnEntry`
     // was set in the user's debug.toml extra).
     let launch_args = launch_args(&launch);
-    if let Err(e) = send_request(&state, &mut child.stdin, "launch", launch_args).await {
+    if let Err(e) = send_request(&state, &mut child.stdin, "launch", launch_args, &trace).await {
         let _ = event_tx.send(DapEvent::Output {
             category: "stderr".into(),
             text: format!("launch: {e}"),
@@ -360,7 +391,7 @@ async fn run_actor(
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                if !handle_command(cmd, &state, &mut child.stdin, &event_tx).await {
+                if !handle_command(cmd, &state, &mut child.stdin, &event_tx, &trace).await {
                     break;
                 }
             }
@@ -379,11 +410,12 @@ async fn handle_command(
     state: &std::sync::Arc<AsyncMutex<ActorState>>,
     stdin: &mut tokio::process::ChildStdin,
     event_tx: &std_mpsc::Sender<DapEvent>,
+    trace: &crate::trace::DapTrace,
 ) -> bool {
     match cmd {
         DapCommand::Launch { config, result_tx } => {
             let args = launch_args(&config);
-            match send_request(state, stdin, "launch", args).await {
+            match send_request(state, stdin, "launch", args, trace).await {
                 Ok(_) => {
                     let _ = result_tx.send(Ok(()));
                 }
@@ -399,7 +431,7 @@ async fn handle_command(
                 "lines": lines,
                 "sourceModified": false,
             });
-            match send_request_for_body(state, stdin, "setBreakpoints", args).await {
+            match send_request_for_body(state, stdin, "setBreakpoints", args, trace).await {
                 Ok(body) => {
                     let resolved = parse_resolved_breakpoints(&file, &body);
                     let _ = event_tx.send(DapEvent::BreakpointsUpdated(resolved.clone()));
@@ -411,23 +443,23 @@ async fn handle_command(
             }
         }
         DapCommand::ConfigurationDone => {
-            let _ = send_request(state, stdin, "configurationDone", serde_json::json!({})).await;
+            let _ = send_request(state, stdin, "configurationDone", serde_json::json!({}), trace).await;
         }
         DapCommand::Continue => {
-            let _ = send_request(state, stdin, "continue", serde_json::json!({ "threadId": 1 })).await;
+            let _ = send_request(state, stdin, "continue", serde_json::json!({ "threadId": 1 }), trace).await;
             let _ = event_tx.send(DapEvent::Continued);
         }
         DapCommand::Pause => {
-            let _ = send_request(state, stdin, "pause", serde_json::json!({ "threadId": 1 })).await;
+            let _ = send_request(state, stdin, "pause", serde_json::json!({ "threadId": 1 }), trace).await;
         }
         DapCommand::StepOver { thread_id } => {
-            let _ = send_request(state, stdin, "next", serde_json::json!({ "threadId": thread_id })).await;
+            let _ = send_request(state, stdin, "next", serde_json::json!({ "threadId": thread_id }), trace).await;
         }
         DapCommand::StepIn { thread_id } => {
-            let _ = send_request(state, stdin, "stepIn", serde_json::json!({ "threadId": thread_id })).await;
+            let _ = send_request(state, stdin, "stepIn", serde_json::json!({ "threadId": thread_id }), trace).await;
         }
         DapCommand::StepOut { thread_id } => {
-            let _ = send_request(state, stdin, "stepOut", serde_json::json!({ "threadId": thread_id })).await;
+            let _ = send_request(state, stdin, "stepOut", serde_json::json!({ "threadId": thread_id }), trace).await;
         }
         DapCommand::StackTrace { thread_id, result_tx } => {
             let args = serde_json::json!({
@@ -435,7 +467,7 @@ async fn handle_command(
                 "startFrame": 0,
                 "levels": 20,
             });
-            match send_request_for_body(state, stdin, "stackTrace", args).await {
+            match send_request_for_body(state, stdin, "stackTrace", args, trace).await {
                 Ok(body) => {
                     let _ = result_tx.send(Ok(parse_stack_frames(&body)));
                 }
@@ -445,7 +477,7 @@ async fn handle_command(
             }
         }
         DapCommand::Terminate => {
-            let _ = send_request(state, stdin, "disconnect", serde_json::json!({ "terminateDebuggee": true })).await;
+            let _ = send_request(state, stdin, "disconnect", serde_json::json!({ "terminateDebuggee": true }), trace).await;
             let _ = event_tx.send(DapEvent::Terminated);
             return false;
         }
@@ -636,6 +668,7 @@ async fn send_request(
     stdin: &mut tokio::process::ChildStdin,
     command: &str,
     arguments: Value,
+    trace: &crate::trace::DapTrace,
 ) -> Result<(), String> {
     let seq = {
         let mut s = state.lock().await;
@@ -648,7 +681,7 @@ async fn send_request(
         command: command.to_string(),
         arguments,
     };
-    server::send(stdin, &msg)
+    server::send(stdin, &msg, trace)
         .await
         .map_err(|e| format!("send {command}: {e}"))?;
     Ok(())
@@ -661,6 +694,7 @@ async fn send_request_for_body(
     stdin: &mut tokio::process::ChildStdin,
     command: &str,
     arguments: Value,
+    trace: &crate::trace::DapTrace,
 ) -> Result<Value, String> {
     let (tx, rx) = oneshot::channel();
     let seq = {
@@ -675,7 +709,7 @@ async fn send_request_for_body(
         command: command.to_string(),
         arguments,
     };
-    server::send(stdin, &msg)
+    server::send(stdin, &msg, trace)
         .await
         .map_err(|e| format!("send {command}: {e}"))?;
     let response = rx
