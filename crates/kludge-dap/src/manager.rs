@@ -601,13 +601,16 @@ fn install_hint(adapter: &str) -> Option<&'static str> {
         "delve" => Some("go install github.com/go-delve/delve/cmd/dlv@latest"),
         "debugpy" => Some("uv tool install debugpy   # (or `pipx install debugpy`)"),
         "js-debug" => Some(
-            "no CLI ships with vscode-js-debug. Options:\n  \
-             1. `npm install -g @vscode/js-debug`, then set in your\n     \
-                [[launch]] config:\n     \
-                adapter_command = \"node\"\n     \
-                adapter_args = [\"$NPM_GLOBAL/lib/node_modules/@vscode/js-debug/src/dapDebugServer.js\"]\n  \
-             2. or any third-party Node DAP adapter, pointed at via\n     \
-                [[launch]].adapter_command",
+            "vscode-js-debug isn't published to npm — install it as a VSCode\n  \
+             extension and point [[launch]].adapter_command at the unpacked\n  \
+             dapDebugServer.js:\n  \
+               1. Open VSCode → install \"JavaScript Debugger\" (ms-vscode.js-debug),\n     \
+                  or download the .vsix from\n     \
+                  https://marketplace.visualstudio.com/items?itemName=ms-vscode.js-debug\n     \
+                  and extract it (it's a zip).\n  \
+               2. In ~/.kludge/debug.toml:\n     \
+                  adapter_command = \"node\"\n     \
+                  adapter_args = [\"<extracted>/extension/src/dapDebugServer.js\", \"0\"]",
         ),
         "codelldb" => Some(
             "download from https://github.com/vadimcn/codelldb/releases, unzip, \
@@ -637,11 +640,13 @@ fn install_command(adapter: &str) -> Option<(&'static str, &'static [&'static st
             &["install", "github.com/go-delve/delve/cmd/dlv@latest"],
         )),
         "debugpy" => Some(("uv", &["tool", "install", "debugpy"])),
-        // Microsoft's vscode-js-debug, published on npm. After the
-        // install succeeds, `find_vscode_js_debug` will resolve the
-        // dapDebugServer.js path inside the npm global root and the
-        // launch retry spawns it via `node`.
-        "js-debug" => Some(("npm", &["install", "-g", "@vscode/js-debug"])),
+        // vscode-js-debug is NOT published to the npm registry —
+        // Microsoft only distributes it as a VSCode `.vsix`. There's
+        // no clean CLI installer to run; the user has to download
+        // the extension bundle themselves and point
+        // `[[launch]].adapter_command` at the unpacked
+        // `dapDebugServer.js`. We surface this in `install_hint`
+        // instead of auto-running anything.
         _ => None,
     }
 }
