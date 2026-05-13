@@ -570,19 +570,14 @@ fn adapter_program(name: &str) -> Result<String, String> {
              # or set KLUDGE_DEBUGPY_PYTHON=/path/to/python"
                 .into()
         }),
-        // `js-debug` doesn't ship a standard CLI under that name —
-        // vscode-js-debug is a Node script. Most users won't have a
-        // bare `js-debug` binary on PATH. Fail with a useful hint
-        // pointing at the override + common install paths.
-        "js-debug" => Err(
-            "js-debug: no standard CLI; install vscode-js-debug and\n  \
-             override the spawn in your [[launch]] config:\n  \
-             adapter_command = \"node\"\n  \
-             adapter_args = [\"/path/to/vscode-js-debug/dist/src/dapDebugServer.js\"]\n  \
-             # or install a wrapper:\n  \
-             npm install -g js-debug-adapter   # then: adapter_command = \"js-debug-adapter\""
-                .into()
-        ),
+        // `js-debug` doesn't have a "canonical" CLI; we use the
+        // community wrapper `js-debug-adapter` (npm) as the default.
+        // Returning Ok here — even though the binary may not be on
+        // PATH — lets the spawn happen, fail with ENOENT, and emit
+        // `AdapterMissing` so the auto-install path can kick in.
+        // Users with a custom setup override via
+        // `[[launch]].adapter_command` / `.adapter_args`.
+        "js-debug" => Ok("js-debug-adapter".into()),
         _ => Err(format!("unknown adapter {name}")),
     }
 }
