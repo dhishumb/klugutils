@@ -205,6 +205,12 @@ impl App {
     }
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
+        // Ask the terminal to deliver paste events through crossterm
+        // instead of replaying each character as a fast keystroke
+        // burst. HTTP / chat / editor input handlers consume these
+        // via `Event::Paste(text)`. Failing to enable just means the
+        // terminal stays in keystroke mode — not fatal.
+        let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
         while !self.quit {
             if let Some(term) = self.terminal.as_mut()
                 && term.pump()
@@ -258,6 +264,7 @@ impl App {
                 }
             }
         }
+        let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
         Ok(())
     }
 
@@ -803,6 +810,9 @@ fn suspend_and_run(
             "tty lost after suspend: {e}"
         )));
     }
+    // Re-arm bracketed paste — entering the alt-screen on the
+    // return trip from a child process drops it.
+    let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
     terminal.clear()?;
     Ok(())
 }
@@ -823,6 +833,7 @@ fn run_fzf(
 
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen)?;
+    let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
     terminal.clear()?;
     result
 }

@@ -2162,6 +2162,19 @@ impl HttpTab {
         })
     }
 
+    fn multipart_cell_buf_mut(
+        &mut self,
+        row: usize,
+        column: MultipartColumn,
+    ) -> Option<&mut String> {
+        let r = self.body_multipart.get_mut(row)?;
+        Some(match column {
+            MultipartColumn::Name => &mut r.name,
+            MultipartColumn::Value => &mut r.value,
+            MultipartColumn::ContentType => &mut r.content_type,
+        })
+    }
+
     fn kv_cell_buf(&self, which: KvWhich, row: usize, column: KvColumn) -> Option<&String> {
         let pair = match which {
             KvWhich::Headers => self.headers.get(row),
@@ -2179,6 +2192,33 @@ impl HttpTab {
         Some(match column {
             KvColumn::Key => &pair.key,
             KvColumn::Value => &pair.value,
+        })
+    }
+
+    fn kv_cell_buf_mut(
+        &mut self,
+        which: KvWhich,
+        row: usize,
+        column: KvColumn,
+    ) -> Option<&mut String> {
+        let pair = match which {
+            KvWhich::Headers => self.headers.get_mut(row),
+            KvWhich::Params => self.params.get_mut(row),
+            KvWhich::Vars => {
+                let i = self.active_env?;
+                self.envs.get_mut(i).and_then(|e| e.vars.get_mut(row))
+            }
+            KvWhich::Form => self.body_form.get_mut(row),
+            KvWhich::CollectionVars => {
+                let i = self.active_collection_idx()?;
+                self.collections
+                    .get_mut(i)
+                    .and_then(|c| c.vars.get_mut(row))
+            }
+        }?;
+        Some(match column {
+            KvColumn::Key => &mut pair.key,
+            KvColumn::Value => &mut pair.value,
         })
     }
 
@@ -2233,6 +2273,98 @@ impl HttpTab {
                 self.dirty = true;
             }
             _ => {}
+        }
+    }
+
+    /// Bracketed-paste insertion. Routes the pasted `text` into the
+    /// active edit target at the current edit cursor. No-op when
+    /// nothing is being edited. Newlines in the paste are preserved
+    /// for `Body` / scripts / multi-line cells; for single-line
+    /// fields (URL, header values) they're flattened to spaces so a
+    /// stray copied newline doesn't truncate the field at insert.
+    fn insert_pasted_text(&mut self, text: &str) {
+        let Some(target) = self.edit_target else { return };
+        let allow_newline = matches!(
+            target,
+            EditTarget::Body
+                | EditTarget::PreScript
+                | EditTarget::PostScript
+                | EditTarget::KvCell { .. }
+                | EditTarget::MultipartCell { .. }
+        );
+        let normalised: String = if allow_newline {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text.chars()
+                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                .collect()
+        };
+        if normalised.is_empty() {
+            return;
+        }
+        // The single-string targets (URL, body, headers, etc.) get
+        // a direct `insert_str`. KV / multipart cells need to route
+        // through their cell mutators so the underlying row state
+        // updates correctly.
+        match target {
+            EditTarget::Url
+            | EditTarget::Body
+            | EditTarget::BodyContentType
+            | EditTarget::PreScript
+            | EditTarget::PostScript
+            | EditTarget::AuthBearer
+            | EditTarget::AuthBasicUsername
+            | EditTarget::AuthBasicPassword
+            | EditTarget::AuthApiKeyName
+            | EditTarget::AuthApiKeyValue => {
+                let buf: &mut String = match target {
+                    EditTarget::Url => &mut self.url,
+                    EditTarget::Body => &mut self.body,
+                    EditTarget::BodyContentType => &mut self.body_content_type,
+                    EditTarget::PreScript => &mut self.pre_script,
+                    EditTarget::PostScript => &mut self.post_script,
+                    EditTarget::AuthBearer => &mut self.auth.bearer_token,
+                    EditTarget::AuthBasicUsername => &mut self.auth.basic_username,
+                    EditTarget::AuthBasicPassword => &mut self.auth.basic_password,
+                    EditTarget::AuthApiKeyName => &mut self.auth.api_key_name,
+                    EditTarget::AuthApiKeyValue => &mut self.auth.api_key_value,
+                    _ => unreachable!(),
+                };
+                let cursor = self.edit_cursor.min(buf.len());
+                buf.insert_str(cursor, &normalised);
+                self.edit_cursor = cursor + normalised.len();
+                self.dirty = true;
+            }
+            EditTarget::KvCell { which, row, column } => {
+                let prev_cursor = self.edit_cursor;
+                if let Some(cell) = self.kv_cell_buf_mut(which, row, column) {
+                    let cursor = prev_cursor.min(cell.len());
+                    cell.insert_str(cursor, &normalised);
+                    self.edit_cursor = cursor + normalised.len();
+                    self.dirty = true;
+                }
+            }
+            EditTarget::MultipartCell { row, column } => {
+                let prev_cursor = self.edit_cursor;
+                if let Some(cell) = self.multipart_cell_buf_mut(row, column) {
+                    let cursor = prev_cursor.min(cell.len());
+                    cell.insert_str(cursor, &normalised);
+                    self.edit_cursor = cursor + normalised.len();
+                    self.dirty = true;
+                }
+            }
+            EditTarget::OAuth(f) => {
+                let prev_cursor = self.edit_cursor;
+                if let Some(cell) = self.oauth_field_buf_mut(f) {
+                    let cursor = prev_cursor.min(cell.len());
+                    cell.insert_str(cursor, &normalised);
+                    self.edit_cursor = cursor + normalised.len();
+                    self.dirty = true;
+                }
+            }
+            // Numeric cells don't accept paste (would corrupt the
+            // parse). Skip.
+            EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => {}
         }
     }
 
@@ -3277,6 +3409,15 @@ impl Tab for HttpTab {
     fn handle_event(&mut self, event: &Event) {
         if self.prompt.is_none() && self.edit_target.is_none() {
             self.status = None;
+        }
+        // Bracketed paste: the terminal hands us the whole pasted
+        // string at once. Insert it at the active edit cursor —
+        // works for URL / body / headers / params / auth fields.
+        // Outside edit mode, pastes are silently dropped (a feature:
+        // a stray paste in browse mode won't disturb the cursor).
+        if let Event::Paste(text) = event {
+            self.insert_pasted_text(text);
+            return;
         }
         self.handle_key(event);
     }
