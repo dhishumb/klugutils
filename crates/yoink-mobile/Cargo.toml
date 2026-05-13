@@ -1,0 +1,37 @@
+[package]
+name = "yoink-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Yoink mobile: read-only Dioxus UI on top of yoink-core"
+
+[[bin]]
+name = "yoink-mobile"
+path = "src/main.rs"
+
+[dependencies]
+yoink-core.workspace = true
+
+# UI — `desktop` / `mobile` features pick the renderer
+dioxus = "0.6"
+
+# File picker (desktop preview only)
+rfd = { version = "0.15", optional = true }
+
+# Clipboard for tap-to-copy
+arboard = "3.4"
+
+uuid.workspace = true
+serde.workspace = true
+
+[features]
+# Default to desktop preview so `cargo build/run` works without mobile tooling.
+default = ["desktop"]
+desktop = ["dioxus/desktop", "dep:rfd"]
+# Mobile targets require the `dx` CLI.
+mobile = ["dioxus/mobile"]
+
+# JNI on Android only — feature-gated through target_os, not a Cargo feature.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"

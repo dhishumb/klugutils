@@ -13,7 +13,9 @@ with no subcommand launches the TUI; everything else is a CLI command.
 ## Contents
 
 1. [First-time setup](#first-time-setup)
-2. [The TUI](#the-tui)
+2. [Syncing across machines](#syncing-across-machines)
+3. [The TUI](#the-tui)
+   - [First-run screen](#first-run-screen)
    - [Unlock screen](#unlock-screen)
    - [List view](#list-view)
    - [Search mode](#search-mode)
@@ -21,42 +23,149 @@ with no subcommand launches the TUI; everything else is a CLI command.
    - [Edit screen — INSERT and NORMAL modes](#edit-screen--insert-and-normal-modes)
    - [Generator screen](#generator-screen)
    - [Settings screen](#settings-screen)
-3. [CLI reference](#cli-reference)
-4. [Categories](#categories)
-5. [Generator formats](#generator-formats)
-6. [Backups, atomic writes, and the .bak file](#backups-atomic-writes-and-the-bak-file)
-7. [Migrating from older yoink builds](#migrating-from-older-yoink-builds)
-8. [Troubleshooting](#troubleshooting)
-9. [Keymap cheat sheet](#keymap-cheat-sheet)
+4. [Mobile (preview)](#mobile-preview)
+5. [CLI reference](#cli-reference)
+6. [Categories](#categories)
+7. [Generator formats](#generator-formats)
+8. [Backups, atomic writes, and the .bak file](#backups-atomic-writes-and-the-bak-file)
+9. [Migrating from older yoink builds](#migrating-from-older-yoink-builds)
+10. [Troubleshooting](#troubleshooting)
+11. [Keymap cheat sheet](#keymap-cheat-sheet)
 
 ---
 
 ## First-time setup
 
+Two equivalent ways to create your first vault:
+
+**From the CLI:**
+
 ```bash
 yoink init
 ```
 
-You'll be asked for a master password twice. Pick something you can
-remember and that has serious entropy — this password is the only
-thing standing between an attacker with your disk and your data.
+**From the TUI:** just run `yoink`. If no vault exists at the configured
+location, you'll be dropped into the [first-run
+screen](#first-run-screen) where "Create new vault" runs the same flow
+interactively.
+
+Either way, you'll be asked for a master password twice. Pick something
+you can remember and that has serious entropy — this password is the
+only thing standing between an attacker with your disk and your data.
 Yoink enforces a minimum of 8 characters but won't otherwise judge.
 
-After init you can launch the TUI:
+After init:
 
 ```bash
-yoink
-```
-
-Or use the CLI directly:
-
-```bash
-yoink add
+yoink           # launch TUI
+yoink add       # or use the CLI directly
 ```
 
 ---
 
+## Syncing across machines
+
+**Yoink does not sync.** It has no servers, no accounts, no cloud
+integrations, no OAuth. Your vault is one local file. To use it on
+multiple machines, you provide your own sync layer — typically by
+putting the vault file inside a folder that's already synced by a cloud
+drive client.
+
+### The setup (one-time)
+
+1. **Pick a cloud drive** you already use: Google Drive, iCloud Drive,
+   OneDrive, Dropbox, or anything else that mounts a folder on disk.
+2. **Create the vault on your primary machine** (`yoink init`), then
+   either:
+   - Move the vault file into your cloud-drive folder and update the
+     path via **Settings → Vault location**, or
+   - Create it directly at the cloud-drive path (e.g.,
+     `~/Dropbox/yoink/vault.yoink`) by setting Vault location before
+     adding any entries.
+3. **Wait for the cloud client to sync**, so the file ends up on the
+   provider's servers.
+
+That's it. The vault is encrypted before it ever touches disk, so the
+cloud provider only ever sees opaque ciphertext.
+
+### Onboarding a second machine
+
+1. **Install your cloud client** on the new machine (Drive for Desktop,
+   iCloud for Windows, OneDrive, etc.) and sign in. Let it sync the
+   folder containing the vault.
+2. **Tell yoink where the vault is.** Two ways:
+   - **TUI**: launch `yoink`. Because no vault exists at the default
+     location yet, the [first-run screen](#first-run-screen) appears.
+     Pick "Use existing vault" and enter the path (e.g.
+     `~/Dropbox/yoink/vault.yoink`).
+   - **CLI**: `yoink adopt ~/Dropbox/yoink/vault.yoink`.
+3. **Unlock with the same master password** you set on the first
+   machine. Done.
+
+### Things to know
+
+- **No yoink-side authentication.** The cloud provider's desktop client
+  handles its own sign-in. Yoink never sees your Google/Apple/Microsoft
+  credentials.
+- **Concurrent edits can clobber.** If you save on one machine while
+  the other hasn't synced down yet, the older copy will win on next
+  sync. The risk is small in practice (entries are usually added on
+  one machine at a time) but real. If you need stronger guarantees,
+  edit on one machine at a time and let it sync before switching.
+- **Offline behavior depends on the cloud client.** iCloud and Drive
+  cache files locally; you can unlock and read offline. OneDrive's
+  Files On-Demand may keep files "online-only" by default — mark the
+  yoink folder as "Always keep on this device" if so.
+- **Mobile**: cloud sync works the same way for the eventual mobile
+  app — the OS file picker lets you select the vault file from any
+  installed cloud-drive provider, and yoink reads it through the
+  system bookmark. No additional yoink-side configuration.
+
+### Typical paths
+
+| Cloud         | macOS                                                       | Windows                                  |
+| ------------- | ----------------------------------------------------------- | ---------------------------------------- |
+| iCloud Drive  | `~/Library/Mobile Documents/com~apple~CloudDocs/yoink/`     | `%USERPROFILE%\iCloudDrive\yoink\`       |
+| Google Drive  | `~/Library/CloudStorage/GoogleDrive-<email>/My Drive/yoink/` | `G:\My Drive\yoink\` (drive letter varies) |
+| OneDrive      | `~/Library/CloudStorage/OneDrive-Personal/yoink/`           | `%USERPROFILE%\OneDrive\yoink\`          |
+| Dropbox       | `~/Dropbox/yoink/`                                          | `%USERPROFILE%\Dropbox\yoink\`           |
+
+On Linux: Dropbox and Syncthing have native clients; Google Drive
+needs `rclone mount` or `google-drive-ocamlfuse`; iCloud and OneDrive
+have no native Linux clients.
+
+---
+
 ## The TUI
+
+### First-run screen
+
+If you launch `yoink` and no vault exists at the configured location,
+you're dropped into a first-run menu with two options:
+
+```
+  Create new vault
+    create a new encrypted vault at <default path>
+
+  Use existing vault
+    point yoink at an existing vault file (e.g. one synced down from a cloud drive)
+```
+
+| Key             | Action                  |
+| --------------- | ----------------------- |
+| `↑` / `↓` / `j` / `k` | Move selection     |
+| `Enter`         | Open the selected item  |
+| `Esc` / `q`     | Quit yoink              |
+
+**Create new vault** prompts for a master password (twice). On success
+you're dropped straight into the (empty) list view, ready to add
+entries. Same outcome as `yoink init`.
+
+**Use existing vault** opens a text input for the path to a vault file
+(supports `~/`). Yoink validates the file's magic bytes; if it looks
+like a yoink vault, the path is written to `config.toml` and you're
+sent to the [unlock screen](#unlock-screen) to enter the master password.
+The CLI equivalent is `yoink adopt <path>`.
 
 ### Unlock screen
 
@@ -246,6 +355,124 @@ Supports `~/` expansion. On Enter, yoink:
 
 ---
 
+## Mobile (preview)
+
+`yoink-mobile` is a separate workspace crate that ships a Dioxus-based
+**read-only** UI on top of the same `yoink-core` library the TUI uses.
+The architectural call: edits happen on the desktop (where you have a
+real keyboard); the phone is for reading and copying.
+
+### Status
+
+- **Desktop preview** — fully functional. `cargo run -p yoink-mobile`
+  opens a 420×720 window via WebView and walks through the four
+  screens below. Use this for UX iteration — no Android tooling needed.
+- **Android APK** — Rust + Kotlin scaffolding complete: biometric
+  unlock via AndroidKeyStore + `BiometricPrompt`, document picker via
+  Storage Access Framework, both bridged from Rust through JNI to a
+  `dev.yoink.*` Kotlin object. Requires Android Studio + NDK + the
+  `dx` CLI to actually build an APK; see
+  `crates/yoink-mobile/android-bridge/README.md` for the integration
+  steps.
+- **iOS** — not supported. Sideloading + Keychain integration was more
+  friction than value for this project.
+
+Dioxus components compile unchanged across desktop/Android; only the
+`Platform` trait impl differs.
+
+### Running the desktop preview
+
+From the workspace root:
+
+```bash
+cargo run -p yoink-mobile --release
+```
+
+A window opens. You'll walk through:
+
+1. **Pick vault** — system file dialog. Choose your `vault.yoink`. If
+   you sync via a cloud drive, this is the file inside the synced
+   folder.
+2. **Unlock** — master-password input. Press Enter or click Unlock.
+   Decrypts the vault via `yoink_core::vault::load`. The "remember
+   during this session" checkbox caches the key in memory so you
+   don't re-type the password until you close the window — on a real
+   Android build this becomes biometric-gated persistence.
+3. **List** — entries grouped by category in the same order as the
+   TUI (Login → Card → Note → custom-alphabetical), with per-group
+   counts. The search box at the top filters across title, username,
+   URL, and tags.
+4. **Detail** — full-screen view of one entry. Every populated field
+   is rendered with a "copy" button. Passwords and card numbers/CVVs
+   are masked by default; "show"/"hide" toggles reveal them. Copying
+   the password also kicks off a 15-second clipboard auto-clear and
+   pops a toast.
+
+The mobile preview is strictly read-only — there is no add/edit/delete.
+Make those changes on the desktop, save, let the cloud drive sync, then
+refresh on the phone.
+
+### Building for Android
+
+```bash
+brew install --cask android-studio
+rustup target add aarch64-linux-android armv7-linux-androideabi
+cargo install dioxus-cli
+```
+
+Connect a phone with USB debugging enabled (`adb devices` should show
+it), then:
+
+```bash
+dx build --platform android -p yoink-mobile
+```
+
+First run generates `gen/android/`. You then need to:
+
+1. Copy both `.kt` files from `crates/yoink-mobile/android-bridge/`
+   into `gen/android/app/src/main/java/dev/yoink/`.
+2. Add the AndroidX deps (`androidx.biometric`, `androidx.fragment`,
+   `androidx.activity`) to the generated `build.gradle.kts`.
+3. Add `<uses-permission android:name="android.permission.USE_BIOMETRIC" />`
+   to the manifest.
+4. Wire `DocumentPickerBridge.register(this)` into `MainActivity.onCreate`.
+
+Full step-by-step in `crates/yoink-mobile/android-bridge/README.md`.
+
+Then `dx serve --platform android` deploys + hot-reloads onto the
+connected device.
+
+### What's not built yet
+
+Scaffolded but not yet exercised on a device:
+
+- Auto-lock + app-switcher privacy blur — clear the key after N minutes
+  idle; obscure the UI snapshot Android takes for the recent-apps view.
+- Platform clipboard — the desktop preview uses `arboard`; Android
+  needs `ClipboardManager` via a small JNI helper.
+- Pull-to-refresh — re-read the vault when the file mtime changes
+  (e.g. the cloud client just pulled down a newer version).
+
+Tracked in `crates/yoink-mobile/README.md`. None of these block
+unlocking and reading the vault — they're polish.
+
+### Why a separate crate
+
+`yoink-mobile` depends on `yoink-core` (vault format, crypto,
+generator, model) but **not** on `yoink-desktop` (TUI, CLI, filesystem
+storage). The clean separation means:
+
+- Building `yoink` (the desktop binary) doesn't pull in Dioxus or
+  WebView dependencies.
+- The vault format + crypto are tested in one place and shared.
+- Adding a third frontend (browser extension, web vault viewer, etc.)
+  is a new crate depending on `yoink-core` — no churn elsewhere.
+
+For implementation details (vault format, traits, bridge pattern,
+build pipeline internals), see [`docs/DEVELOPING.md`](docs/DEVELOPING.md).
+
+---
+
 ## CLI reference
 
 All CLI commands that read/write the vault prompt for the master
@@ -256,6 +483,20 @@ non-TTY contexts; use the TUI or wrap them in `expect(1)` if you must.
 
 Create a new empty vault at the configured location. Prompts twice for
 the master password; refuses to overwrite an existing vault.
+
+### `yoink adopt <path>`
+
+Point yoink at an existing vault file at `<path>` (supports `~/`). Used
+when onboarding a new machine that has the vault file synced from a
+cloud drive. Yoink validates the file's magic bytes and writes the
+override to `config.toml`. Does not prompt for the master password —
+the next command that touches the vault (`yoink ls`, the TUI, etc.)
+will.
+
+```bash
+yoink adopt ~/Dropbox/yoink/vault.yoink
+yoink adopt "/Users/vikram/Library/Mobile Documents/com~apple~CloudDocs/yoink/vault.yoink"
+```
 
 ### `yoink ls [--category <cat>]`
 
@@ -367,10 +608,9 @@ So if the machine loses power mid-save you'll find either the old file
 intact, the new one intact, or both — never a corrupt half-written
 vault. The `.bak` gives you one generation of rollback.
 
-The unencrypted preference file lives at
-`<config-dir>/yoink/config.toml` and currently holds only the
-`vault_path` override (when set). Delete it to revert to the OS
-default location.
+The unencrypted preference file lives at `~/.yoink/config.toml` and
+currently holds only the `vault_path` override (when set). Delete it
+to revert to the default location.
 
 ---
 
@@ -434,6 +674,14 @@ something else, you may be on an older binary; rebuild with
 ---
 
 ## Keymap cheat sheet
+
+### First-run screen
+
+```
+↑ / ↓ / j / k  move selection
+Enter          open selected (create new / use existing)
+Esc / q        quit yoink
+```
 
 ### List view (normal mode)
 

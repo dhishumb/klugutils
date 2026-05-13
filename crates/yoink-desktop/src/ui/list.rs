@@ -1,4 +1,4 @@
-use crate::model::{Category, Entry, Vault};
+use yoink_core::model::{Category, Entry, Vault};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},

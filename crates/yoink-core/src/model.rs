@@ -26,7 +26,7 @@ impl Category {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardFields {
     pub holder: Option<String>,
     pub number: Option<String>,
@@ -34,7 +34,7 @@ pub struct CardFields {
     pub cvv: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub id: Uuid,
     pub category: Category,

@@ -36,7 +36,7 @@ You need Rust ≥ 1.75 (uses edition 2024).
 
 ```bash
 cd pwdmanager/yoink
-cargo build --release
+cargo build --release -p yoink-desktop
 # the binary is at ./target/release/yoink
 ```
 
@@ -45,6 +45,19 @@ Optionally put it on your PATH:
 ```bash
 cp target/release/yoink ~/.local/bin/yoink
 ```
+
+## Workspace
+
+This repo is a Cargo workspace with three crates:
+
+- **`yoink-core`** — pure library: vault format, crypto, model,
+  generator. No platform deps. Frontends provide their own storage
+  implementation via the `VaultReader` / `VaultWriter` traits.
+- **`yoink-desktop`** — the TUI + CLI binary that ships as `yoink`.
+- **`yoink-mobile`** — Dioxus read-only UI; runs as a desktop preview
+  today (`cargo run -p yoink-mobile`), targets iOS/Android once the
+  platform bridges land. See
+  [USERGUIDE → Mobile (preview)](USERGUIDE.md#mobile-preview).
 
 ## Quickstart
 
@@ -57,17 +70,32 @@ yoink get github -c      # find "github" and copy password (15s auto-clear)
 yoink gen --length 24    # generate a 24-char password
 ```
 
+## Onboarding a new machine
+
+Put your `vault.yoink` inside a folder that's already synced by your
+cloud drive client of choice (Drive, iCloud, OneDrive, Dropbox, ...).
+On the new machine:
+
+```bash
+yoink adopt ~/Dropbox/yoink/vault.yoink
+yoink                    # unlock with your master password
+```
+
+…or just launch `yoink` and pick **Use existing vault** from the
+first-run menu. See [USERGUIDE.md](USERGUIDE.md#syncing-across-machines)
+for the details. Yoink never talks to cloud APIs — sync is your cloud
+client's job; yoink just reads the file.
+
 ## Where's the vault?
 
-By default it's stored under the OS data dir:
+By default, both the vault and the unencrypted config live under
+**`~/.yoink/`** on every platform:
 
-- macOS: `~/Library/Application Support/dev.yoink.yoink/vault.yoink`
-- Linux: `~/.local/share/yoink/vault.yoink`
-- Windows: `%APPDATA%\yoink\yoink\data\vault.yoink`
-
-Plus a rotating `vault.yoink.bak` next to it. You can change the
-location from **Settings → Vault location** inside the TUI; the override
-is stored in `<config-dir>/yoink/config.toml`.
+- `~/.yoink/vault.yoink` — the encrypted vault
+- `~/.yoink/vault.yoink.bak` — rotating backup of the previous version
+- `~/.yoink/config.toml` — unencrypted preferences (holds the
+  `vault_path` override if you change the location via **Settings →
+  Vault location** inside the TUI)
 
 ## Vault format
 
@@ -94,6 +122,13 @@ categories, and legacy-format migration. 31 tests at last count.
 
 See **[USERGUIDE.md](USERGUIDE.md)** for the full keymap, every screen,
 every CLI subcommand, and troubleshooting.
+
+## For contributors
+
+See **[docs/DEVELOPING.md](docs/DEVELOPING.md)** for the developer
+reference: architecture, vault format spec, crypto details, the
+storage / platform trait contracts, the mobile JNI ↔ Kotlin bridge
+pattern, build pipelines, testing strategy, and a file index.
 
 ## License
 
