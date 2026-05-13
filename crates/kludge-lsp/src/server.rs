@@ -124,8 +124,22 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
         let stdin = child.stdin.take().unwrap();
         let stdin_writer = stdin_to_async_write(stdin);
 
+        // Wrap run_buffered in catch_unwind. async-lsp 0.2.4 panics
+        // with `Sender is alive` when its internal rx returns None
+        // — happens when the LSP server child exits before we tear
+        // mainloop down cleanly (typescript-language-server is the
+        // canary). The panic would normally kill kludge entirely.
+        // Catching here keeps the editor alive; this LSP session is
+        // dead, but the rest of kludge continues running. The user
+        // sees the buffer without LSP-driven diagnostics / hover /
+        // completion, which is the same behaviour as if the binary
+        // wasn't on PATH.
+        use futures::FutureExt;
         tokio::spawn(async move {
-            let _ = mainloop.run_buffered(stdout, stdin_writer).await;
+            let fut = std::panic::AssertUnwindSafe(
+                mainloop.run_buffered(stdout, stdin_writer),
+            );
+            let _ = fut.catch_unwind().await;
         });
 
         if init_server(&mut server, &root).await.is_err() {
