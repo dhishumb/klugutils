@@ -99,7 +99,42 @@ enum DapCommand {
         thread_id: i64,
         result_tx: oneshot::Sender<Result<Vec<StackFrame>, String>>,
     },
+    /// Fetch the variable scopes for a stack frame. Each scope has
+    /// a `variablesReference` we then resolve via `Variables`.
+    Scopes {
+        frame_id: i64,
+        result_tx: oneshot::Sender<Result<Vec<Scope>, String>>,
+    },
+    /// Fetch variables for a given reference (a scope's, or another
+    /// variable's children).
+    Variables {
+        variables_reference: i64,
+        result_tx: oneshot::Sender<Result<Vec<Variable>, String>>,
+    },
     Terminate,
+}
+
+/// One variable scope (Locals, Globals, Registers, …) under a stack
+/// frame. `variables_reference` is the handle we pass to a
+/// follow-up `Variables` request to actually fetch the variables in
+/// the scope.
+#[derive(Debug, Clone)]
+pub struct Scope {
+    pub name: String,
+    pub variables_reference: i64,
+    pub expensive: bool,
+}
+
+/// One variable in a scope (or a child of a structured variable).
+/// `variables_reference > 0` means this variable has children we
+/// could expand by sending another `Variables` request — v1 doesn't
+/// expand; the user sees the flat top-level list.
+#[derive(Debug, Clone)]
+pub struct Variable {
+    pub name: String,
+    pub value: String,
+    pub ty: Option<String>,
+    pub variables_reference: i64,
 }
 
 /// One frame in a stopped thread's stack trace. We strip everything
@@ -184,6 +219,44 @@ impl DapSession {
     }
     pub fn terminate(&self) {
         let _ = self.cmd_tx.send(DapCommand::Terminate);
+    }
+
+    /// Request scopes for `frame_id`. Each scope's `variables_reference`
+    /// can be passed to `variables` to fetch its contents.
+    pub fn scopes(
+        &self,
+        frame_id: i64,
+    ) -> std_mpsc::Receiver<Result<Vec<Scope>, String>> {
+        let (sync_tx, sync_rx) = std_mpsc::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(DapCommand::Scopes {
+            frame_id,
+            result_tx,
+        });
+        self.rt.spawn(async move {
+            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
+            let _ = sync_tx.send(result);
+        });
+        sync_rx
+    }
+
+    /// Request variables for a given reference (a scope or a
+    /// structured variable's children).
+    pub fn variables(
+        &self,
+        variables_reference: i64,
+    ) -> std_mpsc::Receiver<Result<Vec<Variable>, String>> {
+        let (sync_tx, sync_rx) = std_mpsc::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(DapCommand::Variables {
+            variables_reference,
+            result_tx,
+        });
+        self.rt.spawn(async move {
+            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
+            let _ = sync_tx.send(result);
+        });
+        sync_rx
     }
 
     /// Request the stack of `thread_id`. Used by the editor on every
@@ -715,6 +788,62 @@ async fn handle_command(
                 }
             });
         }
+        DapCommand::Scopes { frame_id, result_tx } => {
+            let args = serde_json::json!({ "frameId": frame_id });
+            let rx = match register_and_send(state, writer, "scopes", args, trace).await {
+                Ok(rx) => rx,
+                Err(e) => {
+                    let _ = result_tx.send(Err(e));
+                    return true;
+                }
+            };
+            tokio::spawn(async move {
+                let response = rx.await.map_err(|_| "dap: scopes response dropped".to_string());
+                match response {
+                    Ok(Message::Response { body, success, message, .. }) => {
+                        if success {
+                            let _ = result_tx.send(Ok(parse_scopes(&body)));
+                        } else {
+                            let _ = result_tx.send(Err(message.unwrap_or_else(|| "scopes failed".into())));
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = result_tx.send(Err("scopes: unexpected message".into()));
+                    }
+                    Err(e) => {
+                        let _ = result_tx.send(Err(e));
+                    }
+                }
+            });
+        }
+        DapCommand::Variables { variables_reference, result_tx } => {
+            let args = serde_json::json!({ "variablesReference": variables_reference });
+            let rx = match register_and_send(state, writer, "variables", args, trace).await {
+                Ok(rx) => rx,
+                Err(e) => {
+                    let _ = result_tx.send(Err(e));
+                    return true;
+                }
+            };
+            tokio::spawn(async move {
+                let response = rx.await.map_err(|_| "dap: variables response dropped".to_string());
+                match response {
+                    Ok(Message::Response { body, success, message, .. }) => {
+                        if success {
+                            let _ = result_tx.send(Ok(parse_variables(&body)));
+                        } else {
+                            let _ = result_tx.send(Err(message.unwrap_or_else(|| "variables failed".into())));
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = result_tx.send(Err("variables: unexpected message".into()));
+                    }
+                    Err(e) => {
+                        let _ = result_tx.send(Err(e));
+                    }
+                }
+            });
+        }
         DapCommand::Terminate => {
             let _ = send_request(state, writer, "disconnect", serde_json::json!({ "terminateDebuggee": true }), trace).await;
             let _ = event_tx.send(DapEvent::Terminated);
@@ -722,6 +851,43 @@ async fn handle_command(
         }
     }
     true
+}
+
+fn parse_scopes(body: &Value) -> Vec<Scope> {
+    body.get("scopes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|s| Scope {
+                    name: s.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    variables_reference: s
+                        .get("variablesReference")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                    expensive: s.get("expensive").and_then(|v| v.as_bool()).unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_variables(body: &Value) -> Vec<Variable> {
+    body.get("variables")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|v| Variable {
+                    name: v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    value: v.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    ty: v.get("type").and_then(|x| x.as_str()).map(String::from),
+                    variables_reference: v
+                        .get("variablesReference")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn handle_incoming(

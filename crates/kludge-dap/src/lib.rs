@@ -18,6 +18,6 @@ mod server;
 mod trace;
 
 pub use config::{DebugConfig, LaunchConfig, LaunchVars, lang_for_ext, load_config};
-pub use manager::{DapEvent, DapManager, DapSession, ResolvedBreakpoint, StackFrame};
+pub use manager::{DapEvent, DapManager, DapSession, ResolvedBreakpoint, Scope, StackFrame, Variable};
 pub use protocol::StoppedReason;
 pub use trace::DapTrace;

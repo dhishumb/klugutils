@@ -33,7 +33,9 @@ use serde::{Deserialize, Serialize};
 use kludge_buffer::{Buffer, EditOutcome, StatusKind};
 use kludge_config::Config;
 use kludge_lsp::LspManager;
-use kludge_dap::{DapEvent, DapManager, DapSession, LaunchConfig, LaunchVars, StoppedReason};
+use kludge_dap::{
+    DapEvent, DapManager, DapSession, LaunchConfig, LaunchVars, Scope, StoppedReason, Variable,
+};
 use std::sync::mpsc as std_mpsc;
 use kludge_storage::KvStore;
 use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction, TabRole};
@@ -83,6 +85,15 @@ pub struct EditorTab {
     /// the response lands the editor seeks the active buffer to the
     /// top frame's file/line.
     dap_stack_rx: Option<std_mpsc::Receiver<Result<Vec<kludge_dap::StackFrame>, String>>>,
+    /// Sticky receivers for the in-flight scopes / variables
+    /// requests that follow `Stopped`. Drained in `drain_dap_events`.
+    dap_scopes_rx: Option<std_mpsc::Receiver<Result<Vec<Scope>, String>>>,
+    dap_variables_rx: Option<std_mpsc::Receiver<Result<Vec<Variable>, String>>>,
+    /// Current variables for the top frame's first scope (typically
+    /// "Locals"). Rendered in the right half of the debug panel
+    /// when the program is stopped.
+    dap_variables: Vec<Variable>,
+    dap_scope_name: Option<String>,
     /// Coarse state shown in the modeline.
     dap_state: DapState,
     /// Active launch-config picker, opened by F5 when there's no
@@ -205,6 +216,10 @@ impl EditorTab {
             dap_session: None,
             dap_events: None,
             dap_stack_rx: None,
+            dap_scopes_rx: None,
+            dap_variables_rx: None,
+            dap_variables: Vec::new(),
+            dap_scope_name: None,
             dap_state: DapState::Idle,
             dap_picker: None,
             dap_panel_open: false,
@@ -2698,11 +2713,15 @@ impl EditorTab {
                 self.dap_step_over();
                 true
             }
-            (KeyCode::F(11), KeyModifiers::NONE) => {
+            // F11 is "Show Desktop" on macOS by default. F8 is
+            // an alias for step-into so the user doesn't need to
+            // reach for the OS keyboard preferences.
+            (KeyCode::F(11), KeyModifiers::NONE) | (KeyCode::F(8), KeyModifiers::NONE) => {
                 self.dap_step_in();
                 true
             }
-            (KeyCode::F(11), KeyModifiers::SHIFT) => {
+            (KeyCode::F(11), KeyModifiers::SHIFT)
+            | (KeyCode::F(8), KeyModifiers::SHIFT) => {
                 self.dap_step_out();
                 true
             }
@@ -2804,7 +2823,11 @@ impl EditorTab {
             KeyCode::Esc => {
                 self.dap_picker = None;
             }
-            KeyCode::Enter => {
+            // F5 (or Enter) confirms the current selection. F5
+            // because the user's muscle memory is "F5 to go" —
+            // requiring Enter to commit the picker felt like a
+            // second separate gesture.
+            KeyCode::Enter | KeyCode::F(5) => {
                 self.dap_launch_picked();
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -2951,7 +2974,18 @@ impl EditorTab {
     fn render_dap_panel(&self, frame: &mut Frame, area: Rect) {
         let Some(dap) = self.dap.as_ref() else { return };
         let trace = dap.trace();
-        let cap = area.height.saturating_sub(2) as usize;
+
+        // Split horizontally when we have variables to show.
+        let (trace_area, vars_area) = if !self.dap_variables.is_empty() {
+            let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Length(40)])
+                .split(area);
+            (cols[0], Some(cols[1]))
+        } else {
+            (area, None)
+        };
+
+        // --- trace half ---
+        let cap = trace_area.height.saturating_sub(2) as usize;
         let lines_raw = trace.recent_lines(cap.max(1) * 2);
         let lines: Vec<Line> = lines_raw
             .iter()
@@ -2974,13 +3008,64 @@ impl EditorTab {
             .borders(Borders::ALL)
             .title(title)
             .border_style(Style::default().fg(Color::DarkGray));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
+        let inner = block.inner(trace_area);
+        frame.render_widget(block, trace_area);
         let body = ratatui::text::Text::from(lines);
         frame.render_widget(
             Paragraph::new(body).wrap(Wrap { trim: false }),
             inner,
         );
+
+        // --- variables half ---
+        if let Some(rect) = vars_area {
+            self.render_dap_variables(frame, rect);
+        }
+    }
+
+    fn render_dap_variables(&self, frame: &mut Frame, area: Rect) {
+        let scope_label = self
+            .dap_scope_name
+            .as_deref()
+            .unwrap_or("Locals");
+        let title = format!(" {scope_label} ({}) ", self.dap_variables.len());
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(Color::LightYellow));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let items: Vec<ListItem> = self
+            .dap_variables
+            .iter()
+            .map(|v| {
+                let type_span = v
+                    .ty
+                    .as_deref()
+                    .map(|t| {
+                        Span::styled(
+                            format!(" :{t}"),
+                            Style::default().fg(Color::DarkGray),
+                        )
+                    })
+                    .unwrap_or_else(|| Span::raw(""));
+                let value_compact: String = v.value.chars().take(48).collect();
+                let value_suffix = if v.value.chars().count() > 48 { "…" } else { "" };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        v.name.clone(),
+                        Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD),
+                    ),
+                    type_span,
+                    Span::raw(" "),
+                    Span::styled(
+                        format!("= {value_compact}{value_suffix}"),
+                        Style::default().fg(Color::Gray),
+                    ),
+                ]))
+            })
+            .collect();
+        let list = List::new(items);
+        frame.render_widget(list, inner);
     }
 
     fn dap_terminate(&mut self) {
@@ -3094,6 +3179,7 @@ impl EditorTab {
                     if let Some(top) = frames.first() {
                         let file = top.file.clone();
                         let line = top.line;
+                        let frame_id = top.id;
                         if let DapState::Stopped { file: f, line: l, .. } = &mut self.dap_state {
                             *f = file.clone();
                             *l = line;
@@ -3102,12 +3188,48 @@ impl EditorTab {
                         if let (Some(file), Some(line)) = (file, line) {
                             self.seek_to_stopped(&file, line);
                         }
+                        // Kick off the scopes request for the top
+                        // frame. Variables will be fetched once the
+                        // scopes response lands.
+                        if let Some(s) = &self.dap_session {
+                            self.dap_scopes_rx = Some(s.scopes(frame_id));
+                        }
                     }
                 }
                 Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     // Put it back; response hasn't landed yet.
                     self.dap_stack_rx = Some(rx);
+                }
+            }
+        }
+        // Pending scopes → kick off variables for the first scope.
+        if let Some(rx) = self.dap_scopes_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(scopes)) => {
+                    if let Some(first) = scopes.into_iter().find(|s| !s.expensive) {
+                        self.dap_scope_name = Some(first.name.clone());
+                        if let Some(s) = &self.dap_session {
+                            self.dap_variables_rx =
+                                Some(s.variables(first.variables_reference));
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.dap_scopes_rx = Some(rx);
+                }
+            }
+        }
+        // Pending variables → store + render.
+        if let Some(rx) = self.dap_variables_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(vars)) => {
+                    self.dap_variables = vars;
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.dap_variables_rx = Some(rx);
                 }
             }
         }
@@ -3175,14 +3297,20 @@ impl EditorTab {
                     file: file.clone(),
                     line,
                 };
-                // Adapters often don't carry file/line in `stopped`; if
-                // missing, request a stackTrace so we can seek the
-                // buffer.
-                if file.is_none() || line.is_none() {
-                    if let Some(s) = &self.dap_session {
-                        self.dap_stack_rx = Some(s.stack_trace(thread_id));
-                    }
-                } else if let (Some(file), Some(line)) = (file, line) {
+                self.dap_variables.clear();
+                self.dap_scope_name = None;
+                // Force the debug panel open on every stop so the
+                // variables are visible without the user having to
+                // remember <space>Dp.
+                self.dap_panel_open = true;
+                // Always fetch stack so we get the frame id for the
+                // scopes/variables follow-up. If the stopped event
+                // didn't carry file/line, the stack trace also
+                // gives us where to seek the buffer.
+                if let Some(s) = &self.dap_session {
+                    self.dap_stack_rx = Some(s.stack_trace(thread_id));
+                }
+                if let (Some(file), Some(line)) = (file, line) {
                     self.seek_to_stopped(&file, line);
                 }
                 self.set_status(
@@ -3192,6 +3320,8 @@ impl EditorTab {
             }
             DapEvent::Continued => {
                 self.dap_state = DapState::Running;
+                self.dap_variables.clear();
+                self.dap_scope_name = None;
                 for buf in self.buffers.iter_mut() {
                     buf.set_dap_exec_line(None);
                 }
@@ -3200,6 +3330,10 @@ impl EditorTab {
                 self.dap_session = None;
                 self.dap_events = None;
                 self.dap_stack_rx = None;
+                self.dap_scopes_rx = None;
+                self.dap_variables_rx = None;
+                self.dap_variables.clear();
+                self.dap_scope_name = None;
                 self.dap_state = DapState::Idle;
                 for buf in self.buffers.iter_mut() {
                     buf.set_dap_exec_line(None);
@@ -3210,6 +3344,10 @@ impl EditorTab {
                 self.dap_session = None;
                 self.dap_events = None;
                 self.dap_stack_rx = None;
+                self.dap_scopes_rx = None;
+                self.dap_variables_rx = None;
+                self.dap_variables.clear();
+                self.dap_scope_name = None;
                 self.dap_state = DapState::Idle;
                 for buf in self.buffers.iter_mut() {
                     buf.set_dap_exec_line(None);
