@@ -428,7 +428,11 @@ impl NotesTab {
             }
             KeyCode::Char('R') => self.reload(),
             KeyCode::Char('/') => self.mode = Mode::Filter(String::new()),
-            KeyCode::Char('\\') => self.start_search(),
+            // `\` would collide with the global chat-toggle shortcut
+            // (app.rs::cycle_chat_state) since Notes browse mode
+            // doesn't capture input. `s` for "search" is unused
+            // globally.
+            KeyCode::Char('s') => self.start_search(),
             _ => {}
         }
     }
@@ -754,7 +758,7 @@ impl Tab for NotesTab {
                 ("e", "edit"),
                 ("d", "delete"),
                 ("/", "filter"),
-                ("\\", "vector search"),
+                ("s", "vector search"),
             ],
         }
     }
@@ -772,7 +776,7 @@ impl Tab for NotesTab {
                     ("d", "Delete (y to confirm)"),
                     ("R", "Reload from store"),
                     ("/", "Substring filter on title"),
-                    ("\\", "Vector search prompt"),
+                    ("s", "Vector search prompt"),
                 ],
             },
             HelpSection {

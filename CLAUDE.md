@@ -852,12 +852,11 @@ refuses `:wq` today); on `EditOutcome::Quit { force: false }` the
 tab reads the file back, parses `# Title` out of the first line,
 and upserts. `force: true` discards.
 
-The `\` keymap conflicts with the global chat-toggle (`app.rs:467`)
-— that's filed in the polish backlog. Until it's renamed, the
-documented vector-search trigger is `\` but the global wins in
-browse mode. Modal contexts (filter, editing, delete confirm)
-capture all input via `Tab::captures_input`, so once you're in a
-modal the conflict is invisible.
+Vector search is bound to `s` in browse mode — `\` was the original
+plan but collides with the global chat-toggle since Notes browse
+mode doesn't capture input. Modal contexts (filter, editing, delete
+confirm) capture every key via `Tab::captures_input`, so global
+shortcuts are inert inside them.
 
 ## Working agreements for AI contributors
 
