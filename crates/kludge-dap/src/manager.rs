@@ -451,6 +451,22 @@ fn adapter_args(name: &str) -> Vec<String> {
 struct ActorState {
     seq: u64,
     pending: HashMap<u64, oneshot::Sender<Message>>,
+    /// Tracks where we are in the spec handshake. Used to chain
+    /// initialize → launch from inside `handle_incoming` without
+    /// awaiting on a oneshot before the main loop is even running
+    /// — that deadlocks because the reader puts the response on
+    /// the inbox that nothing drains until the loop starts.
+    handshake: HandshakePhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandshakePhase {
+    SentInitialize,
+    SentLaunch,
+    /// We've received the `initialized` event and forwarded it to
+    /// the editor. From here on out the editor drives setBreakpoints
+    /// + configurationDone.
+    Initialized,
 }
 
 async fn run_actor(
@@ -466,27 +482,18 @@ async fn run_actor(
     let state = std::sync::Arc::new(AsyncMutex::new(ActorState {
         seq: 1,
         pending: HashMap::new(),
+        handshake: HandshakePhase::SentInitialize,
     }));
 
-    // ---- spec-compliant handshake ----
+    // ---- handshake kick-off ----
     //
-    // Per the DAP spec, the correct sequence is:
-    //   C → A: initialize
-    //   A → C: initialize response (capabilities)
-    //   C → A: launch
-    //   A → C: launch response
-    //   A → C: initialized event (when adapter is ready to receive config)
-    //   C → A: setBreakpoints (for each source file)
-    //   C → A: configurationDone
-    //   ...   program runs
-    //
-    // We previously fired initialize and launch back-to-back with no
-    // awaits — some adapters (lldb-dap, debugpy) silently stall in
-    // that order. Now we await each response. `setBreakpoints` +
-    // `configurationDone` still happen in the editor's
-    // `DapEvent::Initialized` handler so the breakpoint state is
-    // current at the moment they're sent.
-    if let Err(e) = send_request_for_body(
+    // Per spec the client awaits each response. We can't `.await`
+    // for the response *here* — responses arrive on `inbox_rx`
+    // which only the main `select!` loop below drains; awaiting
+    // would deadlock. Instead we fire `initialize` fire-and-forget
+    // and let the main loop chain `launch` from inside
+    // `handle_incoming` when the initialize response lands.
+    if let Err(e) = send_request(
         &state,
         &mut io.writer,
         "initialize",
@@ -495,7 +502,7 @@ async fn run_actor(
     )
     .await
     {
-        trace.log_note(&format!("initialize failed: {e}"));
+        trace.log_note(&format!("initialize send failed: {e}"));
         let _ = event_tx.send(DapEvent::Output {
             category: "stderr".into(),
             text: format!("initialize: {e}"),
@@ -503,27 +510,8 @@ async fn run_actor(
         let _ = event_tx.send(DapEvent::Terminated);
         return;
     }
-    trace.log_note("initialize response received");
-
-    let launch_args_val = launch_args(&launch);
-    if let Err(e) = send_request_for_body(
-        &state,
-        &mut io.writer,
-        "launch",
-        launch_args_val,
-        &trace,
-    )
-    .await
-    {
-        trace.log_note(&format!("launch failed: {e}"));
-        let _ = event_tx.send(DapEvent::Output {
-            category: "stderr".into(),
-            text: format!("launch: {e}"),
-        });
-        let _ = event_tx.send(DapEvent::Terminated);
-        return;
-    }
-    trace.log_note("launch response received; waiting for initialized event");
+    trace.log_note("initialize sent, awaiting response via main loop");
+    let pending_launch_args = launch_args(&launch);
 
     // ---- main loop ----
     loop {
@@ -536,6 +524,53 @@ async fn run_actor(
             }
             msg = inbox_rx.recv() => {
                 let Some(msg) = msg else { break };
+                // Drive the spec handshake state machine: when
+                // initialize's response lands, send launch; when
+                // launch's response lands, just transition state
+                // (the editor sends setBreakpoints + configurationDone
+                // from its `Initialized` event handler).
+                if let Message::Response { command, success, .. } = &msg {
+                    let phase = state.lock().await.handshake;
+                    if !success {
+                        trace.log_note(&format!(
+                            "handshake: {command} response failure at phase {phase:?}"
+                        ));
+                    } else if phase == HandshakePhase::SentInitialize && command == "initialize" {
+                        trace.log_note("initialize response received; sending launch");
+                        let args = pending_launch_args.clone();
+                        if let Err(e) = send_request(
+                            &state,
+                            &mut io.writer,
+                            "launch",
+                            args,
+                            &trace,
+                        )
+                        .await
+                        {
+                            trace.log_note(&format!("launch send failed: {e}"));
+                            let _ = event_tx.send(DapEvent::Output {
+                                category: "stderr".into(),
+                                text: format!("launch: {e}"),
+                            });
+                            let _ = event_tx.send(DapEvent::Terminated);
+                            break;
+                        }
+                        state.lock().await.handshake = HandshakePhase::SentLaunch;
+                    } else if phase == HandshakePhase::SentLaunch && command == "launch" {
+                        trace.log_note(
+                            "launch response received; waiting for initialized event",
+                        );
+                        // We don't transition to Initialized until
+                        // the *event* lands — some adapters take a
+                        // moment after the response before they're
+                        // ready for setBreakpoints / configurationDone.
+                    }
+                }
+                if let Message::Event { event, .. } = &msg {
+                    if event == "initialized" {
+                        state.lock().await.handshake = HandshakePhase::Initialized;
+                    }
+                }
                 handle_incoming(msg, &state, &event_tx).await;
             }
         }
