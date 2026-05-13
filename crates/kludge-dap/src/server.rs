@@ -67,6 +67,22 @@ pub fn spawn_adapter(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    // Put the adapter (and everything it forks — debugpy.launcher,
+    // the debuggee python, …) into its own process group, detached
+    // from kludge's controlling terminal. Without this, debugpy's
+    // grandchild python tries to read/write /dev/tty, which steals
+    // the foreground process group; kludge then gets SIGTTOU on its
+    // next terminal write and is silently suspended (T state in ps).
+    // From the user's perspective kludge "dies" — render frozen, no
+    // keys reaching it — even though the process is just stopped.
+    //
+    // Unix-only. tokio's `process_group(0)` translates to setsid /
+    // setpgid on the child; on Windows we just skip it (DAP on
+    // Windows has its own job-object semantics).
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn()?;
     let stdin = child
         .stdin
