@@ -279,6 +279,31 @@ impl Buffer {
     }
 
     pub fn handle_event(&mut self, event: &Event) -> EditOutcome {
+        // Bracketed-paste: the terminal hands us the whole pasted
+        // string at once instead of a keystroke burst. Only honour
+        // it in insert mode (vim convention — pasting in normal
+        // mode would surprise users by overwriting characters).
+        // edtui itself wires paste to Ctrl+Y / Cmd+Y; this is the
+        // separate terminal-level path.
+        if let Event::Paste(text) = event {
+            if self.readonly {
+                return EditOutcome::Continue;
+            }
+            if !matches!(self.editor.mode, edtui::EditorMode::Insert) {
+                return EditOutcome::Continue;
+            }
+            use edtui::actions::Execute;
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            for ch in text.chars() {
+                if ch == '\n' {
+                    edtui::actions::LineBreak(1).execute(&mut self.editor);
+                } else {
+                    edtui::actions::InsertChar(ch).execute(&mut self.editor);
+                }
+            }
+            self.dirty = true;
+            return EditOutcome::Continue;
+        }
         let Event::Key(key) = event else {
             return EditOutcome::Continue;
         };

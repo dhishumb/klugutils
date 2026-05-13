@@ -562,6 +562,17 @@ impl ChatPane {
         event: &Event,
         ctx_provider: impl FnOnce() -> Option<ChatContext>,
     ) {
+        // Bracketed-paste lands here as a single Paste event. Append
+        // to the input bar — newlines preserved as `\n` so multi-line
+        // prompts paste in cleanly. The user can still hit Enter to
+        // send (single Enter = newline-terminator depending on chat
+        // state, the existing key handler decides).
+        if let Event::Paste(text) = event {
+            for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
+                self.input.push(ch);
+            }
+            return;
+        }
         let Event::Key(key) = event else { return };
         if !key.is_press() {
             return;
