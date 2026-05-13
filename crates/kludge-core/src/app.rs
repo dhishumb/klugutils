@@ -218,7 +218,48 @@ impl App {
                 self.terminal = None;
                 self.term_focused = false;
             }
-            terminal.draw(|frame| self.render(frame))?;
+            // Wrap render in catch_unwind. A panic during render
+            // would normally crash kludge mid-frame and leave the
+            // alt-screen half-drawn — the "the bottom turned into a
+            // terminal" symptom. The panic info is dumped to
+            // ~/.kludge/dap.log via the global hook, so the user
+            // can see what blew up; we just want kludge to keep
+            // running on the next tick.
+            let render_result = {
+                let app_ref = &mut *self;
+                let term_ref = &mut *terminal;
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    term_ref.draw(move |frame| app_ref.render(frame))
+                }))
+            };
+            match render_result {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(payload) => {
+                    let msg = if let Some(s) = payload.downcast_ref::<&'static str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "<opaque>".into()
+                    };
+                    let log_path = dirs::home_dir()
+                        .map(|h| h.join(".kludge").join("dap.log"))
+                        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log"));
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path)
+                    {
+                        use std::io::Write;
+                        let _ = writeln!(f, "[PANIC] caught in render: {msg}");
+                    }
+                    // Don't redraw this frame — the next tick will
+                    // try again. If the panic is deterministic we'll
+                    // pile up [PANIC] lines instead of one crash,
+                    // which is the diagnostic we actually want.
+                }
+            }
             if event::poll(Duration::from_millis(100))? {
                 let evt = event::read()?;
                 self.handle_event(&evt);
