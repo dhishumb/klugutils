@@ -1248,12 +1248,17 @@ fn push_dap_markers(
     dap_breakpoints: &std::collections::BTreeSet<u32>,
     dap_exec_line: Option<u32>,
 ) {
+    // Breakpoints — dim red full-line tint, easy to spot but
+    // doesn't drown the syntax highlighting underneath.
     let bp_style = Style::default()
-        .bg(Color::Rgb(60, 18, 20))
+        .bg(Color::Rgb(70, 20, 22))
         .fg(Color::LightRed);
+    // Execution line — bright, saturated yellow + bold so the eye
+    // lands here first. This is the user's "where am I right
+    // now" indicator.
     let exec_style = Style::default()
-        .bg(Color::Rgb(64, 52, 12))
-        .fg(Color::LightYellow)
+        .bg(Color::Rgb(200, 160, 30))
+        .fg(Color::Black)
         .add_modifier(Modifier::BOLD);
     let row_count = editor.lines.len();
     for &line_1based in dap_breakpoints {

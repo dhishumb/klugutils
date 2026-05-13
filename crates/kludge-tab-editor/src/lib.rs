@@ -1164,35 +1164,43 @@ impl Tab for EditorTab {
             return;
         }
 
-        // Reserve a bottom strip for the debug-output panel when
-        // it's toggled on (and we have a DAP trace to read from).
-        // 10 lines is enough to see the last few message
-        // round-trips without dominating the editor.
+        // Reserve a 1-line banner at the very top of the editor
+        // body when the debugger is active. Bright, full-width,
+        // impossible to miss — that addresses the "is it stopped
+        // or running?" confusion the per-pane modeline can't carry
+        // on its own.
+        let show_dap_banner = !matches!(self.dap_state, DapState::Idle);
         let show_dap_panel = self.dap_panel_open && self.dap.is_some();
-        let v = if show_dap_panel {
-            Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Fill(1),
-                Constraint::Length(10),
-                Constraint::Length(1),
-            ])
-            .split(body_area)
-        } else {
-            Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Fill(1),
-                Constraint::Length(1),
-            ])
-            .split(body_area)
-        };
-        self.render_buffer_bar(frame, v[0]);
-        self.render_layout(frame, v[1]);
-        if show_dap_panel {
-            self.render_dap_panel(frame, v[2]);
-            self.render_status(frame, v[3]);
-        } else {
-            self.render_status(frame, v[2]);
+
+        // Build the constraints dynamically: optional banner →
+        // buffer-bar → buffers → optional output panel → status.
+        let mut constraints: Vec<Constraint> = Vec::with_capacity(5);
+        if show_dap_banner {
+            constraints.push(Constraint::Length(1)); // banner
         }
+        constraints.push(Constraint::Length(1)); // buffer bar
+        constraints.push(Constraint::Fill(1));    // buffers
+        if show_dap_panel {
+            constraints.push(Constraint::Length(10));
+        }
+        constraints.push(Constraint::Length(1));  // status
+
+        let v = Layout::vertical(constraints).split(body_area);
+        let mut idx = 0;
+        if show_dap_banner {
+            self.render_dap_banner(frame, v[idx]);
+            idx += 1;
+        }
+        self.render_buffer_bar(frame, v[idx]);
+        idx += 1;
+        self.render_layout(frame, v[idx]);
+        idx += 1;
+        if show_dap_panel {
+            self.render_dap_panel(frame, v[idx]);
+            idx += 1;
+        }
+        self.render_status(frame, v[idx]);
+
         if self.dap_picker.is_some() {
             self.render_dap_picker(frame, area);
         }
@@ -2889,6 +2897,54 @@ impl EditorTab {
                 Style::default().fg(Color::DarkGray),
             )])),
             layout[2],
+        );
+    }
+
+    fn render_dap_banner(&self, frame: &mut Frame, area: Rect) {
+        let (label, bg, fg, hint) = match &self.dap_state {
+            DapState::Idle => return,
+            DapState::Initializing => (
+                "⟳ INITIALIZING".to_string(),
+                Color::LightMagenta,
+                Color::Black,
+                "waiting for adapter…".to_string(),
+            ),
+            DapState::Running => (
+                "▶ RUNNING".to_string(),
+                Color::LightGreen,
+                Color::Black,
+                "<space>Ds = stop · F9 (or <space>Db) to set breakpoint".to_string(),
+            ),
+            DapState::Stopped { reason, file, line, .. } => {
+                let loc = match (file, line) {
+                    (Some(f), Some(l)) => {
+                        let name = f
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        format!("at {name}:{l}")
+                    }
+                    _ => String::new(),
+                };
+                (
+                    format!("⏸ STOPPED ({reason:?}) {loc}").trim().to_string(),
+                    Color::LightYellow,
+                    Color::Black,
+                    "<space>Dn = next · <space>Di = into · <space>Do = out · <space>Dc = continue".to_string(),
+                )
+            }
+        };
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {label} "),
+                Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(hint, Style::default().fg(Color::Gray)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line).style(Style::default().bg(Color::Rgb(28, 28, 32))),
+            area,
         );
     }
 
