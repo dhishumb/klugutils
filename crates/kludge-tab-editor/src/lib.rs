@@ -3423,23 +3423,23 @@ impl EditorTab {
             }
         }
 
-        // Layout: while *stopped* we always show the split (trace
-        // on the left, variables on the right) — even if variables
-        // haven't arrived yet — so F10 doesn't briefly collapse the
-        // panel to a full-width trace stream that looks like a
-        // terminal. While running / initializing there's no frame
-        // to inspect, so the trace gets the whole panel.
+        // Layout is stable for the entire life of the panel: trace
+        // on the left, variables on the right. F10 transitions the
+        // session Stopped→Running→Stopped within a few ms, and the
+        // previous variant that hid the variables column whenever
+        // !Stopped (or whenever variables was empty) flashed a
+        // full-width trace stream — visually identical to a
+        // terminal swallowing the chat area. Keep the split even
+        // while running / fetching; the variables widget owns its
+        // own "(fetching…)" / "(no frame)" placeholder text.
         //
         // Width: ~40% of the panel, capped between 35 and 80 cols.
-        let stopped = matches!(self.dap_state, DapState::Stopped { .. });
-        let (trace_area, vars_area) = if stopped {
+        let (trace_area, vars_area) = {
             let total = area.width;
             let vars_w = ((total as u32 * 4 / 10) as u16).clamp(35, 80).min(total.saturating_sub(20));
             let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Length(vars_w)])
                 .split(area);
             (cols[0], Some(cols[1]))
-        } else {
-            (area, None)
         };
 
         self.render_dap_trace(frame, trace_area, self.dap_pane_focus == DapPaneFocus::Output);
@@ -3504,15 +3504,15 @@ impl EditorTab {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        // Empty + stopped means we're mid-fetch (stack → scopes →
-        // variables happens after every Stopped event). Render a
-        // placeholder so the column doesn't look like an empty
-        // terminal void.
+        // Placeholder for the empty case. Always shown — the layout
+        // never collapses the variables column anymore, so the
+        // panel still has a stable shape across F10/step boundaries.
         if self.dap_variables.is_empty() {
-            let hint = if matches!(self.dap_state, DapState::Stopped { .. }) {
-                "fetching variables…"
-            } else {
-                "(no frame — run program to inspect)"
+            let hint = match &self.dap_state {
+                DapState::Stopped { .. } => "fetching variables…",
+                DapState::Running => "running — F5 to continue, F10 to step",
+                DapState::Initializing => "initializing adapter…",
+                DapState::Idle => "(no session — F5 to launch)",
             };
             frame.render_widget(
                 Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
