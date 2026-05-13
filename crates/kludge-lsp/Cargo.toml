@@ -12,3 +12,4 @@ lsp-types = "0.95.1"
 tower = "0.5.3"
 tokio-util = { version = "0.7.18", features = ["compat"] }
 futures = "0.3.32"
+dirs = "5"

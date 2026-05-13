@@ -113,7 +113,12 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
             .current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            // Capture stderr so we can route fatal startup errors
+            // (typescript-language-server's "node not found", e.g.)
+            // to ~/.kludge/dap.log instead of /dev/null. Helps the
+            // user diagnose why LSP didn't come up without a global
+            // tracing dance.
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
         {
@@ -123,6 +128,29 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
         let stdout = child.stdout.take().unwrap().compat();
         let stdin = child.stdin.take().unwrap();
         let stdin_writer = stdin_to_async_write(stdin);
+
+        // Drain stderr → dap.log with a per-server prefix. Best-
+        // effort: any error tearing this down is silently ignored.
+        if let Some(stderr) = child.stderr.take() {
+            let program = spec.program.to_string();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let mut reader = BufReader::new(stderr).lines();
+                let log_path = dirs::home_dir()
+                    .map(|h| h.join(".kludge").join("dap.log"))
+                    .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log"));
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path)
+                    {
+                        use std::io::Write;
+                        let _ = writeln!(f, "[lsp:{program}] {line}");
+                    }
+                }
+            });
+        }
 
         // Wrap run_buffered in catch_unwind. async-lsp 0.2.4 panics
         // with `Sender is alive` when its internal rx returns None
