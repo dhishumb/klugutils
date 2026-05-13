@@ -300,20 +300,23 @@ impl DapManager {
                 }
                 AdapterTransport::Tcp => {
                     // delve's `dlv dap` listens on TCP and prints
-                    // "DAP server listening at: 127.0.0.1:NNNNN" to
-                    // stderr. Wait for that line, then connect.
+                    // "DAP server listening at: 127.0.0.1:NNNNN" —
+                    // to STDOUT (it uses `fmt.Printf` in delve's
+                    // dapCmd). We watch both streams so future TCP
+                    // adapters that route to stderr still work.
                     let stderr = match stderr {
                         Some(s) => s,
                         None => {
                             trace.log_note(
-                                "tcp transport requested but no child stderr to read listen address from",
+                                "tcp transport requested but no child stderr to read",
                             );
                             let _ = event_tx_for_actor.send(DapEvent::Terminated);
                             return;
                         }
                     };
                     let (addr_tx, addr_rx) = tokio::sync::oneshot::channel::<String>();
-                    server::spawn_stderr_tracer_with_listener_extract(
+                    server::spawn_tcp_addr_extract(
+                        stdout,
                         stderr,
                         trace.clone(),
                         addr_tx,
@@ -343,12 +346,12 @@ impl DapManager {
                             return;
                         }
                     };
-                    // Drop the now-unused stdin/stdout pipes (delve
-                    // ignores them once it's on TCP) but keep
-                    // `child` alive to terminate the adapter on
-                    // session end via kill_on_drop.
+                    // Drop the now-unused stdin pipe (delve ignores
+                    // it once it's on TCP). `stdout` is already
+                    // owned by the extractor task. `child` stays
+                    // alive so kill_on_drop tears down delve on
+                    // session end.
                     drop(stdin);
-                    drop(stdout);
                     trace.log_note(&format!("tcp: connecting to {addr}"));
                     match server::connect_tcp(child, &addr).await {
                         Ok(io) => io,

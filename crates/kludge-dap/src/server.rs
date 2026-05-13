@@ -86,25 +86,49 @@ pub fn spawn_stderr_tracer(stderr: ChildStderr, trace: DapTrace) {
     });
 }
 
-/// Same as `spawn_stderr_tracer` but with a `tx` channel so the
-/// caller (the `tcp` connect path) can also extract the
-/// `"DAP server listening at: 127.0.0.1:NNNNN"` line that delve
-/// prints to stderr before we know what port to connect to. Sends
-/// the address string (no `127.0.0.1:` prefix) on first match,
-/// then continues forwarding all lines to the trace.
-pub fn spawn_stderr_tracer_with_listener_extract(
+/// TCP transport helper — watches BOTH child stdout and child
+/// stderr for the listen-address line (`DAP server listening at:
+/// 127.0.0.1:NNNNN`). delve writes the line via `fmt.Printf` which
+/// goes to stdout, but other TCP adapters may use stderr; either
+/// way we want it. The first task to find the line wins the
+/// oneshot; both keep streaming their captured lines into the
+/// trace log so future diagnostics aren't lost.
+pub fn spawn_tcp_addr_extract(
+    stdout: BufReader<ChildStdout>,
     stderr: ChildStderr,
     trace: DapTrace,
     tx: tokio::sync::oneshot::Sender<String>,
 ) {
+    use std::sync::{Arc, Mutex};
+    let slot = Arc::new(Mutex::new(Some(tx)));
+
+    let trace_out = trace.clone();
+    let slot_out = slot.clone();
+    tokio::spawn(async move {
+        let mut reader = stdout.lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            trace_out.log_stderr(&format!("[stdout] {line}"));
+            if let Some(addr) = parse_listening_addr(&line) {
+                if let Ok(mut g) = slot_out.lock() {
+                    if let Some(t) = g.take() {
+                        let _ = t.send(addr);
+                    }
+                }
+            }
+        }
+    });
+
+    let trace_err = trace.clone();
+    let slot_err = slot.clone();
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr).lines();
-        let mut tx_opt = Some(tx);
         while let Ok(Some(line)) = reader.next_line().await {
-            trace.log_stderr(&line);
+            trace_err.log_stderr(&line);
             if let Some(addr) = parse_listening_addr(&line) {
-                if let Some(t) = tx_opt.take() {
-                    let _ = t.send(addr);
+                if let Ok(mut g) = slot_err.lock() {
+                    if let Some(t) = g.take() {
+                        let _ = t.send(addr);
+                    }
                 }
             }
         }
