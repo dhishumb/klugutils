@@ -3423,11 +3423,16 @@ impl EditorTab {
             }
         }
 
-        // Split horizontally when we have variables to show.
-        // Width: ~40% of the panel, capped between 35 and 80 cols
-        // so it stays readable on narrow terminals and doesn't
-        // dominate on wide ones.
-        let (trace_area, vars_area) = if !self.dap_variables.is_empty() {
+        // Layout: while *stopped* we always show the split (trace
+        // on the left, variables on the right) — even if variables
+        // haven't arrived yet — so F10 doesn't briefly collapse the
+        // panel to a full-width trace stream that looks like a
+        // terminal. While running / initializing there's no frame
+        // to inspect, so the trace gets the whole panel.
+        //
+        // Width: ~40% of the panel, capped between 35 and 80 cols.
+        let stopped = matches!(self.dap_state, DapState::Stopped { .. });
+        let (trace_area, vars_area) = if stopped {
             let total = area.width;
             let vars_w = ((total as u32 * 4 / 10) as u16).clamp(35, 80).min(total.saturating_sub(20));
             let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Length(vars_w)])
@@ -3498,6 +3503,23 @@ impl EditorTab {
             .border_style(self.dap_pane_border_style(focused));
         let inner = block.inner(area);
         frame.render_widget(block, area);
+
+        // Empty + stopped means we're mid-fetch (stack → scopes →
+        // variables happens after every Stopped event). Render a
+        // placeholder so the column doesn't look like an empty
+        // terminal void.
+        if self.dap_variables.is_empty() {
+            let hint = if matches!(self.dap_state, DapState::Stopped { .. }) {
+                "fetching variables…"
+            } else {
+                "(no frame — run program to inspect)"
+            };
+            frame.render_widget(
+                Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+                inner,
+            );
+            return;
+        }
 
         let avail_w = inner.width as usize;
         let items: Vec<ListItem> = self
