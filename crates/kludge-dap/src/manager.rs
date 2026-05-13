@@ -614,16 +614,45 @@ async fn handle_command(
                 "lines": lines,
                 "sourceModified": false,
             });
-            match send_request_for_body(state, writer, "setBreakpoints", args, trace).await {
-                Ok(body) => {
-                    let resolved = parse_resolved_breakpoints(&file, &body);
-                    let _ = event_tx.send(DapEvent::BreakpointsUpdated(resolved.clone()));
-                    let _ = result_tx.send(Ok(resolved));
-                }
+            // Register the pending oneshot + send fire-and-forget,
+            // then spawn a task that awaits the response. Awaiting
+            // inside `handle_command` deadlocks: we're in the same
+            // task that drains the inbox, so the response never
+            // reaches `handle_incoming` to fire the oneshot.
+            let rx = match register_and_send(state, writer, "setBreakpoints", args, trace).await {
+                Ok(rx) => rx,
                 Err(e) => {
                     let _ = result_tx.send(Err(e));
+                    return true;
                 }
-            }
+            };
+            let event_tx_clone = event_tx.clone();
+            tokio::spawn(async move {
+                let response = rx
+                    .await
+                    .map_err(|_| "dap: setBreakpoints response dropped".to_string());
+                match response {
+                    Ok(Message::Response { body, success, message, .. }) => {
+                        if success {
+                            let resolved = parse_resolved_breakpoints(&file, &body);
+                            let _ = event_tx_clone.send(DapEvent::BreakpointsUpdated(resolved.clone()));
+                            let _ = result_tx.send(Ok(resolved));
+                        } else {
+                            let _ = result_tx.send(Err(message.unwrap_or_else(
+                                || "setBreakpoints failed".into(),
+                            )));
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = result_tx.send(Err(
+                            "setBreakpoints: unexpected message type".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = result_tx.send(Err(e));
+                    }
+                }
+            });
         }
         DapCommand::ConfigurationDone => {
             let _ = send_request(state, writer, "configurationDone", serde_json::json!({}), trace).await;
@@ -650,14 +679,41 @@ async fn handle_command(
                 "startFrame": 0,
                 "levels": 20,
             });
-            match send_request_for_body(state, writer, "stackTrace", args, trace).await {
-                Ok(body) => {
-                    let _ = result_tx.send(Ok(parse_stack_frames(&body)));
-                }
+            // Same fire-and-forget + spawn-await pattern as
+            // SetBreakpoints — awaiting inline would deadlock the
+            // actor's main loop against the response that only the
+            // loop can deliver.
+            let rx = match register_and_send(state, writer, "stackTrace", args, trace).await {
+                Ok(rx) => rx,
                 Err(e) => {
                     let _ = result_tx.send(Err(e));
+                    return true;
                 }
-            }
+            };
+            tokio::spawn(async move {
+                let response = rx
+                    .await
+                    .map_err(|_| "dap: stackTrace response dropped".to_string());
+                match response {
+                    Ok(Message::Response { body, success, message, .. }) => {
+                        if success {
+                            let _ = result_tx.send(Ok(parse_stack_frames(&body)));
+                        } else {
+                            let _ = result_tx.send(Err(message.unwrap_or_else(
+                                || "stackTrace failed".into(),
+                            )));
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = result_tx.send(Err(
+                            "stackTrace: unexpected message type".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = result_tx.send(Err(e));
+                    }
+                }
+            });
         }
         DapCommand::Terminate => {
             let _ = send_request(state, writer, "disconnect", serde_json::json!({ "terminateDebuggee": true }), trace).await;
@@ -870,15 +926,19 @@ async fn send_request(
     Ok(())
 }
 
-/// Send a request and await the matching response. Used for
-/// `setBreakpoints` where we need the resolved-breakpoint list back.
-async fn send_request_for_body(
+/// Register a pending response oneshot, send the request, and
+/// return the oneshot receiver — without awaiting. Caller must
+/// `.await` the rx from a spawned task (NOT inline inside the
+/// actor's main loop), because the response is delivered by the
+/// main loop's `handle_incoming` matching `request_seq` against
+/// the pending map. Awaiting inline deadlocks.
+async fn register_and_send(
     state: &std::sync::Arc<AsyncMutex<ActorState>>,
     writer: &mut server::DapWriter,
     command: &str,
     arguments: Value,
     trace: &crate::trace::DapTrace,
-) -> Result<Value, String> {
+) -> Result<oneshot::Receiver<Message>, String> {
     let (tx, rx) = oneshot::channel();
     let seq = {
         let mut s = state.lock().await;
@@ -895,17 +955,11 @@ async fn send_request_for_body(
     server::send(writer, &msg, trace)
         .await
         .map_err(|e| format!("send {command}: {e}"))?;
-    let response = rx
-        .await
-        .map_err(|_| format!("dap: response dropped for {command}"))?;
-    match response {
-        Message::Response { body, success, message, .. } => {
-            if success {
-                Ok(body)
-            } else {
-                Err(message.unwrap_or_else(|| format!("{command} failed")))
-            }
-        }
-        _ => Err(format!("unexpected message type for {command}")),
-    }
+    Ok(rx)
 }
+
+// `send_request_for_body` removed — it deadlocked the actor's main
+// loop when called from inside `handle_command` (the await needed
+// the response that only the main loop could deliver). The new
+// pattern is `register_and_send` + a spawned task that awaits the
+// returned `oneshot::Receiver<Message>` outside the actor loop.
