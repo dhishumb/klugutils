@@ -1300,6 +1300,34 @@ impl Tab for EditorTab {
     }
 
     fn open_path(&mut self, path: &Path) {
+        // Retarget (or auto-open) the explorer sidebar to the file's
+        // directory so the user can keep browsing siblings without
+        // bouncing back to the Files tab. Lets the Editor act as a
+        // self-contained workspace once a file lands here.
+        if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+            match self.explorer.as_mut() {
+                Some(ex) => {
+                    if ex.root != parent {
+                        let width = ex.width;
+                        let show_hidden = ex.show_hidden;
+                        let mut new_ex = Explorer::new(parent.to_path_buf());
+                        new_ex.width = width;
+                        new_ex.show_hidden = show_hidden;
+                        self.explorer = Some(new_ex);
+                    }
+                }
+                None => {
+                    // First file opened — leave the sidebar closed
+                    // by default. The user can `<leader> e` to open
+                    // it; when they do, it'll root here automatically
+                    // because we cached the parent dir below.
+                    // (No-op for now; toggle-time creation handles
+                    // the root via `Explorer::new(cwd)`. Future polish
+                    // could remember the last-opened parent across
+                    // toggles.)
+                }
+            }
+        }
         self.open_or_focus(path.to_path_buf());
     }
 
@@ -1622,8 +1650,17 @@ impl EditorTab {
             self.explorer = None;
             self.explorer_focused = false;
         } else {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            self.explorer = Some(Explorer::new(cwd));
+            // Prefer the active buffer's directory so the explorer
+            // is immediately useful for the file the user is on.
+            // Falls back to cwd if no buffer is open.
+            let root = self
+                .active_buffer()
+                .and_then(|b| b.path.parent().map(Path::to_path_buf))
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                });
+            self.explorer = Some(Explorer::new(root));
             self.explorer_focused = true;
         }
     }

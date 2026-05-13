@@ -265,9 +265,12 @@ impl ExplorerTab {
         };
         let path = self.cwd.join(&entry.name);
         if !entry.is_dir {
-            if matches!(self.preview, Preview::Text(_)) {
-                self.open_editor(path);
-            }
+            // Promote to the kludge Editor tab. Previously this
+            // triggered an in-place yazi-style preview-edit, which
+            // confused users expecting "Enter on a file = open in
+            // the editor I just hit `3` to jump to." Inline preview
+            // edit is still reachable via capital `I`.
+            self.pending_action = Some(TabAction::OpenInEditorTab(path));
             return;
         }
         if path.is_dir() {
@@ -810,8 +813,9 @@ impl Tab for ExplorerTab {
         } else {
             vec![
                 ("j/k", "nav"),
-                ("l/⏎", "open"),
-                ("E", "open in Editor tab"),
+                ("⏎/l", "open in Editor"),
+                ("I", "inline edit"),
+                ("e", "$EDITOR"),
                 ("o", "OS open"),
                 ("Y", "copy path"),
                 ("Space", "mark"),
@@ -874,13 +878,14 @@ impl Tab for ExplorerTab {
                     ("j / ↓", "Cursor down"),
                     ("k / ↑", "Cursor up"),
                     ("h / ←", "Up to parent directory"),
-                    ("l / → / ⏎", "Enter directory or open file in editor"),
+                    ("l / → / ⏎", "Enter directory, or open file in the kludge Editor tab"),
                     ("g / Home", "Top of listing"),
                     ("G / End", "Bottom of listing"),
                     (".", "Toggle hidden files"),
                     ("R", "Refresh listing"),
-                    ("e", "Open highlighted file in $EDITOR"),
-                    ("E", "Promote highlighted file into the Editor tab"),
+                    ("E", "Same as Enter — open in kludge Editor tab (alias)"),
+                    ("I", "Inline preview-edit (yazi-style three-pane edit, in this tab)"),
+                    ("e", "Open highlighted file in $EDITOR (your nvim / vim / etc.)"),
                     ("o", "Open in OS default app (PDF, MS docs, anything)"),
                     ("Y", "Copy path of highlighted entry to system clipboard"),
                     ("f", "Fuzzy file find via fzf"),
@@ -1022,6 +1027,18 @@ impl Tab for ExplorerTab {
                 {
                     let path = self.cwd.join(&entry.name);
                     self.pending_action = Some(TabAction::OpenInEditorTab(path));
+                }
+            }
+            // `I` — open the file in the *inline* preview-pane
+            // editor (yazi-style three-pane edit). Was on Enter
+            // before; now opt-in so the default `Enter` goes to
+            // the kludge Editor tab.
+            KeyCode::Char('I') => {
+                if let Some(entry) = self.entries.get(self.cursor)
+                    && !entry.is_dir
+                {
+                    let path = self.cwd.join(&entry.name);
+                    self.open_editor(path);
                 }
             }
             KeyCode::Char('o') => self.open_in_default(),

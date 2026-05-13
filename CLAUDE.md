@@ -329,13 +329,14 @@ opening the popup is instant. Kill uses `sysinfo`'s `Signal::Term`.
 | `j` / `↓`      | Cursor down                             |
 | `k` / `↑`      | Cursor up                               |
 | `h` / `←`      | Up to parent directory                  |
-| `l` / `→` / `⏎`| Enter directory, or open file in editor |
+| `l` / `→` / `⏎`| Enter directory, or open file in the **kludge Editor tab** |
 | `g` / `Home`   | Top of listing                          |
 | `G` / `End`    | Bottom of listing                       |
 | `.`            | Toggle hidden files                     |
 | `R`            | Re-read directory                       |
-| `e`            | Open highlighted file in `$EDITOR`      |
-| `E`            | Promote highlighted file into the Editor tab |
+| `E`            | Alias for `Enter` — open in kludge Editor tab |
+| `I`            | Open *inline* preview-edit (yazi-style three-pane edit, in this tab) |
+| `e`            | Open highlighted file in `$EDITOR` (your nvim / vim / etc.) |
 | `o`            | Open in OS default app (PDF, MS docs, …)|
 | `Y`            | Copy highlighted path to system clipboard|
 | `f`            | Fuzzy-find files under cwd via `fzf`    |
@@ -349,9 +350,17 @@ opening the popup is instant. Kill uses `sysinfo`'s `Signal::Term`.
 
 ### Files tab — editor (vim-modal, via `edtui`)
 
-Opening a text file (`l` / `→` / `Enter`) drops the preview pane into a
-modal editor. While editing, the tab "captures input": global shortcuts
-(`q`, `i`, `Tab`, `1`..`9`) are all forwarded to the editor.
+Pressing `I` on a text file drops the preview pane into a modal
+editor (yazi-style three-pane edit, runs inside the Files tab). This
+used to be the default Enter behaviour but `Enter` / `l` / `→` now
+promote to the kludge Editor tab — most users wanted that as the
+primary path. The Editor tab's explorer sidebar auto-retargets to
+the opened file's parent directory so navigating sibling files
+without leaving the editor works.
+
+While `I`-style inline editing is active the tab "captures input":
+global shortcuts (`q`, `i`, `Tab`, `1`..`9`) are all forwarded to
+the editor. Use `Alt+N` to escape.
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
