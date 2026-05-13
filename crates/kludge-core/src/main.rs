@@ -19,6 +19,7 @@ use runtime::Runtime;
 fn main() -> color_eyre::Result<()> {
     color_eyre::install()?;
     install_panic_hook();
+    install_tty_signal_ignores();
 
     // One-shot subcommands run before the TUI starts.
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -191,6 +192,36 @@ fn run_migrate_sled(
 /// tokio tasks / DAP actor threads, where `catch_unwind` at the call
 /// site can't reach. Once the half-screen-terminal bug is solved
 /// this extra logging can come back out.
+/// Ignore SIGTTOU / SIGTTIN so the kernel never suspends us for
+/// writing to or reading from the terminal while we're in a
+/// background process group.
+///
+/// Why this is needed: kludge is a TUI — we always want to write to
+/// the controlling tty regardless of foreground/background state.
+/// In some shell + multiplexer combinations (zsh-inside-zellij was
+/// the symptom that triggered this fix) the shell forks kludge into
+/// its own process group but doesn't `tcsetpgrp` to make kludge the
+/// terminal foreground. The kernel then sees every render call as
+/// "background process writing to tty" → SIGTTOU → SIGSTOP. From
+/// the user's perspective kludge "dies": render frozen, no key
+/// events arriving, no panic, no stderr. The `T` state is the
+/// smoking gun in `ps`.
+///
+/// Ignoring SIGTTOU is the standard fix for terminal apps in this
+/// situation. SIGTTIN gets the same treatment for symmetry.
+/// SIGTSTP is intentionally left alone so explicit Ctrl-Z still
+/// works.
+#[cfg(unix)]
+fn install_tty_signal_ignores() {
+    unsafe {
+        libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        libc::signal(libc::SIGTTIN, libc::SIG_IGN);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_tty_signal_ignores() {}
+
 fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

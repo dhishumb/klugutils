@@ -71,3 +71,6 @@ base64 = "0.22"
 serde_urlencoded = "0.7"
 shell-words = "1"
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
