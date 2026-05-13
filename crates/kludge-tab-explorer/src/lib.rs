@@ -779,7 +779,7 @@ impl Tab for ExplorerTab {
         self.pending_action.take()
     }
 
-    fn after_resume(&mut self) {
+    fn after_resume(&mut self, _success: bool) {
         self.refresh();
     }
 

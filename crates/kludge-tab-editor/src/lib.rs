@@ -1712,13 +1712,22 @@ impl Tab for EditorTab {
         self.pending_action.take()
     }
 
-    fn after_resume(&mut self) {
+    fn after_resume(&mut self, success: bool) {
         // We just came back from a SuspendAndRun. If it was the
-        // adapter-install path, re-launch the same config — pretend
-        // the user pressed F5 again, now that the installer should
-        // have put the binary on PATH. The new spawn either works
-        // (start session) or hits a different error (we surface it).
+        // adapter-install path, only retry the launch when the
+        // installer exited 0 — otherwise the adapter is still
+        // missing and re-launching would just trigger another
+        // install attempt and another failure, in an infinite loop.
         if std::mem::take(&mut self.dap_retry_after_install) {
+            if !success {
+                self.set_status(
+                    "dap: installer failed (non-zero exit) — fix the install \
+                     command or set [[launch]].adapter_command and try F5 again"
+                        .into(),
+                    StatusKind::Error,
+                );
+                return;
+            }
             let Some(launch) = self.dap_last_launch.clone() else {
                 self.set_status(
                     "dap: install completed but no launch config remembered".into(),

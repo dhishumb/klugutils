@@ -589,8 +589,13 @@ fn install_hint(adapter: &str) -> Option<&'static str> {
         "delve" => Some("go install github.com/go-delve/delve/cmd/dlv@latest"),
         "debugpy" => Some("uv tool install debugpy   # (or `pipx install debugpy`)"),
         "js-debug" => Some(
-            "npm install -g js-debug-adapter   \
-             # then set [[launch]].adapter_command = \"js-debug-adapter\"",
+            "no CLI ships with vscode-js-debug. Options:\n  \
+             1. `npm install -g @vscode/js-debug`, then set in your\n     \
+                [[launch]] config:\n     \
+                adapter_command = \"node\"\n     \
+                adapter_args = [\"$NPM_GLOBAL/lib/node_modules/@vscode/js-debug/src/dapDebugServer.js\"]\n  \
+             2. or any third-party Node DAP adapter, pointed at via\n     \
+                [[launch]].adapter_command",
         ),
         "codelldb" => Some(
             "download from https://github.com/vadimcn/codelldb/releases, unzip, \
@@ -608,10 +613,11 @@ fn install_hint(adapter: &str) -> Option<&'static str> {
 /// user hits F5 on an uninstalled adapter. Distinct from
 /// `install_hint` because that one returns a human-readable string
 /// with optional follow-up instructions; this returns the exact
-/// argv kludge can hand to `Command::new`. Adapters that don't have
-/// a clean CLI install path (codelldb, lldb-*) return `None` — for
-/// those the user has to install by hand and the static hint
-/// remains the right surface.
+/// argv kludge can hand to `Command::new`. Adapters without a clean
+/// CLI install path (codelldb, lldb-*, js-debug — vscode-js-debug
+/// is an npm package but ships no top-level binary) return `None`;
+/// users get the static `install_hint` text instead and configure
+/// `[[launch]].adapter_command` themselves.
 fn install_command(adapter: &str) -> Option<(&'static str, &'static [&'static str])> {
     match adapter {
         "delve" => Some((
@@ -619,7 +625,6 @@ fn install_command(adapter: &str) -> Option<(&'static str, &'static [&'static st
             &["install", "github.com/go-delve/delve/cmd/dlv@latest"],
         )),
         "debugpy" => Some(("uv", &["tool", "install", "debugpy"])),
-        "js-debug" => Some(("npm", &["install", "-g", "js-debug-adapter"])),
         _ => None,
     }
 }

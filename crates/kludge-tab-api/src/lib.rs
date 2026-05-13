@@ -131,7 +131,12 @@ pub trait Tab {
     }
 
     /// Called by the app shell once a `SuspendAndRun` action returns.
-    fn after_resume(&mut self) {}
+    /// `success` is `true` iff the child process exited with status 0.
+    /// Tabs that chain follow-up work on success (e.g. the editor's
+    /// "install missing DAP adapter, then retry the launch" flow)
+    /// should branch on this — blindly retrying when the install
+    /// failed would just spin in a loop.
+    fn after_resume(&mut self, _success: bool) {}
 
     /// Called by the app shell after an `FzfSelect` action with the user's
     /// selection (or `None` if they cancelled with Esc / no match).

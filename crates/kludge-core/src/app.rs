@@ -238,8 +238,9 @@ impl App {
             if let Some(action) = self.tabs[self.active].take_pending_action() {
                 match action {
                     TabAction::SuspendAndRun { program, args, cwd } => {
-                        suspend_and_run(terminal, &program, &args, &cwd)?;
-                        self.tabs[self.active].after_resume();
+                        let success =
+                            suspend_and_run(terminal, &program, &args, &cwd)?;
+                        self.tabs[self.active].after_resume(success);
                     }
                     TabAction::FzfSelect { producer, fzf_args, cwd } => {
                         let sel = run_fzf(terminal, &producer, &fzf_args, &cwd)?;
@@ -791,11 +792,12 @@ fn suspend_and_run(
     program: &str,
     args: &[String],
     cwd: &Path,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     disable_raw_mode()?;
     execute!(stdout(), LeaveAlternateScreen)?;
 
-    let _ = Command::new(program).args(args).current_dir(cwd).status();
+    let exit_status = Command::new(program).args(args).current_dir(cwd).status();
+    let success = matches!(&exit_status, Ok(s) if s.success());
 
     // Re-enter alt screen + raw mode. If either fails, the controlling tty
     // is gone (e.g. the user closed the terminal pane while the child shell
@@ -825,7 +827,7 @@ fn suspend_and_run(
     // return trip from a child process drops it.
     let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
     terminal.clear()?;
-    Ok(())
+    Ok(success)
 }
 
 fn run_fzf(
