@@ -123,6 +123,13 @@ categories, and legacy-format migration. 31 tests at last count.
 See **[USERGUIDE.md](USERGUIDE.md)** for the full keymap, every screen,
 every CLI subcommand, and troubleshooting.
 
+## For contributors
+
+See **[docs/DEVELOPING.md](docs/DEVELOPING.md)** for the developer
+reference: architecture, vault format spec, crypto details, the
+storage / platform trait contracts, the mobile JNI ↔ Kotlin bridge
+pattern, build pipelines, testing strategy, and a file index.
+
 ## License
 
 MIT.
