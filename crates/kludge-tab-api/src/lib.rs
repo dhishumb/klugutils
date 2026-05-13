@@ -79,6 +79,10 @@ pub enum TabAction {
     /// by tabs that capture input so the user can still jump out without
     /// losing per-tab state.
     SwitchTab(usize),
+    /// Cycle by `delta` top-level kludge tabs (wrapping). `+1` =
+    /// next tab, `-1` = previous. Used by `:tabn` / `:tabp` from
+    /// inside the editor.
+    CycleTab(i32),
 }
 
 /// Stable identity for "role" tabs the app shell needs to find by name

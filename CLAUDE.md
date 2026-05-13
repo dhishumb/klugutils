@@ -238,6 +238,9 @@ with the multiplexer's keymap.
 | `Alt+Tab` / `Alt+S-Tab` | Cycle tabs — works even when a tab captures input (editor with buffers, modal popups, …) |
 | `1`..`9`       | Jump to tab N (when active tab doesn't capture input) |
 | `Alt+1`..`Alt+9` | Jump to tab N from anywhere, including from inside an open editor buffer |
+| `<leader> N` (editor) | Same — works from editor normal mode (leader = space by default) |
+| `:tab N` (editor) | Ex-command tab jump from inside an editor buffer (1-indexed) |
+| `:tn` / `:tp` (editor) | Cycle to next / previous top-level tab from inside a buffer |
 | `i`            | Focus chat input                        |
 | `Esc`          | Defocus chat input → return to tab      |
 | `\`            | Collapse / expand chat pane             |

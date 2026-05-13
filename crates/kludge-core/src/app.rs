@@ -260,6 +260,13 @@ impl App {
                                 self.active = idx;
                             }
                         }
+                        TabAction::CycleTab(delta) => {
+                            let n = self.tabs.len() as i32;
+                            if n > 0 {
+                                let next = (self.active as i32 + delta).rem_euclid(n) as usize;
+                                self.active = next;
+                            }
+                        }
                     }
                 }
             }

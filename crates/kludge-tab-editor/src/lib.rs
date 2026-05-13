@@ -717,6 +717,29 @@ impl EditorTab {
             self.cycle_buffer(-1);
             return;
         }
+        // Top-level kludge tab navigation. Mirrors vim's
+        // `:tabnext` / `:tabprev` so the user can switch tabs from
+        // inside an open buffer without learning Alt+N or the
+        // leader chord. `:tab N` jumps to tab N (1-indexed).
+        if cmd == ":tn" || cmd == ":tabn" || cmd == ":tabnext" {
+            self.pending_action = Some(TabAction::CycleTab(1));
+            return;
+        }
+        if cmd == ":tp" || cmd == ":tabp" || cmd == ":tabprev" || cmd == ":tabprevious" {
+            self.pending_action = Some(TabAction::CycleTab(-1));
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":tab") {
+            let s = rest.trim();
+            if let Ok(n) = s.parse::<usize>() {
+                if n >= 1 {
+                    self.pending_action = Some(TabAction::SwitchTab(n - 1));
+                    return;
+                }
+            }
+            self.set_status(":tab <N> needs a 1-based tab number".into(), StatusKind::Error);
+            return;
+        }
         if let Some(rest) = strip_prefix_word(cmd, ":b") {
             let s = rest.trim();
             if let Ok(n) = s.parse::<usize>() {
@@ -1435,6 +1458,17 @@ impl Tab for EditorTab {
                     (".", "Toggle hidden files"),
                     ("R", "Refresh tree from disk"),
                     ("Shift + ← / →", "Resize sidebar width"),
+                ],
+            },
+            HelpSection {
+                title: "Editor — top-level tab nav",
+                bindings: vec![
+                    ("Alt+1..Alt+9", "Jump to top-level kludge tab N (works from inside a buffer)"),
+                    ("Alt+Tab / Alt+S-Tab", "Cycle top-level tabs"),
+                    ("<leader> 1..9", "Same — vim-flavoured alternative if Alt is unbound in your terminal"),
+                    (":tab N", "Jump to top-level tab N (1-indexed) via ex command"),
+                    (":tn / :tabn / :tabnext", "Next top-level tab"),
+                    (":tp / :tabp / :tabprev", "Previous top-level tab"),
                 ],
             },
             HelpSection {
