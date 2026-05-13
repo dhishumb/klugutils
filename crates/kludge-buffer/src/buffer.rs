@@ -812,6 +812,28 @@ impl Buffer {
     }
 
     fn execute_command(&mut self, cmd: &str) -> EditOutcome {
+        // `:NN` — jump to absolute line number (1-based, vim style).
+        // `:$` — jump to the last line.
+        // Works in both host-persisted and normal buffers since it's
+        // pure cursor movement and doesn't touch the on-disk path.
+        if let Some(rest) = cmd.strip_prefix(':') {
+            let trimmed = rest.trim();
+            let target_row: Option<usize> = if trimmed == "$" {
+                Some(self.editor.lines.len().saturating_sub(1))
+            } else if let Ok(n) = trimmed.parse::<usize>() {
+                // 1-based → 0-based; clamp to the last row.
+                let last = self.editor.lines.len().saturating_sub(1);
+                Some(n.saturating_sub(1).min(last))
+            } else {
+                None
+            };
+            if let Some(row) = target_row {
+                self.editor.cursor.row = row;
+                self.editor.cursor.col = 0;
+                return EditOutcome::Continue;
+            }
+        }
+
         // Host-persisted buffers (Notes-tab-style) skip the built-in
         // file-write path entirely. `:w` flags the buffer clean and
         // status-messages; `:wq` / `:x` emit `Quit { force: false }`
