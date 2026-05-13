@@ -130,6 +130,33 @@ reference: architecture, vault format spec, crypto details, the
 storage / platform trait contracts, the mobile JNI ↔ Kotlin bridge
 pattern, build pipelines, testing strategy, and a file index.
 
+## Releasing
+
+Releases are **tag-driven** — merging to `main` does *not* build
+artifacts. To cut a release:
+
+```bash
+git tag v0.1.0          # use the version you want
+git push --tags
+```
+
+This triggers the `Release` workflow, which builds:
+
+- `yoink-v0.1.0-aarch64-apple-darwin.tar.gz` (Apple Silicon)
+- `yoink-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` (Linux)
+- `checksums.txt`
+
+…and publishes them as `https://github.com/dhishumb/yoink/releases/tag/v0.1.0`.
+
+> **Remember**: bump the tag when you want to ship. Per-commit
+> builds were dropped to keep the Actions bill low (macOS minutes
+> on private repos cost 10× Linux). If you forget to tag, the new
+> commits sit in `main` but no artifacts get built.
+
+You can also trigger a build manually via the Actions tab
+("Run workflow" → enter a tag name) — useful for re-running a
+failed release without re-pushing the tag.
+
 ## License
 
 MIT.

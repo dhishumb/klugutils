@@ -1,12 +1,27 @@
 name: Release
 
+# Releases are tag-driven — push a tag like `v0.1.0` to trigger a build.
+# This is intentional: per-commit builds on main were burning macOS
+# Actions minutes (10× cost vs Linux). Tagging means every release is
+# deliberate.
+#
+# To cut a release:
+#   git tag v0.1.0
+#   git push --tags
+#
+# Or manually via the Actions tab: "Run workflow" → enter a tag name.
 on:
   push:
-    branches: [main]
-  workflow_dispatch:    # lets you trigger a build manually from the Actions tab
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name for the release (e.g. v0.1.0)"
+        required: true
 
 permissions:
-  contents: write       # needed by softprops/action-gh-release to create the release
+  contents: write       # softprops/action-gh-release needs to create the release
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,15 +37,9 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            archive: tar.gz
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -40,6 +49,16 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "value=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: cargo build --release
         run: cargo build --release -p yoink-desktop --target ${{ matrix.target }}
 
@@ -47,31 +66,20 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          short_sha="${GITHUB_SHA::7}"
-          stage="yoink-${short_sha}-${{ matrix.target }}"
+          version="${{ steps.tag.outputs.value }}"
+          stage="yoink-${version}-${{ matrix.target }}"
           mkdir -p "dist/${stage}"
-
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            cp "target/${{ matrix.target }}/release/yoink.exe" "dist/${stage}/"
-          else
-            cp "target/${{ matrix.target }}/release/yoink" "dist/${stage}/"
-          fi
-
+          cp "target/${{ matrix.target }}/release/yoink" "dist/${stage}/"
           cp README.md USERGUIDE.md LICENSE "dist/${stage}/"
-
           cd dist
-          if [[ "${{ matrix.archive }}" == "zip" ]]; then
-            7z a "${stage}.zip" "${stage}/" > /dev/null
-          else
-            tar -czf "${stage}.tar.gz" "${stage}/"
-          fi
+          tar -czf "${stage}.tar.gz" "${stage}/"
           ls -la
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: yoink-${{ matrix.target }}
-          path: dist/yoink-*.${{ matrix.archive }}
+          path: dist/yoink-*.tar.gz
           if-no-files-found: error
           retention-days: 7
 
@@ -84,7 +92,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0    # we want commit history for release notes
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "value=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
@@ -98,38 +116,41 @@ jobs:
           cd artifacts
           ls -la
           sha256sum * | tee checksums.txt
-          cd ..
 
-      - name: Build release metadata
-        id: meta
+      - name: Build release notes
+        id: notes
+        shell: bash
         run: |
-          short_sha="${GITHUB_SHA::7}"
-          date_utc="$(date -u +'%Y-%m-%d')"
-          tag="main-${short_sha}"
-          echo "tag=${tag}"                  >> "$GITHUB_OUTPUT"
-          echo "name=main ${short_sha} (${date_utc})" >> "$GITHUB_OUTPUT"
-          # Pull the last ~10 commit subjects for a tiny changelog body.
+          version="${{ steps.tag.outputs.value }}"
           {
-            echo "Rolling build from \`main\`."
+            echo "Release ${version}."
             echo
-            echo "Commit: ${GITHUB_SHA}"
-            echo "Date (UTC): ${date_utc}"
+            echo "## Downloads"
             echo
-            echo "## Recent changes"
-            git log -n 10 --pretty=format:'- %s' "$GITHUB_SHA"
+            echo "- \`yoink-${version}-aarch64-apple-darwin.tar.gz\` — macOS (Apple Silicon)"
+            echo "- \`yoink-${version}-x86_64-unknown-linux-gnu.tar.gz\` — Linux"
             echo
+            echo "Each archive contains the \`yoink\` binary plus README, USERGUIDE, and LICENSE."
             echo
             echo "## Verifying"
             echo
-            echo "\`checksums.txt\` contains SHA-256 hashes for every binary."
+            echo "\`checksums.txt\` lists SHA-256 hashes for every download."
+            echo
+            echo "## Changes"
+            echo
+            # Most recent ~20 commits as a rough changelog. If we ever add
+            # tagged ranges (previous tag → this tag), swap this with
+            # `git log <prev>..HEAD`.
+            git log -n 20 --pretty=format:'- %s'
+            echo
           } > release_body.md
           cat release_body.md
 
-      - name: Create / update GitHub release
+      - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: ${{ steps.meta.outputs.name }}
+          tag_name: ${{ steps.tag.outputs.value }}
+          name: ${{ steps.tag.outputs.value }}
           body_path: release_body.md
           files: artifacts/*
           prerelease: false

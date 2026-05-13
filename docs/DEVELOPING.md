@@ -314,22 +314,38 @@ WebView window via wry. Use this for UI iteration.
 
 `.github/workflows/` has two jobs:
 
-- **`ci.yml`** — runs on every PR + push to `main`. `cargo test` on
-  macOS and Linux (Linux skips `yoink-mobile` since WebKitGTK isn't
-  installed on the runner), `cargo clippy`, `cargo fmt --check`. No
-  artifacts produced.
+- **`ci.yml`** — runs on every PR + push to `main`. `cargo test`,
+  `cargo clippy`, `cargo fmt --check` on Linux only (Linux skips
+  `yoink-mobile` since WebKitGTK isn't installed on the runner; the
+  mobile crate is tested locally on macOS instead). No artifacts.
+  Kept Linux-only because macOS Actions runners cost 10× the
+  minutes on private repos.
 
-- **`release.yml`** — runs on every push to `main` (and via
-  `workflow_dispatch`). Cross-compiles `yoink-desktop` for
-  `aarch64-apple-darwin`, `x86_64-apple-darwin`,
-  `x86_64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc`. Packages
-  each as `yoink-<sha>-<target>.tar.gz` (or `.zip` on Windows) with
-  the README/USERGUIDE/LICENSE bundled, computes SHA-256 checksums,
-  and publishes a GitHub Release tagged `main-<short-sha>`. Recent
-  commits are auto-included as a changelog.
+- **`release.yml`** — **tag-driven**, not commit-driven. Triggers on
+  `git push --tags` when the tag matches `v*`, plus
+  `workflow_dispatch` for manual re-runs.
+
+  ```bash
+  git tag v0.1.0
+  git push --tags          # ← this is what kicks off the release
+  ```
+
+  Cross-compiles `yoink-desktop` for `aarch64-apple-darwin` and
+  `x86_64-unknown-linux-gnu` only (Apple Silicon + Linux — a trimmed
+  matrix to keep the cost-per-release predictable). Packages each as
+  `yoink-<tag>-<target>.tar.gz` with the README/USERGUIDE/LICENSE
+  bundled, computes SHA-256 checksums, and publishes a GitHub
+  Release at the tag. Last ~20 commits are auto-included as a
+  changelog.
 
 The release workflow needs `contents: write` on `GITHUB_TOKEN` — set
 on the job, no manual secret config needed.
+
+#### "I merged to main but nothing happened"
+
+That's the intended behavior. `main` only collects changes; releases
+happen when you tag. If you want to add Apple-Intel / Windows targets
+back to the matrix, edit `release.yml`'s matrix.
 
 #### Distribution while the repo is private
 
