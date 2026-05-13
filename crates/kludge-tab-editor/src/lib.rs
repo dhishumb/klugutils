@@ -927,6 +927,27 @@ impl EditorTab {
             self.workspace_list();
             return;
         }
+        if cmd == ":where" || cmd == ":pwd" {
+            // Diagnostic — surfaces what the editor thinks the
+            // current project root is. Useful when auto-workspace
+            // switching isn't happening as expected (the most
+            // common cause is a stray `.git` higher up in the
+            // tree capturing files under one root).
+            let root = self
+                .current_project_root
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(none — no buffer loaded yet)".into());
+            let ws = self
+                .current_workspace
+                .as_deref()
+                .unwrap_or("(none)");
+            self.set_status(
+                format!("project root: {root} · workspace: {ws}"),
+                StatusKind::Info,
+            );
+            return;
+        }
         if let Some(rest) = strip_prefix_word(cmd, ":wdel") {
             self.workspace_delete(rest.trim());
             return;
@@ -2269,9 +2290,15 @@ fn find_leaf_mut(tree: &mut SplitTree, id: u32) -> Option<&mut Leaf> {
 /// users working in a non-VCS directory who want a stable
 /// workspace root: just `mkdir .kludge` at the project top.
 ///
+/// **Stops at `$HOME`.** A `.git` (or any other marker) located AT
+/// or ABOVE the user's home directory is ignored — this protects
+/// against dotfile repos contaminating workspace detection. Many
+/// users have a `~/.git` for chezmoi/yadm/etc, which would
+/// otherwise classify every file under `~/` as one giant workspace.
+///
 /// Falls back to the file's parent directory when no VCS marker is
-/// found, so behaviour for unrooted files stays sane (each loose
-/// directory becomes its own "project").
+/// found below `$HOME`, so behaviour for unrooted files stays sane
+/// (each loose directory becomes its own "project").
 fn project_root_for(path: &Path) -> PathBuf {
     let start: PathBuf = if path.is_dir() {
         path.to_path_buf()
@@ -2281,8 +2308,17 @@ fn project_root_for(path: &Path) -> PathBuf {
             .unwrap_or_else(|| PathBuf::from("."))
     };
     const MARKERS: &[&str] = &[".kludge", ".git", ".hg", ".svn"];
+    let home = dirs::home_dir();
     let mut cur = start.as_path();
     loop {
+        // Stop searching at HOME — anything found there or above
+        // is almost certainly a dotfiles repo, not the user's
+        // current project.
+        if let Some(h) = home.as_deref() {
+            if cur == h {
+                return start;
+            }
+        }
         for marker in MARKERS {
             if cur.join(marker).exists() {
                 return cur.to_path_buf();

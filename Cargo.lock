@@ -3353,6 +3353,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "crossterm",
+ "dirs 5.0.1",
  "edtui",
  "kludge-buffer",
  "kludge-config",
