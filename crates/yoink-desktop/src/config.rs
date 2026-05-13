@@ -2,7 +2,6 @@
 //! that are needed *before* the vault is decrypted — chiefly, where
 //! the vault file lives.
 
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -17,9 +16,9 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> Result<PathBuf> {
-        let dirs = ProjectDirs::from("dev", "yoink", "yoink")
-            .ok_or_else(|| Error::Msg("could not resolve config dir".into()))?;
-        Ok(dirs.config_dir().join("config.toml"))
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| Error::Msg("$HOME not set".into()))?;
+        Ok(PathBuf::from(home).join(".yoink").join("config.toml"))
     }
 
     pub fn load_or_default() -> Result<Self> {

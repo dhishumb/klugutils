@@ -5,7 +5,6 @@
 //! `vault.yoink.bak` so there's always one generation of rollback.
 
 use crate::config::AppConfig;
-use directories::ProjectDirs;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -90,10 +89,11 @@ impl VaultWriter for FilesystemStorage {
     }
 }
 
+/// Default data directory: `~/.yoink/` (across platforms).
 pub fn default_data_dir() -> Result<PathBuf> {
-    let dirs = ProjectDirs::from("dev", "yoink", "yoink")
-        .ok_or_else(|| Error::Msg("could not resolve data dir".into()))?;
-    Ok(dirs.data_dir().to_path_buf())
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| Error::Msg("$HOME not set".into()))?;
+    Ok(PathBuf::from(home).join(".yoink"))
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {

@@ -88,15 +88,14 @@ client's job; yoink just reads the file.
 
 ## Where's the vault?
 
-By default it's stored under the OS data dir:
+By default, both the vault and the unencrypted config live under
+**`~/.yoink/`** on every platform:
 
-- macOS: `~/Library/Application Support/dev.yoink.yoink/vault.yoink`
-- Linux: `~/.local/share/yoink/vault.yoink`
-- Windows: `%APPDATA%\yoink\yoink\data\vault.yoink`
-
-Plus a rotating `vault.yoink.bak` next to it. You can change the
-location from **Settings → Vault location** inside the TUI; the override
-is stored in `<config-dir>/yoink/config.toml`.
+- `~/.yoink/vault.yoink` — the encrypted vault
+- `~/.yoink/vault.yoink.bak` — rotating backup of the previous version
+- `~/.yoink/config.toml` — unencrypted preferences (holds the
+  `vault_path` override if you change the location via **Settings →
+  Vault location** inside the TUI)
 
 ## Vault format
 
