@@ -270,6 +270,9 @@ impl App {
                     TabAction::FocusChat => {
                         self.focus_chat();
                     }
+                    TabAction::IndexProject(root) => {
+                        self.chat.start_background_index(root);
+                    }
                 }
             }
         }

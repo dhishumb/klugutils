@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -76,6 +76,16 @@ pub struct ChatPane {
 
     kv: Arc<dyn KvStore>,
     ctx_jobs: Vec<CtxJob>,
+    /// Background `index_repo` runs initiated by
+    /// `TabAction::IndexProject` (the editor on first file-open in a
+    /// new VCS root). Drained per tick like `ctx_jobs` but doesn't
+    /// auto-attach results to the next chat turn — these are
+    /// system-status events, not user-curated context.
+    index_jobs: Vec<IndexJob>,
+    /// Project roots we've already kicked off (or finished) an
+    /// index for in this session. Prevents repeated re-walks when
+    /// the user opens many files in the same project.
+    indexed_projects: HashSet<PathBuf>,
     index: Arc<Index>,
     rules: Rules,
     coder: Coder,
@@ -116,6 +126,16 @@ struct CtxJob {
 struct CtxResult {
     body: String,
     failed: bool,
+}
+
+struct IndexJob {
+    root: PathBuf,
+    rx: std::sync::mpsc::Receiver<IndexJobResult>,
+}
+
+enum IndexJobResult {
+    Ok(kludge_agents::index::IndexStats),
+    Err(String),
 }
 
 struct ApplyState {
@@ -312,6 +332,8 @@ impl ChatPane {
             apply: None,
             kv,
             ctx_jobs: Vec::new(),
+            index_jobs: Vec::new(),
+            indexed_projects: HashSet::new(),
             index,
             rules,
             coder,
@@ -372,6 +394,7 @@ impl ChatPane {
         self.drain_agent_events();
         self.drain_apply();
         self.drain_ctx_jobs();
+        self.drain_index_jobs();
         self.drain_timeouts();
         self.drain_coder_test();
 
@@ -1067,11 +1090,18 @@ impl ChatPane {
                 .agent(name)
                 .map(|a| a.timeout_ms)
                 .unwrap_or(0);
+            // Per-agent RAG augmentation: clone the base attachments,
+            // then append vector-search hits for agents tagged with
+            // the "help" role (the local kludge-assistant tier).
+            // Coding agents (claude / aider) skip this; their context
+            // budget shouldn't be burned on speculative chunks.
+            let mut per_agent_atts = attachments.clone();
+            self.maybe_augment_with_rag(name, &text, &mut per_agent_atts);
             if let Err(e) = self.agents.prompt(
                 name,
                 text.clone(),
                 attach_ctx.clone(),
-                attachments.clone(),
+                per_agent_atts.clone(),
             ) {
                 errors.push(format!("{name}: {e}"));
                 continue;
@@ -1147,11 +1177,13 @@ impl ChatPane {
             .agent(&fallback)
             .map(|a| a.timeout_ms)
             .unwrap_or(0);
+        let mut fb_atts = turn.attachments.clone();
+        self.maybe_augment_with_rag(&fallback, &turn.text, &mut fb_atts);
         if let Err(e) = self.agents.prompt(
             &fallback,
             turn.text.clone(),
             turn.ctx.clone(),
-            turn.attachments.clone(),
+            fb_atts,
         ) {
             self.transcript
                 .push(Entry::Error(format!("fallback: {e}")));
@@ -1399,6 +1431,137 @@ impl ChatPane {
         self.transcript
             .push(Entry::System(format!("running: {label} …")));
         self.ctx_jobs.push(CtxJob { label, rx });
+    }
+
+    /// Kick off `Index::index_repo(root)` on a blocking task so the
+    /// embedding round-trips don't stall the event loop. Idempotent
+    /// per session — repeat calls for the same root are no-ops once
+    /// indexing has been started. The Index itself does mtime-based
+    /// skipping internally, so even calling this on every project
+    /// switch wouldn't re-embed unchanged files; the session dedupe
+    /// just spares us spawning the task at all.
+    pub fn start_background_index(&mut self, root: PathBuf) {
+        if self.indexed_projects.contains(&root) {
+            return;
+        }
+        self.indexed_projects.insert(root.clone());
+        let (tx, rx) = std::sync::mpsc::channel::<IndexJobResult>();
+        let index = self.index.clone();
+        let root_for_task = root.clone();
+        // `Index::index_repo` is a sync wrapper that `block_on`s
+        // each embed call. Calling `block_on` from inside a tokio
+        // task panics ("Cannot start a runtime from within a
+        // runtime"), so we route through `spawn_blocking` — its
+        // dedicated thread pool can drive `block_on` freely.
+        self.agents.rt().spawn_blocking(move || {
+            let result = match index.index_repo(&root_for_task) {
+                Ok(stats) => IndexJobResult::Ok(stats),
+                Err(e) => IndexJobResult::Err(e),
+            };
+            let _ = tx.send(result);
+        });
+        self.transcript.push(Entry::System(format!(
+            "indexing project: {} …",
+            root.display()
+        )));
+        self.index_jobs.push(IndexJob { root, rx });
+    }
+
+    fn drain_index_jobs(&mut self) {
+        if self.index_jobs.is_empty() {
+            return;
+        }
+        let mut completed: Vec<(PathBuf, IndexJobResult)> = Vec::new();
+        self.index_jobs.retain(|job| match job.rx.try_recv() {
+            Ok(res) => {
+                completed.push((job.root.clone(), res));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                completed.push((
+                    job.root.clone(),
+                    IndexJobResult::Err("indexer thread vanished".into()),
+                ));
+                false
+            }
+        });
+        for (root, res) in completed {
+            match res {
+                IndexJobResult::Ok(stats) => {
+                    self.transcript.push(Entry::System(format!(
+                        "indexed {}: {} files / {} chunks (+{}, -{}) in {} ms",
+                        root.display(),
+                        stats.files_indexed,
+                        stats.dir_map_files,
+                        stats.chunks_added,
+                        stats.chunks_removed,
+                        stats.elapsed_ms,
+                    )));
+                }
+                IndexJobResult::Err(e) => {
+                    // Don't pin the failure to indexed_projects so the
+                    // user can retry by reopening a file in the same
+                    // project (or `!index` manually).
+                    self.indexed_projects.remove(&root);
+                    self.transcript.push(Entry::Error(format!(
+                        "index failed for {}: {}",
+                        root.display(),
+                        e
+                    )));
+                }
+            }
+        }
+    }
+
+    /// If `agent` has the "help" role and the coder index has any
+    /// chunks, run a vector search against `text` and append the top
+    /// hits to `attachments` as an `Attachment::Text`. Quiet failure
+    /// — if search errors or returns nothing, the prompt goes out
+    /// unaugmented.
+    ///
+    /// Only "help"-role agents get RAG: those are the local kludge-
+    /// assistant tier (ollama by default). Coding agents (claude /
+    /// aider) skip this so we don't burn their context budget on
+    /// speculative chunks they didn't ask for.
+    fn maybe_augment_with_rag(
+        &self,
+        agent: &str,
+        text: &str,
+        attachments: &mut Vec<Attachment>,
+    ) {
+        const RAG_TOP_K: usize = 5;
+        let wants_rag = self
+            .config
+            .agent(agent)
+            .map(|a| a.roles.iter().any(|r| r == "help"))
+            .unwrap_or(false);
+        if !wants_rag || self.index.chunk_count() == 0 || text.trim().is_empty() {
+            return;
+        }
+        let hits = match self.index.search(text, RAG_TOP_K) {
+            Ok(h) if !h.is_empty() => h,
+            _ => return,
+        };
+        let mut body = String::with_capacity(1024);
+        body.push_str(
+            "Relevant kludge source chunks (vector search results, most-similar first). \
+             Use these to ground answers about the codebase in actual code.\n\n",
+        );
+        for hit in &hits {
+            body.push_str(&format!(
+                "--- {}:{}-{} (score {:.3}) ---\n",
+                hit.path, hit.start_line, hit.end_line, hit.score
+            ));
+            body.push_str(&hit.snippet);
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push('\n');
+        }
+        let preview: String = text.chars().take(60).collect();
+        let label = format!("RAG ({} hits for: {})", hits.len(), preview);
+        attachments.push(Attachment::Text { label, body });
     }
 
     fn drain_ctx_jobs(&mut self) {

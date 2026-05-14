@@ -88,6 +88,13 @@ pub enum TabAction {
     /// to switch tabs first. Bound to `<leader> i` in the editor;
     /// users can also map it via `~/.kludge/keymaps.toml`.
     FocusChat,
+    /// Kick off background indexing of `root` (the canonical project
+    /// directory). Emitted by tabs that detect a new
+    /// "we just entered a project" event — e.g. the editor on first
+    /// file-open within a new VCS root. The app shell routes it to
+    /// chat, which spawns the index build on the runtime, surfaces
+    /// progress as system entries, and dedupes per session.
+    IndexProject(PathBuf),
 }
 
 /// Stable identity for "role" tabs the app shell needs to find by name

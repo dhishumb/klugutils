@@ -50,6 +50,13 @@ pub struct EditorTab {
     leader_pending: bool,
     line_numbers: LineNumberMode,
     pending_action: Option<TabAction>,
+    /// Secondary slot for `IndexProject(root)`. Kept separate from
+    /// `pending_action` so a workspace-switch tick that also emits
+    /// another action (rare but possible) doesn't drop the index
+    /// signal. Drained from `take_pending_action` after
+    /// `pending_action` is empty — first one always fires that tick,
+    /// the index follows on the next.
+    pending_index_root: Option<PathBuf>,
     lsp: Arc<LspManager>,
     status: Option<(String, StatusKind)>,
     /// Tab-level ex-command line. Used when there's no buffer to host the
@@ -241,6 +248,7 @@ impl EditorTab {
             leader_pending: false,
             line_numbers: LineNumberMode::from_config(&config.editor.line_numbers),
             pending_action: None,
+            pending_index_root: None,
             lsp,
             status: None,
             command: None,
@@ -1668,6 +1676,12 @@ impl Tab for EditorTab {
                 self.workspace_load(&incoming_name);
             }
             self.current_project_root = Some(new_root.clone());
+            // Queue background indexing for the new project so chat
+            // RAG over `coder/index/chunks` is grounded in the
+            // current codebase. Chat dedupes per session, so revisits
+            // are no-ops; `Index::index_repo` itself skips files
+            // whose mtime hasn't changed since the last walk.
+            self.pending_index_root = Some(new_root.clone());
             let basename = new_root
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -1709,7 +1723,12 @@ impl Tab for EditorTab {
 
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
-        self.pending_action.take()
+        if let Some(action) = self.pending_action.take() {
+            return Some(action);
+        }
+        self.pending_index_root
+            .take()
+            .map(TabAction::IndexProject)
     }
 
     fn after_resume(&mut self, success: bool) {
