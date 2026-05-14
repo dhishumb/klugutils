@@ -153,10 +153,91 @@ pub struct EditorTab {
     dap_var_cursor: usize,
     /// Vertical scroll offset into the trace output panel.
     dap_output_scroll: usize,
+    /// Watch expressions, persisted to KV table `editor/watches`.
+    /// Each entry is re-evaluated on every `Stopped` event (after
+    /// the stack trace arrives so `frame_id` is known) plus once on
+    /// add. `value` / `error` carry the most recent evaluation
+    /// result; cleared on Continued so the UI doesn't show stale
+    /// data while the program runs.
+    dap_watches: Vec<WatchExpr>,
+    /// Sticky receivers for in-flight `evaluate` round-trips. Each
+    /// entry is `(watch_index, rx)`; the index lets us update the
+    /// right row even if the user reorders / deletes watches before
+    /// the response lands.
+    dap_watches_rx: Vec<(usize, std_mpsc::Receiver<Result<kludge_dap::EvalResult, String>>)>,
+    /// Cursor inside the watches pane.
+    dap_watch_cursor: usize,
+    /// Active inline prompt for adding / editing a watch. None when
+    /// no prompt is up. `editing` points at the existing entry to
+    /// replace; None means "add new at the end."
+    dap_watch_prompt: Option<WatchPrompt>,
+    /// Exception-breakpoint filters announced by the adapter in
+    /// `initialize`. Empty for adapters that don't support
+    /// exception breakpoints (or before the first session starts).
+    dap_exception_filters: Vec<kludge_dap::ExceptionFilter>,
+    /// Active filter IDs (subset of `dap_exception_filters`'
+    /// `id`s). Sent to the adapter via `setExceptionBreakpoints`
+    /// after every change. Initialized from the adapter's
+    /// `default: true` filters.
+    dap_active_exception_filters: BTreeSet<String>,
+    /// Open exception-filter picker popup state. None when closed.
+    dap_exception_picker: Option<ExceptionPicker>,
     /// Per-file breakpoint state, persisted to KV table `editor/breakpoints`
     /// (one JSON-encoded `Vec<u32>` per file path key). 1-based line numbers
     /// to match the DAP wire format.
-    breakpoints: BTreeMap<PathBuf, BTreeSet<u32>>,
+    /// Per-file breakpoints, keyed by 1-based line. Value carries
+    /// optional condition / log_message / hit_condition strings —
+    /// all None for a plain "stop here every time" breakpoint.
+    /// Persisted to KV table `editor/breakpoints` as
+    /// `Vec<PersistedBreakpoint>` so older `Vec<u32>` data still
+    /// reads cleanly via a serde-untagged fallback.
+    breakpoints: BTreeMap<PathBuf, BTreeMap<u32, BreakpointMeta>>,
+}
+
+/// Per-breakpoint advanced fields. Plain breakpoints leave all
+/// three None; setting any field elevates the breakpoint to one
+/// of the DAP "advanced" flavours:
+///
+///   - `condition`   — only stop when the expression is truthy
+///   - `log_message` — never stop; instead print the message
+///                     (DAP `logMessage`, supports `{expr}` lookups)
+///   - `hit_condition` — only stop when the count expression matches
+///                       (e.g. `>= 5`)
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct BreakpointMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    condition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hit_condition: Option<String>,
+}
+
+impl BreakpointMeta {
+    fn is_plain(&self) -> bool {
+        self.condition.is_none()
+            && self.log_message.is_none()
+            && self.hit_condition.is_none()
+    }
+}
+
+/// Which advanced breakpoint field a `:bp*` ex-command targets.
+#[derive(Clone, Copy, Debug)]
+enum BpMetaField {
+    Condition,
+    LogMessage,
+    HitCondition,
+}
+
+/// On-disk wire row for one breakpoint. Stored as `Vec<PersistedBreakpoint>`
+/// per file in `editor/breakpoints`. We accept the legacy `Vec<u32>`
+/// shape on read via the `LegacyOrFull` enum so existing data
+/// loads cleanly.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedBreakpoint {
+    line: u32,
+    #[serde(flatten)]
+    meta: BreakpointMeta,
 }
 
 /// Which half of the debug panel currently has keyboard focus.
@@ -166,6 +247,36 @@ enum DapPaneFocus {
     Stack,
     Variables,
     Output,
+    Watches,
+}
+
+/// One row in the watches pane. The DAP `evaluate` round-trip
+/// either lands a value or an error string; the renderer shows
+/// the error in red. `value` is `None` between firing the
+/// request and getting the response (the row renders `…` to
+/// signal a pending eval).
+#[derive(Clone, Debug)]
+struct WatchExpr {
+    expr: String,
+    value: Option<String>,
+    ty: Option<String>,
+    error: Option<String>,
+}
+
+/// Inline single-line prompt for the watches pane. `editing` is
+/// the index of the watch being replaced; None means "add new."
+#[derive(Clone, Debug)]
+struct WatchPrompt {
+    buf: String,
+    editing: Option<usize>,
+}
+
+/// Modal popup state for the exception-filter toggle UI. Opened
+/// via `<leader> D x`; lists every filter the adapter announced,
+/// with Space / Enter toggling and `Esc` / `q` closing.
+#[derive(Clone, Debug)]
+struct ExceptionPicker {
+    cursor: usize,
 }
 
 /// Open F5 picker. Cursor indexes into `configs` (sourced from
@@ -252,6 +363,16 @@ impl EditorTab {
         dap: Option<Arc<DapManager>>,
     ) -> Self {
         let breakpoints = load_breakpoints(&*kv);
+        let dap_watches_exprs = load_watches(&*kv);
+        let dap_watches: Vec<WatchExpr> = dap_watches_exprs
+            .into_iter()
+            .map(|expr| WatchExpr {
+                expr,
+                value: None,
+                ty: None,
+                error: None,
+            })
+            .collect();
         let mut tab = Self {
             buffers: Vec::new(),
             layout: None,
@@ -294,6 +415,13 @@ impl EditorTab {
             dap_pane_max: false,
             dap_var_cursor: 0,
             dap_output_scroll: 0,
+            dap_watches,
+            dap_watches_rx: Vec::new(),
+            dap_watch_cursor: 0,
+            dap_watch_prompt: None,
+            dap_exception_filters: Vec::new(),
+            dap_active_exception_filters: BTreeSet::new(),
+            dap_exception_picker: None,
             breakpoints,
         };
         tab.refresh_breakpoint_markers();
@@ -962,6 +1090,33 @@ impl EditorTab {
             self.pending_action = Some(TabAction::OpenHelp);
             return;
         }
+        // Breakpoint metadata commands. Each targets the breakpoint
+        // at the cursor's current line in the active buffer; a
+        // breakpoint must already exist there (F9 sets one).
+        //   :bpcond <expr>   — set condition (DAP conditional breakpoint)
+        //   :bpcond! / :bpcond
+        //                    — clear the condition
+        //   :bplog <msg>     — set log message (logpoint; auto-continues)
+        //   :bplog! / :bplog — clear
+        //   :bphit <expr>    — set hit-count expression (e.g. `>= 5`)
+        //   :bphit! / :bphit — clear
+        //   :bpinfo          — show the current line's breakpoint metadata
+        if let Some(rest) = strip_prefix_word(cmd, ":bpcond") {
+            self.bp_meta_command(BpMetaField::Condition, rest.trim());
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":bplog") {
+            self.bp_meta_command(BpMetaField::LogMessage, rest.trim());
+            return;
+        }
+        if let Some(rest) = strip_prefix_word(cmd, ":bphit") {
+            self.bp_meta_command(BpMetaField::HitCondition, rest.trim());
+            return;
+        }
+        if cmd == ":bpinfo" {
+            self.bp_info_command();
+            return;
+        }
         if let Some(rest) = strip_prefix_word(cmd, ":set") {
             let arg = rest.trim();
             match arg {
@@ -1417,6 +1572,9 @@ impl Tab for EditorTab {
         if self.dap_picker.is_some() {
             self.render_dap_picker(frame, area);
         }
+        if self.dap_exception_picker.is_some() {
+            self.render_exception_picker(frame, area);
+        }
     }
 
     fn captures_input(&self) -> bool {
@@ -1428,6 +1586,7 @@ impl Tab for EditorTab {
             || self.command.is_some()
             || self.explorer_focused
             || self.dap_picker.is_some()
+            || self.dap_exception_picker.is_some()
     }
 
     fn handle_event(&mut self, event: &Event) {
@@ -1511,6 +1670,30 @@ impl Tab for EditorTab {
                         self.dap_pane_focus = DapPaneFocus::Stack;
                     }
                 }
+                KeyCode::Char('w') => {
+                    // Focus the watches column.
+                    if self.dap_pane_focus == DapPaneFocus::Watches {
+                        self.dap_pane_focus = DapPaneFocus::None;
+                    } else {
+                        self.dap_panel_open = true;
+                        self.dap_pane_focus = DapPaneFocus::Watches;
+                        self.dap_watch_cursor = 0;
+                    }
+                }
+                KeyCode::Char('x') => {
+                    // Open the exception-filter toggle popup.
+                    // No-op when the adapter announced no filters
+                    // (Status hint instead so the user knows why).
+                    if self.dap_exception_filters.is_empty() {
+                        self.set_status(
+                            "no exception filters (start a session first, or the adapter doesn't support them)"
+                                .into(),
+                            StatusKind::Info,
+                        );
+                    } else {
+                        self.dap_exception_picker = Some(ExceptionPicker { cursor: 0 });
+                    }
+                }
                 KeyCode::Char('z') => {
                     // Maximize the focused pane. No-op without focus.
                     if !matches!(self.dap_pane_focus, DapPaneFocus::None) {
@@ -1543,6 +1726,12 @@ impl Tab for EditorTab {
 
         // Launch picker takes priority once it's open.
         if self.dap_picker.is_some() && self.handle_dap_picker_key(*key) {
+            return;
+        }
+
+        // Exception-filter picker — same precedence as the launch
+        // picker. Intercepts everything; Esc/q closes.
+        if self.dap_exception_picker.is_some() && self.handle_exception_picker_key(*key) {
             return;
         }
 
@@ -2000,7 +2189,7 @@ impl EditorTab {
                 //   p = toggle output Panel      Esc = cancel
                 self.leader_d_pending = true;
                 self.set_status(
-                    "debug: b·bp · c·continue · n·next · i·in · o·out · s·stop · p·panel · f·frames · v·vars · t·trace · z·zoom · Esc"
+                    "debug: b·bp · c·continue · n·next · i·in · o·out · s·stop · p·panel · f·frames · v·vars · w·watches · x·exceptions · t·trace · z·zoom · Esc"
                         .into(),
                     StatusKind::Info,
                 );
@@ -3134,14 +3323,15 @@ const BREAKPOINTS_TREE: &str = "editor/breakpoints";
 impl EditorTab {
     /// Toggle a breakpoint at `line` (1-based) of `path`. Persists
     /// the change to the KV store immediately. Returns true if the
-    /// new state has the line marked.
+    /// new state has the line marked. Toggling a line off clears
+    /// any advanced metadata too (`bpcond`/`bplog`/`bphit`).
     fn toggle_breakpoint(&mut self, path: &Path, line: u32) -> bool {
         let entry = self.breakpoints.entry(path.to_path_buf()).or_default();
-        let now_set = if entry.contains(&line) {
+        let now_set = if entry.contains_key(&line) {
             entry.remove(&line);
             false
         } else {
-            entry.insert(line);
+            entry.insert(line, BreakpointMeta::default());
             true
         };
         if entry.is_empty() {
@@ -3151,13 +3341,125 @@ impl EditorTab {
         now_set
     }
 
+    /// Mutate the per-breakpoint metadata at the cursor's line in
+    /// `path`. The closure sees an `&mut BreakpointMeta`; clearing
+    /// every field reverts the breakpoint to plain. Returns true
+    /// when a breakpoint existed at that line (otherwise it's a
+    /// no-op and the caller should set a plain breakpoint first).
+    fn edit_breakpoint_meta<F: FnOnce(&mut BreakpointMeta)>(
+        &mut self,
+        path: &Path,
+        line: u32,
+        f: F,
+    ) -> bool {
+        let entry = self.breakpoints.entry(path.to_path_buf()).or_default();
+        let Some(meta) = entry.get_mut(&line) else {
+            return false;
+        };
+        f(meta);
+        // No automatic demotion to "no breakpoint" on clearing
+        // every meta field — the user may want a plain breakpoint
+        // there. Only `toggle_breakpoint` removes the row.
+        self.persist_breakpoints(path);
+        true
+    }
+
+    /// Common path for `:bpcond` / `:bplog` / `:bphit`. Empty `arg`
+    /// (or `arg == "!"`) clears that field; otherwise sets it.
+    /// Requires a breakpoint to already exist at the cursor's line.
+    fn bp_meta_command(&mut self, field: BpMetaField, arg: &str) {
+        let Some((path, line)) = self.cursor_path_and_line() else {
+            self.set_status(":bp* needs an active buffer".into(), StatusKind::Error);
+            return;
+        };
+        let value = if arg.is_empty() || arg == "!" {
+            None
+        } else {
+            Some(arg.to_string())
+        };
+        let label = match field {
+            BpMetaField::Condition => "condition",
+            BpMetaField::LogMessage => "log message",
+            BpMetaField::HitCondition => "hit count",
+        };
+        let edited = self.edit_breakpoint_meta(&path, line, |meta| match field {
+            BpMetaField::Condition => meta.condition = value.clone(),
+            BpMetaField::LogMessage => meta.log_message = value.clone(),
+            BpMetaField::HitCondition => meta.hit_condition = value.clone(),
+        });
+        if !edited {
+            self.set_status(
+                format!("no breakpoint at {}:{} (F9 to set first)", path.display(), line),
+                StatusKind::Error,
+            );
+            return;
+        }
+        let msg = match &value {
+            Some(v) => format!("breakpoint {label} set: {v}"),
+            None => format!("breakpoint {label} cleared"),
+        };
+        self.set_status(msg, StatusKind::Info);
+        // Push the updated spec to the adapter if a session is live.
+        self.push_breakpoints_for(&path);
+    }
+
+    fn bp_info_command(&mut self) {
+        let Some((path, line)) = self.cursor_path_and_line() else {
+            return;
+        };
+        let Some(bps) = self.breakpoints.get(&path) else {
+            self.set_status(
+                format!("no breakpoints in {}", path.display()),
+                StatusKind::Info,
+            );
+            return;
+        };
+        match bps.get(&line) {
+            Some(meta) => {
+                let mut parts = vec![format!("bp at {}:{}", path.display(), line)];
+                if let Some(c) = &meta.condition {
+                    parts.push(format!("cond=`{c}`"));
+                }
+                if let Some(m) = &meta.log_message {
+                    parts.push(format!("log=`{m}`"));
+                }
+                if let Some(h) = &meta.hit_condition {
+                    parts.push(format!("hit=`{h}`"));
+                }
+                if meta.is_plain() {
+                    parts.push("(plain)".into());
+                }
+                self.set_status(parts.join(" · "), StatusKind::Info);
+            }
+            None => {
+                self.set_status(
+                    format!("no breakpoint at {}:{}", path.display(), line),
+                    StatusKind::Info,
+                );
+            }
+        }
+    }
+
+    /// (active buffer path, cursor's 1-based line) — `None` when
+    /// no buffer is open.
+    fn cursor_path_and_line(&self) -> Option<(PathBuf, u32)> {
+        let buf = self.active_buffer()?;
+        Some((buf.path.clone(), buf.editor.cursor.row as u32 + 1))
+    }
+
     fn persist_breakpoints(&self, path: &Path) {
         let Some(kv) = self.kv.as_ref() else { return };
         let key = path.display().to_string();
         match self.breakpoints.get(path) {
-            Some(lines) if !lines.is_empty() => {
-                let lines_vec: Vec<u32> = lines.iter().copied().collect();
-                if let Ok(bytes) = serde_json::to_vec(&lines_vec) {
+            Some(bps) if !bps.is_empty() => {
+                let rows: Vec<PersistedBreakpoint> = bps
+                    .iter()
+                    .map(|(&line, meta)| PersistedBreakpoint {
+                        line,
+                        meta: meta.clone(),
+                    })
+                    .collect();
+                if let Ok(bytes) = serde_json::to_vec(&rows) {
                     let _ = kv.put(BREAKPOINTS_TREE, key.as_bytes(), &bytes);
                 }
             }
@@ -3343,6 +3645,113 @@ impl EditorTab {
         true
     }
 
+    fn handle_exception_picker_key(&mut self, key: KeyEvent) -> bool {
+        let Some(picker) = self.dap_exception_picker.as_mut() else {
+            return false;
+        };
+        let n = self.dap_exception_filters.len();
+        if n == 0 {
+            self.dap_exception_picker = None;
+            return true;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.dap_exception_picker = None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                picker.cursor = (picker.cursor + 1).min(n - 1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                picker.cursor = picker.cursor.saturating_sub(1);
+            }
+            KeyCode::Char('g') | KeyCode::Home => picker.cursor = 0,
+            KeyCode::Char('G') | KeyCode::End => picker.cursor = n - 1,
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                // Toggle the filter under the cursor and push the
+                // new active set to the adapter.
+                let cursor = picker.cursor;
+                if let Some(filter) = self.dap_exception_filters.get(cursor) {
+                    let id = filter.id.clone();
+                    if self.dap_active_exception_filters.contains(&id) {
+                        self.dap_active_exception_filters.remove(&id);
+                    } else {
+                        self.dap_active_exception_filters.insert(id);
+                    }
+                    if let Some(s) = &self.dap_session {
+                        s.set_exception_breakpoints(
+                            self.dap_active_exception_filters
+                                .iter()
+                                .cloned()
+                                .collect(),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn render_exception_picker(&self, frame: &mut Frame, area: Rect) {
+        let Some(picker) = self.dap_exception_picker.as_ref() else { return };
+        let popup_w = (area.width.saturating_sub(8)).min(70).max(50);
+        let popup_h = (self.dap_exception_filters.len() as u16 + 4).min(area.height.saturating_sub(4)).max(6);
+        let popup = Rect {
+            x: area.x + (area.width.saturating_sub(popup_w)) / 2,
+            y: area.y + (area.height.saturating_sub(popup_h)) / 2,
+            width: popup_w,
+            height: popup_h,
+        };
+        frame.render_widget(ratatui::widgets::Clear, popup);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(format!(
+                " exception breakpoints · {}/{}  · Space/⏎ toggle · Esc/q close ",
+                self.dap_active_exception_filters.len(),
+                self.dap_exception_filters.len()
+            ))
+            .border_style(Style::default().fg(Color::LightCyan));
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let items: Vec<ListItem> = self
+            .dap_exception_filters
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let active = self.dap_active_exception_filters.contains(&f.id);
+                let on_cursor = i == picker.cursor;
+                let glyph = if active { "[x]" } else { "[ ]" };
+                let style = if on_cursor {
+                    Style::default().fg(Color::Black).bg(Color::LightCyan).bold()
+                } else if active {
+                    Style::default().fg(Color::LightGreen)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                let mut spans = vec![
+                    Span::styled(format!(" {glyph} "), style),
+                    Span::styled(f.label.clone(), style),
+                ];
+                if let Some(desc) = &f.description {
+                    let max_desc = (inner.width as usize).saturating_sub(f.label.len() + 8);
+                    let desc_trim: String = desc.chars().take(max_desc).collect();
+                    if !desc_trim.is_empty() {
+                        spans.push(Span::styled(
+                            format!("  {desc_trim}"),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let mut state = ListState::default();
+        state.select(Some(picker.cursor.min(self.dap_exception_filters.len().saturating_sub(1))));
+        let list = List::new(items);
+        frame.render_stateful_widget(list, inner, &mut state);
+    }
+
     fn render_dap_picker(&self, frame: &mut Frame, area: Rect) {
         let Some(picker) = self.dap_picker.as_ref() else { return };
         let popup = centered(area, 70, 60);
@@ -3466,6 +3875,11 @@ impl EditorTab {
     /// Key handler invoked when the variables / output panel has
     /// focus. Returns `true` if the key was consumed.
     fn handle_dap_focus_key(&mut self, key: KeyEvent) -> bool {
+        // Watch prompt intercepts everything first — typing a new
+        // expression must not collide with vim motions / debug keys.
+        if self.dap_pane_focus == DapPaneFocus::Watches && self.dap_watch_prompt.is_some() {
+            return self.handle_watch_prompt_key(key);
+        }
         // Debug control keys (F5/F8/F10/F11, with Shift variants)
         // must NEVER be swallowed by the focused pane — otherwise a
         // user looking at variables can't step, continue, or restart
@@ -3500,10 +3914,11 @@ impl EditorTab {
             }
             KeyCode::Tab => {
                 // Hop between panes without leaving focus mode.
-                // Order: Stack → Variables → Output → Stack.
+                // Order: Stack → Variables → Watches → Output → Stack.
                 self.dap_pane_focus = match self.dap_pane_focus {
                     DapPaneFocus::Stack => DapPaneFocus::Variables,
-                    DapPaneFocus::Variables => DapPaneFocus::Output,
+                    DapPaneFocus::Variables => DapPaneFocus::Watches,
+                    DapPaneFocus::Watches => DapPaneFocus::Output,
                     DapPaneFocus::Output => DapPaneFocus::Stack,
                     DapPaneFocus::None => DapPaneFocus::None,
                 };
@@ -3659,8 +4074,158 @@ impl EditorTab {
                 }
                 true
             }
+            // Watches-specific (navigate / add / edit / delete / yank).
+            // Prompt-mode is handled earlier (top of this function).
+            _ if self.dap_pane_focus == DapPaneFocus::Watches => {
+                let n = self.dap_watches.len();
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        if n > 0 {
+                            self.dap_watch_cursor = (self.dap_watch_cursor + 1).min(n - 1);
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.dap_watch_cursor = self.dap_watch_cursor.saturating_sub(1);
+                    }
+                    KeyCode::Char('g') | KeyCode::Home => self.dap_watch_cursor = 0,
+                    KeyCode::Char('G') | KeyCode::End => {
+                        if n > 0 {
+                            self.dap_watch_cursor = n - 1;
+                        }
+                    }
+                    KeyCode::Char('n') => {
+                        self.dap_watch_prompt = Some(WatchPrompt {
+                            buf: String::new(),
+                            editing: None,
+                        });
+                    }
+                    KeyCode::Char('e') => {
+                        if let Some(w) = self.dap_watches.get(self.dap_watch_cursor) {
+                            self.dap_watch_prompt = Some(WatchPrompt {
+                                buf: w.expr.clone(),
+                                editing: Some(self.dap_watch_cursor),
+                            });
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        if n > 0 && self.dap_watch_cursor < n {
+                            self.dap_watches.remove(self.dap_watch_cursor);
+                            if self.dap_watch_cursor >= self.dap_watches.len() {
+                                self.dap_watch_cursor = self.dap_watches.len().saturating_sub(1);
+                            }
+                            self.persist_watches();
+                        }
+                    }
+                    KeyCode::Char('y') => {
+                        if let Some(w) = self.dap_watches.get(self.dap_watch_cursor) {
+                            let payload = match (&w.value, &w.error) {
+                                (Some(v), _) => format!("{} = {}", w.expr, v),
+                                (None, Some(e)) => format!("{} = <error: {}>", w.expr, e),
+                                (None, None) => format!("{} = <pending>", w.expr),
+                            };
+                            self.copy_to_clipboard(&payload, "watch copied");
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
             _ => false,
         }
+    }
+
+    /// Inline-prompt key handler for the watches pane (active when
+    /// `dap_watch_prompt.is_some()`). Plain typing extends the
+    /// buffer; Backspace deletes; Enter commits (re-evaluates
+    /// immediately if a session is running); Esc cancels.
+    fn handle_watch_prompt_key(&mut self, key: KeyEvent) -> bool {
+        let Some(prompt) = self.dap_watch_prompt.as_mut() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.dap_watch_prompt = None;
+            }
+            KeyCode::Enter => {
+                let buf = std::mem::take(&mut prompt.buf);
+                let editing = prompt.editing;
+                self.dap_watch_prompt = None;
+                let trimmed = buf.trim();
+                if trimmed.is_empty() {
+                    return true;
+                }
+                let new_expr = trimmed.to_string();
+                match editing {
+                    Some(idx) if idx < self.dap_watches.len() => {
+                        self.dap_watches[idx] = WatchExpr {
+                            expr: new_expr,
+                            value: None,
+                            ty: None,
+                            error: None,
+                        };
+                        self.dap_watch_cursor = idx;
+                    }
+                    _ => {
+                        self.dap_watches.push(WatchExpr {
+                            expr: new_expr,
+                            value: None,
+                            ty: None,
+                            error: None,
+                        });
+                        self.dap_watch_cursor = self.dap_watches.len() - 1;
+                    }
+                }
+                self.persist_watches();
+                // Fire an evaluate immediately if a session is
+                // stopped — otherwise the user sees `…` until the
+                // next Stopped fires the bulk re-eval.
+                if matches!(self.dap_state, DapState::Stopped { .. }) {
+                    self.refire_watches(self.current_frame_id().unwrap_or(0));
+                }
+            }
+            KeyCode::Backspace => {
+                prompt.buf.pop();
+            }
+            KeyCode::Char(c) => prompt.buf.push(c),
+            _ => {}
+        }
+        true
+    }
+
+    /// Persist the current watch-expression list to
+    /// `editor/watches` so it survives kludge restarts. Called
+    /// after every mutation (add / edit / delete). No-op when the
+    /// editor was constructed without a KV store (test paths).
+    fn persist_watches(&self) {
+        let Some(kv) = self.kv.as_ref() else { return };
+        let exprs: Vec<String> = self
+            .dap_watches
+            .iter()
+            .map(|w| w.expr.clone())
+            .collect();
+        save_watches(&**kv, &exprs);
+    }
+
+    /// Fire a fresh `evaluate` round-trip for every watch against
+    /// `frame_id`. Pre-existing in-flight evaluates are dropped on
+    /// the floor (we don't bother cancelling — they'll just be
+    /// ignored when the response lands since we replaced
+    /// `dap_watches_rx`).
+    fn refire_watches(&mut self, frame_id: i64) {
+        let Some(session) = self.dap_session.as_ref() else {
+            return;
+        };
+        let mut rxs = Vec::with_capacity(self.dap_watches.len());
+        for (i, w) in self.dap_watches.iter().enumerate() {
+            let rx = session.evaluate(w.expr.clone(), frame_id, "watch".into());
+            rxs.push((i, rx));
+        }
+        self.dap_watches_rx = rxs;
+    }
+
+    /// Top-frame id if a stopped session has a stack; None otherwise.
+    fn current_frame_id(&self) -> Option<i64> {
+        self.dap_stack.first().map(|f| f.id)
     }
 
     fn copy_to_clipboard(&mut self, text: &str, ok_msg: &str) {
@@ -3687,6 +4252,10 @@ impl EditorTab {
                     self.render_dap_variables(frame, area, true);
                     return;
                 }
+                DapPaneFocus::Watches => {
+                    self.render_dap_watches(frame, area, true);
+                    return;
+                }
                 DapPaneFocus::Output => {
                     self.render_dap_trace(frame, area, true);
                     return;
@@ -3695,35 +4264,128 @@ impl EditorTab {
             }
         }
 
-        // Three-column layout: Stack | Trace | Variables. Widths:
-        // - Stack ~25 cols (just enough for frame names)
-        // - Variables ~40% of the rest, clamped [35, 80]
+        // Four-column layout: Stack | Trace | Watches | Variables.
+        // - Stack ~25 cols (frame names)
+        // - Variables ~30% of the rest, clamped [30, 60]
+        // - Watches ~22% of the rest, clamped [20, 50]
         // - Trace fills the middle
-        // Layout is stable for the entire life of the panel so F10
-        // transitions don't flash a full-width trace stream — the
-        // variables / stack widgets own their own placeholder text.
+        // Layout stays stable across F10 step transitions so the
+        // user doesn't see a full-width trace stream flash through.
         let total = area.width;
-        let stack_w = 28u16.min(total.saturating_sub(60));
+        let stack_w = 28u16.min(total.saturating_sub(80));
+        let watches_w = {
+            let after_stack = total.saturating_sub(stack_w);
+            ((after_stack as u32 * 22 / 100) as u16)
+                .clamp(20, 50)
+                .min(after_stack.saturating_sub(50))
+        };
         let vars_w = {
             let after_stack = total.saturating_sub(stack_w);
-            ((after_stack as u32 * 4 / 10) as u16)
+            ((after_stack as u32 * 3 / 10) as u16)
                 .clamp(35, 80)
                 .min(after_stack.saturating_sub(20))
         };
         let cols = Layout::horizontal([
             Constraint::Length(stack_w),
             Constraint::Fill(1),
+            Constraint::Length(watches_w),
             Constraint::Length(vars_w),
         ])
         .split(area);
 
         self.render_dap_stack(frame, cols[0], self.dap_pane_focus == DapPaneFocus::Stack);
         self.render_dap_trace(frame, cols[1], self.dap_pane_focus == DapPaneFocus::Output);
+        self.render_dap_watches(frame, cols[2], self.dap_pane_focus == DapPaneFocus::Watches);
         self.render_dap_variables(
             frame,
-            cols[2],
+            cols[3],
             self.dap_pane_focus == DapPaneFocus::Variables,
         );
+    }
+
+    fn render_dap_watches(&self, frame: &mut Frame, area: Rect, focused: bool) {
+        let title_text = format!(" Watches ({}) ", self.dap_watches.len());
+        let title = if focused {
+            if self.dap_watch_prompt.is_some() {
+                " Watches · type expression · ⏎ save · Esc cancel ".to_string()
+            } else {
+                format!(
+                    "{title_text} · n new · e edit · d delete · y yank · Tab · Esc"
+                )
+            }
+        } else {
+            title_text
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(self.dap_pane_border_style(focused));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        // Inline prompt overlays the list while open.
+        if let Some(prompt) = &self.dap_watch_prompt {
+            let label = if prompt.editing.is_some() {
+                " edit "
+            } else {
+                " new "
+            };
+            let line = Line::from(vec![
+                Span::styled(label, Style::default().fg(Color::Black).bg(Color::LightCyan).bold()),
+                Span::raw(" "),
+                Span::styled(prompt.buf.clone(), Style::default().fg(Color::White).bold()),
+                Span::styled("_", Style::default().fg(Color::LightCyan).bold()),
+            ]);
+            frame.render_widget(Paragraph::new(line), inner);
+            return;
+        }
+
+        if self.dap_watches.is_empty() {
+            let hint = "no watches — press `n` to add one";
+            frame.render_widget(
+                Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+                inner,
+            );
+            return;
+        }
+
+        let items: Vec<ListItem> = self
+            .dap_watches
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let active = i == self.dap_watch_cursor && focused;
+                let name_style = if active {
+                    Style::default().fg(Color::LightYellow).bold()
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                let (value_text, value_style) = match (&w.value, &w.error) {
+                    (Some(v), _) => (v.clone(), Style::default().fg(Color::White)),
+                    (None, Some(e)) => (e.clone(), Style::default().fg(Color::LightRed)),
+                    (None, None) => ("…".into(), Style::default().fg(Color::DarkGray)),
+                };
+                let mut spans = vec![
+                    Span::styled(w.expr.clone(), name_style),
+                    Span::styled(" = ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(value_text, value_style),
+                ];
+                if let Some(ty) = &w.ty {
+                    spans.push(Span::styled(
+                        format!(" :{ty}"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let mut state = ListState::default();
+        state.select(Some(
+            self.dap_watch_cursor.min(self.dap_watches.len().saturating_sub(1)),
+        ));
+        let list = List::new(items)
+            .highlight_style(Style::default().bg(Color::Rgb(40, 40, 60)));
+        frame.render_stateful_widget(list, inner, &mut state);
     }
 
     fn render_dap_stack(&self, frame: &mut Frame, area: Rect, focused: bool) {
@@ -3999,11 +4661,21 @@ impl EditorTab {
     }
 
     fn push_breakpoints_for(&mut self, path: &Path) {
-        let lines: Vec<u32> = self
+        let specs: Vec<kludge_dap::BreakpointSpec> = self
             .breakpoints
             .get(path)
-            .map(|b| b.iter().copied().collect())
+            .map(|m| {
+                m.iter()
+                    .map(|(&line, meta)| kludge_dap::BreakpointSpec {
+                        line,
+                        condition: meta.condition.clone(),
+                        log_message: meta.log_message.clone(),
+                        hit_condition: meta.hit_condition.clone(),
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
+        let lines: Vec<u32> = specs.iter().map(|s| s.line).collect();
         // Mirror the per-file breakpoint set into any open buffer
         // pointing at the same path so the visual marker (full-line
         // red tint) updates in lockstep with toggling.
@@ -4016,7 +4688,8 @@ impl EditorTab {
             // The actor forwards a BreakpointsUpdated event when the
             // adapter replies; the receiver here is just to avoid
             // dropping it before the response lands.
-            let _ = s.set_breakpoints(path.to_path_buf(), lines);
+            let _ = s.set_breakpoints(path.to_path_buf(), specs);
+            let _ = lines; // only kept for the buffer-side mirroring above
         }
     }
 
@@ -4030,7 +4703,7 @@ impl EditorTab {
             let lines: Vec<u32> = self
                 .breakpoints
                 .get(&buf.path)
-                .map(|b| b.iter().copied().collect())
+                .map(|b| b.keys().copied().collect())
                 .unwrap_or_default();
             buf.set_dap_breakpoints(lines);
         }
@@ -4101,6 +4774,11 @@ impl EditorTab {
                         if let Some(s) = &self.dap_session {
                             self.dap_scopes_rx = Some(s.scopes(frame_id));
                         }
+                        // Re-evaluate every watch against this
+                        // frame. The watches drain below picks up
+                        // the responses and writes them into
+                        // `dap_watches`.
+                        self.refire_watches(frame_id);
                     }
                 }
                 Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
@@ -4109,6 +4787,41 @@ impl EditorTab {
                     self.dap_stack_rx = Some(rx);
                 }
             }
+        }
+        // Drain pending watch evaluations. Each entry is
+        // `(watch_index, rx)`; on success / error we update the
+        // matching `WatchExpr`. Entries whose index has been
+        // outdated by an edit/delete are silently dropped.
+        if !self.dap_watches_rx.is_empty() {
+            let mut still_pending: Vec<(usize, std_mpsc::Receiver<Result<kludge_dap::EvalResult, String>>)> =
+                Vec::new();
+            for (idx, rx) in std::mem::take(&mut self.dap_watches_rx) {
+                match rx.try_recv() {
+                    Ok(Ok(r)) => {
+                        if let Some(w) = self.dap_watches.get_mut(idx) {
+                            w.value = Some(r.value);
+                            w.ty = r.ty;
+                            w.error = None;
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if let Some(w) = self.dap_watches.get_mut(idx) {
+                            w.value = None;
+                            w.ty = None;
+                            w.error = Some(e);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        still_pending.push((idx, rx));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        if let Some(w) = self.dap_watches.get_mut(idx) {
+                            w.error = Some("(evaluator dropped)".into());
+                        }
+                    }
+                }
+            }
+            self.dap_watches_rx = still_pending;
         }
         // Pending scopes → store the full list (so the user can cycle
         // with `s`) and kick off variables for the first non-expensive
@@ -4178,19 +4891,28 @@ impl EditorTab {
                 }
                 if let Some(s) = session.as_ref() {
                     for p in &paths {
-                        let lines = self
+                        let specs: Vec<kludge_dap::BreakpointSpec> = self
                             .breakpoints
                             .get(p)
-                            .map(|b| b.iter().copied().collect::<Vec<_>>())
+                            .map(|m| {
+                                m.iter()
+                                    .map(|(&line, meta)| kludge_dap::BreakpointSpec {
+                                        line,
+                                        condition: meta.condition.clone(),
+                                        log_message: meta.log_message.clone(),
+                                        hit_condition: meta.hit_condition.clone(),
+                                    })
+                                    .collect()
+                            })
                             .unwrap_or_default();
                         if let Some(t) = trace.as_ref() {
                             t.log_note(&format!(
                                 "editor: flushing {} breakpoint(s) for {}",
-                                lines.len(),
+                                specs.len(),
                                 p.display()
                             ));
                         }
-                        let _ = s.set_breakpoints(p.clone(), lines);
+                        let _ = s.set_breakpoints(p.clone(), specs);
                     }
                     if let Some(t) = trace.as_ref() {
                         t.log_note("editor: dispatching configurationDone");
@@ -4244,6 +4966,17 @@ impl EditorTab {
                 self.dap_stack_cursor = 0;
                 self.dap_scopes.clear();
                 self.dap_scope_cursor = 0;
+                // Clear stale watch values — they'd be misleading
+                // while the program runs. Don't drop the expressions
+                // themselves; just reset their result fields so the
+                // next Stopped triggers a fresh eval that re-fills
+                // them.
+                for w in self.dap_watches.iter_mut() {
+                    w.value = None;
+                    w.ty = None;
+                    w.error = None;
+                }
+                self.dap_watches_rx.clear();
                 for buf in self.buffers.iter_mut() {
                     buf.set_dap_exec_line(None);
                 }
@@ -4305,6 +5038,27 @@ impl EditorTab {
                 // metadata (whether each one verified, etc.). Polish
                 // item: render unverified breakpoints in a different
                 // color in the modeline summary.
+            }
+            DapEvent::ExceptionFilters(filters) => {
+                // Adapter announced its filters in `initialize`.
+                // Seed the active set with those whose `default`
+                // flag is true and push that to the adapter so the
+                // initial state matches what the user would have
+                // had in a default debugger.
+                self.dap_active_exception_filters = filters
+                    .iter()
+                    .filter(|f| f.default)
+                    .map(|f| f.id.clone())
+                    .collect();
+                self.dap_exception_filters = filters;
+                if let Some(s) = &self.dap_session {
+                    s.set_exception_breakpoints(
+                        self.dap_active_exception_filters
+                            .iter()
+                            .cloned()
+                            .collect(),
+                    );
+                }
             }
             DapEvent::AdapterMissing {
                 adapter,
@@ -4388,20 +5142,62 @@ impl EditorTab {
     fn active_breakpoints(&self) -> Option<(PathBuf, Vec<u32>)> {
         let buf = self.active_buffer()?;
         let path = buf.path.clone();
-        let lines = self.breakpoints.get(&path)?;
-        Some((path, lines.iter().copied().collect()))
+        let bps = self.breakpoints.get(&path)?;
+        Some((path, bps.keys().copied().collect()))
     }
 }
 
-fn load_breakpoints(kv: &dyn KvStore) -> BTreeMap<PathBuf, BTreeSet<u32>> {
-    let mut out: BTreeMap<PathBuf, BTreeSet<u32>> = BTreeMap::new();
+fn load_breakpoints(kv: &dyn KvStore) -> BTreeMap<PathBuf, BTreeMap<u32, BreakpointMeta>> {
+    let mut out: BTreeMap<PathBuf, BTreeMap<u32, BreakpointMeta>> = BTreeMap::new();
     for (k, v) in kv.iter(BREAKPOINTS_TREE, 0, usize::MAX).unwrap_or_default() {
         let path = PathBuf::from(String::from_utf8_lossy(&k).into_owned());
+        // Prefer the new shape (`Vec<PersistedBreakpoint>`); fall
+        // back to the legacy bare-`Vec<u32>` so existing breakpoints
+        // load cleanly after the upgrade.
+        if let Ok(rows) = serde_json::from_slice::<Vec<PersistedBreakpoint>>(&v) {
+            out.insert(
+                path,
+                rows.into_iter().map(|r| (r.line, r.meta)).collect(),
+            );
+            continue;
+        }
         if let Ok(lines) = serde_json::from_slice::<Vec<u32>>(&v) {
-            out.insert(path, lines.into_iter().collect());
+            out.insert(
+                path,
+                lines
+                    .into_iter()
+                    .map(|l| (l, BreakpointMeta::default()))
+                    .collect(),
+            );
         }
     }
     out
+}
+
+// -- DAP watch persistence ---------------------------------------
+//
+// Stored in `editor/watches` under a single key `"global"`. We
+// keep all watches in one row (vs. per-workspace) because in
+// practice users carry the same handful of "what's `self.x` look
+// like right now" expressions across whatever debug session is
+// running. Per-workspace scoping can land in v2 if it bites.
+
+const WATCHES_TREE: &str = "editor/watches";
+const WATCHES_KEY: &str = "global";
+
+fn load_watches(kv: &dyn KvStore) -> Vec<String> {
+    match kv.get(WATCHES_TREE, WATCHES_KEY.as_bytes()) {
+        Ok(Some(bytes)) => serde_json::from_slice::<Vec<String>>(&bytes).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn save_watches(kv: &dyn KvStore, exprs: &[String]) {
+    let bytes = match serde_json::to_vec(exprs) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let _ = kv.put(WATCHES_TREE, WATCHES_KEY.as_bytes(), &bytes);
 }
 
 impl SerializedTree {

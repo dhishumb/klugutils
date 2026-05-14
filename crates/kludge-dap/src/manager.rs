@@ -62,6 +62,14 @@ pub enum DapEvent {
     /// resolved (DAP returns one entry per request, with a `verified`
     /// flag).
     BreakpointsUpdated(Vec<ResolvedBreakpoint>),
+    /// Adapter announced its exception-breakpoint filters in the
+    /// `initialize` response (`body.exceptionBreakpointFilters`).
+    /// The editor stashes the list + initial `default` state and
+    /// exposes the toggle UI under `<leader> D x`. Empty list means
+    /// the adapter doesn't support exception breakpoints — the
+    /// editor surfaces that as "no exception filters" in the popup
+    /// instead of crashing.
+    ExceptionFilters(Vec<ExceptionFilter>),
     /// The adapter binary wasn't on PATH at spawn time. Carries a
     /// shell command the editor can run to install it. The editor's
     /// expected flow: suspend kludge, run the install command, then
@@ -71,6 +79,47 @@ pub enum DapEvent {
         install_program: String,
         install_args: Vec<String>,
     },
+}
+
+/// One filter from the `initialize` response's
+/// `exceptionBreakpointFilters` array. `id` is what gets sent
+/// back in `setExceptionBreakpoints`; `label` is the human-
+/// readable name shown in the toggle popup.
+#[derive(Debug, Clone)]
+pub struct ExceptionFilter {
+    pub id: String,
+    pub label: String,
+    pub default: bool,
+    pub supports_condition: bool,
+    pub description: Option<String>,
+}
+
+/// One breakpoint as sent to the adapter. `condition` (DAP
+/// "conditional breakpoint") gates the break; `log_message` makes
+/// it a logpoint (no stop, just prints — DAP `logMessage`);
+/// `hit_condition` is a count expression (e.g. `>= 5`). All three
+/// are optional; an all-None spec is the classic "stop here every
+/// time" breakpoint.
+#[derive(Debug, Clone, Default)]
+pub struct BreakpointSpec {
+    pub line: u32,
+    pub condition: Option<String>,
+    pub log_message: Option<String>,
+    pub hit_condition: Option<String>,
+}
+
+impl BreakpointSpec {
+    pub fn line_only(line: u32) -> Self {
+        Self { line, ..Self::default() }
+    }
+
+    /// True when this breakpoint has any of the three "advanced"
+    /// fields set — useful for the gutter renderer / status hints.
+    pub fn is_advanced(&self) -> bool {
+        self.condition.is_some()
+            || self.log_message.is_some()
+            || self.hit_condition.is_some()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -89,7 +138,7 @@ enum DapCommand {
     },
     SetBreakpoints {
         file: PathBuf,
-        lines: Vec<u32>,
+        breakpoints: Vec<BreakpointSpec>,
         result_tx: oneshot::Sender<Result<Vec<ResolvedBreakpoint>, String>>,
     },
     ConfigurationDone,
@@ -120,7 +169,33 @@ enum DapCommand {
         variables_reference: i64,
         result_tx: oneshot::Sender<Result<Vec<Variable>, String>>,
     },
+    /// Evaluate `expression` in the context of `frame_id` (use 0
+    /// when no frame is active — adapter dependent). `context` is
+    /// usually `"watch"` for the watches pane or `"hover"` /
+    /// `"repl"` elsewhere.
+    Evaluate {
+        expression: String,
+        frame_id: i64,
+        context: String,
+        result_tx: oneshot::Sender<Result<EvalResult, String>>,
+    },
+    /// Send DAP `setExceptionBreakpoints` with the given filter
+    /// IDs. Empty list = no exception breakpoints. Adapters that
+    /// announced no filters in `initialize` ignore this.
+    SetExceptionBreakpoints {
+        filters: Vec<String>,
+    },
     Terminate,
+}
+
+/// Result of a DAP `evaluate` round-trip. v1 only surfaces the
+/// formatted result string and the optional type; structured
+/// values (variables_reference > 0) aren't expanded — that's a v2
+/// concern.
+#[derive(Debug, Clone)]
+pub struct EvalResult {
+    pub value: String,
+    pub ty: Option<String>,
 }
 
 /// One variable scope (Locals, Globals, Registers, …) under a stack
@@ -177,13 +252,13 @@ impl DapSession {
     pub fn set_breakpoints(
         &self,
         file: PathBuf,
-        lines: Vec<u32>,
+        breakpoints: Vec<BreakpointSpec>,
     ) -> std_mpsc::Receiver<Result<Vec<ResolvedBreakpoint>, String>> {
         let (sync_tx, sync_rx) = std_mpsc::channel();
         let (result_tx, result_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(DapCommand::SetBreakpoints {
             file,
-            lines,
+            breakpoints,
             result_tx,
         });
         // Bridge the async oneshot back to a sync channel the render
@@ -259,6 +334,42 @@ impl DapSession {
         let (result_tx, result_rx) = oneshot::channel();
         let _ = self.cmd_tx.send(DapCommand::Variables {
             variables_reference,
+            result_tx,
+        });
+        self.rt.spawn(async move {
+            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
+            let _ = sync_tx.send(result);
+        });
+        sync_rx
+    }
+
+    /// Set the active exception-breakpoint filters. Pass the
+    /// `id` of every filter that should be active (paths through
+    /// the adapter set in `initialize`). Empty = no exception
+    /// breakpoints.
+    pub fn set_exception_breakpoints(&self, filters: Vec<String>) {
+        let _ = self
+            .cmd_tx
+            .send(DapCommand::SetExceptionBreakpoints { filters });
+    }
+
+    /// Evaluate `expression` in the context of `frame_id`. `context`
+    /// is the DAP "evaluation context" — typically `"watch"` for the
+    /// watches pane, `"hover"` for cursor hover, `"repl"` for a REPL.
+    /// Adapters use the context to format / restrict what they
+    /// evaluate (e.g. side-effects only allowed in `"repl"`).
+    pub fn evaluate(
+        &self,
+        expression: String,
+        frame_id: i64,
+        context: String,
+    ) -> std_mpsc::Receiver<Result<EvalResult, String>> {
+        let (sync_tx, sync_rx) = std_mpsc::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(DapCommand::Evaluate {
+            expression,
+            frame_id,
+            context,
             result_tx,
         });
         self.rt.spawn(async move {
@@ -1157,13 +1268,26 @@ async fn run_actor(
                 // wait for the `initialized` event — the editor
                 // drives setBreakpoints + configurationDone from
                 // there.
-                if let Message::Response { command, success, .. } = &msg {
+                if let Message::Response { command, success, body, .. } = &msg {
                     let phase = state.lock().await.handshake;
                     if !success {
                         trace.log_note(&format!(
                             "handshake: {command} response failure at phase {phase:?}"
                         ));
                     } else if phase == HandshakePhase::SentInitialize && command == "initialize" {
+                        // Capture `exceptionBreakpointFilters` so the
+                        // editor can render its toggle popup. Empty
+                        // / missing → empty Vec, which the editor
+                        // surfaces as "this adapter has no exception
+                        // filters."
+                        let filters = parse_exception_filters(body);
+                        if !filters.is_empty() {
+                            trace.log_note(&format!(
+                                "initialize: {} exception filter(s)",
+                                filters.len()
+                            ));
+                        }
+                        let _ = event_tx.send(DapEvent::ExceptionFilters(filters));
                         if let Some((req_cmd, req_args)) = next_after_initialize.take() {
                             trace.log_note(&format!(
                                 "initialize response received; sending {req_cmd}"
@@ -1371,10 +1495,28 @@ async fn handle_command(
                 }
             }
         }
-        DapCommand::SetBreakpoints { file, lines, result_tx } => {
+        DapCommand::SetBreakpoints { file, breakpoints, result_tx } => {
+            let lines: Vec<u32> = breakpoints.iter().map(|b| b.line).collect();
+            let bp_json: Vec<serde_json::Value> = breakpoints
+                .iter()
+                .map(|b| {
+                    let mut o = serde_json::Map::new();
+                    o.insert("line".into(), serde_json::Value::Number(b.line.into()));
+                    if let Some(c) = &b.condition {
+                        o.insert("condition".into(), serde_json::Value::String(c.clone()));
+                    }
+                    if let Some(m) = &b.log_message {
+                        o.insert("logMessage".into(), serde_json::Value::String(m.clone()));
+                    }
+                    if let Some(h) = &b.hit_condition {
+                        o.insert("hitCondition".into(), serde_json::Value::String(h.clone()));
+                    }
+                    serde_json::Value::Object(o)
+                })
+                .collect();
             let args = serde_json::json!({
                 "source": { "path": file.display().to_string() },
-                "breakpoints": lines.iter().map(|l| serde_json::json!({ "line": *l })).collect::<Vec<_>>(),
+                "breakpoints": bp_json,
                 "lines": lines,
                 "sourceModified": false,
             });
@@ -1535,6 +1677,63 @@ async fn handle_command(
                 }
             });
         }
+        DapCommand::Evaluate { expression, frame_id, context, result_tx } => {
+            // `frameId` is omitted when 0 — DAP spec says some
+            // adapters interpret 0 as "no frame" rather than the
+            // top frame. Send it only when meaningful.
+            let mut args = serde_json::json!({
+                "expression": expression,
+                "context": context,
+            });
+            if frame_id != 0 {
+                args.as_object_mut().unwrap().insert(
+                    "frameId".into(),
+                    serde_json::Value::Number(frame_id.into()),
+                );
+            }
+            let rx = match register_and_send(state, writer, "evaluate", args, trace).await {
+                Ok(rx) => rx,
+                Err(e) => {
+                    let _ = result_tx.send(Err(e));
+                    return true;
+                }
+            };
+            tokio::spawn(async move {
+                let response = rx.await.map_err(|_| "dap: evaluate response dropped".to_string());
+                match response {
+                    Ok(Message::Response { body, success, message, .. }) => {
+                        if success {
+                            let value = body
+                                .get("result")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let ty = body
+                                .get("type")
+                                .and_then(|v| v.as_str())
+                                .map(String::from);
+                            let _ = result_tx.send(Ok(EvalResult { value, ty }));
+                        } else {
+                            let _ = result_tx.send(Err(
+                                message.unwrap_or_else(|| "evaluate failed".into()),
+                            ));
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = result_tx.send(Err("evaluate: unexpected message".into()));
+                    }
+                    Err(e) => {
+                        let _ = result_tx.send(Err(e));
+                    }
+                }
+            });
+        }
+        DapCommand::SetExceptionBreakpoints { filters } => {
+            let args = serde_json::json!({
+                "filters": filters,
+            });
+            let _ = send_request(state, writer, "setExceptionBreakpoints", args, trace).await;
+        }
         DapCommand::Terminate => {
             let _ = send_request(state, writer, "disconnect", serde_json::json!({ "terminateDebuggee": true }), trace).await;
             let _ = event_tx.send(DapEvent::Terminated);
@@ -1542,6 +1741,41 @@ async fn handle_command(
         }
     }
     true
+}
+
+fn parse_exception_filters(body: &Value) -> Vec<ExceptionFilter> {
+    body.get("exceptionBreakpointFilters")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|f| ExceptionFilter {
+                    id: f
+                        .get("filter")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    label: f
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    default: f
+                        .get("default")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    supports_condition: f
+                        .get("supportsCondition")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    description: f
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                })
+                .filter(|f| !f.id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_scopes(body: &Value) -> Vec<Scope> {
