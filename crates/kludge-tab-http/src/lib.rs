@@ -3371,7 +3371,13 @@ impl Tab for HttpTab {
         self.drain_send();
         self.drain_oauth();
 
-        let footer_visible = self.prompt.is_some() || self.status.is_some();
+        // Allocate the footer row whenever it has anything to say.
+        // The `{{var}}` hover hint is part of that — without this
+        // check the layout reserves no row when the user is editing
+        // a URL with their cursor inside `{{var}}` and no status is
+        // set, so `render_footer`'s hint branch never runs.
+        let footer_visible =
+            self.prompt.is_some() || self.status.is_some() || self.current_var_hover().is_some();
         let (body, footer) = if footer_visible {
             let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(area);
             (v[0], Some(v[1]))
