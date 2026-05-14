@@ -83,6 +83,11 @@ pub enum TabAction {
     /// next tab, `-1` = previous. Used by `:tabn` / `:tabp` from
     /// inside the editor.
     CycleTab(i32),
+    /// Focus the chat input. Lets input-capturing tabs (editor with
+    /// buffers open, modal popups) hand off to chat without having
+    /// to switch tabs first. Bound to `<leader> i` in the editor;
+    /// users can also map it via `~/.kludge/keymaps.toml`.
+    FocusChat,
 }
 
 /// Stable identity for "role" tabs the app shell needs to find by name

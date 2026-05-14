@@ -267,6 +267,9 @@ impl App {
                             self.active = next;
                         }
                     }
+                    TabAction::FocusChat => {
+                        self.focus_chat();
+                    }
                 }
             }
         }
@@ -500,7 +503,23 @@ impl App {
             }
         }
 
+        // Let user-keymap globals fire even when the active tab
+        // captures input — but only for keys that text editors
+        // don't eat (F-keys, Ctrl/Alt chords). Plain letters /
+        // digits are reserved for the tab's own dispatch even if
+        // the user mapped them, so a remap of `a → help` doesn't
+        // break typing inside an editor buffer.
         if self.tabs[self.active].captures_input() {
+            let is_safe_global = matches!(key.code, KeyCode::F(_))
+                || key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            if is_safe_global {
+                if let Some(action) = self.keymap.lookup_global(key) {
+                    self.dispatch_action(action);
+                    return;
+                }
+            }
             self.tabs[self.active].handle_event(evt);
             return;
         }

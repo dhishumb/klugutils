@@ -2021,6 +2021,14 @@ impl EditorTab {
                 self.pending_action = Some(TabAction::SwitchTab(idx));
                 true
             }
+            // <leader> i — focus the chat input. Same reason as the
+            // tab jumps: the editor captures `i` (insert mode) so the
+            // global `i = focus chat` shortcut can't fire. Pressing
+            // `i` again from chat returns to the editor via Esc.
+            KeyCode::Char('i') => {
+                self.pending_action = Some(TabAction::FocusChat);
+                true
+            }
             // LSP go-to-definition (<leader> d). vim convention is `gd`,
             // but `g` collides with edtui's gg motion; using the leader
             // chord keeps it consistent with the rest of editor nav.
