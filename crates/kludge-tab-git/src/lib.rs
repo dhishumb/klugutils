@@ -95,6 +95,10 @@ pub struct GitTab {
     pending_auto_diff: Option<std::time::Instant>,
     /// PR popup state. None when closed; otherwise drives the modal.
     prs: Option<PrUi>,
+    /// Stash popup state. None when closed; otherwise drives the
+    /// modal. Same shape as `prs` — list mode shows the entries,
+    /// detail mode shows the diff for the selected stash.
+    stashes: Option<StashUi>,
 }
 
 /// Inline editor modal for commit messages and PR bodies. Owns its own
@@ -124,6 +128,30 @@ struct PrUi {
     cursor: usize,
     detail: Option<PrDetail>,
     last_error: Option<String>,
+}
+
+/// State for the stash popup (toggled by `T`). Mirrors `PrUi` but
+/// trimmed — stashes have no per-row "detail object", just a diff
+/// blob that lives in the Diff pane via `GitOutcome::Diff`. The
+/// detail-mode here is just "we're focused on a single stash; its
+/// diff loaded into the main Diff pane."
+struct StashUi {
+    mode: StashMode,
+    list: Vec<crate::git::cmd::Stash>,
+    cursor: usize,
+    last_error: Option<String>,
+}
+
+enum StashMode {
+    /// Initial fetch in flight.
+    Loading,
+    /// Stash list visible.
+    List,
+    /// Inline single-line prompt for the new-stash message, opened
+    /// via `n`. `Esc` cancels; `Enter` fires `GitOp::StashPush` with
+    /// the buffer (empty buffer is OK — git uses the auto "WIP on
+    /// <branch>" label).
+    EnterMessage { buf: String },
 }
 
 enum PrMode {
@@ -201,6 +229,7 @@ impl GitTab {
             body_draft_preamble: String::new(),
             pending_auto_diff: None,
             prs: None,
+            stashes: None,
         };
         if tab.repo_idx.is_some() {
             tab.dispatch(GitOp::Refresh);
@@ -264,6 +293,14 @@ impl GitTab {
                             if let Some(ui) = self.prs.as_mut() {
                                 ui.detail = Some(d);
                                 ui.mode = PrMode::Detail;
+                                ui.last_error = None;
+                            }
+                        }
+                        GitOutcome::StashList(list) => {
+                            if let Some(ui) = self.stashes.as_mut() {
+                                ui.cursor = 0;
+                                ui.list = list;
+                                ui.mode = StashMode::List;
                                 ui.last_error = None;
                             }
                         }
@@ -438,7 +475,91 @@ impl GitTab {
                     let _ = tx.send(GitOutcome::Diff { label, body });
                 });
             }
+            GitOp::StashList => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::stash_list(repo.path.clone()).await {
+                        Ok(list) => GitOutcome::StashList(list),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::StashShow(idx) => {
+                self.rt.spawn(async move {
+                    let label = format!("stash@{{{idx}}}");
+                    let body = match gitcmd::stash_show(repo.path.clone(), idx).await {
+                        Ok(s) if s.trim().is_empty() => {
+                            format!("(stash@{{{idx}}} is empty)")
+                        }
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx.send(GitOutcome::Error(e));
+                            return;
+                        }
+                    };
+                    let _ = tx.send(GitOutcome::Diff { label, body });
+                });
+            }
+            GitOp::StashPush(msg) => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::stash_push(repo.path.clone(), msg).await {
+                        Ok(m) => GitOutcome::Done(m),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::StashPop => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::stash_pop(repo.path.clone()).await {
+                        Ok(m) => GitOutcome::Done(m),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::StashApply(idx) => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::stash_apply(repo.path.clone(), idx).await {
+                        Ok(m) => GitOutcome::Done(m),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::StashDrop(idx) => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::stash_drop(repo.path.clone(), idx).await {
+                        Ok(m) => GitOutcome::Done(m),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::ApplyPatch { patch, reverse } => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(
+                        match gitcmd::apply_patch_cached(repo.path.clone(), patch, reverse).await {
+                            Ok(m) => GitOutcome::Done(m),
+                            Err(e) => GitOutcome::Error(e),
+                        },
+                    );
+                });
+            }
         }
+    }
+
+    fn open_stashes(&mut self) {
+        if self.current_repo().is_none() {
+            self.last_status_msg = Some("no repo selected".into());
+            return;
+        }
+        self.stashes = Some(StashUi {
+            mode: StashMode::Loading,
+            list: Vec::new(),
+            cursor: 0,
+            last_error: None,
+        });
+        self.dispatch(GitOp::StashList);
+    }
+
+    fn close_stashes(&mut self) {
+        self.stashes = None;
     }
 
     fn open_prs(&mut self) {
@@ -1361,6 +1482,9 @@ impl Tab for GitTab {
         if self.prs.is_some() {
             self.render_prs(frame, frame.area());
         }
+        if self.stashes.is_some() {
+            self.render_stashes(frame, frame.area());
+        }
         if self.body_modal.is_some() {
             self.render_body_modal(frame, frame.area());
         }
@@ -1370,6 +1494,7 @@ impl Tab for GitTab {
         self.dropdown_open
             || self.pending_confirm.is_some()
             || self.prs.is_some()
+            || self.stashes.is_some()
             || self.body_modal.is_some()
     }
 
@@ -1389,6 +1514,12 @@ impl Tab for GitTab {
         // PR popup intercepts before the normal Git tab keymap.
         if self.prs.is_some() {
             self.handle_pr_key(key.code);
+            return;
+        }
+
+        // Stash popup — same precedence as PRs.
+        if self.stashes.is_some() {
+            self.handle_stash_key(key.code);
             return;
         }
 
@@ -1482,6 +1613,50 @@ impl Tab for GitTab {
                     }
                     return;
                 }
+                // Hunk navigation. `]` next, `[` prev — wraps. Auto-
+                // unfolds the destination so the user sees what
+                // they're about to act on.
+                KeyCode::Char(']') => {
+                    self.diff.jump_hunk(1);
+                    return;
+                }
+                KeyCode::Char('[') => {
+                    self.diff.jump_hunk(-1);
+                    return;
+                }
+                // Hunk staging. `s` pipes the current hunk through
+                // `git apply --cached`; `u` does the same with
+                // `--reverse`. Useful regardless of whether the
+                // displayed diff is the working-tree diff or the
+                // index diff — git apply succeeds when the patch
+                // matches the index state and surfaces a clear
+                // error otherwise.
+                KeyCode::Char('s') => {
+                    match self.diff.current_hunk_patch() {
+                        Some(patch) => {
+                            self.dispatch(GitOp::ApplyPatch { patch, reverse: false });
+                            self.last_status_msg = Some("staging hunk…".into());
+                        }
+                        None => {
+                            self.last_status_msg =
+                                Some("cursor is not in a hunk (move with ]/[)".into());
+                        }
+                    }
+                    return;
+                }
+                KeyCode::Char('u') => {
+                    match self.diff.current_hunk_patch() {
+                        Some(patch) => {
+                            self.dispatch(GitOp::ApplyPatch { patch, reverse: true });
+                            self.last_status_msg = Some("unstaging hunk…".into());
+                        }
+                        None => {
+                            self.last_status_msg =
+                                Some("cursor is not in a hunk (move with ]/[)".into());
+                        }
+                    }
+                    return;
+                }
                 _ => {
                     self.diff.handle_event(event);
                     return;
@@ -1529,6 +1704,7 @@ impl Tab for GitTab {
                 self.last_status_msg = Some("pulling…".into());
             }
             KeyCode::Char('H') => self.open_prs(),
+            KeyCode::Char('T') => self.open_stashes(),
             KeyCode::Enter => match self.focus {
                 Pane::Branches => self.checkout_at_cursor(),
                 Pane::Status | Pane::Log => {
@@ -2163,6 +2339,183 @@ impl GitTab {
         }
     }
 
+    fn handle_stash_key(&mut self, code: KeyCode) {
+        let Some(ui) = self.stashes.as_mut() else { return };
+        // Inline message prompt intercepts everything except Esc/Enter.
+        if let StashMode::EnterMessage { buf } = &mut ui.mode {
+            match code {
+                KeyCode::Esc => {
+                    ui.mode = StashMode::List;
+                }
+                KeyCode::Enter => {
+                    let msg = std::mem::take(buf);
+                    ui.mode = StashMode::Loading;
+                    self.dispatch(GitOp::StashPush(msg));
+                    // Refresh after the push lands. Done message
+                    // shows in the status bar; list reloads when
+                    // the user re-opens the popup. For now, close
+                    // so the user immediately sees the status.
+                    self.close_stashes();
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) => buf.push(c),
+                _ => {}
+            }
+            return;
+        }
+        // Common navigation across all non-prompt modes.
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.close_stashes();
+                return;
+            }
+            _ => {}
+        }
+        // Bail early on Loading; reborrow per arm so the `&mut ui`
+        // doesn't conflict with the `&self` calls (dispatch /
+        // stash_selected_idx / set_focus / close_stashes).
+        if matches!(ui.mode, StashMode::Loading) {
+            return;
+        }
+        // Lightweight in-place mutations stay scoped to this borrow.
+        let list_len = ui.list.len();
+        let selected_idx = ui.list.get(ui.cursor).map(|s| s.idx);
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if list_len > 0 {
+                    ui.cursor = (ui.cursor + 1) % list_len;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if list_len > 0 {
+                    ui.cursor = (ui.cursor + list_len - 1) % list_len;
+                }
+            }
+            KeyCode::Char('R') => {
+                ui.mode = StashMode::Loading;
+                self.dispatch(GitOp::StashList);
+            }
+            KeyCode::Char('n') => {
+                ui.mode = StashMode::EnterMessage { buf: String::new() };
+            }
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Char('D') => {
+                if let Some(idx) = selected_idx {
+                    self.diff
+                        .set(format!("stash@{{{idx}}}"), "loading stash diff…");
+                    self.dispatch(GitOp::StashShow(idx));
+                    self.last_status_msg =
+                        Some(format!("stash@{{{idx}}}: loading diff into Diff pane…"));
+                    self.close_stashes();
+                    self.set_focus(Pane::Diff);
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(idx) = selected_idx {
+                    self.dispatch(GitOp::StashApply(idx));
+                    self.close_stashes();
+                }
+            }
+            KeyCode::Char('p') => {
+                // Pop the *most recent* stash (git's default).
+                // Cursor doesn't matter — `git stash pop` always
+                // operates on stash@{0}.
+                self.dispatch(GitOp::StashPop);
+                self.close_stashes();
+            }
+            KeyCode::Char('d') => {
+                if let Some(idx) = selected_idx {
+                    // No y/N confirm for v1 — dropping a stash is
+                    // recoverable via reflog for ~30 days, and the
+                    // popup already requires `T` + `d` so there's
+                    // no accidental path.
+                    self.dispatch(GitOp::StashDrop(idx));
+                    // Refresh list in place.
+                    if let Some(ui) = self.stashes.as_mut() {
+                        ui.mode = StashMode::Loading;
+                    }
+                    self.dispatch(GitOp::StashList);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_stashes(&self, frame: &mut Frame, full: Rect) {
+        let Some(ui) = self.stashes.as_ref() else { return };
+        let area = centered(full, 70, 70);
+        frame.render_widget(Clear, area);
+        let title = match &ui.mode {
+            StashMode::Loading => " Stashes · loading… ".to_string(),
+            StashMode::List => format!(" Stashes ({}) · j/k · ⏎ diff · n new · a apply · p pop · d drop · R refresh · q close ", ui.list.len()),
+            StashMode::EnterMessage { .. } => {
+                " New stash · type message · ⏎ save · Esc cancel ".to_string()
+            }
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(Color::LightCyan));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        match &ui.mode {
+            StashMode::Loading => {
+                let p = Paragraph::new(Span::styled(
+                    "fetching stash list…",
+                    Style::default().fg(Color::DarkGray),
+                ));
+                frame.render_widget(p, inner);
+            }
+            StashMode::List => {
+                if ui.list.is_empty() {
+                    let p = Paragraph::new(Span::styled(
+                        "no stashes — press `n` to create one from current changes",
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                    frame.render_widget(p, inner);
+                    return;
+                }
+                let items: Vec<ListItem> = ui
+                    .list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let active = i == ui.cursor;
+                        let style = if active {
+                            Style::default().fg(Color::Black).bg(Color::LightCyan).bold()
+                        } else {
+                            Style::default().fg(Color::Gray)
+                        };
+                        let line = Line::from(vec![
+                            Span::styled(
+                                format!(" stash@{{{}}} ", s.idx),
+                                Style::default().fg(Color::LightYellow),
+                            ),
+                            Span::styled(format!("on {} ", s.branch), Style::default().fg(Color::LightGreen)),
+                            Span::styled(s.message.clone(), style),
+                        ]);
+                        ListItem::new(line)
+                    })
+                    .collect();
+                let mut state = ListState::default();
+                state.select(Some(ui.cursor.min(ui.list.len().saturating_sub(1))));
+                let list = List::new(items)
+                    .highlight_style(Style::default().bg(Color::Rgb(40, 40, 60)));
+                frame.render_stateful_widget(list, inner, &mut state);
+            }
+            StashMode::EnterMessage { buf } => {
+                let line = Line::from(vec![
+                    Span::styled(" message: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(buf.clone(), Style::default().fg(Color::White).bold()),
+                    Span::styled("_", Style::default().fg(Color::LightCyan).bold()),
+                ]);
+                frame.render_widget(Paragraph::new(line), inner);
+            }
+        }
+    }
+
     fn render_prs(&self, frame: &mut Frame, full: Rect) {
         let Some(ui) = self.prs.as_ref() else { return };
         let area = centered(full, 80, 80);
@@ -2650,6 +3003,83 @@ impl DiffView {
 
     fn unfold_all(&mut self) {
         self.folded.clear();
+    }
+
+    /// Jump the cursor to the next/previous hunk header. `delta` is
+    /// `1` for next, `-1` for prev. Wraps. No-op when there are no
+    /// hunks (e.g., `git show` of a commit with no diff body). Also
+    /// unfolds the destination so the user can see what they're
+    /// about to act on.
+    fn jump_hunk(&mut self, delta: i32) {
+        if self.hunks.is_empty() {
+            return;
+        }
+        let cur = self.cursor_hunk();
+        let n = self.hunks.len() as i32;
+        let next = match cur {
+            Some(h) => ((h as i32 + delta).rem_euclid(n)) as usize,
+            None => {
+                // Cursor is in a header / commit region — jump to
+                // the first hunk on `]`, last on `[`.
+                if delta >= 0 { 0 } else { (n - 1) as usize }
+            }
+        };
+        self.folded.remove(&next);
+        self.cursor = self.hunks[next];
+    }
+
+    /// Build a one-hunk patch around the cursor, prepending the
+    /// owning file's `diff --git` / `index` / `---` / `+++` header
+    /// block. Returns None when the cursor isn't inside a hunk
+    /// (e.g., it's sitting on a file header, the `commit <sha>`
+    /// line of a `git show`, or any other non-hunk region).
+    ///
+    /// Used by hunk-level staging (`s` / `u` in the Diff pane).
+    pub fn current_hunk_patch(&self) -> Option<String> {
+        let h = self.cursor_hunk()?;
+        let hunk_start = self.hunks[h];
+
+        // Walk back to find this file's `diff --git` line.
+        let mut header_start = None;
+        for i in (0..hunk_start).rev() {
+            if self.lines[i].text.starts_with("diff --git") {
+                header_start = Some(i);
+                break;
+            }
+        }
+        let header_start = header_start?;
+
+        // Find where this hunk ends: at the next hunk header or
+        // the next file's `diff --git`, whichever comes first.
+        let mut hunk_end = self.lines.len();
+        for i in (hunk_start + 1)..self.lines.len() {
+            let l = &self.lines[i];
+            if l.text.starts_with("diff --git")
+                || matches!(l.kind, DiffKind::HunkHeader)
+            {
+                hunk_end = i;
+                break;
+            }
+        }
+
+        // Compose: file header block (diff --git … +++ <path>) up
+        // to the first HunkHeader of the file, then THIS hunk's
+        // lines. This deliberately skips any other hunks of the
+        // same file that appeared between the file header and our
+        // target hunk.
+        let mut out = String::new();
+        for i in header_start..self.lines.len() {
+            if matches!(self.lines[i].kind, DiffKind::HunkHeader) {
+                break;
+            }
+            out.push_str(&self.lines[i].text);
+            out.push('\n');
+        }
+        for i in hunk_start..hunk_end {
+            out.push_str(&self.lines[i].text);
+            out.push('\n');
+        }
+        Some(out)
     }
 
     pub fn handle_event(&mut self, event: &Event) {
@@ -3982,6 +4412,114 @@ The body of the commit message could be:
             clean_draft(raw),
             "refactor commit drafter\n\n- speeds up by 5x\n- caps output at 400 tokens"
         );
+    }
+}
+
+#[cfg(test)]
+mod hunk_patch_tests {
+    use super::DiffView;
+
+    const TWO_FILES: &str = "\
+diff --git a/foo.rs b/foo.rs
+index aaa..bbb 100644
+--- a/foo.rs
++++ b/foo.rs
+@@ -1,3 +1,4 @@
+ keep1
+-rm1
++add1
+ keep2
+@@ -10,2 +11,3 @@
+ keep3
++add2
+ keep4
+diff --git a/bar.rs b/bar.rs
+index ccc..ddd 100644
+--- a/bar.rs
++++ b/bar.rs
+@@ -1,2 +1,3 @@
+ keepA
++addA
+ keepB
+";
+
+    fn build() -> DiffView {
+        DiffView::new("test", TWO_FILES)
+    }
+
+    /// Move the cursor to the line whose text matches `needle`.
+    /// Auto-unfolds any hunk it lands in so `current_hunk_patch`
+    /// has stable semantics regardless of fold state.
+    fn put_cursor_on(v: &mut DiffView, needle: &str) {
+        let idx = v.lines.iter().position(|l| l.text.contains(needle)).unwrap();
+        v.cursor = idx;
+        v.folded.clear();
+    }
+
+    #[test]
+    fn patch_for_first_hunk_of_first_file() {
+        let mut v = build();
+        put_cursor_on(&mut v, "@@ -1,3 +1,4 @@");
+        let p = v.current_hunk_patch().unwrap();
+        // Must include the foo.rs file header AND the first hunk.
+        assert!(p.contains("diff --git a/foo.rs b/foo.rs"));
+        assert!(p.contains("@@ -1,3 +1,4 @@"));
+        assert!(p.contains("-rm1"));
+        assert!(p.contains("+add1"));
+        // Must NOT include the second hunk of foo.rs or bar.rs.
+        assert!(!p.contains("@@ -10,2 +11,3 @@"));
+        assert!(!p.contains("bar.rs"));
+        assert!(!p.contains("addA"));
+    }
+
+    #[test]
+    fn patch_for_second_hunk_skips_first_hunk_of_same_file() {
+        let mut v = build();
+        put_cursor_on(&mut v, "@@ -10,2 +11,3 @@");
+        let p = v.current_hunk_patch().unwrap();
+        // File header for foo.rs is present (so git apply knows which file).
+        assert!(p.contains("diff --git a/foo.rs b/foo.rs"));
+        assert!(p.contains("--- a/foo.rs"));
+        assert!(p.contains("+++ b/foo.rs"));
+        // Target hunk is present.
+        assert!(p.contains("@@ -10,2 +11,3 @@"));
+        assert!(p.contains("+add2"));
+        // First hunk of the same file is NOT included.
+        assert!(!p.contains("@@ -1,3 +1,4 @@"));
+        assert!(!p.contains("-rm1"));
+        // bar.rs is NOT included.
+        assert!(!p.contains("bar.rs"));
+    }
+
+    #[test]
+    fn patch_for_second_file_uses_its_own_header() {
+        let mut v = build();
+        put_cursor_on(&mut v, "@@ -1,2 +1,3 @@");
+        let p = v.current_hunk_patch().unwrap();
+        assert!(p.contains("diff --git a/bar.rs b/bar.rs"));
+        assert!(p.contains("@@ -1,2 +1,3 @@"));
+        assert!(p.contains("+addA"));
+        // foo.rs file is NOT included.
+        assert!(!p.contains("foo.rs"));
+    }
+
+    #[test]
+    fn cursor_on_body_line_picks_owning_hunk() {
+        let mut v = build();
+        put_cursor_on(&mut v, "-rm1");
+        let p = v.current_hunk_patch().unwrap();
+        assert!(p.contains("@@ -1,3 +1,4 @@"));
+        assert!(p.contains("-rm1"));
+        assert!(!p.contains("@@ -10,2 +11,3 @@"));
+    }
+
+    #[test]
+    fn cursor_outside_any_hunk_returns_none() {
+        let mut v = build();
+        // Put cursor on a `diff --git` line (a file header) — no
+        // hunk under cursor, should refuse.
+        put_cursor_on(&mut v, "diff --git a/bar.rs");
+        assert!(v.current_hunk_patch().is_none());
     }
 }
 

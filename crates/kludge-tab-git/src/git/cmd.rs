@@ -76,6 +76,24 @@ pub enum GitOp {
     /// through `GitOutcome::Diff` so the Diff pane renders it (folding
     /// + scrolling for free). Used by `D` in the PR detail view.
     LoadPrDiff(u64),
+    /// `git stash list` — refresh the stash popup's list.
+    StashList,
+    /// `git stash show -p stash@{idx}` — diff for the detail view.
+    StashShow(usize),
+    /// `git stash push -m <msg>` (msg may be empty for the default
+    /// "WIP on <branch>" label). Triggered from the popup's `n` flow.
+    StashPush(String),
+    /// `git stash pop` — apply the most recent stash and drop it.
+    /// Bound to `p` in the popup.
+    StashPop,
+    /// `git stash apply stash@{idx}` — apply without dropping.
+    StashApply(usize),
+    /// `git stash drop stash@{idx}` — delete without applying.
+    StashDrop(usize),
+    /// Pipe `patch` to `git apply --cached` (and `--reverse` when
+    /// `reverse` is true). Used by hunk-level staging from the
+    /// Diff pane: `s` stages forward, `u` unstages.
+    ApplyPatch { patch: String, reverse: bool },
 }
 
 #[derive(Debug)]
@@ -95,6 +113,26 @@ pub enum GitOutcome {
     Error(String),
     PrList(Vec<Pr>),
     PrDetail(PrDetail),
+    StashList(Vec<Stash>),
+}
+
+/// One row in `git stash list`. The format we parse is:
+///
+/// ```text
+/// stash@{0}: WIP on main: abc1234 some commit subject
+/// stash@{1}: On feature/x: my custom message
+/// ```
+#[derive(Clone, Debug)]
+pub struct Stash {
+    /// Zero-based index — matches `stash@{idx}` and the position in
+    /// `git stash list`'s output.
+    pub idx: usize,
+    /// Branch name from the entry's "WIP on <branch>" / "On <branch>"
+    /// prefix. Empty if parsing failed (shows as `?` in the UI).
+    pub branch: String,
+    /// Free-form label after the second `:`. Either the commit
+    /// subject (for WIP stashes) or the user's `-m <msg>`.
+    pub message: String,
 }
 
 /// Run `git status --porcelain=v2 -z` and return one `FileStatus` per
@@ -627,6 +665,255 @@ pub fn pr_comment_with_file(
         ));
     }
     Ok(format!("PR #{number}: commented"))
+}
+
+// ---- stash --------------------------------------------------------
+
+/// Parse one line of `git stash list`. Format:
+///
+/// ```text
+/// stash@{N}: WIP on <branch>: <subject>
+/// stash@{N}: On <branch>: <user-message>
+/// ```
+///
+/// Returns None on any deviation rather than guessing — the result
+/// just won't show up in the popup.
+pub fn parse_stash_line(line: &str) -> Option<Stash> {
+    // `stash@{N}: …`
+    let (head, rest) = line.split_once(": ")?;
+    let idx_part = head.strip_prefix("stash@{")?.strip_suffix('}')?;
+    let idx: usize = idx_part.parse().ok()?;
+    // `WIP on <branch>: <subject>` or `On <branch>: <msg>`
+    let (branch_part, message_part) = rest.split_once(": ")?;
+    let branch = branch_part
+        .strip_prefix("WIP on ")
+        .or_else(|| branch_part.strip_prefix("On "))
+        .unwrap_or(branch_part)
+        .to_string();
+    Some(Stash {
+        idx,
+        branch,
+        message: message_part.to_string(),
+    })
+}
+
+pub async fn stash_list(repo: PathBuf) -> Result<Vec<Stash>, String> {
+    let out = Command::new("git")
+        .args(["stash", "list"])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git stash list: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git stash list failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.lines().filter_map(parse_stash_line).collect())
+}
+
+pub async fn stash_show(repo: PathBuf, idx: usize) -> Result<String, String> {
+    let r = format!("stash@{{{idx}}}");
+    let out = Command::new("git")
+        .args(["stash", "show", "-p", "--no-color", &r])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git stash show: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git stash show {r} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub async fn stash_push(repo: PathBuf, msg: String) -> Result<String, String> {
+    // `git stash push` (no -m) uses the auto "WIP on <branch>" label.
+    // With -m it uses the supplied message. Mirror that behaviour.
+    let mut cmd = Command::new("git");
+    cmd.arg("stash").arg("push");
+    if !msg.trim().is_empty() {
+        cmd.arg("-m").arg(&msg);
+    }
+    let out = cmd
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git stash push: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let out_s = String::from_utf8_lossy(&out.stdout);
+        return Err(format!(
+            "git stash push failed: {}",
+            if err.trim().is_empty() {
+                out_s.trim().to_string()
+            } else {
+                err.trim().to_string()
+            }
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Ok(stdout
+        .lines()
+        .next()
+        .map(|l| format!("stash: {}", l.trim()))
+        .unwrap_or_else(|| "stash: pushed".to_string()))
+}
+
+pub async fn stash_pop(repo: PathBuf) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(["stash", "pop"])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git stash pop: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git stash pop failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok("stash: popped".to_string())
+}
+
+pub async fn stash_apply(repo: PathBuf, idx: usize) -> Result<String, String> {
+    let r = format!("stash@{{{idx}}}");
+    let out = Command::new("git")
+        .args(["stash", "apply", &r])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git stash apply: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git stash apply {r} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(format!("stash: applied {r}"))
+}
+
+/// Pipe `patch` to `git apply --cached` to stage just the hunks the
+/// patch contains. With `reverse=true`, undoes a staged hunk
+/// (`git apply --cached --reverse`). Used by hunk-level staging
+/// from the Diff pane. The patch must include the `diff --git` +
+/// `---` / `+++` header so git knows which file it targets.
+pub async fn apply_patch_cached(
+    repo: PathBuf,
+    patch: String,
+    reverse: bool,
+) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt;
+    let mut args: Vec<&str> = vec!["apply", "--cached", "--whitespace=nowarn"];
+    if reverse {
+        args.push("--reverse");
+    }
+    // `git apply` reads the patch from stdin when no file is given.
+    let mut child = Command::new("git")
+        .args(&args)
+        .current_dir(&repo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn git apply: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(patch.as_bytes())
+            .await
+            .map_err(|e| format!("write patch: {e}"))?;
+        // Drop stdin to signal EOF; git apply waits for it.
+        drop(stdin);
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("git apply wait: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let so = String::from_utf8_lossy(&out.stdout);
+        let detail = if err.trim().is_empty() {
+            so.trim().to_string()
+        } else {
+            err.trim().to_string()
+        };
+        return Err(format!(
+            "git apply{} failed: {}",
+            if reverse { " --reverse" } else { "" },
+            detail
+        ));
+    }
+    Ok(if reverse {
+        "hunk unstaged".into()
+    } else {
+        "hunk staged".into()
+    })
+}
+
+pub async fn stash_drop(repo: PathBuf, idx: usize) -> Result<String, String> {
+    let r = format!("stash@{{{idx}}}");
+    let out = Command::new("git")
+        .args(["stash", "drop", &r])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git stash drop: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git stash drop {r} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(format!("stash: dropped {r}"))
+}
+
+#[cfg(test)]
+mod stash_tests {
+    use super::*;
+
+    #[test]
+    fn parse_wip_line() {
+        let s = parse_stash_line(
+            "stash@{0}: WIP on main: abc1234 some commit subject",
+        )
+        .unwrap();
+        assert_eq!(s.idx, 0);
+        assert_eq!(s.branch, "main");
+        assert_eq!(s.message, "abc1234 some commit subject");
+    }
+
+    #[test]
+    fn parse_user_msg_line() {
+        let s = parse_stash_line(
+            "stash@{3}: On feature/x: my custom note",
+        )
+        .unwrap();
+        assert_eq!(s.idx, 3);
+        assert_eq!(s.branch, "feature/x");
+        assert_eq!(s.message, "my custom note");
+    }
+
+    #[test]
+    fn parse_garbage_returns_none() {
+        assert!(parse_stash_line("not a stash line").is_none());
+        assert!(parse_stash_line("stash@{X}: ...").is_none());
+    }
 }
 
 /// Synchronous commit (used from `after_resume` once the user has saved
