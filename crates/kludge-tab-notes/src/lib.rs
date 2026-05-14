@@ -9,6 +9,7 @@
 //! belongs in the polish phase after the text-only flow is in your
 //! hands.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -92,6 +93,10 @@ pub struct NotesTab {
     rt: Handle,
 
     notes: Vec<NoteSummary>,
+    /// Full payloads indexed by id. Populated alongside `notes` in
+    /// `reload()` from the same `vec.list` call so cursor moves don't
+    /// re-scan the whole table to pull the focused row's body.
+    details: HashMap<String, NotePayload>,
     list_cursor: usize,
     focus: Pane,
     detail: Option<NotePayload>,
@@ -132,6 +137,7 @@ impl NotesTab {
             embedder,
             rt,
             notes: Vec::new(),
+            details: HashMap::new(),
             list_cursor: 0,
             focus: Pane::List,
             detail: None,
@@ -147,22 +153,24 @@ impl NotesTab {
 
     fn reload(&mut self) {
         let raw = self.vec.list(NOTES_TABLE, 1024).unwrap_or_default();
-        let mut notes: Vec<NoteSummary> = raw
-            .into_iter()
-            .filter_map(|(id, payload)| {
-                let p: NotePayload = serde_json::from_value(payload).ok()?;
-                let snippet = first_nonempty_line(&p.body_md);
-                Some(NoteSummary {
-                    id,
-                    title: p.title,
-                    updated_at: p.updated_at,
-                    snippet,
-                })
-            })
-            .collect();
+        let mut notes: Vec<NoteSummary> = Vec::with_capacity(raw.len());
+        let mut details: HashMap<String, NotePayload> = HashMap::with_capacity(raw.len());
+        for (id, payload) in raw {
+            let Ok(p) = serde_json::from_value::<NotePayload>(payload) else {
+                continue;
+            };
+            notes.push(NoteSummary {
+                id: id.clone(),
+                title: p.title.clone(),
+                updated_at: p.updated_at,
+                snippet: first_nonempty_line(&p.body_md),
+            });
+            details.insert(id, p);
+        }
         // Most-recent first.
         notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         self.notes = notes;
+        self.details = details;
         if self.list_cursor >= self.notes.len() {
             self.list_cursor = self.notes.len().saturating_sub(1);
         }
@@ -174,15 +182,10 @@ impl NotesTab {
             self.detail = None;
             return;
         };
-        // Pull the full row by re-listing — payloads come back with
-        // every list() call. Cheaper than search-by-id since the list
-        // is bounded to 1024 anyway.
-        let id = summary.id.clone();
-        let raw = self.vec.list(NOTES_TABLE, 1024).unwrap_or_default();
-        self.detail = raw
-            .into_iter()
-            .find(|(rid, _)| rid == &id)
-            .and_then(|(_, payload)| serde_json::from_value::<NotePayload>(payload).ok());
+        // Cache hit: `reload()` populated `details` from the same
+        // `vec.list` call that built `notes`, so cursor moves are a
+        // HashMap lookup instead of a per-keystroke 1024-row scan.
+        self.detail = self.details.get(&summary.id).cloned();
     }
 
     fn drain_async(&mut self) {
