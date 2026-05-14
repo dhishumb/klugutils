@@ -70,6 +70,17 @@ pub struct App {
     term_focused: bool,
     quit: bool,
     help_open: bool,
+    /// Case-insensitive filter applied to the help overlay's
+    /// bindings. Empty = show everything. `/` enters input mode;
+    /// typed chars extend; Backspace truncates; Esc clears (then
+    /// closes the overlay on a second Esc).
+    help_filter: String,
+    /// Filter input mode — true while the cursor is in the
+    /// inline `/<query>` prompt; navigation keys (j/k) are taken
+    /// as plain chars then. Toggled off by Esc / Enter.
+    help_filter_active: bool,
+    /// Scroll offset (in lines) into the filtered help body.
+    help_scroll: u16,
     pending_shell: bool,
     sysmon: Arc<SysMonitor>,
     process_view: ProcessView,
@@ -196,6 +207,9 @@ impl App {
             term_focused: false,
             quit: false,
             help_open: false,
+            help_filter: String::new(),
+            help_filter_active: false,
+            help_scroll: 0,
             pending_shell: false,
             sysmon,
             process_view: ProcessView::new(),
@@ -301,6 +315,9 @@ impl App {
                     frame,
                     &self.global_help(),
                     &self.tabs[self.active].help_sections(),
+                    &self.help_filter,
+                    self.help_filter_active,
+                    self.help_scroll,
                 );
             }
             if self.process_open {
@@ -357,7 +374,14 @@ impl App {
         }
 
         if self.help_open {
-            render_help_overlay(frame, &self.global_help(), &self.tabs[self.active].help_sections());
+            render_help_overlay(
+                frame,
+                &self.global_help(),
+                &self.tabs[self.active].help_sections(),
+                &self.help_filter,
+                self.help_filter_active,
+                self.help_scroll,
+            );
         }
         if self.process_open {
             self.process_view.render(frame, frame.area(), &self.sysmon);
@@ -445,7 +469,7 @@ impl App {
         }
 
         if self.help_open {
-            self.help_open = false;
+            self.handle_help_key(*key);
             return;
         }
 
@@ -560,6 +584,74 @@ impl App {
 
     /// Run a keymap action. Mirrors the built-in arms in `handle_event`
     /// — keep the two in sync.
+    /// Key dispatch while the `?` overlay is open. `/` toggles
+    /// the filter-input mode; while active, plain chars extend
+    /// the query; Backspace truncates; Esc/Enter exits input
+    /// mode. Outside input mode, j/k scroll, Esc clears the
+    /// filter (or closes on the second tap), any other key
+    /// closes the overlay.
+    fn handle_help_key(&mut self, key: crossterm::event::KeyEvent) {
+        use crossterm::event::KeyCode;
+        if self.help_filter_active {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.help_filter_active = false;
+                }
+                KeyCode::Backspace => {
+                    self.help_filter.pop();
+                    self.help_scroll = 0;
+                }
+                KeyCode::Char(c) => {
+                    self.help_filter.push(c);
+                    self.help_scroll = 0;
+                }
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Char('/') => {
+                self.help_filter_active = true;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.help_scroll = self.help_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.help_scroll = self.help_scroll.saturating_sub(1);
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.help_scroll = 0;
+            }
+            KeyCode::PageDown => {
+                self.help_scroll = self.help_scroll.saturating_add(10);
+            }
+            KeyCode::PageUp => {
+                self.help_scroll = self.help_scroll.saturating_sub(10);
+            }
+            KeyCode::Esc => {
+                // Two-stage Esc: first clears an active filter,
+                // second closes the overlay. Lets the user reset
+                // the search without losing their place.
+                if !self.help_filter.is_empty() {
+                    self.help_filter.clear();
+                    self.help_scroll = 0;
+                } else {
+                    self.close_help();
+                }
+            }
+            // Any other key closes — matches the prior "tap any key
+            // to dismiss" muscle memory.
+            _ => self.close_help(),
+        }
+    }
+
+    fn close_help(&mut self) {
+        self.help_open = false;
+        self.help_filter.clear();
+        self.help_filter_active = false;
+        self.help_scroll = 0;
+    }
+
     fn dispatch_action(&mut self, action: Action) {
         match action {
             Action::Help => self.help_open = true,
@@ -647,28 +739,81 @@ impl App {
     }
 }
 
-fn render_help_overlay(frame: &mut Frame, global: &[HelpSection], tab: &[HelpSection]) {
+fn render_help_overlay(
+    frame: &mut Frame,
+    global: &[HelpSection],
+    tab: &[HelpSection],
+    filter: &str,
+    filter_active: bool,
+    scroll: u16,
+) {
     let area = centered_rect(frame.area(), 70, 80);
     frame.render_widget(Clear, area);
 
+    let title_text = if filter.is_empty() {
+        " keybindings — / to filter · j/k scroll · Esc/any key close ".to_string()
+    } else {
+        format!(
+            " keybindings — filter: {filter}{}  · Esc to clear ",
+            if filter_active { "_" } else { "" }
+        )
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .title(Span::styled(
-            " keybindings — press any key to close ",
+            title_text,
             Style::default().fg(Color::LightMagenta).bold(),
         ))
         .border_style(Style::default().fg(Color::LightMagenta));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    // Body layout: optional filter-prompt row at the top when
+    // input mode is active, then the scrollable body.
+    let body_area = if filter_active {
+        let chunks = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)])
+            .split(inner);
+        let prompt = Line::from(vec![
+            Span::styled(" / ", Style::default().fg(Color::Black).bg(Color::LightCyan).bold()),
+            Span::raw(" "),
+            Span::styled(filter.to_string(), Style::default().fg(Color::White).bold()),
+            Span::styled("_", Style::default().fg(Color::LightCyan).bold()),
+        ]);
+        frame.render_widget(Paragraph::new(prompt), chunks[0]);
+        chunks[1]
+    } else {
+        inner
+    };
+
+    let needle = filter.to_lowercase();
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let emit = |sections: &[HelpSection], lines: &mut Vec<Line<'static>>| {
+    let mut total_matched = 0usize;
+    let mut emit = |sections: &[HelpSection], lines: &mut Vec<Line<'static>>| {
         for section in sections {
+            // Filter bindings first; drop the section entirely if
+            // nothing matched so the user doesn't see empty headers.
+            let kept: Vec<&(&'static str, &'static str)> = section
+                .bindings
+                .iter()
+                .filter(|(k, d)| {
+                    if needle.is_empty() {
+                        true
+                    } else {
+                        k.to_lowercase().contains(&needle)
+                            || d.to_lowercase().contains(&needle)
+                            || section.title.to_lowercase().contains(&needle)
+                    }
+                })
+                .collect();
+            if kept.is_empty() {
+                continue;
+            }
+            total_matched += kept.len();
             lines.push(Line::from(Span::styled(
                 section.title.to_string(),
                 Style::default().fg(Color::LightCyan).bold(),
             )));
-            for (key, desc) in &section.bindings {
+            for (key, desc) in kept {
                 lines.push(Line::from(vec![
                     Span::raw("  "),
                     Span::styled(
@@ -684,7 +829,22 @@ fn render_help_overlay(frame: &mut Frame, global: &[HelpSection], tab: &[HelpSec
     };
     emit(global, &mut lines);
     emit(tab, &mut lines);
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    if !needle.is_empty() && total_matched == 0 {
+        lines.push(Line::from(Span::styled(
+            format!("  (no bindings match `{filter}`)"),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    // Clamp scroll so we don't blank the body past the end.
+    let max_scroll = lines.len().saturating_sub(body_area.height as usize) as u16;
+    let scroll = scroll.min(max_scroll);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((scroll, 0))
+            .wrap(Wrap { trim: false }),
+        body_area,
+    );
 }
 
 /// Total visible width (in cells) of the hint-bar spans, divided by the
