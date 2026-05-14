@@ -102,11 +102,24 @@ pub struct EditorTab {
     /// requests that follow `Stopped`. Drained in `drain_dap_events`.
     dap_scopes_rx: Option<std_mpsc::Receiver<Result<Vec<Scope>, String>>>,
     dap_variables_rx: Option<std_mpsc::Receiver<Result<Vec<Variable>, String>>>,
-    /// Current variables for the top frame's first scope (typically
-    /// "Locals"). Rendered in the right half of the debug panel
-    /// when the program is stopped.
+    /// Current variables for the active (frame, scope) pair.
+    /// Rendered in the right half of the debug panel when the
+    /// program is stopped.
     dap_variables: Vec<Variable>,
     dap_scope_name: Option<String>,
+    /// Full stack-frame list from the last `stackTrace` response.
+    /// Rendered in the Stack pane; selecting a frame re-fetches
+    /// scopes + variables against that frame's id.
+    dap_stack: Vec<kludge_dap::StackFrame>,
+    /// Cursor into `dap_stack`. Always points at the frame whose
+    /// scopes / variables are currently being shown.
+    dap_stack_cursor: usize,
+    /// All scopes from the last `scopes` response for the active
+    /// frame. Cycled via `s` in the Variables pane; the
+    /// `dap_scope_name` field reflects the currently-shown one.
+    dap_scopes: Vec<Scope>,
+    /// Cursor into `dap_scopes`.
+    dap_scope_cursor: usize,
     /// Coarse state shown in the modeline.
     dap_state: DapState,
     /// Active launch-config picker, opened by F5 when there's no
@@ -150,6 +163,7 @@ pub struct EditorTab {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DapPaneFocus {
     None,
+    Stack,
     Variables,
     Output,
 }
@@ -267,6 +281,10 @@ impl EditorTab {
             dap_variables_rx: None,
             dap_variables: Vec::new(),
             dap_scope_name: None,
+            dap_stack: Vec::new(),
+            dap_stack_cursor: 0,
+            dap_scopes: Vec::new(),
+            dap_scope_cursor: 0,
             dap_state: DapState::Idle,
             dap_picker: None,
             dap_last_launch: None,
@@ -1484,6 +1502,15 @@ impl Tab for EditorTab {
                         self.dap_output_scroll = 0;
                     }
                 }
+                KeyCode::Char('f') => {
+                    // Focus the call-stack column ("frames").
+                    if self.dap_pane_focus == DapPaneFocus::Stack {
+                        self.dap_pane_focus = DapPaneFocus::None;
+                    } else {
+                        self.dap_panel_open = true;
+                        self.dap_pane_focus = DapPaneFocus::Stack;
+                    }
+                }
                 KeyCode::Char('z') => {
                     // Maximize the focused pane. No-op without focus.
                     if !matches!(self.dap_pane_focus, DapPaneFocus::None) {
@@ -1973,7 +2000,7 @@ impl EditorTab {
                 //   p = toggle output Panel      Esc = cancel
                 self.leader_d_pending = true;
                 self.set_status(
-                    "debug: b·bp · c·continue · n·next · i·in · o·out · s·stop · p·panel · v·vars · t·trace · z·zoom · Esc"
+                    "debug: b·bp · c·continue · n·next · i·in · o·out · s·stop · p·panel · f·frames · v·vars · t·trace · z·zoom · Esc"
                         .into(),
                     StatusKind::Info,
                 );
@@ -2305,7 +2332,10 @@ impl EditorTab {
             area
         } else {
             let total_lines = String::from(buf.editor.lines.clone()).lines().count().max(1);
-            let width = (total_lines.to_string().len() as u16 + 2).min(8);
+            // +3 (was +2): one extra column for the DAP glyph
+            // (●/▶) painted left of the line number. Capped at 9 so
+            // huge files don't eat too much horizontal real estate.
+            let width = (total_lines.to_string().len() as u16 + 3).min(9);
             let parts = Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)])
                 .split(area);
             render_gutter(frame, parts[0], buf, line_mode, focused);
@@ -2364,9 +2394,18 @@ fn render_gutter(
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(area.height as usize);
     let visible = area.height as usize;
-    // Best-effort: assume top of viewport is line 0. edtui handles its own
-    // scroll internally; relative numbers are measured from the cursor and
-    // remain accurate on the visible window even when scrolled.
+    // Reserve 1 col on the left for the DAP glyph (●/▶). Line
+    // numbers fill the rest. Best-effort: assume top of viewport is
+    // line 0 — edtui handles its own scroll internally; relative
+    // numbers are measured from the cursor and remain accurate on
+    // the visible window even when scrolled. The glyph column is
+    // affected by the same caveat: a stopped frame whose source
+    // line is below the viewport won't show its `▶` until edtui
+    // scrolls it back in. Phase-5d work to plumb the actual
+    // top-row from edtui can fix both together.
+    let bp_style = Style::default().fg(Color::LightRed).bold();
+    let exec_style = Style::default().fg(Color::LightYellow).bold();
+    let number_width = width.saturating_sub(1);
     for row in 0..visible.min(total_lines) {
         let n = match mode {
             LineNumberMode::Absolute => row + 1,
@@ -2380,8 +2419,18 @@ fn render_gutter(
             LineNumberMode::Off => break,
         };
         let style = if row == cursor_row { active } else { dim };
-        let s = format!("{:>w$} ", n, w = width.saturating_sub(1));
-        lines.push(Line::from(Span::styled(s, style)));
+        let file_line = (row + 1) as u32;
+        let is_bp = buf.dap_breakpoints.contains(&file_line);
+        let is_exec = buf.dap_exec_line == Some(file_line);
+        let glyph = if is_exec {
+            Span::styled("▶", exec_style)
+        } else if is_bp {
+            Span::styled("●", bp_style)
+        } else {
+            Span::raw(" ")
+        };
+        let s = format!("{:>w$} ", n, w = number_width.saturating_sub(1));
+        lines.push(Line::from(vec![glyph, Span::styled(s, style)]));
     }
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -3451,9 +3500,11 @@ impl EditorTab {
             }
             KeyCode::Tab => {
                 // Hop between panes without leaving focus mode.
+                // Order: Stack → Variables → Output → Stack.
                 self.dap_pane_focus = match self.dap_pane_focus {
+                    DapPaneFocus::Stack => DapPaneFocus::Variables,
                     DapPaneFocus::Variables => DapPaneFocus::Output,
-                    DapPaneFocus::Output => DapPaneFocus::Variables,
+                    DapPaneFocus::Output => DapPaneFocus::Stack,
                     DapPaneFocus::None => DapPaneFocus::None,
                 };
                 true
@@ -3462,8 +3513,78 @@ impl EditorTab {
                 self.dap_pane_max = !self.dap_pane_max;
                 true
             }
+            // Stack-specific: navigate frames, Enter re-targets
+            // scopes / variables to the selected frame so the user
+            // can step up the call chain without losing the focused
+            // view.
+            _ if self.dap_pane_focus == DapPaneFocus::Stack => {
+                let n = self.dap_stack.len();
+                if n == 0 {
+                    return true;
+                }
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.dap_stack_cursor = (self.dap_stack_cursor + 1).min(n - 1);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.dap_stack_cursor = self.dap_stack_cursor.saturating_sub(1);
+                    }
+                    KeyCode::Char('g') | KeyCode::Home => self.dap_stack_cursor = 0,
+                    KeyCode::Char('G') | KeyCode::End => self.dap_stack_cursor = n - 1,
+                    KeyCode::Enter => {
+                        // Clone the bits we need so the &mut self
+                        // calls below don't fight the &self borrow
+                        // of dap_stack.
+                        let frame = self
+                            .dap_stack
+                            .get(self.dap_stack_cursor)
+                            .map(|f| (f.id, f.file.clone(), f.line));
+                        if let Some((frame_id, file, line)) = frame {
+                            // Seek the editor to this frame's
+                            // source so the user can inspect it
+                            // while looking at variables.
+                            if let (Some(file), Some(line)) = (file, line) {
+                                self.seek_to_stopped(&file, line);
+                            }
+                            // Fire a fresh scopes request for this
+                            // frame; the response will overwrite
+                            // dap_scopes + dap_variables.
+                            if let Some(s) = &self.dap_session {
+                                self.dap_scopes_rx = Some(s.scopes(frame_id));
+                            }
+                            self.dap_variables.clear();
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
             // Variables-specific
             _ if self.dap_pane_focus == DapPaneFocus::Variables => {
+                // `s` cycles through scopes (Locals → Globals →
+                // Registers → …). Available even with no variables
+                // loaded yet, since the user may want to switch
+                // away from an "expensive" scope before it's
+                // resolved.
+                if matches!(key.code, KeyCode::Char('s')) && !self.dap_scopes.is_empty() {
+                    let n = self.dap_scopes.len();
+                    self.dap_scope_cursor = (self.dap_scope_cursor + 1) % n;
+                    // Clone the data out so the &mut self assignments
+                    // below don't fight the &self borrow of dap_scopes.
+                    let scope_info = self
+                        .dap_scopes
+                        .get(self.dap_scope_cursor)
+                        .map(|s| (s.name.clone(), s.variables_reference));
+                    if let Some((name, var_ref)) = scope_info {
+                        self.dap_scope_name = Some(name);
+                        if let Some(sess) = &self.dap_session {
+                            self.dap_variables_rx = Some(sess.variables(var_ref));
+                        }
+                        self.dap_variables.clear();
+                        self.dap_var_cursor = 0;
+                    }
+                    return true;
+                }
                 let n = self.dap_variables.len();
                 if n == 0 {
                     return true;
@@ -3558,6 +3679,10 @@ impl EditorTab {
         // Maximize: one pane fills the whole area.
         if self.dap_pane_max {
             match self.dap_pane_focus {
+                DapPaneFocus::Stack => {
+                    self.render_dap_stack(frame, area, true);
+                    return;
+                }
                 DapPaneFocus::Variables => {
                     self.render_dap_variables(frame, area, true);
                     return;
@@ -3570,33 +3695,102 @@ impl EditorTab {
             }
         }
 
-        // Layout is stable for the entire life of the panel: trace
-        // on the left, variables on the right. F10 transitions the
-        // session Stopped→Running→Stopped within a few ms, and the
-        // previous variant that hid the variables column whenever
-        // !Stopped (or whenever variables was empty) flashed a
-        // full-width trace stream — visually identical to a
-        // terminal swallowing the chat area. Keep the split even
-        // while running / fetching; the variables widget owns its
-        // own "(fetching…)" / "(no frame)" placeholder text.
-        //
-        // Width: ~40% of the panel, capped between 35 and 80 cols.
-        let (trace_area, vars_area) = {
-            let total = area.width;
-            let vars_w = ((total as u32 * 4 / 10) as u16).clamp(35, 80).min(total.saturating_sub(20));
-            let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Length(vars_w)])
-                .split(area);
-            (cols[0], Some(cols[1]))
+        // Three-column layout: Stack | Trace | Variables. Widths:
+        // - Stack ~25 cols (just enough for frame names)
+        // - Variables ~40% of the rest, clamped [35, 80]
+        // - Trace fills the middle
+        // Layout is stable for the entire life of the panel so F10
+        // transitions don't flash a full-width trace stream — the
+        // variables / stack widgets own their own placeholder text.
+        let total = area.width;
+        let stack_w = 28u16.min(total.saturating_sub(60));
+        let vars_w = {
+            let after_stack = total.saturating_sub(stack_w);
+            ((after_stack as u32 * 4 / 10) as u16)
+                .clamp(35, 80)
+                .min(after_stack.saturating_sub(20))
         };
+        let cols = Layout::horizontal([
+            Constraint::Length(stack_w),
+            Constraint::Fill(1),
+            Constraint::Length(vars_w),
+        ])
+        .split(area);
 
-        self.render_dap_trace(frame, trace_area, self.dap_pane_focus == DapPaneFocus::Output);
-        if let Some(rect) = vars_area {
-            self.render_dap_variables(
-                frame,
-                rect,
-                self.dap_pane_focus == DapPaneFocus::Variables,
+        self.render_dap_stack(frame, cols[0], self.dap_pane_focus == DapPaneFocus::Stack);
+        self.render_dap_trace(frame, cols[1], self.dap_pane_focus == DapPaneFocus::Output);
+        self.render_dap_variables(
+            frame,
+            cols[2],
+            self.dap_pane_focus == DapPaneFocus::Variables,
+        );
+    }
+
+    fn render_dap_stack(&self, frame: &mut Frame, area: Rect, focused: bool) {
+        let title_text = format!(" Stack ({}) ", self.dap_stack.len());
+        let title = if focused {
+            format!("{title_text} · ⏎ select · Tab · Esc")
+        } else {
+            title_text
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(self.dap_pane_border_style(focused));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        if self.dap_stack.is_empty() {
+            let hint = match &self.dap_state {
+                DapState::Stopped { .. } => "fetching stack…",
+                DapState::Running => "running",
+                DapState::Initializing => "initializing…",
+                DapState::Idle => "(no session)",
+            };
+            frame.render_widget(
+                Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+                inner,
             );
+            return;
         }
+
+        let items: Vec<ListItem> = self
+            .dap_stack
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let here = f
+                    .file
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("?");
+                let line = f.line.unwrap_or(0);
+                // Frame index is most useful far-left; truncate
+                // the function name aggressively since the column
+                // is narrow.
+                let max_name = (inner.width as usize).saturating_sub(here.len() + 8).max(8);
+                let name: String = f.name.chars().take(max_name).collect();
+                let style = if i == self.dap_stack_cursor {
+                    Style::default().fg(Color::LightYellow).bold()
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{i:>2} "), Style::default().fg(Color::DarkGray)),
+                    Span::styled(name, style),
+                    Span::styled(
+                        format!(" {here}:{line}"),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]))
+            })
+            .collect();
+        let mut state = ListState::default();
+        state.select(Some(self.dap_stack_cursor.min(self.dap_stack.len().saturating_sub(1))));
+        let list = List::new(items)
+            .highlight_style(Style::default().bg(Color::Rgb(40, 40, 60)));
+        frame.render_stateful_widget(list, inner, &mut state);
     }
 
     fn render_dap_trace(&self, frame: &mut Frame, area: Rect, focused: bool) {
@@ -3635,12 +3829,20 @@ impl EditorTab {
 
     fn render_dap_variables(&self, frame: &mut Frame, area: Rect, focused: bool) {
         let scope_label = self.dap_scope_name.as_deref().unwrap_or("Locals");
-        let title_text = format!(
-            " {scope_label} ({}) ",
-            self.dap_variables.len()
-        );
+        let scope_count = self.dap_scopes.len();
+        let title_text = if scope_count > 1 {
+            format!(
+                " {scope_label} {}/{} ({}) ",
+                self.dap_scope_cursor + 1,
+                scope_count,
+                self.dap_variables.len(),
+            )
+        } else {
+            format!(" {scope_label} ({}) ", self.dap_variables.len())
+        };
         let title = if focused {
-            format!("{title_text} · y copy · Y all · z zoom · Esc")
+            let scope_hint = if scope_count > 1 { " · s next scope" } else { "" };
+            format!("{title_text} · y copy · Y all{scope_hint} · z zoom · Esc")
         } else {
             title_text
         };
@@ -3842,9 +4044,25 @@ impl EditorTab {
             DapState::Idle => None,
             DapState::Initializing => Some("⟳ INIT".into()),
             DapState::Running => Some("▶ RUNNING".into()),
-            DapState::Stopped { reason, line, .. } => {
-                let where_ = line.map(|l| format!(":{l}")).unwrap_or_default();
-                Some(format!("⏸ STOPPED ({reason:?}){where_}"))
+            DapState::Stopped { file, line, .. } => {
+                // Format: ⏸ STOPPED <basename>:<line>
+                // — fits in a modeline far better than a full path,
+                // and still tells the user which file holds the
+                // current frame at a glance. Reason is intentionally
+                // dropped from the modeline (the banner / debug
+                // panel surfaces it when it matters).
+                let where_ = match (file.as_deref(), line) {
+                    (Some(p), Some(l)) => {
+                        let base = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("?");
+                        format!(" {base}:{l}")
+                    }
+                    (None, Some(l)) => format!(" :{l}"),
+                    _ => String::new(),
+                };
+                Some(format!("⏸ STOPPED{where_}"))
             }
         };
         for buf in self.buffers.iter_mut() {
@@ -3858,6 +4076,13 @@ impl EditorTab {
         if let Some(rx) = self.dap_stack_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(frames)) => {
+                    // Store the full frame list so the Stack pane can
+                    // render it. Reset the cursor so the top frame
+                    // (where the program is actually paused) is
+                    // selected by default — same frame the editor
+                    // seeks to below.
+                    self.dap_stack = frames.clone();
+                    self.dap_stack_cursor = 0;
                     if let Some(top) = frames.first() {
                         let file = top.file.clone();
                         let line = top.line;
@@ -3885,11 +4110,18 @@ impl EditorTab {
                 }
             }
         }
-        // Pending scopes → kick off variables for the first scope.
+        // Pending scopes → store the full list (so the user can cycle
+        // with `s`) and kick off variables for the first non-expensive
+        // scope (typically "Locals").
         if let Some(rx) = self.dap_scopes_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(scopes)) => {
-                    if let Some(first) = scopes.into_iter().find(|s| !s.expensive) {
+                    self.dap_scopes = scopes.clone();
+                    self.dap_scope_cursor = scopes
+                        .iter()
+                        .position(|s| !s.expensive)
+                        .unwrap_or(0);
+                    if let Some(first) = self.dap_scopes.get(self.dap_scope_cursor) {
                         self.dap_scope_name = Some(first.name.clone());
                         if let Some(s) = &self.dap_session {
                             self.dap_variables_rx =
@@ -3981,6 +4213,10 @@ impl EditorTab {
                 };
                 self.dap_variables.clear();
                 self.dap_scope_name = None;
+                self.dap_stack.clear();
+                self.dap_stack_cursor = 0;
+                self.dap_scopes.clear();
+                self.dap_scope_cursor = 0;
                 // Force the debug panel open on every stop so the
                 // variables are visible without the user having to
                 // remember <space>Dp.
@@ -4004,6 +4240,10 @@ impl EditorTab {
                 self.dap_state = DapState::Running;
                 self.dap_variables.clear();
                 self.dap_scope_name = None;
+                self.dap_stack.clear();
+                self.dap_stack_cursor = 0;
+                self.dap_scopes.clear();
+                self.dap_scope_cursor = 0;
                 for buf in self.buffers.iter_mut() {
                     buf.set_dap_exec_line(None);
                 }
@@ -4016,6 +4256,10 @@ impl EditorTab {
                 self.dap_variables_rx = None;
                 self.dap_variables.clear();
                 self.dap_scope_name = None;
+                self.dap_stack.clear();
+                self.dap_stack_cursor = 0;
+                self.dap_scopes.clear();
+                self.dap_scope_cursor = 0;
                 self.dap_state = DapState::Idle;
                 for buf in self.buffers.iter_mut() {
                     buf.set_dap_exec_line(None);
@@ -4037,6 +4281,10 @@ impl EditorTab {
                 self.dap_variables_rx = None;
                 self.dap_variables.clear();
                 self.dap_scope_name = None;
+                self.dap_stack.clear();
+                self.dap_stack_cursor = 0;
+                self.dap_scopes.clear();
+                self.dap_scope_cursor = 0;
                 self.dap_state = DapState::Idle;
                 for buf in self.buffers.iter_mut() {
                     buf.set_dap_exec_line(None);
