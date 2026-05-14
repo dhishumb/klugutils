@@ -46,10 +46,22 @@ enum UrlField {
     Url,
 }
 
+impl Default for UrlField {
+    fn default() -> Self {
+        Self::Method
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScriptField {
     Pre,
     Post,
+}
+
+impl Default for ScriptField {
+    fn default() -> Self {
+        Self::Pre
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,6 +592,12 @@ enum ResponseState {
     Error(String),
 }
 
+impl Default for ResponseState {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
 #[derive(Clone, Default)]
 struct ScriptOutput {
     ran: bool,
@@ -676,6 +694,64 @@ pub struct HttpTab {
     prompt: Option<Prompt>,
     dd_pending: bool,
     status: Option<(String, StatusKind)>,
+
+    /// Open request slots, analogous to the editor's `Vec<Buffer>`.
+    /// Each `RequestSlot` is a snapshot of the per-request fields
+    /// (URL, method, body, response, cursors, …). The "live" fields
+    /// above are the working copy for `slots[active_slot]`; switching
+    /// slots calls `save_active_into_slot` then `load_from_slot`, so
+    /// the user sees the saved state.
+    ///
+    /// `slots` is non-empty after `new()` (a single default slot is
+    /// auto-created). Closing the last slot resets it to default
+    /// instead of removing it, so the empty state still works.
+    slots: Vec<RequestSlot>,
+    active_slot: usize,
+}
+
+/// Snapshot of every per-request field on `HttpTab`. We keep the
+/// "live" copy on the tab itself (so no call-site changes vs. the
+/// pre-Phase-6 code) and mirror to / from a slot when the user
+/// switches slots via `]` / `[` / slot-bar click. The full per-slot
+/// ownership refactor (every `self.<field>` access becoming
+/// `self.slots[self.active_slot].<field>`) is a v2 concern.
+#[derive(Default)]
+struct RequestSlot {
+    method_idx: usize,
+    url: String,
+    headers: Vec<KvPair>,
+    params: Vec<KvPair>,
+    body: String,
+    pre_script: String,
+    post_script: String,
+    pre_lang: ScriptLang,
+    post_lang: ScriptLang,
+    current: Option<SidebarRef>,
+    dirty: bool,
+    edit_target: Option<EditTarget>,
+    edit_cursor: usize,
+    request_tab: usize,
+    response_tab: usize,
+    headers_cursor: usize,
+    params_cursor: usize,
+    form_cursor: usize,
+    auth_cursor: usize,
+    settings_cursor: usize,
+    body_kind: BodyKind,
+    body_content_type: String,
+    body_form: Vec<KvPair>,
+    body_multipart: Vec<MultipartRow>,
+    multipart_cursor: usize,
+    auth: Auth,
+    timeout_ms: u64,
+    follow_redirects: bool,
+    max_redirects: u32,
+    url_field: UrlField,
+    script_field: ScriptField,
+    response: ResponseState,
+    script_logs: ScriptLogs,
+    send_rx: Option<mpsc::Receiver<SendMsg>>,
+    oauth_rx: Option<mpsc::Receiver<OAuthMsg>>,
 }
 
 enum OAuthMsg {
@@ -753,7 +829,156 @@ impl HttpTab {
             prompt: None,
             dd_pending: false,
             status: None,
+            slots: vec![RequestSlot::default()],
+            active_slot: 0,
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Slots — swap-on-switch model. The "live" per-request fields above
+    // are the working copy for `slots[active_slot]`. `save_active_into_slot`
+    // snapshots them into the current slot; `load_from_slot` restores a
+    // different slot's snapshot into the live fields. Single funnel
+    // (`switch_slot`) for both halves of the swap.
+    // -----------------------------------------------------------------
+
+    fn save_active_into_slot(&mut self) {
+        let idx = self.active_slot;
+        let Some(slot) = self.slots.get_mut(idx) else { return };
+        slot.method_idx = self.method_idx;
+        slot.url = std::mem::take(&mut self.url);
+        slot.headers = std::mem::take(&mut self.headers);
+        slot.params = std::mem::take(&mut self.params);
+        slot.body = std::mem::take(&mut self.body);
+        slot.pre_script = std::mem::take(&mut self.pre_script);
+        slot.post_script = std::mem::take(&mut self.post_script);
+        slot.pre_lang = self.pre_lang;
+        slot.post_lang = self.post_lang;
+        slot.current = self.current.take();
+        slot.dirty = self.dirty;
+        slot.edit_target = self.edit_target.take();
+        slot.edit_cursor = self.edit_cursor;
+        slot.request_tab = self.request_tab;
+        slot.response_tab = self.response_tab;
+        slot.headers_cursor = self.headers_cursor;
+        slot.params_cursor = self.params_cursor;
+        slot.form_cursor = self.form_cursor;
+        slot.auth_cursor = self.auth_cursor;
+        slot.settings_cursor = self.settings_cursor;
+        slot.body_kind = self.body_kind;
+        slot.body_content_type = std::mem::take(&mut self.body_content_type);
+        slot.body_form = std::mem::take(&mut self.body_form);
+        slot.body_multipart = std::mem::take(&mut self.body_multipart);
+        slot.multipart_cursor = self.multipart_cursor;
+        slot.auth = std::mem::take(&mut self.auth);
+        slot.timeout_ms = self.timeout_ms;
+        slot.follow_redirects = self.follow_redirects;
+        slot.max_redirects = self.max_redirects;
+        slot.url_field = self.url_field;
+        slot.script_field = self.script_field;
+        slot.response = std::mem::take(&mut self.response);
+        slot.script_logs = std::mem::take(&mut self.script_logs);
+        slot.send_rx = self.send_rx.take();
+        slot.oauth_rx = self.oauth_rx.take();
+    }
+
+    fn load_from_slot(&mut self, idx: usize) {
+        let Some(slot) = self.slots.get_mut(idx) else { return };
+        self.method_idx = slot.method_idx;
+        self.url = std::mem::take(&mut slot.url);
+        self.headers = std::mem::take(&mut slot.headers);
+        self.params = std::mem::take(&mut slot.params);
+        self.body = std::mem::take(&mut slot.body);
+        self.pre_script = std::mem::take(&mut slot.pre_script);
+        self.post_script = std::mem::take(&mut slot.post_script);
+        self.pre_lang = slot.pre_lang;
+        self.post_lang = slot.post_lang;
+        self.current = slot.current.take();
+        self.dirty = slot.dirty;
+        self.edit_target = slot.edit_target.take();
+        self.edit_cursor = slot.edit_cursor;
+        self.request_tab = slot.request_tab;
+        self.response_tab = slot.response_tab;
+        self.headers_cursor = slot.headers_cursor;
+        self.params_cursor = slot.params_cursor;
+        self.form_cursor = slot.form_cursor;
+        self.auth_cursor = slot.auth_cursor;
+        self.settings_cursor = slot.settings_cursor;
+        self.body_kind = slot.body_kind;
+        self.body_content_type = std::mem::take(&mut slot.body_content_type);
+        self.body_form = std::mem::take(&mut slot.body_form);
+        self.body_multipart = std::mem::take(&mut slot.body_multipart);
+        self.multipart_cursor = slot.multipart_cursor;
+        self.auth = std::mem::take(&mut slot.auth);
+        self.timeout_ms = slot.timeout_ms;
+        self.follow_redirects = slot.follow_redirects;
+        self.max_redirects = slot.max_redirects;
+        self.url_field = slot.url_field;
+        self.script_field = slot.script_field;
+        self.response = std::mem::take(&mut slot.response);
+        self.script_logs = std::mem::take(&mut slot.script_logs);
+        self.send_rx = slot.send_rx.take();
+        self.oauth_rx = slot.oauth_rx.take();
+        self.active_slot = idx;
+    }
+
+    /// Save the current live fields into `slots[active_slot]`, then
+    /// load `slots[idx]` into the live fields. No-op when `idx` is
+    /// out of range or already active.
+    fn switch_slot(&mut self, idx: usize) {
+        if idx >= self.slots.len() || idx == self.active_slot {
+            return;
+        }
+        self.save_active_into_slot();
+        self.load_from_slot(idx);
+    }
+
+    /// Open a fresh empty slot and switch to it. Used by
+    /// Shift+Enter / `o` in the sidebar to keep the current request
+    /// visible in its own slot while opening a new one.
+    fn new_slot(&mut self) {
+        self.save_active_into_slot();
+        self.slots.push(RequestSlot::default());
+        let new_idx = self.slots.len() - 1;
+        self.load_from_slot(new_idx);
+    }
+
+    /// Close `slots[active_slot]` and switch to the next slot
+    /// (wrapping to the previous if we closed the last one). The
+    /// last slot is never actually removed — it just resets to
+    /// `default()` so the empty state still works.
+    fn close_active_slot(&mut self) {
+        if self.slots.len() <= 1 {
+            // Last slot — reset instead of remove so the tab still
+            // has a slot to live in.
+            let idx = self.active_slot;
+            if let Some(slot) = self.slots.get_mut(idx) {
+                *slot = RequestSlot::default();
+            }
+            // Wipe the live fields too.
+            self.load_from_slot(idx);
+            return;
+        }
+        let removed = self.active_slot;
+        self.slots.remove(removed);
+        // Discard the live fields tied to the removed slot; pull in
+        // whichever slot now sits at the (clamped) index.
+        let next = removed.min(self.slots.len() - 1);
+        self.active_slot = next;
+        // load_from_slot will overwrite the live fields without
+        // saving them first — that's what we want here (the slot
+        // we'd save into is the one we just removed).
+        self.load_from_slot(next);
+    }
+
+    /// Cycle slots by `delta` (1 forward, -1 backward). Wraps.
+    fn cycle_slot(&mut self, delta: i32) {
+        let n = self.slots.len() as i32;
+        if n <= 1 {
+            return;
+        }
+        let next = ((self.active_slot as i32 + delta).rem_euclid(n)) as usize;
+        self.switch_slot(next);
     }
 
     fn flat_rows(&self) -> Vec<SidebarRow> {
@@ -906,6 +1131,22 @@ impl HttpTab {
                 return;
             }
         }
+    }
+
+    /// Sidebar `o` (and `Shift+Enter`) — keep the current request
+    /// in its own slot and load the selected request into a fresh
+    /// one. Pattern: `o`pen in new slot. Mirrors how the editor's
+    /// `:tabnew <path>` differs from `:e <path>`.
+    fn load_selected_in_new_slot(&mut self) {
+        // Only fork a slot if the cursor is actually on a request
+        // row. Collections just toggle their expanded state —
+        // forking for that would litter slots.
+        if !matches!(self.cursor_row(), Some(SidebarRow::Request { .. })) {
+            self.load_selected();
+            return;
+        }
+        self.new_slot();
+        self.load_selected();
     }
 
     fn load_selected(&mut self) {
@@ -1415,6 +1656,13 @@ impl HttpTab {
         match key.code {
             KeyCode::Char(']') => self.cycle_focus(true),
             KeyCode::Char('[') => self.cycle_focus(false),
+            // Slot cycling — `}`/`{` (shift versions of pane cycle).
+            // Mirrors vim's familiar bracket-pair convention.
+            KeyCode::Char('}') => self.cycle_slot(1),
+            KeyCode::Char('{') => self.cycle_slot(-1),
+            // Close the active slot. Last slot resets to default
+            // (the tab always has at least one slot to live in).
+            KeyCode::Char('x') => self.close_active_slot(),
             KeyCode::Char('S') => self.save_current(),
             KeyCode::Char('s') => self.send_request(),
             KeyCode::Char('A') => self.start_new_collection(),
@@ -1451,7 +1699,13 @@ impl HttpTab {
             KeyCode::Char('a') => self.start_new_request(),
             KeyCode::Char('r') => self.start_rename(),
             KeyCode::Char('d') => self.dd_pending = true,
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Char('o') => self.load_selected(),
+            // `Enter` / `l` — load in the current slot (in-place
+            // replace of the live state). `Shift+Enter` (where the
+            // terminal reports it) and `o` — open the selected
+            // request in a fresh slot, leaving the current slot's
+            // state intact.
+            KeyCode::Enter | KeyCode::Char('l') => self.load_selected(),
+            KeyCode::Char('o') => self.load_selected_in_new_slot(),
             _ => {}
         }
     }
@@ -3391,17 +3645,19 @@ impl Tab for HttpTab {
         self.render_sidebar(frame, cols[0]);
 
         let right = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Fill(1),
-            Constraint::Length(1),
-            Constraint::Fill(1),
+            Constraint::Length(1),   // slot bar
+            Constraint::Length(3),   // URL bar
+            Constraint::Fill(1),     // request pane
+            Constraint::Length(1),   // response status
+            Constraint::Fill(1),     // response pane
         ])
         .split(cols[1]);
 
-        self.render_url_bar(frame, right[0]);
-        self.render_request_pane(frame, right[1]);
-        self.render_response_status(frame, right[2]);
-        self.render_response_pane(frame, right[3]);
+        self.render_slot_bar(frame, right[0]);
+        self.render_url_bar(frame, right[1]);
+        self.render_request_pane(frame, right[2]);
+        self.render_response_status(frame, right[3]);
+        self.render_response_pane(frame, right[4]);
 
         if let Some(footer_area) = footer {
             self.render_footer(frame, footer_area);
@@ -3847,6 +4103,56 @@ impl HttpTab {
                 Line::from(spans)
             }
         }
+    }
+
+    fn render_slot_bar(&self, frame: &mut Frame, area: Rect) {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            // The active slot's data lives on the tab, not in
+            // `slots[active_slot]` — read from there instead.
+            let (method_idx, url_str, dirty) = if i == self.active_slot {
+                (self.method_idx, self.url.as_str(), self.dirty)
+            } else {
+                (slot.method_idx, slot.url.as_str(), slot.dirty)
+            };
+            let method = METHODS.get(method_idx).copied().unwrap_or("GET");
+            // Pull just the path / first significant piece of the
+            // URL so the chip stays compact. Fall back to "(new)"
+            // for an empty slot.
+            let label = if url_str.is_empty() {
+                "(new)".to_string()
+            } else {
+                let trimmed = url_str.trim();
+                // Strip scheme + host for display so the chip is
+                // short. If there's no `/` after the scheme, show
+                // the URL verbatim (e.g. `{{HOST}}`).
+                let after_scheme = trimmed.split_once("://").map(|t| t.1).unwrap_or(trimmed);
+                let path_part = after_scheme.split_once('/').map(|t| format!("/{}", t.1)).unwrap_or_else(|| after_scheme.to_string());
+                let mut cap: String = path_part.chars().take(28).collect();
+                if path_part.chars().count() > 28 {
+                    cap.push('…');
+                }
+                cap
+            };
+            let active = i == self.active_slot;
+            let chip_style = if active {
+                Style::default().fg(Color::Black).bg(Color::LightCyan).bold()
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            let dirty_mark = if dirty { "●" } else { "" };
+            spans.push(Span::styled(
+                format!(" {method} {label}{dirty_mark} "),
+                chip_style,
+            ));
+            spans.push(Span::raw(" "));
+        }
+        // Trailing hint so users know the chips are interactive.
+        spans.push(Span::styled(
+            "[ ] cycle · x close · o new",
+            Style::default().fg(Color::DarkGray),
+        ));
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn render_url_bar(&self, frame: &mut Frame, area: Rect) {
