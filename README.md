@@ -132,30 +132,34 @@ pattern, build pipelines, testing strategy, and a file index.
 
 ## Releasing
 
-Releases are **tag-driven** — merging to `main` does *not* build
-artifacts. To cut a release:
+Two paths, same outcome (artifacts on a GitHub Release page):
+
+### Local build (free — preferred)
 
 ```bash
-git tag v0.1.0          # use the version you want
+scripts/release.sh v0.1.0                 # mac + windows binaries
+scripts/release.sh v0.1.0 --android       # also build APK
+scripts/release.sh v0.1.0 --dry-run       # build, don't tag or upload
+```
+
+Builds on your Mac, packages, tags, and uploads to the Release page
+via `gh`. Costs nothing. See `scripts/README.md` for the one-time
+toolchain setup (`zig`, `cargo-zigbuild`, `gh`; plus Android Studio
+if you'll build APKs).
+
+### GitHub Actions (fallback)
+
+The `Release` workflow still exists for cases where you want a clean
+runner build. Trigger it the same way:
+
+```bash
+git tag v0.1.0
 git push --tags
 ```
 
-This triggers the `Release` workflow, which builds:
-
-- `yoink-v0.1.0-aarch64-apple-darwin.tar.gz` (Apple Silicon)
-- `yoink-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` (Linux)
-- `checksums.txt`
-
-…and publishes them as `https://github.com/dhishumb/yoink/releases/tag/v0.1.0`.
-
-> **Remember**: bump the tag when you want to ship. Per-commit
-> builds were dropped to keep the Actions bill low (macOS minutes
-> on private repos cost 10× Linux). If you forget to tag, the new
-> commits sit in `main` but no artifacts get built.
-
-You can also trigger a build manually via the Actions tab
-("Run workflow" → enter a tag name) — useful for re-running a
-failed release without re-pushing the tag.
+> **Remember**: bump the tag when you want to ship. Merges to `main`
+> don't build artifacts. If you forget to tag, the new commits sit in
+> `main` and no release is produced.
 
 ## License
 
