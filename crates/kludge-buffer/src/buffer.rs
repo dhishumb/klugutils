@@ -934,8 +934,108 @@ impl Buffer {
                     cwd,
                 })
             }
+            // Markdown formatting affordances. Useful in any markdown
+            // context — Notes, git commit messages, PR bodies — so
+            // they live on the Buffer rather than per-tab. Each is a
+            // pure rewrite of the line under the cursor; no special
+            // selection handling for v1.
+            ":heading" | ":head" | ":H" => {
+                let (new_line, new_col) =
+                    cycle_heading_prefix(&self.current_line_text());
+                self.replace_current_line(&new_line, new_col);
+                EditOutcome::Continue
+            }
+            ":list" | ":li" | ":L" => {
+                let (new_line, new_col) =
+                    toggle_bullet_prefix(&self.current_line_text());
+                self.replace_current_line(&new_line, new_col);
+                EditOutcome::Continue
+            }
+            ":check" | ":chk" | ":C" => {
+                let (new_line, new_col) =
+                    cycle_checkbox_prefix(&self.current_line_text());
+                self.replace_current_line(&new_line, new_col);
+                EditOutcome::Continue
+            }
+            ":link" | ":ln" | ":K" => {
+                // Insert `[text](url)` at the cursor and place the
+                // caret on the `t` of `text` so the user can
+                // immediately type a label.
+                self.insert_link_template();
+                EditOutcome::Continue
+            }
             other => EditOutcome::Command(other.to_string()),
         }
+    }
+
+    /// Read the line under the cursor as a `String`. Empty if the
+    /// cursor row is past the end of the buffer.
+    fn current_line_text(&self) -> String {
+        let text = String::from(self.editor.lines.clone());
+        let row = self.editor.cursor.row;
+        text.split('\n')
+            .nth(row)
+            .map(String::from)
+            .unwrap_or_default()
+    }
+
+    /// Replace the entire current line with `new_text` and seek the
+    /// cursor to (current_row, `new_col`). Clamps to the row count
+    /// and the new line's char length.
+    fn replace_current_line(&mut self, new_text: &str, new_col: usize) {
+        let buf = String::from(self.editor.lines.clone());
+        let mut lines: Vec<&str> = buf.split('\n').collect();
+        let row = self.editor.cursor.row.min(lines.len().saturating_sub(1));
+        // Edge case: buffer is one empty line; ensure index is valid.
+        if lines.is_empty() {
+            lines.push("");
+        }
+        let mut out = String::new();
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            if i == row {
+                out.push_str(new_text);
+            } else {
+                out.push_str(line);
+            }
+        }
+        self.editor.lines = edtui::Lines::from(out.as_str());
+        self.editor.cursor.row = row;
+        self.editor.cursor.col = new_col.min(new_text.chars().count());
+        self.dirty = true;
+    }
+
+    /// Insert `[text](url)` at the cursor and seek the caret onto
+    /// the `t` of `text`. Doesn't touch any surrounding characters.
+    fn insert_link_template(&mut self) {
+        const TEMPLATE: &str = "[text](url)";
+        let buf = String::from(self.editor.lines.clone());
+        let mut lines: Vec<String> = buf.split('\n').map(String::from).collect();
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        let row = self.editor.cursor.row.min(lines.len() - 1);
+        let line = &mut lines[row];
+        let col = self.editor.cursor.col.min(line.chars().count());
+        let mut new_line = String::with_capacity(line.len() + TEMPLATE.len());
+        for (i, ch) in line.chars().enumerate() {
+            if i == col {
+                new_line.push_str(TEMPLATE);
+            }
+            new_line.push(ch);
+        }
+        if col >= line.chars().count() {
+            new_line.push_str(TEMPLATE);
+        }
+        *line = new_line;
+        let joined = lines.join("\n");
+        self.editor.lines = edtui::Lines::from(joined.as_str());
+        self.editor.cursor.row = row;
+        // Land the cursor on the `t` of `text` — one past `[`.
+        self.editor.cursor.col = col + 1;
+        self.dirty = true;
     }
 
     fn save(&mut self) -> bool {
@@ -1385,6 +1485,105 @@ fn current_word_start_col(lines: &Lines, row: usize, col: usize) -> usize {
 /// `new_text`. Returns the cursor position at the end of the inserted
 /// text. Multi-line inserts (e.g. snippet-style completions delivered as
 /// plain text) are handled.
+/// Split leading whitespace (spaces / tabs) from the rest of a line.
+/// Used by the markdown formatters so they preserve indentation when
+/// toggling prefixes.
+fn split_indent(line: &str) -> (&str, &str) {
+    let end = line
+        .char_indices()
+        .find(|(_, c)| *c != ' ' && *c != '\t')
+        .map(|(i, _)| i)
+        .unwrap_or(line.len());
+    (&line[..end], &line[end..])
+}
+
+/// Cycle the current line through heading levels:
+/// plain → `# ` → `## ` → `### ` → plain. Preserves indentation.
+/// Returns the new line and the column the cursor should land on
+/// (one past the closing space, so further typing extends the
+/// heading text). Public for direct unit testing.
+pub fn cycle_heading_prefix(line: &str) -> (String, usize) {
+    let (indent, rest) = split_indent(line);
+    let hashes = rest.chars().take_while(|c| *c == '#').count();
+    let after_hashes = rest
+        .chars()
+        .skip(hashes)
+        .collect::<String>();
+    // Trim exactly one leading space after the hashes (the
+    // canonical `# foo` form). Anything else is preserved verbatim.
+    let body = after_hashes.strip_prefix(' ').unwrap_or(&after_hashes);
+    let next = match hashes {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        _ => 0, // 3+ wraps back to plain
+    };
+    let new_line = if next == 0 {
+        format!("{indent}{body}")
+    } else {
+        format!("{indent}{} {body}", "#".repeat(next))
+    };
+    let cursor = indent.chars().count()
+        + if next == 0 { 0 } else { next + 1 };
+    (new_line, cursor)
+}
+
+/// Toggle a `- ` bullet prefix on the current line. Idempotent
+/// behaviour: if the line already starts with `- `, `* `, or `+ `,
+/// strip it; otherwise prepend `- `. Indentation preserved.
+pub fn toggle_bullet_prefix(line: &str) -> (String, usize) {
+    let (indent, rest) = split_indent(line);
+    // Strip an existing bullet (any of -, *, +).
+    if let Some(after) = rest
+        .strip_prefix("- ")
+        .or_else(|| rest.strip_prefix("* "))
+        .or_else(|| rest.strip_prefix("+ "))
+    {
+        let new_line = format!("{indent}{after}");
+        let cursor = indent.chars().count();
+        return (new_line, cursor);
+    }
+    let new_line = format!("{indent}- {rest}");
+    let cursor = indent.chars().count() + 2;
+    (new_line, cursor)
+}
+
+/// Cycle a checkbox prefix on the current line. Standard markdown
+/// task-list convention:
+/// plain → `- [ ] ` → `- [x] ` → plain. Accepts `[X]` as a synonym
+/// for `[x]` on read. Indentation preserved.
+pub fn cycle_checkbox_prefix(line: &str) -> (String, usize) {
+    let (indent, rest) = split_indent(line);
+    let lower = rest.to_lowercase();
+    if let Some(body) = lower.strip_prefix("- [ ] ") {
+        // Unchecked → checked. Re-slice the ORIGINAL line to
+        // preserve the body's case (lower was just for matching).
+        let body = &rest[6..6 + body.len()];
+        return (
+            format!("{indent}- [x] {body}"),
+            indent.chars().count() + 6,
+        );
+    }
+    if let Some(body) = lower.strip_prefix("- [x] ") {
+        let body = &rest[6..6 + body.len()];
+        return (
+            format!("{indent}{body}"),
+            indent.chars().count(),
+        );
+    }
+    // Plain → unchecked. If the line already had a `- ` bullet
+    // strip that first so we don't end up with `- - [ ] foo`.
+    let body_start = rest
+        .strip_prefix("- ")
+        .or_else(|| rest.strip_prefix("* "))
+        .or_else(|| rest.strip_prefix("+ "))
+        .unwrap_or(rest);
+    (
+        format!("{indent}- [ ] {body_start}"),
+        indent.chars().count() + 6,
+    )
+}
+
 fn replace_range_in_lines(
     lines: &mut Lines,
     range: lsp_types::Range,
@@ -1766,4 +1965,71 @@ pub fn editor_command() -> (String, Vec<String>) {
     let program = parts.next().unwrap_or("vi").to_string();
     let args: Vec<String> = parts.map(String::from).collect();
     (program, args)
+}
+
+#[cfg(test)]
+mod md_format_tests {
+    use super::*;
+
+    #[test]
+    fn heading_cycle_walks_levels() {
+        let (l, c) = cycle_heading_prefix("hello");
+        assert_eq!((l.as_str(), c), ("# hello", 2));
+        let (l, c) = cycle_heading_prefix("# hello");
+        assert_eq!((l.as_str(), c), ("## hello", 3));
+        let (l, c) = cycle_heading_prefix("## hello");
+        assert_eq!((l.as_str(), c), ("### hello", 4));
+        let (l, c) = cycle_heading_prefix("### hello");
+        assert_eq!((l.as_str(), c), ("hello", 0));
+    }
+
+    #[test]
+    fn heading_preserves_indent() {
+        let (l, c) = cycle_heading_prefix("  hello");
+        assert_eq!((l.as_str(), c), ("  # hello", 4));
+        let (l, c) = cycle_heading_prefix("  ### hello");
+        assert_eq!((l.as_str(), c), ("  hello", 2));
+    }
+
+    #[test]
+    fn bullet_toggle_adds_then_removes() {
+        let (l, c) = toggle_bullet_prefix("item");
+        assert_eq!((l.as_str(), c), ("- item", 2));
+        let (l, c) = toggle_bullet_prefix("- item");
+        assert_eq!((l.as_str(), c), ("item", 0));
+        // Alt-bullets remove too.
+        let (l, _) = toggle_bullet_prefix("* starred");
+        assert_eq!(l, "starred");
+        let (l, _) = toggle_bullet_prefix("+ plus");
+        assert_eq!(l, "plus");
+    }
+
+    #[test]
+    fn bullet_preserves_indent() {
+        let (l, c) = toggle_bullet_prefix("    nested");
+        assert_eq!((l.as_str(), c), ("    - nested", 6));
+    }
+
+    #[test]
+    fn checkbox_cycles_three_states() {
+        let (l, c) = cycle_checkbox_prefix("task");
+        assert_eq!((l.as_str(), c), ("- [ ] task", 6));
+        let (l, c) = cycle_checkbox_prefix("- [ ] task");
+        assert_eq!((l.as_str(), c), ("- [x] task", 6));
+        let (l, c) = cycle_checkbox_prefix("- [x] task");
+        assert_eq!((l.as_str(), c), ("task", 0));
+    }
+
+    #[test]
+    fn checkbox_strips_existing_bullet_first() {
+        // Plain bullet → unchecked task (not `- - [ ] foo`).
+        let (l, _) = cycle_checkbox_prefix("- foo");
+        assert_eq!(l, "- [ ] foo");
+    }
+
+    #[test]
+    fn checkbox_capital_x_recognised() {
+        let (l, _) = cycle_checkbox_prefix("- [X] task");
+        assert_eq!(l, "task");
+    }
 }
