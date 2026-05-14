@@ -1,0 +1,82 @@
+# kludge-tab-explorer — Files tab (yazi-style)
+
+Three-pane file explorer: parent dir · current dir · preview of the
+selection (file contents for text, metadata for binary, child
+listing for directories).
+
+## Keybindings
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `j` / `↓`      | Cursor down                             |
+| `k` / `↑`      | Cursor up                               |
+| `h` / `←`      | Up to parent directory                  |
+| `l` / `→` / `⏎`| Enter directory, or open file in the **kludge Editor tab** |
+| `g` / `Home`   | Top of listing                          |
+| `G` / `End`    | Bottom of listing                       |
+| `.`            | Toggle hidden files                     |
+| `R`            | Re-read directory                       |
+| `E`            | Alias for `Enter` — open in kludge Editor tab |
+| `I`            | Open *inline* preview-edit (yazi-style three-pane edit, in this tab) |
+| `e`            | Open highlighted file in `$EDITOR` (your nvim / vim / etc.) |
+| `o`            | Open in OS default app (PDF, MS docs, …)|
+| `Y`            | Copy highlighted path to system clipboard|
+| `f`            | Fuzzy-find files under cwd via `fzf`    |
+| `/`            | Fuzzy-grep text under cwd via `fzf`     |
+| `y`            | Yank (copy) highlighted entry           |
+| `x`            | Cut highlighted entry                   |
+| `p`            | Paste yanked / cut entry into cwd       |
+| `a`            | Add file (or dir if name ends with `/`) |
+| `r`            | Rename highlighted entry                |
+| `dd`           | Delete highlighted entry (with confirm) |
+
+## Inline preview-edit (`I`)
+
+Pressing `I` on a text file drops the preview pane into a modal
+editor. This used to be the default Enter behaviour but `Enter` /
+`l` / `→` now promote to the kludge Editor tab — most users wanted
+that as the primary path. The Editor tab's explorer sidebar
+auto-retargets to the opened file's parent directory so navigating
+sibling files without leaving the editor works.
+
+While `I`-style inline editing is active the tab "captures input":
+global shortcuts (`q`, `i`, `Tab`, `1`..`9`) are all forwarded to
+the editor. Use `Alt+N` to escape.
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| vim motions    | `h j k l w b 0 $ gg G` etc. via edtui   |
+| `i` / `a` / `o`| Enter insert mode                       |
+| `Esc`          | Insert/visual → normal mode             |
+| `:w`           | Write file                              |
+| `:q`           | Quit editor (refuses if dirty)          |
+| `:q!`          | Quit, discard changes                   |
+| `:wq` / `:x`   | Write + quit                            |
+| `:open`        | Save (if dirty), then hand off to `$EDITOR` and quit |
+| `ZZ`           | Write + quit                            |
+| `ZQ`           | Quit, discard changes                   |
+
+`$EDITOR` resolution prefers `$VISUAL`, falls back to `$EDITOR`,
+then `vi`. The child runs with cwd set to the file's parent
+directory so editors like nvim/helix detect the project root from
+there. While the child runs, the TUI suspends (alternate screen +
+raw mode released); on return the file listing is re-read.
+
+## Fuzzy search (`f` and `/`)
+
+Both keys use the same `TabAction::FzfSelect` machinery: the app
+suspends the TUI, runs `<producer> | fzf` with fzf attached to
+/dev/tty for its UI, captures fzf's stdout as the selection, then
+routes it back to the tab via `Tab::fzf_selected`. The Files tab
+parses the selection (path for `f`, `path:line:col:text` for `/`),
+then `cd`s to the file's parent and selects it — the preview pane
+on the right updates automatically.
+
+External binaries (all assumed on `$PATH`):
+
+- `fzf` — required for both keys
+- `fd` (preferred) or `find` — file-name producer for `f`
+- `rg` (preferred) or `grep` — text producer for `/`
+
+If `fzf` itself is missing the suspend just no-ops; the app keeps
+running.
