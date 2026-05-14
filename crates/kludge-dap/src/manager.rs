@@ -387,6 +387,62 @@ impl DapManager {
                 .cwd
                 .as_deref()
                 .map(std::path::Path::new);
+            // Optional pre-launch build / setup step (e.g.
+            // `cargo build`, `cargo test --no-run`). Runs under
+            // `sh -c` so the user can pipe / chain commands. On
+            // non-zero exit we surface stdout+stderr as Output
+            // events and bail without spawning the adapter.
+            if let Some(cmd) = launch_for_actor.pre_launch.as_deref() {
+                let cmd = cmd.trim();
+                if !cmd.is_empty() {
+                    let _ = event_tx_for_actor.send(DapEvent::Output {
+                        category: "stdout".into(),
+                        text: format!("pre_launch: $ {cmd}"),
+                    });
+                    trace.log_note(&format!("pre_launch: {cmd}"));
+                    let mut pl = tokio::process::Command::new("sh");
+                    pl.arg("-c").arg(cmd);
+                    if let Some(dir) = spawn_cwd {
+                        pl.current_dir(dir);
+                    }
+                    let out = pl.output().await;
+                    match out {
+                        Ok(o) => {
+                            if !o.stdout.is_empty() {
+                                let _ = event_tx_for_actor.send(DapEvent::Output {
+                                    category: "stdout".into(),
+                                    text: String::from_utf8_lossy(&o.stdout).into_owned(),
+                                });
+                            }
+                            if !o.stderr.is_empty() {
+                                let _ = event_tx_for_actor.send(DapEvent::Output {
+                                    category: "stderr".into(),
+                                    text: String::from_utf8_lossy(&o.stderr).into_owned(),
+                                });
+                            }
+                            if !o.status.success() {
+                                let code = o.status.code().unwrap_or(-1);
+                                trace.log_note(&format!("pre_launch exit {code}"));
+                                let _ = event_tx_for_actor.send(DapEvent::Output {
+                                    category: "stderr".into(),
+                                    text: format!("pre_launch failed (exit {code}); aborting launch"),
+                                });
+                                let _ = event_tx_for_actor.send(DapEvent::Terminated);
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            trace.log_note(&format!("pre_launch spawn error: {e}"));
+                            let _ = event_tx_for_actor.send(DapEvent::Output {
+                                category: "stderr".into(),
+                                text: format!("pre_launch spawn error: {e}"),
+                            });
+                            let _ = event_tx_for_actor.send(DapEvent::Terminated);
+                            return;
+                        }
+                    }
+                }
+            }
             let spawned = server::spawn_adapter(&adapter_program, &adapter_args, spawn_cwd);
             let server::AdapterChild { child, stdin, stdout, stderr } = match spawned {
                 Ok(c) => c,
@@ -422,6 +478,13 @@ impl DapManager {
                 }
             };
 
+            // For TCP transports, also remember the listen address —
+            // vscode-js-debug's parent session sends `startDebugging`
+            // reverse-requests asking us to open a SECOND DAP
+            // connection to the same dapDebugServer, which is the
+            // actual child session that runs user code. We pass the
+            // addr through to the actor so it can reconnect on demand.
+            let mut listen_addr: Option<String> = None;
             let io = match transport {
                 AdapterTransport::Stdio => {
                     if let Some(stderr) = stderr {
@@ -488,6 +551,7 @@ impl DapManager {
                     // session end.
                     drop(stdin);
                     trace.log_note(&format!("tcp: connecting to {addr}"));
+                    listen_addr = Some(addr.clone());
                     match server::connect_tcp(child, &addr).await {
                         Ok(io) => io,
                         Err(e) => {
@@ -503,7 +567,15 @@ impl DapManager {
                 }
             };
 
-            run_actor(io, launch_for_actor, cmd_rx, event_tx_for_actor, trace_for_actor).await;
+            run_actor(
+                io,
+                launch_for_actor,
+                listen_addr,
+                cmd_rx,
+                event_tx_for_actor,
+                trace_for_actor,
+            )
+            .await;
         });
         let _ = rt; // suppress unused warning if compiled without rt-multi-thread
 
@@ -561,8 +633,10 @@ fn adapter_transport(name: &str) -> AdapterTransport {
 /// | js-debug     | `js-debug` (vscode-js-debug shim)  | JS / TS / Node |
 fn adapter_program(name: &str) -> Result<String, String> {
     match name {
-        "lldb-dap" => Ok("lldb-dap".into()),
-        "lldb-vscode" => Ok("lldb-vscode".into()),
+        "lldb-dap" => Ok(find_macos_dev_tool("lldb-dap").unwrap_or_else(|| "lldb-dap".into())),
+        "lldb-vscode" => {
+            Ok(find_macos_dev_tool("lldb-vscode").unwrap_or_else(|| "lldb-vscode".into()))
+        }
         "codelldb" => Ok("codelldb".into()),
         "delve" => Ok("dlv".into()),
         "debugpy" => find_debugpy_python().ok_or_else(|| {
@@ -742,6 +816,52 @@ fn find_vscode_js_debug() -> Option<String> {
 /// `$PATH`: that's how you end up depending on a per-project pyenv
 /// having debugpy installed, which is exactly the friction this
 /// resolver is here to remove.
+/// Resolve a macOS Xcode / Command Line Tools binary (`lldb-dap`,
+/// `lldb-vscode`) that isn't always on the user's `$PATH`. Most
+/// macOS users have these installed under
+/// `/Library/Developer/CommandLineTools/usr/bin/` or
+/// `/Applications/Xcode.app/...`, but neither of those is exported
+/// by default. Search order:
+///
+///  1. `$PATH` lookup (caller's `which` semantics) — keeps custom
+///     installs (e.g. a Homebrew LLVM build) wins-able.
+///  2. `xcrun -f <name>` — the canonical Apple-blessed lookup. Picks
+///     up whichever toolchain is the user's active `xcode-select`.
+///  3. Hardcoded fallbacks for the two stock install locations.
+///
+/// None → nothing found; caller falls back to the bare name and
+/// lets spawn ENOENT surface the standard install hint.
+fn find_macos_dev_tool(name: &str) -> Option<String> {
+    if let Ok(out) = std::process::Command::new("which").arg(name).output() {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() && std::path::Path::new(&path).exists() {
+                return Some(path);
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("xcrun")
+        .args(["-f", name])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() && std::path::Path::new(&path).exists() {
+                return Some(path);
+            }
+        }
+    }
+    for candidate in [
+        format!("/Library/Developer/CommandLineTools/usr/bin/{name}"),
+        format!("/Applications/Xcode.app/Contents/Developer/usr/bin/{name}"),
+    ] {
+        if std::path::Path::new(&candidate).exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn find_debugpy_python() -> Option<String> {
     let mut candidates: Vec<String> = Vec::new();
     if let Ok(p) = std::env::var("KLUDGE_DEBUGPY_PYTHON") {
@@ -827,22 +947,58 @@ struct ActorState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HandshakePhase {
     SentInitialize,
-    SentLaunch,
+    /// We've sent the post-initialize request (`launch` for the
+    /// initial bootstrap, `attach` for vscode-js-debug child
+    /// sessions). The variant doesn't distinguish — we check the
+    /// response's `command` field to match.
+    SentLaunchOrAttach,
     /// We've received the `initialized` event and forwarded it to
     /// the editor. From here on out the editor drives setBreakpoints
     /// + configurationDone.
     Initialized,
 }
 
+/// Internal actor-only events. Used to bridge from a spawned task
+/// (e.g. the TCP-connect for a vscode-js-debug child session) back
+/// to the main loop, since the connect can't happen inline without
+/// stalling the loop's drain of the parent connection.
+enum ActorInternal {
+    /// A child DAP connection has been opened (vscode-js-debug's
+    /// startDebugging flow). The main loop swaps its writer to this
+    /// new connection, spawns a reader feeding the same inbox,
+    /// resets seq/pending/handshake, and kicks off
+    /// initialize → request_command with `configuration` as args.
+    ChildConnected {
+        reader: tokio::io::BufReader<server::DapReader>,
+        writer: server::DapWriter,
+        request_command: String,
+        configuration: Value,
+    },
+    ChildConnectFailed(String),
+}
+
 async fn run_actor(
     mut io: AdapterIo,
     launch: LaunchConfig,
+    listen_addr: Option<String>,
     mut cmd_rx: mpsc::UnboundedReceiver<DapCommand>,
     event_tx: std_mpsc::Sender<DapEvent>,
     trace: crate::trace::DapTrace,
 ) {
     let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<Message>();
-    server::spawn_reader(io.reader, inbox_tx, trace.clone());
+    server::spawn_reader(io.reader, inbox_tx.clone(), trace.clone());
+
+    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<ActorInternal>();
+
+    // Older writers stashed across child-session swaps. We can't
+    // simply drop them: vscode-js-debug treats a half-closed write
+    // side as a full disconnect, fires its `s.closed()` cleanup, and
+    // evicts the pending-target entry the child's launch needs to
+    // find — which surfaces as "Cannot find pending target for
+    // <id>" right after we send the child's launch. Keeping the
+    // parent's `OwnedWriteHalf` alive keeps the TCP connection
+    // fully open even though we don't talk on it anymore.
+    let mut retained_writers: Vec<server::DapWriter> = Vec::new();
 
     let state = std::sync::Arc::new(AsyncMutex::new(ActorState {
         seq: 1,
@@ -856,8 +1012,9 @@ async fn run_actor(
     // for the response *here* — responses arrive on `inbox_rx`
     // which only the main `select!` loop below drains; awaiting
     // would deadlock. Instead we fire `initialize` fire-and-forget
-    // and let the main loop chain `launch` from inside
-    // `handle_incoming` when the initialize response lands.
+    // and let the main loop chain `launch` (or `attach`, for a
+    // child) from inside the inbox handler when the initialize
+    // response lands.
     if let Err(e) = send_request(
         &state,
         &mut io.writer,
@@ -876,7 +1033,12 @@ async fn run_actor(
         return;
     }
     trace.log_note("initialize sent, awaiting response via main loop");
-    let pending_launch_args = launch_args(&launch);
+    // What to send after the next `initialize` response. Initially
+    // the bootstrap launch; gets overwritten when a child session
+    // boots from a `startDebugging` reverse-request (`attach` with
+    // the supplied `configuration`).
+    let mut next_after_initialize: Option<(String, Value)> =
+        Some(("launch".to_string(), launch_args(&launch)));
 
     // ---- main loop ----
     loop {
@@ -887,13 +1049,114 @@ async fn run_actor(
                     break;
                 }
             }
+            internal = internal_rx.recv() => {
+                let Some(internal) = internal else { break };
+                match internal {
+                    ActorInternal::ChildConnected {
+                        reader,
+                        writer,
+                        request_command,
+                        configuration,
+                    } => {
+                        trace.log_note(&format!(
+                            "child session connected; swapping writer + restarting handshake \
+                             (will send {request_command} after initialize)"
+                        ));
+                        // Swap to the child writer, but RETAIN the
+                        // old parent writer. See the `retained_writers`
+                        // comment for why dropping it breaks
+                        // vscode-js-debug's pending-target lookup.
+                        let old = std::mem::replace(&mut io.writer, writer);
+                        retained_writers.push(old);
+                        // Spawn a reader for the child into the same
+                        // inbox so responses and events from the
+                        // child flow into the existing handlers.
+                        server::spawn_reader(reader, inbox_tx.clone(), trace.clone());
+                        // Reset per-connection state and chain the
+                        // request that the reverse-request asked us
+                        // to make (typically `attach` with the
+                        // configuration containing __pendingTargetId).
+                        {
+                            let mut s = state.lock().await;
+                            s.seq = 1;
+                            s.pending.clear();
+                            s.handshake = HandshakePhase::SentInitialize;
+                        }
+                        next_after_initialize = Some((request_command, configuration));
+                        if let Err(e) = send_request(
+                            &state,
+                            &mut io.writer,
+                            "initialize",
+                            initialize_args("kludge"),
+                            &trace,
+                        )
+                        .await
+                        {
+                            trace.log_note(&format!("child initialize send failed: {e}"));
+                            let _ = event_tx.send(DapEvent::Output {
+                                category: "stderr".into(),
+                                text: format!("child initialize: {e}"),
+                            });
+                            let _ = event_tx.send(DapEvent::Terminated);
+                            break;
+                        }
+                    }
+                    ActorInternal::ChildConnectFailed(msg) => {
+                        trace.log_note(&msg);
+                        let _ = event_tx.send(DapEvent::Output {
+                            category: "stderr".into(),
+                            text: msg,
+                        });
+                    }
+                }
+            }
             msg = inbox_rx.recv() => {
                 let Some(msg) = msg else { break };
+                // Reverse-requests come in on the adapter→client
+                // channel and need a Response back, not handshake
+                // routing. Handle them before the response /
+                // handshake branches so we don't accidentally treat
+                // them as one of ours.
+                if let Message::Request { seq, command, arguments } = &msg {
+                    match command.as_str() {
+                        "startDebugging" => {
+                            handle_start_debugging(
+                                *seq,
+                                arguments,
+                                &state,
+                                &mut io.writer,
+                                listen_addr.as_deref(),
+                                &internal_tx,
+                                &trace,
+                                &event_tx,
+                            )
+                            .await;
+                        }
+                        other => {
+                            // Anything else (runInTerminal,
+                            // future protocol additions) we don't
+                            // implement — respond with success:false
+                            // so the adapter doesn't hang waiting.
+                            reject_reverse_request(
+                                *seq,
+                                other,
+                                &state,
+                                &mut io.writer,
+                                &trace,
+                                &event_tx,
+                            )
+                            .await;
+                        }
+                    }
+                    continue;
+                }
                 // Drive the spec handshake state machine: when
-                // initialize's response lands, send launch; when
-                // launch's response lands, just transition state
-                // (the editor sends setBreakpoints + configurationDone
-                // from its `Initialized` event handler).
+                // initialize's response lands, send the chained
+                // request (`launch` for the bootstrap, `attach` for
+                // a child session). When that response lands, just
+                // wait for the `initialized` event — the editor
+                // drives setBreakpoints + configurationDone from
+                // there.
                 if let Message::Response { command, success, .. } = &msg {
                     let phase = state.lock().await.handshake;
                     if !success {
@@ -901,30 +1164,35 @@ async fn run_actor(
                             "handshake: {command} response failure at phase {phase:?}"
                         ));
                     } else if phase == HandshakePhase::SentInitialize && command == "initialize" {
-                        trace.log_note("initialize response received; sending launch");
-                        let args = pending_launch_args.clone();
-                        if let Err(e) = send_request(
-                            &state,
-                            &mut io.writer,
-                            "launch",
-                            args,
-                            &trace,
-                        )
-                        .await
-                        {
-                            trace.log_note(&format!("launch send failed: {e}"));
-                            let _ = event_tx.send(DapEvent::Output {
-                                category: "stderr".into(),
-                                text: format!("launch: {e}"),
-                            });
-                            let _ = event_tx.send(DapEvent::Terminated);
-                            break;
+                        if let Some((req_cmd, req_args)) = next_after_initialize.take() {
+                            trace.log_note(&format!(
+                                "initialize response received; sending {req_cmd}"
+                            ));
+                            if let Err(e) = send_request(
+                                &state,
+                                &mut io.writer,
+                                &req_cmd,
+                                req_args,
+                                &trace,
+                            )
+                            .await
+                            {
+                                trace.log_note(&format!("{req_cmd} send failed: {e}"));
+                                let _ = event_tx.send(DapEvent::Output {
+                                    category: "stderr".into(),
+                                    text: format!("{req_cmd}: {e}"),
+                                });
+                                let _ = event_tx.send(DapEvent::Terminated);
+                                break;
+                            }
+                            state.lock().await.handshake = HandshakePhase::SentLaunchOrAttach;
                         }
-                        state.lock().await.handshake = HandshakePhase::SentLaunch;
-                    } else if phase == HandshakePhase::SentLaunch && command == "launch" {
-                        trace.log_note(
-                            "launch response received; waiting for initialized event",
-                        );
+                    } else if phase == HandshakePhase::SentLaunchOrAttach
+                        && (command == "launch" || command == "attach")
+                    {
+                        trace.log_note(&format!(
+                            "{command} response received; waiting for initialized event",
+                        ));
                         // We don't transition to Initialized until
                         // the *event* lands — some adapters take a
                         // moment after the response before they're
@@ -942,6 +1210,146 @@ async fn run_actor(
     }
 
     let _ = io.child.kill().await;
+}
+
+/// Respond to vscode-js-debug's `startDebugging` reverse-request:
+/// acknowledge with success on the parent's writer, then spawn a
+/// task that opens a fresh DAP connection to the same TCP server.
+/// The new connection is handed back via the actor's internal
+/// channel; the main loop swaps the writer + restarts the handshake.
+///
+/// If `listen_addr` is None (stdio adapters, or TCP setup didn't
+/// record the addr for whatever reason), we still respond success
+/// but log + surface that we can't open a child. In practice this
+/// only ever fires for vscode-js-debug, which is TCP-only.
+async fn handle_start_debugging(
+    request_seq: u64,
+    arguments: &Value,
+    state: &std::sync::Arc<AsyncMutex<ActorState>>,
+    writer: &mut server::DapWriter,
+    listen_addr: Option<&str>,
+    internal_tx: &mpsc::UnboundedSender<ActorInternal>,
+    trace: &crate::trace::DapTrace,
+    event_tx: &std_mpsc::Sender<DapEvent>,
+) {
+    // Pull out the two fields we care about. Defaults match
+    // vscode-js-debug's usage (`request: "attach"` with an opaque
+    // `configuration` object containing `__pendingTargetId`).
+    let request_command = arguments
+        .get("request")
+        .and_then(|v| v.as_str())
+        .unwrap_or("attach")
+        .to_string();
+    let configuration = arguments
+        .get("configuration")
+        .cloned()
+        .unwrap_or(Value::Object(Default::default()));
+    trace.log_note(&format!(
+        "reverse-request startDebugging seq={request_seq} request={request_command}"
+    ));
+
+    // Acknowledge on the parent writer before doing anything else
+    // — the adapter waits for this response before it'll spawn the
+    // child target.
+    if let Err(e) = send_response(state, writer, request_seq, "startDebugging", true, None, trace).await {
+        trace.log_note(&format!("startDebugging response send failed: {e}"));
+    }
+
+    let Some(addr) = listen_addr.map(str::to_string) else {
+        let msg = "dap: startDebugging arrived but no TCP listen-addr saved \
+                   (multi-session is only wired for TCP adapters)";
+        trace.log_note(msg);
+        let _ = event_tx.send(DapEvent::Output {
+            category: "stderr".into(),
+            text: msg.into(),
+        });
+        return;
+    };
+
+    // Open the child connection off the main loop — connect can
+    // block briefly on TCP handshake and we don't want to stall the
+    // parent reader. The internal channel hands the live reader +
+    // writer back to the main loop, which does the writer-swap.
+    let internal_tx = internal_tx.clone();
+    let trace_c = trace.clone();
+    tokio::spawn(async move {
+        match tokio::net::TcpStream::connect(&addr).await {
+            Ok(stream) => {
+                stream.set_nodelay(true).ok();
+                let (r, w) = stream.into_split();
+                let reader = tokio::io::BufReader::new(Box::new(r) as server::DapReader);
+                let writer: server::DapWriter = Box::new(w);
+                trace_c.log_note(&format!("child DAP connected to {addr}"));
+                let _ = internal_tx.send(ActorInternal::ChildConnected {
+                    reader,
+                    writer,
+                    request_command,
+                    configuration,
+                });
+            }
+            Err(e) => {
+                let _ = internal_tx.send(ActorInternal::ChildConnectFailed(format!(
+                    "dap: child connect to {addr} failed: {e}"
+                )));
+            }
+        }
+    });
+}
+
+/// Generic rejection for reverse-requests we don't implement
+/// (`runInTerminal` in particular). Responding `success: false`
+/// keeps the adapter from hanging — most adapters fall back to a
+/// degraded mode (e.g. lldb-dap will run the debuggee inline, then
+/// fail the launch with a clearer error).
+async fn reject_reverse_request(
+    request_seq: u64,
+    command: &str,
+    state: &std::sync::Arc<AsyncMutex<ActorState>>,
+    writer: &mut server::DapWriter,
+    trace: &crate::trace::DapTrace,
+    event_tx: &std_mpsc::Sender<DapEvent>,
+) {
+    trace.log_note(&format!(
+        "reverse-request {command} seq={request_seq} — rejecting (not implemented)"
+    ));
+    let msg = format!("kludge does not implement reverse-request `{command}`");
+    if let Err(e) =
+        send_response(state, writer, request_seq, command, false, Some(msg.clone()), trace).await
+    {
+        trace.log_note(&format!("{command} rejection send failed: {e}"));
+    }
+    let _ = event_tx.send(DapEvent::Output {
+        category: "stderr".into(),
+        text: format!("dap: rejected `{command}` reverse-request (not supported)"),
+    });
+}
+
+/// Build + send a `Response` message. The adapter side matches it
+/// by `request_seq` against the request we received from them.
+async fn send_response(
+    state: &std::sync::Arc<AsyncMutex<ActorState>>,
+    writer: &mut server::DapWriter,
+    request_seq: u64,
+    command: &str,
+    success: bool,
+    message: Option<String>,
+    trace: &crate::trace::DapTrace,
+) -> std::io::Result<()> {
+    let seq = {
+        let mut s = state.lock().await;
+        let n = s.seq;
+        s.seq += 1;
+        n
+    };
+    let msg = Message::Response {
+        seq,
+        request_seq,
+        success,
+        command: command.to_string(),
+        message,
+        body: Value::Null,
+    };
+    server::send(writer, &msg, trace).await
 }
 
 async fn handle_command(
@@ -1237,27 +1645,12 @@ async fn handle_incoming(
             }
             _ => {}
         },
-        Message::Request {
-            seq, command, ..
-        } => {
-            // Reverse requests come in two flavours we know about:
-            //   - `runInTerminal` (lldb-dap, debugpy with externalTerminal)
-            //   - `startDebugging` (vscode-js-debug's multi-session model)
-            //
-            // Neither is implemented yet. Surface them as Output so the
-            // user sees what's missing, instead of letting the adapter
-            // hang waiting for a response.
-            let _ = event_tx.send(DapEvent::Output {
-                category: "stderr".into(),
-                text: format!(
-                    "dap: ignoring reverse-request `{command}` (kludge doesn't \
-                     support it yet — Node debugging via vscode-js-debug \
-                     needs `startDebugging` support to step through code)"
-                ),
-            });
-            // Add the seq to the unused-vars suppression list mentally;
-            // we'd use it if we sent a Response back.
-            let _ = seq;
+        Message::Request { .. } => {
+            // Reverse-requests are handled inline in the actor's
+            // main loop (where the writer + listen-addr + internal
+            // channel are all in scope). By the time a message
+            // reaches `handle_incoming` it should never be a
+            // Request — but match exhaustively to keep serde happy.
         }
     }
 }

@@ -101,6 +101,14 @@ pub struct LaunchConfig {
     pub adapter_command: Option<String>,
     #[serde(default)]
     pub adapter_args: Option<Vec<String>>,
+    /// Shell command run before spawning the adapter (e.g. `cargo
+    /// build` for Rust, `npm run build` for a TS project). Executed
+    /// via `sh -c` after variable expansion, with cwd = the launch's
+    /// `cwd`. Non-zero exit aborts the launch with the command's
+    /// stdout/stderr surfaced as Output events. Empty / unset = no
+    /// pre-launch step.
+    #[serde(default)]
+    pub pre_launch: Option<String>,
 }
 
 /// Load `~/.kludge/debug.toml` or its sibling at `$KLUDGE_DEBUG_CONFIG`.
@@ -150,6 +158,17 @@ pub struct LaunchVars {
     /// Workspace root — defaults to the current working directory at
     /// kludge startup. Users can override per-config via `cwd`.
     pub workspace_folder: Option<String>,
+    /// `[package].name` from the closest `Cargo.toml` to the current
+    /// file (walks up from `file`'s parent dir, falling back to
+    /// `workspaceFolder`). Lets a single rust template debug
+    /// "whichever package the current file is in" — e.g.
+    /// `${workspaceFolder}/target/debug/${cargoPackageName}`. None
+    /// when no Cargo.toml is found or it has no `[package]` section
+    /// (pure workspaces).
+    pub cargo_package_name: Option<String>,
+    /// Directory containing the closest `Cargo.toml`. Useful as the
+    /// launch's `cwd` so `cargo build` runs in the right package.
+    pub cargo_package_dir: Option<String>,
 }
 
 impl LaunchVars {
@@ -162,6 +181,7 @@ impl LaunchVars {
         out.program = s(&cfg.program);
         out.args = cfg.args.iter().map(|a| s(a)).collect();
         out.cwd = cfg.cwd.as_deref().map(s);
+        out.pre_launch = cfg.pre_launch.as_deref().map(s);
         out.env = cfg
             .env
             .iter()
@@ -228,6 +248,8 @@ impl LaunchVars {
             "fileBasename" => self.file_basename.clone(),
             "fileBasenameNoExtension" => self.file_basename_no_ext.clone(),
             "workspaceFolder" => self.workspace_folder.clone(),
+            "cargoPackageName" => self.cargo_package_name.clone(),
+            "cargoPackageDir" => self.cargo_package_dir.clone(),
             _ => None,
         }
     }
@@ -248,8 +270,50 @@ impl LaunchVars {
                 .map(String::from);
         }
         v.workspace_folder = cwd.map(|p| p.display().to_string());
+        // Cargo lookup: walk up from the file's dir if available,
+        // else from the workspace folder. The first Cargo.toml with
+        // a `[package].name` wins.
+        let start = file
+            .and_then(|p| p.parent())
+            .or(cwd)
+            .map(|p| p.to_path_buf());
+        if let Some(dir) = start {
+            if let Some((name, pkg_dir)) = find_cargo_package(&dir) {
+                v.cargo_package_name = Some(name);
+                v.cargo_package_dir = Some(pkg_dir.display().to_string());
+            }
+        }
         v
     }
+}
+
+/// Walk up from `start` looking for a `Cargo.toml` whose top-level
+/// table has `[package].name`. Returns the resolved `(name, dir)`.
+/// Pure workspaces (no `[package]` in the root Cargo.toml) are
+/// skipped — caller falls back to None. Reads at most ~5 levels up
+/// to bound the work.
+fn find_cargo_package(start: &std::path::Path) -> Option<(String, PathBuf)> {
+    let mut dir = start.to_path_buf();
+    for _ in 0..16 {
+        let cargo = dir.join("Cargo.toml");
+        if cargo.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&cargo) {
+                if let Ok(v) = text.parse::<toml::Value>() {
+                    if let Some(name) = v
+                        .get("package")
+                        .and_then(|p| p.get("name"))
+                        .and_then(|n| n.as_str())
+                    {
+                        return Some((name.to_string(), dir));
+                    }
+                }
+            }
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
 }
 
 /// Map a file extension to a default adapter name. The Editor tab's
@@ -321,6 +385,7 @@ mod tests {
             extra: HashMap::new(),
             adapter_command: None,
             adapter_args: None,
+            pre_launch: None,
         };
         let vars = LaunchVars::from_file_and_cwd(
             Some(std::path::Path::new("/proj/src/main.py")),
@@ -330,6 +395,78 @@ mod tests {
         assert_eq!(out.program, "/proj/src/main.py");
         assert_eq!(out.args, vec!["--cwd".to_string(), "/proj/src".into()]);
         assert_eq!(out.cwd, Some("/proj".into()));
+    }
+
+    #[test]
+    fn cargo_package_resolves_from_nested_file() {
+        // Build a temp cargo-ish layout: <tmp>/proj/Cargo.toml +
+        // <tmp>/proj/src/main.rs. The resolver should walk up from
+        // src/ to find the package.
+        let tmp = std::env::temp_dir().join(format!(
+            "kludge-cargo-test-{}",
+            std::process::id()
+        ));
+        let src = tmp.join("proj").join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            tmp.join("proj").join("Cargo.toml"),
+            "[package]\nname = \"sample-proj\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("main.rs"), "fn main() {}").unwrap();
+        let v = LaunchVars::from_file_and_cwd(
+            Some(&src.join("main.rs")),
+            Some(&tmp.join("proj")),
+        );
+        assert_eq!(v.cargo_package_name.as_deref(), Some("sample-proj"));
+        assert_eq!(
+            v.cargo_package_dir.as_deref(),
+            Some(tmp.join("proj").display().to_string().as_str()),
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn cargo_package_none_for_pure_workspace() {
+        // Workspace root without a [package] section should not be
+        // mistaken for the package — but a nested member should
+        // still resolve. We just verify the no-package case.
+        let tmp = std::env::temp_dir().join(format!(
+            "kludge-ws-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("Cargo.toml"),
+            "[workspace]\nmembers = []\n",
+        )
+        .unwrap();
+        let v = LaunchVars::from_file_and_cwd(None, Some(&tmp));
+        assert!(v.cargo_package_name.is_none(), "{:?}", v.cargo_package_name);
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn launch_vars_expand_substitutes_pre_launch() {
+        let cfg = LaunchConfig {
+            name: "x".into(),
+            adapter: "lldb-dap".into(),
+            program: String::new(),
+            args: vec![],
+            cwd: None,
+            env: HashMap::new(),
+            extra: HashMap::new(),
+            adapter_command: None,
+            adapter_args: None,
+            pre_launch: Some("cargo build --package ${cargoPackageName}".into()),
+        };
+        let mut vars = LaunchVars::default();
+        vars.cargo_package_name = Some("fib-debug".into());
+        let out = vars.expand(&cfg);
+        assert_eq!(
+            out.pre_launch.as_deref(),
+            Some("cargo build --package fib-debug"),
+        );
     }
 
     #[test]
@@ -352,6 +489,7 @@ mod tests {
             extra,
             adapter_command: None,
             adapter_args: None,
+            pre_launch: None,
         };
         let vars = LaunchVars::from_file_and_cwd(
             Some(std::path::Path::new("/proj/main.py")),
