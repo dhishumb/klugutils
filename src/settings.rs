@@ -14,14 +14,18 @@ pub fn SettingsPanel(on_close: EventHandler<()>) -> Element {
             div {
                 style: "display:flex; align-items:center; justify-content:space-between; \
                         padding-bottom:8px; border-bottom:1px solid var(--hoarder-border);",
-                h1 { style:"margin:0; font-size:13px; font-weight:600; letter-spacing:0.04em; \
-                            text-transform:uppercase; opacity:0.7;", "Settings" }
+                div { style:"display:flex; gap:8px; align-items:baseline;",
+                    h1 { style:"margin:0; font-size:13px; font-weight:600; letter-spacing:0.04em; \
+                                text-transform:uppercase; opacity:0.7;", "Settings" }
+                    span { style:"font-size:10px; opacity:0.45;",
+                           "saves as you type" }
+                }
                 button {
                     style: "background:var(--hoarder-input-bg); border:1px solid var(--hoarder-input-border); \
-                            color:inherit; cursor:pointer; font-size:12px; padding:3px 8px; \
+                            color:inherit; cursor:pointer; font-size:12px; padding:3px 10px; \
                             border-radius:5px; line-height:1;",
                     onclick: move |_| on_close.call(()),
-                    "← Back (Esc)"
+                    "Done"
                 }
             }
 

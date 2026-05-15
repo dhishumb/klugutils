@@ -293,16 +293,24 @@ fn App() -> Element {
         ));
     });
 
-    // Live-resize: react to width/height changes in config so Settings can adjust
-    // the popup size without restart. Also re-anchors to top-right after resize.
+    // Live-resize: react to width/height changes in config. We track the last
+    // applied size in a non-reactive Cell so this effect only triggers a window
+    // resize when the dimensions actually change — every other cfg edit (color,
+    // toggle, etc.) re-runs the effect but is a no-op. Without this guard each
+    // keystroke in *any* settings field triggers set_inner_size mid-typing,
+    // which on macOS bounces input focus out of the field.
     {
         let window = window.clone();
+        let last_size = use_hook(|| std::cell::Cell::new((0u32, 0u32)));
         use_effect(move || {
             let cfg = cfg_sig.read();
-            let (w, h) = (cfg.popup_width as f64, cfg.popup_height as f64);
+            let (w, h) = (cfg.popup_width, cfg.popup_height);
             drop(cfg);
-            window.window.set_inner_size(LogicalSize::new(w, h));
-            position_top_right(&window);
+            if last_size.get() != (w, h) {
+                last_size.set((w, h));
+                window.window.set_inner_size(LogicalSize::new(w as f64, h as f64));
+                position_top_right(&window);
+            }
         });
     }
 
