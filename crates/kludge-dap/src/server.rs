@@ -317,11 +317,15 @@ async fn read_line(reader: &mut BufReader<DapReader>, out: &mut Vec<u8>) -> std:
     }
 }
 
-/// Spawn the read loop that pumps incoming DAP messages onto `inbox`.
-/// Exits silently on adapter close (`Ok(None)`) or any IO error.
+/// Spawn the read loop that pumps incoming DAP messages onto
+/// `inbox`, each tagged with `session_id` so the actor's main
+/// loop can route responses back to the right session's pending
+/// map and surface events with their source. Exits silently on
+/// adapter close (`Ok(None)`) or any IO error.
 pub fn spawn_reader(
     mut reader: BufReader<DapReader>,
-    inbox: mpsc::UnboundedSender<Message>,
+    session_id: usize,
+    inbox: mpsc::UnboundedSender<(usize, Message)>,
     trace: DapTrace,
 ) {
     tokio::spawn(async move {
@@ -329,16 +333,20 @@ pub fn spawn_reader(
             match read_one(&mut reader).await {
                 Ok(Some(msg)) => {
                     trace.log_inbound(&msg);
-                    if inbox.send(msg).is_err() {
+                    if inbox.send((session_id, msg)).is_err() {
                         break; // consumer dropped
                     }
                 }
                 Ok(None) => {
-                    trace.log_note("adapter stdout closed (EOF)");
+                    trace.log_note(&format!(
+                        "adapter stdout closed (EOF) [session {session_id}]"
+                    ));
                     break;
                 }
                 Err(e) => {
-                    trace.log_note(&format!("read error: {e}"));
+                    trace.log_note(&format!(
+                        "read error [session {session_id}]: {e}"
+                    ));
                     break;
                 }
             }

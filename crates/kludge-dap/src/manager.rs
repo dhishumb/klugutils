@@ -23,6 +23,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc as std_mpsc;
 
@@ -1090,6 +1091,29 @@ struct ActorState {
     handshake: HandshakePhase,
 }
 
+/// Stable identifier for one DAP session (TCP/stdio connection).
+type SessionId = usize;
+
+/// A non-active DAP session — its protocol state + writer parked
+/// while the actor talks to a different session. vscode-js-debug
+/// creates one of these per `startDebugging` reverse-request
+/// (one per Node worker thread, browser tab, etc.). When the user
+/// switches focus to a parked session, we swap it into the
+/// "active" slot (the top-level `state` / `io.writer`).
+///
+/// `pending` carries any in-flight request oneshots from when
+/// this session was active. They survive the park so responses
+/// arriving on this session's reader still resolve their callers.
+struct ParkedSession {
+    id: SessionId,
+    /// Human-readable label for logs / future UI ("parent",
+    /// "child(node:13357)", …).
+    label: String,
+    writer: server::DapWriter,
+    state: Arc<AsyncMutex<ActorState>>,
+    next_after_initialize: Option<(String, Value)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HandshakePhase {
     SentInitialize,
@@ -1131,22 +1155,20 @@ async fn run_actor(
     event_tx: std_mpsc::Sender<DapEvent>,
     trace: crate::trace::DapTrace,
 ) {
-    let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<Message>();
-    server::spawn_reader(io.reader, inbox_tx.clone(), trace.clone());
+    let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel::<(SessionId, Message)>();
+    // Active session always lives at top-level. Parked sessions
+    // (vscode-js-debug children that aren't currently the focus)
+    // sit in `parked_sessions` until a Stopped event from one of
+    // them auto-promotes them, or until the user manually
+    // switches. The bootstrap connection is session 0.
+    let mut active_session_id: SessionId = 0;
+    let mut next_session_id: SessionId = 1;
+    let mut parked_sessions: HashMap<SessionId, ParkedSession> = HashMap::new();
+    server::spawn_reader(io.reader, active_session_id, inbox_tx.clone(), trace.clone());
 
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<ActorInternal>();
 
-    // Older writers stashed across child-session swaps. We can't
-    // simply drop them: vscode-js-debug treats a half-closed write
-    // side as a full disconnect, fires its `s.closed()` cleanup, and
-    // evicts the pending-target entry the child's launch needs to
-    // find — which surfaces as "Cannot find pending target for
-    // <id>" right after we send the child's launch. Keeping the
-    // parent's `OwnedWriteHalf` alive keeps the TCP connection
-    // fully open even though we don't talk on it anymore.
-    let mut retained_writers: Vec<server::DapWriter> = Vec::new();
-
-    let state = std::sync::Arc::new(AsyncMutex::new(ActorState {
+    let mut state = std::sync::Arc::new(AsyncMutex::new(ActorState {
         seq: 1,
         pending: HashMap::new(),
         handshake: HandshakePhase::SentInitialize,
@@ -1204,30 +1226,53 @@ async fn run_actor(
                         request_command,
                         configuration,
                     } => {
+                        // Allocate a new session id. Park the
+                        // CURRENT (active) session under its
+                        // existing id, then swap in the new child
+                        // as active. Old writer stays alive (in
+                        // the parked session) so vscode-js-debug
+                        // doesn't see a half-close and evict
+                        // pending-target entries.
+                        let new_id = next_session_id;
+                        next_session_id += 1;
+                        let parked_label = if active_session_id == 0 {
+                            "parent".to_string()
+                        } else {
+                            format!("session-{active_session_id}")
+                        };
+                        // Park: move current state/writer/next out.
+                        let parked_writer = std::mem::replace(&mut io.writer, writer);
+                        let fresh_state = Arc::new(AsyncMutex::new(ActorState {
+                            seq: 1,
+                            pending: HashMap::new(),
+                            handshake: HandshakePhase::SentInitialize,
+                        }));
+                        let parked_state = std::mem::replace(&mut state, fresh_state);
+                        let parked_next =
+                            std::mem::replace(&mut next_after_initialize, None);
+                        parked_sessions.insert(
+                            active_session_id,
+                            ParkedSession {
+                                id: active_session_id,
+                                label: parked_label,
+                                writer: parked_writer,
+                                state: parked_state,
+                                next_after_initialize: parked_next,
+                            },
+                        );
+                        active_session_id = new_id;
                         trace.log_note(&format!(
-                            "child session connected; swapping writer + restarting handshake \
+                            "child session {new_id} connected; parent session parked \
                              (will send {request_command} after initialize)"
                         ));
-                        // Swap to the child writer, but RETAIN the
-                        // old parent writer. See the `retained_writers`
-                        // comment for why dropping it breaks
-                        // vscode-js-debug's pending-target lookup.
-                        let old = std::mem::replace(&mut io.writer, writer);
-                        retained_writers.push(old);
-                        // Spawn a reader for the child into the same
-                        // inbox so responses and events from the
-                        // child flow into the existing handlers.
-                        server::spawn_reader(reader, inbox_tx.clone(), trace.clone());
-                        // Reset per-connection state and chain the
-                        // request that the reverse-request asked us
-                        // to make (typically `attach` with the
-                        // configuration containing __pendingTargetId).
-                        {
-                            let mut s = state.lock().await;
-                            s.seq = 1;
-                            s.pending.clear();
-                            s.handshake = HandshakePhase::SentInitialize;
-                        }
+                        // Spawn a reader for the new child tagged
+                        // with its session id.
+                        server::spawn_reader(
+                            reader,
+                            new_id,
+                            inbox_tx.clone(),
+                            trace.clone(),
+                        );
                         next_after_initialize = Some((request_command, configuration));
                         if let Err(e) = send_request(
                             &state,
@@ -1256,8 +1301,75 @@ async fn run_actor(
                     }
                 }
             }
-            msg = inbox_rx.recv() => {
-                let Some(msg) = msg else { break };
+            tagged = inbox_rx.recv() => {
+                let Some((source_session, msg)) = tagged else { break };
+                let from_parked = source_session != active_session_id;
+                // Auto-promote: if a parked session fires a
+                // `Stopped` event, swap it into the active slot so
+                // step ops (which target the active session) act
+                // on whatever just paused. This is the v1 model;
+                // a future manual session-picker UI can override.
+                if from_parked
+                    && matches!(&msg, Message::Event { event, .. } if event == "stopped")
+                {
+                    if let Some(target) = parked_sessions.remove(&source_session) {
+                        trace.log_note(&format!(
+                            "auto-promote session {source_session} → active \
+                             (was {active_session_id}); reason: stopped event"
+                        ));
+                        // Park the current active session under its id.
+                        let cur_label = if active_session_id == 0 {
+                            "parent".into()
+                        } else {
+                            format!("session-{active_session_id}")
+                        };
+                        let parked_writer =
+                            std::mem::replace(&mut io.writer, target.writer);
+                        let parked_state =
+                            std::mem::replace(&mut state, target.state);
+                        let parked_next = std::mem::replace(
+                            &mut next_after_initialize,
+                            target.next_after_initialize,
+                        );
+                        parked_sessions.insert(
+                            active_session_id,
+                            ParkedSession {
+                                id: active_session_id,
+                                label: cur_label,
+                                writer: parked_writer,
+                                state: parked_state,
+                                next_after_initialize: parked_next,
+                            },
+                        );
+                        active_session_id = source_session;
+                    }
+                }
+                // Responses from parked sessions need their own
+                // pending map. Fish the oneshot from the parked
+                // state and fire it without touching the active
+                // session.
+                if from_parked
+                    && let Message::Response { request_seq, .. } = &msg
+                    && let Some(parked) = parked_sessions.get_mut(&source_session)
+                {
+                    let pending = {
+                        let mut s = parked.state.lock().await;
+                        s.pending.remove(request_seq)
+                    };
+                    if let Some(tx) = pending {
+                        let _ = tx.send(msg);
+                    }
+                    continue;
+                }
+                // Other parked-session messages (Output, Continued,
+                // Terminated, …) get surfaced to the editor too,
+                // but as plain events without session context for
+                // v1. Skip the active-session handshake routing
+                // below so we don't mis-attribute their state.
+                if from_parked {
+                    handle_incoming(msg, &state, &event_tx).await;
+                    continue;
+                }
                 // Reverse-requests come in on the adapter→client
                 // channel and need a Response back, not handshake
                 // routing. Handle them before the response /
