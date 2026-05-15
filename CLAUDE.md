@@ -31,6 +31,11 @@ one consistent interface:
   vector-search over the coder index.
 - **Tab 6 — Notes (addon).** Markdown notes persisted as rows in the
   `notes/items` vector table. Inline editor, vector search.
+- **Tab 7 — Yoink (addon).** Read-only viewer over a yoink password
+  vault. Master-password unlock, grouped browse + search, tap to copy.
+  Edits happen in the standalone yoink TUI binary; kludge never writes
+  the vault. Compile with `tab-yoink` feature (default-on); hide
+  per-user with `[yoink] enabled = false`.
 - **Bottom chat pane.** Always-on chat agent that routes to ollama /
   ACP-backed agents (claude / aider / copilot). Can dispatch typed
   commands to the active tab.
@@ -84,6 +89,7 @@ kludge-tab-git/          # core (lazygit-flavored + gh PRs)
 kludge-tab-http/         # addon, feature `tab-http` (default-on)
 kludge-tab-db/           # addon, feature `tab-db` (default-on)
 kludge-tab-notes/        # addon, feature `tab-notes` (default-on)
+kludge-tab-yoink/        # addon, feature `tab-yoink` (default-on) — depends on cross-repo yoink-core
 ```
 
 Addon tab crates are pulled in via `optional = true` deps on `kludge-core`,
