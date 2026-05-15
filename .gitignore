@@ -23,3 +23,8 @@ target
 # kludge: per-user permission cache
 .claude/settings.local.json
 __debug_bin*
+
+# aider artifacts — auto-generated, never useful in tree
+.aider.chat.history.md
+.aider.input.history
+.aider.tags.cache.v*

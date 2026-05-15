@@ -167,10 +167,14 @@ repos = [
 ]
 ```
 
-Each configured path is treated as **either** a repo itself (if
-`<path>/.git` exists, it's included) **or** a container whose
-subtree is walked up to 4 levels deep looking for `.git`. We stop
-descending into a directory once a `.git` is found there, so
+Each configured path is treated as **either** a repo itself or a
+container whose subtree is walked up to 4 levels deep. A directory
+counts as a "real" repo only when its `.git/HEAD` exists (or
+`.git` is a gitlink file pointing to a directory with `HEAD` — the
+submodule / linked-worktree case; or the directory itself is a
+bare repo with `HEAD` + `objects/` at the top). Folders with a
+stray empty `.git/` from an aborted init don't show up. We stop
+descending into a directory once it's recognized as a repo, so
 `~/source` containing `~/source/rust/myutils/` works. Hidden dirs
 and `node_modules`/`target`/`build` are skipped to keep scans cheap.
 
