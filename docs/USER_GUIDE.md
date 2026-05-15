@@ -39,50 +39,54 @@ First five keys to learn:
 | Key   | Does                                                 |
 | ----- | ---------------------------------------------------- |
 | `?`   | Toggle the help overlay (lists every keybinding)     |
-| `Tab` | Cycle between top-level tabs (Files · HTTP · Editor · Git · DB) |
+| `Tab` | Cycle tabs (Files · HTTP · Editor · Git · DB · Notes · Yoink · Toonsmith) |
 | `1`–`9` | Jump straight to tab N                             |
 | `i`   | Focus the chat input · `Esc` to leave                |
-| `q`   | Quit (when not focused on chat or a modal)          |
+| `q`   | Quit (when not focused on chat or a modal)           |
 
 `?` is your friend. The help overlay always knows the current bindings,
 including any shortcuts a focused widget pulls in.
 
 After your first `!index`, jump to **tab 5 (DB)** to browse what got
-persisted — it's a read-only sled viewer with inline vector search
-(`v`).
+persisted — it's a read-only LanceDB viewer with inline vector
+search (`v`).
 
 ## Guides
 
 | Guide                                       | What it covers                                  |
 | ------------------------------------------- | ------------------------------------------------ |
 | [Files tab](guides/files.md)                | Three-pane explorer, marks, previews, editor    |
-| [HTTP tab](guides/http.md)                  | HTTP client with sled persistence                |
+| [HTTP tab](guides/http.md)                  | HTTP client with LanceDB persistence            |
 | [Chat & agents](guides/chat.md)             | Configure agents, route, broadcast, !apply, !tree |
-| [Coding-agent loop](guides/coder.md)        | `!agent` decompose → generate → apply → test → review |
+| [Coding-agent loop](guides/coder.md)        | `!agent` decompose → generate → apply → test → review (incl. multi-hop, `!resume`, AST lints, `!plan-deps`) |
 | [Repo indexing](guides/indexing.md)         | `!index` / `!search` / `!tree` over the local repo |
-| [Rules](guides/rules.md)                    | Project + user `rules.toml` schema              |
+| [Rules](guides/rules.md)                    | Project + user `rules.toml` schema (regex + AST lints) |
 | [Inline terminal](guides/terminal.md)       | Embedded pty in the chat slot                    |
 | [Config file](guides/config.md)             | Every key in `~/.kludge/config.toml`             |
-| [Keybinding cheatsheet](guides/keybindings.md) | All bindings on one page                       |
+| [Keybinding cheatsheet](guides/keybindings.md) | All bindings on one page                      |
 
-Editor and DB tabs aren't covered in their own guide files yet — see the
-relevant sections in the top-level [`../README.md`](../README.md).
+Editor, DB, Notes, Yoink, and Toonsmith tabs aren't covered in their
+own guide files yet — see the relevant sections in the top-level
+[`../README.md`](../README.md).
 
 ## Where things live on disk
 
 | Path                              | What                                            |
 | --------------------------------- | ----------------------------------------------- |
-| `~/.kludge/config.toml`           | App config (chat / router / agents / routes)    |
+| `~/.kludge/config.toml`           | App config (chat / router / agents / routes / git repos / notes / yoink / toonsmith) |
 | `~/.kludge/rules.toml`            | Optional user-level coder rules                 |
-| `~/.kludge/db/`                   | Sled database (HTTP, transcripts, workspaces, coder index) |
+| `~/.kludge/keymaps.toml`          | Optional additive user keymap overrides         |
+| `~/.kludge/debug.toml`            | Optional DAP `[[launch]]` entries               |
+| `~/.kludge/lance/`                | LanceDB store (HTTP collections, transcripts, workspaces, coder index, notes + `notes/images` blobs, `coder/runs`) |
+| `~/.kludge/dap.log`               | DAP / panic log                                 |
 | `~/.kludge/*.example/`            | Annotated reference snippets seeded by `scripts/install.sh` |
 
-All auto-created on first run / first install. Override the database path
-with `KLUDGE_DB_PATH=…` and the config path with `KLUDGE_CONFIG_PATH=…`.
+All auto-created on first run / first install. Override the
+LanceDB path with `KLUDGE_LANCE_PATH=…`.
 
-To inspect what's actually in the sled DB, jump to **tab 5 (DB)** in the
-running app — it discovers trees automatically and decodes JSON-shaped
-values pretty-printed.
+To inspect what's actually in the database, jump to **tab 5 (DB)**
+in the running app — it discovers tables automatically and decodes
+JSON payloads pretty-printed.
 
 ## Global keybindings
 

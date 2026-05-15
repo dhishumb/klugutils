@@ -71,15 +71,21 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 
 ## HTTP tab — focus & global
 
-| Key | Action                                                      |
-| --- | ----------------------------------------------------------- |
-| `]` | Cycle focused pane forward (sidebar → URL → req → resp)     |
-| `[` | Cycle focused pane backward                                 |
-| `s` | Send request                                                |
-| `S` | Save current request to its collection                      |
-| `A` | New collection (prompt)                                     |
-| `v` | New env (prompt)                                            |
-| `E` | Cycle active env                                            |
+| Key  | Action                                                      |
+| ---- | ----------------------------------------------------------- |
+| `]`  | Cycle focused pane forward (sidebar → URL → req → resp)     |
+| `[`  | Cycle focused pane backward                                 |
+| `}` / `{` | Cycle the active request slot (multi-slot via swap-on-switch) |
+| `x`  | Close the active slot (last slot resets to default)         |
+| `s`  | Send request                                                |
+| `S`  | Save current request to its collection                      |
+| `A`  | New collection (prompt)                                     |
+| `v`  | New env (prompt)                                            |
+| `E`  | Cycle active env                                            |
+| `I`  | Import curl from clipboard                                  |
+| `Y`  | Yank the full URL to clipboard (`yy` chord works too)       |
+| `yh` / `yp` / `yq` | Yank host / path / query of the current URL    |
+| `'`  | Open request-history overlay                                |
 
 ## HTTP tab — sidebar
 
@@ -193,16 +199,24 @@ Completion auto-triggers on identifier characters / `.` / `:` in insert mode.
 
 ## Git tab (tab 4)
 
-| Key                  | Action                                  |
-| -------------------- | --------------------------------------- |
-| `r` / `R`            | Open repo dropdown / refresh            |
-| `B` / `S` / `L` / `D`| Focus Branches / Status / Log / Diff    |
-| `j` / `k` / `Enter`  | Move cursor / open                      |
-| `s` / `u` / `d`      | Stage / unstage / discard (Status)      |
-| `A` / `U`            | Stage all / unstage all                 |
-| `c`                  | Commit (opens `$EDITOR` on `.git/COMMIT_EDITMSG`) |
-| `P` / `p`            | Push / pull (`--ff-only`)               |
-| `H`                  | Open the PR popup (requires `gh`)       |
+| Key                      | Action                                  |
+| ------------------------ | --------------------------------------- |
+| `r` / `R`                | Open repo dropdown / refresh            |
+| `B` / `S` / `L` / `D`    | Focus Branches / Status / Log / Diff    |
+| `j` / `k` / `Enter`      | Move cursor / open                      |
+| `s` / `u` / `d` (Status) | Stage / unstage / discard               |
+| `s` / `u` (Diff)         | Hunk-level stage / unstage (via `git apply --cached [--reverse]`) |
+| `]` / `[` (Diff)         | Next / previous hunk                    |
+| `za` / `zM` / `zR` (Diff)| Toggle fold / fold all / unfold all     |
+| `gb` (Diff)              | Blame popup for the file under cursor   |
+| `A` / `U`                | Stage all / unstage all                 |
+| `c`                      | Commit — inline kludge-editor on `.git/COMMIT_EDITMSG`; `:wq` runs `git commit -F`, `:q!` aborts |
+| `T`                      | Stash popup (`n` new · `a` apply · `p` pop · `d` drop · `R` refresh) |
+| `M` (Status)             | Conflict resolve popup on a `U/U` row (`o`/`t`/`b` per hunk · `u` undo · `w` write & stage) |
+| `I` (Log)                | Interactive rebase planner (`p`/`s`/`f`/`d` actions · `J`/`K` reorder · `x` execute) |
+| `Y` / `N`                | `git rebase --continue` / `--abort` (works anywhere; useful after `M` resolves a paused step) |
+| `P` / `p`                | Push / pull (`--ff-only`)               |
+| `H`                      | Open the PR popup (requires `gh`)       |
 
 PR popup keys (after `H`):
 
@@ -210,11 +224,16 @@ PR popup keys (after `H`):
 | -------------------- | -------------------------------------------- |
 | `j` / `k`            | Select PR                                    |
 | `Enter` / `l`        | Detail (`gh pr view`)                        |
+| `n` (list)           | Create a PR — inline kludge-editor template with `# Base:` / `# Head:` retarget lines |
 | `R`                  | Re-run `gh pr list`                          |
-| `a` (detail)         | Approve — body via `$EDITOR`                 |
-| `c` (detail)         | Comment — body via `$EDITOR`                 |
+| `a` (detail)         | Approve — inline kludge-editor for the body  |
+| `c` (detail)         | Comment — inline kludge-editor for the body  |
+| `t` (detail)         | Threads sub-view — fetch review comments via `gh api .../comments` |
+| `j` / `k` (threads)  | Select thread                                |
+| `r` / `Enter` (threads) | Reply to the selected thread — inline kludge-editor; posts via `gh api -X POST .../replies` |
+| `D` (detail)         | Load PR's full diff into the main Diff pane  |
 | `o` (detail)         | Open in browser (`gh pr view --web`)         |
-| `h` / `Backspace`    | Back to list                                 |
+| `h` / `Backspace`    | Back (detail → list, threads → detail)       |
 | `q` / `Esc`          | Close                                        |
 
 ## DB tab (tab 5)
@@ -231,6 +250,48 @@ Read-only browser over the embedded sled DB + inline vector search.
 | `/`                            | Inline filter on the focused tree's keys (Esc cancels) |
 | `v`                            | Vector-search prompt (Esc cancels)         |
 | `Enter` (vector hit)           | Open the chunk's file in the Editor tab    |
+
+## Notes tab (tab 6)
+
+| Key             | Action                                          |
+| --------------- | ----------------------------------------------- |
+| `j` / `k` / `g` / `G` | Move list cursor                          |
+| `h` / `l` / `Tab` | Focus list / detail                          |
+| `n` / `e` / `d` | New / edit (vim-modal popup) / delete (`y/N`)  |
+| `R`             | Reload from store                              |
+| `/`             | Substring filter on title                      |
+| `t`             | Tag-filter prompt (substring on tags)          |
+| `C`             | Category-filter prompt (substring on category) |
+| `s`             | Vector search prompt                           |
+| `P`             | Toggle pin (📌)                                |
+| `f`             | Follow first `[[wiki-link]]` in the body       |
+| `E`             | Bulk-export to a target directory              |
+| `i`             | Attach image (file-path prompt, ≤ 8MB; appends `![alt](kludge://image/<id>)` to body) |
+| `da`            | Detach chord — `0`-`9` removes the Nth attachment + strips its body ref |
+| `:wq` / `:q!` (in editor) | Save / discard                       |
+| `:export <path>` (in editor) | Write current buffer as `<path>.md` |
+
+Inside the inline editor the front-matter block is:
+
+```markdown
+---
+title: My Note
+category: work/projects/X
+tags: [a, b]
+pinned: true
+---
+```
+
+## Yoink tab (tab 7)
+
+Read-only — every key is read-side. Defer to the tab's `?` overlay
+for exhaustive coverage; the high-frequency keys are `j`/`k` move,
+`Enter` to copy, `/` filter, `?` help.
+
+## Toonsmith tab (tab 8)
+
+Same shape as Yoink — read-side browse + a `run` affordance. `?`
+shows the overlay.
 
 ## Chat (focused via `i`)
 
@@ -265,6 +326,10 @@ Read-only browser over the embedded sled DB + inline vector search.
 | `!agent [--dry] <utt>`    | Full coder loop: decompose → confirm → per-step coder + !apply + test (with retry) + reviewer. `--dry` is snapshot only. |
 | `!skip <n> [n...]`        | While a plan awaits confirm, mark steps as skipped. |
 | `!unskip <n> [n... \| all]`| Reverse `!skip`. `all` clears every skip.          |
+| `!runs` / `!run <id>`     | List persisted coder runs / dump one in full        |
+| `!resume [id]`            | Resume an in-flight coder run after a restart (defaults to newest in-flight; accepts an id prefix) |
+| `!plan-deps`              | Dump the active plan's parallelism-eligible step groups |
+| `!usage` / `!cost`        | Per-agent token totals (session)                     |
 
 ### Browsing the transcript
 

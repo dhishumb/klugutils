@@ -46,6 +46,10 @@ The name is on purpose.
 - [Tab 2 — HTTP](#tab-2--http)
 - [Tab 3 — Editor](#tab-3--editor)
 - [Tab 4 — Git](#tab-4--git)
+- [Tab 5 — DB](#tab-5--db)
+- [Tab 6 — Notes](#tab-6--notes)
+- [Tab 7 — Yoink](#tab-7--yoink)
+- [Tab 8 — Toonsmith](#tab-8--toonsmith)
 - [The chat pane](#the-chat-pane)
 - [Inline terminal](#inline-terminal)
 - [System / process popup](#system--process-popup)
@@ -60,24 +64,51 @@ The name is on purpose.
 
 ## What you get
 
-A single binary with:
+A single binary with (eight tabs as of v1.0.0):
 
 - **Files tab** — three-pane explorer (parent / current / preview) with
   text/image/SVG preview, a modal in-place editor (LSP diagnostics
   included), and the usual yank/cut/paste/rename/delete.
-- **HTTP tab** — request builder with method + URL bar, tabs for
-  params / headers / body / auth, and a response pane underneath. UI
-  scaffold today; persistence is the next milestone.
+- **HTTP tab** — Bruno-style request builder: method + URL bar with
+  yank chord (`Y` full URL, `yh`/`yp`/`yq` for host/path/query),
+  collections + envs in the sidebar, tabbed
+  params / headers / body / auth / scripts pane, response pane
+  underneath. Multi-slot via `}`/`{`. Curl import (`I`), request
+  history overlay (`'`).
 - **Editor tab** — multi-buffer modal editor with arbitrary recursive
-  splits, a file-explorer sidebar, named workspaces, LSP, syntax
-  highlighting, and a git-aware status line.
-- **Git tab** — read-only-by-default repo browser: branches, status,
-  log, diff, with stage/commit/push/pull on top.
-- **DB tab** — read-only browser for the embedded sled database (chunks,
-  meta, hnsw, transcripts, workspaces, future HTTP collections, …) plus
+  splits, a file-explorer sidebar, named workspaces. LSP (completion,
+  hover, go-to-def, code actions, signature help, diagnostics) and
+  DAP step-debug (breakpoints, multi-thread, vscode-js-debug
+  parent/child sessions).
+- **Git tab** — lazygit-flavored repo browser: branches, status, log,
+  colored foldable diff. Hunk-level staging (`s`/`u` in diff),
+  stash management (`T`), blame popup (`gb`), conflict resolution
+  UI (`M` on a `U/U` file), interactive rebase (`I` in Log:
+  `p`/`s`/`f`/`d` + `J`/`K` reorder + `x` execute, `Y`/`N` for
+  continue/abort). Full `gh` PR flow incl. review threads + replies
+  (`H` → `t` → `r`).
+- **DB tab** — read-only browser for the embedded LanceDB (chunks,
+  meta, transcripts, workspaces, HTTP collections, notes, …) plus
   an inline vector-search UI over the indexed code.
-- **Chat pane** — always-on assistant at the bottom that can answer
-  questions or dispatch typed commands to the focused tab.
+- **Notes tab** — vector-searchable markdown notes with YAML-lite
+  front-matter (`title` / `tags` / `pinned` / `category`).
+  Inline image attachments via `i` (file path prompt) — images
+  render at the position the markdown declares using a custom
+  `kludge://image/<id>` URL scheme. `[[wiki-link]]` cross-references
+  with `f` to follow. Filter by tag (`t`) or category (`C`).
+- **Yoink tab** — read-only viewer over the yoink password vault.
+  Master-password unlock, grouped browse + search, tap to copy with
+  auto-clearing clipboard.
+- **Toonsmith tab** — viewer over the toonsmith agent store +
+  remote-control runner via the desktop API. Triggers agent runs
+  without leaving kludge.
+- **Chat pane** — always-on assistant at the bottom. Pluggable
+  backends (ACP / ollama / claude / aider / copilot / echo /
+  broadcast). Rules- or embeddings-based routing. `@`-picker
+  attaches ad-hoc context. `!agent <utterance>` runs the full
+  decompose → plan → step → apply → test → review loop, with
+  multi-hop retrieval, resumable runs (`!resume`), AST-based
+  Rust lints, and step-DAG analysis (`!plan-deps`).
 - **Inline shell terminal** — backtick-toggle a real shell into the
   chat slot, so you don't have to leave the app.
 
@@ -99,6 +130,7 @@ A single binary with:
 ```sh
 git clone https://github.com/dhishumb/kludge
 cd kludge
+git checkout v1.0.0           # optional — pin to the latest tagged release
 cargo run --release
 ```
 
@@ -108,16 +140,24 @@ optimization). Subsequent builds are fast.
 If you don't want to wait, `cargo run` (debug) works fine — slower
 startup, but identical behavior.
 
+Confirm the binary built correctly:
+
+```sh
+./target/release/kludge --version
+# → kludge 1.0.0
+```
+
 ### Install (one-shot)
 
-To put a `kludge` binary on your PATH and seed `~/.kludge/{config.toml,db}`:
+To put a `kludge` binary on your PATH and seed `~/.kludge/`:
 
 ```sh
 ./scripts/install.sh
 ```
 
-This builds release, installs to `~/.local/bin/kludge` (no sudo), and
-seeds `~/.kludge/`:
+This builds release, installs to `~/.local/bin/kludge` (no sudo),
+runs a `--version` smoke test against the freshly-installed binary,
+and seeds `~/.kludge/`:
 
 ```
 ~/.kludge/
@@ -468,10 +508,9 @@ code units (LSP) on every boundary, so source with non-BMP characters
 
 ## Tab 4 — Git
 
-Read-only-by-default repo browser. Header shows the active repo and
+lazygit-flavored repo browser. Header shows the active repo and
 current branch; three columns stack Branches + Log on the left, Status
-in the middle, Diff on the right (a read-only editor buffer, so modal
-motions work for navigation).
+in the middle, colored foldable Diff on the right.
 
 | Key                  | Action                                  |
 | -------------------- | --------------------------------------- |
@@ -482,8 +521,16 @@ motions work for navigation).
 | `Enter` (Log)        | Run `git show` for the selected commit  |
 | `Enter` (Branches)   | Check out the selected branch (`y/N` if dirty) |
 | `s` / `u` / `d`      | Stage / unstage / discard (Status pane) |
+| `s` / `u` (in Diff)  | **Hunk-level** stage / unstage of the current diff hunk (uses `git apply --cached`) |
+| `]` / `[` (in Diff)  | Next / previous hunk                    |
+| `za` / `zM` / `zR`   | Toggle fold under cursor / fold all / unfold all |
+| `gb` (in Diff)       | **Blame** popup for the file under the cursor (`git blame --date=short`) |
 | `A` / `U`            | Stage all / unstage all                 |
-| `c`                  | Commit — opens `$EDITOR` on `.git/COMMIT_EDITMSG`, runs `git commit -F` on save |
+| `c`                  | Commit — inline kludge-editor on `.git/COMMIT_EDITMSG`; `:wq` runs `git commit -F`, `:q!` aborts |
+| `T`                  | **Stash** popup (list / new / apply / pop / drop) |
+| `M` (Status)         | **Resolve conflict**: parse `<<<<<<<` / `=======` / `>>>>>>>` blocks, side-by-side ours/theirs, `o`/`t`/`b` per hunk, `w` writes + `git add` |
+| `I` (Log)            | **Interactive rebase** planner — cursor commit becomes base; `p`/`s`/`f`/`d` set action, `J`/`K` reorder, `x` executes |
+| `Y` / `N` (any)      | `git rebase --continue` / `--abort` for a paused rebase |
 | `P` / `p`            | Push / pull (`--ff-only`)               |
 | `H`                  | Open the PR popup (requires `gh`)       |
 
@@ -497,14 +544,18 @@ repos = [
 ]
 ```
 
-Each path is **either** a repo (if `<path>/.git` exists, included
-directly) **or** a container scanned up to 4 levels deep for `.git`
-markers. `node_modules`, `target`, `build`, and hidden dirs are
-skipped.
+Each path is **either** a repo (if it has a `.git/HEAD` of its own —
+matching `.git/` directories without `HEAD`, or empty `.git/`
+folders from aborted inits, are skipped) **or** a container scanned
+up to 4 levels deep for repo markers. `node_modules`, `target`,
+`build`, and hidden dirs are skipped. A repo must also have at
+least one commit (`packed-refs` or any file under `refs/`) — fresh
+`uv init` / `git init` scaffolds that never committed anything are
+filtered out.
 
-When the list is empty (or no `.git` is found under any configured
-path), the tab renders an explicit error pointing back at the config.
-Edit the file and press `r` to rescan without restarting.
+When the list is empty (or no real repos are found under any
+configured path), the tab renders an explicit error pointing back at
+the config. Edit the file and press `r` to rescan without restarting.
 
 ### Status indicator
 
@@ -532,18 +583,23 @@ everything (`git restore --staged .`).
 | ---------------------- | --------------------------------------------- |
 | `j` / `k` (in list)    | Select PR                                     |
 | `Enter` / `l`          | View detail (body + comments)                 |
+| `n`                    | Create a PR — inline kludge-editor with `# Base:` / `# Head:` lines that retarget the PR if edited |
 | `R`                    | Re-run `gh pr list`                           |
-| `a` (in detail)        | Approve — opens `$EDITOR` for the body, then `gh pr review --approve --body-file` |
-| `c` (in detail)        | Comment — opens `$EDITOR`, then `gh pr comment --body-file` |
+| `a` (in detail)        | Approve — inline kludge-editor for the body, then `gh pr review --approve --body-file` |
+| `c` (in detail)        | Comment — inline kludge-editor, then `gh pr comment --body-file` |
+| `t` (in detail)        | **Threads** — fetch review comments via `gh api .../pulls/<n>/comments`; left list shows `path:position`, right pane shows the chain |
+| `r` (in threads)       | Reply to the selected thread — inline kludge-editor; posts via `gh api -X POST .../replies` |
+| `D` (in detail)        | Load the PR's full diff into the main Diff pane (folds + scrolls inherit from the diff view) |
 | `o` (in detail)        | Open in browser (`gh pr view --web`)          |
-| `h` / `Backspace`      | Back to the list                              |
+| `h` / `Backspace`      | Back (detail → list, threads → detail)        |
 | `q` / `Esc`            | Close the popup                               |
 
 The body editor uses an HTML-comment template — lines starting with
 `<` or `#` are stripped before submit, and an empty body aborts.
 
-Out of v1 scope: hunk-level staging, interactive rebase, conflict
-resolution, stash management, hosted-issue browsing.
+Out of v1 scope: per-line inline review comments from the Diff pane
+(needs a diff-position → GitHub-position mapping), suggestion-block
+templating inside replies, hosted-issue browsing.
 
 ### Things to test
 
@@ -607,7 +663,81 @@ so this works across repos as long as the index recorded them.
 - [ ] `M` in browse mode on a big tree (e.g. `coder/index/chunks`) →
       next 200 keys load.
 
+## Tab 6 — Notes
 
+Vector-searchable markdown notebook. Notes are persisted as rows in
+the LanceDB `notes/items` table with payloads `{ title, body_md,
+tags, pinned, category, attachments, created_at, updated_at }`. The
+inline editor is the standard `kludge_buffer::Buffer` with vim
+modes.
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `j` / `k`      | Move cursor in the list                 |
+| `n` / `e` / `d`| New / edit / delete (`y/N` confirm)     |
+| `R`            | Reload from store                       |
+| `/`            | Substring filter on title               |
+| `t`            | Tag-filter prompt (substring on tags)   |
+| `C`            | **Category** filter (substring on the slash-delimited path; assign via front-matter) |
+| `s`            | Vector search prompt                    |
+| `P`            | Toggle pin (📌) — pinned notes sort to the top |
+| `f`            | Follow first `[[wiki-link]]` in the body |
+| `E`            | Bulk-export every note as `<slug>.md` to a typed directory |
+| `i`            | **Attach image** — prompt for a file path (≤ 8MB); decoded to capture format + dims; bytes stored in the sibling `notes/images` KV table; a `![alt](kludge://image/<id>)` ref is appended to the body |
+| `da`           | **Detach** chord — `0`-`9` removes the Nth attachment and strips its body ref |
+
+Front-matter syntax (optional; merged with prior values on save —
+absent fields preserve what was there):
+
+```markdown
+---
+title: My Note
+category: work/projects/X
+tags: [urgent, side-project]
+pinned: true
+---
+
+# My Note
+
+Intro text.
+![screenshot](kludge://image/abc123)
+Outro text — move the line above anywhere in the body and the
+image follows.
+```
+
+Image refs must be on their own line (leading whitespace OK).
+Mid-sentence refs fall through as plain text.
+
+On chat startup, kludge runs a one-shot migration: any note with
+attachments but no body refs gets `![alt](kludge://image/<id>)`
+lines injected so existing image-only notes render correctly.
+
+## Tab 7 — Yoink
+
+Read-only viewer over a [yoink](https://github.com/dhishumb/yoink)
+password vault. Master-password unlock, grouped browse + search,
+tap-to-copy with auto-clearing clipboard. Edits happen in the
+standalone yoink TUI binary — kludge never writes the vault.
+
+Compile gate: `tab-yoink` feature on `kludge-core` (default on).
+Hide per-user with `[yoink] enabled = false`. Default vault path
+is `~/.yoink/vault.yoink`; override with `[yoink] vault_path`.
+
+## Tab 8 — Toonsmith
+
+Viewer over the
+[toonsmith](https://github.com/dhishumb/toonsmith) agent store
+plus a remote-control runner backed by the toonsmith desktop API
+(`/health`, `/agents`, `/agents/<n>/run`, `/runs/<id>/resume`).
+Triggers agent runs without leaving kludge; falls back to printing
+an equivalent curl command if the API isn't reachable.
+
+Compile gate: `tab-toonsmith` feature on `kludge-core` (default
+on). Hide per-user with `[toonsmith] enabled = false`. Default
+store path is `~/.toonsmith/store.redb`, default API URL is
+`http://127.0.0.1:7878`.
+
+## The chat pane
 
 Always-on. Press `i` to focus it, `Esc` to leave. `\` cycles the pane
 between collapsed, normal, and maximized.
@@ -694,6 +824,11 @@ After editing the config:
 | `!search <query>`           | Cosine top-k snippets over the indexed repo           |
 | `!tree`                     | Show the directory map captured by the last `!index`  |
 | `!agent [--dry] <utt>`      | Run the full coder loop                               |
+| `!runs` / `!run <id>`       | List persisted coder runs / dump one in full          |
+| `!resume [id]`              | Resume an in-flight coder run after a restart (defaults to newest) |
+| `!plan-deps`                | Dump the active plan's parallelism-eligible step groups |
+| `!skip` / `!unskip`         | Mark / unmark steps from the pending plan             |
+| `!usage` / `!cost`          | Per-agent token totals (session)                      |
 
 Full reference: [`docs/guides/chat.md`](docs/guides/chat.md).
 
@@ -712,10 +847,33 @@ cargo run
 ```
 
 `!index` does two things in one pass: it embeds text-file chunks into
-the HNSW vector store (drives `!search` + the `!agent` retrieval), and
-it captures the full directory layout (drives `!tree` and gets
+the LanceDB vector table (drives `!search` + the `!agent` retrieval),
+and it captures the full directory layout (drives `!tree` and gets
 injected into the planner's system context so the agent knows the
-repo shape). Re-runs are incremental — only changed files are re-embedded.
+repo shape). Re-runs are incremental — only changed files are
+re-embedded.
+
+What `!agent` gets you in v1:
+
+- **Multi-hop retrieval** (default; toggle via `[coder]
+  multihop_retrieval`). First search → mine declared symbols from
+  the top hits → re-embed `<query> <symbol …>` → merge. Catches
+  call sites of types the original query didn't name explicitly.
+- **Resumable runs.** State is checkpointed to the `coder/runs`
+  table after the plan is parsed and again before each step's
+  coder-agent dispatch. If kludge dies, `!resume [id]` (default:
+  newest in-flight) rebuilds the run and re-dispatches at the saved
+  step. Startup lists any in-flight records.
+- **AST-based Rust lints.** `[[lints]]` entries can opt into
+  `ast = "rust/unwrap-call"` or `ast = "rust/panic-macro"` to flag
+  production-only `.unwrap()` / panic-family macros (scoped past
+  `#[cfg(test)]` / `#[test]`). See
+  [`docs/guides/rules.md`](docs/guides/rules.md).
+- **Step-DAG analysis.** Plan render annotates steps with their
+  parallelism group (`«g1»`, `«g2»`…); `!plan-deps` dumps the full
+  breakdown. Actual concurrent dispatch is deferred — single-stream
+  agents would queue prompts anyway — but the groups are the
+  substrate.
 
 Walkthrough: [`docs/guides/coder.md`](docs/guides/coder.md).
 
@@ -784,31 +942,34 @@ Full schema: [`docs/guides/config.md`](docs/guides/config.md).
 
 ## Where things live on disk
 
-| Path                          | What                                            |
-| ----------------------------- | ----------------------------------------------- |
-| `~/.kludge/config.toml`       | App config (chat, agents, routes, git repos)    |
-| `~/.kludge/rules.toml`        | Optional — coder-loop rules (user-level)        |
-| `<repo>/.kludge/rules.toml`   | Optional — coder-loop rules (project-level, checked in) |
-| `~/.kludge/examples.README.md`| Index of everything in `*.example/`             |
-| `~/.kludge/agents.example/`   | Reference: chat-agent definitions               |
-| `~/.kludge/routing.example/`  | Reference: router modes + `[routes]` patterns   |
-| `~/.kludge/rules.example/`    | Reference: `rules.toml` shape                   |
-| `~/.kludge/db/`               | Embedded database (HTTP, transcripts, workspaces, coder index) |
+| Path                            | What                                            |
+| ------------------------------- | ----------------------------------------------- |
+| `~/.kludge/config.toml`         | App config (chat, agents, routes, git repos)    |
+| `~/.kludge/rules.toml`          | Optional — coder-loop rules (user-level)        |
+| `<repo>/.kludge/rules.toml`     | Optional — coder-loop rules (project-level, checked in) |
+| `~/.kludge/keymaps.toml`        | Optional — additive user keymap overrides       |
+| `~/.kludge/debug.toml`          | Optional — DAP `[[launch]]` entries             |
+| `~/.kludge/examples.README.md`  | Index of everything in `*.example/`             |
+| `~/.kludge/agents.example/`     | Reference: chat-agent definitions               |
+| `~/.kludge/routing.example/`    | Reference: router modes + `[routes]` patterns   |
+| `~/.kludge/rules.example/`      | Reference: `rules.toml` shape                   |
+| `~/.kludge/lance/`              | LanceDB store (HTTP, transcripts, workspaces, coder index, notes + `notes/images` blobs, `coder/runs`) |
+| `~/.kludge/dap.log`             | DAP / panic log — first place to look when something misbehaves |
 
-`config.toml` and `db/` are auto-created on first launch. The
+`config.toml` and `lance/` are auto-created on first launch. The
 `*.example/` folders are only populated by the install script — if
 you ran `cargo run` without it, they won't exist; run
 `./scripts/install.sh` to drop them in (or read the snippets from
 [`examples/`](examples/) in the repo).
 
-To inspect what's actually persisted in `~/.kludge/db/`, jump to the
-**DB tab** (tab 5) inside kludge — it's a read-only sled browser that
-discovers trees automatically.
+To inspect what's actually persisted, jump to the **DB tab** (tab 5)
+inside kludge — it's a read-only LanceDB browser that discovers
+tables automatically.
 
-If kludge ever gets into a weird state, deleting `~/.kludge/db/` is
-safe — you'll lose saved transcripts and named workspaces, but the
-binary will recreate the database on next launch. Don't delete it
-while kludge is running.
+If kludge ever gets into a weird state, deleting `~/.kludge/lance/`
+is safe — you'll lose saved transcripts, named workspaces, notes,
+and the coder index, but the binary will recreate the database on
+next launch. Don't delete it while kludge is running.
 
 ## Troubleshooting
 

@@ -1,8 +1,9 @@
 # Coding-agent loop (`!agent`)
 
-Status: **live**. Phases A–E + v2 polish are shipping. The LanceDB
-swap is the only major deferred item; see
-[`docs/CODER.md`](../CODER.md) for the full status table.
+Status: **live as of v1.0.0** (Phases A–E plus Tier-2 polish:
+multi-hop retrieval, resumable runs, AST-based Rust lints, step-DAG
+analysis). See [`docs/CODER.md`](../CODER.md) for the engineering
+status table.
 
 ## What it does
 
@@ -43,6 +44,45 @@ agent currently streaming.
 | `!skip <n> [n...]`               | live     | While a plan is awaiting confirm, mark steps as skipped. |
 | `!unskip <n> [n... \| all]`      | live     | Un-mark previously skipped steps.                       |
 | `!tree`                          | live     | Print the directory map captured by the last `!index` (also injected into every planner prompt). |
+| `!runs` / `!run <id>`            | live     | List persisted coder runs (newest first) / dump one. Records survive restart. |
+| `!resume [id]`                   | live     | Pick up an in-flight coder run after a restart (defaults to the newest record with `status = "in_flight"`). |
+| `!plan-deps`                     | live     | Dump the current plan's parallelism-eligible step groups (target-file overlap analysis). |
+
+## v2 polish details
+
+- **Multi-hop retrieval** (`[coder] multihop_retrieval`, default
+  `true`). After the first vector search, kludge mines declared
+  symbols (`fn` / `struct` / `enum` / `trait` / `type` / `impl` /
+  `def` / `class` / `function` names plus CamelCase types,
+  filtering generic noise like `Vec` / `Option` / `Result`),
+  re-embeds `<query> <symbol …>` (cap 6 symbols), and merges the
+  two result sets by `(path, line range)`. Catches the call sites
+  of types the original utterance didn't name explicitly. Set
+  the flag to `false` to fall back to single-hop.
+- **Resumable runs.** State is checkpointed to `coder/runs` after
+  the plan is parsed (`status = "in_flight"`, `current_phase =
+  "awaiting_confirm"`) and again before each step's coder-agent
+  dispatch (`current_phase = "generating_step"`). On chat startup
+  any in-flight records surface in the transcript with a hint to
+  `!resume [id]`. `!resume` rebuilds the `CoderRun` and re-issues
+  the prompt at the saved step. Generating / applying / testing /
+  reviewing all snap back to "re-issue this step" — the step
+  boundary is the cleanest restart point.
+- **AST-based Rust lints.** `[[lints]] ast = "rust/unwrap-call"`
+  or `"rust/panic-macro"` swaps the per-line regex check for a
+  `syn::visit::Visit` walk that tracks `#[cfg(test)]` / `#[test]`
+  scope. Production-only findings only. See
+  [`rules.md`](rules.md) for the full schema. Tree-sitter for
+  non-Rust languages is queued — the dispatch is structured to
+  grow.
+- **Step-DAG analysis.** `coder::step_dag::analyze` walks the
+  plan in order and greedily groups consecutive steps with
+  disjoint `target_files`. The plan render annotates each step
+  with its group (`«g1»`, `«g2»`…) when any group has more than
+  one member; `!plan-deps` dumps the full breakdown. Actual
+  concurrent dispatch is deferred — single-stream backends like
+  ollama would serialise prompts anyway — but the grouping is the
+  substrate for future multi-stream agents.
 
 ## Configuration (`~/.kludge/config.toml`)
 
