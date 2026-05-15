@@ -59,23 +59,56 @@ history **encrypted at rest** with a per-install key in `~/.hoarder/.key`.
 - **Focus restoration** — pastes land in the app you were in before
   opening the popup, not the terminal that launched Hoarder.
 
-## Quick start
+## Install
+
+**Requires Rust 1.85+.** Install from [rustup.rs](https://rustup.rs) if you
+don't have it.
 
 ```bash
 git clone https://github.com/dhishumb/hoarder.git
 cd hoarder
-cargo run --release
+./install.sh
 ```
 
-First launch:
+The script runs `cargo install --path . --locked`, which places the
+`hoarder` binary in `~/.cargo/bin/` (already in your PATH if you
+installed Rust via rustup).
 
-1. Grant **Accessibility permission** when macOS prompts (System Settings
-   → Privacy & Security → Accessibility) — required for synthesized `Cmd+V`.
-2. Hit `Cmd+Shift+V` to open the popup.
-3. Copy some text, hit `Cmd+Shift+V` again, arrow down, `Enter` to paste.
+Or, in one shot without cloning:
 
-The tray icon appears in the menubar; right-click it for `Show Hoarder /
-Quit`. Settings live inside the popup (`Cmd+,`).
+```bash
+cargo install --git https://github.com/dhishumb/hoarder --locked
+```
+
+To uninstall:
+
+```bash
+cd hoarder
+./uninstall.sh
+```
+
+This stops any running instance, removes the binary, and offers to wipe
+`~/.hoarder/` (config, history, secret metadata, encryption key).
+
+## First-time setup
+
+```bash
+hoarder &
+```
+
+1. **Grant Accessibility permission** when macOS prompts (System Settings
+   → Privacy & Security → Accessibility) — required for the synthesized
+   `⌘V` keystroke. Until granted, items go to the clipboard but the
+   paste itself won't fire automatically.
+2. Press **`⌘⇧V`** to open the popup.
+3. Copy some text, hit `⌘⇧V` again, arrow-down to it, **`⏎`** to paste.
+
+Tray icon appears in the menubar; right-click it for *Show Hoarder /
+Settings… / Quit Hoarder*. Settings also lives inside the popup via
+**`⌘,`**.
+
+To start automatically on login: open Settings → Startup → "Launch at
+login".
 
 ## File locations
 
@@ -96,13 +129,15 @@ Actual secret **values** are in the macOS Keychain under service `Hoarder`
 
 - [User Guide](docs/USER_GUIDE.md) — every keybind, setting, and flow
 - [Developer Guide](docs/DEVELOPER.md) — architecture, modules, and gotchas
+- [Changelog](CHANGELOG.md) — release notes
 
 ## Status
 
-macOS only for now (Linux/Windows code paths exist but aren't tested).
-v0.1.0 — usable but not signed/notarized; expect a brief Dock-icon flash at
-launch until release polish lands.
+**v1.0.0** — first public release. macOS verified; Linux / Windows code
+paths exist but aren't tested. Unsigned binary, so expect a brief
+Dock-icon flash at launch until a signed `.app` bundle ships. See
+[CHANGELOG](CHANGELOG.md) for the full list of known limitations.
 
 ## License
 
-TBD — pick one before publishing.
+MIT — see Cargo.toml.

@@ -1,7 +1,13 @@
 [package]
 name = "hoarder"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+description = "Tray-resident clipboard manager for macOS in Rust + Dioxus"
+homepage = "https://github.com/dhishumb/hoarder"
+repository = "https://github.com/dhishumb/hoarder"
+license = "MIT"
+keywords = ["clipboard", "macos", "tray", "dioxus"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 auto-launch = "0.6.0"
