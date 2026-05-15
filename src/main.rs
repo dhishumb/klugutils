@@ -172,7 +172,7 @@ fn App() -> Element {
         let show = MenuItem::with_id(MenuId::new(SHOW_ID), "Show Hoarder", true, None);
         let settings_item =
             MenuItem::with_id(MenuId::new(SETTINGS_ID), "Settings…", true, None);
-        let quit = MenuItem::with_id(MenuId::new(QUIT_ID), "Quit", true, None);
+        let quit = MenuItem::with_id(MenuId::new(QUIT_ID), "Quit Hoarder", true, None);
         let _ = menu.append_items(&[
             &show,
             &settings_item,
@@ -196,18 +196,22 @@ fn App() -> Element {
 
     {
         let window = window.clone();
-        use_tray_menu_event_handler(move |event| match event.id.0.as_str() {
-            SHOW_ID => toggle_popup(&window),
-            SETTINGS_ID => {
-                if !window.is_visible() {
-                    toggle_popup(&window);
+        use_tray_menu_event_handler(move |event| {
+            let id = event.id.0.as_str();
+            eprintln!("hoarder: tray menu event id={id:?}");
+            match id {
+                SHOW_ID => toggle_popup(&window),
+                SETTINGS_ID => {
+                    if !window.is_visible() {
+                        toggle_popup(&window);
+                    }
                 }
+                QUIT_ID => {
+                    eprintln!("hoarder: quit (tray menu)");
+                    quit_now();
+                }
+                _ => {}
             }
-            QUIT_ID => {
-                eprintln!("hoarder: quit (tray menu)");
-                quit_now();
-            }
-            other => eprintln!("hoarder: unknown tray menu id {other:?}"),
         });
     }
 
