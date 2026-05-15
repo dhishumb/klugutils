@@ -169,14 +169,22 @@ repos = [
 
 Each configured path is treated as **either** a repo itself or a
 container whose subtree is walked up to 4 levels deep. A directory
-counts as a "real" repo only when its `.git/HEAD` exists (or
-`.git` is a gitlink file pointing to a directory with `HEAD` — the
-submodule / linked-worktree case; or the directory itself is a
-bare repo with `HEAD` + `objects/` at the top). Folders with a
-stray empty `.git/` from an aborted init don't show up. We stop
-descending into a directory once it's recognized as a repo, so
-`~/source` containing `~/source/rust/myutils/` works. Hidden dirs
-and `node_modules`/`target`/`build` are skipped to keep scans cheap.
+counts as a "real" repo only when **both**:
+
+1. it has a resolvable git directory — `<dir>/.git/` with `HEAD`,
+   or `<dir>/.git` is a gitlink file pointing at one (submodule /
+   linked-worktree case), or `<dir>` itself is a bare repo
+   (`HEAD` + `objects/` at the top), **and**
+2. it has at least one commit — `packed-refs` exists, or any file
+   under `refs/` (recursive, depth 4).
+
+That second clause drops the `uv init` / `git init` scaffolded-but-
+never-committed case — those have a HEAD but no refs and were
+cluttering the dropdown when broad roots like `~/source` were
+configured. We stop descending into a directory once it's
+recognized as a repo, so `~/source` containing
+`~/source/rust/myutils/` works. Hidden dirs and
+`node_modules`/`target`/`build` are skipped to keep scans cheap.
 
 When the list is empty (or no `.git` directory is found under any
 of the configured paths), the tab renders an explicit error

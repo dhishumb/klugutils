@@ -3,43 +3,79 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Decide whether `dir` is a real, usable git repo. Returns true when:
-///   * `<dir>/.git` is a directory with a `HEAD` file (normal repos),
-///     OR
-///   * `<dir>/.git` is a file containing `gitdir: <path>` whose target
-///     resolves to a directory with `HEAD` (submodules + linked
-///     worktrees), OR
-///   * `<dir>` is itself a bare repo (no `.git`, but `HEAD` + `objects`
-///     directly under it).
-///
-/// The plain "`<dir>/.git` exists" check we used previously was loose
-/// — a stale or aborted `git init` could leave a directory that
-/// fails every `git` invocation, but still passed the test and
-/// cluttered the dropdown. `HEAD` is the canonical "this is a real
-/// repo" marker (no subprocess required).
+/// Decide whether `dir` is a real, *usable* git repo. Returns true
+/// when:
+///   * we can resolve a `gitdir` for `dir` — either `<dir>/.git` is a
+///     directory with `HEAD`, or `<dir>/.git` is a gitlink file
+///     pointing at one (submodule / linked-worktree case), or `<dir>`
+///     itself is a bare repo (HEAD + objects/ at the top), AND
+///   * the repo has at least one commit (anything under `refs/`, or
+///     a `packed-refs` file). This drops the `git init`/`uv init`
+///     "scaffolded but never used" case — those have a HEAD but no
+///     refs, and they were cluttering the repo dropdown.
 fn is_real_repo(dir: &Path) -> bool {
-    let g = dir.join(".git");
+    match resolve_gitdir(dir) {
+        Some(gitdir) => has_any_commits(&gitdir),
+        None => false,
+    }
+}
+
+/// If `workdir` looks like a git working tree (or bare repo itself),
+/// return its actual `.git` directory. Handles three shapes:
+/// regular repos (`<workdir>/.git/`), gitlinked workdirs
+/// (`<workdir>/.git` is a text file `gitdir: <path>`), and bare
+/// repos (`workdir` itself contains HEAD + objects/). Returns None
+/// for everything else.
+fn resolve_gitdir(workdir: &Path) -> Option<PathBuf> {
+    let g = workdir.join(".git");
     if g.is_dir() {
-        return g.join("HEAD").is_file();
+        return g.join("HEAD").is_file().then_some(g);
     }
     if g.is_file() {
-        // Submodule / worktree: .git is a gitlink file like
-        //   `gitdir: ../.git/modules/foo`
-        if let Ok(s) = fs::read_to_string(&g) {
-            if let Some(rest) = s.trim().strip_prefix("gitdir:") {
-                let target = rest.trim();
-                let resolved = if Path::new(target).is_absolute() {
-                    PathBuf::from(target)
-                } else {
-                    dir.join(target)
-                };
-                return resolved.join("HEAD").is_file();
-            }
-        }
-        return false;
+        let s = fs::read_to_string(&g).ok()?;
+        let rest = s.trim().strip_prefix("gitdir:")?.trim();
+        let resolved = if Path::new(rest).is_absolute() {
+            PathBuf::from(rest)
+        } else {
+            workdir.join(rest)
+        };
+        return resolved.join("HEAD").is_file().then_some(resolved);
     }
-    // Bare repo: HEAD + objects/ sit directly under the directory.
-    dir.join("HEAD").is_file() && dir.join("objects").is_dir()
+    // Bare repo: HEAD + objects/ live directly under workdir.
+    if workdir.join("HEAD").is_file() && workdir.join("objects").is_dir() {
+        return Some(workdir.to_path_buf());
+    }
+    None
+}
+
+/// True when the repo at `gitdir` has at least one commit reachable
+/// from any ref. We don't need to *resolve* HEAD — we just want a
+/// cheap signal that something has been committed. A fresh
+/// `git init` leaves `refs/heads/` empty and no `packed-refs`, so
+/// it returns false.
+fn has_any_commits(gitdir: &Path) -> bool {
+    if gitdir.join("packed-refs").is_file() {
+        return true;
+    }
+    // Walk `refs/` looking for any file. Branches under
+    // `refs/heads/<slashed/path>` show up as nested directories, so
+    // a recursive walk is needed; we bound depth to keep cost low
+    // even on weird ref layouts.
+    has_any_file(&gitdir.join("refs"), 4)
+}
+
+fn has_any_file(dir: &Path, depth: usize) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_file() {
+            return true;
+        }
+        if ft.is_dir() && depth > 0 && has_any_file(&entry.path(), depth - 1) {
+            return true;
+        }
+    }
+    false
 }
 
 /// One git repository discovered under a configured root directory.
@@ -161,31 +197,65 @@ mod tests {
         }
     }
 
-    fn make_normal_repo(at: &Path) {
+    /// Make a normal working-tree repo. `committed=true` writes a
+    /// fake `refs/heads/main` so the "has commits" check passes;
+    /// `false` mirrors the `uv init` / `git init` empty-scaffold case.
+    fn make_normal_repo(at: &Path, committed: bool) {
         let g = at.join(".git");
         fs::create_dir_all(&g).unwrap();
         fs::write(g.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(g.join("refs").join("heads")).unwrap();
+        if committed {
+            fs::write(g.join("refs").join("heads").join("main"), "abc1234\n").unwrap();
+        }
     }
 
     fn make_bare_repo(at: &Path) {
         fs::create_dir_all(at).unwrap();
         fs::write(at.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::create_dir_all(at.join("objects")).unwrap();
+        fs::create_dir_all(at.join("refs").join("heads")).unwrap();
+        fs::write(at.join("refs").join("heads").join("main"), "abc1234\n").unwrap();
     }
 
     fn make_gitlink(at: &Path, target: &Path) {
         fs::create_dir_all(at).unwrap();
         let mut f = fs::File::create(at.join(".git")).unwrap();
         write!(f, "gitdir: {}\n", target.display()).unwrap();
-        // The target is itself a `.git` dir with HEAD.
+        // The target is itself a `.git` dir with HEAD + a committed ref.
         fs::create_dir_all(target).unwrap();
         fs::write(target.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(target.join("refs").join("heads")).unwrap();
+        fs::write(target.join("refs").join("heads").join("main"), "abc1234\n").unwrap();
     }
 
     #[test]
     fn detects_normal_repo() {
         let t = Tmp::new("normal");
-        make_normal_repo(t.path());
+        make_normal_repo(t.path(), true);
+        assert!(is_real_repo(t.path()));
+    }
+
+    /// Regression for the `uv init` / `git init` scaffolded-but-never-
+    /// committed case the user hit: HEAD exists but there are no
+    /// refs and no packed-refs, so we should *not* count it as a
+    /// usable repo.
+    #[test]
+    fn rejects_init_only_repo() {
+        let t = Tmp::new("init-only");
+        make_normal_repo(t.path(), false);
+        assert!(!is_real_repo(t.path()));
+    }
+
+    /// Packed-refs repos count even when `refs/heads/` is empty
+    /// (post-`git gc` shape).
+    #[test]
+    fn accepts_packed_refs_repo() {
+        let t = Tmp::new("packed");
+        let g = t.path().join(".git");
+        fs::create_dir_all(g.join("refs").join("heads")).unwrap();
+        fs::write(g.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(g.join("packed-refs"), "# pack-refs with: peeled fully-peeled\nabc1234 refs/heads/main\n").unwrap();
         assert!(is_real_repo(t.path()));
     }
 
@@ -250,7 +320,7 @@ mod tests {
         let t = Tmp::new("walk");
         let root = t.path();
         // One real repo, one plain folder, one with an empty .git dir.
-        make_normal_repo(&root.join("real"));
+        make_normal_repo(&root.join("real"), true);
         fs::create_dir_all(root.join("plain")).unwrap();
         fs::create_dir_all(root.join("stale").join(".git")).unwrap();
         let found = discover_repos(&[root.display().to_string()]);
