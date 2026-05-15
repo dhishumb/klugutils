@@ -40,6 +40,31 @@ enum Pane {
     Response,
 }
 
+/// Which slice of the current URL to drop on the clipboard. Set by
+/// the `Y` / `yh` / `yp` / `yq` / `yy` chords.
+#[derive(Clone, Copy)]
+enum UrlPart {
+    /// The whole URL as the user typed it (with env-var refs unresolved).
+    Full,
+    /// Host + port (e.g. `api.example.com:8080`).
+    Host,
+    /// Path including the leading `/` (empty if absent).
+    Path,
+    /// Query string without the leading `?`.
+    Query,
+}
+
+impl UrlPart {
+    fn label(self) -> &'static str {
+        match self {
+            UrlPart::Full => "url",
+            UrlPart::Host => "host",
+            UrlPart::Path => "path",
+            UrlPart::Query => "query",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UrlField {
     Method,
@@ -693,6 +718,10 @@ pub struct HttpTab {
 
     prompt: Option<Prompt>,
     dd_pending: bool,
+    /// `y`-prefix chord state for URL copy. `Y` is a one-key shortcut
+    /// for "copy full URL"; `y` then `h`/`p`/`q`/`y` copies the host /
+    /// path / query / full URL respectively. Cleared on any other key.
+    yank_pending: bool,
     status: Option<(String, StatusKind)>,
 
     /// Open request slots, analogous to the editor's `Vec<Buffer>`.
@@ -828,6 +857,7 @@ impl HttpTab {
             oauth_rx: None,
             prompt: None,
             dd_pending: false,
+            yank_pending: false,
             status: None,
             slots: vec![RequestSlot::default()],
             active_slot: 0,
@@ -1261,6 +1291,46 @@ impl HttpTab {
         self.prompt = Some(Prompt::NewEnv(String::new()));
     }
 
+    /// Push a slice of the current URL onto the system clipboard.
+    /// Surfaces both success ("yanked host · api.example.com") and
+    /// failure ("yank host: clipboard error: …") via the normal
+    /// status-line channel. Empty slices (e.g. `Y q` on a query-less
+    /// URL) report so the user knows nothing was written.
+    fn copy_url_part(&mut self, part: UrlPart) {
+        if self.url.is_empty() {
+            self.set_status(
+                format!("yank {}: URL is empty", part.label()),
+                StatusKind::Error,
+            );
+            return;
+        }
+        let parts = split_url_parts(&self.url);
+        let text = match part {
+            UrlPart::Full => self.url.clone(),
+            UrlPart::Host => parts.host,
+            UrlPart::Path => parts.path,
+            UrlPart::Query => parts.query,
+        };
+        if text.is_empty() {
+            self.set_status(
+                format!("yank {}: nothing to copy (URL has no {})", part.label(), part.label()),
+                StatusKind::Info,
+            );
+            return;
+        }
+        let result = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(&text));
+        match result {
+            Ok(()) => self.set_status(
+                format!("yanked {} · {}", part.label(), shorten_for_status(&text)),
+                StatusKind::Info,
+            ),
+            Err(e) => self.set_status(
+                format!("yank {}: clipboard error: {e}", part.label()),
+                StatusKind::Error,
+            ),
+        }
+    }
+
     fn import_curl_from_clipboard(&mut self) {
         let clip = match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
             Ok(s) => s,
@@ -1653,6 +1723,30 @@ impl HttpTab {
             }
         }
 
+        // `y`-prefix chord: copy a part of the current URL.
+        if self.yank_pending {
+            self.yank_pending = false;
+            match key.code {
+                KeyCode::Char('y') => {
+                    self.copy_url_part(UrlPart::Full);
+                    return;
+                }
+                KeyCode::Char('h') => {
+                    self.copy_url_part(UrlPart::Host);
+                    return;
+                }
+                KeyCode::Char('p') => {
+                    self.copy_url_part(UrlPart::Path);
+                    return;
+                }
+                KeyCode::Char('q') => {
+                    self.copy_url_part(UrlPart::Query);
+                    return;
+                }
+                _ => {} // fall through; non-yank key cancels the chord
+            }
+        }
+
         match key.code {
             KeyCode::Char(']') => self.cycle_focus(true),
             KeyCode::Char('[') => self.cycle_focus(false),
@@ -1670,6 +1764,12 @@ impl HttpTab {
             KeyCode::Char('E') => self.cycle_active_env(),
             KeyCode::Char('I') => self.import_curl_from_clipboard(),
             KeyCode::Char('\'') => self.open_history(),
+            // Copy current URL (or pieces of it). `Y` is a one-key
+            // shortcut for the full URL; `y` waits for h/p/q/y to pick
+            // a piece. Works from any focus so the user can yank from
+            // wherever they are.
+            KeyCode::Char('Y') => self.copy_url_part(UrlPart::Full),
+            KeyCode::Char('y') => self.yank_pending = true,
             _ => match self.focused {
                 Pane::Sidebar => self.handle_sidebar_key(key.code),
                 Pane::Url => self.handle_url_normal_key(key.code),
@@ -3738,6 +3838,7 @@ impl Tab for HttpTab {
             ("A", "+coll"),
             ("v", "+env"),
             ("E", "env"),
+            ("Y/y…", "yank url/parts"),
         ];
         match self.focused {
             Pane::Sidebar => {
@@ -3892,6 +3993,8 @@ impl Tab for HttpTab {
                     ("v", "New env"),
                     ("E", "Cycle active env"),
                     ("I", "Import curl from clipboard"),
+                    ("Y", "Yank full URL to clipboard"),
+                    ("yh / yp / yq / yy", "Yank host / path / query / full URL"),
                     ("'", "Open request history overlay"),
                     ("Esc", "Stop editing / cancel prompt"),
                 ],
@@ -5976,6 +6079,53 @@ struct ParsedCurl {
     follow_redirects: bool,
 }
 
+/// Components of a URL the way the yank chord wants them. Host
+/// includes port if present. Path includes the leading `/` (empty if
+/// the URL stops at the host). Query is the bit after `?`, no leading
+/// `?` and no fragment.
+struct UrlParts {
+    host: String,
+    path: String,
+    query: String,
+}
+
+/// Split a URL into host / path / query without pulling in the `url`
+/// crate. We accept whatever the user typed — scheme optional,
+/// trailing whitespace tolerated, `?` and `#` handled in either
+/// order — and skip env-var resolution (yanking the raw form is
+/// more useful for copy-paste into other tools).
+fn split_url_parts(url: &str) -> UrlParts {
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .find("://")
+        .map(|i| &trimmed[i + 3..])
+        .unwrap_or(trimmed);
+    // Trim fragment first — `#` is client-side only and almost never
+    // worth copying.
+    let no_frag = after_scheme.split_once('#').map(|(a, _)| a).unwrap_or(after_scheme);
+    let (host_path, query) = no_frag
+        .split_once('?')
+        .map(|(a, b)| (a, b.to_string()))
+        .unwrap_or((no_frag, String::new()));
+    let (host, path) = match host_path.find('/') {
+        Some(i) => (host_path[..i].to_string(), host_path[i..].to_string()),
+        None => (host_path.to_string(), String::new()),
+    };
+    UrlParts { host, path, query }
+}
+
+/// Squish long text down to fit on the status line. Adds a tail
+/// ellipsis when it does. Used by `copy_url_part` so a 2KB URL
+/// doesn't blow out the bottom of the screen.
+fn shorten_for_status(s: &str) -> String {
+    const MAX: usize = 80;
+    if s.chars().count() <= MAX {
+        return s.to_string();
+    }
+    let truncated: String = s.chars().take(MAX - 1).collect();
+    format!("{truncated}…")
+}
+
 fn parse_curl(input: &str) -> Option<ParsedCurl> {
     let collapsed = input.replace("\\\n", " ").replace("\\\r\n", " ");
     let trimmed = collapsed.trim().trim_start_matches("$ ");
@@ -6940,6 +7090,50 @@ fn apply_mutations_pre(
 fn apply_mutations_post(env_updates: &mut Vec<(String, String)>, m: ScriptMutations) {
     for (k, v) in m.set_vars {
         env_updates.push((k, v));
+    }
+}
+
+#[cfg(test)]
+mod url_split_tests {
+    use super::split_url_parts;
+
+    #[test]
+    fn full_url_with_query_and_fragment() {
+        let p = split_url_parts("https://api.example.com:8080/v1/users?id=42&q=x#section");
+        assert_eq!(p.host, "api.example.com:8080");
+        assert_eq!(p.path, "/v1/users");
+        assert_eq!(p.query, "id=42&q=x");
+    }
+
+    #[test]
+    fn no_scheme() {
+        let p = split_url_parts("api.example.com/v1");
+        assert_eq!(p.host, "api.example.com");
+        assert_eq!(p.path, "/v1");
+        assert_eq!(p.query, "");
+    }
+
+    #[test]
+    fn host_only() {
+        let p = split_url_parts("https://api.example.com");
+        assert_eq!(p.host, "api.example.com");
+        assert_eq!(p.path, "");
+        assert_eq!(p.query, "");
+    }
+
+    #[test]
+    fn query_without_path() {
+        let p = split_url_parts("https://api.example.com?token=abc");
+        assert_eq!(p.host, "api.example.com");
+        assert_eq!(p.path, "");
+        assert_eq!(p.query, "token=abc");
+    }
+
+    #[test]
+    fn handles_trailing_whitespace() {
+        let p = split_url_parts("  https://api.example.com/v1  ");
+        assert_eq!(p.host, "api.example.com");
+        assert_eq!(p.path, "/v1");
     }
 }
 

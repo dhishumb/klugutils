@@ -228,6 +228,23 @@ mod tests {
         assert!(!is_real_repo(t.path()));
     }
 
+    /// One-off, machine-specific diagnostic. Run with
+    ///   `cargo test -p kludge-tab-git --lib live_user_source -- \
+    ///        --ignored --nocapture`
+    /// to print whatever `discover_repos(&["~/source"])` actually
+    /// returns on this machine. Useful when reproducing user reports
+    /// of unexpected folders in the repo dropdown.
+    #[test]
+    #[ignore]
+    fn live_user_source() {
+        let repos = discover_repos(&["~/source".to_string()]);
+        println!("\n--- discover_repos(~/source) returned {} entries ---", repos.len());
+        for r in &repos {
+            println!("  {} -> {}", r.name, r.path.display());
+        }
+        println!("--- end ---\n");
+    }
+
     #[test]
     fn discover_skips_non_repo_children() {
         let t = Tmp::new("walk");
