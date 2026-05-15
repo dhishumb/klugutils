@@ -293,6 +293,19 @@ fn App() -> Element {
         ));
     });
 
+    // Live-resize: react to width/height changes in config so Settings can adjust
+    // the popup size without restart. Also re-anchors to top-right after resize.
+    {
+        let window = window.clone();
+        use_effect(move || {
+            let cfg = cfg_sig.read();
+            let (w, h) = (cfg.popup_width as f64, cfg.popup_height as f64);
+            drop(cfg);
+            window.window.set_inner_size(LogicalSize::new(w, h));
+            position_top_right(&window);
+        });
+    }
+
     let cfg_read = cfg_sig.read();
     let (bg, fg) = match cfg_read.theme {
         config::Theme::Auto => (

@@ -67,7 +67,7 @@ pub fn SettingsPanel(on_close: EventHandler<()>) -> Element {
                 NumberField {
                     label: "Width (px)",
                     value: cfg.read().popup_width as i64,
-                    hint: "Restart required for width change.",
+                    hint: "Popup width. Live — applies immediately.",
                     oninput: move |n: i64| {
                         let n = n.clamp(240, 2000) as u32;
                         cfg.write().popup_width = n;
@@ -77,7 +77,7 @@ pub fn SettingsPanel(on_close: EventHandler<()>) -> Element {
                 NumberField {
                     label: "Height (px)",
                     value: cfg.read().popup_height as i64,
-                    hint: "Restart required for height change.",
+                    hint: "Popup height. Live — applies immediately.",
                     oninput: move |n: i64| {
                         let n = n.clamp(200, 2000) as u32;
                         cfg.write().popup_height = n;
