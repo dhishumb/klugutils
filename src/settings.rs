@@ -231,25 +231,41 @@ fn NumberField(
     hint: String,
     oninput: EventHandler<i64>,
 ) -> Element {
+    // Buffer the input locally so the user can type freely without each
+    // keystroke triggering clamp-and-snap behavior. Commit on blur or Enter.
+    let mut text = use_signal(|| value.to_string());
+
+    let mut commit = move || {
+        let s = text.peek().clone();
+        match s.trim().parse::<i64>() {
+            Ok(n) => oninput.call(n),
+            Err(_) => text.set(value.to_string()), // revert on invalid
+        }
+    };
+
     rsx! {
         div { style: "padding:5px 0;",
             div { style:"display:flex; gap:8px; align-items:center;",
                 label { style:"flex:0 0 110px; font-size:12px; opacity:0.85;", "{label}" }
                 input {
                     r#type: "number",
-                    value: "{value}",
+                    value: "{text.read()}",
                     style: "flex:1; padding:3px 6px; \
                             background:var(--hoarder-input-bg); \
                             border:1px solid var(--hoarder-input-border); border-radius:4px; \
                             color:inherit; font-size:12px; font-family:inherit; outline:none;",
-                    oninput: move |e| {
-                        if let Ok(n) = e.value().parse::<i64>() {
-                            oninput.call(n);
+                    oninput: move |e| text.set(e.value()),
+                    onblur: move |_| commit(),
+                    onkeydown: move |e: KeyboardEvent| {
+                        if e.key() == Key::Enter {
+                            e.prevent_default();
+                            commit();
                         }
                     },
                 }
             }
-            div { style:"font-size:10px; opacity:0.45; margin:1px 0 0 118px;", "{hint}" }
+            div { style:"font-size:10px; opacity:0.45; margin:1px 0 0 118px;",
+                  "{hint} (commit with Enter or click away)" }
         }
     }
 }
