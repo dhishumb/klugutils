@@ -20,7 +20,7 @@ mod trace;
 pub use config::{DebugConfig, LaunchConfig, LaunchVars, lang_for_ext, load_config};
 pub use manager::{
     BreakpointSpec, DapEvent, DapManager, DapSession, EvalResult, ExceptionFilter,
-    ResolvedBreakpoint, Scope, StackFrame, Variable,
+    ResolvedBreakpoint, Scope, StackFrame, Thread, Variable,
 };
 pub use protocol::StoppedReason;
 pub use trace::DapTrace;

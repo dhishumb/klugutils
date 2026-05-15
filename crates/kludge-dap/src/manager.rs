@@ -130,6 +130,20 @@ pub struct ResolvedBreakpoint {
     pub message: Option<String>,
 }
 
+/// One thread the adapter is currently tracking. `id` is the
+/// adapter-internal handle we pass to per-thread requests
+/// (`stackTrace`, `next`, `pause`, …). `name` is human-readable
+/// ("main", "tokio-worker-3", "0x1234"). When the program is
+/// stopped, adapters often pause every thread (DAP's
+/// `allThreadsStopped: true` Stopped flag) — kludge surfaces the
+/// full list either way so the user can switch focus to whichever
+/// is interesting.
+#[derive(Debug, Clone)]
+pub struct Thread {
+    pub id: i64,
+    pub name: String,
+}
+
 #[derive(Debug)]
 enum DapCommand {
     Launch {
@@ -178,6 +192,12 @@ enum DapCommand {
         frame_id: i64,
         context: String,
         result_tx: oneshot::Sender<Result<EvalResult, String>>,
+    },
+    /// DAP `threads` — list every thread the adapter is currently
+    /// tracking. Used after each `Stopped` event to populate the
+    /// thread switcher in the Stack pane.
+    Threads {
+        result_tx: oneshot::Sender<Result<Vec<Thread>, String>>,
     },
     /// Send DAP `setExceptionBreakpoints` with the given filter
     /// IDs. Empty list = no exception breakpoints. Adapters that
@@ -372,6 +392,21 @@ impl DapSession {
             context,
             result_tx,
         });
+        self.rt.spawn(async move {
+            let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
+            let _ = sync_tx.send(result);
+        });
+        sync_rx
+    }
+
+    /// List every thread the adapter is currently tracking. Called
+    /// after each `Stopped` event so the Stack pane can render a
+    /// thread switcher (and so step ops route to the right thread
+    /// once the user picks one).
+    pub fn threads(&self) -> std_mpsc::Receiver<Result<Vec<Thread>, String>> {
+        let (sync_tx, sync_rx) = std_mpsc::channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(DapCommand::Threads { result_tx });
         self.rt.spawn(async move {
             let result = result_rx.await.unwrap_or_else(|_| Err("dap: dropped".into()));
             let _ = sync_tx.send(result);
@@ -1728,6 +1763,45 @@ async fn handle_command(
                 }
             });
         }
+        DapCommand::Threads { result_tx } => {
+            let rx = match register_and_send(
+                state,
+                writer,
+                "threads",
+                serde_json::json!({}),
+                trace,
+            )
+            .await
+            {
+                Ok(rx) => rx,
+                Err(e) => {
+                    let _ = result_tx.send(Err(e));
+                    return true;
+                }
+            };
+            tokio::spawn(async move {
+                let response = rx
+                    .await
+                    .map_err(|_| "dap: threads response dropped".to_string());
+                match response {
+                    Ok(Message::Response { body, success, message, .. }) => {
+                        if success {
+                            let _ = result_tx.send(Ok(parse_threads(&body)));
+                        } else {
+                            let _ = result_tx.send(Err(message.unwrap_or_else(
+                                || "threads failed".into(),
+                            )));
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = result_tx.send(Err("threads: unexpected message".into()));
+                    }
+                    Err(e) => {
+                        let _ = result_tx.send(Err(e));
+                    }
+                }
+            });
+        }
         DapCommand::SetExceptionBreakpoints { filters } => {
             let args = serde_json::json!({
                 "filters": filters,
@@ -1741,6 +1815,25 @@ async fn handle_command(
         }
     }
     true
+}
+
+fn parse_threads(body: &Value) -> Vec<Thread> {
+    body.get("threads")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let id = t.get("id").and_then(|v| v.as_i64())?;
+                    let name = t
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("(unnamed)")
+                        .to_string();
+                    Some(Thread { id, name })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_exception_filters(body: &Value) -> Vec<ExceptionFilter> {

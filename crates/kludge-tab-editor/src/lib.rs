@@ -107,6 +107,19 @@ pub struct EditorTab {
     /// program is stopped.
     dap_variables: Vec<Variable>,
     dap_scope_name: Option<String>,
+    /// Currently-tracked threads from the most recent `threads`
+    /// response. Refreshed after every Stopped event. Empty until
+    /// the first Stopped lands (or for adapters that don't
+    /// support threads, like lldb-dap before a process starts).
+    dap_threads: Vec<kludge_dap::Thread>,
+    /// Index of the "active" thread for step ops. Defaults to
+    /// whichever thread fired the most recent Stopped event;
+    /// `t` / `T` in the Stack pane cycle it and refresh the
+    /// stack view.
+    dap_thread_cursor: usize,
+    /// Pending response for an in-flight `threads` request. Same
+    /// poll-on-tick pattern as `dap_stack_rx`.
+    dap_threads_rx: Option<std_mpsc::Receiver<Result<Vec<kludge_dap::Thread>, String>>>,
     /// Full stack-frame list from the last `stackTrace` response.
     /// Rendered in the Stack pane; selecting a frame re-fetches
     /// scopes + variables against that frame's id.
@@ -419,6 +432,9 @@ impl EditorTab {
             dap_watches_rx: Vec::new(),
             dap_watch_cursor: 0,
             dap_watch_prompt: None,
+            dap_threads: Vec::new(),
+            dap_thread_cursor: 0,
+            dap_threads_rx: None,
             dap_exception_filters: Vec::new(),
             dap_active_exception_filters: BTreeSet::new(),
             dap_exception_picker: None,
@@ -3933,6 +3949,21 @@ impl EditorTab {
             // can step up the call chain without losing the focused
             // view.
             _ if self.dap_pane_focus == DapPaneFocus::Stack => {
+                // `t`/`T` cycle the active thread (forward/back).
+                // Refire stack-trace + variables for the new
+                // thread. Available regardless of frame state.
+                if matches!(key.code, KeyCode::Char('t')) && !self.dap_threads.is_empty() {
+                    let n = self.dap_threads.len();
+                    self.dap_thread_cursor = (self.dap_thread_cursor + 1) % n;
+                    self.refire_thread_view();
+                    return true;
+                }
+                if matches!(key.code, KeyCode::Char('T')) && !self.dap_threads.is_empty() {
+                    let n = self.dap_threads.len();
+                    self.dap_thread_cursor = (self.dap_thread_cursor + n - 1) % n;
+                    self.refire_thread_view();
+                    return true;
+                }
                 let n = self.dap_stack.len();
                 if n == 0 {
                     return true;
@@ -4389,9 +4420,30 @@ impl EditorTab {
     }
 
     fn render_dap_stack(&self, frame: &mut Frame, area: Rect, focused: bool) {
-        let title_text = format!(" Stack ({}) ", self.dap_stack.len());
+        // Title surfaces the active thread + count when there's
+        // more than one. Keeps single-thread programs visually
+        // unchanged.
+        let thread_label = if self.dap_threads.len() > 1 {
+            let active = self
+                .dap_threads
+                .get(self.dap_thread_cursor)
+                .map(|t| t.name.as_str())
+                .unwrap_or("?");
+            format!(
+                " [{} / {} threads]",
+                active,
+                self.dap_threads.len()
+            )
+        } else {
+            String::new()
+        };
+        let title_text = format!(" Stack ({}){} ", self.dap_stack.len(), thread_label);
         let title = if focused {
-            format!("{title_text} · ⏎ select · Tab · Esc")
+            if self.dap_threads.len() > 1 {
+                format!("{title_text} · ⏎ select · t/T thread · Tab · Esc")
+            } else {
+                format!("{title_text} · ⏎ select · Tab · Esc")
+            }
         } else {
             title_text
         };
@@ -4653,7 +4705,49 @@ impl EditorTab {
         }
     }
 
+    /// Refresh the stack + scopes + variables view for the
+    /// currently-selected thread (`dap_threads[dap_thread_cursor]`).
+    /// Called when the user presses `t`/`T` in the Stack pane.
+    /// Watches re-evaluate against the new top frame once the
+    /// stack lands (existing drain path).
+    fn refire_thread_view(&mut self) {
+        let Some(thread) = self.dap_threads.get(self.dap_thread_cursor) else {
+            return;
+        };
+        let tid = thread.id;
+        // Wipe per-thread state so the panes don't show stale
+        // frames / variables while the new responses are in flight.
+        self.dap_stack.clear();
+        self.dap_stack_cursor = 0;
+        self.dap_scopes.clear();
+        self.dap_scope_cursor = 0;
+        self.dap_variables.clear();
+        // Reflect the new active thread in dap_state so step ops
+        // / status messages line up.
+        if let DapState::Stopped { thread_id, .. } = &mut self.dap_state {
+            *thread_id = tid;
+        }
+        if let Some(s) = &self.dap_session {
+            self.dap_stack_rx = Some(s.stack_trace(tid));
+        }
+        self.set_status(
+            format!(
+                "thread → {} (id {tid})",
+                self.dap_threads[self.dap_thread_cursor].name
+            ),
+            StatusKind::Info,
+        );
+    }
+
+    /// Thread id to target for step ops. Prefers the user's
+    /// active-thread selection from the Threads switcher (cursor
+    /// in `dap_threads`); falls back to whichever thread fired
+    /// the most recent Stopped event when the threads list is
+    /// empty or not yet refreshed.
     fn current_thread_id(&self) -> Option<i64> {
+        if let Some(t) = self.dap_threads.get(self.dap_thread_cursor) {
+            return Some(t.id);
+        }
         match &self.dap_state {
             DapState::Stopped { thread_id, .. } => Some(*thread_id),
             _ => None,
@@ -4746,6 +4840,27 @@ impl EditorTab {
     /// Called every render tick. Drains DAP events the actor pushed
     /// onto our channel and updates state accordingly.
     fn drain_dap_events(&mut self) {
+        if let Some(rx) = self.dap_threads_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(threads)) => {
+                    // Pre-select whichever thread fired the
+                    // current Stopped event (its id is in
+                    // `dap_state.thread_id`). Falls back to
+                    // index 0 if no match.
+                    let target = if let DapState::Stopped { thread_id, .. } = &self.dap_state {
+                        threads.iter().position(|t| t.id == *thread_id)
+                    } else {
+                        None
+                    };
+                    self.dap_thread_cursor = target.unwrap_or(0);
+                    self.dap_threads = threads;
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.dap_threads_rx = Some(rx);
+                }
+            }
+        }
         if let Some(rx) = self.dap_stack_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(frames)) => {
@@ -4939,6 +5054,9 @@ impl EditorTab {
                 self.dap_stack_cursor = 0;
                 self.dap_scopes.clear();
                 self.dap_scope_cursor = 0;
+                self.dap_threads.clear();
+                self.dap_thread_cursor = 0;
+                self.dap_threads_rx = None;
                 // Force the debug panel open on every stop so the
                 // variables are visible without the user having to
                 // remember <space>Dp.
@@ -4949,6 +5067,11 @@ impl EditorTab {
                 // gives us where to seek the buffer.
                 if let Some(s) = &self.dap_session {
                     self.dap_stack_rx = Some(s.stack_trace(thread_id));
+                    // Also refresh the thread list so the switcher
+                    // in the Stack pane stays current. The drain
+                    // below pre-selects whichever thread fired
+                    // this Stopped event.
+                    self.dap_threads_rx = Some(s.threads());
                 }
                 if let (Some(file), Some(line)) = (file, line) {
                     self.seek_to_stopped(&file, line);
@@ -4966,6 +5089,9 @@ impl EditorTab {
                 self.dap_stack_cursor = 0;
                 self.dap_scopes.clear();
                 self.dap_scope_cursor = 0;
+                self.dap_threads.clear();
+                self.dap_thread_cursor = 0;
+                self.dap_threads_rx = None;
                 // Clear stale watch values — they'd be misleading
                 // while the program runs. Don't drop the expressions
                 // themselves; just reset their result fields so the
@@ -4993,6 +5119,9 @@ impl EditorTab {
                 self.dap_stack_cursor = 0;
                 self.dap_scopes.clear();
                 self.dap_scope_cursor = 0;
+                self.dap_threads.clear();
+                self.dap_thread_cursor = 0;
+                self.dap_threads_rx = None;
                 self.dap_state = DapState::Idle;
                 for buf in self.buffers.iter_mut() {
                     buf.set_dap_exec_line(None);
@@ -5018,6 +5147,9 @@ impl EditorTab {
                 self.dap_stack_cursor = 0;
                 self.dap_scopes.clear();
                 self.dap_scope_cursor = 0;
+                self.dap_threads.clear();
+                self.dap_thread_cursor = 0;
+                self.dap_threads_rx = None;
                 self.dap_state = DapState::Idle;
                 for buf in self.buffers.iter_mut() {
                     buf.set_dap_exec_line(None);
