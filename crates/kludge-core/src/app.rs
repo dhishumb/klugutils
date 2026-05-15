@@ -152,6 +152,10 @@ impl App {
         let dap = Arc::new(DapManager::new(rt.clone(), debug_config));
 
         let mut tabs: Vec<Box<dyn Tab>> = Vec::new();
+        // Notes tab also needs the picker for image attachments. Clone
+        // is cheap — Picker is just a capability snapshot, not a live
+        // protocol stream.
+        let notes_picker = picker.clone();
         tabs.push(Box::new(ExplorerTab::new(picker, lsp.clone())));
         #[cfg(feature = "tab-http")]
         tabs.push(Box::new(HttpTab::new(kv.clone(), rt.clone())));
@@ -170,6 +174,7 @@ impl App {
             vec.clone(),
             embed_client.clone(),
             rt.clone(),
+            notes_picker,
         )));
         #[cfg(feature = "tab-toonsmith")]
         if config.toonsmith.enabled {

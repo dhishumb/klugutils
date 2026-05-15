@@ -44,9 +44,35 @@ Modal contexts (filter, editing, delete confirm) capture every key
 via `Tab::captures_input`, so global shortcuts are inert inside
 them.
 
+## Image attachments
+
+`i` (browse or detail) prompts for an image file path; on Enter
+the file is read (≤ 8MB), decoded via `image` to confirm format
+and dimensions, sha256-hashed, and the raw bytes get stored under
+the sibling KV table `notes/images` keyed by the truncated digest.
+A `NoteAttachment` entry (id · kind · alt · width · height ·
+bytes_len) is appended to the note's payload; the row is re-
+upserted to the vector store with a fresh embedding.
+
+The detail pane renders thumbnails in a horizontal-ish strip at
+the bottom: each attachment gets up to 8 rows for the image
+(rendered via `ratatui-image`'s `StatefulImage`) plus a one-line
+caption (alt · WxH · KB · mime). Decoded `StatefulProtocol`s are
+cached on the tab in `image_cache: HashMap<id, StatefulProtocol>`
+so we don't re-decode every frame. The `Picker` is shared with
+the Explorer tab via a clone at `App::new` time.
+
+`da` (detail-pane chord) opens a digit prompt; pressing `0`-`9`
+removes the Nth attachment from the focused note and drops its
+cached protocol. The bytes stay in `notes/images` for now —
+future GC sweep can clean orphans.
+
 ## Out of scope (v2)
 
-- Image attachments (storing inline-binary attachments in Lance
-  needs typed columns).
+- Inline-in-text rendering (today's images sit below the body, not
+  interleaved with markdown). Needs a custom paragraph layout that
+  yields heights per inline image — feasible but L-sized.
+- Clipboard paste (attach-from-clipboard). The clipboard adapter
+  for image MIME-types is platform-specific work.
 - Org-mode-style formatting affordances inside the inline editor
   (heading toggles, list bullets, checkboxes, easy link insertion).

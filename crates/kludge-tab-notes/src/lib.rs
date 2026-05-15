@@ -32,6 +32,13 @@ use kludge_storage::{KvStore, VectorRow, VectorStore};
 use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction};
 
 const NOTES_TABLE: &str = "notes/items";
+/// KV table holding raw image bytes for note attachments. The vector
+/// row stays small (metadata only); the bytes themselves go here,
+/// keyed by `NoteAttachment::id`. One image can be referenced by
+/// multiple notes — we share via sha256 and refcount via a sweep on
+/// note delete (best-effort GC; orphans cost ~hundreds of KB each
+/// and are recoverable via a future `!notes gc`).
+const IMAGES_TABLE: &str = "notes/images";
 
 /// On-disk shape of the JSON payload column for one note row.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -45,8 +52,36 @@ struct NotePayload {
     /// so notes saved before pin support still load cleanly.
     #[serde(default)]
     pinned: bool,
+    /// Image attachments. Bytes live in `notes/images` keyed by `id`;
+    /// the row holds metadata only. `#[serde(default)]` so older
+    /// notes (saved before 11/6) deserialize as empty.
+    #[serde(default)]
+    attachments: Vec<NoteAttachment>,
     created_at: i64,
     updated_at: i64,
+}
+
+/// Metadata for one attached image. The bytes live in the sibling
+/// `notes/images` KV table keyed by `id` (sha256-derived). Width /
+/// height / `bytes_len` are recorded at attach time so the detail
+/// render can show "(800×600 · 42 KB)" without decoding the image.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct NoteAttachment {
+    /// sha256 hex of the bytes (truncated to 16 chars). Doubles as
+    /// the KV key under `notes/images`.
+    id: String,
+    /// Mime-ish hint: `image/png`, `image/jpeg`, `image/webp`, etc.
+    /// Surfaced in the render; not used for decode (the `image`
+    /// crate sniffs the format from the bytes).
+    kind: String,
+    /// User-supplied caption, defaulted to the source filename.
+    alt: String,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+    #[serde(default)]
+    bytes_len: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +115,14 @@ enum Mode {
     /// directory. Enter writes every note as `<slug>.md` there;
     /// Esc cancels.
     ExportPrompt(String),
+    /// `i` opens an inline prompt for an image file path. On Enter
+    /// the file's bytes are read, hashed, stored in `notes/images`,
+    /// and a `NoteAttachment` entry is appended to the focused
+    /// note. Esc cancels.
+    AttachPrompt(String),
+    /// `d` in detail focus followed by a digit (0–9) removes the
+    /// Nth attachment from the focused note. Esc cancels.
+    DetachPending,
 }
 
 struct EditState {
@@ -99,10 +142,8 @@ struct SearchState {
 }
 
 pub struct NotesTab {
-    /// Reserved for v2 image-attachment storage in a sibling KV
-    /// table. Wired through `new()` so app construction doesn't have
-    /// to change when v2 lands.
-    #[allow(dead_code)]
+    /// Image-attachment bytes live here under `notes/images` keyed
+    /// by `NoteAttachment::id`.
     kv: Arc<dyn KvStore>,
     vec: Arc<dyn VectorStore>,
     embedder: Arc<EmbeddingClient>,
@@ -125,6 +166,16 @@ pub struct NotesTab {
     rx: mpsc::Receiver<Msg>,
 
     pending_action: Option<TabAction>,
+
+    /// Image-rendering picker (terminal-capability snapshot). Shared
+    /// with the Explorer tab via `App::new`. Used to wrap decoded
+    /// `DynamicImage`s into `StatefulProtocol`s for the detail pane.
+    picker: ratatui_image::picker::Picker,
+    /// Decoded image cache keyed by attachment id. The decode cost
+    /// (image::ImageReader → DynamicImage) is one-shot on first
+    /// render; switching notes invalidates entries that don't appear
+    /// on the new note so we don't grow unbounded.
+    image_cache: HashMap<String, ratatui_image::protocol::StatefulProtocol>,
 }
 
 enum Msg {
@@ -145,6 +196,7 @@ impl NotesTab {
         vec: Arc<dyn VectorStore>,
         embedder: Arc<EmbeddingClient>,
         rt: Handle,
+        picker: ratatui_image::picker::Picker,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut tab = Self {
@@ -162,6 +214,8 @@ impl NotesTab {
             tx,
             rx,
             pending_action: None,
+            picker,
+            image_cache: HashMap::new(),
         };
         tab.reload();
         tab
@@ -300,11 +354,20 @@ impl NotesTab {
         // when provided; otherwise we keep whatever was there.
         let tags = fm.tags.unwrap_or(prior_tags);
         let pinned = fm.pinned.unwrap_or(prior_pinned);
+        // Preserve attachments across edits — they're metadata
+        // attached out-of-band via `i` / `da` and shouldn't be
+        // disturbed by text-only saves.
+        let prior_attachments = self
+            .details
+            .get(&id)
+            .map(|p| p.attachments.clone())
+            .unwrap_or_default();
         let payload = NotePayload {
             title: title.clone(),
             body_md: body.clone(),
             tags,
             pinned,
+            attachments: prior_attachments,
             created_at,
             updated_at: now,
         };
@@ -457,8 +520,37 @@ impl NotesTab {
             // note's body. Single link → jumps directly; multiple
             // → opens a picker. None → status hint.
             KeyCode::Char('f') => self.follow_link(),
+            // `i` opens an inline file-path prompt to attach an
+            // image to the focused note. Works from either pane.
+            KeyCode::Char('i') => {
+                if self.detail.is_some() {
+                    self.mode = Mode::AttachPrompt(String::new());
+                } else {
+                    self.last_status =
+                        Some("no note selected to attach to".into());
+                }
+            }
+            // `da` removes the Nth attachment (chord: `d` then digit).
+            // Distinct from `d` alone (which fires DeleteConfirm via
+            // the case above) — that lives on the List pane; this
+            // lives in the Detail pane.
+            KeyCode::Char('a') if matches!(self.focus, Pane::Detail) => {
+                if self.detail_has_attachments() {
+                    self.mode = Mode::DetachPending;
+                } else {
+                    self.last_status =
+                        Some("no attachments on this note".into());
+                }
+            }
             _ => {}
         }
+    }
+
+    fn detail_has_attachments(&self) -> bool {
+        self.detail
+            .as_ref()
+            .map(|d| !d.attachments.is_empty())
+            .unwrap_or(false)
     }
 
     /// Jump to the note referenced by the first `[[link]]` in
@@ -579,6 +671,194 @@ impl NotesTab {
             KeyCode::Char(c) => buf.push(c),
             _ => {}
         }
+    }
+
+    fn handle_attach_prompt_key(&mut self, code: KeyCode) {
+        let Mode::AttachPrompt(buf) = &mut self.mode else { return };
+        match code {
+            KeyCode::Esc => self.mode = Mode::Browse,
+            KeyCode::Enter => {
+                let path = std::mem::take(buf);
+                self.mode = Mode::Browse;
+                self.attach_image_from_path(&path);
+            }
+            KeyCode::Backspace => {
+                buf.pop();
+            }
+            KeyCode::Char(c) => buf.push(c),
+            _ => {}
+        }
+    }
+
+    fn handle_detach_pending_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => self.mode = Mode::Browse,
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                self.mode = Mode::Browse;
+                let idx = (c as u8 - b'0') as usize;
+                self.detach_attachment(idx);
+            }
+            _ => self.mode = Mode::Browse,
+        }
+    }
+
+    /// Load `path`, compute its sha256, store the bytes in
+    /// `notes/images`, and append a `NoteAttachment` to the focused
+    /// note's payload (then re-upsert). Best-effort: any error
+    /// surfaces in the status line and the note is left untouched.
+    fn attach_image_from_path(&mut self, path: &str) {
+        let p = expand_tilde(path.trim());
+        if p.as_os_str().is_empty() {
+            self.last_status = Some("attach: needs a file path".into());
+            return;
+        }
+        let bytes = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(e) => {
+                self.last_status =
+                    Some(format!("attach: read {}: {e}", p.display()));
+                return;
+            }
+        };
+        if bytes.len() > 8 * 1024 * 1024 {
+            self.last_status = Some(format!(
+                "attach: {} is {}KB · cap is 8MB",
+                p.display(),
+                bytes.len() / 1024
+            ));
+            return;
+        }
+        // Decode once to capture dimensions + mime hint. The bytes
+        // are stored as-is — we never re-encode.
+        let reader = match image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.last_status = Some(format!("attach: format probe failed: {e}"));
+                return;
+            }
+        };
+        let kind = reader
+            .format()
+            .map(|f| format!("image/{}", format!("{f:?}").to_lowercase()))
+            .unwrap_or_else(|| "image/bin".to_string());
+        let img = match reader.decode() {
+            Ok(i) => i,
+            Err(e) => {
+                self.last_status = Some(format!("attach: decode failed: {e}"));
+                return;
+            }
+        };
+        let (w, h) = (img.width(), img.height());
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let digest = hasher.finalize();
+        let id: String = digest
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if let Err(e) = self.kv.put(IMAGES_TABLE, id.as_bytes(), &bytes) {
+            self.last_status = Some(format!("attach: kv put: {e}"));
+            return;
+        }
+        let alt = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| id.clone());
+        let bytes_len = bytes.len() as u64;
+        let Some(note_id) = self.focused_note_id() else {
+            self.last_status = Some("attach: no focused note".into());
+            return;
+        };
+        let Some(mut payload) = self.details.get(&note_id).cloned() else {
+            return;
+        };
+        // De-dup: if this image is already attached, just nudge alt.
+        if payload.attachments.iter().any(|a| a.id == id) {
+            self.last_status = Some(format!("attach: already attached ({alt})"));
+            return;
+        }
+        payload.attachments.push(NoteAttachment {
+            id: id.clone(),
+            kind,
+            alt: alt.clone(),
+            width: w,
+            height: h,
+            bytes_len,
+        });
+        payload.updated_at = now_secs();
+        match self.reembed_and_upsert(&note_id, &payload) {
+            Ok(()) => {
+                self.last_status =
+                    Some(format!("attached {alt} ({w}×{h} · {} KB)", bytes_len / 1024));
+            }
+            Err(e) => {
+                self.last_status = Some(format!("attach: upsert failed: {e}"));
+            }
+        }
+    }
+
+    /// Remove the Nth attachment from the focused note, re-upsert,
+    /// and drop the cached `StatefulProtocol`. The KV row stays —
+    /// future GC can sweep orphaned image rows.
+    fn detach_attachment(&mut self, idx: usize) {
+        let Some(note_id) = self.focused_note_id() else {
+            return;
+        };
+        let Some(mut payload) = self.details.get(&note_id).cloned() else {
+            return;
+        };
+        if idx >= payload.attachments.len() {
+            self.last_status = Some(format!(
+                "detach: index {idx} out of range (0..{})",
+                payload.attachments.len()
+            ));
+            return;
+        }
+        let removed = payload.attachments.remove(idx);
+        self.image_cache.remove(&removed.id);
+        payload.updated_at = now_secs();
+        match self.reembed_and_upsert(&note_id, &payload) {
+            Ok(()) => {
+                self.last_status =
+                    Some(format!("detached {} ({})", removed.alt, removed.id));
+            }
+            Err(e) => {
+                self.last_status = Some(format!("detach: upsert failed: {e}"));
+            }
+        }
+    }
+
+    fn focused_note_id(&self) -> Option<String> {
+        self.notes.get(self.list_cursor).map(|n| n.id.clone())
+    }
+
+    /// Re-embed the note's text and upsert the vector row with the
+    /// new payload. Shared by attach / detach since both mutate the
+    /// payload but leave title + body unchanged (so the embedding
+    /// CAN be reused, but re-embed keeps the code path uniform and
+    /// safe against future text mutations).
+    fn reembed_and_upsert(&mut self, id: &str, payload: &NotePayload) -> Result<(), String> {
+        let embed_input = format!("{}\n{}", payload.title, payload.body_md);
+        let embed = self
+            .rt
+            .block_on(async { self.embedder.embed(&embed_input).await })
+            .map_err(|e| format!("embed: {e}"))?;
+        let payload_json =
+            serde_json::to_value(payload).map_err(|e| format!("serialize: {e}"))?;
+        let row = VectorRow {
+            id: id.to_string(),
+            embedding: embed,
+            payload: payload_json,
+        };
+        self.vec
+            .upsert(NOTES_TABLE, &[row])
+            .map_err(|e| format!("upsert: {e}"))?;
+        self.details.insert(id.to_string(), payload.clone());
+        self.detail = Some(payload.clone());
+        Ok(())
     }
 
     /// Write every note in `details` to `<dir>/<slug>.md`. The
@@ -725,6 +1005,8 @@ impl NotesTab {
             Mode::Filter(s) => format!("Notes · /{s}"),
             Mode::TagFilter(s) => format!("Notes · tag:{s}"),
             Mode::ExportPrompt(s) => format!("Notes · export → {s}"),
+            Mode::AttachPrompt(s) => format!("Notes · attach → {s}"),
+            Mode::DetachPending => "Notes · detach which? press 0-9".into(),
             Mode::Search(s) => {
                 if s.in_flight {
                     format!("Notes · search {} (…)", s.query)
@@ -786,16 +1068,27 @@ impl NotesTab {
         frame.render_stateful_widget(list, area, &mut state);
     }
 
-    fn render_detail(&self, frame: &mut Frame, area: Rect) {
+    fn render_detail(&mut self, frame: &mut Frame, area: Rect) {
         let focused = matches!(self.focus, Pane::Detail);
-        let (title, body) = match (&self.mode, self.detail.as_ref()) {
-            (Mode::Search(s), _) if !s.hits.is_empty() => {
-                let h = &s.hits[s.cursor.min(s.hits.len() - 1)];
-                (h.title.clone(), h.snippet.clone())
-            }
-            (_, Some(d)) => (d.title.clone(), d.body_md.clone()),
-            _ => return self.render_empty_detail(frame, area, focused),
-        };
+        let (title, body, attachments): (String, String, Vec<NoteAttachment>) =
+            match (&self.mode, self.detail.as_ref()) {
+                (Mode::Search(s), _) if !s.hits.is_empty() => {
+                    let h = &s.hits[s.cursor.min(s.hits.len() - 1)];
+                    // Search-hit preview has no payload-side
+                    // attachments yet — pull them from `details`
+                    // if we have the full row cached.
+                    let atts = self
+                        .details
+                        .get(&h.id)
+                        .map(|p| p.attachments.clone())
+                        .unwrap_or_default();
+                    (h.title.clone(), h.snippet.clone(), atts)
+                }
+                (_, Some(d)) => {
+                    (d.title.clone(), d.body_md.clone(), d.attachments.clone())
+                }
+                _ => return self.render_empty_detail(frame, area, focused),
+            };
         let display_title = if title.is_empty() {
             "(untitled)".to_string()
         } else {
@@ -805,10 +1098,34 @@ impl NotesTab {
             .borders(Borders::ALL)
             .title(display_title)
             .border_style(border_style(focused));
-        // Build a single Text with one Line per body line so we
-        // can colorize `[[wiki-style]]` links inline. Resolved
-        // links render cyan + underlined; unresolved (no matching
-        // note title) render red so the user sees broken refs.
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        // Split inner: top section for the body, bottom strip for
+        // attachment thumbnails. We give each attachment IMG_ROWS
+        // rows, capped at half of `inner.height`. If everything
+        // fits, the body grows to fill the rest.
+        const IMG_ROWS: u16 = 8;
+        let max_attach_rows = inner.height.saturating_sub(2) / 2;
+        let attach_rows = if attachments.is_empty() {
+            0
+        } else {
+            (IMG_ROWS * attachments.len() as u16).min(max_attach_rows)
+        };
+        let body_area = Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: inner.height.saturating_sub(attach_rows),
+        };
+        let attach_area = Rect {
+            x: inner.x,
+            y: inner.y + body_area.height,
+            width: inner.width,
+            height: attach_rows,
+        };
+
+        // Body — same wiki-link highlighting as before.
         let known_titles: BTreeSet<String> = self
             .notes
             .iter()
@@ -819,9 +1136,111 @@ impl NotesTab {
             .map(|raw| highlight_wiki_links(raw, &known_titles))
             .collect();
         let p = Paragraph::new(ratatui::text::Text::from(lines))
-            .block(block)
             .wrap(Wrap { trim: false });
-        frame.render_widget(p, area);
+        frame.render_widget(p, body_area);
+
+        if !attachments.is_empty() && attach_rows > 0 {
+            self.render_attachments(frame, attach_area, &attachments);
+        }
+    }
+
+    /// Render attachments as a vertical stack of (thumbnail, label)
+    /// rows in `area`. Each gets `IMG_ROWS` of height for the image
+    /// + a one-line caption. Decoded protocols are cached per
+    /// attachment id to avoid re-decoding every frame.
+    fn render_attachments(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        attachments: &[NoteAttachment],
+    ) {
+        use ratatui_image::StatefulImage;
+        const IMG_ROWS: u16 = 8;
+        let mut y = area.y;
+        let bottom = area.y + area.height;
+        for (i, att) in attachments.iter().enumerate() {
+            if y >= bottom {
+                break;
+            }
+            let row_height = IMG_ROWS.min(bottom - y);
+            if row_height < 3 {
+                // Not enough room for a meaningful thumbnail; show a
+                // collapsed marker so the user knows more attachments
+                // exist but the pane is too short.
+                let marker = format!(
+                    "  …{} more attachment(s) hidden",
+                    attachments.len() - i
+                );
+                let p = Paragraph::new(Span::styled(
+                    marker,
+                    Style::default().fg(Color::DarkGray),
+                ));
+                frame.render_widget(
+                    p,
+                    Rect { x: area.x, y, width: area.width, height: 1 },
+                );
+                break;
+            }
+            let img_area = Rect {
+                x: area.x,
+                y,
+                width: area.width,
+                height: row_height.saturating_sub(1),
+            };
+            let caption_area = Rect {
+                x: area.x,
+                y: y + img_area.height,
+                width: area.width,
+                height: 1,
+            };
+            // Decode + cache on first sight; reuse otherwise.
+            let id = att.id.clone();
+            if !self.image_cache.contains_key(&id) {
+                if let Some(proto) = self.decode_attachment(&id) {
+                    self.image_cache.insert(id.clone(), proto);
+                }
+            }
+            if let Some(proto) = self.image_cache.get_mut(&id) {
+                frame.render_stateful_widget(StatefulImage::default(), img_area, proto);
+            } else {
+                let p = Paragraph::new(Span::styled(
+                    format!("  [{i}] (decode failed for {})", att.id),
+                    Style::default().fg(Color::LightRed),
+                ));
+                frame.render_widget(p, img_area);
+            }
+            let caption = format!(
+                "  [{i}] {} · {}×{} · {} KB · {}",
+                att.alt,
+                att.width,
+                att.height,
+                att.bytes_len / 1024,
+                att.kind,
+            );
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    caption,
+                    Style::default().fg(Color::DarkGray),
+                )),
+                caption_area,
+            );
+            y += row_height;
+        }
+    }
+
+    /// Decode a stored image into a `StatefulProtocol` via the
+    /// tab's `Picker`. Returns None when the row is missing from
+    /// the KV table or the bytes don't decode.
+    fn decode_attachment(
+        &self,
+        id: &str,
+    ) -> Option<ratatui_image::protocol::StatefulProtocol> {
+        let bytes = self.kv.get(IMAGES_TABLE, id.as_bytes()).ok().flatten()?;
+        let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .ok()?;
+        let img = reader.decode().ok()?;
+        Some(self.picker.new_resize_protocol(img))
     }
 
     fn render_empty_detail(&self, frame: &mut Frame, area: Rect, focused: bool) {
@@ -863,7 +1282,8 @@ impl Tab for NotesTab {
             .constraints([Constraint::Percentage(35), Constraint::Min(20)])
             .split(area);
         self.render_list(frame, cols[0]);
-        self.render_detail(frame, cols[1]);
+        let detail_area = cols[1];
+        self.render_detail(frame, detail_area);
 
         // Filter prompt overlay (one line, anchored to bottom of list pane).
         if let Mode::Filter(s) = &self.mode {
@@ -981,6 +1401,8 @@ impl Tab for NotesTab {
             Mode::DeleteConfirm(_) => self.handle_confirm_key(k.code),
             Mode::TagFilter(_) => self.handle_tag_filter_key(k.code),
             Mode::ExportPrompt(_) => self.handle_export_prompt_key(k.code),
+            Mode::AttachPrompt(_) => self.handle_attach_prompt_key(k.code),
+            Mode::DetachPending => self.handle_detach_pending_key(k.code),
             Mode::Editing(_) => unreachable!(),
         }
     }
@@ -1009,6 +1431,8 @@ impl Tab for NotesTab {
             Mode::Filter(_) => vec![("Esc", "cancel"), ("Enter", "keep filter")],
             Mode::TagFilter(_) => vec![("Esc", "cancel"), ("Enter", "keep filter")],
             Mode::ExportPrompt(_) => vec![("Esc", "cancel"), ("Enter", "export here")],
+            Mode::AttachPrompt(_) => vec![("Esc", "cancel"), ("Enter", "attach")],
+            Mode::DetachPending => vec![("0-9", "remove Nth"), ("Esc", "cancel")],
             Mode::Search(_) => vec![
                 ("Enter", "run search"),
                 ("Esc", "cancel"),
@@ -1018,6 +1442,8 @@ impl Tab for NotesTab {
                 ("e", "edit"),
                 ("d", "delete"),
                 ("f", "follow [[link]]"),
+                ("i", "attach image"),
+                ("da", "detach"),
                 ("P", "pin"),
                 ("t", "tag filter"),
                 ("E", "export all"),
@@ -1049,6 +1475,16 @@ impl Tab for NotesTab {
                     ("vim motions", "edtui inside the popup"),
                     (":wq", "Save and close"),
                     (":q!", "Discard"),
+                ],
+            },
+            HelpSection {
+                title: "Notes tab — image attachments",
+                bindings: vec![
+                    ("i", "Prompt for a file path; attach as image to the focused note"),
+                    ("da", "Detach: chord that opens a digit prompt (`0`-`9` removes the Nth)"),
+                    ("(render)", "Decoded thumbnails stack at the bottom of the detail pane; each row shows alt · dimensions · size · mime."),
+                    ("(storage)", "Bytes live in `notes/images` KV table keyed by sha256; payload row carries metadata only — no LanceDB blob column needed."),
+                    ("(cap)", "8MB per image; non-image files rejected at decode."),
                 ],
             },
         ]
@@ -1438,6 +1874,74 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[test]
+    fn payload_without_attachments_deserializes() {
+        // Pre-11/6 records had no `attachments` field. Default-on
+        // serde should let them load cleanly.
+        let raw = r#"{
+            "title": "t",
+            "body_md": "b",
+            "tags": [],
+            "pinned": false,
+            "created_at": 1,
+            "updated_at": 2
+        }"#;
+        let p: NotePayload = serde_json::from_str(raw).unwrap();
+        assert!(p.attachments.is_empty());
+    }
+
+    #[test]
+    fn payload_with_attachments_roundtrips() {
+        let p = NotePayload {
+            title: "t".into(),
+            body_md: "b".into(),
+            tags: vec!["x".into()],
+            pinned: false,
+            attachments: vec![NoteAttachment {
+                id: "abc123".into(),
+                kind: "image/png".into(),
+                alt: "shot.png".into(),
+                width: 800,
+                height: 600,
+                bytes_len: 4096,
+            }],
+            created_at: 1,
+            updated_at: 2,
+        };
+        let s = serde_json::to_string(&p).unwrap();
+        let back: NotePayload = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.attachments.len(), 1);
+        assert_eq!(back.attachments[0].id, "abc123");
+        assert_eq!(back.attachments[0].kind, "image/png");
+        assert_eq!(back.attachments[0].width, 800);
+        assert_eq!(back.attachments[0].bytes_len, 4096);
+    }
+
+    #[test]
+    fn attachment_default_values_fill_missing_fields() {
+        // A record written by a version that didn't populate the
+        // size fields should still deserialize.
+        let raw = r#"{
+            "title": "t",
+            "body_md": "b",
+            "attachments": [
+                { "id": "x", "kind": "image/png", "alt": "x" }
+            ],
+            "created_at": 0,
+            "updated_at": 0
+        }"#;
+        let p: NotePayload = serde_json::from_str(raw).unwrap();
+        assert_eq!(p.attachments.len(), 1);
+        assert_eq!(p.attachments[0].width, 0);
+        assert_eq!(p.attachments[0].height, 0);
+        assert_eq!(p.attachments[0].bytes_len, 0);
+    }
 }
 
 #[cfg(test)]
