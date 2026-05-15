@@ -103,10 +103,34 @@ message   = "Resolve TODOs before merging or convert to a tracked issue."
 | `deny`     | regex     | Lint fires when the pattern is present.               |
 | `require`  | regex     | Lint fires when the pattern is **absent** (paired with `preceding`). |
 | `preceding`| regex     | When present with `require`, the line above the matched `require` line must match this. Useful for "doc comment above pub fn" style rules. |
+| `ast`      | string    | Built-in AST check identifier (see below). Mutually exclusive with `deny` / `require`. |
 | `paths`    | glob list | Files to consider. Empty = all.                       |
 | `exclude`  | glob list | Files to skip.                                        |
 | `severity` | string    | `info` · `warn` · `block` (advisory always; severity drives display only — the loop never auto-aborts on lint findings, per design). |
 | `message`  | string    | Surfaced verbatim with the finding.                   |
+
+#### AST-based lints (Rust)
+
+`ast = "..."` swaps the per-line regex check for a `syn`-based AST
+walk. The walker tracks `#[cfg(test)]` modules and `#[test]`
+functions, so production-only findings are emitted by default. Built-in
+checks:
+
+| Identifier               | What it flags                                                         |
+| ------------------------ | --------------------------------------------------------------------- |
+| `rust/unwrap-call`       | `.unwrap()` and `.expect()` method calls outside test scope.          |
+| `rust/panic-macro`       | `panic!`, `unimplemented!`, `todo!`, `unreachable!` outside test scope. |
+
+```toml
+[[lints]]
+name      = "no-unwrap-in-prod"
+ast       = "rust/unwrap-call"
+paths     = ["**/*.rs"]
+severity  = "warn"
+message   = "Use `?` or `unwrap_or` instead of `.unwrap()` in production code."
+```
+
+Tree-sitter-backed checks for non-Rust languages are queued.
 
 ### Severity
 

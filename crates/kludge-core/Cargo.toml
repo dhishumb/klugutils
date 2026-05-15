@@ -71,6 +71,13 @@ ignore = "0.4"
 sha2 = "0.10"
 regex = "1"
 globset = "0.4"
+# AST-based lint engine (Phase 12/5). Rust-only via syn; tree-sitter
+# for other languages is queued. `full` enables item parsing
+# (fn / struct / impl / mod), `visit` provides the AST walker.
+# `span-locations` on proc-macro2 gives us Span::start().line for
+# finding-positioning when running outside a proc-macro context.
+syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 base64 = "0.22"
 serde_urlencoded = "0.7"
 shell-words = "1"

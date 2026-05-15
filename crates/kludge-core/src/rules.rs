@@ -40,6 +40,38 @@ pub struct LintRule {
     pub deny: Option<Regex>,
     pub require: Option<Regex>,
     pub preceding: Option<Regex>,
+    /// Built-in AST checker. When set, `lint_file` parses the file
+    /// with the appropriate parser (`syn` for Rust today; tree-sitter
+    /// queued for other languages) and runs the checker instead of
+    /// the regex pair. Regex and AST are mutually exclusive on the
+    /// same rule — the loader rejects a lint that declares both.
+    pub ast: Option<AstCheck>,
+}
+
+/// Built-in AST checks the lint engine understands. Tree-sitter
+/// queries are queued — add new Rust-only checks alongside
+/// `RustUnwrapCall` for now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AstCheck {
+    /// Flag `.unwrap()` / `.expect()` method calls outside of test
+    /// contexts (`#[cfg(test)]` modules and `#[test]` functions).
+    /// Names accepted in TOML: `rust/unwrap-call`, `rust/unwrap`.
+    RustUnwrapCall,
+    /// Flag `panic!`, `unimplemented!`, `todo!`, `unreachable!`
+    /// macro invocations outside test contexts. Same test-aware
+    /// scoping as `RustUnwrapCall`.
+    /// Names accepted in TOML: `rust/panic-macro`, `rust/panic`.
+    RustPanicMacro,
+}
+
+impl AstCheck {
+    fn from_toml(s: &str) -> Option<Self> {
+        match s {
+            "rust/unwrap-call" | "rust/unwrap" => Some(Self::RustUnwrapCall),
+            "rust/panic-macro" | "rust/panic" => Some(Self::RustPanicMacro),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +135,11 @@ struct LintFile {
     require: Option<String>,
     #[serde(default)]
     preceding: Option<String>,
+    /// Built-in AST check identifier. Mutually exclusive with
+    /// `deny` / `require`. See `AstCheck::from_toml` for accepted
+    /// values (e.g. `rust/unwrap-call`, `rust/panic-macro`).
+    #[serde(default)]
+    ast: Option<String>,
 }
 
 // ───────────────────────── loading ───────────────────────────────────
@@ -216,14 +253,54 @@ impl Rules {
     }
 
     /// Run every applicable lint over a single file. `path` is treated
-    /// as repo-relative for glob matching.
+    /// as repo-relative for glob matching. AST-tagged lints dispatch
+    /// to the per-language AST runner (currently Rust via `syn`);
+    /// every other lint stays on the per-line regex path.
     pub fn lint_file(&self, path: &str, content: &str) -> Vec<Finding> {
         let mut findings = Vec::new();
-        let lines: Vec<&str> = content.lines().collect();
+        // Parse once per file when *any* applicable AST lint targets it.
+        // Failed parse → emit a single info finding so the user knows
+        // the file was skipped, but don't gate the regex lints.
+        let rust_ast: Option<Result<syn::File, syn::Error>> = if self
+            .lints
+            .iter()
+            .any(|l| matches!(l.ast, Some(AstCheck::RustUnwrapCall | AstCheck::RustPanicMacro))
+                && l.matches_path(path))
+        {
+            Some(syn::parse_file(content))
+        } else {
+            None
+        };
         for lint in &self.lints {
             if !lint.matches_path(path) {
                 continue;
             }
+            if let Some(check) = lint.ast {
+                let Some(parse) = rust_ast.as_ref() else { continue };
+                match parse {
+                    Ok(file) => {
+                        let mut visitor = ast_visitor::AstVisitor::new(check, lint, path);
+                        syn::visit::Visit::visit_file(&mut visitor, file);
+                        findings.extend(visitor.findings);
+                    }
+                    Err(e) => {
+                        // One info-level finding per parse failure, on
+                        // the offending line if syn reports it.
+                        let line = e.span().start().line.max(1);
+                        findings.push(Finding {
+                            rule: lint.name.clone(),
+                            severity: Severity::Info,
+                            path: path.to_string(),
+                            line,
+                            message: format!(
+                                "ast lint skipped — parse error: {e}"
+                            ),
+                        });
+                    }
+                }
+                continue;
+            }
+            let lines: Vec<&str> = content.lines().collect();
             for (idx, line) in lines.iter().enumerate() {
                 if let Some(re) = lint.deny.as_ref()
                     && re.is_match(line)
@@ -285,6 +362,24 @@ impl LintRule {
         let exclude = exclude
             .build()
             .map_err(|e| format!("lint `{}`: {e}", raw.name))?;
+        let ast = match raw.ast.as_deref() {
+            None => None,
+            Some(id) => match AstCheck::from_toml(id) {
+                Some(c) => Some(c),
+                None => {
+                    return Err(format!(
+                        "lint `{}`: unknown ast check {id:?} (e.g. rust/unwrap-call)",
+                        raw.name
+                    ));
+                }
+            },
+        };
+        if ast.is_some() && (raw.deny.is_some() || raw.require.is_some()) {
+            return Err(format!(
+                "lint `{}`: cannot mix `ast` with `deny` / `require` — pick one engine",
+                raw.name
+            ));
+        }
         let deny = raw
             .deny
             .as_deref()
@@ -312,6 +407,7 @@ impl LintRule {
             deny,
             require,
             preceding,
+            ast,
         })
     }
 
@@ -323,6 +419,133 @@ impl LintRule {
             return false;
         }
         true
+    }
+}
+
+// ───────────────────────── AST lint visitor ─────────────────────────
+
+/// `syn::visit::Visit` implementation that walks a Rust file emitting
+/// findings for the configured `AstCheck`. Tracks a `test_depth`
+/// counter so descendants of `#[cfg(test)]` modules and `#[test]`
+/// functions are skipped — only "production" code earns a finding.
+mod ast_visitor {
+    use super::{AstCheck, Finding, LintRule};
+    use syn::spanned::Spanned;
+    use syn::visit::{self, Visit};
+
+    pub(super) struct AstVisitor<'a> {
+        check: AstCheck,
+        lint: &'a LintRule,
+        path: &'a str,
+        test_depth: usize,
+        pub findings: Vec<Finding>,
+    }
+
+    impl<'a> AstVisitor<'a> {
+        pub fn new(check: AstCheck, lint: &'a LintRule, path: &'a str) -> Self {
+            Self {
+                check,
+                lint,
+                path,
+                test_depth: 0,
+                findings: Vec::new(),
+            }
+        }
+
+        fn in_test(&self) -> bool {
+            self.test_depth > 0
+        }
+
+        fn emit(&mut self, line: usize, suffix: Option<&str>) {
+            let message = match suffix {
+                Some(s) => format!("{} ({s})", self.lint.message),
+                None => self.lint.message.clone(),
+            };
+            self.findings.push(Finding {
+                rule: self.lint.name.clone(),
+                severity: self.lint.severity,
+                path: self.path.to_string(),
+                line: line.max(1),
+                message,
+            });
+        }
+    }
+
+    /// True if any attribute is `#[cfg(test)]` (or its variants
+    /// `#[cfg(any(test, ...))]`, `#[cfg(all(test, ...))]`).
+    fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+        attrs.iter().any(|a| {
+            if !a.path().is_ident("cfg") {
+                return false;
+            }
+            let mut found = false;
+            let _ = a.parse_nested_meta(|m| {
+                if m.path.is_ident("test") {
+                    found = true;
+                }
+                Ok(())
+            });
+            found
+        })
+    }
+
+    /// True if the attribute set contains `#[test]`.
+    fn is_test_attr(attrs: &[syn::Attribute]) -> bool {
+        attrs.iter().any(|a| a.path().is_ident("test"))
+    }
+
+    impl<'ast> Visit<'ast> for AstVisitor<'_> {
+        fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
+            let scoped = is_cfg_test(&i.attrs);
+            if scoped {
+                self.test_depth += 1;
+            }
+            visit::visit_item_mod(self, i);
+            if scoped {
+                self.test_depth -= 1;
+            }
+        }
+
+        fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
+            let scoped = is_test_attr(&i.attrs) || is_cfg_test(&i.attrs);
+            if scoped {
+                self.test_depth += 1;
+            }
+            visit::visit_item_fn(self, i);
+            if scoped {
+                self.test_depth -= 1;
+            }
+        }
+
+        fn visit_expr_method_call(&mut self, i: &'ast syn::ExprMethodCall) {
+            if matches!(self.check, AstCheck::RustUnwrapCall) && !self.in_test() {
+                let name = i.method.to_string();
+                if matches!(name.as_str(), "unwrap" | "expect") {
+                    let line = i.method.span().start().line;
+                    self.emit(line, Some(&format!(".{name}()")));
+                }
+            }
+            visit::visit_expr_method_call(self, i);
+        }
+
+        fn visit_macro(&mut self, i: &'ast syn::Macro) {
+            if matches!(self.check, AstCheck::RustPanicMacro) && !self.in_test() {
+                let last = i
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                if matches!(
+                    last.as_str(),
+                    "panic" | "unimplemented" | "todo" | "unreachable"
+                ) {
+                    let line = i.path.span().start().line;
+                    self.emit(line, Some(&format!("{last}!")));
+                }
+            }
+            visit::visit_macro(self, i);
+        }
     }
 }
 
@@ -367,4 +590,163 @@ fn push_section(
 fn dedup_in_place(v: &mut Vec<String>) {
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     v.retain(|s| seen.insert(s.clone()));
+}
+
+#[cfg(test)]
+mod ast_lint_tests {
+    use super::*;
+
+    /// Build a `Rules` with a single AST-tagged lint, skipping the
+    /// on-disk loader so tests stay self-contained.
+    fn rules_with_ast(check: AstCheck, name: &str) -> Rules {
+        let lint = LintRule {
+            name: name.to_string(),
+            message: name.to_string(),
+            severity: Severity::Warn,
+            paths: GlobSetBuilder::new().build().unwrap(),
+            exclude: GlobSetBuilder::new().build().unwrap(),
+            deny: None,
+            require: None,
+            preceding: None,
+            ast: Some(check),
+        };
+        Rules { sections: BTreeMap::new(), lints: vec![lint], sources: vec![] }
+    }
+
+    #[test]
+    fn unwrap_in_production_flagged() {
+        let src = r#"
+            fn run() {
+                let x = Some(1);
+                let _ = x.unwrap();
+            }
+        "#;
+        let r = rules_with_ast(AstCheck::RustUnwrapCall, "no-unwrap");
+        let f = r.lint_file("src/lib.rs", src);
+        assert_eq!(f.len(), 1, "got: {f:?}");
+        assert!(f[0].message.contains(".unwrap()"));
+    }
+
+    #[test]
+    fn unwrap_in_test_fn_skipped() {
+        let src = r#"
+            #[test]
+            fn it_works() {
+                let x = Some(1);
+                let _ = x.unwrap();
+            }
+        "#;
+        let r = rules_with_ast(AstCheck::RustUnwrapCall, "no-unwrap");
+        assert_eq!(r.lint_file("src/lib.rs", src).len(), 0);
+    }
+
+    #[test]
+    fn unwrap_in_cfg_test_module_skipped() {
+        let src = r#"
+            #[cfg(test)]
+            mod tests {
+                fn helper() {
+                    let x: Option<i32> = Some(1);
+                    let _ = x.unwrap();
+                }
+            }
+        "#;
+        let r = rules_with_ast(AstCheck::RustUnwrapCall, "no-unwrap");
+        assert_eq!(r.lint_file("src/lib.rs", src).len(), 0);
+    }
+
+    #[test]
+    fn expect_is_also_flagged() {
+        let src = r#"
+            fn run() {
+                let x = Some(1);
+                let _ = x.expect("uh oh");
+            }
+        "#;
+        let r = rules_with_ast(AstCheck::RustUnwrapCall, "no-unwrap");
+        let f = r.lint_file("src/lib.rs", src);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].message.contains(".expect()"));
+    }
+
+    #[test]
+    fn panic_macro_flagged() {
+        let src = r#"
+            fn run() {
+                panic!("oops");
+            }
+        "#;
+        let r = rules_with_ast(AstCheck::RustPanicMacro, "no-panic");
+        let f = r.lint_file("src/lib.rs", src);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].message.contains("panic!"));
+    }
+
+    #[test]
+    fn panic_macro_in_test_skipped() {
+        let src = r#"
+            #[test]
+            fn smoke() {
+                panic!("intentional");
+            }
+        "#;
+        let r = rules_with_ast(AstCheck::RustPanicMacro, "no-panic");
+        assert_eq!(r.lint_file("src/lib.rs", src).len(), 0);
+    }
+
+    #[test]
+    fn todo_unreachable_unimplemented_all_caught() {
+        let src = r#"
+            fn a() { todo!() }
+            fn b() { unimplemented!() }
+            fn c() { unreachable!() }
+        "#;
+        let r = rules_with_ast(AstCheck::RustPanicMacro, "no-panic");
+        let f = r.lint_file("src/lib.rs", src);
+        assert_eq!(f.len(), 3);
+    }
+
+    #[test]
+    fn parse_failure_emits_info_finding() {
+        let src = "fn broken( {"; // un-parseable
+        let r = rules_with_ast(AstCheck::RustUnwrapCall, "no-unwrap");
+        let f = r.lint_file("src/lib.rs", src);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].severity, Severity::Info);
+        assert!(f[0].message.contains("parse error"));
+    }
+
+    #[test]
+    fn ast_with_deny_rejected_at_compile_time() {
+        let raw = LintFile {
+            name: "bad".into(),
+            message: "".into(),
+            severity: None,
+            paths: vec![],
+            exclude: vec![],
+            deny: Some("foo".into()),
+            require: None,
+            preceding: None,
+            ast: Some("rust/unwrap-call".into()),
+        };
+        let err = LintRule::compile(raw).unwrap_err();
+        assert!(err.contains("cannot mix"), "got: {err}");
+    }
+
+    #[test]
+    fn unknown_ast_check_rejected() {
+        let raw = LintFile {
+            name: "bad".into(),
+            message: "".into(),
+            severity: None,
+            paths: vec![],
+            exclude: vec![],
+            deny: None,
+            require: None,
+            preceding: None,
+            ast: Some("python/no-print".into()),
+        };
+        let err = LintRule::compile(raw).unwrap_err();
+        assert!(err.contains("unknown ast check"), "got: {err}");
+    }
 }
