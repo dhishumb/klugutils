@@ -54,24 +54,38 @@ A `NoteAttachment` entry (id · kind · alt · width · height ·
 bytes_len) is appended to the note's payload; the row is re-
 upserted to the vector store with a fresh embedding.
 
-The detail pane renders thumbnails in a horizontal-ish strip at
-the bottom: each attachment gets up to 8 rows for the image
-(rendered via `ratatui-image`'s `StatefulImage`) plus a one-line
-caption (alt · WxH · KB · mime). Decoded `StatefulProtocol`s are
-cached on the tab in `image_cache: HashMap<id, StatefulProtocol>`
-so we don't re-decode every frame. The `Picker` is shared with
-the Explorer tab via a clone at `App::new` time.
+The detail pane renders images **inline**: attach inserts a
+standard markdown image reference into the body using the
+`kludge://image/<id>` URL scheme (e.g.
+`![my screenshot](kludge://image/abc123)`), and the renderer
+parses the body into `Text` / `ImageRef` segments via
+`parse_body_segments` and stacks each segment in its own vertical
+sub-rect inside the detail pane. Images claim a fixed 10-row block
+plus a one-line caption (alt · WxH · KB). Decoded
+`StatefulProtocol`s are cached on the tab in
+`image_cache: HashMap<id, StatefulProtocol>` so we don't re-decode
+every frame. The `Picker` is shared with the Explorer tab via a
+clone at `App::new` time.
+
+To reposition an image, the user enters edit mode (`e`) and moves
+the `![...](kludge://image/...)` line anywhere in the body. Image
+references must be **on their own line** (leading whitespace
+tolerated) — mid-sentence refs fall through to plain text, since
+true inline-in-paragraph rendering isn't supported by
+`ratatui-image`.
 
 `da` (detail-pane chord) opens a digit prompt; pressing `0`-`9`
-removes the Nth attachment from the focused note and drops its
-cached protocol. The bytes stay in `notes/images` for now —
-future GC sweep can clean orphans.
+removes the Nth attachment from the focused note. We strip the
+matching `kludge://image/<id>` reference line from the body and
+drop the cached protocol. The bytes stay in `notes/images` for now
+— future GC sweep can clean orphans.
 
 ## Out of scope (v2)
 
-- Inline-in-text rendering (today's images sit below the body, not
-  interleaved with markdown). Needs a custom paragraph layout that
-  yields heights per inline image — feasible but L-sized.
+- Mid-sentence inline image references (today refs must be on their
+  own line). True paragraph-internal images would need a custom
+  line-layout pass that yields heights per inline image — beyond
+  what ratatui's Paragraph provides.
 - Clipboard paste (attach-from-clipboard). The clipboard adapter
   for image MIME-types is platform-specific work.
 - Org-mode-style formatting affordances inside the inline editor

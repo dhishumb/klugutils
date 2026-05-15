@@ -788,6 +788,16 @@ impl NotesTab {
             height: h,
             bytes_len,
         });
+        // Append an inline reference to the body so the renderer can
+        // position the image. User can move this line via `e` (edit
+        // mode) to place the image elsewhere in the note. Trailing
+        // newline preserved so `e` puts the cursor on a fresh line.
+        let img_ref = format!("![{alt}](kludge://image/{id})");
+        if !payload.body_md.ends_with('\n') && !payload.body_md.is_empty() {
+            payload.body_md.push('\n');
+        }
+        payload.body_md.push_str(&img_ref);
+        payload.body_md.push('\n');
         payload.updated_at = now_secs();
         match self.reembed_and_upsert(&note_id, &payload) {
             Ok(()) => {
@@ -819,6 +829,20 @@ impl NotesTab {
         }
         let removed = payload.attachments.remove(idx);
         self.image_cache.remove(&removed.id);
+        // Strip any inline references to this image from the body.
+        // We match the full marker — anything else (alt mismatches,
+        // surrounding text on the same line) we leave alone to be
+        // conservative.
+        let marker = format!("](kludge://image/{})", removed.id);
+        payload.body_md = payload
+            .body_md
+            .lines()
+            .filter(|line| !line.contains(&marker))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !payload.body_md.is_empty() && !payload.body_md.ends_with('\n') {
+            payload.body_md.push('\n');
+        }
         payload.updated_at = now_secs();
         match self.reembed_and_upsert(&note_id, &payload) {
             Ok(()) => {
@@ -1101,130 +1125,146 @@ impl NotesTab {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        // Split inner: top section for the body, bottom strip for
-        // attachment thumbnails. We give each attachment IMG_ROWS
-        // rows, capped at half of `inner.height`. If everything
-        // fits, the body grows to fill the rest.
-        const IMG_ROWS: u16 = 8;
-        let max_attach_rows = inner.height.saturating_sub(2) / 2;
-        let attach_rows = if attachments.is_empty() {
-            0
-        } else {
-            (IMG_ROWS * attachments.len() as u16).min(max_attach_rows)
-        };
-        let body_area = Rect {
-            x: inner.x,
-            y: inner.y,
-            width: inner.width,
-            height: inner.height.saturating_sub(attach_rows),
-        };
-        let attach_area = Rect {
-            x: inner.x,
-            y: inner.y + body_area.height,
-            width: inner.width,
-            height: attach_rows,
-        };
+        // Parse the body into a sequence of `(Text, ImageRef)`
+        // segments, then render each one in its own sub-rect so
+        // images sit inline at the position the markdown declares.
+        // `ratatui-image` widgets can't share a Paragraph with
+        // text — they need their own area — so we stack segments
+        // top-down. Bottom overflow is clipped with a `…` marker.
+        let segments = parse_body_segments(&body);
+        self.render_body_segments(frame, inner, &segments, &attachments);
+    }
 
-        // Body — same wiki-link highlighting as before.
+    /// Walk the parsed body segments, layouting them top-down inside
+    /// `area`. Each text segment renders as a wrapped Paragraph;
+    /// each image segment claims a fixed block (IMG_ROWS for the
+    /// image + 1 row caption). Attachments whose metadata is missing
+    /// render as a single-line `[missing image: <id>]` placeholder.
+    fn render_body_segments(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        segments: &[BodySegment],
+        attachments: &[NoteAttachment],
+    ) {
+        use ratatui_image::StatefulImage;
+        const IMG_ROWS: u16 = 10;
         let known_titles: BTreeSet<String> = self
             .notes
             .iter()
             .map(|n| n.title.to_lowercase())
             .collect();
-        let lines: Vec<Line<'static>> = body
-            .split('\n')
-            .map(|raw| highlight_wiki_links(raw, &known_titles))
-            .collect();
-        let p = Paragraph::new(ratatui::text::Text::from(lines))
-            .wrap(Wrap { trim: false });
-        frame.render_widget(p, body_area);
-
-        if !attachments.is_empty() && attach_rows > 0 {
-            self.render_attachments(frame, attach_area, &attachments);
-        }
-    }
-
-    /// Render attachments as a vertical stack of (thumbnail, label)
-    /// rows in `area`. Each gets `IMG_ROWS` of height for the image
-    /// + a one-line caption. Decoded protocols are cached per
-    /// attachment id to avoid re-decoding every frame.
-    fn render_attachments(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        attachments: &[NoteAttachment],
-    ) {
-        use ratatui_image::StatefulImage;
-        const IMG_ROWS: u16 = 8;
         let mut y = area.y;
         let bottom = area.y + area.height;
-        for (i, att) in attachments.iter().enumerate() {
+        for (i, seg) in segments.iter().enumerate() {
             if y >= bottom {
+                if i < segments.len() {
+                    // Tail too big — drop a marker on the last row.
+                    let p = Paragraph::new(Span::styled(
+                        format!("  …{} more segment(s) clipped", segments.len() - i),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                    let last = Rect {
+                        x: area.x,
+                        y: bottom.saturating_sub(1),
+                        width: area.width,
+                        height: 1,
+                    };
+                    frame.render_widget(p, last);
+                }
                 break;
             }
-            let row_height = IMG_ROWS.min(bottom - y);
-            if row_height < 3 {
-                // Not enough room for a meaningful thumbnail; show a
-                // collapsed marker so the user knows more attachments
-                // exist but the pane is too short.
-                let marker = format!(
-                    "  …{} more attachment(s) hidden",
-                    attachments.len() - i
-                );
-                let p = Paragraph::new(Span::styled(
-                    marker,
-                    Style::default().fg(Color::DarkGray),
-                ));
-                frame.render_widget(
-                    p,
-                    Rect { x: area.x, y, width: area.width, height: 1 },
-                );
-                break;
-            }
-            let img_area = Rect {
-                x: area.x,
-                y,
-                width: area.width,
-                height: row_height.saturating_sub(1),
-            };
-            let caption_area = Rect {
-                x: area.x,
-                y: y + img_area.height,
-                width: area.width,
-                height: 1,
-            };
-            // Decode + cache on first sight; reuse otherwise.
-            let id = att.id.clone();
-            if !self.image_cache.contains_key(&id) {
-                if let Some(proto) = self.decode_attachment(&id) {
-                    self.image_cache.insert(id.clone(), proto);
+            match seg {
+                BodySegment::Text(text) => {
+                    let lines: Vec<Line<'static>> = text
+                        .split('\n')
+                        .map(|raw| highlight_wiki_links(raw, &known_titles))
+                        .collect();
+                    // Estimate height: a wrapped Paragraph uses
+                    // ⌈chars / width⌉ rows per line, but we don't
+                    // have render-time width math here — use raw
+                    // line count and let Paragraph wrap inside the
+                    // area we allocate. Cap to remaining vertical
+                    // room so we don't overshoot.
+                    let want = lines.len() as u16;
+                    let height = want.min(bottom - y).max(1);
+                    let rect = Rect {
+                        x: area.x,
+                        y,
+                        width: area.width,
+                        height,
+                    };
+                    let p = Paragraph::new(ratatui::text::Text::from(lines))
+                        .wrap(Wrap { trim: false });
+                    frame.render_widget(p, rect);
+                    y += height;
+                }
+                BodySegment::ImageRef { id, alt } => {
+                    let att = attachments.iter().find(|a| a.id == *id);
+                    let row_height = IMG_ROWS.min(bottom - y);
+                    if row_height < 3 {
+                        let p = Paragraph::new(Span::styled(
+                            "  [image clipped]",
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                        frame.render_widget(
+                            p,
+                            Rect { x: area.x, y, width: area.width, height: 1 },
+                        );
+                        y += 1;
+                        continue;
+                    }
+                    let img_area = Rect {
+                        x: area.x,
+                        y,
+                        width: area.width,
+                        height: row_height.saturating_sub(1),
+                    };
+                    let caption_area = Rect {
+                        x: area.x,
+                        y: y + img_area.height,
+                        width: area.width,
+                        height: 1,
+                    };
+                    let id_key = id.clone();
+                    if !self.image_cache.contains_key(&id_key) {
+                        if let Some(proto) = self.decode_attachment(&id_key) {
+                            self.image_cache.insert(id_key.clone(), proto);
+                        }
+                    }
+                    if let Some(proto) = self.image_cache.get_mut(&id_key) {
+                        frame.render_stateful_widget(
+                            StatefulImage::default(),
+                            img_area,
+                            proto,
+                        );
+                    } else {
+                        let p = Paragraph::new(Span::styled(
+                            format!("  [missing image: {id}]"),
+                            Style::default().fg(Color::LightRed),
+                        ));
+                        frame.render_widget(p, img_area);
+                    }
+                    let caption_text = match att {
+                        Some(a) => format!(
+                            "  {} · {}×{} · {} KB",
+                            if !alt.is_empty() { alt.as_str() } else { a.alt.as_str() },
+                            a.width,
+                            a.height,
+                            a.bytes_len / 1024,
+                        ),
+                        None => format!("  {alt} · (orphan ref · {id})"),
+                    };
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(
+                            caption_text,
+                            Style::default().fg(Color::DarkGray),
+                        )),
+                        caption_area,
+                    );
+                    y += row_height;
                 }
             }
-            if let Some(proto) = self.image_cache.get_mut(&id) {
-                frame.render_stateful_widget(StatefulImage::default(), img_area, proto);
-            } else {
-                let p = Paragraph::new(Span::styled(
-                    format!("  [{i}] (decode failed for {})", att.id),
-                    Style::default().fg(Color::LightRed),
-                ));
-                frame.render_widget(p, img_area);
-            }
-            let caption = format!(
-                "  [{i}] {} · {}×{} · {} KB · {}",
-                att.alt,
-                att.width,
-                att.height,
-                att.bytes_len / 1024,
-                att.kind,
-            );
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    caption,
-                    Style::default().fg(Color::DarkGray),
-                )),
-                caption_area,
-            );
-            y += row_height;
         }
     }
 
@@ -1653,6 +1693,84 @@ fn render_frontmatter(tags: &[String], pinned: bool) -> String {
 /// case-insensitively) render cyan + underlined; unresolved
 /// render red so the user can see broken references. The whole
 /// remaining context renders in the default style.
+/// One piece of a note body after splitting on inline image refs.
+/// Pure text (possibly multi-line) renders as a wrapped Paragraph;
+/// `ImageRef` claims its own vertical block.
+enum BodySegment {
+    Text(String),
+    ImageRef { id: String, alt: String },
+}
+
+/// Parse a note body into alternating Text and ImageRef segments.
+/// Inline images use markdown-image syntax with a `kludge://image/`
+/// URL scheme:
+///
+/// ```text
+/// ![alt text](kludge://image/<id>)
+/// ```
+///
+/// Only references that appear *on their own line* (possibly with
+/// leading whitespace) become standalone image blocks. Inline refs
+/// embedded inside a sentence stay as plain text — they'd need
+/// custom paragraph layout to render mid-line and that's out of
+/// today's scope.
+fn parse_body_segments(body: &str) -> Vec<BodySegment> {
+    let mut out: Vec<BodySegment> = Vec::new();
+    let mut text_buf = String::new();
+    for line in body.split('\n') {
+        if let Some((alt, id)) = parse_image_line(line) {
+            if !text_buf.is_empty() {
+                // Trim trailing newline so the Paragraph doesn't add
+                // a blank row before the image.
+                while text_buf.ends_with('\n') {
+                    text_buf.pop();
+                }
+                if !text_buf.is_empty() {
+                    out.push(BodySegment::Text(std::mem::take(&mut text_buf)));
+                } else {
+                    text_buf.clear();
+                }
+            }
+            out.push(BodySegment::ImageRef { id, alt });
+        } else {
+            text_buf.push_str(line);
+            text_buf.push('\n');
+        }
+    }
+    if !text_buf.is_empty() {
+        while text_buf.ends_with('\n') {
+            text_buf.pop();
+        }
+        if !text_buf.is_empty() {
+            out.push(BodySegment::Text(text_buf));
+        }
+    }
+    out
+}
+
+/// Recognise `![alt](kludge://image/<id>)` on its own line (leading
+/// whitespace tolerated). Returns `(alt, id)` on match.
+fn parse_image_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix("![")?;
+    let alt_end = rest.find("](")?;
+    let alt = rest[..alt_end].to_string();
+    let after = &rest[alt_end + 2..];
+    let url_end = after.find(')')?;
+    let url = &after[..url_end];
+    let after_close = after[url_end + 1..].trim();
+    if !after_close.is_empty() {
+        // Trailing garbage on the same line — treat as prose so the
+        // user sees what they wrote.
+        return None;
+    }
+    let id = url.strip_prefix("kludge://image/")?;
+    if id.is_empty() {
+        return None;
+    }
+    Some((alt, id.to_string()))
+}
+
 fn highlight_wiki_links(line: &str, known_titles: &BTreeSet<String>) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let bytes = line.as_bytes();
@@ -1921,6 +2039,81 @@ mod attachment_tests {
         assert_eq!(back.attachments[0].kind, "image/png");
         assert_eq!(back.attachments[0].width, 800);
         assert_eq!(back.attachments[0].bytes_len, 4096);
+    }
+
+    #[test]
+    fn body_segments_pure_text() {
+        let segs = parse_body_segments("hello\nworld");
+        assert_eq!(segs.len(), 1);
+        match &segs[0] {
+            BodySegment::Text(s) => assert_eq!(s, "hello\nworld"),
+            _ => panic!("expected Text"),
+        }
+    }
+
+    #[test]
+    fn body_segments_text_image_text() {
+        let body = "intro line\n![shot](kludge://image/abc123)\noutro line\n";
+        let segs = parse_body_segments(body);
+        assert_eq!(segs.len(), 3);
+        match &segs[0] {
+            BodySegment::Text(s) => assert_eq!(s, "intro line"),
+            _ => panic!("seg 0 should be text"),
+        }
+        match &segs[1] {
+            BodySegment::ImageRef { id, alt } => {
+                assert_eq!(id, "abc123");
+                assert_eq!(alt, "shot");
+            }
+            _ => panic!("seg 1 should be image"),
+        }
+        match &segs[2] {
+            BodySegment::Text(s) => assert_eq!(s, "outro line"),
+            _ => panic!("seg 2 should be text"),
+        }
+    }
+
+    #[test]
+    fn body_segments_back_to_back_images() {
+        let body = "![a](kludge://image/a)\n![b](kludge://image/b)\n";
+        let segs = parse_body_segments(body);
+        assert_eq!(segs.len(), 2);
+        for seg in &segs {
+            assert!(matches!(seg, BodySegment::ImageRef { .. }));
+        }
+    }
+
+    #[test]
+    fn image_line_with_trailing_text_falls_through_as_prose() {
+        // Mid-sentence refs aren't supported in v1 — render as prose.
+        let body = "see ![pic](kludge://image/x) here";
+        let segs = parse_body_segments(body);
+        assert_eq!(segs.len(), 1);
+        assert!(matches!(segs[0], BodySegment::Text(_)));
+    }
+
+    #[test]
+    fn image_line_with_other_url_scheme_falls_through() {
+        let body = "![pic](https://example.com/x.png)";
+        let segs = parse_body_segments(body);
+        assert_eq!(segs.len(), 1);
+        assert!(matches!(segs[0], BodySegment::Text(_)));
+    }
+
+    #[test]
+    fn image_line_with_leading_whitespace_is_recognised() {
+        let body = "    ![pic](kludge://image/x)";
+        let segs = parse_body_segments(body);
+        assert_eq!(segs.len(), 1);
+        assert!(matches!(segs[0], BodySegment::ImageRef { .. }));
+    }
+
+    #[test]
+    fn empty_id_is_rejected() {
+        let body = "![pic](kludge://image/)";
+        let segs = parse_body_segments(body);
+        assert_eq!(segs.len(), 1);
+        assert!(matches!(segs[0], BodySegment::Text(_)));
     }
 
     #[test]
