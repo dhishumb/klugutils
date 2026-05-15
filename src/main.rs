@@ -172,7 +172,11 @@ fn App() -> Element {
         let show = MenuItem::with_id(MenuId::new(SHOW_ID), "Show Hoarder", true, None);
         let settings_item =
             MenuItem::with_id(MenuId::new(SETTINGS_ID), "Settings…", true, None);
-        let quit = MenuItem::with_id(MenuId::new(QUIT_ID), "Quit Hoarder", true, None);
+        // Use muda's predefined Quit item — on macOS this dispatches via
+        // NSApplication.terminate: instead of going through our custom event
+        // handler. If muda → dioxus → our handler is silently broken for
+        // tray clicks, this path bypasses it entirely.
+        let quit = PredefinedMenuItem::quit(Some("Quit Hoarder"));
         let _ = menu.append_items(&[
             &show,
             &settings_item,
