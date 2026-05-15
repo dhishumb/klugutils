@@ -203,8 +203,11 @@ fn App() -> Element {
                     toggle_popup(&window);
                 }
             }
-            QUIT_ID => std::process::exit(0),
-            _ => {}
+            QUIT_ID => {
+                eprintln!("hoarder: quit");
+                std::process::exit(0);
+            }
+            other => eprintln!("hoarder: unknown tray menu id {other:?}"),
         });
     }
 

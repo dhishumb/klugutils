@@ -176,6 +176,24 @@ pub fn SettingsPanel(on_close: EventHandler<()>) -> Element {
                 }
 
                 ConfigPathRow {}
+
+                div {
+                    style: "margin-top:18px; padding-top:12px; border-top:1px solid var(--hoarder-border); \
+                            display:flex; justify-content:flex-end;",
+                    button {
+                        style: "background:rgba(220,60,60,0.18); \
+                                border:1px solid rgba(220,60,60,0.40); \
+                                color:inherit; cursor:pointer; font-size:12px; padding:5px 12px; \
+                                border-radius:5px; line-height:1;",
+                        onclick: move |_| {
+                            eprintln!("hoarder: quit (from Settings)");
+                            std::process::exit(0);
+                            #[allow(unreachable_code)]
+                            ()
+                        },
+                        "Quit Hoarder"
+                    }
+                }
             }
         }
     }
