@@ -1,0 +1,130 @@
+//! At-rest encryption for the persisted clipboard files (`history.json`,
+//! `permanent.json`, `secrets.json`).
+//!
+//! - Key: 32 random bytes generated once and stored in `~/.hoarder/.key`
+//!   with mode `0600` (owner-only). On Unix the file permissions are the
+//!   primary access control. We avoid the OS keychain for the *encryption
+//!   key itself* because `cargo run` rebuilds change the binary identity
+//!   and macOS Keychain Services then refuses to hand the entry back —
+//!   awful dev experience. Individual user-defined Secrets still live in
+//!   the keychain (one entry per secret, accessed by the same binary in
+//!   the same session).
+//! - AEAD: XChaCha20-Poly1305 with a fresh random 24-byte nonce per write.
+//! - File format: `b"HRDR1\0" | nonce(24) | ciphertext+tag`.
+//!
+//! `decrypt` returns `None` for any input that doesn't start with the magic
+//! header — callers can use that to fall back to a legacy plaintext-JSON
+//! parse for one-time migration.
+
+use std::sync::OnceLock;
+
+use chacha20poly1305::aead::rand_core::RngCore;
+use chacha20poly1305::aead::{Aead, KeyInit, OsRng};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+
+const MAGIC: &[u8; 6] = b"HRDR1\0";
+const NONCE_LEN: usize = 24;
+const KEY_FILE: &str = ".key";
+
+static KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+
+fn load_or_create_key() -> Option<[u8; 32]> {
+    let path = crate::paths::file(KEY_FILE)?;
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        if let Some(bytes) = from_hex(s.trim()) {
+            if bytes.len() == 32 {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&bytes);
+                return Some(k);
+            }
+        }
+        eprintln!("hoarder: encryption key file is malformed; regenerating");
+    }
+    let mut k = [0u8; 32];
+    OsRng.fill_bytes(&mut k);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = std::fs::write(&path, to_hex(&k)) {
+        eprintln!("hoarder: failed to write key file: {e}");
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Some(k)
+}
+
+fn key() -> Option<[u8; 32]> {
+    *KEY.get_or_init(load_or_create_key)
+}
+
+pub fn encrypt(plaintext: &[u8]) -> Option<Vec<u8>> {
+    let key = key()?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&key).ok()?;
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = XNonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher.encrypt(nonce, plaintext).ok()?;
+    let mut out = Vec::with_capacity(MAGIC.len() + NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Some(out)
+}
+
+pub fn decrypt(blob: &[u8]) -> Option<Vec<u8>> {
+    if blob.len() < MAGIC.len() + NONCE_LEN {
+        return None;
+    }
+    if &blob[..MAGIC.len()] != MAGIC {
+        return None;
+    }
+    let key = key()?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&key).ok()?;
+    let nonce = XNonce::from_slice(&blob[MAGIC.len()..MAGIC.len() + NONCE_LEN]);
+    let ciphertext = &blob[MAGIC.len() + NONCE_LEN..];
+    cipher.decrypt(nonce, ciphertext).ok()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(hex_nibble(b >> 4));
+        s.push(hex_nibble(b & 0xf));
+    }
+    s
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let hi = nibble_val(chunk[0])?;
+        let lo = nibble_val(chunk[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn hex_nibble(n: u8) -> char {
+    match n {
+        0..=9 => (b'0' + n) as char,
+        10..=15 => (b'a' + n - 10) as char,
+        _ => '?',
+    }
+}
+
+fn nibble_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}

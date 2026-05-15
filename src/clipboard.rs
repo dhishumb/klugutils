@@ -1,0 +1,379 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use clipboard_rs::{
+    Clipboard, ClipboardContext, ClipboardHandler, ClipboardWatcher, ClipboardWatcherContext,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::config;
+use crate::crypto;
+use crate::secrets::{self, SecretRef};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: u64,
+    pub text: String,
+    pub captured_at: SystemTime,
+}
+
+#[derive(Default)]
+struct State {
+    history: VecDeque<Entry>,
+    permanent: Vec<Entry>,
+    secrets: Vec<SecretRef>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    pub permanent: Vec<Entry>,
+    pub history: Vec<Entry>,
+    pub secrets: Vec<SecretRef>,
+}
+
+#[derive(Clone, Debug)]
+pub enum SlotItem {
+    Entry(Entry),
+    Secret(SecretRef),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    Pinned,
+    Recent,
+}
+
+impl Snapshot {
+    pub fn len(&self) -> usize {
+        self.permanent.len() + self.history.len() + self.secrets.len()
+    }
+    pub fn nth(&self, idx: usize) -> Option<SlotItem> {
+        let p = self.permanent.len();
+        let h = self.history.len();
+        if idx < p {
+            Some(SlotItem::Entry(self.permanent[idx].clone()))
+        } else if idx < p + h {
+            Some(SlotItem::Entry(self.history[idx - p].clone()))
+        } else if idx < p + h + self.secrets.len() {
+            Some(SlotItem::Secret(self.secrets[idx - p - h].clone()))
+        } else {
+            None
+        }
+    }
+}
+
+static STATE: OnceLock<Arc<Mutex<State>>> = OnceLock::new();
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn snapshot() -> Snapshot {
+    let s = state().lock().unwrap();
+    Snapshot {
+        permanent: s.permanent.clone(),
+        history: s.history.iter().cloned().collect(),
+        secrets: s.secrets.clone(),
+    }
+}
+
+fn state() -> &'static Arc<Mutex<State>> {
+    STATE.get_or_init(|| Arc::new(Mutex::new(State::default())))
+}
+
+pub fn start_capture() {
+    if let Some(items) = load_permanent() {
+        let max_id = items.iter().map(|e| e.id).max().unwrap_or(0);
+        if max_id >= NEXT_ID.load(Ordering::Relaxed) {
+            NEXT_ID.store(max_id + 1, Ordering::Relaxed);
+        }
+        state().lock().unwrap().permanent = items;
+    }
+    let secret_refs = secrets::load_metadata();
+    if !secret_refs.is_empty() {
+        let max_id = secret_refs.iter().map(|s| s.id).max().unwrap_or(0);
+        if max_id >= NEXT_ID.load(Ordering::Relaxed) {
+            NEXT_ID.store(max_id + 1, Ordering::Relaxed);
+        }
+        state().lock().unwrap().secrets = secret_refs;
+    }
+    if config::get().persist_history {
+        if let Some(items) = load_history() {
+            let max_id = items.iter().map(|e| e.id).max().unwrap_or(0);
+            if max_id >= NEXT_ID.load(Ordering::Relaxed) {
+                NEXT_ID.store(max_id + 1, Ordering::Relaxed);
+            }
+            let cap = config::get().history_size.max(1);
+            let mut s = state().lock().unwrap();
+            for entry in items.into_iter().take(cap) {
+                s.history.push_back(entry);
+            }
+            drop(s);
+            // Re-save immediately so any legacy plaintext file gets rewritten
+            // encrypted at startup, without waiting for the next mutation.
+            save_history();
+        }
+    }
+    // Same for permanent — re-save to ensure encryption.
+    save_permanent();
+
+    std::thread::spawn(move || {
+        if let Ok(ctx) = ClipboardContext::new()
+            && !is_sensitive_payload(&ctx)
+            && let Ok(text) = ctx.get_text()
+        {
+            push_text(text);
+        }
+
+        let watcher = ClipboardWatcherContext::<Handler>::new();
+        let mut watcher = match watcher {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("hoarder: clipboard watcher init failed: {e:?}");
+                return;
+            }
+        };
+        watcher.add_handler(Handler);
+        watcher.start_watch();
+    });
+}
+
+struct Handler;
+
+impl ClipboardHandler for Handler {
+    fn on_clipboard_change(&mut self) {
+        if let Ok(ctx) = ClipboardContext::new() {
+            if is_sensitive_payload(&ctx) {
+                eprintln!("hoarder: skipped sensitive clipboard payload");
+                return;
+            }
+            if let Ok(text) = ctx.get_text() {
+                push_text(text);
+            }
+        }
+    }
+}
+
+/// Returns true if the current clipboard advertises a UTI signalling that the
+/// payload is sensitive (password managers / keychain tooling set these). Best
+/// described at <https://nspasteboard.org>.
+fn is_sensitive_payload(ctx: &ClipboardContext) -> bool {
+    if !config::get().skip_sensitive_clipboard {
+        return false;
+    }
+    let Ok(formats) = ctx.available_formats() else {
+        return false;
+    };
+    formats.iter().any(|f| {
+        matches!(
+            f.as_str(),
+            "org.nspasteboard.ConcealedType"
+                | "org.nspasteboard.TransientType"
+                | "org.nspasteboard.AutoGeneratedType"
+                | "com.agilebits.onepassword.concealed"
+                | "com.apple.is-sensitive"
+        )
+    })
+}
+
+fn push_text(text: String) {
+    if text.is_empty() {
+        return;
+    }
+    let cfg = config::get();
+    if cfg.capture_paused {
+        return;
+    }
+    let mut s = state().lock().unwrap();
+    if s.history.front().is_some_and(|e| e.text == text) {
+        return;
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let cap = cfg.history_size.max(1);
+    s.history.push_front(Entry {
+        id,
+        text,
+        captured_at: SystemTime::now(),
+    });
+    while s.history.len() > cap {
+        s.history.pop_back();
+    }
+    drop(s);
+    save_history();
+}
+
+/// Move an entry from history → permanent (pin) or permanent → history-front (unpin).
+/// Returns the new pinned state, or None if the id wasn't found anywhere.
+pub fn toggle_pin(id: u64) -> Option<bool> {
+    let mut s = state().lock().unwrap();
+
+    if let Some(idx) = s.permanent.iter().position(|e| e.id == id) {
+        let entry = s.permanent.remove(idx);
+        s.history.push_front(entry);
+        let cap = config::get().history_size.max(1);
+        while s.history.len() > cap {
+            s.history.pop_back();
+        }
+        drop(s);
+        save_permanent();
+        save_history();
+        eprintln!("hoarder: unpinned #{id}");
+        return Some(false);
+    }
+
+    if let Some(idx) = s.history.iter().position(|e| e.id == id) {
+        let entry = s.history.remove(idx).unwrap();
+        s.permanent.push(entry);
+        drop(s);
+        save_permanent();
+        save_history();
+        eprintln!("hoarder: pinned #{id}");
+        return Some(true);
+    }
+
+    None
+}
+
+/// Convert an existing history/permanent entry into a secret. Stores the value
+/// in the OS keychain and removes the original entry from memory + persisted
+/// permanent.json. Returns true on success.
+pub fn save_as_secret(id: u64, label: String) -> bool {
+    let mut s = state().lock().unwrap();
+
+    let value = if let Some(idx) = s.history.iter().position(|e| e.id == id) {
+        let entry = s.history.remove(idx).unwrap();
+        entry.text
+    } else if let Some(idx) = s.permanent.iter().position(|e| e.id == id) {
+        let entry = s.permanent.remove(idx);
+        entry.text
+    } else {
+        return false;
+    };
+
+    drop(s);
+
+    if let Err(e) = secrets::save(id, &value) {
+        eprintln!("hoarder: secret save failed: {e}");
+        // Put the entry back so we don't lose data
+        let mut s = state().lock().unwrap();
+        s.history.push_front(Entry {
+            id,
+            text: value,
+            captured_at: SystemTime::now(),
+        });
+        return false;
+    }
+
+    let mut s = state().lock().unwrap();
+    s.secrets.push(SecretRef {
+        id,
+        label: label.clone(),
+        created_at: SystemTime::now(),
+    });
+    let refs = s.secrets.clone();
+    drop(s);
+    secrets::save_metadata(&refs);
+    save_permanent();
+    save_history();
+    eprintln!("hoarder: saved secret #{id} {label:?}");
+    true
+}
+
+pub fn delete_secret(id: u64) {
+    let mut s = state().lock().unwrap();
+    s.secrets.retain(|r| r.id != id);
+    let refs = s.secrets.clone();
+    drop(s);
+    secrets::save_metadata(&refs);
+    let _ = secrets::delete(id);
+    eprintln!("hoarder: deleted secret #{id}");
+}
+
+fn history_path() -> Option<PathBuf> {
+    crate::paths::file("history.json")
+}
+
+fn load_history() -> Option<Vec<Entry>> {
+    let p = history_path()?;
+    let bytes = std::fs::read(&p).ok()?;
+    if let Some(plain) = crypto::decrypt(&bytes) {
+        return serde_json::from_slice::<Vec<Entry>>(&plain).ok();
+    }
+    // Legacy plaintext fallback — re-save below in start_capture once state is
+    // populated so we eagerly migrate without waiting for a mutation.
+    if let Ok(items) = serde_json::from_slice::<Vec<Entry>>(&bytes) {
+        eprintln!("hoarder: migrating history.json from plaintext to encrypted");
+        return Some(items);
+    }
+    None
+}
+
+fn save_history() {
+    if !config::get().persist_history {
+        return;
+    }
+    let Some(p) = history_path() else {
+        return;
+    };
+    let history: Vec<Entry> = state().lock().unwrap().history.iter().cloned().collect();
+    let Ok(json) = serde_json::to_vec(&history) else {
+        eprintln!("hoarder: failed to serialize history");
+        return;
+    };
+    let Some(blob) = crypto::encrypt(&json) else {
+        eprintln!("hoarder: encrypt failed; refusing to write plaintext history");
+        return;
+    };
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = std::fs::write(&p, blob) {
+        eprintln!("hoarder: failed to write history: {e}");
+    }
+}
+
+/// Wipe the persisted history file. State.history is untouched.
+pub fn clear_persisted_history() {
+    if let Some(p) = history_path() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn permanent_path() -> Option<PathBuf> {
+    crate::paths::file("permanent.json")
+}
+
+fn load_permanent() -> Option<Vec<Entry>> {
+    let p = permanent_path()?;
+    let bytes = std::fs::read(&p).ok()?;
+    if let Some(plain) = crypto::decrypt(&bytes) {
+        return serde_json::from_slice(&plain).ok();
+    }
+    if let Ok(items) = serde_json::from_slice::<Vec<Entry>>(&bytes) {
+        eprintln!("hoarder: migrating permanent.json from plaintext to encrypted");
+        return Some(items);
+    }
+    None
+}
+
+fn save_permanent() {
+    let Some(p) = permanent_path() else {
+        return;
+    };
+    let permanent = state().lock().unwrap().permanent.clone();
+    let Ok(json) = serde_json::to_vec(&permanent) else {
+        eprintln!("hoarder: failed to serialize permanent");
+        return;
+    };
+    let Some(blob) = crypto::encrypt(&json) else {
+        eprintln!("hoarder: encrypt failed; refusing to write plaintext permanent");
+        return;
+    };
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = std::fs::write(&p, blob) {
+        eprintln!("hoarder: failed to write permanent: {e}");
+    }
+}
