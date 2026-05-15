@@ -204,8 +204,8 @@ fn App() -> Element {
                 }
             }
             QUIT_ID => {
-                eprintln!("hoarder: quit");
-                std::process::exit(0);
+                eprintln!("hoarder: quit (tray menu)");
+                quit_now();
             }
             other => eprintln!("hoarder: unknown tray menu id {other:?}"),
         });
@@ -246,6 +246,14 @@ fn App() -> Element {
             }
         });
     }
+
+    // Global Cmd/Ctrl+Shift+Q to quit, as a third escape hatch.
+    let _ = use_global_shortcut("CmdOrCtrl+Shift+Q", move |state| {
+        if matches!(state, HotKeyState::Pressed) {
+            eprintln!("hoarder: quit (hotkey)");
+            quit_now();
+        }
+    });
 
     {
         let window = window.clone();
@@ -811,6 +819,19 @@ fn HistoryRow(entry: Entry, selected: bool, slot: Option<u8>, pinned: bool, flat
                            font-variant-numeric:tabular-nums;", "{len}" }
         }
     }
+}
+
+/// Terminate the process unconditionally. Uses `libc::_exit` on Unix so we
+/// skip the C-runtime `atexit` chain (some background threads / autorelease
+/// pools can hold up `std::process::exit` on macOS). Always returns `!`.
+pub fn quit_now() -> ! {
+    eprintln!("hoarder: quit_now");
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::_exit(0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::process::exit(0)
 }
 
 fn paste_slot(slot: usize, window: &DesktopContext) {

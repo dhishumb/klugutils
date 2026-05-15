@@ -186,8 +186,8 @@ pub fn SettingsPanel(on_close: EventHandler<()>) -> Element {
                                 color:inherit; cursor:pointer; font-size:12px; padding:5px 12px; \
                                 border-radius:5px; line-height:1;",
                         onclick: move |_| {
-                            eprintln!("hoarder: quit (from Settings)");
-                            std::process::exit(0);
+                            eprintln!("hoarder: quit (Settings button)");
+                            crate::quit_now();
                             #[allow(unreachable_code)]
                             ()
                         },
