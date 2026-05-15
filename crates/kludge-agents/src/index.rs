@@ -30,6 +30,12 @@ const META_TREE: &str = "coder/index/meta";
 const REPO_META_KEY: &[u8] = b"repo_meta";
 const DIR_MAP_KEY: &[u8] = b"dir_map";
 
+/// Cap on the number of symbols we append to the second-hop query.
+/// Picked empirically: more than ~8 starts to dilute the embedding
+/// (the symbol soup overwhelms the original utterance); fewer than
+/// ~3 doesn't pivot meaningfully.
+const MULTIHOP_MAX_SYMBOLS: usize = 6;
+
 /// Payload columns stored alongside the embedding in the chunks vector
 /// table. Kept as JSON for v1 — schema-aware Lance columns are a
 /// follow-up if performance ever matters.
@@ -333,6 +339,39 @@ impl Index {
         Ok(out)
     }
 
+    /// Multi-hop retrieval: do a normal `search`, mine the top hits
+    /// for declared symbols (fn / struct / class / def names plus
+    /// CamelCase identifiers), then re-search with `<query> <symbol
+    /// …>` appended and merge the two result sets. The merge dedupes
+    /// by (path, line range), keeps the better score for collisions,
+    /// and re-ranks descending. Returns at most `2 * top_k` hits so
+    /// the second hop can actually contribute new files.
+    ///
+    /// Cost: one extra embedding + vector search. Falls back to the
+    /// single-hop result when extraction yields no symbols (so the
+    /// extra trip is skipped on hits that are purely prose / config).
+    pub fn search_multihop(&self, query: &str, top_k: usize) -> Result<Vec<Hit>, String> {
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
+        let first = self.search(query, top_k)?;
+        if first.is_empty() {
+            return Ok(first);
+        }
+        let symbols = extract_symbols(&first, MULTIHOP_MAX_SYMBOLS);
+        if symbols.is_empty() {
+            return Ok(first);
+        }
+        let augmented = format!("{} {}", query, symbols.join(" "));
+        let second = match self.search(&augmented, top_k) {
+            Ok(h) => h,
+            // Second hop is best-effort — failures shouldn't poison
+            // the first-hop result the caller would otherwise get.
+            Err(_) => return Ok(first),
+        };
+        Ok(merge_hits(first, second, top_k * 2))
+    }
+
     /// Remove every stored chunk and reset the meta. Used by `!index --reset`.
     pub fn clear(&self) -> Result<(), String> {
         self.vec.clear(CHUNKS_TREE)?;
@@ -513,5 +552,284 @@ fn render_tree(paths: &[String]) -> String {
     let mut out = String::new();
     walk(&root, "", &mut out);
     out
+}
+
+/// Mine `hits` for declared symbols (fn / struct / enum / trait /
+/// type / class / def names) and return the top `limit` distinct
+/// candidates ranked by frequency across all hits. The goal isn't
+/// perfect extraction — it's "find concepts the second-hop query
+/// can pivot to."
+///
+/// Filters: skip generic noise (`Self`, `String`, `Vec`, `Option`,
+/// `Result`, …), single-char identifiers, and uppercase-only
+/// constants. The output is lowercase-deduped (so `User` and `user`
+/// don't double-count).
+fn extract_symbols(hits: &[Hit], limit: usize) -> Vec<String> {
+    use std::collections::HashMap;
+    if hits.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut counts: HashMap<String, (String, usize)> = HashMap::new();
+    for hit in hits {
+        for sym in mine_symbols_from_snippet(&hit.snippet) {
+            let key = sym.to_lowercase();
+            let entry = counts.entry(key).or_insert_with(|| (sym.clone(), 0));
+            entry.1 += 1;
+        }
+    }
+    let mut ranked: Vec<(String, usize)> =
+        counts.into_values().map(|(orig, n)| (orig, n)).collect();
+    // Most frequent first; tie-break alphabetically for determinism
+    // (matters for tests + caching).
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.into_iter().take(limit).map(|(s, _)| s).collect()
+}
+
+fn mine_symbols_from_snippet(snippet: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in snippet.lines() {
+        let line = line.trim_start();
+        // Declaration-keyword forms: capture the next identifier.
+        // Covers Rust (fn / struct / enum / trait / type / impl),
+        // Python (def / class), JS/TS (function / class).
+        for kw in &["fn ", "struct ", "enum ", "trait ", "type ", "impl ", "def ", "class ", "function "] {
+            if let Some(rest) = strip_decl_keyword(line, kw) {
+                if let Some(name) = take_identifier(rest) {
+                    if is_useful_symbol(&name) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+    }
+    // Also pick up CamelCase identifiers that appear in expressions
+    // (`Dispatcher::handle`, `Foo { ... }`). These tend to be type
+    // names; treat repeated mentions as a signal even without a
+    // declaration line in the snippet.
+    for word in snippet.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if is_camel_case_type(word) && is_useful_symbol(word) {
+            out.push(word.to_string());
+        }
+    }
+    out
+}
+
+fn strip_decl_keyword<'a>(line: &'a str, kw: &str) -> Option<&'a str> {
+    // Accept the keyword at line start, after `pub `, or after
+    // `pub(...)`. Skip generics + `async` for Rust async fns.
+    let stripped = line
+        .strip_prefix("pub async ")
+        .or_else(|| line.strip_prefix("pub "))
+        .or_else(|| line.strip_prefix("async "))
+        .unwrap_or(line);
+    stripped.strip_prefix(kw)
+}
+
+fn take_identifier(s: &str) -> Option<String> {
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    if !(first.is_alphabetic() || first == '_') {
+        return None;
+    }
+    let mut out = String::new();
+    out.push(first);
+    for c in chars {
+        if c.is_alphanumeric() || c == '_' {
+            out.push(c);
+        } else {
+            break;
+        }
+    }
+    (out.len() >= 2).then_some(out)
+}
+
+fn is_camel_case_type(word: &str) -> bool {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else { return false };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    // Must contain at least one lowercase letter (rules out
+    // SCREAMING_CASE constants like CHUNKS_TREE → which split into
+    // CHUNKS / TREE, both rejected here).
+    if !chars.clone().any(|c| c.is_ascii_lowercase()) {
+        return false;
+    }
+    word.len() >= 3 && word.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn is_useful_symbol(name: &str) -> bool {
+    // Filter generic noise that doesn't pivot a search meaningfully.
+    // These appear in nearly every Rust snippet and tend to drag the
+    // embedding back toward "any code" rather than "this concept".
+    matches!(name.len(), 2..=64)
+        && !matches!(
+            name,
+            "Self"
+                | "self"
+                | "String"
+                | "Vec"
+                | "Option"
+                | "Some"
+                | "None"
+                | "Result"
+                | "Ok"
+                | "Err"
+                | "Box"
+                | "Arc"
+                | "Rc"
+                | "Cow"
+                | "Path"
+                | "PathBuf"
+                | "HashMap"
+                | "BTreeMap"
+                | "HashSet"
+                | "BTreeSet"
+                | "Iterator"
+                | "Default"
+                | "Clone"
+                | "Copy"
+                | "Debug"
+                | "Display"
+                | "Send"
+                | "Sync"
+                | "Drop"
+                | "From"
+                | "Into"
+                | "AsRef"
+                | "Deref"
+                | "Eq"
+                | "Ord"
+                | "Hash"
+                | "Sized"
+                | "true"
+                | "false"
+        )
+}
+
+/// Merge two hit lists (first-hop + second-hop). Dedupe by
+/// `(path, start_line, end_line)` — collisions keep the higher
+/// score. Sort by score descending, then truncate to `cap`.
+fn merge_hits(first: Vec<Hit>, second: Vec<Hit>, cap: usize) -> Vec<Hit> {
+    use std::collections::HashMap;
+    let mut by_key: HashMap<(String, u32, u32), Hit> = HashMap::new();
+    for h in first.into_iter().chain(second.into_iter()) {
+        let key = (h.path.clone(), h.start_line, h.end_line);
+        match by_key.get_mut(&key) {
+            Some(existing) if existing.score >= h.score => {}
+            _ => {
+                by_key.insert(key, h);
+            }
+        }
+    }
+    let mut out: Vec<Hit> = by_key.into_values().collect();
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out.truncate(cap);
+    out
+}
+
+#[cfg(test)]
+mod multihop_tests {
+    use super::*;
+
+    fn h(path: &str, start: u32, end: u32, score: f32, snippet: &str) -> Hit {
+        Hit {
+            repo_root: "/repo".into(),
+            path: path.into(),
+            start_line: start,
+            end_line: end,
+            score,
+            snippet: snippet.into(),
+        }
+    }
+
+    #[test]
+    fn extract_picks_fn_and_struct_names() {
+        let hits = vec![h(
+            "src/foo.rs",
+            1,
+            10,
+            0.9,
+            "pub fn dispatch(&self) -> Result<()> {\n    let d = Dispatcher::new();\n    d.handle(msg)\n}",
+        )];
+        let syms = extract_symbols(&hits, 6);
+        assert!(syms.contains(&"dispatch".to_string()), "got: {syms:?}");
+        assert!(syms.contains(&"Dispatcher".to_string()), "got: {syms:?}");
+    }
+
+    #[test]
+    fn extract_skips_generic_noise() {
+        let hits = vec![h(
+            "src/foo.rs",
+            1,
+            10,
+            0.9,
+            "let x: Vec<String> = Vec::new();\nlet y: Option<Result<()>> = None;",
+        )];
+        let syms = extract_symbols(&hits, 6);
+        for noise in &["Vec", "String", "Option", "Result", "None"] {
+            assert!(
+                !syms.contains(&noise.to_string()),
+                "noise leaked: {syms:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_ranks_by_frequency_then_alphabetical() {
+        let hits = vec![
+            h("a.rs", 1, 5, 0.9, "Dispatcher Dispatcher Worker"),
+            h("b.rs", 1, 5, 0.8, "Dispatcher Manager"),
+        ];
+        let syms = extract_symbols(&hits, 4);
+        assert_eq!(syms.first().map(String::as_str), Some("Dispatcher"));
+    }
+
+    #[test]
+    fn merge_keeps_best_score_on_collision() {
+        let a = vec![
+            h("a.rs", 1, 5, 0.6, ""),
+            h("b.rs", 1, 5, 0.4, ""),
+        ];
+        let b = vec![
+            h("a.rs", 1, 5, 0.8, ""), // higher score, same key
+            h("c.rs", 1, 5, 0.5, ""),
+        ];
+        let merged = merge_hits(a, b, 10);
+        let by_path: std::collections::HashMap<_, _> =
+            merged.iter().map(|h| (h.path.as_str(), h.score)).collect();
+        assert_eq!(by_path["a.rs"], 0.8);
+        assert_eq!(by_path["b.rs"], 0.4);
+        assert_eq!(by_path["c.rs"], 0.5);
+    }
+
+    #[test]
+    fn merge_truncates_to_cap_after_sort() {
+        let a = vec![
+            h("a.rs", 1, 5, 0.6, ""),
+            h("b.rs", 1, 5, 0.5, ""),
+        ];
+        let b = vec![
+            h("c.rs", 1, 5, 0.9, ""),
+            h("d.rs", 1, 5, 0.7, ""),
+        ];
+        let merged = merge_hits(a, b, 2);
+        assert_eq!(merged.len(), 2);
+        // Highest two are c.rs (0.9) and d.rs (0.7).
+        assert_eq!(merged[0].path, "c.rs");
+        assert_eq!(merged[1].path, "d.rs");
+    }
+
+    #[test]
+    fn mine_picks_python_def_and_class() {
+        let snippet = "class Pipeline:\n    def handle(self, msg):\n        return self.dispatch(msg)";
+        let syms = mine_symbols_from_snippet(snippet);
+        assert!(syms.contains(&"Pipeline".to_string()));
+        assert!(syms.contains(&"handle".to_string()));
+    }
 }
 

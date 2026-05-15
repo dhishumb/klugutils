@@ -339,8 +339,8 @@ the coder agent, so `!apply` works as-is on each generated step.
 
 ## Open follow-ups (out of scope today)
 
-- Persisted run history (`coder/runs` sled tree).
-- Resumable runs after restart.
+- ~~Persisted run history (`coder/runs` sled tree).~~ Shipped — `!runs` / `!run <id>`.
+- ~~Resumable runs after restart.~~ Shipped (Phase 12/2). Run state is checkpointed to `coder/runs` after the plan is parsed and again before each step is dispatched (`status = "in_flight"`, full plan + step index + test command). On chat startup any in-flight records are listed in the transcript with a hint to `!resume [id]`. `!resume` defaults to the newest in-flight run, accepts a prefix id, and rebuilds the `CoderRun` then re-dispatches the coder agent at the saved step. Generating/applying/testing/reviewing all snap back to "re-issue this step" — the in-process channels can't survive a restart, so the cleanest restart point is the step boundary.
 - Per-role token-cost surfacing in the chat footer.
 - AST-based lints (`syn` for Rust; tree-sitter for everything else).
 - Concurrent step execution where dependencies allow.

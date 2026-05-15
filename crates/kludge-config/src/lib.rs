@@ -76,6 +76,13 @@ pub struct CoderConfig {
     pub auto_index: bool,
     pub top_k: usize,
     pub step_top_k: usize,
+    /// Multi-hop retrieval: after the first vector search, extract
+    /// symbol names from the top hits, re-embed `<query> <symbol …>`,
+    /// search again, and merge. Cost is one extra embed + search per
+    /// retrieval (~100–300ms locally with nomic-embed-text). Wins
+    /// most on oblique questions ("fix the dispatcher bug" → finds
+    /// `Dispatcher`, then its call sites).
+    pub multihop_retrieval: bool,
     pub roles: CoderRoles,
     pub index: CoderIndexConfig,
     pub test: CoderTestConfig,
@@ -368,6 +375,7 @@ impl Default for CoderConfig {
             auto_index: true,
             top_k: 8,
             step_top_k: 4,
+            multihop_retrieval: true,
             roles: CoderRoles::default(),
             index: CoderIndexConfig::default(),
             test: CoderTestConfig::default(),

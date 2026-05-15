@@ -198,10 +198,12 @@ struct CoderRun {
     phase: CoderRunPhase,
 }
 
-/// On-disk JSON shape for `coder/runs`. Captured at the moment
-/// a run ends (success or abort). Plan + step descriptions are
-/// flattened to strings so the record stays small and the DB
-/// tab can decode it as JSON.
+/// On-disk JSON shape for `coder/runs`. Captured at the moment a run
+/// reaches a checkpoint (after plan-parse, between steps) and again
+/// when it terminates (success or abort). In-flight records carry the
+/// full structured plan + phase + step index so `!resume` can pick
+/// the run back up after a kludge restart; terminal records keep only
+/// the summary fields the `!runs` table needs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedRun {
     run_id: String,
@@ -218,9 +220,29 @@ struct PersistedRun {
     touched_files: Vec<String>,
     skipped_steps: Vec<usize>,
     retries_used: usize,
+    /// Resume payload — set only while a run is in-flight
+    /// (`status == "in_flight"`). All `#[serde(default)]` so terminal
+    /// records (which leave these unset) and pre-12/2 records
+    /// (which never had them) still deserialize.
+    #[serde(default)]
+    plan_full: Option<CoderPlan>,
+    #[serde(default)]
+    current_phase: Option<String>,
+    #[serde(default)]
+    step_index: usize,
+    #[serde(default)]
+    test_command: Vec<String>,
+    #[serde(default)]
+    test_label: String,
+    #[serde(default)]
+    skipped_step_ids: Vec<usize>,
 }
 
 const RUNS_TREE: &str = "coder/runs";
+/// Sentinel `status` value for resume-eligible records — anything
+/// else (incl. legacy records without the field) is treated as
+/// terminal.
+const RUN_STATUS_IN_FLIGHT: &str = "in_flight";
 
 enum CoderRunPhase {
     /// Waiting for the planner agent to finish streaming.
@@ -238,6 +260,27 @@ enum CoderRunPhase {
     /// Reviewer agent streaming; Done routed to
     /// `handle_reviewer_done`.
     Reviewing,
+}
+
+impl CoderRunPhase {
+    /// Label used in persisted in-flight records. `!resume` reads
+    /// this back; phases that can't be resumed (`Decomposing`,
+    /// `ApplyingStep`, `Testing`, `Reviewing`) map to the nearest
+    /// resume-safe phase — the user picks up at "(re-)generate this
+    /// step" semantics, which is the cleanest restart point.
+    fn resumable_label(&self) -> &'static str {
+        match self {
+            CoderRunPhase::Decomposing => "decomposing",
+            CoderRunPhase::AwaitingConfirm => "awaiting_confirm",
+            // Generating / Applying / Testing / Reviewing all snap
+            // back to "re-issue the step" on resume — the in-process
+            // channels can't be revived after a restart anyway.
+            CoderRunPhase::GeneratingStep
+            | CoderRunPhase::ApplyingStep
+            | CoderRunPhase::Testing { .. }
+            | CoderRunPhase::Reviewing => "generating_step",
+        }
+    }
 }
 
 enum TestMsg {
@@ -393,6 +436,7 @@ impl ChatPane {
             sysmon,
         };
         chat.refresh_embeddings();
+        chat.notify_in_flight_runs();
         chat
     }
 
@@ -1330,6 +1374,7 @@ impl ChatPane {
             "usage" | "cost" => self.cmd_usage(),
             "runs" => self.cmd_runs(),
             "run" => self.cmd_run(&rest),
+            "resume" => self.cmd_resume(&rest),
             other => self
                 .transcript
                 .push(Entry::Error(format!("unknown command: !{other}"))),
@@ -2065,9 +2110,17 @@ impl ChatPane {
             return;
         }
 
-        // Retrieve top-K context for the decomposer.
+        // Retrieve top-K context for the decomposer. Multi-hop when
+        // enabled (default) — pulls in the call sites of any symbols
+        // named in the first-hop snippets, which matters most at the
+        // planning step.
         let top_k = self.config.coder.top_k.max(1);
-        let hits = match self.index.search(&utterance, top_k) {
+        let retrieval = if self.config.coder.multihop_retrieval {
+            self.index.search_multihop(&utterance, top_k)
+        } else {
+            self.index.search(&utterance, top_k)
+        };
+        let hits = match retrieval {
             Ok(h) => h,
             Err(e) => {
                 self.transcript
@@ -2190,6 +2243,11 @@ impl ChatPane {
                     run.plan = Some(plan);
                     run.phase = CoderRunPhase::AwaitingConfirm;
                 }
+                // Resume checkpoint #1: plan parsed. Even before the
+                // user confirms we want this on disk — if kludge
+                // crashes mid-y/n the user can come back and resume
+                // (which restarts at step 0 of the saved plan).
+                self.persist_in_flight();
             }
             None => {
                 self.transcript.push(Entry::Error(
@@ -2611,7 +2669,12 @@ impl ChatPane {
         let total_steps = plan.steps.len();
         let step_index = run.step_index;
         let query = build_step_query(&step);
-        let hits = match self.index.search(&query, step_top_k) {
+        let retrieval = if self.config.coder.multihop_retrieval {
+            self.index.search_multihop(&query, step_top_k)
+        } else {
+            self.index.search(&query, step_top_k)
+        };
+        let hits = match retrieval {
             Ok(h) => h,
             Err(e) => {
                 self.transcript
@@ -2644,6 +2707,11 @@ impl ChatPane {
         if let Some(run) = self.coder_run.as_mut() {
             run.phase = CoderRunPhase::GeneratingStep;
         }
+        // Resume checkpoint #2: just dispatched the coder agent for
+        // this step. If kludge dies during generation / apply /
+        // testing, `!resume <id>` jumps back here and re-issues the
+        // prompt for `step_index`.
+        self.persist_in_flight();
     }
 
     fn finalize_coder_run(&mut self) {
@@ -3429,6 +3497,7 @@ impl ChatPane {
             "!usage / !cost       per-agent token totals (session)",
             "!runs                list persisted coder runs (newest first)",
             "!run <id>            dump one persisted run in full",
+            "!resume [id]         resume an in-flight coder run (default: newest)",
             "!norag <prompt>      one-shot: skip RAG augmentation for this turn",
             "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
         ];
@@ -3463,6 +3532,7 @@ impl ChatPane {
             .map(|p| p.display().to_string())
             .collect();
         let skipped: Vec<usize> = run.skipped_steps.iter().copied().collect();
+        let in_flight = status == RUN_STATUS_IN_FLIGHT;
         let record = PersistedRun {
             run_id: run.run_id.clone(),
             utterance: run.utterance.clone(),
@@ -3476,12 +3546,32 @@ impl ChatPane {
             plan_summary,
             steps,
             touched_files,
-            skipped_steps: skipped,
+            skipped_steps: skipped.clone(),
             retries_used: run.retries_used,
+            // Resume payload — kept only on in-flight checkpoints.
+            // Terminal records strip them to keep the row small.
+            plan_full: in_flight.then(|| run.plan.clone()).flatten(),
+            current_phase: in_flight.then(|| run.phase.resumable_label().to_string()),
+            step_index: if in_flight { run.step_index } else { 0 },
+            test_command: if in_flight { run.test_command.clone() } else { Vec::new() },
+            test_label: if in_flight { run.test_label.clone() } else { String::new() },
+            skipped_step_ids: if in_flight { skipped } else { Vec::new() },
         };
         if let Ok(bytes) = serde_json::to_vec(&record) {
             let _ = self.kv.put(RUNS_TREE, run.run_id.as_bytes(), &bytes);
         }
+    }
+
+    /// Snapshot the current `coder_run` to disk as an in-flight
+    /// record. Called at every resume-safe checkpoint: after the plan
+    /// is parsed, and just before each step's coder-agent dispatch.
+    /// No-op when no run is active or the run lacks a plan.
+    fn persist_in_flight(&self) {
+        let Some(run) = self.coder_run.as_ref() else { return };
+        if run.plan.is_none() {
+            return;
+        }
+        self.persist_run(run, RUN_STATUS_IN_FLIGHT);
     }
 
     /// `!runs` — list persisted coder runs, newest first.
@@ -3589,6 +3679,151 @@ impl ChatPane {
         if r.retries_used > 0 {
             self.transcript
                 .push(Entry::System(format!("  retries:   {}", r.retries_used)));
+        }
+    }
+
+    /// `!resume [id]` — pick up a coder run that was checkpointed
+    /// before kludge exited. With no id, picks the newest in-flight
+    /// record; with an id (full or prefix), looks that one up. Bails
+    /// out if the record is terminal (`completed` / `aborted` / …)
+    /// or has no plan to resume from. Re-dispatches the coder agent
+    /// for the saved `step_index`; downstream steps then proceed
+    /// as if no restart happened.
+    fn cmd_resume(&mut self, rest: &[&str]) {
+        if self.coder_run.is_some() {
+            self.transcript.push(Entry::Error(
+                "a coder run is already in progress · abort it first (n/q at confirm)".into(),
+            ));
+            return;
+        }
+        let record = match rest.first() {
+            Some(id) => self.load_persisted_run(id),
+            None => self.find_latest_in_flight_run(),
+        };
+        let Some(record) = record else {
+            let msg = match rest.first() {
+                Some(id) => format!("no run matching `{id}`"),
+                None => "no in-flight coder runs to resume (see !runs)".into(),
+            };
+            self.transcript.push(Entry::Error(msg));
+            return;
+        };
+        if record.status != RUN_STATUS_IN_FLIGHT {
+            self.transcript.push(Entry::Error(format!(
+                "run {} is terminal (status: {}) · nothing to resume",
+                record.run_id, record.status
+            )));
+            return;
+        }
+        let Some(plan) = record.plan_full.clone() else {
+            self.transcript.push(Entry::Error(format!(
+                "run {} has no saved plan (pre-12/2 record) · cannot resume",
+                record.run_id
+            )));
+            return;
+        };
+        let total = plan.steps.len();
+        let resume_step = record.step_index.min(total.saturating_sub(1));
+        self.transcript.push(Entry::System(format!(
+            "resuming run {} · step {}/{} · phase: {}",
+            record.run_id,
+            resume_step + 1,
+            total,
+            record.current_phase.as_deref().unwrap_or("generating_step"),
+        )));
+        self.coder_run = Some(CoderRun {
+            run_id: record.run_id.clone(),
+            started_at: record.started_at,
+            utterance: record.utterance.clone(),
+            planner_agent: record.planner_agent.clone(),
+            coder_agent: record.coder_agent.clone(),
+            reviewer_agent: record.reviewer_agent.clone(),
+            repo_root: PathBuf::from(&record.repo_root),
+            test_command: record.test_command.clone(),
+            test_label: if record.test_label.is_empty() {
+                "(none)".into()
+            } else {
+                record.test_label.clone()
+            },
+            plan: Some(plan),
+            step_index: resume_step,
+            touched_files: record
+                .touched_files
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+            skipped_steps: record.skipped_step_ids.iter().copied().collect(),
+            retries_used: record.retries_used,
+            phase: CoderRunPhase::GeneratingStep,
+        });
+        // Dispatch the coder agent at the saved `step_index` without
+        // advancing it. `start_coder_step` walks past pre-skipped
+        // steps and re-issues the prompt; the persist-after-dispatch
+        // line inside it writes a fresh in-flight checkpoint.
+        self.start_coder_step();
+    }
+
+    fn load_persisted_run(&self, id: &str) -> Option<PersistedRun> {
+        let exact = self
+            .kv
+            .get(RUNS_TREE, id.as_bytes())
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<PersistedRun>(&b).ok());
+        if exact.is_some() {
+            return exact;
+        }
+        // Prefix lookup so the user can paste the first few hex chars.
+        let entries = self.kv.iter(RUNS_TREE, 0, 512).ok()?;
+        entries.into_iter().find_map(|(k, v)| {
+            let key = std::str::from_utf8(&k).ok()?;
+            key.starts_with(id)
+                .then(|| serde_json::from_slice::<PersistedRun>(&v).ok())
+                .flatten()
+        })
+    }
+
+    fn find_latest_in_flight_run(&self) -> Option<PersistedRun> {
+        let entries = self.kv.iter(RUNS_TREE, 0, 512).ok()?;
+        let mut in_flight: Vec<PersistedRun> = entries
+            .into_iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<PersistedRun>(&v).ok())
+            .filter(|r| r.status == RUN_STATUS_IN_FLIGHT)
+            .collect();
+        in_flight.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        in_flight.into_iter().next()
+    }
+
+    /// Surface in-flight runs at chat-pane startup so the user knows
+    /// they can `!resume <id>` to pick up where they left off. No-op
+    /// when there are none. Called once from `Chat::new`.
+    fn notify_in_flight_runs(&mut self) {
+        let entries = match self.kv.iter(RUNS_TREE, 0, 512) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        let in_flight: Vec<PersistedRun> = entries
+            .into_iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<PersistedRun>(&v).ok())
+            .filter(|r| r.status == RUN_STATUS_IN_FLIGHT)
+            .collect();
+        if in_flight.is_empty() {
+            return;
+        }
+        let s = if in_flight.len() == 1 { "" } else { "s" };
+        self.transcript.push(Entry::System(format!(
+            "found {} in-flight coder run{s} · !resume [id] to continue · !runs to list",
+            in_flight.len()
+        )));
+        for r in in_flight.iter().take(3) {
+            let utt: String = r.utterance.chars().take(50).collect();
+            self.transcript.push(Entry::System(format!(
+                "  {}  step {}/{}  {}",
+                r.run_id,
+                r.step_index + 1,
+                r.steps.len().max(1),
+                utt,
+            )));
         }
     }
 

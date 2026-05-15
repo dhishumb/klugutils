@@ -38,6 +38,28 @@ Tabs may surface a `ChatContext` (in `kludge-tab-api`) summarizing
 their current state; chat queries about "this URL" / "this entry"
 get the relevant payload as an `Attachment`.
 
+## Multi-hop retrieval (`Index::search_multihop`)
+
+`!agent` retrieval calls go through `search_multihop` (when
+`[coder] multihop_retrieval = true`, default) instead of plain
+`search`. Flow:
+
+1. First-hop vector search on the original query.
+2. Mine declared symbols (`fn` / `struct` / `enum` / `trait` /
+   `type` / `impl` / `def` / `class` / `function` names plus
+   CamelCase type identifiers) from the top hits, filtering out
+   generic noise (`Vec`, `Option`, `Result`, `String`, …).
+3. Re-embed `<original query> <symbol …>` (cap 6 symbols) and run
+   a second search.
+4. Merge: dedupe by (path, line range), keep the better score on
+   collisions, re-rank, truncate to `2 × top_k`.
+
+Falls back to first-hop result if extraction yields no symbols or
+the second hop errors. Plain `Index::search` is unchanged — only
+the two `!agent` callsites in `chat.rs` opt in (decomposer kickoff
++ per-step retrieval). Other consumers (`!search`, RAG-augmented
+help in `pick_targets`, the DB tab) continue to use single-hop.
+
 ## Phase 5b — RAG-augmented ollama prompts (queued)
 
 Goal: when an ollama-routed prompt arrives, query
