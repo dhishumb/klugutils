@@ -1105,9 +1105,11 @@ type SessionId = usize;
 /// this session was active. They survive the park so responses
 /// arriving on this session's reader still resolve their callers.
 struct ParkedSession {
-    id: SessionId,
-    /// Human-readable label for logs / future UI ("parent",
-    /// "child(node:13357)", …).
+    /// Human-readable label for logs ("parent", "child(node:13357)",
+    /// "session-3", …). Read by the auto-promote trace line so
+    /// debugging multi-session issues doesn't reduce to bare ids.
+    /// The owning `SessionId` is the `parked_sessions` HashMap key —
+    /// no need to duplicate it on the struct.
     label: String,
     writer: server::DapWriter,
     state: Arc<AsyncMutex<ActorState>>,
@@ -1250,11 +1252,11 @@ async fn run_actor(
                         let parked_state = std::mem::replace(&mut state, fresh_state);
                         let parked_next =
                             std::mem::replace(&mut next_after_initialize, None);
+                        let parked_id = active_session_id;
                         parked_sessions.insert(
-                            active_session_id,
+                            parked_id,
                             ParkedSession {
-                                id: active_session_id,
-                                label: parked_label,
+                                label: parked_label.clone(),
                                 writer: parked_writer,
                                 state: parked_state,
                                 next_after_initialize: parked_next,
@@ -1262,8 +1264,8 @@ async fn run_actor(
                         );
                         active_session_id = new_id;
                         trace.log_note(&format!(
-                            "child session {new_id} connected; parent session parked \
-                             (will send {request_command} after initialize)"
+                            "child session {new_id} connected; parked {parked_label} \
+                             (id {parked_id}; will send {request_command} after initialize)"
                         ));
                         // Spawn a reader for the new child tagged
                         // with its session id.
@@ -1314,8 +1316,9 @@ async fn run_actor(
                 {
                     if let Some(target) = parked_sessions.remove(&source_session) {
                         trace.log_note(&format!(
-                            "auto-promote session {source_session} → active \
-                             (was {active_session_id}); reason: stopped event"
+                            "auto-promote {} (id {source_session}) → active \
+                             (was id {active_session_id}); reason: stopped event",
+                            target.label,
                         ));
                         // Park the current active session under its id.
                         let cur_label = if active_session_id == 0 {
@@ -1334,7 +1337,6 @@ async fn run_actor(
                         parked_sessions.insert(
                             active_session_id,
                             ParkedSession {
-                                id: active_session_id,
                                 label: cur_label,
                                 writer: parked_writer,
                                 state: parked_state,
