@@ -1,6 +1,6 @@
 [package]
 name = "kludge-core"
-version = "0.1.0"
+version.workspace = true
 description = "kludge — terminal workbench (app shell + agent layer + storage glue)"
 authors = ["Vikram Gupta <dhishumb@users.noreply.github.com>"]
 license = "MIT"

@@ -1,6 +1,6 @@
 [package]
 name = "kludge-tab-explorer"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "kludge Explorer tab — yazi-style file browser (core, always built)"
 license = "MIT"

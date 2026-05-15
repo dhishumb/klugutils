@@ -1,6 +1,6 @@
 [package]
 name = "kludge-tab-yoink"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "kludge Yoink tab — read-only viewer for a yoink password vault (addon, feature `tab-yoink`)"
 license = "MIT"

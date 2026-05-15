@@ -1,6 +1,6 @@
 [package]
 name = "kludge-dap"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "Debug Adapter Protocol client for kludge — actor + stdio framing, mirrors kludge-lsp"
 license = "MIT"

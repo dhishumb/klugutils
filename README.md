@@ -1,3 +1,22 @@
+```
+; ; ; ; ; ; ; ; ; ; ; ; ; ; ; ;
+ ;   ;   ;   ;   ;   ;   ;   ;
+  ; ;     ; ;     ; ;     ; ;
+   ;       ;       ;       ;
+    & & & &         & & & &
+     &   &           &   &
+      & &             & &
+       &               &
+        | | | | | | | |
+         |   |   |   |
+          | |     | |
+           |       |
+            : : : :
+             :   :
+              : :
+               :
+```
+
 # kludge
 
 A terminal UI workbench of slightly-hacked-together tools. Tabs across

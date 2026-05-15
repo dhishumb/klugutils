@@ -63,6 +63,15 @@ mkdir -p "$BIN_DIR"
 install -m 755 target/release/kludge "$BIN_DIR/kludge"
 ok "installed $BIN_DIR/kludge"
 
+# 3a. Smoke-test the freshly-installed binary. `--version` is a pure
+# `println!` — no LanceDB / tokio / TUI bring-up — so a clean exit
+# confirms the binary spawns end-to-end.
+if version_out="$("$BIN_DIR/kludge" --version 2>&1)"; then
+    ok "smoke test: $version_out"
+else
+    warn "smoke test failed — \`$BIN_DIR/kludge --version\` did not run cleanly"
+fi
+
 # 4. Seed config + db dirs.
 mkdir -p "$CONFIG_DIR" "$DB_DIR"
 ok "ensured $CONFIG_DIR and $DB_DIR exist"

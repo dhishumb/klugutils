@@ -31,6 +31,10 @@ fn main() -> color_eyre::Result<()> {
             print_help();
             return Ok(());
         }
+        Some("--version") | Some("-V") => {
+            println!("kludge {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -78,12 +82,13 @@ fn main() -> color_eyre::Result<()> {
 
 fn print_help() {
     eprintln!(
-        "kludge — terminal workbench\n\
+        "kludge {} — terminal workbench\n\
          \n\
          USAGE:\n  \
              kludge                        Launch the TUI (backed by LanceDB at ~/.kludge/lance).\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \
-             kludge --help                 Show this help.\n\
+             kludge --help                 Show this help.\n  \
+             kludge --version              Print the binary's release version.\n\
          \n\
          migrate-sled options:\n  \
              --from <path>     Sled directory       (default: ~/.kludge/db)\n  \
@@ -91,7 +96,8 @@ fn print_help() {
              --dry-run         Report tree counts, don't write.\n  \
              --yes             Skip the interactive confirmation prompt.\n\
          \n\
-         Override the LanceDB location with KLUDGE_LANCE_PATH=/path."
+         Override the LanceDB location with KLUDGE_LANCE_PATH=/path.",
+        env!("CARGO_PKG_VERSION"),
     );
 }
 

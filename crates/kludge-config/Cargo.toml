@@ -1,6 +1,6 @@
 [package]
 name = "kludge-config"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "User config (~/.kludge/config.toml) for kludge — shared across the workspace"
 license = "MIT"

@@ -1,6 +1,6 @@
 [package]
 name = "kludge-tab-toonsmith"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "kludge Toonsmith tab — viewer over the toonsmith agent store + remote-control runner via the toonsmith desktop API (addon, feature `tab-toonsmith`)"
 license = "MIT"
