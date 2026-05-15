@@ -32,6 +32,109 @@ const META_ACTIVE_ENV: &[u8] = b"active_env";
 
 const RESPONSE_BODY_LIMIT: usize = 256 * 1024;
 
+// ───────────────────────────────────────────────────────────────────
+// Slot-sync field list (Phase 6b lite).
+//
+// `HttpTab`'s 35 "live" per-request fields are shadow copies of
+// whatever request slot is currently active. Switching slots calls
+// `save_active_into_slot` to push the live fields back into the
+// slot, then `load_from_slot` to pull the new slot's contents up.
+// Pre-12/6b those two methods were hand-written mirrors — adding a
+// new field meant editing both, and forgetting one caused silent
+// data loss on slot switch (the field's value from the inactive
+// slot would just stay visible).
+//
+// The macros below generate both methods from a single field list.
+// Each entry tags how to move the value:
+//
+//   `copy` — primitive / `Copy` type, plain assignment.
+//   `take` — owned data (`String`, `Vec`, structs with `Default`);
+//            uses `std::mem::take` so the source ends up at its
+//            default (matching the pre-12/6b semantics).
+//   `opt`  — `Option<T>`; uses `Option::take` so the source ends
+//            up as `None`.
+//
+// Adding a new per-slot field is one line in `with_http_slot_fields!`;
+// drift between save and load is structurally impossible.
+macro_rules! with_http_slot_fields {
+    ($cb:ident ! { $($prefix:tt)* }) => {
+        $cb! {
+            $($prefix)*
+            ; method_idx: copy
+            ; url: take
+            ; headers: take
+            ; params: take
+            ; body: take
+            ; pre_script: take
+            ; post_script: take
+            ; pre_lang: copy
+            ; post_lang: copy
+            ; current: opt
+            ; dirty: copy
+            ; edit_target: opt
+            ; edit_cursor: copy
+            ; request_tab: copy
+            ; response_tab: copy
+            ; headers_cursor: copy
+            ; params_cursor: copy
+            ; form_cursor: copy
+            ; auth_cursor: copy
+            ; settings_cursor: copy
+            ; body_kind: copy
+            ; body_content_type: take
+            ; body_form: take
+            ; body_multipart: take
+            ; multipart_cursor: copy
+            ; auth: take
+            ; timeout_ms: copy
+            ; follow_redirects: copy
+            ; max_redirects: copy
+            ; url_field: copy
+            ; script_field: copy
+            ; response: take
+            ; script_logs: take
+            ; send_rx: opt
+            ; oauth_rx: opt
+        }
+    };
+}
+
+macro_rules! slot_sync_save_body {
+    {
+        $self_:ident , $slot:ident
+        $(; $name:ident : $kind:tt)*
+    } => {
+        $( slot_sync_save_body!(@one $self_, $slot, $name, $kind); )*
+    };
+    (@one $self_:ident, $slot:ident, $name:ident, copy) => {
+        $slot.$name = $self_.$name;
+    };
+    (@one $self_:ident, $slot:ident, $name:ident, take) => {
+        $slot.$name = std::mem::take(&mut $self_.$name);
+    };
+    (@one $self_:ident, $slot:ident, $name:ident, opt) => {
+        $slot.$name = $self_.$name.take();
+    };
+}
+
+macro_rules! slot_sync_load_body {
+    {
+        $self_:ident , $slot:ident
+        $(; $name:ident : $kind:tt)*
+    } => {
+        $( slot_sync_load_body!(@one $self_, $slot, $name, $kind); )*
+    };
+    (@one $self_:ident, $slot:ident, $name:ident, copy) => {
+        $self_.$name = $slot.$name;
+    };
+    (@one $self_:ident, $slot:ident, $name:ident, take) => {
+        $self_.$name = std::mem::take(&mut $slot.$name);
+    };
+    (@one $self_:ident, $slot:ident, $name:ident, opt) => {
+        $self_.$name = $slot.$name.take();
+    };
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pane {
     Sidebar,
@@ -875,80 +978,12 @@ impl HttpTab {
     fn save_active_into_slot(&mut self) {
         let idx = self.active_slot;
         let Some(slot) = self.slots.get_mut(idx) else { return };
-        slot.method_idx = self.method_idx;
-        slot.url = std::mem::take(&mut self.url);
-        slot.headers = std::mem::take(&mut self.headers);
-        slot.params = std::mem::take(&mut self.params);
-        slot.body = std::mem::take(&mut self.body);
-        slot.pre_script = std::mem::take(&mut self.pre_script);
-        slot.post_script = std::mem::take(&mut self.post_script);
-        slot.pre_lang = self.pre_lang;
-        slot.post_lang = self.post_lang;
-        slot.current = self.current.take();
-        slot.dirty = self.dirty;
-        slot.edit_target = self.edit_target.take();
-        slot.edit_cursor = self.edit_cursor;
-        slot.request_tab = self.request_tab;
-        slot.response_tab = self.response_tab;
-        slot.headers_cursor = self.headers_cursor;
-        slot.params_cursor = self.params_cursor;
-        slot.form_cursor = self.form_cursor;
-        slot.auth_cursor = self.auth_cursor;
-        slot.settings_cursor = self.settings_cursor;
-        slot.body_kind = self.body_kind;
-        slot.body_content_type = std::mem::take(&mut self.body_content_type);
-        slot.body_form = std::mem::take(&mut self.body_form);
-        slot.body_multipart = std::mem::take(&mut self.body_multipart);
-        slot.multipart_cursor = self.multipart_cursor;
-        slot.auth = std::mem::take(&mut self.auth);
-        slot.timeout_ms = self.timeout_ms;
-        slot.follow_redirects = self.follow_redirects;
-        slot.max_redirects = self.max_redirects;
-        slot.url_field = self.url_field;
-        slot.script_field = self.script_field;
-        slot.response = std::mem::take(&mut self.response);
-        slot.script_logs = std::mem::take(&mut self.script_logs);
-        slot.send_rx = self.send_rx.take();
-        slot.oauth_rx = self.oauth_rx.take();
+        with_http_slot_fields!(slot_sync_save_body! { self, slot });
     }
 
     fn load_from_slot(&mut self, idx: usize) {
         let Some(slot) = self.slots.get_mut(idx) else { return };
-        self.method_idx = slot.method_idx;
-        self.url = std::mem::take(&mut slot.url);
-        self.headers = std::mem::take(&mut slot.headers);
-        self.params = std::mem::take(&mut slot.params);
-        self.body = std::mem::take(&mut slot.body);
-        self.pre_script = std::mem::take(&mut slot.pre_script);
-        self.post_script = std::mem::take(&mut slot.post_script);
-        self.pre_lang = slot.pre_lang;
-        self.post_lang = slot.post_lang;
-        self.current = slot.current.take();
-        self.dirty = slot.dirty;
-        self.edit_target = slot.edit_target.take();
-        self.edit_cursor = slot.edit_cursor;
-        self.request_tab = slot.request_tab;
-        self.response_tab = slot.response_tab;
-        self.headers_cursor = slot.headers_cursor;
-        self.params_cursor = slot.params_cursor;
-        self.form_cursor = slot.form_cursor;
-        self.auth_cursor = slot.auth_cursor;
-        self.settings_cursor = slot.settings_cursor;
-        self.body_kind = slot.body_kind;
-        self.body_content_type = std::mem::take(&mut slot.body_content_type);
-        self.body_form = std::mem::take(&mut slot.body_form);
-        self.body_multipart = std::mem::take(&mut slot.body_multipart);
-        self.multipart_cursor = slot.multipart_cursor;
-        self.auth = std::mem::take(&mut slot.auth);
-        self.timeout_ms = slot.timeout_ms;
-        self.follow_redirects = slot.follow_redirects;
-        self.max_redirects = slot.max_redirects;
-        self.url_field = slot.url_field;
-        self.script_field = slot.script_field;
-        self.response = std::mem::take(&mut slot.response);
-        self.script_logs = std::mem::take(&mut slot.script_logs);
-        self.send_rx = slot.send_rx.take();
-        self.oauth_rx = slot.oauth_rx.take();
+        with_http_slot_fields!(slot_sync_load_body! { self, slot });
         self.active_slot = idx;
     }
 
