@@ -616,25 +616,25 @@ templating inside replies, hosted-issue browsing.
 
 ## Tab 5 — DB
 
-A read-only browser for the embedded sled database. Three columns:
-**Trees** (every named sled tree on disk) · **Entries** (the keys in
-the focused tree, paginated) · **Detail** (the value at the focused
-key, decoded).
+A read-only browser for the embedded LanceDB store. Three columns:
+**Tables** (every named table on disk) · **Entries** (the rows in
+the focused table, paginated) · **Detail** (the value at the
+focused row, decoded).
 
-The right-hand pane decodes JSON-shaped values pretty-printed; binary
-values (e.g. the HNSW graph blob) render as `(binary, N bytes)` plus a
-small hex preview. New trees that get added later (HTTP collections,
-saved transcripts, etc.) show up automatically with the same generic
-decoder — no config required.
+The right-hand pane decodes JSON-shaped payloads pretty-printed;
+opaque binary blobs (e.g. attachment image bytes) render as
+`(binary, N bytes)` plus a small hex preview. New tables that get
+added later show up automatically with the same generic decoder —
+no config required.
 
 | Key                  | Action                                          |
 | -------------------- | ----------------------------------------------- |
 | `j` / `k`            | Move cursor in the focused column               |
-| `h` / `l` (or `Tab` / `S-Tab`) | Move focus between Trees / Entries / Detail |
+| `h` / `l` (or `Tab` / `S-Tab`) | Move focus between Tables / Entries / Detail |
 | `g` / `G`            | Top / bottom of the focused column              |
-| `R`                  | Re-discover trees + reload the focused one      |
+| `R`                  | Re-discover tables + reload the focused one     |
 | `M`                  | Load more (next 200 keys, or 2× top-K in vector mode) |
-| `/`                  | Inline filter on the focused tree's keys (Esc cancels) |
+| `/`                  | Inline filter on the focused table's keys (Esc cancels) |
 | `v`                  | Vector-search prompt (top-K cosine over indexed chunks) |
 | `Enter` (vector)     | Open the selected chunk's file in the Editor tab |
 
@@ -652,15 +652,16 @@ so this works across repos as long as the index recorded them.
 
 ### Things to test
 
-- [ ] Open the tab — Trees column should list `coder/index/{chunks,meta,hnsw}`
+- [ ] Open the tab — Tables column should list `coder/index/{chunks,meta}`
       after a `!index` run, plus `chat/transcripts` if you've saved any.
-- [ ] Move cursor in Entries — Detail should decode JSON entries
-      pretty-printed; the `hnsw/blob` entry should show a hex preview.
+- [ ] Move cursor in Entries — Detail should decode JSON payloads
+      pretty-printed; an image-attachment row under `notes/images`
+      should show a hex preview.
 - [ ] `v` → type `parse error handling` (or any query) → results
       should populate within a second or two.
 - [ ] `Enter` on a vector hit → flips to the Editor tab with the file
       open.
-- [ ] `M` in browse mode on a big tree (e.g. `coder/index/chunks`) →
+- [ ] `M` in browse mode on a big table (e.g. `coder/index/chunks`) →
       next 200 keys load.
 
 ## Tab 6 — Notes
@@ -1087,12 +1088,13 @@ trash can. Use a filesystem snapshot or git.
 - **`!` to suspend** is much friendlier than `Ctrl-Z` — kludge
   cleanly releases the alternate screen + raw mode, you get your
   shell back, `exit` returns you exactly where you were.
-- **Workspaces are persisted in the embedded database** — deleting
-  `~/.kludge/db/` wipes them. Saved transcripts live there too.
+- **Workspaces are persisted in the embedded LanceDB store** —
+  deleting `~/.kludge/lance/` wipes them. Saved transcripts, notes,
+  attachments, and the coder index all live there too.
 - **The chat agent can drive tabs.** Try `i`, then "open the parent
   directory" while focused on the Files tab. Whether this works
   depends on the configured agent.
-- **Don't delete `~/.kludge/db/` while kludge is running.** Quit
+- **Don't delete `~/.kludge/lance/` while kludge is running.** Quit
   first, then nuke it.
 
 ## FAQ

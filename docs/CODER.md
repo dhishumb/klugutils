@@ -1,26 +1,30 @@
 # kludge — coding agent layer
 
-Status: phases A through E (with v2 polish) are shipping. Only the
-LanceDB swap and a handful of nice-to-haves remain.
+Status: shipped in **v1.0.0** (2026-05-15). Phases A–F plus the
+Tier-2 polish (multi-hop retrieval, resumable runs, AST-based Rust
+lints, step-DAG analysis) and the LanceDB swap are live. Only a few
+nice-to-haves remain.
 
 ## Status at a glance
 
-| Slice                                  | Status   | Surface area                                      |
-| -------------------------------------- | -------- | -------------------------------------------------- |
-| Phase A — RAG indexing                 | ✅ done | `!index` / `!search`, sled `coder/index/*` trees   |
-| Phase A.5 — `instant-distance` HNSW    | ✅ done | sub-linear search; brute-force fallback            |
-| Phase B — Rules layer                  | ✅ done | `rules.toml` (user + project), `!rules`, `!lint`   |
-| Phase C — Coder scaffolding            | ✅ done | `Coder { roles, test cmd resolution }`             |
-| Phase D — Decomposer                   | ✅ done | `!agent <utt>` → planner → plan card → confirm     |
-| Phase E v1 — Iteration loop            | ✅ done | per-step coder + `ApplyState` + native lint        |
-| Phase E v2 polish                      | ✅ done | auto test cmd + retry, reviewer pass, `!skip`      |
-| Phase F — Documentation                | ✅ done | this doc + `guides/coder.md` / `indexing.md` / `rules.md` |
-| LanceDB swap                           | ⏳ deferred | upstream `lance` won't compile under recent rustc |
-| Per-role token-cost footer             | ⏳ deferred | data already collected in `usage_by_agent`     |
-| AST-based lints                        | ⏳ deferred | regex lints are enough for v1                  |
-| Inline diff card during apply          | ⏳ deferred | full-file replacement today                    |
-| Concurrent step execution              | ⏳ deferred | sequential only                                |
-| Auto-watch + reindex on save           | ⏳ deferred | manual `!index` for now                        |
+| Slice                                  | Status         | Surface area                                       |
+| -------------------------------------- | -------------- | -------------------------------------------------- |
+| Phase A — RAG indexing                 | ✅ done        | `!index` / `!search`, LanceDB `coder/index/*`      |
+| Phase A.5 — sub-linear ANN             | ✅ done (LanceDB) | Native cosine ANN via LanceDB. The `instant-distance` HNSW from the v0 era is gone. |
+| Phase B — Rules layer                  | ✅ done        | `rules.toml` (user + project), `!rules`, `!lint`   |
+| Phase C — Coder scaffolding            | ✅ done        | `Coder { roles, test cmd resolution }`             |
+| Phase D — Decomposer                   | ✅ done        | `!agent <utt>` → planner → plan card → confirm     |
+| Phase E v1 — Iteration loop            | ✅ done        | per-step coder + `ApplyState` + native lint        |
+| Phase E v2 polish                      | ✅ done        | auto test cmd + retry, reviewer pass, `!skip`      |
+| Phase F — Documentation                | ✅ done        | this doc + `guides/coder.md` / `indexing.md` / `rules.md` |
+| LanceDB swap                           | ✅ done (v1)   | Single embedded store backs KV + vector tables    |
+| RAG 8/5 — Multi-hop retrieval          | ✅ done        | Symbol mining + re-embed + merge; opt-out via `[coder] multihop_retrieval` |
+| Coder 12/2 — Resumable runs            | ✅ done        | `coder/runs` checkpoints; `!resume [id]`           |
+| Coder 12/5 — AST-based lints (Rust)    | ✅ done        | `ast = "rust/unwrap-call"` / `"rust/panic-macro"`; tree-sitter for other langs queued |
+| Coder 12/6 — Concurrent step execution | ◐ partial     | DAG analysis + `!plan-deps` shipped; actual concurrent dispatch deferred (needs multi-stream agents) |
+| Per-role token-cost footer             | ⏳ deferred    | data already collected in `usage_by_agent`         |
+| Inline diff card during apply          | ⏳ deferred    | full-file replacement today                        |
+| Auto-watch + reindex on save           | ⏳ deferred    | manual `!index` for now                            |
 
 A real coding-agent loop on top of the chat infrastructure
 (see [`docs/AGENTS.md`](AGENTS.md)). The orchestration, retrieval,
@@ -58,59 +62,49 @@ Code generation stays delegated; everything else is kludge's job.
 
 | Area              | Choice                                                         |
 | ----------------- | -------------------------------------------------------------- |
-| Vector store (v1) | **`instant-distance`** — pure-Rust embedded HNSW. Zero daemon. |
-| Vector store (v2) | LanceDB once `lance` builds cleanly under recent rustc again. The `Index` API is opaque to callers so the swap is internal. |
+| Vector store      | **LanceDB** (since v1.0.0) — single embedded store with native cosine ANN. Backs both KV-shaped tables and vector-shaped tables behind the `KvStore` / `VectorStore` traits in `kludge-storage`. |
 | Rules location    | **Both** `~/.kludge/rules.toml` (user defaults) + `<repo>/.kludge/rules.toml` (per-project, checked in). Project wins on conflict. |
 | Agent roles       | **Per-role agent** (`coder.roles.{planner, coder, reviewer}`); each falls back to chat default if unset. |
 | Enforcement       | **System prompt + native kludge lint + run tests/checks + reviewer pass.** Tests drive the iteration loop; reviewer + native lint are advisory annotations. The loop stops only when the task finishes; the user re-prompts based on observation. |
 
-### Why not LanceDB right now
+### Vector-store history
 
-LanceDB depends on the `lance` crate, which currently fails to compile
-under recent rustc with a "queries overflow the depth limit" error
-inside its own deeply async index module. We tried it; the workaround
-(adding `#![recursion_limit = "512"]`) doesn't help because the
-attribute applies to your crate, not the dep. Once that's fixed
-upstream we'll revisit — `Index::open / index_repo / search` is the
-only surface the rest of the code touches, so the swap is contained.
+v0 of the index used `instant-distance` (pure-Rust embedded HNSW)
+on top of a sled tree, with brute-force cosine as a fallback. v1
+swapped to LanceDB once upstream `lance` built cleanly — LanceDB's
+native ANN means the separate HNSW blob is gone, the `Index` API
+is unchanged from the caller's perspective, and KV + vector both
+share one on-disk store.
 
 ### Why not Qdrant
 
 Qdrant is great, but it's a separate server process. For a personal
 coding agent on one repo at a time, the operational footprint isn't
-worth the feature gain. Embedded HNSW indexes the active repo in
-seconds and lives next to the sled DB. If we ever want filtering /
-snapshots / multi-repo querying, a Qdrant adapter behind the same
-`Index` trait is one file.
+worth the feature gain. LanceDB indexes the active repo in seconds
+and lives next to the rest of the on-disk state. If we ever want
+filtering / snapshots / multi-repo querying, a Qdrant adapter
+behind the same `VectorStore` trait is one file.
 
 ## Phases
 
 ### Phase A — RAG indexing  · DONE
-- `src/agents/index.rs` walks the repo (gitignore-aware via the
-  `ignore` crate), chunks text files into overlapping windows, embeds
-  each chunk via the shared `EmbeddingClient`, persists in two sled
-  trees (`coder/index/chunks`, `coder/index/meta`).
-- Search is brute-force cosine for v1. Plenty for low-tens-of-thousands
-  of chunks. Will swap to `instant-distance` HNSW in Phase A.5 (below)
-  before Phase D ships.
-- Chat commands: `!index [path] [--reset]`, `!search <query>`.
+- `kludge-agents/src/index.rs` walks the repo (gitignore-aware via
+  the `ignore` crate), chunks text files into overlapping windows,
+  embeds each chunk via the shared `EmbeddingClient`, and upserts
+  into the LanceDB `coder/index/chunks` vector table (id +
+  embedding + payload_json) and `coder/index/meta` KV table
+  (mtime + chunk-id list + persisted directory map).
+- Chat commands: `!index [path] [--reset]`, `!search <query>`,
+  `!tree`.
 - See [`guides/indexing.md`](guides/indexing.md).
 
-### Phase A.5 — `instant-distance` migration  · DONE
-- `instant-distance = { version = "0.6", features = ["with-serde"] }`
-  + `bincode = "1"`.
-- New sled tree `coder/index/hnsw` holds a single bincoded `HnswMap`
-  blob (versioned with a one-byte format tag).
-- `Index::index_repo` rebuilds + persists the HNSW from the current
-  chunk set whenever any chunks were added or removed.
-- `Index::search` tries HNSW first and falls back to the original
-  brute-force cosine when the blob is missing, the format tag doesn't
-  match, or the persisted embedding dimension differs from the current
-  query (covers `ollama pull` model swaps without `!index --reset`).
-- HnswMap cached on the `Index` struct under a `Mutex` so subsequent
-  searches reuse it.
-- Public API (`open` / `index_repo` / `search` / `clear` / `chunk_count`)
-  unchanged — chat code untouched.
+### Phase A.5 — sub-linear ANN  · DONE (LanceDB)
+- v0 of this phase rolled `instant-distance` HNSW with brute-force
+  cosine fallback into a separate `coder/index/hnsw` sled tree.
+- v1 swapped to LanceDB's native cosine ANN: no separate blob to
+  maintain, the rebuild step is gone, and the `Index::search` /
+  `search_multihop` public API is unchanged from the caller's
+  perspective.
 
 ### Phase B — Rules layer  · DONE
 - `src/rules.rs` loads `~/.kludge/rules.toml` (user; or
@@ -262,26 +256,27 @@ snapshots / multi-repo querying, a Qdrant adapter behind the same
 
 ## Data shapes
 
-### `Index` (v1: sled brute-force; v2: + `instant-distance`)
+### `Index` (v1: LanceDB native ANN)
 
 ```rust
-struct ChunkRecord {
+struct ChunkPayload {
     repo_root: String,
     path: String,
     chunk_idx: u32,
     start_line: u32,
     end_line: u32,
     content: String,
-    embedding: Vec<f32>,
     indexed_at: i64,
 }
 ```
 
-Sled trees:
-- `coder/index/chunks` — keyed by sha256(repo|path|chunk_idx) → JSON
-  `ChunkRecord`.
-- `coder/index/meta` — single `repo_meta` blob mapping `path →
-  (mtime, chunk_ids)` for incremental re-embed.
+LanceDB tables:
+- `coder/index/chunks` (vector) — one row per chunk: id
+  (sha256(repo|path|chunk_idx)) + embedding (FixedSizeList of f32) +
+  payload_json (serialized `ChunkPayload`).
+- `coder/index/meta` (KV) — single `repo_meta` blob mapping
+  `path → (mtime, chunk_ids)` for incremental re-embed, plus the
+  `dir_map` blob captured during `!index`.
 
 ### `<repo>/.kludge/rules.toml` (project) + `~/.kludge/rules.toml` (user)
 
@@ -339,7 +334,7 @@ the coder agent, so `!apply` works as-is on each generated step.
 
 ## Open follow-ups (out of scope today)
 
-- ~~Persisted run history (`coder/runs` sled tree).~~ Shipped — `!runs` / `!run <id>`.
+- ~~Persisted run history (`coder/runs` LanceDB table).~~ Shipped — `!runs` / `!run <id>`.
 - ~~Resumable runs after restart.~~ Shipped (Phase 12/2). Run state is checkpointed to `coder/runs` after the plan is parsed and again before each step is dispatched (`status = "in_flight"`, full plan + step index + test command). On chat startup any in-flight records are listed in the transcript with a hint to `!resume [id]`. `!resume` defaults to the newest in-flight run, accepts a prefix id, and rebuilds the `CoderRun` then re-dispatches the coder agent at the saved step. Generating/applying/testing/reviewing all snap back to "re-issue this step" — the in-process channels can't survive a restart, so the cleanest restart point is the step boundary.
 - Per-role token-cost surfacing in the chat footer.
 - ~~AST-based lints (`syn` for Rust; tree-sitter for everything else).~~ Shipped (Phase 12/5) for Rust. `[[lints]]` entries now accept `ast = "rust/unwrap-call"` (or `rust/panic-macro`) instead of `deny` / `require`; the lint engine parses the file with `syn` and walks it with a `syn::visit::Visit` that tracks `#[cfg(test)]` / `#[test]` scope so production-only findings get emitted. Tree-sitter for non-Rust languages is queued — the `AstCheck` enum + dispatch is ready to grow.
