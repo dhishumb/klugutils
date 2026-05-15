@@ -94,6 +94,41 @@ pub enum GitOp {
     /// `reverse` is true). Used by hunk-level staging from the
     /// Diff pane: `s` stages forward, `u` unstages.
     ApplyPatch { patch: String, reverse: bool },
+    /// `git blame <file>` — pre-formatted output for the popup.
+    /// `gb` chord in the Diff pane dispatches this.
+    Blame { file: String },
+    /// Write the resolved file contents to disk and `git add <file>` so
+    /// the merge entry leaves the conflict state. Path is repo-relative
+    /// (matches `FileStatus.path`).
+    WriteResolved { file: String, content: String },
+    /// `git log --reverse --pretty=%h%x00%s <base>..HEAD` — the list of
+    /// commits the user is about to rebase. The popup turns each row
+    /// into a planner entry (pick / squash / drop / …) before running
+    /// the rebase.
+    RebaseCandidates { base_sha: String },
+    /// Run `git rebase --interactive <base>` using `GIT_SEQUENCE_EDITOR`
+    /// to inject our pre-built todo file (so the user never sees vim).
+    /// `GIT_EDITOR=true` auto-accepts squash / fixup combined messages
+    /// — full reword support comes later via the inline editor modal.
+    RebaseExecute { base_sha: String, todo: String },
+    /// `git rebase --continue` — used after the user resolves conflicts
+    /// (via `M`) or while a stash apply leaves the tree mid-rebase.
+    RebaseContinue,
+    /// `git rebase --abort` — bail out of an in-progress rebase.
+    RebaseAbort,
+    /// `gh api repos/{owner}/{repo}/pulls/<n>/comments` — fetch the
+    /// flat list of review comments for the PR. The UI groups by
+    /// path + position and threads via `in_reply_to`.
+    PrReviewThreads(u64),
+    /// `gh api -X POST … /comments/{id}/replies -F body=…` — post a
+    /// reply on an existing review-comment thread. `body_file` is
+    /// stripped (HTML `<` / `#` comments removed) the same way commit
+    /// / approve flows do.
+    PrReviewReply {
+        number: u64,
+        in_reply_to_id: u64,
+        body_file: PathBuf,
+    },
 }
 
 #[derive(Debug)]
@@ -114,6 +149,25 @@ pub enum GitOutcome {
     PrList(Vec<Pr>),
     PrDetail(PrDetail),
     StashList(Vec<Stash>),
+    /// Pre-formatted `git blame <file>` lines. Each entry is one
+    /// raw output line (no trailing newline).
+    Blame { file: String, lines: Vec<String> },
+    /// List of (short sha, subject) the user is rebasing. Order is
+    /// oldest → newest (matches what `git rebase -i` writes into the
+    /// todo file).
+    RebaseCandidates { base_sha: String, commits: Vec<RebaseCommit> },
+    /// Flat list of review comments for a PR. Order is GitHub-default
+    /// (creation time ascending). The UI groups by path + position
+    /// and renders threads via `in_reply_to`.
+    PrReviewThreads { number: u64, comments: Vec<PrReviewComment> },
+}
+
+/// One commit in a planned interactive-rebase batch.
+#[derive(Clone, Debug)]
+pub struct RebaseCommit {
+    /// Short (8-char) sha — same format `git rebase -i` writes.
+    pub sha_short: String,
+    pub subject: String,
 }
 
 /// One row in `git stash list`. The format we parse is:
@@ -476,6 +530,42 @@ pub struct PrComment {
     pub author: PrAuthor,
     #[serde(default)]
     pub body: String,
+}
+
+/// One review comment on a PR diff. Shape mirrors the GitHub REST
+/// payload from `GET /repos/{owner}/{repo}/pulls/{n}/comments`.
+/// We keep only the fields the UI actually renders / acts on; the
+/// raw JSON has dozens more.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PrReviewComment {
+    pub id: u64,
+    #[serde(default)]
+    pub path: String,
+    /// Position in the PR diff (1-indexed; lines from the top of the
+    /// `diff --git` hunk). `null` once the comment becomes "outdated"
+    /// against the latest commit.
+    #[serde(default, alias = "original_position")]
+    pub position: Option<u64>,
+    /// The diff line text alongside `position` (GitHub echoes the
+    /// hunk-relative `-`/`+`/` ` prefix). Optional — older threads
+    /// don't surface it.
+    #[serde(default, rename = "diff_hunk")]
+    pub diff_hunk: String,
+    #[serde(default)]
+    pub body: String,
+    /// Threading: set on replies. Top-level comments leave it None.
+    #[serde(default, rename = "in_reply_to_id")]
+    pub in_reply_to: Option<u64>,
+    #[serde(default)]
+    pub user: PrReviewUser,
+    #[serde(default, rename = "created_at")]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PrReviewUser {
+    #[serde(default)]
+    pub login: String,
 }
 
 /// `gh pr list` for the current repo. Open PRs only — closed/merged
@@ -862,6 +952,363 @@ pub async fn apply_patch_cached(
     } else {
         "hunk staged".into()
     })
+}
+
+/// `git blame --date=short <file>` against the working tree.
+/// Returns one raw line per output line; the popup pretty-prints
+/// (colorizes the SHA, dims the date / author).
+pub async fn blame(repo: PathBuf, file: String) -> Result<Vec<String>, String> {
+    let out = Command::new("git")
+        .args(["blame", "--date=short", "--", &file])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git blame: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git blame {file} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.lines().map(String::from).collect())
+}
+
+/// Write a fully-resolved file back to disk and `git add` it. Used by
+/// the conflict-resolve popup once every hunk has been decided. The
+/// `git add` clears the merge entry (`U`/`U` xy) and stages the
+/// resolved version.
+pub async fn write_resolved(
+    repo: PathBuf,
+    file: String,
+    content: String,
+) -> Result<String, String> {
+    let abs = repo.join(&file);
+    tokio::fs::write(&abs, content.as_bytes())
+        .await
+        .map_err(|e| format!("write {}: {e}", abs.display()))?;
+    let out = Command::new("git")
+        .args(["add", "--", &file])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git add: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git add {file} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(format!("resolved & staged {file}"))
+}
+
+/// `git log --pretty=%h%x00%s --reverse <base>..HEAD` — the commits the
+/// user is about to rebase, oldest first (matches what `git rebase -i`
+/// writes to its todo file). `base_sha` is whatever git resolves —
+/// short sha, branch name, `HEAD~5`, etc.
+pub async fn rebase_candidates(
+    repo: PathBuf,
+    base_sha: String,
+) -> Result<Vec<RebaseCommit>, String> {
+    let range = format!("{base_sha}..HEAD");
+    let out = Command::new("git")
+        .args([
+            "log",
+            "--reverse",
+            "--no-merges",
+            "--pretty=format:%h%x00%s",
+            &range,
+        ])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git log: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git log {range} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let commits = text
+        .lines()
+        .filter_map(|l| {
+            let (sha, subject) = l.split_once('\0')?;
+            Some(RebaseCommit {
+                sha_short: sha.to_string(),
+                subject: subject.to_string(),
+            })
+        })
+        .collect();
+    Ok(commits)
+}
+
+/// Run `git rebase --interactive <base>` non-interactively by injecting
+/// the caller's pre-built todo file through `GIT_SEQUENCE_EDITOR`. We
+/// also set `GIT_EDITOR=true` so squash / fixup combined messages
+/// auto-accept the default — keeps the rebase from blocking on a
+/// missing `$EDITOR`. The todo string follows git's standard format:
+///
+/// ```text
+/// pick <sha> <subject>
+/// squash <sha> <subject>
+/// drop <sha> <subject>
+/// ```
+///
+/// Returns the rebase's last status line on success — typically
+/// `Successfully rebased and updated <ref>.` Errors include the stderr
+/// from git when the rebase fails or pauses for conflicts (the caller
+/// can then offer `Y` continue / `N` abort).
+pub async fn rebase_execute(
+    repo: PathBuf,
+    base_sha: String,
+    todo: String,
+) -> Result<String, String> {
+    // Write the todo to a temp file inside `.git/` so it's local to
+    // the repo and survives the GIT_SEQUENCE_EDITOR replace step.
+    let todo_path = repo.join(".git").join("kludge-rebase-todo");
+    tokio::fs::write(&todo_path, todo.as_bytes())
+        .await
+        .map_err(|e| format!("write rebase todo: {e}"))?;
+    // GIT_SEQUENCE_EDITOR receives the path to git's own todo file as
+    // its sole argument. We `cp` ours over the top.
+    let seq_editor = format!(
+        "/bin/sh -c \"cp '{}' \\\"$1\\\"\" --",
+        todo_path.display()
+    );
+    let out = Command::new("git")
+        .args(["rebase", "--interactive", &base_sha])
+        .current_dir(&repo)
+        .env("GIT_SEQUENCE_EDITOR", &seq_editor)
+        .env("GIT_EDITOR", "true")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git rebase: {e}"))?;
+    let _ = tokio::fs::remove_file(&todo_path).await; // best-effort cleanup
+    if !out.status.success() {
+        return Err(format!(
+            "git rebase paused or failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let so = String::from_utf8_lossy(&out.stdout);
+    let last = so.lines().last().unwrap_or("").trim().to_string();
+    Ok(if last.is_empty() {
+        "rebase finished".into()
+    } else {
+        last
+    })
+}
+
+pub async fn rebase_continue(repo: PathBuf) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(["rebase", "--continue"])
+        .current_dir(&repo)
+        .env("GIT_EDITOR", "true")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git rebase --continue: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "rebase --continue: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok("rebase continued".into())
+}
+
+pub async fn rebase_abort(repo: PathBuf) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(["rebase", "--abort"])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git rebase --abort: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "rebase --abort: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok("rebase aborted".into())
+}
+
+/// Resolve `owner/name` for the active repo via `gh repo view`. Used
+/// to build `gh api repos/{owner}/{name}/...` URLs for the review
+/// endpoints (`gh api` doesn't have a `--repo` flag that does this
+/// resolution, so we shell out once and cache the result at the
+/// call-site if needed).
+pub async fn gh_name_with_owner(repo: PathBuf) -> Result<String, String> {
+    let out = Command::new("gh")
+        .args(["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn gh: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh repo view failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        return Err("gh repo view: empty nameWithOwner".into());
+    }
+    Ok(s)
+}
+
+/// `gh api repos/{owner}/{name}/pulls/{number}/comments` — flat list
+/// of review comments (top-level + replies). The UI groups them.
+pub async fn pr_review_threads(
+    repo: PathBuf,
+    number: u64,
+) -> Result<Vec<PrReviewComment>, String> {
+    let nw = gh_name_with_owner(repo.clone()).await?;
+    // `--paginate` so we get every comment for big PRs. GitHub caps
+    // each page at 100; --paginate emits a single concatenated array
+    // (one valid JSON array per page, not legal JSON — so parse per
+    // page).
+    let endpoint = format!("repos/{nw}/pulls/{number}/comments?per_page=100");
+    let out = Command::new("gh")
+        .args(["api", "--paginate", &endpoint])
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn gh api: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh api {endpoint} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    // `gh api --paginate` concatenates JSON arrays back to back like
+    // `][`. Split on `][` boundaries, then parse each chunk.
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut acc: Vec<PrReviewComment> = Vec::new();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(acc);
+    }
+    // Brace-match: walk forward, find each top-level array, parse it,
+    // continue. Simple state machine — handles strings + escapes.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip whitespace / commas between arrays.
+        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] != b'[' {
+            // Malformed payload — bail with what we have so far.
+            break;
+        }
+        let start = i;
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if esc {
+                esc = false;
+                i += 1;
+                continue;
+            }
+            if in_str {
+                match b {
+                    b'\\' => esc = true,
+                    b'"' => in_str = false,
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let slice = &bytes[start..i];
+        match serde_json::from_slice::<Vec<PrReviewComment>>(slice) {
+            Ok(mut page) => acc.append(&mut page),
+            Err(e) => return Err(format!("parse review comments page: {e}")),
+        }
+    }
+    Ok(acc)
+}
+
+/// `gh api -X POST repos/{owner}/{name}/pulls/{n}/comments/{id}/replies`
+/// — post a reply to an existing review-comment thread. The caller has
+/// already stripped HTML / `#` comment lines and confirmed the body is
+/// non-empty, same flow as `pr_review_approve_with_file`. We stream
+/// the file through stdin via `-F body=@-` so multi-line markdown
+/// survives without shell-escape pain. Sync (matches the rest of the
+/// pr_* helpers); call from a `spawn_blocking` task.
+pub fn pr_review_reply_with_file(
+    repo: &Path,
+    name_with_owner: &str,
+    number: u64,
+    in_reply_to_id: u64,
+    body_file: &Path,
+) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let mut body = String::new();
+    std::fs::File::open(body_file)
+        .map_err(|e| format!("open body file {}: {e}", body_file.display()))?
+        .read_to_string(&mut body)
+        .map_err(|e| format!("read body file: {e}"))?;
+    let endpoint = format!(
+        "repos/{name_with_owner}/pulls/{number}/comments/{in_reply_to_id}/replies"
+    );
+    let mut child = std::process::Command::new("gh")
+        .args(["api", "-X", "POST", &endpoint, "-F", "body=@-"])
+        .current_dir(repo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn gh api: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(body.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("gh api wait: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh api reply failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(format!("PR #{number}: replied to thread"))
 }
 
 pub async fn stash_drop(repo: PathBuf, idx: usize) -> Result<String, String> {

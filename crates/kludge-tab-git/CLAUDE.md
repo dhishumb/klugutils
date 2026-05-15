@@ -68,11 +68,13 @@ status line.
 
 ## Pull requests (via `gh`)
 
-`H` opens a modal PR popup that shells out to the `gh` CLI. Two
-modes inside the popup: list (`gh pr list`) and detail
-(`gh pr view`). All actions live in `lib.rs::handle_pr_key` and
-the data fetches in `git/cmd.rs` (`pr_list`, `pr_view`,
-`pr_review_approve_with_file`, `pr_comment_with_file`).
+`H` opens a modal PR popup that shells out to the `gh` CLI. Three
+sub-modes inside the popup: list (`gh pr list`), detail
+(`gh pr view`), and threads (`gh api … /comments`). All actions
+live in `lib.rs::handle_pr_key`, the data fetches in
+`git/cmd.rs` (`pr_list`, `pr_view`, `pr_review_threads`,
+`pr_review_approve_with_file`, `pr_comment_with_file`,
+`pr_review_reply_with_file`).
 
 | Key (in popup)        | Action                                            |
 | --------------------- | ------------------------------------------------- |
@@ -82,9 +84,51 @@ the data fetches in `git/cmd.rs` (`pr_list`, `pr_view`,
 | `Enter` / `l` (list)  | Detail (`gh pr view`)                             |
 | `a` (detail)          | Approve — body via the inline kludge-editor modal, then `gh pr review --approve --body-file` |
 | `c` (detail)          | Comment — body via the inline kludge-editor modal, then `gh pr comment --body-file` |
+| `t` (detail)          | Threads — open the review-comment sub-view (`gh api … /comments`) |
+| `j` / `k` (threads)   | Select thread (left list shows path:position; right pane shows the chain) |
+| `r` / `Enter` (threads) | Reply — inline editor; posts via `gh api -X POST … /replies` |
 | `o` (detail)          | `gh pr view --web`                                |
-| `h` / `Backspace`     | Back to list                                      |
+| `h` / `Backspace`     | Back (detail → list, threads → detail)            |
 | `q` / `Esc`           | Close                                             |
+
+## Interactive rebase
+
+`I` in the Log pane opens the rebase planner. Base = the commit
+under the cursor; the planner walks `<base>..HEAD` and lets the user
+pick / squash / fixup / drop each commit. Execute runs
+`git rebase --interactive <base>` with `GIT_SEQUENCE_EDITOR`
+injecting the planner's todo file (`.git/kludge-rebase-todo`) and
+`GIT_EDITOR=true` auto-accepting combined squash messages.
+
+| Key                    | Action                                |
+| ---------------------- | ------------------------------------- |
+| `I` (Log)              | Open the planner for the cursor commit as base |
+| `j` / `k` (in popup)   | Move row cursor                       |
+| `J` / `K`              | Reorder: move current row down / up   |
+| `p` / `s` / `f` / `d`  | Set action (pick / squash / fixup / drop) |
+| `x` / `Enter`          | Execute the rebase                    |
+| `q` / `Esc`            | Cancel (no rebase started)            |
+| `Y` (any focus)        | `git rebase --continue` after `M` resolves |
+| `N` (any focus)        | `git rebase --abort`                  |
+
+## Blame view
+
+`gb` in the Diff pane opens a popup showing
+`git blame --date=short` for the file under the cursor.
+Identifies the file by walking backward from the cursor to the
+nearest `diff --git a/… b/…` header. `j` / `k` navigate; `g` / `G`
+top / bottom; `q` / `Esc` close.
+
+## Conflict resolution
+
+`M` in the Status pane on a `U/U` row opens the resolve popup.
+Parses the file's `<<<<<<<` / `=======` / `>>>>>>>` markers into a
+linear list of hunks; each hunk gets a per-row choice
+(`o` = ours, `t` = theirs, `b` = both — ours then theirs). On `w` /
+`Enter` we rebuild the file from the choices, write it back, and
+`git add` it (clearing the merge entry). Diff3-style base blocks
+aren't yet split out — they appear inside `theirs` as raw lines.
+Pair with `Y` (rebase continue) when resolving mid-rebase.
 
 The **create** template starts with two editable comment lines:
 
@@ -135,7 +179,9 @@ of the configured paths), the tab renders an explicit error
 pointing the user back to the config file. After editing the file,
 press `r` to rescan without restarting kludge.
 
-Out of v1 scope: hunk-level staging, interactive rebase, conflict
-resolution UI, stash management. `gh` PR list/view/approve/comment
-landed; richer PR review (per-file comments, suggestions,
-threading) is queued for v2.
+All of v1's listed scope (hunk-level staging, stash management,
+interactive rebase, conflict resolution UI, blame, PR threads +
+replies) is in. Remaining v2 candidates: suggestion blocks
+inside replies (`\`\`\`suggestion`); inline per-line comments
+keyed off the Diff pane (needs position → GitHub-position
+mapping); diff3-style base section in the resolve popup.

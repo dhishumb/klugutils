@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, mpsc},
 };
 
-use crossterm::event::{Event, KeyCode, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
@@ -99,6 +99,153 @@ pub struct GitTab {
     /// modal. Same shape as `prs` — list mode shows the entries,
     /// detail mode shows the diff for the selected stash.
     stashes: Option<StashUi>,
+    /// Blame popup state. None when closed. Opened by `gb` in the
+    /// Diff pane (after the file is identified from the cursor's
+    /// hunk header).
+    blame: Option<BlameUi>,
+    /// Conflict-resolve popup state. None when closed. Opened by `M`
+    /// (mnemonic: merge-resolve) on a `U`-marked entry in Status.
+    resolve: Option<ResolveUi>,
+    /// Interactive-rebase planner popup. None when closed. Opened by
+    /// `I` in the Log pane (rebase = commits AFTER the selected one,
+    /// i.e. `<selected>..HEAD`).
+    rebase: Option<RebaseUi>,
+    /// `g`-prefix chord state for the Diff pane. Set when the user
+    /// pressed `g` and we're waiting for the next key to disambiguate
+    /// `gg` (top-of-diff, forwarded to `DiffView`) from `gb` (open
+    /// blame popup, handled here).
+    diff_g_pending: bool,
+}
+
+/// State for the conflict-resolve popup (`M` in the Status pane on a
+/// `U`-marked file). Reads the file from disk, parses standard
+/// `<<<<<<<` / `=======` / `>>>>>>>` conflict blocks, and walks the
+/// user through accepting `ours` / `theirs` / `both` per hunk. On
+/// commit (`w`) we rebuild the file from the per-hunk choices, write
+/// it, and `git add`.
+struct ResolveUi {
+    /// Repo-relative path (echoed from `FileStatus.path`).
+    file: String,
+    /// Linear parse of the file: alternating `Text` runs (unchanged)
+    /// and `Hunk` runs (conflict blocks). Order matters — rebuild
+    /// walks this top-to-bottom.
+    parts: Vec<ConflictPart>,
+    /// Cursor into `parts`, scoped to hunks only. We translate this
+    /// index into "the Nth hunk" lazily so j/k feel natural.
+    hunk_cursor: usize,
+    /// Scroll offset for the rendered list.
+    scroll: usize,
+    /// `Some(message)` while we're awaiting confirmation that all
+    /// hunks have a non-`Pending` choice. Cleared when the user picks
+    /// or presses `q`.
+    pending_msg: Option<String>,
+}
+
+#[derive(Clone)]
+enum ConflictPart {
+    /// One or more "calm" lines (no conflict markers) that get copied
+    /// through verbatim on resolve.
+    Text(Vec<String>),
+    /// One <<<<<<<…>>>>>>> block.
+    Hunk {
+        ours_label: String,
+        theirs_label: String,
+        ours: Vec<String>,
+        theirs: Vec<String>,
+        choice: ResolveChoice,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolveChoice {
+    Pending,
+    Ours,
+    Theirs,
+    Both,
+}
+
+/// State for the interactive-rebase planner popup (`I` chord in the
+/// Log pane, after the user selected the base commit). Holds the
+/// loaded commit list and the per-row planner action; on commit (`x`)
+/// we serialize it to git's todo format and dispatch
+/// `GitOp::RebaseExecute`.
+struct RebaseUi {
+    /// Short sha of the base — what the user selected in the Log
+    /// pane. The rebase walks `base_sha..HEAD`.
+    base_sha: String,
+    /// Commit subject for the base, used in the popup title for
+    /// orientation. Falls back to "(loading…)" while
+    /// `RebaseCandidates` is in flight.
+    base_subject: String,
+    /// The commits being rebased, oldest first. Populated by
+    /// `GitOutcome::RebaseCandidates`. Each entry carries its own
+    /// `action` — the planner.
+    rows: Vec<RebaseRow>,
+    cursor: usize,
+    /// True while waiting for `git log <base>..HEAD` to land.
+    loading: bool,
+    /// Last error from execute / continue / abort. Shown inline in the
+    /// popup so the user doesn't lose the message when the global
+    /// status line scrolls away.
+    last_error: Option<String>,
+}
+
+#[derive(Clone)]
+struct RebaseRow {
+    sha_short: String,
+    subject: String,
+    action: RebaseAction,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RebaseAction {
+    Pick,
+    Squash,
+    Fixup,
+    Drop,
+}
+
+impl RebaseAction {
+    fn keyword(self) -> &'static str {
+        match self {
+            RebaseAction::Pick => "pick",
+            RebaseAction::Squash => "squash",
+            RebaseAction::Fixup => "fixup",
+            RebaseAction::Drop => "drop",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            RebaseAction::Pick => "pick   ",
+            RebaseAction::Squash => "squash ",
+            RebaseAction::Fixup => "fixup  ",
+            RebaseAction::Drop => "drop   ",
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            RebaseAction::Pick => Color::LightGreen,
+            RebaseAction::Squash => Color::LightCyan,
+            RebaseAction::Fixup => Color::LightMagenta,
+            RebaseAction::Drop => Color::LightRed,
+        }
+    }
+}
+
+/// State for the blame popup (`gb` chord in the Diff pane).
+struct BlameUi {
+    /// Path being blamed (repo-relative, as `git blame` echoes it).
+    file: String,
+    /// Raw `git blame --date=short <file>` output lines.
+    lines: Vec<String>,
+    /// Cursor into `lines`.
+    cursor: usize,
+    /// Scroll offset for the rendered list.
+    scroll: usize,
+    /// Set while waiting for the async git-blame to land.
+    loading: bool,
 }
 
 /// Inline editor modal for commit messages and PR bodies. Owns its own
@@ -163,6 +310,34 @@ enum PrMode {
     DetailLoading(u64),
     /// PR detail visible.
     Detail,
+    /// `gh api ... /comments` in flight for the threads sub-view.
+    ThreadsLoading(u64),
+    /// Review threads loaded — list of per-line threads, scrollable.
+    Threads(PrThreadsState),
+}
+
+/// One review thread (top-level review comment + replies). Top-level
+/// is determined by `in_reply_to == None`; the rest chain off it via
+/// the `id` → `in_reply_to` field. We collapse the chain into the
+/// `chain` Vec ordered by `created_at`.
+struct PrThread {
+    path: String,
+    /// 1-indexed position in the PR diff. `None` when GitHub has
+    /// marked the thread "outdated" against the current commits.
+    position: Option<u64>,
+    /// The hunk-relative line text echoed alongside the position. Used
+    /// to give the thread a visible anchor when the diff isn't open.
+    diff_hunk_excerpt: String,
+    /// `chain[0]` is the top-level comment; the rest are replies in
+    /// creation order.
+    chain: Vec<crate::git::cmd::PrReviewComment>,
+}
+
+struct PrThreadsState {
+    number: u64,
+    threads: Vec<PrThread>,
+    /// Selected thread index.
+    cursor: usize,
 }
 
 #[derive(Clone)]
@@ -171,6 +346,9 @@ struct PendingPrAction {
     /// PR number for Approve / Comment. Unset (0) for Create.
     number: u64,
     body_file: PathBuf,
+    /// For `PrActionKind::Reply`: the comment id we're replying to.
+    /// `None` for every other kind.
+    in_reply_to_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,6 +356,10 @@ enum PrActionKind {
     Approve,
     Comment,
     Create,
+    /// Reply to an existing review-comment thread. The `in_reply_to_id`
+    /// is stored on `PendingPrAction` via the parent-comment id so the
+    /// gh-api call knows which thread to post to.
+    Reply,
 }
 
 #[derive(Clone)]
@@ -230,6 +412,10 @@ impl GitTab {
             pending_auto_diff: None,
             prs: None,
             stashes: None,
+            blame: None,
+            resolve: None,
+            rebase: None,
+            diff_g_pending: false,
         };
         if tab.repo_idx.is_some() {
             tab.dispatch(GitOp::Refresh);
@@ -302,6 +488,70 @@ impl GitTab {
                                 ui.list = list;
                                 ui.mode = StashMode::List;
                                 ui.last_error = None;
+                            }
+                        }
+                        GitOutcome::Blame { file, lines } => {
+                            if let Some(ui) = self.blame.as_mut() {
+                                // Late responses for a different
+                                // file (user rapidly retriggered)
+                                // get dropped.
+                                if ui.file == file {
+                                    ui.lines = lines;
+                                    ui.cursor = 0;
+                                    ui.scroll = 0;
+                                    ui.loading = false;
+                                }
+                            }
+                        }
+                        GitOutcome::PrReviewThreads { number, comments } => {
+                            // Drop responses if the user already closed
+                            // the popup or navigated to a different PR.
+                            let still_pending = matches!(
+                                self.prs.as_ref().map(|u| &u.mode),
+                                Some(PrMode::ThreadsLoading(n)) if *n == number
+                            );
+                            if still_pending {
+                                let threads = group_review_threads(comments);
+                                if let Some(ui) = self.prs.as_mut() {
+                                    ui.mode = PrMode::Threads(PrThreadsState {
+                                        number,
+                                        threads,
+                                        cursor: 0,
+                                    });
+                                }
+                            }
+                        }
+                        GitOutcome::RebaseCandidates { base_sha, commits } => {
+                            if let Some(ui) = self.rebase.as_mut() {
+                                // Discard late responses for a stale
+                                // open — user already closed + reopened
+                                // against a different base.
+                                if ui.base_sha == base_sha {
+                                    let n = commits.len();
+                                    ui.base_subject = if n == 0 {
+                                        format!(
+                                            "no commits ahead of {} — nothing to rebase",
+                                            ui.base_sha
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} commit{} since {}",
+                                            n,
+                                            if n == 1 { "" } else { "s" },
+                                            ui.base_sha
+                                        )
+                                    };
+                                    ui.rows = commits
+                                        .into_iter()
+                                        .map(|c| RebaseRow {
+                                            sha_short: c.sha_short,
+                                            subject: c.subject,
+                                            action: RebaseAction::Pick,
+                                        })
+                                        .collect();
+                                    ui.cursor = 0;
+                                    ui.loading = false;
+                                }
                             }
                         }
                     }
@@ -541,7 +791,352 @@ impl GitTab {
                     );
                 });
             }
+            GitOp::Blame { file } => {
+                let file_clone = file.clone();
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::blame(repo.path.clone(), file).await {
+                        Ok(lines) => GitOutcome::Blame { file: file_clone, lines },
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::WriteResolved { file, content } => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(
+                        match gitcmd::write_resolved(repo.path.clone(), file, content).await {
+                            Ok(m) => GitOutcome::Done(m),
+                            Err(e) => GitOutcome::Error(e),
+                        },
+                    );
+                });
+            }
+            GitOp::RebaseCandidates { base_sha } => {
+                let base_clone = base_sha.clone();
+                self.rt.spawn(async move {
+                    let _ = tx.send(
+                        match gitcmd::rebase_candidates(repo.path.clone(), base_sha).await {
+                            Ok(commits) => GitOutcome::RebaseCandidates {
+                                base_sha: base_clone,
+                                commits,
+                            },
+                            Err(e) => GitOutcome::Error(e),
+                        },
+                    );
+                });
+            }
+            GitOp::RebaseExecute { base_sha, todo } => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(
+                        match gitcmd::rebase_execute(repo.path.clone(), base_sha, todo).await {
+                            Ok(m) => GitOutcome::Done(m),
+                            Err(e) => GitOutcome::Error(e),
+                        },
+                    );
+                });
+            }
+            GitOp::RebaseContinue => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::rebase_continue(repo.path.clone()).await {
+                        Ok(m) => GitOutcome::Done(m),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::RebaseAbort => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(match gitcmd::rebase_abort(repo.path.clone()).await {
+                        Ok(m) => GitOutcome::Done(m),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
+            GitOp::PrReviewThreads(number) => {
+                self.rt.spawn(async move {
+                    let _ = tx.send(
+                        match gitcmd::pr_review_threads(repo.path.clone(), number).await {
+                            Ok(comments) => GitOutcome::PrReviewThreads { number, comments },
+                            Err(e) => GitOutcome::Error(e),
+                        },
+                    );
+                });
+            }
+            GitOp::PrReviewReply { number, in_reply_to_id, body_file } => {
+                self.rt.spawn(async move {
+                    // Resolve nameWithOwner once, then post on a blocking
+                    // task (the `gh api` helper is sync — keeps the
+                    // existing pr_* surface uniform).
+                    let nw = match gitcmd::gh_name_with_owner(repo.path.clone()).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx.send(GitOutcome::Error(e));
+                            return;
+                        }
+                    };
+                    let repo_path = repo.path.clone();
+                    let bf = body_file.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        gitcmd::pr_review_reply_with_file(
+                            &repo_path,
+                            &nw,
+                            number,
+                            in_reply_to_id,
+                            &bf,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("reply task: {e}")));
+                    let _ = std::fs::remove_file(&body_file);
+                    let _ = tx.send(match result {
+                        Ok(m) => GitOutcome::Done(m),
+                        Err(e) => GitOutcome::Error(e),
+                    });
+                });
+            }
         }
+    }
+
+    /// Open the blame popup for the file under the Diff-pane
+    /// cursor. No-op when the cursor isn't sitting in a hunk
+    /// (e.g. on a `commit <sha>` header line) or there's no
+    /// active repo.
+    fn open_blame_for_cursor(&mut self) {
+        let Some(file) = self.diff.current_file_path() else {
+            self.last_status_msg =
+                Some("blame: cursor must be inside a hunk".into());
+            return;
+        };
+        if self.current_repo().is_none() {
+            self.last_status_msg = Some("no repo selected".into());
+            return;
+        }
+        self.blame = Some(BlameUi {
+            file: file.clone(),
+            lines: Vec::new(),
+            cursor: 0,
+            scroll: 0,
+            loading: true,
+        });
+        self.dispatch(GitOp::Blame { file });
+    }
+
+    fn close_blame(&mut self) {
+        self.blame = None;
+    }
+
+    /// `M` in Status pane: parse the file's conflict markers and pop
+    /// the resolve UI. Only acts on entries with `Conflict` kind —
+    /// other rows surface a status-line message instead.
+    fn open_resolve_for_cursor(&mut self) {
+        let Some(entry) = self.status.get(self.status_cursor).cloned() else {
+            return;
+        };
+        if entry.kind != StatusKind::Conflict {
+            self.last_status_msg =
+                Some("resolve: file isn't conflicted (U/U)".into());
+            return;
+        }
+        let Some(repo) = self.current_repo() else {
+            self.last_status_msg = Some("no repo selected".into());
+            return;
+        };
+        let abs = repo.path.join(&entry.path);
+        let text = match std::fs::read_to_string(&abs) {
+            Ok(t) => t,
+            Err(e) => {
+                self.last_status_msg =
+                    Some(format!("resolve: read {}: {e}", abs.display()));
+                return;
+            }
+        };
+        let parts = parse_conflict_parts(&text);
+        let hunk_count = parts
+            .iter()
+            .filter(|p| matches!(p, ConflictPart::Hunk { .. }))
+            .count();
+        if hunk_count == 0 {
+            self.last_status_msg = Some(format!(
+                "resolve: no conflict markers in {} — was it already resolved? Run `git add` or refresh.",
+                entry.path
+            ));
+            return;
+        }
+        self.resolve = Some(ResolveUi {
+            file: entry.path,
+            parts,
+            hunk_cursor: 0,
+            scroll: 0,
+            pending_msg: None,
+        });
+    }
+
+    fn close_resolve(&mut self) {
+        self.resolve = None;
+    }
+
+    /// `I` in Log: open the rebase planner using the *cursor commit*
+    /// as the base. The rebase walks the commits *after* it
+    /// (`<sha>..HEAD`) — same semantics as
+    /// `git rebase -i <sha>`. If no commit is selected, nothing
+    /// happens.
+    fn open_rebase_for_log_cursor(&mut self) {
+        let Some(commit) = self.commits.get(self.log_cursor).cloned() else {
+            return;
+        };
+        if self.current_repo().is_none() {
+            self.last_status_msg = Some("no repo selected".into());
+            return;
+        }
+        let base = commit.sha_short;
+        self.rebase = Some(RebaseUi {
+            base_sha: base.clone(),
+            base_subject: format!("loading commits after {base}…"),
+            rows: Vec::new(),
+            cursor: 0,
+            loading: true,
+            last_error: None,
+        });
+        self.dispatch(GitOp::RebaseCandidates { base_sha: base });
+    }
+
+    fn close_rebase(&mut self) {
+        self.rebase = None;
+    }
+
+    /// Serialize the planner to git's todo format and dispatch
+    /// `RebaseExecute`. The popup closes; the rebase outcome lands in
+    /// the global status line (and any conflict surfaces via the
+    /// normal Refresh + Status pane "U/U" markers, which the user
+    /// then drives through `M`).
+    fn commit_rebase(&mut self) {
+        let Some(ui) = self.rebase.as_ref() else { return };
+        if ui.loading {
+            return;
+        }
+        if ui.rows.is_empty() {
+            self.last_status_msg = Some("rebase: nothing to do".into());
+            self.close_rebase();
+            return;
+        }
+        if matches!(ui.rows.first().map(|r| r.action), Some(RebaseAction::Squash | RebaseAction::Fixup)) {
+            self.last_status_msg = Some(
+                "rebase: the first commit cannot be squash/fixup — pick something else"
+                    .into(),
+            );
+            return;
+        }
+        let mut todo = String::new();
+        let mut kept = 0;
+        for row in &ui.rows {
+            if matches!(row.action, RebaseAction::Drop) {
+                // git's "drop" line is required (not omitted) so the
+                // planner intent is preserved across resume.
+                todo.push_str(&format!("drop {} {}\n", row.sha_short, row.subject));
+                continue;
+            }
+            kept += 1;
+            todo.push_str(&format!(
+                "{} {} {}\n",
+                row.action.keyword(),
+                row.sha_short,
+                row.subject
+            ));
+        }
+        if kept == 0 {
+            self.last_status_msg =
+                Some("rebase: every row is `drop` — pick or undo at least one".into());
+            return;
+        }
+        let base = ui.base_sha.clone();
+        self.close_rebase();
+        self.dispatch(GitOp::RebaseExecute {
+            base_sha: base,
+            todo,
+        });
+        self.last_status_msg = Some("rebasing…".into());
+    }
+
+    /// `Y` (continue) / `N` (abort) work globally — useful when the
+    /// rebase pauses mid-conflict and the popup has closed. They're
+    /// no-ops when no rebase is in progress (git surfaces a clear
+    /// error if so, routed to the status line).
+    fn rebase_continue(&mut self) {
+        self.dispatch(GitOp::RebaseContinue);
+        self.last_status_msg = Some("rebase --continue…".into());
+    }
+
+    fn rebase_abort(&mut self) {
+        self.dispatch(GitOp::RebaseAbort);
+        self.last_status_msg = Some("rebase --abort…".into());
+    }
+
+    /// Rebuild the file from the resolve UI's per-hunk choices and
+    /// dispatch a `WriteResolved` op. Returns false (and sets a
+    /// status message) if any hunk is still `Pending`.
+    fn commit_resolve(&mut self) {
+        let Some(ui) = self.resolve.as_mut() else { return };
+        if ui.parts.iter().any(|p| {
+            matches!(
+                p,
+                ConflictPart::Hunk {
+                    choice: ResolveChoice::Pending,
+                    ..
+                }
+            )
+        }) {
+            ui.pending_msg = Some(
+                "some hunks still pending — pick o/t/b for each (or q to cancel)".into(),
+            );
+            return;
+        }
+        let mut out = String::new();
+        for part in &ui.parts {
+            match part {
+                ConflictPart::Text(lines) => {
+                    for l in lines {
+                        out.push_str(l);
+                        out.push('\n');
+                    }
+                }
+                ConflictPart::Hunk {
+                    ours,
+                    theirs,
+                    choice,
+                    ..
+                } => {
+                    let chosen: &[String] = match choice {
+                        ResolveChoice::Ours => ours,
+                        ResolveChoice::Theirs => theirs,
+                        ResolveChoice::Both => {
+                            // Concatenate ours then theirs. Same shape
+                            // `git checkout --conflict=diff3 + merge -X
+                            // theirs` would produce.
+                            for l in ours {
+                                out.push_str(l);
+                                out.push('\n');
+                            }
+                            theirs
+                        }
+                        ResolveChoice::Pending => unreachable!(),
+                    };
+                    for l in chosen {
+                        out.push_str(l);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        // Preserve trailing-newline behaviour roughly. `String::push_str`
+        // with `\n` per line always ends with `\n`; that matches what
+        // most text-file conventions want. If the original file didn't
+        // end in a newline, we accept the divergence — git diff will
+        // flag it on the next commit if so.
+        let file = ui.file.clone();
+        self.close_resolve();
+        self.dispatch(GitOp::WriteResolved {
+            file,
+            content: out,
+        });
+        self.last_status_msg = Some("resolving…".into());
     }
 
     fn open_stashes(&mut self) {
@@ -621,23 +1216,88 @@ impl GitTab {
             PrActionKind::Approve => format!("KLUDGE_PR_{number}_APPROVE.md"),
             PrActionKind::Comment => format!("KLUDGE_PR_{number}_COMMENT.md"),
             PrActionKind::Create => "KLUDGE_PR_CREATE.md".to_string(),
+            PrActionKind::Reply => unreachable!("Reply uses pr_start_reply"),
         };
         let body_file = dotgit.join(fname);
         if let Err(e) = std::fs::write(&body_file, template) {
             self.last_status_msg = Some(format!("write {}: {e}", body_file.display()));
             return;
         }
-        let action = PendingPrAction { kind, number, body_file: body_file.clone() };
+        let action = PendingPrAction {
+            kind,
+            number,
+            body_file: body_file.clone(),
+            in_reply_to_id: None,
+        };
         let title = match kind {
             PrActionKind::Approve => format!("PR #{number} · approve"),
             PrActionKind::Comment => format!("PR #{number} · comment"),
             PrActionKind::Create => unreachable!(),
+            PrActionKind::Reply => unreachable!(),
         };
         self.open_body_modal(body_file, title, BodyKind::Pr(action));
         // Kick off an LLM draft in the background. Same pristine-buffer
         // semantics as commits: the draft replaces the buffer while the
         // user hasn't typed; once they edit, the stream gets ignored.
         self.spawn_pr_body_draft(kind, repo.path.clone(), number);
+    }
+
+    /// Open the inline body modal for replying to the currently
+    /// selected review thread. The template quotes the parent comment
+    /// so the user has context; the strip step in `finalize_pr_action`
+    /// drops those `<!-- … -->` lines before posting.
+    fn pr_start_reply(&mut self) {
+        let Some(repo) = self.current_repo().cloned() else { return };
+        let (number, parent_id, parent_path, parent_body) = {
+            let Some(ui) = self.prs.as_ref() else { return };
+            let PrMode::Threads(st) = &ui.mode else { return };
+            let Some(thread) = st.threads.get(st.cursor) else { return };
+            let parent = match thread.chain.first() {
+                Some(c) => c,
+                None => return,
+            };
+            (
+                st.number,
+                parent.id,
+                thread.path.clone(),
+                parent.body.clone(),
+            )
+        };
+        let dotgit = repo.path.join(".git");
+        if !dotgit.exists() {
+            self.last_status_msg = Some(format!(".git not found under {}", repo.path.display()));
+            return;
+        }
+        let body_file = dotgit.join(format!("KLUDGE_PR_{number}_REPLY_{parent_id}.md"));
+        let mut template = String::new();
+        template.push_str(&format!(
+            "<!-- reply on {path} (PR #{number} thread {parent_id}) -->\n",
+            path = parent_path,
+            number = number,
+            parent_id = parent_id,
+        ));
+        template.push_str("<!-- Lines starting with `<` or `#` are stripped. Empty body aborts. -->\n");
+        // Quote the parent body so the author has it visible while
+        // typing. Stripped on finalize.
+        for line in parent_body.lines().take(20) {
+            template.push_str(&format!("<!-- > {line} -->\n"));
+        }
+        template.push('\n');
+        if let Err(e) = std::fs::write(&body_file, &template) {
+            self.last_status_msg = Some(format!("write {}: {e}", body_file.display()));
+            return;
+        }
+        let action = PendingPrAction {
+            kind: PrActionKind::Reply,
+            number,
+            body_file: body_file.clone(),
+            in_reply_to_id: Some(parent_id),
+        };
+        self.open_body_modal(
+            body_file,
+            format!("PR #{number} · reply · {parent_path}"),
+            BodyKind::Pr(action),
+        );
     }
 
     /// Open the inline body modal for `gh pr create`. Convention: first
@@ -668,6 +1328,7 @@ impl GitTab {
             kind: PrActionKind::Create,
             number: 0,
             body_file: body_file.clone(),
+            in_reply_to_id: None,
         };
         self.open_body_modal(
             body_file,
@@ -726,8 +1387,45 @@ impl GitTab {
                         action.number,
                         &action.body_file,
                     ),
-                    PrActionKind::Create => unreachable!(),
+                    PrActionKind::Create | PrActionKind::Reply => unreachable!(),
                 }
+            }
+            PrActionKind::Reply => {
+                // Rewrite the body file with the stripped content so the
+                // async reply task can stream it straight to `gh api`.
+                let body = kept.join("\n");
+                if body.trim().is_empty() {
+                    self.last_status_msg = Some(format!(
+                        "PR #{}: reply aborted (empty body)",
+                        action.number
+                    ));
+                    let _ = std::fs::remove_file(&action.body_file);
+                    return;
+                }
+                if let Err(e) = std::fs::write(&action.body_file, &body) {
+                    self.last_status_msg =
+                        Some(format!("rewrite {}: {e}", action.body_file.display()));
+                    return;
+                }
+                let Some(in_reply_to_id) = action.in_reply_to_id else {
+                    self.last_status_msg =
+                        Some("reply: missing parent comment id (internal bug)".into());
+                    return;
+                };
+                self.dispatch(GitOp::PrReviewReply {
+                    number: action.number,
+                    in_reply_to_id,
+                    body_file: action.body_file.clone(),
+                });
+                self.last_status_msg =
+                    Some(format!("PR #{}: posting reply…", action.number));
+                // Re-fetch threads after the reply lands so the user
+                // sees their post immediately.
+                if let Some(ui) = self.prs.as_mut() {
+                    ui.mode = PrMode::ThreadsLoading(action.number);
+                }
+                self.dispatch(GitOp::PrReviewThreads(action.number));
+                return;
             }
             PrActionKind::Create => {
                 // First non-blank kept line is the title; everything after
@@ -796,6 +1494,7 @@ impl GitTab {
                         }
                         self.dispatch(GitOp::PrList);
                     }
+                    PrActionKind::Reply => unreachable!("Reply returns early"),
                 }
             }
             Err(e) => self.last_status_msg = Some(e),
@@ -1007,6 +1706,9 @@ impl GitTab {
             PrActionKind::Comment => PR_COMMENT_SYSTEM_PROMPT,
             // pr_start_create has its own path — should never reach here.
             PrActionKind::Create => return,
+            // Reply has no auto-draft (reads as a quoted thread; the
+            // user types their own response).
+            PrActionKind::Reply => return,
         };
 
         if let Some(modal) = self.body_modal.as_mut() {
@@ -1036,7 +1738,7 @@ impl GitTab {
             let user_prompt = match kind {
                 PrActionKind::Approve => build_pr_approve_prompt(&repo, number).await,
                 PrActionKind::Comment => build_pr_comment_prompt(&repo, number).await,
-                PrActionKind::Create => unreachable!(),
+                PrActionKind::Create | PrActionKind::Reply => unreachable!(),
             };
             let user_prompt = match user_prompt {
                 Ok(p) => p,
@@ -1358,6 +2060,7 @@ fn pr_body_template(kind: PrActionKind, detail: &PrDetail) -> String {
         PrActionKind::Approve => "approve",
         PrActionKind::Comment => "comment",
         PrActionKind::Create => "create",
+        PrActionKind::Reply => "reply",
     };
     let mut out = String::new();
     out.push('\n');
@@ -1485,6 +2188,15 @@ impl Tab for GitTab {
         if self.stashes.is_some() {
             self.render_stashes(frame, frame.area());
         }
+        if self.blame.is_some() {
+            self.render_blame(frame, frame.area());
+        }
+        if self.resolve.is_some() {
+            self.render_resolve(frame, frame.area());
+        }
+        if self.rebase.is_some() {
+            self.render_rebase(frame, frame.area());
+        }
         if self.body_modal.is_some() {
             self.render_body_modal(frame, frame.area());
         }
@@ -1495,6 +2207,9 @@ impl Tab for GitTab {
             || self.pending_confirm.is_some()
             || self.prs.is_some()
             || self.stashes.is_some()
+            || self.blame.is_some()
+            || self.resolve.is_some()
+            || self.rebase.is_some()
             || self.body_modal.is_some()
     }
 
@@ -1520,6 +2235,24 @@ impl Tab for GitTab {
         // Stash popup — same precedence as PRs.
         if self.stashes.is_some() {
             self.handle_stash_key(key.code);
+            return;
+        }
+
+        // Blame popup — same precedence as PRs / stashes.
+        if self.blame.is_some() {
+            self.handle_blame_key(key.code);
+            return;
+        }
+
+        // Conflict-resolve popup.
+        if self.resolve.is_some() {
+            self.handle_resolve_key(key.code);
+            return;
+        }
+
+        // Interactive-rebase planner popup.
+        if self.rebase.is_some() {
+            self.handle_rebase_key(key.code);
             return;
         }
 
@@ -1584,6 +2317,28 @@ impl Tab for GitTab {
         // and repo / refresh shortcuts are intercepted first so the user
         // can always jump back out.
         if matches!(self.focus, Pane::Diff) {
+            // `g`-prefix chord. `gg` flows to the diff view (top of file);
+            // `gb` opens the blame popup for the file under the cursor.
+            // Anything else clears the prefix and re-enters dispatch.
+            if self.diff_g_pending {
+                self.diff_g_pending = false;
+                match key.code {
+                    KeyCode::Char('b') => {
+                        self.open_blame_for_cursor();
+                        return;
+                    }
+                    KeyCode::Char('g') => {
+                        let g_evt = Event::Key(KeyEvent::new(
+                            KeyCode::Char('g'),
+                            KeyModifiers::NONE,
+                        ));
+                        self.diff.handle_event(&g_evt);
+                        self.diff.handle_event(&g_evt);
+                        return;
+                    }
+                    _ => {} // fall through and process the key normally
+                }
+            }
             match key.code {
                 KeyCode::Char('h') | KeyCode::Left => {
                     self.focus_left();
@@ -1657,6 +2412,13 @@ impl Tab for GitTab {
                     }
                     return;
                 }
+                // Arm `gb` / `gg` chords. Consumed here so the diff
+                // view doesn't also set its own pending_g — we drive
+                // both outcomes from this side.
+                KeyCode::Char('g') => {
+                    self.diff_g_pending = true;
+                    return;
+                }
                 _ => {
                     self.diff.handle_event(event);
                     return;
@@ -1705,6 +2467,22 @@ impl Tab for GitTab {
             }
             KeyCode::Char('H') => self.open_prs(),
             KeyCode::Char('T') => self.open_stashes(),
+            KeyCode::Char('M') => self.open_resolve_for_cursor(),
+            // Rebase planner: `I` from the Log pane. From other panes
+            // it's a no-op (no commit selected). `Y`/`N` drive
+            // continue/abort of any in-progress rebase (`.git/rebase-*`
+            // directory present) — useful after `M` resolves a paused
+            // step.
+            KeyCode::Char('I') => {
+                if matches!(self.focus, Pane::Log) {
+                    self.open_rebase_for_log_cursor();
+                } else {
+                    self.last_status_msg =
+                        Some("rebase: focus the Log pane (L) and select the base commit".into());
+                }
+            }
+            KeyCode::Char('Y') => self.rebase_continue(),
+            KeyCode::Char('N') => self.rebase_abort(),
             KeyCode::Enter => match self.focus {
                 Pane::Branches => self.checkout_at_cursor(),
                 Pane::Status | Pane::Log => {
@@ -1740,9 +2518,35 @@ impl Tab for GitTab {
         if self.error.is_some() {
             return vec![("r", "rescan after editing config")];
         }
+        if self.blame.is_some() {
+            return vec![
+                ("j/k", "select line"),
+                ("g/G", "top / bottom"),
+                ("PgUp/PgDn", "page"),
+                ("q/Esc", "close"),
+            ];
+        }
+        if self.resolve.is_some() {
+            return vec![
+                ("j/k ]/[", "hunk"),
+                ("o/t/b", "ours / theirs / both"),
+                ("u", "undo choice"),
+                ("w / ⏎", "write & stage"),
+                ("q/Esc", "cancel"),
+            ];
+        }
+        if self.rebase.is_some() {
+            return vec![
+                ("j/k", "row"),
+                ("J/K", "reorder"),
+                ("p/s/f/d", "pick/squash/fixup/drop"),
+                ("x / ⏎", "execute"),
+                ("q/Esc", "cancel"),
+            ];
+        }
         if let Some(ui) = self.prs.as_ref() {
-            return match ui.mode {
-                PrMode::Loading | PrMode::DetailLoading(_) => {
+            return match &ui.mode {
+                PrMode::Loading | PrMode::DetailLoading(_) | PrMode::ThreadsLoading(_) => {
                     vec![("Esc", "close")]
                 }
                 PrMode::List => vec![
@@ -1755,8 +2559,14 @@ impl Tab for GitTab {
                 PrMode::Detail => vec![
                     ("a", "approve"),
                     ("c", "comment"),
+                    ("t", "threads"),
                     ("D", "view diff"),
                     ("o", "open in browser"),
+                    ("h/Esc", "back"),
+                ],
+                PrMode::Threads(_) => vec![
+                    ("j/k", "thread"),
+                    ("r", "reply"),
                     ("h/Esc", "back"),
                 ],
             };
@@ -1770,7 +2580,8 @@ impl Tab for GitTab {
                 ("c", "commit"),
                 ("Enter", "diff"),
                 ("P/p", "push/pull"),
-                ("H", "PRs (list/create)"),
+                ("H/T", "PRs / stash"),
+                ("M", "resolve conflict"),
                 ("r/R", "repo/refresh"),
             ],
             Pane::Branches => vec![
@@ -1789,14 +2600,18 @@ impl Tab for GitTab {
                 ("Enter", "git show"),
                 ("B", "→ Branches"),
                 ("c", "commit"),
+                ("I", "interactive rebase"),
+                ("Y/N", "rebase --continue / --abort"),
                 ("P/p", "push/pull"),
                 ("H", "PRs (list/create)"),
                 ("r/R", "repo/refresh"),
             ],
             Pane::Diff => vec![
                 ("j/k g/G ⌃d/⌃u", "scroll"),
-                ("za", "fold/unfold hunk"),
-                ("zM/zR", "fold all / unfold all"),
+                ("]/[", "next/prev hunk"),
+                ("s/u", "stage/unstage hunk"),
+                ("za zM zR", "fold one / all / none"),
+                ("gb", "blame"),
                 ("h ←", "leave diff"),
                 ("r/R", "repo/refresh"),
             ],
@@ -1844,6 +2659,9 @@ impl Tab for GitTab {
                     ("Enter (in list)", "View detail (`gh pr view`)"),
                     ("a (in detail)", "Approve — inline kludge editor for the body"),
                     ("c (in detail)", "Comment — inline kludge editor for the body"),
+                    ("t (in detail)", "Review threads sub-view (`gh api … /comments`)"),
+                    ("j / k (in threads)", "Select thread"),
+                    ("r / Enter (in threads)", "Reply to the selected thread — inline editor; posts via `gh api`"),
                     ("D (in detail)", "Show PR's full diff in the Diff pane (folds + scrolls)"),
                     ("o (in detail)", "Open in browser (`gh pr view --web`)"),
                     ("h / Backspace", "Back from detail to list"),
@@ -1851,10 +2669,48 @@ impl Tab for GitTab {
                 ],
             },
             HelpSection {
-                title: "Git tab — out of v1 scope",
+                title: "Git tab — diff pane",
                 bindings: vec![
-                    ("stage hunks", "v2"),
-                    ("interactive rebase / conflict resolve", "v2"),
+                    ("] / [", "Next / previous hunk"),
+                    ("s / u (Diff)", "Stage / unstage the hunk under the cursor (`git apply --cached [--reverse]`)"),
+                    ("za / zo / zc", "Toggle / open / close the hunk fold under the cursor"),
+                    ("zM / zR", "Fold all / unfold all"),
+                    ("gb", "Blame the file under the cursor (`git blame --date=short`)"),
+                ],
+            },
+            HelpSection {
+                title: "Git tab — stash",
+                bindings: vec![
+                    ("T", "Open the stash popup"),
+                    ("n (in popup)", "Create a stash from current changes (inline message prompt)"),
+                    ("Enter / l / D", "Show selected stash diff in the Diff pane"),
+                    ("a / p", "Apply selected / pop top-most"),
+                    ("d", "Drop the selected stash"),
+                    ("R", "Refresh list"),
+                ],
+            },
+            HelpSection {
+                title: "Git tab — interactive rebase",
+                bindings: vec![
+                    ("I (Log)", "Open the rebase planner using the cursor commit as the base (rebase = commits after it)"),
+                    ("j/k", "Move row cursor"),
+                    ("J / K", "Reorder: move the current row down / up"),
+                    ("p / s / f / d", "Pick / squash / fixup / drop the current commit"),
+                    ("x or Enter", "Execute: writes the todo + runs `git rebase --interactive <base>` (auto-accepts combined messages; reword via the editor tab after)"),
+                    ("Y", "`git rebase --continue` — call after resolving conflicts with `M`"),
+                    ("N", "`git rebase --abort` — bail out of the in-progress rebase"),
+                    ("q / Esc", "Cancel the planner (no rebase started)"),
+                ],
+            },
+            HelpSection {
+                title: "Git tab — conflict resolution",
+                bindings: vec![
+                    ("M (Status, on a U/U file)", "Open the resolve popup"),
+                    ("j/k or ]/[ (in popup)", "Next / previous hunk"),
+                    ("o / t / b", "Pick ours / theirs / both for the current hunk"),
+                    ("u", "Undo the choice for the current hunk"),
+                    ("w / Enter", "Write the resolved file + `git add`"),
+                    ("q / Esc", "Cancel without writing"),
                 ],
             },
         ]
@@ -2180,6 +3036,7 @@ impl GitTab {
                     PrActionKind::Approve => format!("PR #{} approve", action.number),
                     PrActionKind::Comment => format!("PR #{} comment", action.number),
                     PrActionKind::Create => "PR create".to_string(),
+                    PrActionKind::Reply => format!("PR #{} reply", action.number),
                 };
                 self.last_status_msg = Some(format!("{label} aborted"));
             }
@@ -2253,6 +3110,18 @@ impl GitTab {
             KeyCode::Esc => {
                 if matches!(ui.mode, PrMode::Detail | PrMode::DetailLoading(_)) {
                     self.pr_back_to_list();
+                } else if matches!(ui.mode, PrMode::Threads(_) | PrMode::ThreadsLoading(_)) {
+                    // Threads is a sub-view of Detail; pop back instead
+                    // of closing the whole popup so the user can still
+                    // see the PR they were reviewing.
+                    if let Some(detail) = ui.detail.as_ref() {
+                        let n = detail.number;
+                        ui.mode = PrMode::DetailLoading(n);
+                        let _ = ui;
+                        self.dispatch(GitOp::PrView(n));
+                    } else {
+                        ui.mode = PrMode::List;
+                    }
                 } else {
                     self.close_prs();
                 }
@@ -2264,8 +3133,11 @@ impl GitTab {
             }
             _ => {}
         }
+        // Re-borrow because the Esc-Threads branch above may have
+        // dropped the original.
+        let Some(ui) = self.prs.as_mut() else { return };
         match ui.mode {
-            PrMode::Loading | PrMode::DetailLoading(_) => {
+            PrMode::Loading | PrMode::DetailLoading(_) | PrMode::ThreadsLoading(_) => {
                 // No interactions while waiting on gh.
             }
             PrMode::List => match code {
@@ -2291,6 +3163,15 @@ impl GitTab {
                 KeyCode::Char('h') | KeyCode::Backspace => self.pr_back_to_list(),
                 KeyCode::Char('a') => self.pr_start_action(PrActionKind::Approve),
                 KeyCode::Char('c') => self.pr_start_action(PrActionKind::Comment),
+                KeyCode::Char('t') => {
+                    // Open the review-threads sub-view.
+                    let n = ui.detail.as_ref().map(|d| d.number);
+                    if let Some(n) = n {
+                        ui.mode = PrMode::ThreadsLoading(n);
+                        let _ = ui;
+                        self.dispatch(GitOp::PrReviewThreads(n));
+                    }
+                }
                 KeyCode::Char('D') | KeyCode::Char('d') => {
                     // Show the PR's full diff in the main Diff pane.
                     // Close the popup so the user can scroll / fold it
@@ -2334,6 +3215,35 @@ impl GitTab {
                         }
                     }
                 }
+                _ => {}
+            },
+            PrMode::Threads(_) => match code {
+                KeyCode::Char('h') | KeyCode::Backspace => {
+                    let n = ui.detail.as_ref().map(|d| d.number);
+                    if let Some(n) = n {
+                        ui.mode = PrMode::DetailLoading(n);
+                        let _ = ui;
+                        self.dispatch(GitOp::PrView(n));
+                    } else {
+                        ui.mode = PrMode::List;
+                    }
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if let PrMode::Threads(st) = &mut ui.mode {
+                        if !st.threads.is_empty() {
+                            st.cursor = (st.cursor + 1) % st.threads.len();
+                        }
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if let PrMode::Threads(st) = &mut ui.mode {
+                        if !st.threads.is_empty() {
+                            st.cursor =
+                                (st.cursor + st.threads.len() - 1) % st.threads.len();
+                        }
+                    }
+                }
+                KeyCode::Char('r') | KeyCode::Enter => self.pr_start_reply(),
                 _ => {}
             },
         }
@@ -2442,6 +3352,477 @@ impl GitTab {
         }
     }
 
+    fn handle_blame_key(&mut self, code: KeyCode) {
+        let Some(ui) = self.blame.as_mut() else { return };
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.close_blame();
+            }
+            _ if ui.loading => {} // ignore navigation while git blame is in flight
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !ui.lines.is_empty() {
+                    ui.cursor = (ui.cursor + 1).min(ui.lines.len() - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                ui.cursor = ui.cursor.saturating_sub(1);
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                ui.cursor = 0;
+                ui.scroll = 0;
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                if !ui.lines.is_empty() {
+                    ui.cursor = ui.lines.len() - 1;
+                }
+            }
+            KeyCode::PageDown => {
+                if !ui.lines.is_empty() {
+                    ui.cursor = (ui.cursor + 10).min(ui.lines.len() - 1);
+                }
+            }
+            KeyCode::PageUp => {
+                ui.cursor = ui.cursor.saturating_sub(10);
+            }
+            _ => {}
+        }
+    }
+
+    fn render_blame(&self, frame: &mut Frame, full: Rect) {
+        let Some(ui) = self.blame.as_ref() else { return };
+        let area = centered(full, 90, 80);
+        frame.render_widget(Clear, area);
+        let title = if ui.loading {
+            format!(" Blame · {} · loading… ", ui.file)
+        } else {
+            format!(
+                " Blame · {} ({} lines) · j/k · gG · q close ",
+                ui.file,
+                ui.lines.len()
+            )
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(Color::LightCyan));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        if ui.loading {
+            let p = Paragraph::new(Span::styled(
+                "running `git blame`…",
+                Style::default().fg(Color::DarkGray),
+            ));
+            frame.render_widget(p, inner);
+            return;
+        }
+        if ui.lines.is_empty() {
+            let p = Paragraph::new(Span::styled(
+                "(no blame output — file may be untracked or empty)",
+                Style::default().fg(Color::DarkGray),
+            ));
+            frame.render_widget(p, inner);
+            return;
+        }
+
+        // Each blame line is shaped like
+        //   ^abcdef12 (Author Name 2026-05-14  42) source line text
+        // Color the sha (yellow), the author / date metadata (green),
+        // and leave the source text in default fg. Lines that don't
+        // match the standard shape (e.g. uncommitted "Not Committed Yet")
+        // render dim.
+        let items: Vec<ListItem> = ui
+            .lines
+            .iter()
+            .map(|raw| ListItem::new(blame_line_spans(raw)))
+            .collect();
+
+        let mut state = ListState::default();
+        state.select(Some(ui.cursor.min(ui.lines.len().saturating_sub(1))));
+        let list = List::new(items)
+            .highlight_style(Style::default().bg(Color::Rgb(40, 40, 60)));
+        frame.render_stateful_widget(list, inner, &mut state);
+    }
+
+    fn handle_resolve_key(&mut self, code: KeyCode) {
+        // Snapshot what we need without holding a borrow across the
+        // commit / close calls below.
+        let (hunk_count, hunk_cursor) = {
+            let Some(ui) = self.resolve.as_mut() else { return };
+            ui.pending_msg = None;
+            let hunk_count = ui
+                .parts
+                .iter()
+                .filter(|p| matches!(p, ConflictPart::Hunk { .. }))
+                .count();
+            if hunk_count == 0 {
+                return;
+            }
+            (hunk_count, ui.hunk_cursor.min(hunk_count - 1))
+        };
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.close_resolve();
+            }
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Char(']') => {
+                if let Some(ui) = self.resolve.as_mut() {
+                    ui.hunk_cursor = (hunk_cursor + 1) % hunk_count;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::Char('[') => {
+                if let Some(ui) = self.resolve.as_mut() {
+                    ui.hunk_cursor = (hunk_cursor + hunk_count - 1) % hunk_count;
+                }
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                if let Some(ui) = self.resolve.as_mut() {
+                    ui.hunk_cursor = 0;
+                    ui.scroll = 0;
+                }
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                if let Some(ui) = self.resolve.as_mut() {
+                    ui.hunk_cursor = hunk_count - 1;
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(ui) = self.resolve.as_mut() {
+                    Self::set_hunk_choice(ui, hunk_cursor, ResolveChoice::Ours);
+                    Self::advance_hunk(ui, hunk_count);
+                }
+            }
+            KeyCode::Char('t') => {
+                if let Some(ui) = self.resolve.as_mut() {
+                    Self::set_hunk_choice(ui, hunk_cursor, ResolveChoice::Theirs);
+                    Self::advance_hunk(ui, hunk_count);
+                }
+            }
+            KeyCode::Char('b') => {
+                if let Some(ui) = self.resolve.as_mut() {
+                    Self::set_hunk_choice(ui, hunk_cursor, ResolveChoice::Both);
+                    Self::advance_hunk(ui, hunk_count);
+                }
+            }
+            KeyCode::Char('u') => {
+                if let Some(ui) = self.resolve.as_mut() {
+                    Self::set_hunk_choice(ui, hunk_cursor, ResolveChoice::Pending);
+                }
+            }
+            KeyCode::Char('w') | KeyCode::Enter => {
+                self.commit_resolve();
+            }
+            _ => {}
+        }
+    }
+
+    fn set_hunk_choice(ui: &mut ResolveUi, idx: usize, choice: ResolveChoice) {
+        let mut i = 0;
+        for part in ui.parts.iter_mut() {
+            if let ConflictPart::Hunk { choice: c, .. } = part {
+                if i == idx {
+                    *c = choice;
+                    return;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    fn advance_hunk(ui: &mut ResolveUi, total: usize) {
+        if total == 0 {
+            return;
+        }
+        // Move to the next pending hunk, wrapping. If everything is
+        // decided, leave the cursor where it is so the user can press
+        // `w` to commit.
+        for step in 1..=total {
+            let cand = (ui.hunk_cursor + step) % total;
+            let mut i = 0;
+            for part in &ui.parts {
+                if let ConflictPart::Hunk { choice, .. } = part {
+                    if i == cand && matches!(choice, ResolveChoice::Pending) {
+                        ui.hunk_cursor = cand;
+                        return;
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn render_resolve(&self, frame: &mut Frame, full: Rect) {
+        let Some(ui) = self.resolve.as_ref() else { return };
+        let area = centered(full, 92, 86);
+        frame.render_widget(Clear, area);
+        let hunk_count = ui
+            .parts
+            .iter()
+            .filter(|p| matches!(p, ConflictPart::Hunk { .. }))
+            .count();
+        let decided = ui
+            .parts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p,
+                    ConflictPart::Hunk {
+                        choice: ResolveChoice::Pending,
+                        ..
+                    }
+                )
+            })
+            .count();
+        let title = format!(
+            " Resolve · {} · hunk {}/{} · {} pending · o/t/b · u undo · w write & stage · q close ",
+            ui.file,
+            (ui.hunk_cursor + 1).min(hunk_count.max(1)),
+            hunk_count,
+            decided,
+        );
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(Color::LightCyan));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        // Vertical: header strip (toast / status) + the active hunk side-by-side.
+        let v = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).split(inner);
+        let toast = match &ui.pending_msg {
+            Some(m) => Span::styled(m.clone(), Style::default().fg(Color::LightYellow).bold()),
+            None => Span::styled(
+                "j/k or ]/[ next/prev hunk · o = ours, t = theirs, b = both · u undo · w write & stage",
+                Style::default().fg(Color::DarkGray),
+            ),
+        };
+        frame.render_widget(Paragraph::new(Line::from(toast)), v[0]);
+
+        // Find the active hunk and render side-by-side ours / theirs.
+        let mut i = 0;
+        let active = ui.parts.iter().find_map(|p| match p {
+            ConflictPart::Hunk { .. } => {
+                if i == ui.hunk_cursor {
+                    Some(p)
+                } else {
+                    i += 1;
+                    None
+                }
+            }
+            _ => None,
+        });
+        let h = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(v[1]);
+        if let Some(ConflictPart::Hunk {
+            ours_label,
+            theirs_label,
+            ours,
+            theirs,
+            choice,
+        }) = active
+        {
+            let ours_title = match choice {
+                ResolveChoice::Ours => format!(" ✓ ours ({ours_label}) "),
+                ResolveChoice::Both => format!(" ✓ ours (kept first) ({ours_label}) "),
+                _ => format!(" ours ({ours_label}) "),
+            };
+            let theirs_title = match choice {
+                ResolveChoice::Theirs => format!(" ✓ theirs ({theirs_label}) "),
+                ResolveChoice::Both => format!(" ✓ theirs (kept second) ({theirs_label}) "),
+                _ => format!(" theirs ({theirs_label}) "),
+            };
+            let ours_color = match choice {
+                ResolveChoice::Ours | ResolveChoice::Both => Color::LightGreen,
+                _ => Color::DarkGray,
+            };
+            let theirs_color = match choice {
+                ResolveChoice::Theirs | ResolveChoice::Both => Color::LightGreen,
+                _ => Color::DarkGray,
+            };
+            let ours_block = Block::default()
+                .borders(Borders::ALL)
+                .title(ours_title)
+                .border_style(Style::default().fg(ours_color));
+            let theirs_block = Block::default()
+                .borders(Borders::ALL)
+                .title(theirs_title)
+                .border_style(Style::default().fg(theirs_color));
+            let ours_inner = ours_block.inner(h[0]);
+            let theirs_inner = theirs_block.inner(h[1]);
+            frame.render_widget(ours_block, h[0]);
+            frame.render_widget(theirs_block, h[1]);
+            let ours_para = Paragraph::new(
+                ours.iter()
+                    .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(Color::Gray))))
+                    .collect::<Vec<_>>(),
+            )
+            .wrap(Wrap { trim: false });
+            let theirs_para = Paragraph::new(
+                theirs
+                    .iter()
+                    .map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(Color::Gray))))
+                    .collect::<Vec<_>>(),
+            )
+            .wrap(Wrap { trim: false });
+            frame.render_widget(ours_para, ours_inner);
+            frame.render_widget(theirs_para, theirs_inner);
+        } else {
+            let p = Paragraph::new(Span::styled(
+                "(no hunk selected)",
+                Style::default().fg(Color::DarkGray),
+            ));
+            frame.render_widget(p, v[1]);
+        }
+    }
+
+    fn handle_rebase_key(&mut self, code: KeyCode) {
+        let (count, cursor, loading) = {
+            let Some(ui) = self.rebase.as_mut() else { return };
+            ui.last_error = None;
+            (ui.rows.len(), ui.cursor.min(ui.rows.len().saturating_sub(1)), ui.loading)
+        };
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.close_rebase();
+                return;
+            }
+            _ => {}
+        }
+        if loading || count == 0 {
+            return;
+        }
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(ui) = self.rebase.as_mut() {
+                    ui.cursor = (cursor + 1) % count;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if let Some(ui) = self.rebase.as_mut() {
+                    ui.cursor = (cursor + count - 1) % count;
+                }
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                if let Some(ui) = self.rebase.as_mut() {
+                    ui.cursor = 0;
+                }
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                if let Some(ui) = self.rebase.as_mut() {
+                    ui.cursor = count - 1;
+                }
+            }
+            // J/K: move the current row down/up. Swaps with the
+            // neighbor. Same chord as Reddit / lazygit's reorder
+            // shortcut.
+            KeyCode::Char('J') => {
+                if let Some(ui) = self.rebase.as_mut() {
+                    if cursor + 1 < count {
+                        ui.rows.swap(cursor, cursor + 1);
+                        ui.cursor = cursor + 1;
+                    }
+                }
+            }
+            KeyCode::Char('K') => {
+                if let Some(ui) = self.rebase.as_mut() {
+                    if cursor > 0 {
+                        ui.rows.swap(cursor, cursor - 1);
+                        ui.cursor = cursor - 1;
+                    }
+                }
+            }
+            KeyCode::Char('p') => self.set_rebase_action(cursor, RebaseAction::Pick),
+            KeyCode::Char('s') => self.set_rebase_action(cursor, RebaseAction::Squash),
+            KeyCode::Char('f') => self.set_rebase_action(cursor, RebaseAction::Fixup),
+            KeyCode::Char('d') => self.set_rebase_action(cursor, RebaseAction::Drop),
+            KeyCode::Char('x') | KeyCode::Enter => self.commit_rebase(),
+            _ => {}
+        }
+    }
+
+    fn set_rebase_action(&mut self, idx: usize, action: RebaseAction) {
+        if let Some(ui) = self.rebase.as_mut() {
+            if let Some(row) = ui.rows.get_mut(idx) {
+                row.action = action;
+            }
+            // Auto-advance so a string of `s` / `p` keys flows down
+            // the list.
+            if idx + 1 < ui.rows.len() {
+                ui.cursor = idx + 1;
+            }
+        }
+    }
+
+    fn render_rebase(&self, frame: &mut Frame, full: Rect) {
+        let Some(ui) = self.rebase.as_ref() else { return };
+        let area = centered(full, 88, 80);
+        frame.render_widget(Clear, area);
+        let title = format!(
+            " Rebase · base {} · {} · p/s/f/d · J/K reorder · x execute · q close ",
+            ui.base_sha, ui.base_subject,
+        );
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(Color::LightCyan));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let v = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).split(inner);
+        let toast = match &ui.last_error {
+            Some(e) => Span::styled(e.clone(), Style::default().fg(Color::LightRed).bold()),
+            None if ui.loading => Span::styled(
+                "loading commits…",
+                Style::default().fg(Color::DarkGray),
+            ),
+            None => Span::styled(
+                "p pick · s squash · f fixup · d drop · J/K reorder · x or ⏎ execute · note: combined messages auto-accept; reword via editor after",
+                Style::default().fg(Color::DarkGray),
+            ),
+        };
+        frame.render_widget(Paragraph::new(Line::from(toast)), v[0]);
+
+        if ui.loading {
+            return;
+        }
+        if ui.rows.is_empty() {
+            let p = Paragraph::new(Span::styled(
+                "no commits ahead of the selected base — q to close",
+                Style::default().fg(Color::DarkGray),
+            ));
+            frame.render_widget(p, v[1]);
+            return;
+        }
+
+        let items: Vec<ListItem> = ui
+            .rows
+            .iter()
+            .map(|row| {
+                let action_style = Style::default().fg(row.action.color()).bold();
+                let strike = matches!(row.action, RebaseAction::Drop);
+                let subject_style = if strike {
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::CROSSED_OUT)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(row.action.label(), action_style),
+                    Span::styled(
+                        format!("{} ", row.sha_short),
+                        Style::default().fg(Color::LightYellow),
+                    ),
+                    Span::styled(row.subject.clone(), subject_style),
+                ]))
+            })
+            .collect();
+        let mut state = ListState::default();
+        state.select(Some(ui.cursor.min(ui.rows.len().saturating_sub(1))));
+        let list = List::new(items)
+            .highlight_style(Style::default().bg(Color::Rgb(40, 40, 60)));
+        frame.render_stateful_widget(list, v[1], &mut state);
+    }
+
     fn render_stashes(&self, frame: &mut Frame, full: Rect) {
         let Some(ui) = self.stashes.as_ref() else { return };
         let area = centered(full, 70, 70);
@@ -2528,6 +3909,13 @@ impl GitTab {
                 Some(d) => format!(" PR #{} · {} ", d.number, d.title),
                 None => " PR ".to_string(),
             },
+            PrMode::ThreadsLoading(n) => format!(" PR #{n} · threads · loading… "),
+            PrMode::Threads(st) => format!(
+                " PR #{} · {} review thread{} ",
+                st.number,
+                st.threads.len(),
+                if st.threads.len() == 1 { "" } else { "s" }
+            ),
         };
         let block = Block::default()
             .borders(Borders::ALL)
@@ -2539,13 +3927,18 @@ impl GitTab {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let footer_text = match ui.mode {
-            PrMode::Loading | PrMode::DetailLoading(_) => "Esc closes",
+        let footer_text = match &ui.mode {
+            PrMode::Loading | PrMode::DetailLoading(_) | PrMode::ThreadsLoading(_) => {
+                "Esc closes"
+            }
             PrMode::List => {
                 "j/k select · Enter open · n new (gh pr create) · R refresh · q/Esc close"
             }
             PrMode::Detail => {
-                "a approve · c comment · D view diff · o browser · h/Esc back"
+                "a approve · c comment · t threads · D view diff · o browser · h/Esc back"
+            }
+            PrMode::Threads(_) => {
+                "j/k thread · r reply · h/Esc back · q close"
             }
         };
         let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
@@ -2636,10 +4029,302 @@ impl GitTab {
                     frame.render_widget(p, v[0]);
                 }
             }
+            PrMode::ThreadsLoading(n) => {
+                let p = Paragraph::new(format!(
+                    "fetching review comments for #{n}…"
+                ))
+                .style(Style::default().fg(Color::DarkGray));
+                frame.render_widget(p, v[0]);
+            }
+            PrMode::Threads(st) => {
+                if st.threads.is_empty() {
+                    let p = Paragraph::new(
+                        "no review comments yet — `c` to leave a top-level comment instead",
+                    )
+                    .style(Style::default().fg(Color::DarkGray));
+                    frame.render_widget(p, v[0]);
+                } else {
+                    // Two-column layout: thread index (left) + selected
+                    // thread chain (right).
+                    let h = Layout::horizontal([
+                        Constraint::Percentage(36),
+                        Constraint::Percentage(64),
+                    ])
+                    .split(v[0]);
+                    let items: Vec<ListItem> = st
+                        .threads
+                        .iter()
+                        .map(|t| {
+                            let pos = t
+                                .position
+                                .map(|p| format!(":{p}"))
+                                .unwrap_or_else(|| " (outdated)".into());
+                            let author = t
+                                .chain
+                                .first()
+                                .map(|c| c.user.login.clone())
+                                .unwrap_or_default();
+                            let replies = t.chain.len().saturating_sub(1);
+                            let suffix = if replies > 0 {
+                                format!("  +{replies}")
+                            } else {
+                                String::new()
+                            };
+                            ListItem::new(Line::from(vec![
+                                Span::styled(
+                                    format!("{}{pos}", t.path),
+                                    Style::default().fg(Color::LightCyan),
+                                ),
+                                Span::styled(
+                                    format!(" @{author}{suffix}"),
+                                    Style::default().fg(Color::DarkGray),
+                                ),
+                            ]))
+                        })
+                        .collect();
+                    let mut state = ListState::default();
+                    state.select(Some(st.cursor.min(st.threads.len() - 1)));
+                    let list = List::new(items)
+                        .highlight_style(Style::default().bg(Color::Rgb(40, 40, 60)));
+                    frame.render_stateful_widget(list, h[0], &mut state);
+
+                    // Right pane: the chain for the selected thread.
+                    if let Some(thread) = st.threads.get(st.cursor) {
+                        let mut lines: Vec<Line<'static>> = Vec::new();
+                        if !thread.diff_hunk_excerpt.is_empty() {
+                            for hl in thread.diff_hunk_excerpt.lines() {
+                                lines.push(Line::from(Span::styled(
+                                    hl.to_string(),
+                                    Style::default().fg(Color::DarkGray),
+                                )));
+                            }
+                            lines.push(Line::raw(""));
+                        }
+                        for (i, c) in thread.chain.iter().enumerate() {
+                            let header = if i == 0 {
+                                format!("@{} · {}", c.user.login, c.created_at)
+                            } else {
+                                format!("  ↳ @{} · {}", c.user.login, c.created_at)
+                            };
+                            lines.push(Line::from(Span::styled(
+                                header,
+                                Style::default().fg(Color::LightYellow).bold(),
+                            )));
+                            for bl in c.body.lines() {
+                                lines.push(Line::from(Span::styled(
+                                    bl.to_string(),
+                                    Style::default().fg(Color::Gray),
+                                )));
+                            }
+                            lines.push(Line::raw(""));
+                        }
+                        let p = Paragraph::new(lines).wrap(Wrap { trim: false });
+                        frame.render_widget(p, h[1]);
+                    }
+                }
+            }
         }
         let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
         frame.render_widget(footer, v[1]);
     }
+}
+
+/// Group a flat list of `PrReviewComment`s (as returned by
+/// `gh api .../pulls/<n>/comments`) into per-thread chains. A thread
+/// is the top-level comment + every reply transitively chained via
+/// `in_reply_to`. Order:
+/// - threads are sorted by the `created_at` of the parent comment,
+///   oldest first (matches GitHub's UI default)
+/// - within a thread, replies are appended in creation order
+fn group_review_threads(comments: Vec<crate::git::cmd::PrReviewComment>) -> Vec<PrThread> {
+    use std::collections::HashMap;
+    let mut by_id: HashMap<u64, crate::git::cmd::PrReviewComment> = HashMap::new();
+    let mut top_ids: Vec<u64> = Vec::new();
+    let mut replies_for: HashMap<u64, Vec<u64>> = HashMap::new();
+    for c in comments {
+        let id = c.id;
+        match c.in_reply_to {
+            Some(parent) => {
+                replies_for.entry(parent).or_default().push(id);
+            }
+            None => top_ids.push(id),
+        }
+        by_id.insert(id, c);
+    }
+    let mut threads: Vec<PrThread> = top_ids
+        .into_iter()
+        .filter_map(|id| {
+            let parent = by_id.get(&id)?.clone();
+            let mut chain = vec![parent.clone()];
+            // BFS through replies — GitHub's data is flat, not nested,
+            // but we want a deterministic linear chain ordered by
+            // creation time.
+            let mut stack = vec![id];
+            let mut seen: Vec<u64> = Vec::new();
+            while let Some(current) = stack.pop() {
+                if let Some(children) = replies_for.get(&current) {
+                    for child_id in children {
+                        if seen.contains(child_id) {
+                            continue;
+                        }
+                        seen.push(*child_id);
+                        if let Some(child) = by_id.get(child_id) {
+                            chain.push(child.clone());
+                            stack.push(*child_id);
+                        }
+                    }
+                }
+            }
+            chain.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            // Trim the diff hunk to its last 3 lines so the popup
+            // doesn't render a giant pre-block per thread.
+            let excerpt = parent
+                .diff_hunk
+                .lines()
+                .rev()
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(PrThread {
+                path: parent.path,
+                position: parent.position,
+                diff_hunk_excerpt: excerpt,
+                chain,
+            })
+        })
+        .collect();
+    threads.sort_by(|a, b| {
+        let aa = a.chain.first().map(|c| c.created_at.as_str()).unwrap_or("");
+        let bb = b.chain.first().map(|c| c.created_at.as_str()).unwrap_or("");
+        aa.cmp(bb)
+    });
+    threads
+}
+
+/// Parse a file's contents into alternating `Text` runs and `Hunk`
+/// runs. Markers follow the standard `merge` conflict style:
+///
+/// ```text
+/// <<<<<<< HEAD
+/// ours
+/// =======
+/// theirs
+/// >>>>>>> feature/x
+/// ```
+///
+/// Malformed blocks (missing `=======` or `>>>>>>>`) are accepted by
+/// closing the open section at the next "<<<<<<<" or EOF; we err
+/// toward "show the user something rather than panic." `diff3` style
+/// (the `|||||||` base section) is not yet supported — its base block
+/// would just appear inside `theirs` as raw lines.
+fn parse_conflict_parts(text: &str) -> Vec<ConflictPart> {
+    let mut out: Vec<ConflictPart> = Vec::new();
+    let mut text_buf: Vec<String> = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        if let Some(label) = l.strip_prefix("<<<<<<< ") {
+            // flush the text buffer
+            if !text_buf.is_empty() {
+                out.push(ConflictPart::Text(std::mem::take(&mut text_buf)));
+            }
+            let ours_label = label.to_string();
+            let mut ours: Vec<String> = Vec::new();
+            let mut theirs: Vec<String> = Vec::new();
+            let mut theirs_label = String::new();
+            i += 1;
+            // Collect ours until =======
+            while i < lines.len() && !lines[i].starts_with("=======") {
+                ours.push(lines[i].to_string());
+                i += 1;
+            }
+            // Skip ======= if present
+            if i < lines.len() && lines[i].starts_with("=======") {
+                i += 1;
+            }
+            // Collect theirs until >>>>>>>
+            while i < lines.len() && !lines[i].starts_with(">>>>>>>") {
+                theirs.push(lines[i].to_string());
+                i += 1;
+            }
+            if i < lines.len() {
+                if let Some(rest) = lines[i].strip_prefix(">>>>>>> ") {
+                    theirs_label = rest.to_string();
+                }
+                i += 1;
+            }
+            out.push(ConflictPart::Hunk {
+                ours_label,
+                theirs_label,
+                ours,
+                theirs,
+                choice: ResolveChoice::Pending,
+            });
+        } else {
+            text_buf.push(l.to_string());
+            i += 1;
+        }
+    }
+    if !text_buf.is_empty() {
+        out.push(ConflictPart::Text(text_buf));
+    }
+    out
+}
+
+/// Colorize a single line of `git blame --date=short` output:
+///   `^abcdef12 (Author Name 2026-05-14  42) source line text`
+/// The leading `^` marks the boundary commit (root); we drop it from the
+/// rendered span but keep the rest. Uncommitted lines start with all-zero
+/// SHA and the literal "Not Committed Yet" author — those render dim.
+fn blame_line_spans(raw: &str) -> Line<'static> {
+    let trimmed = raw.trim_end_matches(['\n', '\r']);
+    // Walk the line: sha (optionally `^`-prefixed) up to first space,
+    // then `(author … LN)`, then the source text.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    // sha
+    while i < bytes.len() && bytes[i] != b' ' {
+        i += 1;
+    }
+    let sha_raw = &trimmed[..i];
+    let sha_display = sha_raw.trim_start_matches('^');
+    // Skip space
+    let mut j = i;
+    while j < bytes.len() && bytes[j] == b' ' {
+        j += 1;
+    }
+    // Find the closing `)` of the metadata block.
+    let rest = &trimmed[j..];
+    let (meta, source) = match rest.find(')') {
+        Some(end) => {
+            let (m, s) = rest.split_at(end + 1);
+            (m, s.trim_start())
+        }
+        None => (rest, ""),
+    };
+    let is_uncommitted = sha_display.bytes().all(|b| b == b'0')
+        || meta.contains("Not Committed Yet");
+    if is_uncommitted {
+        return Line::from(Span::styled(
+            trimmed.to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    Line::from(vec![
+        Span::styled(
+            format!("{sha_display:>8.8} "),
+            Style::default().fg(Color::LightYellow),
+        ),
+        Span::styled(
+            format!("{meta} "),
+            Style::default().fg(Color::LightGreen),
+        ),
+        Span::styled(source.to_string(), Style::default().fg(Color::Gray)),
+    ])
 }
 
 fn render_error(frame: &mut Frame, area: Rect, msg: &str) {
@@ -3026,6 +4711,27 @@ impl DiffView {
         };
         self.folded.remove(&next);
         self.cursor = self.hunks[next];
+    }
+
+    /// Path of the file the cursor's hunk belongs to. Pulled from
+    /// the file's `diff --git a/<path> b/<path>` header line that
+    /// `current_hunk_patch` walks back to. Returns the repo-relative
+    /// path (the `b/<path>` form, which is the post-image / current
+    /// file location).
+    pub fn current_file_path(&self) -> Option<String> {
+        let h = self.cursor_hunk()?;
+        let hunk_start = self.hunks[h];
+        for i in (0..hunk_start).rev() {
+            let t = &self.lines[i].text;
+            if let Some(rest) = t.strip_prefix("diff --git ") {
+                // `a/<path> b/<path>` — take the second.
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() == 2 {
+                    return Some(parts[1].trim_start_matches("b/").to_string());
+                }
+            }
+        }
+        None
     }
 
     /// Build a one-hunk patch around the cursor, prepending the
