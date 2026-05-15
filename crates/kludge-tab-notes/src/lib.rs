@@ -57,6 +57,13 @@ struct NotePayload {
     /// notes (saved before 11/6) deserialize as empty.
     #[serde(default)]
     attachments: Vec<NoteAttachment>,
+    /// Optional category path. Forward-slash separated levels
+    /// (`work/projects/X`) are surfaced as the de-facto hierarchy;
+    /// kludge doesn't enforce a schema. Empty string and `None`
+    /// both render as "uncategorized". Set via front-matter
+    /// (`category: work/projects/X`) at save time.
+    #[serde(default)]
+    category: Option<String>,
     created_at: i64,
     updated_at: i64,
 }
@@ -92,6 +99,9 @@ struct NoteSummary {
     snippet: String,
     tags: Vec<String>,
     pinned: bool,
+    /// Empty string when the note has no category. Sorted in
+    /// `reload()` so same-category notes cluster in the list.
+    category: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +121,11 @@ enum Mode {
     /// contain (substring, case-insensitive) the typed query.
     /// Enter / Esc exit the mode.
     TagFilter(String),
+    /// `C` chord — same shape as `TagFilter` but matches against
+    /// the note's category path (substring, case-insensitive).
+    /// Useful when the user wants "show me everything under
+    /// `work/projects/` " regardless of tags.
+    CategoryFilter(String),
     /// `E` in browse mode opens an inline prompt for a target
     /// directory. Enter writes every note as `<slug>.md` there;
     /// Esc cancels.
@@ -218,7 +233,66 @@ impl NotesTab {
             image_cache: HashMap::new(),
         };
         tab.reload();
+        // One-shot migration: notes saved before inline-image
+        // rendering shipped have attachments but no body refs, so
+        // they'd render with no images. Inject the missing
+        // `![alt](kludge://image/<id>)` lines once at startup; the
+        // detail render then picks them up. Idempotent — re-runs
+        // find nothing to fix.
+        tab.migrate_orphan_attachments();
         tab
+    }
+
+    /// For every loaded note, walk `attachments` and append an inline
+    /// body reference for any whose id doesn't already appear in the
+    /// body text. Re-upserts the touched notes so the migration is
+    /// persistent. Emits a single `last_status` summary if any notes
+    /// were touched.
+    fn migrate_orphan_attachments(&mut self) {
+        let mut to_save: Vec<(String, NotePayload)> = Vec::new();
+        for (id, payload) in &self.details {
+            if payload.attachments.is_empty() {
+                continue;
+            }
+            let mut body = payload.body_md.clone();
+            let mut changed = false;
+            for att in &payload.attachments {
+                let marker = format!("kludge://image/{}", att.id);
+                if !body.contains(&marker) {
+                    if !body.is_empty() && !body.ends_with('\n') {
+                        body.push('\n');
+                    }
+                    body.push_str(&format!(
+                        "![{}](kludge://image/{})\n",
+                        att.alt, att.id,
+                    ));
+                    changed = true;
+                }
+            }
+            if changed {
+                let mut p = payload.clone();
+                p.body_md = body;
+                to_save.push((id.clone(), p));
+            }
+        }
+        if to_save.is_empty() {
+            return;
+        }
+        let n = to_save.len();
+        let mut failed = 0usize;
+        for (id, p) in to_save {
+            if self.reembed_and_upsert(&id, &p).is_err() {
+                failed += 1;
+            }
+        }
+        let detail = match failed {
+            0 => format!("migrated {n} note(s): injected inline image ref(s)"),
+            _ => format!(
+                "migrated {} note(s) · {failed} failed",
+                n - failed
+            ),
+        };
+        self.last_status = Some(detail);
     }
 
     fn reload(&mut self) {
@@ -236,15 +310,20 @@ impl NotesTab {
                 snippet: first_nonempty_line(&p.body_md),
                 tags: p.tags.clone(),
                 pinned: p.pinned,
+                category: p.category.clone().unwrap_or_default(),
             });
             details.insert(id, p);
         }
-        // Pinned first, then most-recent. Sort is stable so notes
-        // with the same (pinned, updated_at) keep their relative
-        // order from `vec.list`.
+        // Sort: pinned first (so the user's most-important entries
+        // always sit at the top regardless of category), then by
+        // category alphabetically (uncategorized = empty string
+        // sorts first), then most-recent within the category. Sort
+        // is stable so notes with identical keys keep `vec.list`
+        // order.
         notes.sort_by(|a, b| {
             b.pinned
                 .cmp(&a.pinned)
+                .then_with(|| a.category.cmp(&b.category))
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
         self.notes = notes;
@@ -307,6 +386,7 @@ impl NotesTab {
             &detail.body_md,
             &detail.tags,
             detail.pinned,
+            detail.category.as_deref(),
         );
         let buffer = Buffer::scratch_host_persisted(
             format!("[note: {}]", short_label(&detail.title)),
@@ -338,22 +418,29 @@ impl NotesTab {
             return;
         }
         let now = now_secs();
-        let (id, created_at, prior_tags, prior_pinned) = match state.note_id.as_deref() {
-            Some(existing) => {
-                let detail = self.detail.as_ref();
-                (
-                    existing.to_string(),
-                    detail.map(|d| d.created_at).unwrap_or(now),
-                    detail.map(|d| d.tags.clone()).unwrap_or_default(),
-                    detail.map(|d| d.pinned).unwrap_or(false),
-                )
-            }
-            None => (new_note_id(&title, now), now, Vec::new(), false),
-        };
-        // Front-matter tags / pinned override the existing values
-        // when provided; otherwise we keep whatever was there.
+        let (id, created_at, prior_tags, prior_pinned, prior_category) =
+            match state.note_id.as_deref() {
+                Some(existing) => {
+                    let detail = self.detail.as_ref();
+                    (
+                        existing.to_string(),
+                        detail.map(|d| d.created_at).unwrap_or(now),
+                        detail.map(|d| d.tags.clone()).unwrap_or_default(),
+                        detail.map(|d| d.pinned).unwrap_or(false),
+                        detail.and_then(|d| d.category.clone()),
+                    )
+                }
+                None => (new_note_id(&title, now), now, Vec::new(), false, None),
+            };
+        // Front-matter tags / pinned / category override the
+        // existing values when provided; otherwise we keep
+        // whatever was there.
         let tags = fm.tags.unwrap_or(prior_tags);
         let pinned = fm.pinned.unwrap_or(prior_pinned);
+        let category = match fm.category {
+            Some(opt) => opt,
+            None => prior_category,
+        };
         // Preserve attachments across edits — they're metadata
         // attached out-of-band via `i` / `da` and shouldn't be
         // disturbed by text-only saves.
@@ -368,6 +455,7 @@ impl NotesTab {
             tags,
             pinned,
             attachments: prior_attachments,
+            category,
             created_at,
             updated_at: now,
         };
@@ -459,6 +547,7 @@ impl NotesTab {
                         snippet: first_nonempty_line(&p.body_md),
                         tags: p.tags,
                         pinned: p.pinned,
+                        category: p.category.unwrap_or_default(),
                     })
                 })
                 .collect();
@@ -512,6 +601,10 @@ impl NotesTab {
             // narrow the list to notes containing the typed tag
             // prefix. Esc / Enter exits.
             KeyCode::Char('t') => self.mode = Mode::TagFilter(String::new()),
+            // `C` opens a category filter prompt. Same UX as `t` —
+            // each keystroke narrows by case-insensitive substring
+            // on the category path. Esc / Enter exit.
+            KeyCode::Char('C') => self.mode = Mode::CategoryFilter(String::new()),
             // `E` exports every note to a directory the user types.
             // `:export` from the inline editor handles single-note
             // export; this is the bulk-dump variant.
@@ -646,6 +739,18 @@ impl NotesTab {
 
     fn handle_tag_filter_key(&mut self, code: KeyCode) {
         let Mode::TagFilter(buf) = &mut self.mode else { return };
+        match code {
+            KeyCode::Esc | KeyCode::Enter => self.mode = Mode::Browse,
+            KeyCode::Backspace => {
+                buf.pop();
+            }
+            KeyCode::Char(c) => buf.push(c),
+            _ => {}
+        }
+    }
+
+    fn handle_category_filter_key(&mut self, code: KeyCode) {
+        let Mode::CategoryFilter(buf) = &mut self.mode else { return };
         match code {
             KeyCode::Esc | KeyCode::Enter => self.mode = Mode::Browse,
             KeyCode::Backspace => {
@@ -908,8 +1013,13 @@ impl NotesTab {
                 continue;
             }
             let path = dir.join(format!("{slug}.md"));
-            let body =
-                compose_note_text(&p.title, &p.body_md, &p.tags, p.pinned);
+            let body = compose_note_text(
+                &p.title,
+                &p.body_md,
+                &p.tags,
+                p.pinned,
+                p.category.as_deref(),
+            );
             if std::fs::write(&path, &body).is_ok() {
                 written += 1;
             } else {
@@ -999,6 +1109,11 @@ impl NotesTab {
         } else {
             None
         };
+        let category_filter = if let Mode::CategoryFilter(s) = &self.mode {
+            Some(s.to_lowercase())
+        } else {
+            None
+        };
         // In vector-search mode, the right pane shows hits instead of
         // the local list. Detail still reads from `self.detail` (the
         // browse cursor's note) — kept simple for v1.
@@ -1021,6 +1136,11 @@ impl NotesTab {
                     .any(|t| t.to_lowercase().contains(f)),
                 None => true,
             })
+            .filter(|n| match category_filter.as_deref() {
+                Some(f) if f.is_empty() => true,
+                Some(f) => n.category.to_lowercase().contains(f),
+                None => true,
+            })
             .collect()
     }
 
@@ -1028,6 +1148,7 @@ impl NotesTab {
         let title = match &self.mode {
             Mode::Filter(s) => format!("Notes · /{s}"),
             Mode::TagFilter(s) => format!("Notes · tag:{s}"),
+            Mode::CategoryFilter(s) => format!("Notes · cat:{s}"),
             Mode::ExportPrompt(s) => format!("Notes · export → {s}"),
             Mode::AttachPrompt(s) => format!("Notes · attach → {s}"),
             Mode::DetachPending => "Notes · detach which? press 0-9".into(),
@@ -1058,6 +1179,15 @@ impl NotesTab {
                 let mut spans: Vec<Span<'static>> = Vec::new();
                 if n.pinned {
                     spans.push(Span::styled("📌 ", Style::default().fg(Color::LightYellow)));
+                }
+                // Category prefix: dim magenta, slash-delimited
+                // hierarchy. Notes without a category show no prefix
+                // so uncategorized list rows stay clean.
+                if !n.category.is_empty() {
+                    spans.push(Span::styled(
+                        format!("[{}] ", n.category),
+                        Style::default().fg(Color::LightMagenta),
+                    ));
                 }
                 spans.push(Span::raw(title));
                 for tag in n.tags.iter().take(3) {
@@ -1440,6 +1570,7 @@ impl Tab for NotesTab {
             Mode::Search(_) => self.handle_search_key(k.code),
             Mode::DeleteConfirm(_) => self.handle_confirm_key(k.code),
             Mode::TagFilter(_) => self.handle_tag_filter_key(k.code),
+            Mode::CategoryFilter(_) => self.handle_category_filter_key(k.code),
             Mode::ExportPrompt(_) => self.handle_export_prompt_key(k.code),
             Mode::AttachPrompt(_) => self.handle_attach_prompt_key(k.code),
             Mode::DetachPending => self.handle_detach_pending_key(k.code),
@@ -1470,6 +1601,7 @@ impl Tab for NotesTab {
             ],
             Mode::Filter(_) => vec![("Esc", "cancel"), ("Enter", "keep filter")],
             Mode::TagFilter(_) => vec![("Esc", "cancel"), ("Enter", "keep filter")],
+            Mode::CategoryFilter(_) => vec![("Esc", "cancel"), ("Enter", "keep filter")],
             Mode::ExportPrompt(_) => vec![("Esc", "cancel"), ("Enter", "export here")],
             Mode::AttachPrompt(_) => vec![("Esc", "cancel"), ("Enter", "attach")],
             Mode::DetachPending => vec![("0-9", "remove Nth"), ("Esc", "cancel")],
@@ -1486,6 +1618,7 @@ impl Tab for NotesTab {
                 ("da", "detach"),
                 ("P", "pin"),
                 ("t", "tag filter"),
+                ("C", "category filter"),
                 ("E", "export all"),
                 ("/", "filter"),
                 ("s", "vector search"),
@@ -1506,6 +1639,8 @@ impl Tab for NotesTab {
                     ("d", "Delete (y to confirm)"),
                     ("R", "Reload from store"),
                     ("/", "Substring filter on title"),
+                    ("t", "Filter by tag substring"),
+                    ("C", "Filter by category substring (set `category:` in front-matter to assign)"),
                     ("s", "Vector search prompt"),
                 ],
             },
@@ -1585,6 +1720,11 @@ struct Frontmatter {
     title: Option<String>,
     tags: Option<Vec<String>>,
     pinned: Option<bool>,
+    /// Three-state field: `None` means "absent from front-matter,
+    /// preserve existing"; `Some(None)` means "the user typed
+    /// `category:` with no value — clear it"; `Some(Some(s))` is a
+    /// real category path.
+    category: Option<Option<String>>,
 }
 
 /// Parse a leading `--- … ---` front-matter block. Returns the
@@ -1644,6 +1784,18 @@ fn parse_frontmatter(raw: &str) -> (Frontmatter, String) {
                     fm.pinned = Some(p);
                 }
             }
+            "category" => {
+                let cleaned = value
+                    .trim_matches(|c: char| c == '"' || c == '\'')
+                    .trim_matches('/')
+                    .trim()
+                    .to_string();
+                fm.category = Some(if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                });
+            }
             _ => {}
         }
     }
@@ -1671,13 +1823,21 @@ fn parse_tags_value(raw: &str) -> Vec<String> {
 }
 
 /// Compose a front-matter block from the payload metadata, ahead
-/// of the body text. Used by `compose_note_text` so tags / pinned
-/// state round-trip through the inline editor.
-fn render_frontmatter(tags: &[String], pinned: bool) -> String {
-    if tags.is_empty() && !pinned {
+/// of the body text. Used by `compose_note_text` so tags / pinned /
+/// category state round-trip through the inline editor.
+fn render_frontmatter(
+    tags: &[String],
+    pinned: bool,
+    category: Option<&str>,
+) -> String {
+    let has_category = matches!(category, Some(c) if !c.is_empty());
+    if tags.is_empty() && !pinned && !has_category {
         return String::new();
     }
     let mut out = String::from("---\n");
+    if let Some(c) = category.filter(|s| !s.is_empty()) {
+        out.push_str(&format!("category: {c}\n"));
+    }
     if !tags.is_empty() {
         out.push_str(&format!("tags: [{}]\n", tags.join(", ")));
     }
@@ -1911,8 +2071,14 @@ fn first_nonempty_line(s: &str) -> String {
 /// optional `--- … ---` front-matter block when metadata is set,
 /// then `# title` on the first line, a blank line, then the body.
 /// On save we strip the front-matter back off in `finalize_edit`.
-fn compose_note_text(title: &str, body: &str, tags: &[String], pinned: bool) -> String {
-    let fm = render_frontmatter(tags, pinned);
+fn compose_note_text(
+    title: &str,
+    body: &str,
+    tags: &[String],
+    pinned: bool,
+    category: Option<&str>,
+) -> String {
+    let fm = render_frontmatter(tags, pinned, category);
     if body.starts_with(&format!("# {title}")) {
         return format!("{fm}{body}");
     }
@@ -2029,6 +2195,7 @@ mod attachment_tests {
                 height: 600,
                 bytes_len: 4096,
             }],
+            category: None,
             created_at: 1,
             updated_at: 2,
         };
@@ -2209,7 +2376,7 @@ mod notes_v3_tests {
 
     #[test]
     fn render_frontmatter_emits_block_when_meta_present() {
-        let s = render_frontmatter(&["a".into(), "b".into()], true);
+        let s = render_frontmatter(&["a".into(), "b".into()], true, None);
         assert!(s.starts_with("---\n"));
         assert!(s.contains("tags: [a, b]"));
         assert!(s.contains("pinned: true"));
@@ -2218,8 +2385,28 @@ mod notes_v3_tests {
 
     #[test]
     fn render_frontmatter_empty_when_no_meta() {
-        let s = render_frontmatter(&[], false);
+        let s = render_frontmatter(&[], false, None);
         assert_eq!(s, "");
+    }
+
+    #[test]
+    fn frontmatter_parses_category() {
+        let raw = "---\ncategory: work/projects/foo\n---\nbody\n";
+        let (fm, _) = parse_frontmatter(raw);
+        assert_eq!(fm.category, Some(Some("work/projects/foo".into())));
+    }
+
+    #[test]
+    fn frontmatter_blank_category_clears() {
+        let raw = "---\ncategory:\n---\nbody\n";
+        let (fm, _) = parse_frontmatter(raw);
+        assert_eq!(fm.category, Some(None));
+    }
+
+    #[test]
+    fn render_frontmatter_includes_category() {
+        let s = render_frontmatter(&[], false, Some("work/x"));
+        assert!(s.contains("category: work/x"));
     }
 }
 

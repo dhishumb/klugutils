@@ -35,8 +35,29 @@ re-scan of the full table.
 | `e` | Edit selected note (inline editor)            |
 | `d` | Delete selected note (`y/N` confirm)          |
 | `/` | Filter prompt (substring on title)            |
+| `t` | Filter by tag substring                       |
+| `C` | Filter by category substring                  |
 | `s` | Vector search prompt ("**s**earch")           |
 | `R` | Reload from store                             |
+
+## Categories
+
+`NotePayload` carries an `Option<String> category` that holds a
+slash-delimited path (`work/projects/X`). Assignment happens via
+the front-matter (`category: work/projects/X`) when the note is
+edited; setting `category:` with an empty value clears it. Notes
+sort in the list by `(pinned, category, updated_at)` so same-
+category entries cluster together; the category renders as a
+`[work/projects/X]` magenta prefix on each list line. `C` opens a
+substring filter against the category path.
+
+## Migration
+
+On chat startup, `migrate_orphan_attachments` walks every loaded
+note and injects a `![alt](kludge://image/<id>)` line into the
+body for any attachment whose id doesn't already appear there.
+Idempotent — re-runs find nothing to fix; the touched notes
+re-upsert so the migration is persistent.
 
 Vector search is bound to `s` (not `\\`) because the global
 chat-toggle owns `\\` and Notes browse mode doesn't capture input.
