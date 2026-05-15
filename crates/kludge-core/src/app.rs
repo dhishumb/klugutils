@@ -35,6 +35,10 @@ use kludge_tab_db::DbTab;
 use kludge_tab_http::HttpTab;
 #[cfg(feature = "tab-notes")]
 use kludge_tab_notes::NotesTab;
+#[cfg(feature = "tab-toonsmith")]
+use kludge_tab_toonsmith::ToonsmithTab;
+#[cfg(feature = "tab-yoink")]
+use kludge_tab_yoink::YoinkTab;
 
 use crate::{
     chat::ChatPane,
@@ -167,6 +171,17 @@ impl App {
             embed_client.clone(),
             rt.clone(),
         )));
+        #[cfg(feature = "tab-toonsmith")]
+        if config.toonsmith.enabled {
+            tabs.push(Box::new(ToonsmithTab::new(
+                config.toonsmith.clone(),
+                rt.clone(),
+            )));
+        }
+        #[cfg(feature = "tab-yoink")]
+        if config.yoink.enabled {
+            tabs.push(Box::new(YoinkTab::new(config.yoink.clone())));
+        }
         // Silence unused-when-feature-off lints for inputs that only
         // some tabs consume.
         let _ = (&kv, &vec, &embed_client, &index);
