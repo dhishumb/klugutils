@@ -132,6 +132,20 @@ pub struct ChatConfig {
     pub plan_temperature: f32,
     pub broadcast_strategy: String,
     pub broadcast_threshold: f32,
+    /// Number of RAG chunks to inject as an `Attachment::Text`
+    /// for `help`-role agents (today: ollama). 0 disables RAG
+    /// augmentation entirely. Tune higher for more grounded
+    /// answers at the cost of context-budget burn.
+    pub rag_top_k: usize,
+    /// Multiplier applied to a chunk's recency score (0..=1)
+    /// when blending with cosine similarity. `0.0` = pure
+    /// cosine; `1.0` = recency dominates ties. Recency is
+    /// `decay(now − mtime)` over `rag_recency_half_life_days`.
+    pub rag_recency_weight: f32,
+    /// Half-life (days) for recency decay. After this many days
+    /// a file's recency score is 0.5; after 2× it's 0.25; etc.
+    /// 0 disables the recency boost regardless of `rag_recency_weight`.
+    pub rag_recency_half_life_days: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -190,6 +204,9 @@ impl Default for ChatConfig {
             plan_temperature: 0.2,
             broadcast_strategy: "first-good".into(),
             broadcast_threshold: 0.5,
+            rag_top_k: 5,
+            rag_recency_weight: 0.25,
+            rag_recency_half_life_days: 14.0,
         }
     }
 }

@@ -134,9 +134,42 @@ pub fn find_repo_root(start: &Path) -> PathBuf {
     }
 }
 
+/// Project-marker → test-command lookup. Walked top-to-bottom by
+/// `resolve_test_command`; the first match wins. Bias toward
+/// fast feedback commands (typecheck / "test smoke") rather than
+/// the full suite — the user can override per-project via
+/// `[coder.test].command` in `~/.kludge/config.toml`.
 const MARKER_TABLE: &[(&str, &[&str])] = &[
+    // Cargo: `cargo check` is the fast typecheck. `cargo test`
+    // is the next thing the user'd run.
     ("Cargo.toml", &["cargo", "check"]),
+    // JS / TS / Node.
     ("package.json", &["npm", "test"]),
+    // Deno (single-file projects often just use `deno test`).
+    ("deno.json", &["deno", "test", "-A"]),
+    ("deno.jsonc", &["deno", "test", "-A"]),
+    // Python.
     ("pyproject.toml", &["pytest"]),
+    ("setup.py", &["pytest"]),
+    ("setup.cfg", &["pytest"]),
+    ("Pipfile", &["pytest"]),
+    // Go.
     ("go.mod", &["go", "test", "./..."]),
+    // JVM.
+    ("build.gradle", &["gradle", "test"]),
+    ("build.gradle.kts", &["gradle", "test"]),
+    ("pom.xml", &["mvn", "test"]),
+    // .NET (a project file ending in .csproj/.fsproj/.sln; we
+    // don't enumerate those — the user can override via config).
+    ("global.json", &["dotnet", "test"]),
+    // Bazel.
+    ("WORKSPACE", &["bazel", "test", "//..."]),
+    ("MODULE.bazel", &["bazel", "test", "//..."]),
+    // Elixir.
+    ("mix.exs", &["mix", "test"]),
+    // Ruby.
+    ("Gemfile", &["bundle", "exec", "rspec"]),
+    // Make as a last-resort fallback when nothing else matches —
+    // many older projects expose `make test`.
+    ("Makefile", &["make", "test"]),
 ];

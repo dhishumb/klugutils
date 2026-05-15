@@ -84,6 +84,11 @@ struct DirMap {
 
 #[derive(Clone, Debug)]
 pub struct Hit {
+    /// Repo root the chunk was indexed against, captured at
+    /// `!index` time. Combine with `path` to get an absolute path
+    /// (useful for filesystem operations like reading mtime or
+    /// opening the file).
+    pub repo_root: String,
     pub path: String,
     pub start_line: u32,
     pub end_line: u32,
@@ -317,6 +322,7 @@ impl Index {
                 continue;
             };
             out.push(Hit {
+                repo_root: payload.repo_root,
                 path: payload.path,
                 start_line: payload.start_line,
                 end_line: payload.end_line,

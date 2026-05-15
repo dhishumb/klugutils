@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -86,6 +86,16 @@ pub struct ChatPane {
     /// index for in this session. Prevents repeated re-walks when
     /// the user opens many files in the same project.
     indexed_projects: HashSet<PathBuf>,
+    /// Live file-system watchers, one per indexed project root.
+    /// Keeping them in the struct keeps them alive for the
+    /// session; dropping the watcher implicitly stops events.
+    /// Boxed-trait so we can store either the macOS FSEvents or
+    /// Linux inotify backend behind the same type.
+    file_watchers: HashMap<PathBuf, Box<dyn notify::Watcher + Send>>,
+    /// One-shot flag set by `submit_prompt` when the user's input
+    /// started with `!norag`. Consumed by `maybe_augment_with_rag`
+    /// on the next dispatch, then cleared at end-of-turn.
+    skip_rag_next_turn: bool,
     index: Arc<Index>,
     rules: Rules,
     coder: Coder,
@@ -166,6 +176,13 @@ struct ApplySummary {
 }
 
 struct CoderRun {
+    /// Short identifier (16 hex chars) used as the KV key when
+    /// the run's persisted to `coder/runs`. Stable for the
+    /// lifetime of the run; survives kludge restart via the
+    /// persisted record.
+    run_id: String,
+    /// Unix-seconds when `!agent <utt>` was invoked.
+    started_at: i64,
     utterance: String,
     planner_agent: String,
     coder_agent: Option<String>,
@@ -180,6 +197,30 @@ struct CoderRun {
     retries_used: usize,
     phase: CoderRunPhase,
 }
+
+/// On-disk JSON shape for `coder/runs`. Captured at the moment
+/// a run ends (success or abort). Plan + step descriptions are
+/// flattened to strings so the record stays small and the DB
+/// tab can decode it as JSON.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedRun {
+    run_id: String,
+    utterance: String,
+    status: String,
+    started_at: i64,
+    completed_at: i64,
+    planner_agent: String,
+    coder_agent: Option<String>,
+    reviewer_agent: Option<String>,
+    repo_root: String,
+    plan_summary: String,
+    steps: Vec<String>,
+    touched_files: Vec<String>,
+    skipped_steps: Vec<usize>,
+    retries_used: usize,
+}
+
+const RUNS_TREE: &str = "coder/runs";
 
 enum CoderRunPhase {
     /// Waiting for the planner agent to finish streaming.
@@ -334,6 +375,8 @@ impl ChatPane {
             ctx_jobs: Vec::new(),
             index_jobs: Vec::new(),
             indexed_projects: HashSet::new(),
+            file_watchers: HashMap::new(),
+            skip_rag_next_turn: false,
             index,
             rules,
             coder,
@@ -1003,6 +1046,19 @@ impl ChatPane {
     }
 
     fn submit_prompt(&mut self, text: String, ctx: Option<ChatContext>) {
+        // `!norag <question>` skips the per-help-role RAG
+        // augmentation for this turn (useful for plain-knowledge
+        // questions where the codebase chunks would just add
+        // noise). Strip the prefix from what the user sees and
+        // what gets sent to the agent; set a one-shot flag the
+        // dispatch path consults below.
+        let (text, skip_rag) = if let Some(rest) = text.trim_start().strip_prefix("!norag") {
+            let cleaned = rest.trim_start().to_string();
+            (cleaned, true)
+        } else {
+            (text, false)
+        };
+        self.skip_rag_next_turn = skip_rag;
         self.transcript.push(Entry::User(text.clone()));
 
         let attach_ctx = if self.config.chat.attach_active_tab {
@@ -1271,6 +1327,9 @@ impl ChatPane {
             "agent" => self.cmd_agent(&rest),
             "skip" => self.cmd_skip(&rest),
             "unskip" => self.cmd_unskip(&rest),
+            "usage" | "cost" => self.cmd_usage(),
+            "runs" => self.cmd_runs(),
+            "run" => self.cmd_run(&rest),
             other => self
                 .transcript
                 .push(Entry::Error(format!("unknown command: !{other}"))),
@@ -1464,7 +1523,90 @@ impl ChatPane {
             "indexing project: {} …",
             root.display()
         )));
-        self.index_jobs.push(IndexJob { root, rx });
+        self.index_jobs.push(IndexJob { root: root.clone(), rx });
+        // Start a recursive file-system watcher on the project
+        // root. Events flow through a debouncer (250ms quiet
+        // window) into `spawn_blocking(index_repo)`. `index_repo`
+        // is mtime-aware so even broad notifications only
+        // re-embed actually-changed files.
+        self.start_file_watcher(root);
+    }
+
+    fn start_file_watcher(&mut self, root: PathBuf) {
+        if self.file_watchers.contains_key(&root) {
+            return;
+        }
+        use notify::{EventKind, RecursiveMode, Watcher};
+        let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let watcher_result = notify::recommended_watcher(move |res: Result<notify::Event, _>| {
+            // Only re-index on data-changing events. Discard
+            // metadata-only / access-time touches so editor
+            // "open file" doesn't ping a re-embed.
+            if let Ok(ev) = res {
+                let interesting = matches!(
+                    ev.kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                );
+                if interesting {
+                    let _ = raw_tx.send(());
+                }
+            }
+        });
+        let mut watcher = match watcher_result {
+            Ok(w) => w,
+            Err(e) => {
+                self.transcript.push(Entry::Error(format!(
+                    "file-watcher: init failed for {}: {e}",
+                    root.display()
+                )));
+                return;
+            }
+        };
+        if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
+            self.transcript.push(Entry::Error(format!(
+                "file-watcher: watch {}: {e}",
+                root.display()
+            )));
+            return;
+        }
+        // Move ownership of the watcher into our map so it lives
+        // for the session.
+        self.file_watchers
+            .insert(root.clone(), Box::new(watcher) as Box<dyn notify::Watcher + Send>);
+
+        // Debouncer task: wait for the first event, then drain
+        // additional events until 250 ms of quiet; then spawn a
+        // single re-index. Loops forever (or until the channel
+        // closes when the watcher is dropped).
+        let index = self.index.clone();
+        let rt = self.agents.rt().clone();
+        let root_for_task = root.clone();
+        self.agents.rt().spawn(async move {
+            const QUIET_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+            loop {
+                // Block until SOME event arrives.
+                if raw_rx.recv().await.is_none() {
+                    break; // watcher dropped
+                }
+                // Drain follow-ups within the quiet window.
+                loop {
+                    match tokio::time::timeout(QUIET_WINDOW, raw_rx.recv()).await {
+                        Ok(Some(_)) => continue,
+                        // Either timeout (quiet) or channel closed → fire.
+                        _ => break,
+                    }
+                }
+                let index = index.clone();
+                let root_for_inner = root_for_task.clone();
+                rt.spawn_blocking(move || {
+                    // Best-effort re-index. We don't surface the
+                    // result in the transcript — that'd flood it
+                    // on every save. Errors land in stderr (the
+                    // trace log) via Index's existing wiring.
+                    let _ = index.index_repo(&root_for_inner);
+                });
+            }
+        });
     }
 
     fn drain_index_jobs(&mut self) {
@@ -1530,7 +1672,17 @@ impl ChatPane {
         text: &str,
         attachments: &mut Vec<Attachment>,
     ) {
-        const RAG_TOP_K: usize = 5;
+        // Per-prompt opt-out: `!norag <question>` (handled in
+        // `submit_prompt` — strips the prefix, sets a one-shot
+        // flag). Also defend against the prefix sneaking through
+        // when this is called for fallback retries from `turn.text`.
+        if self.skip_rag_next_turn || text.trim_start().starts_with("!norag") {
+            return;
+        }
+        let top_k = self.config.chat.rag_top_k;
+        if top_k == 0 {
+            return;
+        }
         let wants_rag = self
             .config
             .agent(agent)
@@ -1539,19 +1691,42 @@ impl ChatPane {
         if !wants_rag || self.index.chunk_count() == 0 || text.trim().is_empty() {
             return;
         }
-        let hits = match self.index.search(text, RAG_TOP_K) {
+        let hits = match self.index.search(text, top_k) {
             Ok(h) if !h.is_empty() => h,
             _ => return,
         };
+        // Recency boost: blend cosine score with a half-life decay
+        // over file mtime. `repo_root` is the indexed root captured
+        // at `!index` time; `path` is repo-relative.
+        let weight = self.config.chat.rag_recency_weight.clamp(0.0, 1.0);
+        let half_life = self.config.chat.rag_recency_half_life_days;
+        let mut scored: Vec<(f32, kludge_agents::index::Hit)> = hits
+            .into_iter()
+            .map(|h| {
+                let blended = if weight > 0.0 && half_life > 0.0 {
+                    let recency = file_recency_score(
+                        &PathBuf::from(&h.repo_root).join(&h.path),
+                        half_life,
+                    );
+                    // Linear blend: (1−w) × cosine + w × recency
+                    (1.0 - weight) * h.score + weight * recency
+                } else {
+                    h.score
+                };
+                (blended, h)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
         let mut body = String::with_capacity(1024);
         body.push_str(
             "Relevant kludge source chunks (vector search results, most-similar first). \
              Use these to ground answers about the codebase in actual code.\n\n",
         );
-        for hit in &hits {
+        for (rank_score, hit) in &scored {
             body.push_str(&format!(
                 "--- {}:{}-{} (score {:.3}) ---\n",
-                hit.path, hit.start_line, hit.end_line, hit.score
+                hit.path, hit.start_line, hit.end_line, rank_score
             ));
             body.push_str(&hit.snippet);
             if !body.ends_with('\n') {
@@ -1560,7 +1735,7 @@ impl ChatPane {
             body.push('\n');
         }
         let preview: String = text.chars().take(60).collect();
-        let label = format!("RAG ({} hits for: {})", hits.len(), preview);
+        let label = format!("RAG ({} hits for: {})", scored.len(), preview);
         attachments.push(Attachment::Text { label, body });
     }
 
@@ -1955,7 +2130,11 @@ impl ChatPane {
             return;
         }
         let _ = reviewer_label;
+        let now = now_secs();
+        let run_id = new_run_id(&utterance, now);
         self.coder_run = Some(CoderRun {
+            run_id,
+            started_at: now,
             utterance,
             planner_agent,
             coder_agent: coder_role.agent.clone(),
@@ -2107,6 +2286,9 @@ impl ChatPane {
             self.transcript.push(Entry::Error(
                 "coder run · aborted during apply".into(),
             ));
+            if let Some(run) = self.coder_run.as_ref() {
+                self.persist_run(run, "aborted-apply");
+            }
             self.coder_run = None;
             return;
         }
@@ -2469,6 +2651,7 @@ impl ChatPane {
             Some(r) => r,
             None => return,
         };
+        self.persist_run(&run, "completed");
         let total = run.plan.as_ref().map(|p| p.steps.len()).unwrap_or(0);
         self.transcript.push(Entry::System(format!(
             "coder run · complete · {total} step(s) · {} file(s) touched",
@@ -2699,6 +2882,9 @@ impl ChatPane {
             CoderChoice::No => {
                 self.transcript
                     .push(Entry::System("coder run · aborted".into()));
+                if let Some(run) = self.coder_run.as_ref() {
+                    self.persist_run(run, "aborted-confirm");
+                }
                 self.coder_run = None;
             }
             CoderChoice::Yes => {
@@ -3240,11 +3426,201 @@ impl ChatPane {
             "!lint <path>         run native lints over a single file",
             "!agent [--dry] <utt> coder loop: plan → per-step generate → !apply-style confirm + run",
             "!skip [n...] / !unskip [n... | all]   mark / unmark steps from the pending plan",
+            "!usage / !cost       per-agent token totals (session)",
+            "!runs                list persisted coder runs (newest first)",
+            "!run <id>            dump one persisted run in full",
+            "!norag <prompt>      one-shot: skip RAG augmentation for this turn",
             "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
         ];
         for l in lines {
             self.transcript.push(Entry::System(l.into()));
         }
+    }
+
+    /// Persist a coder run to `coder/runs` (keyed by `run_id`)
+    /// with the given user-visible `status`. Pure save — does NOT
+    /// touch `self.coder_run`. Best-effort: serialization or
+    /// storage errors are silent.
+    fn persist_run(&self, run: &CoderRun, status: &str) {
+        let plan_summary = run
+            .plan
+            .as_ref()
+            .map(|p| p.summary.clone())
+            .unwrap_or_default();
+        let steps: Vec<String> = run
+            .plan
+            .as_ref()
+            .map(|p| {
+                p.steps
+                    .iter()
+                    .map(|s| s.description.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let touched_files: Vec<String> = run
+            .touched_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let skipped: Vec<usize> = run.skipped_steps.iter().copied().collect();
+        let record = PersistedRun {
+            run_id: run.run_id.clone(),
+            utterance: run.utterance.clone(),
+            status: status.to_string(),
+            started_at: run.started_at,
+            completed_at: now_secs(),
+            planner_agent: run.planner_agent.clone(),
+            coder_agent: run.coder_agent.clone(),
+            reviewer_agent: run.reviewer_agent.clone(),
+            repo_root: run.repo_root.display().to_string(),
+            plan_summary,
+            steps,
+            touched_files,
+            skipped_steps: skipped,
+            retries_used: run.retries_used,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&record) {
+            let _ = self.kv.put(RUNS_TREE, run.run_id.as_bytes(), &bytes);
+        }
+    }
+
+    /// `!runs` — list persisted coder runs, newest first.
+    fn cmd_runs(&mut self) {
+        let entries = self.kv.iter(RUNS_TREE, 0, 512).unwrap_or_default();
+        if entries.is_empty() {
+            self.transcript
+                .push(Entry::System("no coder runs recorded yet".into()));
+            return;
+        }
+        let mut runs: Vec<PersistedRun> = entries
+            .into_iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<PersistedRun>(&v).ok())
+            .collect();
+        runs.sort_by(|a, b| b.completed_at.cmp(&a.completed_at));
+        for r in runs.iter().take(20) {
+            let utt: String = r.utterance.chars().take(60).collect();
+            self.transcript.push(Entry::System(format!(
+                "  {}  {:>9}  {:<8}  {}",
+                r.run_id,
+                shorten_status(&r.status),
+                fmt_ts(r.completed_at),
+                utt,
+            )));
+        }
+        if runs.len() > 20 {
+            self.transcript.push(Entry::System(format!(
+                "  … {} more",
+                runs.len() - 20
+            )));
+        }
+    }
+
+    /// `!run <id>` — dump one persisted run in full.
+    fn cmd_run(&mut self, rest: &[&str]) {
+        let Some(id) = rest.first() else {
+            self.transcript
+                .push(Entry::Error("usage: !run <id> (see !runs)".into()));
+            return;
+        };
+        let bytes = match self.kv.get(RUNS_TREE, id.as_bytes()) {
+            Ok(Some(b)) => b,
+            _ => {
+                // Try prefix lookup so the user can paste the first few hex chars.
+                let entries = self.kv.iter(RUNS_TREE, 0, 512).unwrap_or_default();
+                let hit = entries
+                    .into_iter()
+                    .find(|(k, _)| {
+                        std::str::from_utf8(k)
+                            .map(|s| s.starts_with(id))
+                            .unwrap_or(false)
+                    });
+                match hit {
+                    Some((_, v)) => v,
+                    None => {
+                        self.transcript.push(Entry::Error(format!(
+                            "no run matching `{id}`"
+                        )));
+                        return;
+                    }
+                }
+            }
+        };
+        let Ok(r) = serde_json::from_slice::<PersistedRun>(&bytes) else {
+            self.transcript
+                .push(Entry::Error(format!("run `{id}`: corrupt payload")));
+            return;
+        };
+        self.transcript.push(Entry::System(format!(
+            "run {}  · status: {}  · {} → {}",
+            r.run_id,
+            r.status,
+            fmt_ts(r.started_at),
+            fmt_ts(r.completed_at),
+        )));
+        self.transcript
+            .push(Entry::System(format!("  utterance: {}", r.utterance)));
+        self.transcript
+            .push(Entry::System(format!("  repo:      {}", r.repo_root)));
+        self.transcript.push(Entry::System(format!(
+            "  agents:    planner={} · coder={} · reviewer={}",
+            r.planner_agent,
+            r.coder_agent.as_deref().unwrap_or("-"),
+            r.reviewer_agent.as_deref().unwrap_or("-"),
+        )));
+        if !r.plan_summary.is_empty() {
+            self.transcript
+                .push(Entry::System(format!("  plan:      {}", r.plan_summary)));
+        }
+        for (i, step) in r.steps.iter().enumerate() {
+            let marker = if r.skipped_steps.contains(&i) {
+                "skipped"
+            } else {
+                "       "
+            };
+            self.transcript
+                .push(Entry::System(format!("    [{i:>2} {marker}] {step}")));
+        }
+        if !r.touched_files.is_empty() {
+            self.transcript.push(Entry::System(format!(
+                "  files:     {}",
+                r.touched_files.join(", ")
+            )));
+        }
+        if r.retries_used > 0 {
+            self.transcript
+                .push(Entry::System(format!("  retries:   {}", r.retries_used)));
+        }
+    }
+
+    /// `!usage` / `!cost` — dump a per-agent token-usage table
+    /// plus the session total. Counts come from `usage_by_agent`,
+    /// which `finalize_assistant` updates on every Done event.
+    fn cmd_usage(&mut self) {
+        if self.usage_by_agent.is_empty() {
+            self.transcript.push(Entry::System(
+                "no usage yet — send a prompt first".into(),
+            ));
+            return;
+        }
+        self.transcript.push(Entry::System(
+            "  agent           in       out      total".into(),
+        ));
+        for (name, u) in &self.usage_by_agent {
+            self.transcript.push(Entry::System(format!(
+                "  {:<14}  {:>6}  {:>6}  {:>8}",
+                name,
+                fmt_tokens(u.input_tokens),
+                fmt_tokens(u.output_tokens),
+                fmt_tokens(u.total()),
+            )));
+        }
+        self.transcript.push(Entry::System(format!(
+            "  {:<14}  {:>6}  {:>6}  {:>8}",
+            "TOTAL",
+            fmt_tokens(self.session_usage.input_tokens),
+            fmt_tokens(self.session_usage.output_tokens),
+            fmt_tokens(self.session_usage.total()),
+        )));
     }
 
     fn cmd_agents(&mut self) {
@@ -4008,4 +4384,83 @@ fn attachment_line(a: &Attachment) -> String {
         }
         Attachment::Json { label, .. } => format!("  attach: json · {label}"),
     }
+}
+
+/// Stable run id used as the KV key in `coder/runs`. Derived
+/// from `utterance + timestamp` so reruns of the same utterance
+/// at different times don't collide. 16 hex chars is plenty.
+fn new_run_id(utterance: &str, ts: i64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(utterance.as_bytes());
+    h.update(ts.to_be_bytes());
+    let bytes = h.finalize();
+    bytes.iter().take(8).map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Short fixed-width form of a run status string for the
+/// `!runs` table view. Long descriptions get truncated to fit.
+fn shorten_status(s: &str) -> String {
+    let trimmed: String = s.chars().take(9).collect();
+    format!("{trimmed:<9}")
+}
+
+/// Format a Unix-seconds timestamp as `YYYY-MM-DD HH:MM` UTC.
+/// We use a tiny inline formatter rather than dragging in
+/// `chrono` — kludge's history view doesn't need timezones.
+fn fmt_ts(ts: i64) -> String {
+    if ts <= 0 {
+        return "—".into();
+    }
+    // Days since epoch + seconds in the current day.
+    let total_secs = ts as u64;
+    let days = total_secs / 86_400;
+    let secs_in_day = total_secs % 86_400;
+    let hh = secs_in_day / 3600;
+    let mm = (secs_in_day % 3600) / 60;
+    // Days → calendar date via the standard civil-from-days
+    // algorithm (no leap-year tables, no time-zone math).
+    let (y, m, d) = civil_from_days(days as i64);
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
+}
+
+/// "Civil from days" — converts days-since-Unix-epoch (1970-01-01)
+/// to a `(year, month, day)` triple in the proleptic Gregorian
+/// calendar. Adapted from Howard Hinnant's date algorithms.
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468; // shift to 0000-03-01 epoch
+    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 };
+    let doe = (z - era * 146_097) as u32;
+    let yoe =
+        (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64 + era * 400) as i32;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp.saturating_sub(9) };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
+}
+
+/// Recency score in `[0.0, 1.0]` for a file given its current
+/// mtime and a half-life in days. `0.0` when the file's missing
+/// or unreadable; `1.0` when it was just modified; `0.5` after
+/// `half_life_days`; `0.25` after `2 × half_life_days`; etc.
+fn file_recency_score(abs_path: &std::path::Path, half_life_days: f32) -> f32 {
+    if half_life_days <= 0.0 {
+        return 0.0;
+    }
+    let Ok(meta) = std::fs::metadata(abs_path) else {
+        return 0.0;
+    };
+    let Ok(modified) = meta.modified() else {
+        return 0.0;
+    };
+    let Ok(elapsed) = modified.elapsed() else {
+        return 1.0; // file timestamp in the future — treat as just-modified
+    };
+    let days = (elapsed.as_secs_f64() / 86_400.0) as f32;
+    // exp(-ln(2) × days / half_life) = 0.5^(days / half_life)
+    let exponent = days / half_life_days;
+    0.5f32.powf(exponent).clamp(0.0, 1.0)
 }

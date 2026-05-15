@@ -71,6 +71,10 @@ base64 = "0.22"
 serde_urlencoded = "0.7"
 shell-words = "1"
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
+# File-watcher for auto-reindex on save. `notify` 6 ships native
+# backends (FSEvents on macOS, inotify on Linux, ReadDirectoryChangesW
+# on Windows).
+notify = { version = "6", default-features = false, features = ["macos_fsevent"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
