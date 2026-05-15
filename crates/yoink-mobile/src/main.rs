@@ -545,6 +545,7 @@ fn mask_card_number(n: &str) -> String {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn copy_with_autoclear(text: &str) {
     let owned = text.to_string();
     if let Ok(mut cb) = arboard::Clipboard::new() {
@@ -560,6 +561,15 @@ fn copy_with_autoclear(text: &str) {
             }
         }
     });
+}
+
+// Android clipboard requires the Activity context. A real impl would
+// JNI into android.content.ClipboardManager via a Kotlin helper, with a
+// posted-delayed Runnable for the clear. Stub for now so the UI still
+// renders — the "copy" toast appears but nothing actually copies.
+#[cfg(target_os = "android")]
+fn copy_with_autoclear(_text: &str) {
+    // TODO: JNI call into a ClipboardBridge.copyWithAutoclear() method.
 }
 
 /// `VaultReader` that delegates to the current `Platform` impl.

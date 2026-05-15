@@ -18,9 +18,6 @@ dioxus = "0.6"
 # File picker (desktop preview only)
 rfd = { version = "0.15", optional = true }
 
-# Clipboard for tap-to-copy
-arboard = "3.4"
-
 uuid.workspace = true
 serde.workspace = true
 
@@ -30,6 +27,10 @@ default = ["desktop"]
 desktop = ["dioxus/desktop", "dep:rfd"]
 # Mobile targets require the `dx` CLI.
 mobile = ["dioxus/mobile"]
+
+# Desktop-only deps (arboard doesn't build for Android).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = "3.4"
 
 # JNI on Android only — feature-gated through target_os, not a Cargo feature.
 [target.'cfg(target_os = "android")'.dependencies]
