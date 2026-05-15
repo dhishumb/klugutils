@@ -1375,6 +1375,7 @@ impl ChatPane {
             "runs" => self.cmd_runs(),
             "run" => self.cmd_run(&rest),
             "resume" => self.cmd_resume(&rest),
+            "plan-deps" | "plandeps" => self.cmd_plan_deps(),
             other => self
                 .transcript
                 .push(Entry::Error(format!("unknown command: !{other}"))),
@@ -2897,12 +2898,23 @@ impl ChatPane {
             plan.summary.as_str()
         };
         let runnable = plan.steps.len() - skipped.len();
+        let dag = kludge_agents::coder::step_dag::analyze(plan);
+        let parallel_note = if dag.parallel_group_count() > 0 {
+            format!(
+                " · {} group(s), max {} parallel",
+                dag.groups.len(),
+                dag.max_group_size()
+            )
+        } else {
+            String::new()
+        };
         self.transcript.push(Entry::System(format!(
-            "plan ▸ {} · {} step(s) · {} runnable · conf {:.2}",
+            "plan ▸ {} · {} step(s) · {} runnable · conf {:.2}{}",
             summary,
             plan.steps.len(),
             runnable,
-            plan.confidence
+            plan.confidence,
+            parallel_note,
         )));
         for (i, step) in plan.steps.iter().enumerate() {
             let n = i + 1;
@@ -2920,8 +2932,14 @@ impl ChatPane {
             } else {
                 "  "
             };
+            // Only surface a group tag when there's actual
+            // parallelism — single-step groups would just be noise.
+            let group_tag = match dag.group_of(i) {
+                Some(g) if dag.parallel_group_count() > 0 => format!(" «g{}»", g + 1),
+                _ => String::new(),
+            };
             self.transcript.push(Entry::System(format!(
-                "{prefix}{:>2}. [{}] {} — {}",
+                "{prefix}{:>2}.{group_tag} [{}] {} — {}",
                 n,
                 step.intent.label(),
                 targets,
@@ -3498,6 +3516,7 @@ impl ChatPane {
             "!runs                list persisted coder runs (newest first)",
             "!run <id>            dump one persisted run in full",
             "!resume [id]         resume an in-flight coder run (default: newest)",
+            "!plan-deps           dump the current plan's step-dependency groups",
             "!norag <prompt>      one-shot: skip RAG augmentation for this turn",
             "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
         ];
@@ -3761,6 +3780,73 @@ impl ChatPane {
         // steps and re-issues the prompt; the persist-after-dispatch
         // line inside it writes a fresh in-flight checkpoint.
         self.start_coder_step();
+    }
+
+    /// `!plan-deps` — dump the dependency-group breakdown for the
+    /// current run's plan. Useful for inspecting where future
+    /// concurrent execution could overlap steps. No-op when no
+    /// run / plan is active.
+    fn cmd_plan_deps(&mut self) {
+        let plan = match self.coder_run.as_ref().and_then(|r| r.plan.clone()) {
+            Some(p) => p,
+            None => {
+                self.transcript.push(Entry::Error(
+                    "no active plan · run !agent <utterance> first".into(),
+                ));
+                return;
+            }
+        };
+        let dag = kludge_agents::coder::step_dag::analyze(&plan);
+        if dag.groups.is_empty() {
+            self.transcript
+                .push(Entry::System("plan-deps · (empty plan)".into()));
+            return;
+        }
+        self.transcript.push(Entry::System(format!(
+            "plan-deps · {} group(s) · max parallel: {}",
+            dag.groups.len(),
+            dag.max_group_size(),
+        )));
+        for (gi, g) in dag.groups.iter().enumerate() {
+            let label = if g.members.len() > 1 {
+                format!("group {} (parallel-eligible)", gi + 1)
+            } else {
+                format!("group {}", gi + 1)
+            };
+            self.transcript.push(Entry::System(format!("  {label}:")));
+            for &member in &g.members {
+                let step = match plan.steps.get(member) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                let targets = if step.target_files.is_empty() {
+                    "—".to_string()
+                } else {
+                    step.target_files
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                self.transcript.push(Entry::System(format!(
+                    "    step {:>2} [{}] {} — {}",
+                    member + 1,
+                    step.intent.label(),
+                    targets,
+                    step.description,
+                )));
+            }
+        }
+        if dag.parallel_group_count() == 0 {
+            self.transcript.push(Entry::System(
+                "  no parallelism available · every step depends on its predecessor".into(),
+            ));
+        } else {
+            self.transcript.push(Entry::System(
+                "  note: dispatch still runs serially today · groups are the planned parallelism unit"
+                    .into(),
+            ));
+        }
     }
 
     fn load_persisted_run(&self, id: &str) -> Option<PersistedRun> {
