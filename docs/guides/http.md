@@ -1,7 +1,9 @@
 # HTTP tab
 
 A Bruno-style HTTP client. Collections, requests, environments, and
-pre/post scripts persist in a sled database under `~/.kludge/db`.
+pre/post scripts persist in the LanceDB store under
+`~/.kludge/lance/` (KV tables `http/collections`, `http/envs`,
+`http/meta`, `http/history`).
 
 ## Layout
 
@@ -242,8 +244,8 @@ For Authorization Code, the flow is paste-back:
 | `g`                    | Generate auth URL → clipboard (Authorization code)     |
 | `o`                    | Clear stored access / refresh tokens                    |
 
-Stored tokens are saved with the request (sled `http/collections`)
-and apply on subsequent kludge runs. Press `o` to clear them when
+Stored tokens are saved with the request (LanceDB `http/collections`
+table) and apply on subsequent kludge runs. Press `o` to clear them when
 they expire or when you want a fresh fetch. Vars substitution applies
 to every OAuth field, so `client_id = {{prod_client_id}}` and similar
 work as expected.
@@ -312,7 +314,7 @@ whole stdout, or the last non-empty line) is treated as a mutation:
 
 | Mutation       | When it applies   | Effect                                            |
 | -------------- | ----------------- | ------------------------------------------------- |
-| `set_vars`     | pre or post       | merges into the active env, persisted to sled     |
+| `set_vars`     | pre or post       | merges into the active env, persisted to LanceDB  |
 | `set_headers`  | pre               | merges into the in-flight request headers         |
 | `set_url`      | pre               | replaces the URL                                  |
 | `set_method`   | pre               | replaces the method                               |
@@ -365,8 +367,8 @@ Four sub-tabs: **Body · Headers · Cookies · Logs**.
 env. On every send, kludge picks the matching cookies (exact-or-suffix
 domain match, expiry-aware) and injects them as a single `Cookie:`
 header — unless you set one explicitly under Headers, in which case
-yours wins. The jar lives in the `http/envs` sled tree alongside the
-env's vars, so it survives restarts.
+yours wins. The jar lives in the `http/envs` LanceDB table alongside
+the env's vars, so it survives restarts.
 
 ## Environments
 
@@ -383,7 +385,7 @@ Edit them under the **Vars** request sub-tab. The KV editor is the same
 as Headers / Params: `j/k` to move, `a` to add, `Space` to toggle, `e`
 or `Enter` to edit a row, `Tab` while editing to swap key↔value, `dd`
 to delete. Variable edits **persist immediately** to the `http/envs`
-sled tree on every commit — no `S` save needed for env edits.
+LanceDB table on every commit — no `S` save needed for env edits.
 
 Once defined, a variable substitutes anywhere `{{name}}` appears at
 send time:
@@ -405,8 +407,8 @@ Body (JSON):   { "user": "{{user_id}}", "ts": "{{now}}" }
 
 …and switch entire deploys with one `E`.
 
-The active env name is persisted across runs in the `http/meta` sled
-tree, so kludge re-opens on the env you were last using.
+The active env name is persisted across runs in the `http/meta`
+LanceDB table, so kludge re-opens on the env you were last using.
 
 ## Curl import
 
@@ -433,9 +435,10 @@ multi-line copy-pastes work as-is.
 
 ## Request history
 
-Every completed send appends an entry to the `http/history` sled tree
-(method, url, status, elapsed, size, optional request + env names).
-The tree caps at 1024 entries; oldest are trimmed on insert.
+Every completed send appends an entry to the `http/history` LanceDB
+table (method, url, status, elapsed, size, optional request + env
+names). The table caps at 1024 entries; oldest are trimmed on
+insert.
 
 Press `'` from any pane to open the history overlay:
 
@@ -456,10 +459,10 @@ are not snapshotted (yet); use saved requests for that.
 | --- | ----------------------------------------------------------- |
 | `S` | Save the currently-loaded request (method, URL, headers, params, body, scripts, settings) to its collection |
 
-Sled trees used:
+LanceDB KV tables used:
 
-| Tree              | Holds                                              |
-| ----------------- | -------------------------------------------------- |
+| Table              | Holds                                              |
+| ------------------ | -------------------------------------------------- |
 | `http/collections` | Per collection: `{ name, vars, requests: [...] }`  |
 | `http/envs`        | Per env: `{ name, vars, cookies }`                 |
 | `http/history`     | Per send: `{ ts, method, url, status, elapsed_ms, size_bytes, … }` (cap 1024) |
@@ -467,6 +470,37 @@ Sled trees used:
 
 Old per-request entries from earlier kludge versions are migrated into a
 synthetic `default` collection on first read.
+
+## Yank chord
+
+Anywhere in the HTTP tab (any focus):
+
+| Key   | Yanks to clipboard                          |
+| ----- | ------------------------------------------- |
+| `Y`   | Full URL                                    |
+| `yy`  | Same as `Y`                                 |
+| `yh`  | Host (with port if present)                 |
+| `yp`  | Path (with leading slash)                   |
+| `yq`  | Query string (no leading `?`)               |
+
+The status line confirms each yank (`yanked host · api.example.com…`)
+and reports empty pieces (`yank query: nothing to copy (URL has no
+query)`).
+
+## Multi-slot (swap-on-switch)
+
+The HTTP tab can hold multiple in-progress requests at once:
+
+| Key | Action                                          |
+| --- | ----------------------------------------------- |
+| `}` | Cycle to the next slot                          |
+| `{` | Cycle to the previous slot                      |
+| `x` | Close the active slot (last one resets to default) |
+
+When you switch slots, the current live state (URL, headers, body,
+response, …) is snapshotted into a `RequestSlot` and the target
+slot's snapshot is restored. Persistence is one source of truth —
+no risk of two slots diverging on the same saved request.
 
 ## Help overlay
 

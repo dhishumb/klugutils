@@ -238,7 +238,7 @@ PR popup keys (after `H`):
 
 ## DB tab (tab 5)
 
-Read-only browser over the embedded sled DB + inline vector search.
+Read-only browser over the embedded LanceDB store + inline vector search.
 
 | Key                            | Action                                     |
 | ------------------------------ | ------------------------------------------ |
@@ -314,7 +314,7 @@ shows the overlay.
 | `!reset` / `!reset all`   | Tear down current / every cached session              |
 | `!apply [--yolo]`         | Execute most recent plan                              |
 | `!cancel`                 | Send `session/cancel` to every live session           |
-| `!save <name>`            | Save transcript to sled                               |
+| `!save <name>`            | Save transcript to LanceDB                            |
 | `!load <name>`            | Append a saved transcript                             |
 | `!transcripts`            | List saved transcripts                                |
 | `!clear`                  | Clear the transcript view                             |

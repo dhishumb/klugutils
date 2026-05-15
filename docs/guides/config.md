@@ -201,7 +201,7 @@ Separate files, loaded together with project winning. See the
 | Variable               | Effect                                                |
 | ---------------------- | ----------------------------------------------------- |
 | `KLUDGE_CONFIG_PATH`   | Path to use instead of `~/.kludge/config.toml`        |
-| `KLUDGE_DB_PATH`       | Path to the sled DB instead of `~/.kludge/db`         |
+| `KLUDGE_LANCE_PATH`    | Path to the LanceDB store instead of `~/.kludge/lance`|
 | `EDITOR` / `VISUAL`    | Used by Files tab `e` / `:open` to launch your editor |
 | `SHELL`                | Used by `!` (suspend) and the inline pty terminal     |
 

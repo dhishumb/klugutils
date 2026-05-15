@@ -227,7 +227,8 @@ estimates from the rendered prompt at ~1.3 tokens/word.
 | `!transcripts`    | List saved transcripts                            |
 
 In-flight assistant turns are skipped on save so you don't get half
-streams. Transcripts are stored as JSON in sled.
+streams. Transcripts are stored as JSON in the LanceDB
+`chat/transcripts` KV table.
 
 ## Command reference
 
@@ -248,7 +249,7 @@ streams. Transcripts are stored as JSON in sled.
 | `!reset` / `!reset all` | Tear down current / every cached session            |
 | `!apply [--yolo]`     | Execute most recent plan                              |
 | `!cancel`             | Send `session/cancel` to every live session           |
-| `!save <name>`        | Save transcript to sled                               |
+| `!save <name>`        | Save transcript to LanceDB                            |
 | `!load <name>`        | Append a saved transcript                             |
 | `!transcripts`        | List saved transcripts                                |
 | `!clear`              | Clear the transcript view (sessions stay live)        |
@@ -260,15 +261,21 @@ streams. Transcripts are stored as JSON in sled.
 | `!agent [--dry] <utt>`| `--dry` prints a snapshot · without it, runs the full coder loop: planner decomposes, you `y/n/q` the plan card, per-step the coder role generates a diff via `!apply`, then the configured test command runs (with retry-on-fail) and the reviewer leaves advisory notes. |
 | `!skip <n> [n...]`    | While a plan is awaiting confirm, mark steps as skipped. They render `[skipped]` and the loop walks past them. |
 | `!unskip <n> [n... \| all]` | Reverse `!skip`. `all` clears every skip.        |
+| `!runs` / `!run <id>` | List persisted coder runs (newest first) / dump one in full. Survives restart. |
+| `!resume [id]`        | Resume an in-flight coder run after a restart. Defaults to the newest record with `status = "in_flight"`; accepts an id prefix. Chat startup lists any in-flight records. |
+| `!plan-deps`          | Dump the active plan's parallelism-eligible step groups (target-files overlap analysis). |
+| `!usage` / `!cost`    | Per-agent token totals for the session                |
 
 ## Browsing what got persisted (DB tab)
 
-The chat pane writes a few things to the embedded sled DB: saved
-transcripts (`!save`), the coder index (`!index` chunks + meta + HNSW
-blob + directory map), and any session state. To look at what's
-actually there without having to know the schema, hit **tab 5 (DB)** —
-it's a read-only sled browser that discovers trees automatically and
-decodes JSON-shaped values pretty-printed.
+The chat pane writes a few things to the embedded LanceDB store:
+saved transcripts (`!save`), the coder index (`!index` chunks +
+meta), coder run records (`coder/runs` — drives `!resume`), notes
+(if you use the Notes tab), and any session state. To look at
+what's actually there without having to know the schema, hit
+**tab 5 (DB)** — it's a read-only LanceDB browser that discovers
+tables automatically and decodes JSON-shaped payloads
+pretty-printed.
 
 The same tab also exposes vector search inline (`v` to prompt, `M` to
 double top-K, `Enter` on a hit to jump to that file in the Editor

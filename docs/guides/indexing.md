@@ -1,11 +1,10 @@
 # Repository indexing (`!index` / `!search`)
 
 kludge ships a small RAG index over the active repo so the coding-agent
-layer can pull in relevant code as context. Embeddings persist in a
-sled tree; lookups go through an embedded HNSW index
-(`instant-distance`), with brute-force cosine as a fallback when the
-HNSW blob is missing or its embedding dimension doesn't match the
-current model.
+layer can pull in relevant code as context. Embedded chunks live in
+the LanceDB `coder/index/chunks` vector table; cosine ANN is
+delegated to LanceDB's built-in indexer (no separate HNSW blob — the
+v1.0.0 store handles indexing natively).
 
 ## Quick start
 
@@ -32,9 +31,9 @@ isn't pulled. Watch the chat for `embed failed for <path>: …` errors.
 | `!search <query>`                | Top-`coder.top_k` cosine hits as `score path:start-end first-line`. |
 | `!tree`                          | Print the directory map captured by the last `!index`.         |
 
-`!index` is **incremental** — it tracks each file's mtime in a sled
-side-tree and only re-embeds changed files. Files that vanish between
-runs have their chunks dropped automatically.
+`!index` is **incremental** — it tracks each file's mtime in the
+`coder/index/meta` KV table and only re-embeds changed files. Files
+that vanish between runs have their chunks dropped automatically.
 
 ## Directory map
 
@@ -64,8 +63,8 @@ By default the walker:
 
 The index is **per-repo**: each indexed chunk records its absolute
 repo_root, so running `!index` in a different repo doesn't clobber the
-previous one. They share the same sled DB but live under different
-keys.
+previous one. They share the same LanceDB store but live under
+different keys.
 
 ## Tuning
 
@@ -91,18 +90,17 @@ indexing prose.
 
 ## Where it lives on disk
 
-| Path                                 | What                                                  |
-| ------------------------------------ | ----------------------------------------------------- |
-| `~/.kludge/db/coder/index/chunks/`   | One JSON record per chunk (path, lines, content, embedding). |
-| `~/.kludge/db/coder/index/meta/`     | Per-file mtime + chunk-ID list (incremental re-embed) and the persisted directory map (`dir_map` key). |
-| `~/.kludge/db/coder/index/hnsw/`     | Bincoded HNSW blob built by `instant-distance`. Rebuilt at the end of every `!index` run when chunks change. |
+| Table                              | What                                                  |
+| ---------------------------------- | ----------------------------------------------------- |
+| `coder/index/chunks` (vector)      | One row per chunk: id + embedding (FixedSizeList) + payload_json (path · line range · snippet · repo_root · indexed_at). |
+| `coder/index/meta` (KV)            | Per-file mtime + chunk-ID list (`repo_meta` key) and the persisted directory map (`dir_map` key). |
 
-Trees inside the same sled DB used by the rest of kludge. Override the
-DB path with `KLUDGE_DB_PATH=…`.
+Tables inside the same LanceDB store used by the rest of kludge
+(`~/.kludge/lance/` by default; override with `KLUDGE_LANCE_PATH=…`).
 
 To poke at any of these from inside kludge without leaving the app,
-jump to **tab 5 (DB)** — read-only sled browser with inline vector
-search.
+jump to **tab 5 (DB)** — read-only LanceDB browser with inline
+vector search.
 
 ## Embedding model
 
@@ -123,14 +121,22 @@ across mismatched dims is meaningless).
 - `!index` issues one HTTP call to ollama per chunk, sequentially. On a
   ~500-file Rust repo expect 1–3 minutes for a full re-embed and
   near-instant runs after that (mtime-driven).
-- After embedding, `!index` rebuilds the HNSW from the current chunk
-  set and writes it as a single blob. For tens of thousands of chunks
-  this is fast; we'll incrementalise later if it bites.
-- `!search` queries via HNSW (sub-linear) and falls back to brute-force
-  cosine when the blob is missing or its dimension mismatches the
-  query (e.g. you ran `ollama pull <different-embed-model>` without
-  `!index --reset`). Run `!index --reset` after model swaps to keep
-  things tidy.
+- `!search` delegates to LanceDB's native cosine ANN — no separate
+  index build step is needed. Embeddings are upserted into the
+  `coder/index/chunks` table; LanceDB handles the rest.
+- Mixing embedding models corrupts the table (cosine across
+  mismatched dimensions is meaningless). Run `!index --reset` after
+  switching models so the table is rebuilt from scratch.
+
+## Multi-hop retrieval
+
+`!agent` runs go through `Index::search_multihop` (opt-out via
+`[coder] multihop_retrieval = false`). After the first vector
+search, kludge mines declared symbols from the top hits, re-embeds
+`<query> <symbol …>` (cap 6 symbols), and merges the two result
+sets by `(path, line range)` keeping the higher score on
+collisions. Plain `!search` stays single-hop. See
+[`coder.md`](coder.md) for details.
 
 ## What this enables
 
