@@ -285,6 +285,14 @@ fn App() -> Element {
         }
     });
 
+    // Auto-scroll the selected row into view whenever selection changes.
+    use_effect(move || {
+        let idx = *selected.read();
+        let _ = dioxus::document::eval(&format!(
+            "document.getElementById('hoarder-row-{idx}')?.scrollIntoView({{block:'nearest'}});"
+        ));
+    });
+
     let cfg_read = cfg_sig.read();
     let (bg, fg) = match cfg_read.theme {
         config::Theme::Auto => (
@@ -437,12 +445,36 @@ fn App() -> Element {
         }
     };
 
+    // Section-start indices in `filtered`. Used for Tab / Shift+Tab.
+    let section_starts: Vec<usize> = {
+        let mut v = Vec::new();
+        let mut last_kind: Option<u8> = None;
+        for (i, item) in filtered.iter().enumerate() {
+            let k = match item {
+                FilteredItem::Entry {
+                    kind: EntryKind::Pinned,
+                    ..
+                } => 0u8,
+                FilteredItem::Entry {
+                    kind: EntryKind::Recent,
+                    ..
+                } => 1u8,
+                FilteredItem::Secret { .. } => 2u8,
+            };
+            if last_kind != Some(k) {
+                v.push(i);
+                last_kind = Some(k);
+            }
+        }
+        v
+    };
+
     let sel = *selected.read();
 
     let pause_label = if cfg_sig.read().capture_paused { "paused" } else { "" };
     let (placeholder, header_label): (String, String) = match current_mode {
         Mode::Search => (
-            "Filter — ↑↓ navigate · ⏎ paste · ⌘P pin · ⌘E as secret · ⌘⌫ delete · Esc hide".into(),
+            "↑↓ row · Tab section · ⏎ paste · ⌘P pin · ⌘E secret · ⌘⌫ delete · ⌘, settings · Esc hide".into(),
             "Hoarder".into(),
         ),
         Mode::SaveSecret { .. } => (
@@ -530,6 +562,18 @@ fn App() -> Element {
                             let curr = *selected.peek();
                             if curr > 0 { selected.set(curr - 1); }
                         }
+                        Key::Tab if !in_save && !section_starts.is_empty() => {
+                            e.prevent_default();
+                            let curr = *selected.peek();
+                            let next = if m.contains(Modifiers::SHIFT) {
+                                section_starts.iter().rev().find(|&&s| s < curr).copied()
+                                    .unwrap_or_else(|| *section_starts.last().unwrap())
+                            } else {
+                                section_starts.iter().find(|&&s| s > curr).copied()
+                                    .unwrap_or_else(|| section_starts[0])
+                            };
+                            selected.set(next);
+                        }
                         Key::Enter => {
                             e.prevent_default();
                             // Copy mode out into a local so the peek() guard drops
@@ -604,19 +648,19 @@ fn App() -> Element {
                         if !pinned.is_empty() {
                             SectionHeader { label: "Pinned" }
                             for (flat_idx, item) in pinned.iter() {
-                                Row { key: "{item.key()}", item: item.clone(), selected: *flat_idx == sel }
+                                Row { key: "{item.key()}", item: item.clone(), selected: *flat_idx == sel, flat_idx: *flat_idx }
                             }
                         }
                         if !recent.is_empty() {
                             SectionHeader { label: "Recent" }
                             for (flat_idx, item) in recent.iter() {
-                                Row { key: "{item.key()}", item: item.clone(), selected: *flat_idx == sel }
+                                Row { key: "{item.key()}", item: item.clone(), selected: *flat_idx == sel, flat_idx: *flat_idx }
                             }
                         }
                         if !secret_rows.is_empty() {
                             SectionHeader { label: "Secrets" }
                             for (flat_idx, item) in secret_rows.iter() {
-                                Row { key: "{item.key()}", item: item.clone(), selected: *flat_idx == sel }
+                                Row { key: "{item.key()}", item: item.clone(), selected: *flat_idx == sel, flat_idx: *flat_idx }
                             }
                         }
                     }
@@ -638,7 +682,7 @@ fn SectionHeader(label: String) -> Element {
 }
 
 #[component]
-fn Row(item: FilteredItem, selected: bool) -> Element {
+fn Row(item: FilteredItem, selected: bool, flat_idx: usize) -> Element {
     let orig = item.orig_idx();
     let slot = if orig < 9 { Some(orig as u8 + 1) } else { None };
     match item {
@@ -648,16 +692,17 @@ fn Row(item: FilteredItem, selected: bool) -> Element {
                 selected: selected,
                 slot: slot,
                 pinned: matches!(kind, EntryKind::Pinned),
+                flat_idx: flat_idx,
             }
         },
         FilteredItem::Secret { secret, .. } => rsx! {
-            SecretRow { secret: secret, selected: selected, slot: slot }
+            SecretRow { secret: secret, selected: selected, slot: slot, flat_idx: flat_idx }
         },
     }
 }
 
 #[component]
-fn SecretRow(secret: SecretRef, selected: bool, slot: Option<u8>) -> Element {
+fn SecretRow(secret: SecretRef, selected: bool, slot: Option<u8>, flat_idx: usize) -> Element {
     let bg = if selected {
         "background:var(--hoarder-accent); box-shadow:inset 0 0 0 1px var(--hoarder-accent-border);"
     } else {
@@ -671,6 +716,7 @@ fn SecretRow(secret: SecretRef, selected: bool, slot: Option<u8>) -> Element {
 
     rsx! {
         div {
+            id: "hoarder-row-{flat_idx}",
             style: "display:flex; gap:8px; align-items:baseline; padding:6px 8px; \
                     border-radius:6px; font-size:13px; line-height:1.3; \
                     white-space:nowrap; overflow:hidden; {bg}",
@@ -695,7 +741,7 @@ fn SecretRow(secret: SecretRef, selected: bool, slot: Option<u8>) -> Element {
 }
 
 #[component]
-fn HistoryRow(entry: Entry, selected: bool, slot: Option<u8>, pinned: bool) -> Element {
+fn HistoryRow(entry: Entry, selected: bool, slot: Option<u8>, pinned: bool, flat_idx: usize) -> Element {
     let preview: String = entry
         .text
         .replace(['\n', '\t', '\r'], " ")
@@ -716,6 +762,7 @@ fn HistoryRow(entry: Entry, selected: bool, slot: Option<u8>, pinned: bool) -> E
 
     rsx! {
         div {
+            id: "hoarder-row-{flat_idx}",
             style: "display:flex; gap:8px; align-items:baseline; padding:6px 8px; \
                     border-radius:6px; font-size:13px; line-height:1.3; \
                     white-space:nowrap; overflow:hidden; {bg}",

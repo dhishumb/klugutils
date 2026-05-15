@@ -1,3 +1,22 @@
+```
+; ; ; ; ; ; ; ; ; ; ; ; ; ; ; ;
+ ;   ;   ;   ;   ;   ;   ;   ;
+  ; ;     ; ;     ; ;     ; ;
+   ;       ;       ;       ;
+    & & & &         & & & &
+     &   &           &   &
+      & &             & &
+       &               &
+        | | | | | | | |
+         |   |   |   |
+          | |     | |
+           |       |
+            : : : :
+             :   :
+              : :
+               :
+```
+
 # Hoarder
 
 A tray-resident clipboard manager for macOS, written in pure Rust on top of
