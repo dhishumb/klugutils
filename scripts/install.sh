@@ -1,15 +1,55 @@
 #!/usr/bin/env bash
-# kludge install script
+# kludge install script.
 #
-# Builds the release binary, installs it to ~/.local/bin (no sudo), and
-# seeds ~/.kludge/{config.toml,db} if missing.
+# Two install modes:
+#
+#   default   Full install — build (or reuse) release binary, install it,
+#             seed ~/.kludge/{config.toml,db,*.example/}. Safe to re-run:
+#             config.toml is left alone if it already exists; example dirs
+#             are always refreshed (they're reference snippets, not live).
+#
+#   --upgrade Binary-only — install the binary and stop. No config touched,
+#             no examples refreshed, no db dir created. Use this when you
+#             already have a working ~/.kludge/ and just want a newer
+#             kludge on $PATH. Pair with KLUDGE_BIN when running from a
+#             release tarball.
+#
+# Sources for the binary (checked in order):
+#
+#   1. $KLUDGE_BIN          # explicit path; release tarballs set this to ./kludge
+#   2. target/release/kludge # output of `cargo build --release`
+#   3. cargo build --release # falls through to a fresh build when neither exists
+#                            # (skipped if SKIP_BUILD=1)
 #
 # Override targets:
 #   PREFIX=/usr/local      ./scripts/install.sh   # install to /usr/local/bin
 #   KLUDGE_CONFIG_DIR=...  ./scripts/install.sh   # use a different config dir
 #   SKIP_BUILD=1           ./scripts/install.sh   # reuse existing target/release/kludge
+#   KLUDGE_BIN=./kludge    ./scripts/install.sh --upgrade   # release-tarball flow
+#
+# Inside a release tarball:
+#   tar xzf kludge-1.1.0-aarch64-apple-darwin.tar.gz
+#   cd kludge-1.1.0-aarch64-apple-darwin
+#   KLUDGE_BIN=./kludge ./scripts/install.sh           # full install for a new user
+#   KLUDGE_BIN=./kludge ./scripts/install.sh --upgrade # binary-only for an existing user
 
 set -euo pipefail
+
+MODE="full"
+for arg in "$@"; do
+    case "$arg" in
+        --upgrade) MODE="upgrade" ;;
+        --full)    MODE="full" ;;
+        -h|--help)
+            sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            printf '\033[33m⚠\033[0m unknown arg: %s (see --help)\n' "$arg" >&2
+            exit 1
+            ;;
+    esac
+done
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -35,32 +75,47 @@ info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 
-# 1. Sanity checks.
-if ! command -v cargo >/dev/null 2>&1; then
-    warn "cargo not found on PATH — install Rust via https://rustup.rs first."
-    exit 1
+# 1. Locate or build the binary. Priority: KLUDGE_BIN → existing
+# target/release/kludge → fresh cargo build (unless SKIP_BUILD=1).
+SOURCE_BIN=""
+if [[ -n "${KLUDGE_BIN:-}" ]]; then
+    if [[ ! -x "$KLUDGE_BIN" ]]; then
+        warn "KLUDGE_BIN=$KLUDGE_BIN — not an executable file"
+        exit 1
+    fi
+    SOURCE_BIN="$KLUDGE_BIN"
+    info "using prebuilt binary at $SOURCE_BIN"
+elif [[ -x "target/release/kludge" && "${SKIP_BUILD:-0}" == "1" ]]; then
+    SOURCE_BIN="target/release/kludge"
+    info "SKIP_BUILD=1 — reusing $SOURCE_BIN"
+else
+    if ! command -v cargo >/dev/null 2>&1; then
+        warn "cargo not found on PATH — install Rust via https://rustup.rs"
+        warn "or pass KLUDGE_BIN=<path-to-kludge> to skip the build step"
+        exit 1
+    fi
+    info "building release binary (this can take a couple of minutes)…"
+    cargo build --release
+    SOURCE_BIN="target/release/kludge"
+    ok "built $SOURCE_BIN"
 fi
-if [[ ! -f "$DEFAULT_CONFIG" ]]; then
-    warn "default config missing at $DEFAULT_CONFIG — run from the repo root."
+if [[ ! -x "$SOURCE_BIN" ]]; then
+    warn "binary not found at $SOURCE_BIN"
     exit 1
 fi
 
-# 2. Build release binary.
-if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
-    info "building release binary (this can take a couple of minutes)…"
-    cargo build --release
-    ok "built target/release/kludge"
-else
-    info "SKIP_BUILD=1 — reusing existing target/release/kludge"
-fi
-if [[ ! -x "target/release/kludge" ]]; then
-    warn "target/release/kludge missing or not executable"
+# 2. Sanity checks for full mode. (Upgrade mode skips config seeding so
+# the default-config sentinel doesn't matter — we want this script
+# usable inside a slimmer release tarball that may not ship examples.)
+if [[ "$MODE" == "full" && ! -f "$DEFAULT_CONFIG" ]]; then
+    warn "default config missing at $DEFAULT_CONFIG"
+    warn "run from the repo root, or use --upgrade to skip config seeding"
     exit 1
 fi
 
 # 3. Install binary.
 mkdir -p "$BIN_DIR"
-install -m 755 target/release/kludge "$BIN_DIR/kludge"
+install -m 755 "$SOURCE_BIN" "$BIN_DIR/kludge"
 ok "installed $BIN_DIR/kludge"
 
 # 3a. Smoke-test the freshly-installed binary. `--version` is a pure
@@ -72,7 +127,22 @@ else
     warn "smoke test failed — \`$BIN_DIR/kludge --version\` did not run cleanly"
 fi
 
-# 4. Seed config + db dirs.
+# 4. Upgrade mode stops here — leave configs / examples / db alone.
+if [[ "$MODE" == "upgrade" ]]; then
+    case ":${PATH}:" in
+        *":${BIN_DIR}:"*) ;;
+        *)
+            echo
+            warn "$BIN_DIR is not on your PATH. Add it:"
+            echo "    export PATH=\"$BIN_DIR:\$PATH\""
+            ;;
+    esac
+    echo
+    bold "kludge upgraded."
+    exit 0
+fi
+
+# 5. Seed config + db dirs.
 mkdir -p "$CONFIG_DIR" "$DB_DIR"
 ok "ensured $CONFIG_DIR and $DB_DIR exist"
 
@@ -83,7 +153,7 @@ else
     ok "wrote default config to $CONFIG_FILE"
 fi
 
-# 4b. Refresh sample dirs. These are reference snippets, not active
+# 5b. Refresh sample dirs. These are reference snippets, not active
 # config — kludge only reads $CONFIG_FILE and rules.toml — so we
 # always overwrite to pick up new examples on subsequent install runs.
 for pair in "${SAMPLE_DIRS[@]}"; do
@@ -99,14 +169,14 @@ for pair in "${SAMPLE_DIRS[@]}"; do
     fi
 done
 
-# 4c. Drop the top-level examples README in next to them so the user
+# 5c. Drop the top-level examples README in next to them so the user
 # has an index right in the config dir.
 if [[ -f "$EXAMPLES_INDEX_SRC" ]]; then
     cp "$EXAMPLES_INDEX_SRC" "$EXAMPLES_INDEX_DST"
     ok "wrote examples index to $EXAMPLES_INDEX_DST"
 fi
 
-# 5. Tell the user what to do next.
+# 6. Tell the user what to do next.
 echo
 bold "kludge installed."
 echo

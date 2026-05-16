@@ -39,6 +39,9 @@ The name is on purpose.
 
 - [What you get](#what-you-get)
 - [Quick start](#quick-start)
+  - [System prerequisites](#system-prerequisites)
+  - [Install from a release](#install-from-a-release)
+  - [Build from source](#build-from-source)
 - [First 10 minutes (guided tour)](#first-10-minutes-guided-tour)
 - [The layout](#the-layout)
 - [Global keybindings](#global-keybindings)
@@ -114,91 +117,246 @@ A single binary with (eight tabs as of v1.0.0):
 
 ## Quick start
 
-### Prerequisites
+Pick one path:
 
-- **Rust toolchain** — install via <https://rustup.rs>. Edition 2024 is
-  used, so you want a recent stable (1.85+ at time of writing).
-- **A modern terminal** with truecolor support. Image preview also
-  needs a terminal that speaks an inline-graphics protocol (kitty
-  graphics or sixel); without one, image previews fall back to a
-  placeholder.
-- **macOS / Linux** are tested. Windows hasn't been tried; expect
-  rough edges if you do.
+- **[Install from a release tarball](#install-from-a-release)** — no
+  Rust toolchain needed. macOS Apple Silicon prebuilt today;
+  Linux / x86_64 macOS users build from source for now.
+- **[Build from source](#build-from-source)** — clone + cargo. Works
+  on every platform Rust runs on.
 
-### Build & run
+Before either path, set up the system tools kludge expects.
+
+### System prerequisites
+
+#### Required
+
+| Tool                  | Purpose                                                   | Install                                          |
+| --------------------- | --------------------------------------------------------- | ------------------------------------------------ |
+| A modern terminal     | Truecolor; image preview needs kitty-graphics or sixel    | iTerm2, WezTerm, Kitty, Ghostty, Alacritty, …     |
+| `git`                 | Git tab + `find_repo_root` for the coder loop             | `brew install git` · `apt install git`           |
+| `bash`                | `./scripts/install.sh`                                    | (preinstalled on macOS / Linux)                  |
+
+macOS / Linux are tested. Windows hasn't been; expect rough edges.
+
+#### Required only if you're building from source
+
+| Tool                  | Purpose                                                   | Install                                          |
+| --------------------- | --------------------------------------------------------- | ------------------------------------------------ |
+| **Rust toolchain**    | `cargo build --release`. Edition 2024 → stable 1.85+      | `curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
+
+After the rustup install, restart your shell or `source $HOME/.cargo/env`,
+then verify with `rustc --version` (should print `rustc 1.85.x` or later).
+
+#### Strongly recommended (RAG + agents)
+
+| Tool                                  | Purpose                                                  | Install                                          |
+| ------------------------------------- | -------------------------------------------------------- | ------------------------------------------------ |
+| **`ollama`**                          | Local LLM runtime — backs the chat pane's "help" role and embeds the coder index | <https://ollama.com/download> · `brew install ollama` |
+| **`ollama pull nomic-embed-text`**    | Default embedding model for `!index` RAG                 | `ollama pull nomic-embed-text` (~270 MB)         |
+| **`ollama pull llama3.1:8b`**         | Default local chat / help-role model                     | `ollama pull llama3.1:8b` (~4.7 GB)              |
+
+Start the ollama server before launching kludge:
+
+```sh
+ollama serve &       # background process; one-time per session
+```
+
+#### Optional helpers (auto-detected on `$PATH`)
+
+| Tool                                  | What it unlocks                                          | Install                                          |
+| ------------------------------------- | -------------------------------------------------------- | ------------------------------------------------ |
+| `gh` (auth'd via `gh auth login`)     | Git tab PR popup (`H` key) — list / view / approve / comment / threads | `brew install gh` · `apt install gh`             |
+| `fzf`                                 | Files-tab fuzzy navigation (`f` / `/`)                   | `brew install fzf` · `apt install fzf`           |
+| `fd` / `rg` (ripgrep)                 | Faster file walks + `!grep`                              | `brew install fd ripgrep` · `apt install fd-find ripgrep` |
+| `rust-analyzer`                       | Editor LSP for Rust                                      | `rustup component add rust-analyzer`             |
+| `gopls`                               | Editor LSP for Go                                        | `go install golang.org/x/tools/gopls@latest`     |
+| `pyright-langserver`                  | Editor LSP for Python                                    | `npm i -g pyright`                               |
+| `typescript-language-server`          | Editor LSP for TS / JS                                   | `npm i -g typescript-language-server typescript` |
+| `lldb-dap` / `codelldb`               | Editor DAP for Rust / C / C++                            | macOS: `xcode-select --install`; codelldb via the VS Code extension or release tarball |
+| `delve` (`dlv`)                       | Editor DAP for Go                                        | `go install github.com/go-delve/delve/cmd/dlv@latest` |
+| `debugpy`                             | Editor DAP for Python                                    | `pipx install debugpy` (or per-venv)             |
+
+Missing tools degrade gracefully — no LSP, no fuzzy search, no PR
+popup, etc. — instead of erroring. So you can ship with just the
+required tools and add the optional ones when you reach for the
+features that need them.
+
+#### Recommended chat agents
+
+Configured in `~/.kludge/config.toml` after install. See
+`~/.kludge/agents.example/` for full templates.
+
+| Agent kind   | When to use                                                          | Cost / model notes                              |
+| ------------ | -------------------------------------------------------------------- | ----------------------------------------------- |
+| **ollama**   | Local, free, fast. Help-role (RAG-aware kludge usage answers) and a sane fallback. | `llama3.1:8b` is the kludge default; `mistral:7b` or `qwen2.5:7b` also fine. |
+| **claude**   | Best-in-class code generation. Quality-first home setup.             | Anthropic API key or the local `claude` CLI binary; configure via `kind = "acp"`. |
+| **copilot**  | Cost-sensitive work setup (free / low-multiplier models).            | GitHub Copilot CLI (`gh copilot`) or the ACP shim. |
+| **aider**    | Focused single-file edits.                                           | `pipx install aider-chat`.                       |
+| **echo**     | Smoke testing the chat plumbing.                                     | Built-in; no external dep.                       |
+
+A sensible cost-conscious profile for everyday work:
+
+```toml
+# Local fallback that answers "how do I do X in kludge" questions.
+[[agents]]
+name        = "ollama"
+kind        = "ollama"
+endpoint    = "http://localhost:11434"
+model       = "llama3.1:8b"
+roles       = ["chat", "help", "explain", "commit", "pr_comment", "fallback"]
+
+# Optional — point the coder roles at whichever agent you want
+# driving the !agent loop. Falls back to the chat default if unset.
+[coder.roles]
+planner  = "ollama"     # planning is cheap
+coder    = "ollama"     # swap to "claude" / "copilot" at home
+reviewer = "ollama"
+```
+
+A quality-first home profile:
+
+```toml
+[[agents]]
+name = "ollama"; kind = "ollama"; endpoint = "http://localhost:11434"
+model = "llama3.1:8b"; roles = ["chat", "help"]
+
+[[agents]]
+name = "claude"; kind = "acp"
+command = "claude"      # or whatever your local Claude CLI is
+roles   = ["coder"]
+
+[coder.roles]
+planner  = "ollama"
+coder    = "claude"
+reviewer = "ollama"
+```
+
+---
+
+### Install from a release
+
+Prebuilt binary, no Rust toolchain needed. Tarballs are attached to
+each tagged release at
+<https://github.com/dhishumb/kludge/releases>. Today we ship one
+target per release:
+
+| Triple                       | Hosts                                  |
+| ---------------------------- | -------------------------------------- |
+| `aarch64-apple-darwin`       | Apple Silicon Macs (M1 / M2 / M3 / …)  |
+
+Linux / x86_64 macOS users: use the [build-from-source](#build-from-source)
+path until a multi-platform release workflow lands.
+
+```sh
+# 1. Download + verify.
+VERSION=1.1.0
+TRIPLE=aarch64-apple-darwin
+curl -L -O https://github.com/dhishumb/kludge/releases/download/v${VERSION}/kludge-${VERSION}-${TRIPLE}.tar.gz
+curl -L -O https://github.com/dhishumb/kludge/releases/download/v${VERSION}/kludge-${VERSION}-${TRIPLE}.tar.gz.sha256
+shasum -a 256 -c kludge-${VERSION}-${TRIPLE}.tar.gz.sha256
+
+# 2. Extract.
+tar xzf kludge-${VERSION}-${TRIPLE}.tar.gz
+cd kludge-${VERSION}-${TRIPLE}
+
+# 3. Install. Two modes — pick one:
+KLUDGE_BIN=./kludge ./scripts/install.sh            # first-time install (seeds ~/.kludge/)
+KLUDGE_BIN=./kludge ./scripts/install.sh --upgrade  # binary-only update (leaves config alone)
+```
+
+The install script puts `kludge` at `~/.local/bin/kludge` (no sudo).
+Override with `PREFIX=/usr/local` or `KLUDGE_CONFIG_DIR=…`.
+
+Confirm:
+
+```sh
+kludge --version
+# → kludge 1.1.0
+```
+
+---
+
+### Build from source
 
 ```sh
 git clone https://github.com/dhishumb/kludge
 cd kludge
 git checkout v1.1.0           # optional — pin to the latest tagged release
-cargo run --release
+./scripts/install.sh          # builds release + installs to ~/.local/bin
 ```
 
-First run takes a couple of minutes (release build with link-time
-optimization). Subsequent builds are fast.
+First run compiles the workspace from scratch (release profile + LTO
++ strip) — expect a couple of minutes. Subsequent runs are fast
+thanks to cargo's incremental cache.
 
-If you don't want to wait, `cargo run` (debug) works fine — slower
-startup, but identical behavior.
-
-Confirm the binary built correctly:
+If you'd rather run without installing:
 
 ```sh
-./target/release/kludge --version
-# → kludge 1.1.0
+cargo run --release           # builds + launches
+./target/release/kludge --version   # → kludge 1.1.0
 ```
 
-### Install (one-shot)
-
-To put a `kludge` binary on your PATH and seed `~/.kludge/`:
-
-```sh
-./scripts/install.sh
-```
-
-This builds release, installs to `~/.local/bin/kludge` (no sudo),
-runs a `--version` smoke test against the freshly-installed binary,
-and seeds `~/.kludge/`:
-
-```
-~/.kludge/
-├── config.toml             live config (created from examples/config.default.toml)
-├── examples.README.md      index of everything in *.example/
-├── agents.example/         reference: chat-agent definitions (echo, ACP, ollama, broadcast, coder-loop)
-├── routing.example/        reference: router modes (rules / embeddings / tab-aware) + [routes] patterns
-├── rules.example/          reference: rules.toml shape (free-form + machine-checkable lints)
-└── db/                     embedded database (auto-created on first launch)
-```
-
-`config.toml` is left alone if it already exists, so re-running the
-installer is safe. All `*.example/` directories are reference material
-— kludge only reads `config.toml` and `rules.toml`, so nothing in
-there is "live". Re-running the installer rewrites them, so you always
-have the latest samples next to your config.
-
-Open `~/.kludge/examples.README.md` for a guided tour of what each
-sample covers and a suggested order to play with them.
-
-Override targets:
+Override script behaviour:
 
 ```sh
 PREFIX=/usr/local      ./scripts/install.sh   # /usr/local/bin (needs sudo)
 KLUDGE_CONFIG_DIR=...  ./scripts/install.sh   # different config dir
 SKIP_BUILD=1           ./scripts/install.sh   # reuse target/release/kludge
+./scripts/install.sh --upgrade                # skip config seeding (existing user)
+./scripts/install.sh --help                   # all flags
 ```
 
-### Optional helpers (auto-detected, all on `$PATH`)
+#### What `~/.kludge/` looks like after install
 
-| Tool                                                                         | Used for                                |
-| ---------------------------------------------------------------------------- | --------------------------------------- |
-| `fzf`                                                                        | Files-tab `f` / `/` fuzzy search        |
-| `fd` / `rg`                                                                  | Faster than `find` / `grep` fallbacks   |
-| `rust-analyzer`, `gopls`, `pyright-langserver`, `typescript-language-server` | Editor LSP diagnostics                  |
-| `git`                                                                        | Git tab (shells out)                    |
-| `gh` (logged in via `gh auth login`)                                         | Git tab PR popup (`H`)                  |
-| `ollama` + `nomic-embed-text`                                                | `!index` repo RAG (chat pane)           |
+```
+~/.kludge/
+├── config.toml             live config (seeded from examples/config.default.toml on first install)
+├── keymaps.toml            optional — additive user keymap overrides
+├── debug.toml              optional — DAP [[launch]] entries
+├── rules.toml              optional — coder-loop rules (user-level)
+├── examples.README.md      index of everything in *.example/
+├── agents.example/         reference: chat-agent definitions (echo, ACP, ollama, broadcast, coder-loop)
+├── routing.example/        reference: router modes + [routes] patterns
+├── rules.example/          reference: rules.toml shape (regex + AST lints)
+├── lance/                  LanceDB store (auto-created on first launch)
+└── dap.log                 DAP + panic log (auto-created)
+```
 
-If something isn't installed kludge degrades gracefully — no LSP, no
-fuzzy search, etc. — instead of erroring.
+`config.toml` is preserved across re-runs. `*.example/` directories
+are reference material — kludge only reads `config.toml` and
+`rules.toml` — so re-running the installer rewrites the examples to
+ship the latest snippets. The `lance/` store is the entire embedded
+database (HTTP collections, notes, coder index, transcripts,
+breakpoints, run records, …); auto-created on first launch.
+
+#### First-launch checklist
+
+```sh
+# 1. Ollama up + models pulled.
+ollama serve &
+ollama pull nomic-embed-text
+ollama pull llama3.1:8b
+
+# 2. (Optional) gh auth so the Git tab's PR popup works.
+gh auth login
+
+# 3. Launch.
+kludge
+
+# 4. Inside kludge — focus chat (i), then:
+!reload          # picks up any config edits
+!index           # walks the current repo, embeds chunks, captures a directory map
+!tree            # eyeball the captured map
+
+# 5. First coder run — pick a small task.
+!agent add a doc comment to the top of src/main.rs
+```
+
+Edit `~/.kludge/config.toml` to wire your real agents (the bundled
+default points at the local ollama). See
+`~/.kludge/agents.example/` for a tour of options or copy a snippet
+from the "Recommended chat agents" table above.
 
 ## First 10 minutes (guided tour)
 
