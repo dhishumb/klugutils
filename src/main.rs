@@ -561,11 +561,17 @@ fn App() -> Element {
                            }
                     }
                     button {
+                        r#type: "button",
                         title: "Settings (⌘,)",
                         style: "background:var(--hoarder-input-bg); border:1px solid var(--hoarder-input-border); \
-                                color:inherit; cursor:pointer; opacity:0.9; font-size:13px; \
-                                padding:2px 8px; border-radius:5px; line-height:1;",
-                        onclick: move |_| view.set(View::Settings),
+                                color:inherit; cursor:pointer; font-size:13px; \
+                                padding:3px 10px; border-radius:5px; line-height:1; \
+                                font-family:inherit; user-select:none;",
+                        onclick: move |_| {
+                            eprintln!("hoarder: settings button clicked");
+                            view.set(View::Settings);
+                        },
+                        onmousedown: move |_| view.set(View::Settings),
                         "Settings"
                     }
                 }

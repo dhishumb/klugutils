@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.2 — 2026-05-16
+
+- **Fix: in-popup Settings button** was firing inconsistently. Added
+  `type="button"` to prevent default form-submit semantics, hooked
+  `onmousedown` in addition to `onclick` so the view-switch latches
+  even if one event is intercepted by macOS focus handling, and added a
+  diagnostic `hoarder: settings button clicked` log line so the click
+  path is verifiable. The `⌘,` shortcut also remains as a guaranteed
+  alternative.
+
 ## v1.0.1 — 2026-05-16
 
 - **macOS `.app` bundle** via `./install.sh --app` (or
