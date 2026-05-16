@@ -1308,14 +1308,13 @@ impl EditorTab {
                 return;
             }
         };
-        // Phase 1 template — emergent retrieval (multi-hop) finds
-        // sibling tests; the agent decides where to write. Phase 2
-        // will replace this with the structured `ship <path>` flow.
-        let cmd = format!(
-            "agent add or update unit tests for {}, using the repo's existing test patterns; \
-             then run the project formatter and any pre-commit hooks before declaring done",
-            path.display()
-        );
+        // Phase 2 — `!ship <path>` runs the specialised workflow:
+        // resolves a per-repo ProjectProfile (heuristic-first
+        // detection of formatter / test / pre-commit commands),
+        // then drives the existing coder loop with a rich
+        // utterance that names those commands. Falls back
+        // gracefully on repos that lack any of the slots.
+        let cmd = format!("ship {}", path.display());
         self.pending_action = Some(TabAction::RunChatCommand(cmd));
         self.set_status(
             "test+format: handed off to chat — see chat for progress".into(),

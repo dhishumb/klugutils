@@ -4,6 +4,7 @@
 //! See [`docs/CODER.md`](../../../docs/CODER.md).
 
 pub mod decomposer;
+pub mod profile;
 pub mod step_dag;
 
 use std::path::{Path, PathBuf};

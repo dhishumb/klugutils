@@ -87,6 +87,43 @@ pub struct CoderConfig {
     pub index: CoderIndexConfig,
     pub test: CoderTestConfig,
     pub iteration: CoderIterationConfig,
+    /// Configuration for the `<leader> t s` test+ship workflow.
+    /// See `crates/kludge-agents/src/coder/profile.rs` for how the
+    /// fields are consumed.
+    pub ship: CoderShipConfig,
+}
+
+/// `[coder.ship]` — per-repo overrides + cost/latency knobs for
+/// the `!ship` command (Phase 2 of the test+ship plan).
+///
+/// Field semantics:
+///
+/// - `test` / `format` / `pre_commit`: when `Some`, the field
+///   short-circuits the derivation pipeline. An explicit empty Vec
+///   disables that step.
+/// - `mode`: routes prompt + retrieval cost. `"fast"` (default)
+///   skips multi-hop and the reviewer pass — sized for cheap
+///   copilot / ollama models. `"balanced"` runs the full coder
+///   loop with single-hop retrieval. `"thorough"` enables LLM
+///   profile derivation and multi-hop. v1 reads the value but
+///   only the `fast` branch differentiates; other modes inherit
+///   today's defaults.
+/// - `llm_derive_profile`: opt-in LLM fallback for the
+///   `ProjectProfile` derivation when heuristics don't cover it.
+///   Off by default so the routine path never spends a token.
+/// - `llm_derive_timeout_ms`: hard timeout on the derivation
+///   call; on expiry we log to dap.log and fall back to the
+///   marker table.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CoderShipConfig {
+    pub test: Option<Vec<String>>,
+    pub format: Option<Vec<String>>,
+    pub pre_commit: Option<Vec<String>>,
+    pub mode: Option<String>,
+    pub llm_derive_profile: bool,
+    pub llm_derive_timeout_ms: u64,
+    pub prompt_template: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -380,6 +417,10 @@ impl Default for CoderConfig {
             index: CoderIndexConfig::default(),
             test: CoderTestConfig::default(),
             iteration: CoderIterationConfig::default(),
+            ship: CoderShipConfig {
+                llm_derive_timeout_ms: 8000,
+                ..Default::default()
+            },
         }
     }
 }

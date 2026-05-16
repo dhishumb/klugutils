@@ -18,6 +18,9 @@ use kludge_agents::coder::decomposer::{
     CoderPlan, CoderStep, PromptInputs, RetryPromptInputs, ReviewPromptInputs, StepPromptInputs,
     build_prompt, build_retry_prompt, build_review_prompt, build_step_prompt, extract_coder_plan,
 };
+use kludge_agents::coder::profile::{
+    derive_profile, load_cached_profile, save_profile, ProjectProfile,
+};
 use kludge_agents::coder::{Coder, CoderRole, find_repo_root};
 use kludge_agents::embeddings::EmbeddingsRouter;
 use kludge_agents::index::Index;
@@ -1391,6 +1394,7 @@ impl ChatPane {
             "run" => self.cmd_run(&rest),
             "resume" => self.cmd_resume(&rest),
             "plan-deps" | "plandeps" => self.cmd_plan_deps(),
+            "ship" => self.cmd_ship(&rest),
             other => self
                 .transcript
                 .push(Entry::Error(format!("unknown command: !{other}"))),
@@ -2026,6 +2030,115 @@ impl ChatPane {
                 .transcript
                 .push(Entry::Error(format!("search failed: {e}"))),
         }
+    }
+
+    /// `!ship <path>` — specialised test+format pass on a single
+    /// file. Resolves a `ProjectProfile` for the repo containing
+    /// `<path>` (heuristic-first; LLM derivation is left as a
+    /// Phase-2.5 seam), composes a rich utterance enumerating the
+    /// test / format / pre-commit commands, and hands the whole
+    /// thing to the existing `cmd_agent` pipeline. Reuses every
+    /// stage of the coder loop — only the planner prompt differs.
+    fn cmd_ship(&mut self, rest: &[&str]) {
+        let Some(raw_path) = rest.iter().find(|s| !s.starts_with("--")).copied()
+        else {
+            self.transcript
+                .push(Entry::Error("usage: !ship <path>".into()));
+            return;
+        };
+        let path = PathBuf::from(raw_path);
+        let repo_root = find_repo_root(&path);
+        // Cache lookup first; derive on miss (heuristic-only in v1
+        // of Phase 2 — the LLM-derived fallback is deferred behind
+        // `[coder.ship] llm_derive_profile`).
+        let cached = load_cached_profile(self.kv.as_ref(), &repo_root);
+        let profile: ProjectProfile = match cached {
+            Some(p) => p,
+            None => {
+                let fallback_test = self.coder.resolve_test_command(&repo_root).command;
+                let fresh = derive_profile(
+                    &repo_root,
+                    &self.config.coder.ship,
+                    &fallback_test,
+                );
+                save_profile(self.kv.as_ref(), &fresh);
+                fresh
+            }
+        };
+        // Surface what we resolved so the user can confirm before
+        // tokens get spent. Same shape as `!agent --dry` snapshot.
+        self.transcript.push(Entry::System(format!(
+            "ship · {} · profile: {}",
+            path.display(),
+            profile.summary_line(),
+        )));
+
+        // Compose the utterance. We hand the existing `!agent`
+        // pipeline a richer prompt rather than building a separate
+        // pre-baked plan — keeps Phase 2 a thin specialization,
+        // and the planner still drives step decomposition with
+        // multi-hop retrieval seeded by `<file>`.
+        let mut lines: Vec<String> = Vec::new();
+        lines.push(format!(
+            "Test + format pass for {}.",
+            path.display()
+        ));
+        lines.push(
+            "Steps to plan and execute:".to_string(),
+        );
+        lines.push(
+            "  1. Read the target file. Identify added or modified \
+             public items (functions, methods, types) needing test \
+             coverage."
+                .to_string(),
+        );
+        lines.push(
+            "  2. Use repo retrieval to find sibling test files; \
+             match their style (assertion idiom, test-module \
+             location, naming convention)."
+                .to_string(),
+        );
+        lines.push(
+            "  3. Add or update unit tests for the identified items \
+             via the standard diff/apply flow."
+                .to_string(),
+        );
+        if !profile.test.is_empty() {
+            lines.push(format!(
+                "  4. Verify by running: {}",
+                profile.test.argv.join(" "),
+            ));
+        }
+        if let Some(fmt) = profile
+            .format
+            .as_ref()
+            .filter(|f| !f.is_empty() && f.origin != "config:disabled")
+        {
+            lines.push(format!(
+                "  5. Format: {}",
+                fmt.argv.join(" "),
+            ));
+        }
+        if let Some(pc) = profile
+            .pre_commit
+            .as_ref()
+            .filter(|p| !p.is_empty() && p.origin != "config:disabled")
+        {
+            lines.push(format!(
+                "  6. Pre-commit: {}",
+                pc.argv.join(" "),
+            ));
+        }
+        lines.push(
+            "  7. Summarise what was added, what passed, what \
+             still needs attention."
+                .to_string(),
+        );
+        let utterance = lines.join("\n");
+        // Reuse cmd_agent end-to-end. Pass the composed utterance
+        // as a single arg so cmd_agent's `join(" ")` rebuild is
+        // a no-op.
+        self.cmd_agent(&[utterance.as_str()]);
     }
 
     fn cmd_agent(&mut self, rest: &[&str]) {
@@ -3532,6 +3645,7 @@ impl ChatPane {
             "!run <id>            dump one persisted run in full",
             "!resume [id]         resume an in-flight coder run (default: newest)",
             "!plan-deps           dump the current plan's step-dependency groups",
+            "!ship <path>         test+format pass on <path> (Editor: <leader> t s chord)",
             "!norag <prompt>      one-shot: skip RAG augmentation for this turn",
             "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
         ];
