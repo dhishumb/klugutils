@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.0.3 — 2026-05-16
+
+- **Tray right-click menu trimmed to just "Quit Hoarder".** The custom
+  *Show Hoarder* and *Settings…* items were silently broken: muda
+  emits the click but the event never reaches our handler on macOS.
+  Predefined items (the new Quit) work because they dispatch via
+  `NSApplication.terminate:` at the AppKit layer. Rather than ship
+  broken menu items, we surface those actions through the paths that
+  *do* work:
+  - **Show**: left-click the tray icon, or press `⌘⇧V`.
+  - **Settings**: in-popup Settings button, or press `⌘,`.
+- Removed `use_tray_menu_event_handler` block and dead imports.
+
 ## v1.0.2 — 2026-05-16
 
 - **Fix: in-popup Settings button** was firing inconsistently. Added
