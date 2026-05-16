@@ -47,13 +47,29 @@ agent currently streaming.
 | `!runs` / `!run <id>`            | live     | List persisted coder runs (newest first) / dump one. Records survive restart. |
 | `!resume [id]`                   | live     | Pick up an in-flight coder run after a restart (defaults to the newest record with `status = "in_flight"`). |
 | `!plan-deps`                     | live     | Dump the current plan's parallelism-eligible step groups (target-file overlap analysis). |
-| `!ship <path>`                   | live     | Specialised test+format pass. Resolves a per-repo `ProjectProfile` (heuristic-first; LLM-derived fallback is the seam for opt-in) and hands the existing coder loop a structured utterance naming the test / format / pre-commit commands. Bound to `<leader> t s` in the Editor. |
+| `!ship <path…>` / `!ship --modified` / `!ship --staged` / `!ship --since <ref>` / `!ship --last <N>` | live | Specialised test+format pass over one or more files. Either pass explicit paths or one git-range flag — flag forms resolve via `git diff --name-only` / `git log --name-only`, dedupe to existing files, cap at 20. Resolves a per-repo `ProjectProfile` (heuristic-first; LLM-derived fallback is the seam for opt-in), hands the coder loop a structured utterance naming the test / format / pre-commit commands. Editor `<leader> t s` chord wires the single-file variant. |
 
 ## `!ship` (test + format workflow)
 
-`!ship <path>` runs a specialised test+format pass on a single
-file. The Editor tab binds it to `<leader> t s` so the routine
-"I'm done coding, generate tests + format" pass is one chord.
+`!ship` runs a specialised test+format pass over one or more
+files. The Editor tab binds the single-file form to `<leader> t s`
+so the routine "I'm done coding, generate tests + format" pass is
+one chord. For batches, type the command directly in chat:
+
+```
+!ship src/a.rs src/b.rs              # explicit paths
+!ship --modified                      # working-tree changes
+!ship --staged                        # staged for the next commit
+!ship --since main                    # everything new on this branch
+!ship --last 3                        # files touched in the last 3 commits
+```
+
+Batch invocations dedupe to existing files under a single repo
+root (mixing repos errors out), cap at 20 entries (warn + truncate
+beyond), and run as one coder-loop with one structured utterance.
+The planner naturally per-file-decomposes via multi-hop
+retrieval. Token cost is one planner call regardless of the batch
+size — fits the cheap-model envelope.
 
 **ProjectProfile** (`crates/kludge-agents/src/coder/profile.rs`)
 captures the repo's actual commands:

@@ -335,7 +335,7 @@ shows the overlay.
 | `!runs` / `!run <id>`     | List persisted coder runs / dump one in full        |
 | `!resume [id]`            | Resume an in-flight coder run after a restart (defaults to newest in-flight; accepts an id prefix) |
 | `!plan-deps`              | Dump the active plan's parallelism-eligible step groups |
-| `!ship <path>`            | Test+format pass on `<path>` — heuristic-derived ProjectProfile feeds the planner the repo's actual test / format / pre-commit commands. Bound to `<leader> t s` in the Editor. |
+| `!ship <path…>` / `--modified` / `--staged` / `--since <ref>` / `--last <N>` | Test+format pass over one file, an explicit list, or a git-derived batch (working-tree / staged / branch / last-N-commits). Single-file form bound to `<leader> t s` in the Editor. |
 | `!usage` / `!cost`        | Per-agent token totals (session)                     |
 
 ### Browsing the transcript

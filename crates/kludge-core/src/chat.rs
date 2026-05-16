@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode};
@@ -2043,25 +2043,84 @@ impl ChatPane {
         }
     }
 
-    /// `!ship <path>` — specialised test+format pass on a single
-    /// file. Resolves a `ProjectProfile` for the repo containing
-    /// `<path>` (heuristic-first; LLM derivation is left as a
-    /// Phase-2.5 seam), composes a rich utterance enumerating the
-    /// test / format / pre-commit commands, and hands the whole
-    /// thing to the existing `cmd_agent` pipeline. Reuses every
-    /// stage of the coder loop — only the planner prompt differs.
+    /// `!ship <path…|--flag>` — specialised test+format pass on one
+    /// or more files. Accepts either explicit paths, or a git-range
+    /// flag that expands to the set of changed files:
+    ///
+    /// - `--modified`        — working-tree changes (`git diff --name-only`)
+    /// - `--staged`          — index changes (`git diff --staged --name-only`)
+    /// - `--since <ref>`     — files changed on the branch since `<ref>`
+    /// - `--last <N>`        — files touched in the last N commits
+    ///
+    /// All resolved paths must live under a single repo root. The
+    /// list is deduped, filtered to existing files, and capped (see
+    /// `SHIP_BATCH_CAP`) to keep the planner prompt bounded —
+    /// matters for cheap-model environments where the token budget
+    /// is tight.
+    ///
+    /// Composes one structured utterance covering the whole batch
+    /// and hands it to the existing `cmd_agent` pipeline; the
+    /// planner decomposes per-file naturally via multi-hop
+    /// retrieval over each path.
     fn cmd_ship(&mut self, rest: &[&str]) {
-        let Some(raw_path) = rest.iter().find(|s| !s.starts_with("--")).copied()
-        else {
-            self.transcript
-                .push(Entry::Error("usage: !ship <path>".into()));
-            return;
+        let parsed = match parse_ship_args(rest) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.transcript.push(Entry::Error(msg));
+                return;
+            }
         };
-        let path = PathBuf::from(raw_path);
-        let repo_root = find_repo_root(&path);
-        // Cache lookup first; derive on miss (heuristic-only in v1
-        // of Phase 2 — the LLM-derived fallback is deferred behind
-        // `[coder.ship] llm_derive_profile`).
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        // Resolve paths — either the explicit list, or git output.
+        let resolved: Vec<PathBuf> = match parsed.source {
+            ShipSource::Paths(list) => list,
+            ShipSource::Git(spec) => match resolve_git_files(&cwd, &spec) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.transcript
+                        .push(Entry::Error(format!("ship: {e}")));
+                    return;
+                }
+            },
+        };
+        if resolved.is_empty() {
+            self.transcript.push(Entry::Error(
+                "ship: no files to process (git range empty or all skipped)".into(),
+            ));
+            return;
+        }
+        // All files must share a repo root — we resolve one
+        // ProjectProfile per ship. Pick the first file's root and
+        // reject any outliers with a clear error so the user knows.
+        let repo_root = find_repo_root(&resolved[0]);
+        for p in &resolved[1..] {
+            let other = find_repo_root(p);
+            if other != repo_root {
+                self.transcript.push(Entry::Error(format!(
+                    "ship: files span multiple repos ({} vs {}); run !ship per repo",
+                    repo_root.display(),
+                    other.display(),
+                )));
+                return;
+            }
+        }
+        // Hard cap on batch size — beyond this the planner prompt
+        // gets unwieldy and the token cost climbs. Configurable
+        // is overkill for v1; the static cap surfaces an
+        // actionable error.
+        const SHIP_BATCH_CAP: usize = 20;
+        let capped = if resolved.len() > SHIP_BATCH_CAP {
+            self.transcript.push(Entry::System(format!(
+                "ship: capped batch at {} of {} files — narrow the range or run !ship per file",
+                SHIP_BATCH_CAP,
+                resolved.len(),
+            )));
+            resolved.iter().take(SHIP_BATCH_CAP).cloned().collect()
+        } else {
+            resolved
+        };
+        // Cache lookup → derive on miss (heuristic-only in v1 of
+        // Phase 2; LLM derivation is the deferred seam).
         let cached = load_cached_profile(self.kv.as_ref(), &repo_root);
         let profile: ProjectProfile = match cached {
             Some(p) => p,
@@ -2076,31 +2135,39 @@ impl ChatPane {
                 fresh
             }
         };
-        // Surface what we resolved so the user can confirm before
-        // tokens get spent. Same shape as `!agent --dry` snapshot.
+        // Surface the resolution before tokens are spent.
         self.transcript.push(Entry::System(format!(
-            "ship · {} · profile: {}",
-            path.display(),
+            "ship · {} file(s) · profile: {}",
+            capped.len(),
             profile.summary_line(),
         )));
+        for p in &capped {
+            self.transcript
+                .push(Entry::System(format!("  · {}", p.display())));
+        }
 
-        // Compose the utterance. We hand the existing `!agent`
-        // pipeline a richer prompt rather than building a separate
-        // pre-baked plan — keeps Phase 2 a thin specialization,
-        // and the planner still drives step decomposition with
-        // multi-hop retrieval seeded by `<file>`.
+        // Compose the utterance. Same shape as the single-file
+        // version, just a path list instead of one path.
         let mut lines: Vec<String> = Vec::new();
-        lines.push(format!(
-            "Test + format pass for {}.",
-            path.display()
-        ));
+        if capped.len() == 1 {
+            lines.push(format!(
+                "Test + format pass for {}.",
+                capped[0].display()
+            ));
+        } else {
+            lines.push(format!(
+                "Test + format pass for {} files:",
+                capped.len()
+            ));
+            for p in &capped {
+                lines.push(format!("  - {}", p.display()));
+            }
+        }
+        lines.push("Steps to plan and execute:".to_string());
         lines.push(
-            "Steps to plan and execute:".to_string(),
-        );
-        lines.push(
-            "  1. Read the target file. Identify added or modified \
-             public items (functions, methods, types) needing test \
-             coverage."
+            "  1. For each target file: read it, identify added or \
+             modified public items (functions, methods, types) \
+             needing test coverage."
                 .to_string(),
         );
         lines.push(
@@ -2125,30 +2192,21 @@ impl ChatPane {
             .as_ref()
             .filter(|f| !f.is_empty() && f.origin != "config:disabled")
         {
-            lines.push(format!(
-                "  5. Format: {}",
-                fmt.argv.join(" "),
-            ));
+            lines.push(format!("  5. Format: {}", fmt.argv.join(" ")));
         }
         if let Some(pc) = profile
             .pre_commit
             .as_ref()
             .filter(|p| !p.is_empty() && p.origin != "config:disabled")
         {
-            lines.push(format!(
-                "  6. Pre-commit: {}",
-                pc.argv.join(" "),
-            ));
+            lines.push(format!("  6. Pre-commit: {}", pc.argv.join(" ")));
         }
         lines.push(
-            "  7. Summarise what was added, what passed, what \
-             still needs attention."
+            "  7. Summarise per file what was added, what passed, \
+             what still needs attention."
                 .to_string(),
         );
         let utterance = lines.join("\n");
-        // Reuse cmd_agent end-to-end. Pass the composed utterance
-        // as a single arg so cmd_agent's `join(" ")` rebuild is
-        // a no-op.
         self.cmd_agent(&[utterance.as_str()]);
     }
 
@@ -3656,7 +3714,8 @@ impl ChatPane {
             "!run <id>            dump one persisted run in full",
             "!resume [id]         resume an in-flight coder run (default: newest)",
             "!plan-deps           dump the current plan's step-dependency groups",
-            "!ship <path>         test+format pass on <path> (Editor: <leader> t s chord)",
+            "!ship <path…>|--modified|--staged|--since <ref>|--last <N>",
+            "                     test+format pass; explicit paths or git-range batch (cap 20)",
             "!norag <prompt>      one-shot: skip RAG augmentation for this turn",
             "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
         ];
@@ -4601,6 +4660,166 @@ fn total_wrapped_height(lines: &[Line<'_>], width: u16) -> usize {
         .sum()
 }
 
+/// Arg parsing for `!ship`. The user passes either a list of
+/// explicit paths or exactly one git-range flag (`--modified` /
+/// `--staged` / `--since <ref>` / `--last <N>`); mixing is an
+/// error so the resolved batch is unambiguous.
+#[derive(Debug, PartialEq, Eq)]
+struct ShipArgs {
+    source: ShipSource,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShipSource {
+    Paths(Vec<PathBuf>),
+    Git(GitSpec),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GitSpec {
+    Modified,
+    Staged,
+    Since(String),
+    Last(usize),
+}
+
+fn parse_ship_args(rest: &[&str]) -> Result<ShipArgs, String> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut git: Option<GitSpec> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i];
+        match arg {
+            "--modified" => {
+                set_git(&mut git, GitSpec::Modified)?;
+                i += 1;
+            }
+            "--staged" => {
+                set_git(&mut git, GitSpec::Staged)?;
+                i += 1;
+            }
+            "--since" => {
+                let r = rest
+                    .get(i + 1)
+                    .copied()
+                    .ok_or_else(|| "ship: --since needs a git ref".to_string())?;
+                set_git(&mut git, GitSpec::Since(r.to_string()))?;
+                i += 2;
+            }
+            "--last" => {
+                let n = rest
+                    .get(i + 1)
+                    .copied()
+                    .ok_or_else(|| "ship: --last needs a commit count".to_string())?
+                    .parse::<usize>()
+                    .map_err(|_| "ship: --last value must be a positive integer".to_string())?;
+                if n == 0 {
+                    return Err("ship: --last must be > 0".into());
+                }
+                set_git(&mut git, GitSpec::Last(n))?;
+                i += 2;
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("ship: unknown flag {other}"));
+            }
+            other => {
+                paths.push(PathBuf::from(other));
+                i += 1;
+            }
+        }
+    }
+    let source = match (git, paths.is_empty()) {
+        (Some(_), false) => {
+            return Err(
+                "ship: pass either explicit paths OR a git-range flag, not both".into(),
+            );
+        }
+        (Some(spec), true) => ShipSource::Git(spec),
+        (None, false) => ShipSource::Paths(paths),
+        (None, true) => {
+            return Err(
+                "ship: usage — !ship <path…> | --modified | --staged | --since <ref> | --last <N>".into(),
+            );
+        }
+    };
+    Ok(ShipArgs { source })
+}
+
+fn set_git(slot: &mut Option<GitSpec>, spec: GitSpec) -> Result<(), String> {
+    if slot.is_some() {
+        return Err("ship: pass at most one git-range flag".into());
+    }
+    *slot = Some(spec);
+    Ok(())
+}
+
+/// Run the appropriate `git` invocation for `spec` and return the
+/// absolute paths it produced (deduped, existing files only). Runs
+/// from `cwd` — `git` resolves the surrounding repo itself.
+fn resolve_git_files(cwd: &Path, spec: &GitSpec) -> Result<Vec<PathBuf>, String> {
+    use std::process::Command;
+    let args: Vec<String> = match spec {
+        GitSpec::Modified => vec!["diff".into(), "--name-only".into()],
+        GitSpec::Staged => vec!["diff".into(), "--staged".into(), "--name-only".into()],
+        GitSpec::Since(r) => vec![
+            "diff".into(),
+            "--name-only".into(),
+            format!("{r}..HEAD"),
+        ],
+        GitSpec::Last(n) => vec![
+            "log".into(),
+            "--name-only".into(),
+            "--pretty=format:".into(),
+            format!("-n{n}"),
+        ],
+    };
+    let out = Command::new("git")
+        .args(&args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("spawn git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    // `git --name-only` emits one repo-relative path per line.
+    // `git log --name-only --pretty=format:` adds a blank line
+    // between commits. Trim, dedup, filter to existing files.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let repo_root_out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("spawn git rev-parse: {e}"))?;
+    let repo_root = if repo_root_out.status.success() {
+        PathBuf::from(String::from_utf8_lossy(&repo_root_out.stdout).trim().to_string())
+    } else {
+        cwd.to_path_buf()
+    };
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut out_paths: Vec<PathBuf> = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let abs = repo_root.join(line);
+        if !abs.is_file() {
+            // Deleted between the git ref and the working tree —
+            // skip silently; the user can re-target if they wanted
+            // a deleted file.
+            continue;
+        }
+        if seen.insert(abs.clone()) {
+            out_paths.push(abs);
+        }
+    }
+    Ok(out_paths)
+}
+
 fn build_step_query(step: &CoderStep) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.push(step.intent.label().to_string());
@@ -4924,4 +5143,94 @@ fn file_recency_score(abs_path: &std::path::Path, half_life_days: f32) -> f32 {
     // exp(-ln(2) × days / half_life) = 0.5^(days / half_life)
     let exponent = days / half_life_days;
     0.5f32.powf(exponent).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod ship_args_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_paths() {
+        let parsed = parse_ship_args(&["src/a.rs", "src/b.rs"]).unwrap();
+        match parsed.source {
+            ShipSource::Paths(p) => {
+                assert_eq!(p.len(), 2);
+                assert_eq!(p[0], PathBuf::from("src/a.rs"));
+            }
+            _ => panic!("expected Paths"),
+        }
+    }
+
+    #[test]
+    fn modified_flag() {
+        let parsed = parse_ship_args(&["--modified"]).unwrap();
+        assert!(matches!(parsed.source, ShipSource::Git(GitSpec::Modified)));
+    }
+
+    #[test]
+    fn staged_flag() {
+        let parsed = parse_ship_args(&["--staged"]).unwrap();
+        assert!(matches!(parsed.source, ShipSource::Git(GitSpec::Staged)));
+    }
+
+    #[test]
+    fn since_takes_a_ref() {
+        let parsed = parse_ship_args(&["--since", "main"]).unwrap();
+        match parsed.source {
+            ShipSource::Git(GitSpec::Since(r)) => assert_eq!(r, "main"),
+            _ => panic!("expected Since(main)"),
+        }
+    }
+
+    #[test]
+    fn since_missing_value_errors() {
+        let err = parse_ship_args(&["--since"]).unwrap_err();
+        assert!(err.contains("needs a git ref"));
+    }
+
+    #[test]
+    fn last_takes_a_count() {
+        let parsed = parse_ship_args(&["--last", "5"]).unwrap();
+        match parsed.source {
+            ShipSource::Git(GitSpec::Last(n)) => assert_eq!(n, 5),
+            _ => panic!("expected Last(5)"),
+        }
+    }
+
+    #[test]
+    fn last_rejects_zero() {
+        let err = parse_ship_args(&["--last", "0"]).unwrap_err();
+        assert!(err.contains("> 0"), "got: {err}");
+    }
+
+    #[test]
+    fn last_rejects_non_numeric() {
+        let err = parse_ship_args(&["--last", "many"]).unwrap_err();
+        assert!(err.contains("positive integer"), "got: {err}");
+    }
+
+    #[test]
+    fn cannot_mix_paths_and_git_flag() {
+        let err =
+            parse_ship_args(&["src/a.rs", "--since", "main"]).unwrap_err();
+        assert!(err.contains("either explicit paths OR"));
+    }
+
+    #[test]
+    fn cannot_combine_two_git_flags() {
+        let err = parse_ship_args(&["--modified", "--staged"]).unwrap_err();
+        assert!(err.contains("at most one git-range flag"));
+    }
+
+    #[test]
+    fn empty_args_errors_with_usage() {
+        let err = parse_ship_args(&[]).unwrap_err();
+        assert!(err.contains("usage"));
+    }
+
+    #[test]
+    fn unknown_flag_errors() {
+        let err = parse_ship_args(&["--bogus"]).unwrap_err();
+        assert!(err.contains("unknown flag"));
+    }
 }

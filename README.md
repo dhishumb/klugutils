@@ -828,7 +828,7 @@ After editing the config:
 | `!runs` / `!run <id>`       | List persisted coder runs / dump one in full          |
 | `!resume [id]`              | Resume an in-flight coder run after a restart (defaults to newest) |
 | `!plan-deps`                | Dump the active plan's parallelism-eligible step groups |
-| `!ship <path>`              | Test+format pass on `<path>` — uses a per-repo ProjectProfile (heuristic detection of formatter / test / pre-commit). Bound to `<leader> t s` in the Editor tab. |
+| `!ship <path…>` / `--modified` / `--staged` / `--since <ref>` / `--last <N>` | Test+format pass over one file, an explicit list, or a git-derived batch. Single-file form is bound to `<leader> t s` in the Editor tab. |
 | `!skip` / `!unskip`         | Mark / unmark steps from the pending plan             |
 | `!usage` / `!cost`          | Per-agent token totals (session)                      |
 
