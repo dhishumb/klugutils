@@ -1,3 +1,22 @@
+```
+; ; ; ; ; ; ; ; ; ; ; ; ; ; ; ;
+ ;   ;   ;   ;   ;   ;   ;   ;
+  ; ;     ; ;     ; ;     ; ;
+   ;       ;       ;       ;
+    & & & &         & & & &
+     &   &           &   &
+      & &             & &
+       &               &
+        | | | | | | | |
+         |   |   |   |
+          | |     | |
+           |       |
+            : : : :
+             :   :
+              : :
+               :
+```
+
 # Yoink
 
 A local-only password manager with a terminal UI and a scriptable CLI.
