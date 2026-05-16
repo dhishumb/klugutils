@@ -1335,6 +1335,21 @@ impl ChatPane {
         self.config.default_agent()
     }
 
+    /// Programmatic entry into the chat command dispatch. Other tabs
+    /// (today: the Editor's `<leader> t s` chord) emit
+    /// `TabAction::RunChatCommand(String)`; the app shell routes that
+    /// here. We strip a leading `!` defensively so callers can pass
+    /// either form. No active-tab ChatContext is attached — the
+    /// caller bakes whatever it needs (paths, etc.) into the command
+    /// string itself.
+    pub(crate) fn run_command_external(&mut self, raw: &str) {
+        let trimmed = raw.trim_start().trim_start_matches('!').trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.run_command(trimmed, LazyCtx::new(|| None));
+    }
+
     fn run_command<F: FnOnce() -> Option<ChatContext>>(
         &mut self,
         raw: &str,

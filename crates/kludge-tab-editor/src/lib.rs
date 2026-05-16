@@ -87,6 +87,12 @@ pub struct EditorTab {
     /// with macOS Mission Control on F11 and aren't accessible
     /// inside zellij either; the leader chord works everywhere.
     leader_d_pending: bool,
+    /// Two-stage chord state for the test+ship workflow. True after
+    /// `<leader> t`, awaiting `s` (run the test+format pass on the
+    /// current buffer). Any other key cancels. Emits
+    /// `TabAction::RunChatCommand` which the app shell hands to
+    /// chat as `!agent …` (Phase 1) or `!ship <path>` (Phase 2).
+    leader_t_pending: bool,
     /// DAP manager shared with the app shell. Holds the runtime
     /// handle for spawning sessions and the parsed debug config.
     dap: Option<Arc<DapManager>>,
@@ -407,6 +413,7 @@ impl EditorTab {
             current_project_root: None,
             leader_w_pending: false,
             leader_d_pending: false,
+            leader_t_pending: false,
             dap,
             dap_session: None,
             dap_events: None,
@@ -1286,6 +1293,36 @@ impl EditorTab {
         }
     }
 
+    /// `<leader> t s` consumer. Picks up the active buffer's path
+    /// and emits `TabAction::RunChatCommand`. Phase 1 dispatches a
+    /// generic `agent` request; Phase 2 will swap to `ship <path>`
+    /// once `cmd_ship` lands.
+    fn emit_test_ship(&mut self) {
+        let path = match self.active_buffer().map(|b| b.path.clone()) {
+            Some(p) => p,
+            None => {
+                self.set_status(
+                    "test/ship: no active buffer".into(),
+                    StatusKind::Error,
+                );
+                return;
+            }
+        };
+        // Phase 1 template — emergent retrieval (multi-hop) finds
+        // sibling tests; the agent decides where to write. Phase 2
+        // will replace this with the structured `ship <path>` flow.
+        let cmd = format!(
+            "agent add or update unit tests for {}, using the repo's existing test patterns; \
+             then run the project formatter and any pre-commit hooks before declaring done",
+            path.display()
+        );
+        self.pending_action = Some(TabAction::RunChatCommand(cmd));
+        self.set_status(
+            "test+format: handed off to chat — see chat for progress".into(),
+            StatusKind::Info,
+        );
+    }
+
     /// Cycle through saved workspaces in sorted order. Bound to
     /// `<leader> w n` (delta = +1) and `<leader> w p` (delta = -1).
     fn cycle_workspace(&mut self, delta: i32) {
@@ -1620,6 +1657,19 @@ impl Tab for EditorTab {
                 KeyCode::Char('p') => self.cycle_workspace(-1),
                 KeyCode::Esc => self.set_status("cancelled".into(), StatusKind::Info),
                 _ => self.set_status("workspace cycle cancelled".into(), StatusKind::Info),
+            }
+            return;
+        }
+
+        // Two-stage test+ship chord — `<leader> t` set this; now we
+        // expect `s` (run the agent-driven test+format pass on the
+        // current buffer). Anything else cancels.
+        if self.leader_t_pending {
+            self.leader_t_pending = false;
+            match key.code {
+                KeyCode::Char('s') => self.emit_test_ship(),
+                KeyCode::Esc => self.set_status("test/ship cancelled".into(), StatusKind::Info),
+                _ => self.set_status("test/ship cancelled".into(), StatusKind::Info),
             }
             return;
         }
@@ -2036,6 +2086,7 @@ impl Tab for EditorTab {
             ("<ldr>e", "explorer"),
             ("Sft+arrow", "resize"),
             ("<ldr>z", "max"),
+            ("<ldr>t s", "test+ship"),
             (":vsp/:sp", "split"),
             (":q/:bd", "close buf"),
             (":close", "close pane"),
@@ -2081,6 +2132,12 @@ impl Tab for EditorTab {
                 bindings: vec![
                     ("<leader> 1..9", "Jump to top-level kludge tab N (state preserved)"),
                     ("Esc → :q!", "Discard buffer first if you want a clean slate"),
+                ],
+            },
+            HelpSection {
+                title: "Editor — test + ship workflow",
+                bindings: vec![
+                    ("<leader> t s", "Hand the active buffer's path off to chat as an agent-driven `add tests + format + pre-commit` pass. Reuses the !agent coder loop; Phase 2 will swap to a dedicated !ship command with a per-repo profile."),
                 ],
             },
             HelpSection {
@@ -2217,6 +2274,18 @@ impl EditorTab {
                 self.leader_w_pending = true;
                 self.set_status(
                     "workspace: n = next · p = previous · Esc = cancel".into(),
+                    StatusKind::Info,
+                );
+                true
+            }
+            KeyCode::Char('t') => {
+                // Two-stage chord: `<leader> t s` triggers an
+                // agent-driven test + format pass on the current
+                // buffer. Hands off to chat via
+                // `TabAction::RunChatCommand`.
+                self.leader_t_pending = true;
+                self.set_status(
+                    "test/ship: s = generate tests + format · Esc = cancel".into(),
                     StatusKind::Info,
                 );
                 true

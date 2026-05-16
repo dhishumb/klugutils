@@ -95,6 +95,13 @@ pub enum TabAction {
     /// chat, which spawns the index build on the runtime, surfaces
     /// progress as system entries, and dedupes per session.
     IndexProject(PathBuf),
+    /// Submit a chat command as if the user typed `!<cmd>` into the
+    /// chat input. The string is a bare command name + args (no
+    /// leading `!`; the shell strips one defensively). Routes
+    /// straight into `Chat::run_command_external`. Used by the
+    /// editor's `<leader> t s` chord (Phase 1 emits `agent …`;
+    /// Phase 2 swaps to `ship <path>`).
+    RunChatCommand(String),
 }
 
 /// Stable identity for "role" tabs the app shell needs to find by name

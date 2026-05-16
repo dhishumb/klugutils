@@ -307,6 +307,15 @@ impl App {
                     TabAction::IndexProject(root) => {
                         self.chat.start_background_index(root);
                     }
+                    TabAction::RunChatCommand(cmd) => {
+                        // Auto-expand chat so the user sees the
+                        // resulting transcript without having to
+                        // hunt for it. `focus_chat` cycles to the
+                        // pre-collapsed state too, which is what we
+                        // want when the chord fires from elsewhere.
+                        self.focus_chat();
+                        self.chat.run_command_external(&cmd);
+                    }
                 }
             }
         }
