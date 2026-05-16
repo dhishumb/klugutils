@@ -64,15 +64,32 @@ history **encrypted at rest** with a per-install key in `~/.hoarder/.key`.
 **Requires Rust 1.85+.** Install from [rustup.rs](https://rustup.rs) if you
 don't have it.
 
+### Option 1 — proper macOS app (recommended)
+
+```bash
+git clone https://github.com/dhishumb/hoarder.git
+cd hoarder
+./install.sh --app
+```
+
+Builds `Hoarder.app` with `LSUIElement=true` (no Dock-icon flash, no
+Cmd-Tab clutter — just the menubar icon) and offers to copy it into
+`/Applications/`. Launch from Spotlight, Launchpad, or
+`open /Applications/Hoarder.app`. To auto-start on login, open Settings
+inside the popup and toggle "Launch at login".
+
+### Option 2 — `cargo install` binary
+
 ```bash
 git clone https://github.com/dhishumb/hoarder.git
 cd hoarder
 ./install.sh
 ```
 
-The script runs `cargo install --path . --locked`, which places the
-`hoarder` binary in `~/.cargo/bin/` (already in your PATH if you
-installed Rust via rustup).
+Places the `hoarder` binary in `~/.cargo/bin/`. Run with `hoarder &`.
+Slightly faster path but produces a brief Dock-icon flash at launch
+because the app activates from Rust rather than declaring
+`LSUIElement` upfront.
 
 Or, in one shot without cloning:
 
@@ -80,14 +97,15 @@ Or, in one shot without cloning:
 cargo install --git https://github.com/dhishumb/hoarder --locked
 ```
 
-To uninstall:
+### Uninstall
 
 ```bash
 cd hoarder
 ./uninstall.sh
 ```
 
-This stops any running instance, removes the binary, and offers to wipe
+Stops any running instance, removes the binary, deletes
+`/Applications/Hoarder.app` if present, and offers to wipe
 `~/.hoarder/` (config, history, secret metadata, encryption key).
 
 ## First-time setup

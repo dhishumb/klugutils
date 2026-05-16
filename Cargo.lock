@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "hoarder"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "auto-launch",
  "chacha20poly1305",
@@ -2863,6 +2863,7 @@ dependencies = [
  "dioxus",
  "directories",
  "enigo",
+ "image",
  "keyring",
  "keyring-core",
  "libc",

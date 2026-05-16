@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.0.1 — 2026-05-16
+
+- **macOS `.app` bundle** via `./install.sh --app` (or
+  `scripts/bundle-app.sh` directly). Includes `LSUIElement=true` in
+  `Info.plist` — eliminates the brief Dock-icon flash at launch and
+  removes Hoarder from `⌘-Tab` switcher cleanly.
+- **Generated app + tray icons** — `build.rs` draws a "stacked
+  clipboard" mark procedurally at compile time. Tray icon is a 64×64
+  monochrome template image embedded as raw RGBA in the binary. App
+  icon is a colored rounded-square `.icns` built into the bundle.
+- **`uninstall.sh`** also removes `/Applications/Hoarder.app` and any
+  repo-local bundle.
+
 ## v1.0.0 — 2026-05-15
 
 First public release. Hoarder is a tray-resident clipboard manager for

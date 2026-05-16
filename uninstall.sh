@@ -22,6 +22,15 @@ else
     echo "    no cargo-installed binary found (or cargo unavailable)"
 fi
 
+if [ -d "/Applications/Hoarder.app" ]; then
+    echo "    removing /Applications/Hoarder.app"
+    rm -rf "/Applications/Hoarder.app"
+fi
+if [ -d "$(dirname "$0")/Hoarder.app" ]; then
+    echo "    removing repo-local Hoarder.app"
+    rm -rf "$(dirname "$0")/Hoarder.app"
+fi
+
 # --- Optional: wipe data --------------------------------------------------
 
 if [ -d "$HOME/.hoarder" ]; then

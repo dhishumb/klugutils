@@ -1,11 +1,33 @@
 #!/usr/bin/env bash
 #
-# Hoarder installer — builds and installs the binary to ~/.cargo/bin
-# via `cargo install`. Run from inside the repo directory.
+# Hoarder installer.
+#
+# Default:   builds and installs the binary to ~/.cargo/bin via `cargo install`.
+# --app:     macOS only — builds Hoarder.app (no Dock-icon flash, drag-to-
+#            Applications install). Skips `cargo install`.
 
 set -euo pipefail
 
 cd "$(dirname "$0")"
+
+MODE="bin"
+for arg in "$@"; do
+    case "$arg" in
+        --app)  MODE="app" ;;
+        --help|-h)
+            cat <<'EOF'
+Usage: ./install.sh [--app]
+
+  (no flag)  Install the `hoarder` binary into ~/.cargo/bin.
+  --app      Build Hoarder.app (macOS) for double-click launch and
+             install into /Applications.
+
+EOF
+            exit 0
+            ;;
+        *) echo "unknown flag: $arg" >&2; exit 1 ;;
+    esac
+done
 
 # --- Prereqs --------------------------------------------------------------
 
@@ -20,6 +42,28 @@ Hoarder is a Rust application — install Rust first:
 Then re-run ./install.sh.
 EOF
     exit 1
+fi
+
+# --- .app path ------------------------------------------------------------
+
+if [[ "$MODE" == "app" ]]; then
+    if [[ "$(uname)" != "Darwin" ]]; then
+        echo "error: --app is macOS only." >&2
+        exit 1
+    fi
+    ./scripts/bundle-app.sh
+    echo
+    read -r -p "Install Hoarder.app to /Applications? [Y/n] " yn
+    if [[ ! "$yn" =~ ^[Nn]$ ]]; then
+        rm -rf "/Applications/Hoarder.app"
+        cp -R Hoarder.app /Applications/
+        echo "==> Copied to /Applications/Hoarder.app"
+        echo "    Launch it from Spotlight, Launchpad, or:"
+        echo "    open /Applications/Hoarder.app"
+    else
+        echo "==> Skipped install. The bundle is at: $PWD/Hoarder.app"
+    fi
+    exit 0
 fi
 
 # --- Build + install ------------------------------------------------------

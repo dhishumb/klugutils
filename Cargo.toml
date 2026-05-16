@@ -1,7 +1,8 @@
 [package]
 name = "hoarder"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
+build = "build.rs"
 description = "Tray-resident clipboard manager for macOS in Rust + Dioxus"
 homepage = "https://github.com/dhishumb/hoarder"
 repository = "https://github.com/dhishumb/hoarder"
@@ -26,3 +27,6 @@ tokio = { version = "1.52.3", features = ["time", "rt"] }
 libc = "0.2.186"
 objc2-app-kit = "0.3.2"
 objc2-foundation = "0.3.2"
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
