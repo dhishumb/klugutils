@@ -130,7 +130,7 @@ A single binary with (eight tabs as of v1.0.0):
 ```sh
 git clone https://github.com/dhishumb/kludge
 cd kludge
-git checkout v1.0.0           # optional — pin to the latest tagged release
+git checkout v1.1.0           # optional — pin to the latest tagged release
 cargo run --release
 ```
 
@@ -144,7 +144,7 @@ Confirm the binary built correctly:
 
 ```sh
 ./target/release/kludge --version
-# → kludge 1.0.0
+# → kludge 1.1.0
 ```
 
 ### Install (one-shot)

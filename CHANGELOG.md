@@ -4,6 +4,61 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] — 2026-05-16
+
+Test + ship workflow: a `<leader> t s` chord in the Editor and a
+matching `!ship` chat command that drive an agent-pass to generate
+or update unit tests, format the code, and run pre-commit hooks
+— all using per-repo command detection so non-standard tooling
+(Justfile recipes, Makefile targets, package.json scripts,
+`.pre-commit-config.yaml`) works out of the box.
+
+### Added
+
+- **Editor chord `<leader> t s`** — hands the active buffer's
+  path to chat as `!ship <path>`. Two-stage chord that mirrors the
+  existing `<leader> w` / `<leader> D` patterns.
+- **New `TabAction::RunChatCommand(String)`** + `Chat::run_command_external` — generic plumbing
+  for any tab to submit a `!`-prefixed command. The app shell
+  auto-expands chat so the user sees the resulting transcript.
+- **`!ship`** chat command, with single-file and batch forms:
+  - `!ship <path…>` — explicit list (mixing repos errors out).
+  - `!ship --modified` — working-tree changes (`git diff --name-only`).
+  - `!ship --staged` — staged for the next commit.
+  - `!ship --since <ref>` — everything new on the branch.
+  - `!ship --last <N>` — files touched in the last N commits.
+  - Hard cap of 20 files per batch; warn + truncate beyond.
+  - One `ProjectProfile` lookup + one composed utterance →
+    one planner call regardless of batch size (cost-sensitive).
+- **`ProjectProfile`** (`kludge-agents/src/coder/profile.rs`) —
+  per-repo cache of `test` / `format` / `pre_commit` commands.
+  Priority chain:
+  1. `coder/project_profiles` KV cache (invalidated on every
+     successful `!index`).
+  2. `[coder.ship]` config overrides.
+  3. Heuristic scan — parses Justfile / Makefile recipes and
+     package.json scripts for `fmt|format|test|tests|
+     precommit|pre-commit|pre_commit`; presence of
+     `.pre-commit-config.yaml` implies pre-commit run.
+  4. (Seam) LLM-derived fallback — gated behind
+     `[coder.ship] llm_derive_profile`, off by default.
+  5. `FORMATTER_TABLE` marker fallback (Cargo.toml → cargo fmt,
+     etc.) parallel to the existing test `MARKER_TABLE`.
+- **`[coder.ship]` config block** — `test` / `format` /
+  `pre_commit` overrides, `mode` (`fast` | `balanced` | `thorough`),
+  `llm_derive_profile`, `llm_derive_timeout_ms`,
+  `prompt_template`. Documented in `docs/guides/coder.md`.
+- **18 new unit tests** — 6 for the profile parser
+  (Justfile / Makefile / package.json / heuristic-first-match-wins
+  / config-override), 12 for the `!ship` arg parser (all four git
+  flags, error paths, mutual-exclusion guards).
+
+### Changed
+
+- README, `docs/guides/coder.md`, `docs/guides/keybindings.md`
+  pick up the new chord + command surface. `git checkout v1.1.0`
+  is the new recommended pin.
+
 ## [1.0.0] — 2026-05-15
 
 First proper release. The terminal workbench is feature-complete
