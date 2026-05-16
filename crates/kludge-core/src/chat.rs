@@ -1705,6 +1705,17 @@ impl ChatPane {
                         stats.chunks_removed,
                         stats.elapsed_ms,
                     )));
+                    // Phase 3 — drop any cached ProjectProfile for
+                    // this repo so the next `!ship` re-derives.
+                    // Cheap: heuristic profiles rebuild in <1ms;
+                    // bumping the cache on every successful index
+                    // is simpler than tracking which profile-
+                    // relevant files were touched. The cache stays
+                    // a write-on-demand store, populated by `!ship`.
+                    kludge_agents::coder::profile::invalidate(
+                        self.kv.as_ref(),
+                        &root,
+                    );
                 }
                 IndexJobResult::Err(e) => {
                     // Don't pin the failure to indexed_projects so the

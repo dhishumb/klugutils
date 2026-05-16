@@ -182,6 +182,12 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `<leader> w n` / `<leader> w p` | Cycle workspaces                  |
 | `<leader> 1..9`           | Jump to top-level kludge tab N (state preserved) |
 
+### Test + ship workflow
+
+| Key            | Action                                              |
+| -------------- | --------------------------------------------------- |
+| `<leader> t s` | Hand the active buffer's path to chat as `!ship <path>`. Resolves a per-repo `ProjectProfile` (heuristic-first detection of test / format / pre-commit commands) and drives the existing coder loop. See [`coder.md`](coder.md). |
+
 ### LSP
 
 | Key                          | Action                                       |
@@ -329,6 +335,7 @@ shows the overlay.
 | `!runs` / `!run <id>`     | List persisted coder runs / dump one in full        |
 | `!resume [id]`            | Resume an in-flight coder run after a restart (defaults to newest in-flight; accepts an id prefix) |
 | `!plan-deps`              | Dump the active plan's parallelism-eligible step groups |
+| `!ship <path>`            | Test+format pass on `<path>` — heuristic-derived ProjectProfile feeds the planner the repo's actual test / format / pre-commit commands. Bound to `<leader> t s` in the Editor. |
 | `!usage` / `!cost`        | Per-agent token totals (session)                     |
 
 ### Browsing the transcript

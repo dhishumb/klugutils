@@ -47,6 +47,96 @@ agent currently streaming.
 | `!runs` / `!run <id>`            | live     | List persisted coder runs (newest first) / dump one. Records survive restart. |
 | `!resume [id]`                   | live     | Pick up an in-flight coder run after a restart (defaults to the newest record with `status = "in_flight"`). |
 | `!plan-deps`                     | live     | Dump the current plan's parallelism-eligible step groups (target-file overlap analysis). |
+| `!ship <path>`                   | live     | Specialised test+format pass. Resolves a per-repo `ProjectProfile` (heuristic-first; LLM-derived fallback is the seam for opt-in) and hands the existing coder loop a structured utterance naming the test / format / pre-commit commands. Bound to `<leader> t s` in the Editor. |
+
+## `!ship` (test + format workflow)
+
+`!ship <path>` runs a specialised test+format pass on a single
+file. The Editor tab binds it to `<leader> t s` so the routine
+"I'm done coding, generate tests + format" pass is one chord.
+
+**ProjectProfile** (`crates/kludge-agents/src/coder/profile.rs`)
+captures the repo's actual commands:
+
+```
+ProjectProfile {
+  test:       ResolvedCommand { argv, origin },   // required
+  format:     Option<ResolvedCommand>,
+  pre_commit: Option<ResolvedCommand>,
+  watched_files: BTreeMap<PathBuf, u64>,          // for cache invalidation
+}
+```
+
+**Derivation priority** (first hit wins):
+
+1. **Cache** — `coder/project_profiles` KV table, keyed by sha256
+   of the repo root. Returned when every `watched_files` mtime
+   still matches. Invalidated whenever `!index` finishes for the
+   same root, so reopening kludge + reindexing always picks up
+   fresh tooling.
+2. **`[coder.ship]` overrides** — `test` / `format` / `pre_commit`
+   in config. An explicit empty Vec disables the step entirely.
+3. **Heuristic scan** — parses `Justfile` / `justfile` /
+   `Makefile` recipes and `package.json` scripts for the keyword
+   set `fmt | format | test | tests | precommit | pre-commit |
+   pre_commit`. Presence of `.pre-commit-config.yaml` implies
+   `pre-commit run --all-files`. Deterministic, no LLM.
+4. **LLM-derived fallback** (opt-in, default off via
+   `[coder.ship] llm_derive_profile = false`). Reserved seam —
+   v1 of Phase 2 wires the config / storage path; the chat layer
+   will own LLM dispatch in a follow-up.
+5. **Marker fallback** — `FORMATTER_TABLE` parallel to
+   `MARKER_TABLE`: Cargo.toml → cargo fmt, package.json → npx
+   prettier --write ., pyproject.toml → ruff format ., go.mod →
+   gofmt -w .
+
+**Config** — minimum surface needed for the work / home split
+called out below:
+
+```toml
+[coder.ship]
+# Per-command overrides (any subset). Skip detection by setting an
+# empty Vec for a slot.
+test       = ["cargo", "nextest", "run"]
+format     = []                            # explicit skip
+pre_commit = ["just", "precommit"]
+
+# Latency / cost knobs.
+mode = "fast"                # "fast" (default) | "balanced" | "thorough"
+llm_derive_profile = false   # opt-in seam (no LLM in v1 of Phase 2)
+llm_derive_timeout_ms = 8000
+
+# Planner prompt override (advanced).
+# prompt_template = "..."
+```
+
+**Work / home agent split** is fully expressible via the existing
+`[coder.roles]` block (`spawn_commit_draft`'s
+`agent_with_role` pattern). Example configs:
+
+```toml
+# at work — cost-sensitive
+[coder.roles]
+planner  = "copilot-cheap"
+coder    = "copilot-cheap"
+reviewer = "copilot-cheap"
+
+[coder.ship]
+mode = "fast"
+llm_derive_profile = false
+```
+
+```toml
+# at home — quality-first
+[coder.roles]
+planner  = "ollama"
+coder    = "claude"
+reviewer = "ollama"
+
+[coder.ship]
+mode = "thorough"
+llm_derive_profile = true   # (LLM dispatch lands in a follow-up)
+```
 
 ## v2 polish details
 
