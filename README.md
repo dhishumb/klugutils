@@ -238,15 +238,21 @@ reviewer = "ollama"
 
 Prebuilt binary, no Rust toolchain needed. Tarballs are attached to
 each tagged release at
-<https://github.com/dhishumb/kludge/releases>. Today we ship one
-target per release:
+<https://github.com/dhishumb/kludge/releases> — built **locally by
+the maintainer** for the platforms they have access to, then
+uploaded manually. CI doesn't fan out builds (that costs runner
+time on every tag), so the asset list per release reflects what
+the maintainer ran `scripts/release.sh` against.
+
+Currently shipped:
 
 | Triple                       | Hosts                                  |
 | ---------------------------- | -------------------------------------- |
 | `aarch64-apple-darwin`       | Apple Silicon Macs (M1 / M2 / M3 / …)  |
 
-Linux / x86_64 macOS users: use the [build-from-source](#build-from-source)
-path until a multi-platform release workflow lands.
+If your platform isn't on the release page (Linux, x86_64 macOS,
+Windows, …), use the [build-from-source](#build-from-source) path
+— it's still a one-liner once you have Rust.
 
 ```sh
 # 1. Download + verify.
@@ -1323,6 +1329,7 @@ screenshot of the broken state is gold.
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)    | Module diagram, data flow                      |
 | [`docs/AGENTS.md`](docs/AGENTS.md)                | Multi-agent chat design + phased rollout       |
 | [`docs/CODER.md`](docs/CODER.md)                  | Coding-agent layer plan                        |
+| [`docs/RELEASING.md`](docs/RELEASING.md)          | Cutting a tagged release (maintainer cheat-sheet) |
 
 ## Repo guide
 
