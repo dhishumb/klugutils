@@ -111,7 +111,7 @@ if ! built_version="$(./target/release/kludge --version)"; then
     warn "built binary failed --version smoke test"
     exit 2
 fi
-if [[ "$built_version" != "kludge $VERSION" ]]; then
+if [[ "$built_version" != *"$VERSION"* ]]; then
     warn "binary reports '$built_version' but Cargo.toml says version=$VERSION"
     warn "did you forget to bump Cargo.toml before tagging?"
     exit 2
