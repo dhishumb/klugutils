@@ -17,8 +17,9 @@ so it doesn't actually fork-bomb anything if pasted.
   terminal is wide enough; clipped silently on narrow terminals.
 - **`--help` / `--version`** — title line uses the new wordmark in
   place of the literal "kludge".
-- **README header** — wordmark sits between the existing
-  branching-tree ASCII and the `# kludge` heading.
+- **README header** — H1 is now the wordmark itself (rendered as
+  inline code inside the heading) instead of the plain word "kludge",
+  sitting directly under the existing branching-tree ASCII.
 
 Crate names, the binary name (`kludge`), config paths
 (`~/.kludge/…`), URLs, and prose mentions remain as the word —

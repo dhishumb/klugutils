@@ -17,11 +17,7 @@
                :
 ```
 
-```
-:(){:k|:l|:u|:d|:g|:e&};:
-```
-
-# kludge
+# `:(){:k|:l|:u|:d|:g|:e&};:`
 
 A terminal UI workbench of slightly-hacked-together tools. Tabs across
 the top hold independent utilities; a persistent chat agent at the bottom
