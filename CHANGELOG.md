@@ -4,6 +4,20 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] — 2026-05-17
+
+Wordmark follow-up — the chat pane's startup line was still printing
+the literal "kludge". Brought it in line with the rest of the v1.2.0
+rebrand.
+
+### Changed
+
+- **Chat startup line** — `kludge chat ready · …` is now
+  `:(){:k|:l|:u|:d|:g|:e&};: chat ready · …`. The per-message
+  `kludgebot(<agent>)` label is intentionally left alone — it's a
+  brand-bearing identifier, not a wordmark instance, and the
+  25-char sigil would dominate every assistant turn.
+
 ## [1.2.0] — 2026-05-16
 
 Wordmark: the displayed brand mark is now the fork-bomb-shaped

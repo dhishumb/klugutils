@@ -399,7 +399,8 @@ impl ChatPane {
             .default_agent()
             .unwrap_or_else(|| "(none configured)".into());
         transcript.push(Entry::System(format!(
-            "kludge chat ready · default agent: {default} · type !help for commands"
+            "{} chat ready · default agent: {default} · type !help for commands",
+            crate::app::WORDMARK
         )));
         let mut chat = Self {
             goal: goal.to_string(),
@@ -467,11 +468,11 @@ impl ChatPane {
     /// without blocking startup. Same visual style as config / rules
     /// warnings (red `Error` entry).
     pub fn push_startup_warning(&mut self, msg: String) {
-        // Insert above the "kludge chat ready ·" system line if it's
+        // Insert above the "<wordmark> chat ready ·" system line if it's
         // already there, so warnings cluster at the top of the
         // transcript. Otherwise just append.
         let ready_idx = self.transcript.iter().position(|e| {
-            matches!(e, Entry::System(s) if s.starts_with("kludge chat ready"))
+            matches!(e, Entry::System(s) if s.contains(" chat ready"))
         });
         let entry = Entry::Error(msg);
         match ready_idx {

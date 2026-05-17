@@ -3312,7 +3312,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-agents"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "ignore",
  "kludge-config",
@@ -3327,7 +3327,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-buffer"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossterm",
  "edtui",
@@ -3340,7 +3340,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-config"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "dirs 5.0.1",
  "serde",
@@ -3349,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "arboard",
  "async-lsp",
@@ -3406,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-dap"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "dirs 5.0.1",
  "libc",
@@ -3418,7 +3418,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-lsp"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "async-lsp",
  "dirs 5.0.1",
@@ -3431,7 +3431,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-storage"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-api"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -3456,7 +3456,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-db"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossterm",
  "kludge-agents",
@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-editor"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "arboard",
  "crossterm",
@@ -3488,7 +3488,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-explorer"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "arboard",
  "crossterm",
@@ -3507,7 +3507,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-git"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossterm",
  "dirs 5.0.1",
@@ -3524,7 +3524,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-http"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "arboard",
  "base64",
@@ -3544,7 +3544,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-notes"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossterm",
  "dirs 5.0.1",
@@ -3563,7 +3563,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-toonsmith"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "arboard",
  "crossterm",
@@ -3580,7 +3580,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-yoink"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "arboard",
  "crossterm",
