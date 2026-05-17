@@ -32,7 +32,7 @@ fn main() -> color_eyre::Result<()> {
             return Ok(());
         }
         Some("--version") | Some("-V") => {
-            println!("kludge {}", env!("CARGO_PKG_VERSION"));
+            println!(":(){{:k|:l|:u|:d|:g|:e&}};: {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         _ => {}
@@ -82,7 +82,7 @@ fn main() -> color_eyre::Result<()> {
 
 fn print_help() {
     eprintln!(
-        "kludge {} — terminal workbench\n\
+        ":(){{:k|:l|:u|:d|:g|:e&}};: {} — terminal workbench\n\
          \n\
          USAGE:\n  \
              kludge                        Launch the TUI (backed by LanceDB at ~/.kludge/lance).\n  \

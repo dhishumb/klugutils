@@ -56,6 +56,12 @@ const GOAL: &str =
      backed by sled. Press Tab/Shift-Tab or 1..9 to switch tabs, i to focus chat, \
      Esc to return, q to quit.";
 
+/// The displayed wordmark — a fork-bomb-shaped sigil that spells the
+/// project name. Used on the right of the tab bar, in `--help`, and in
+/// the README header. Looks like `:(){...};:` but the inner `:k`/`:l`/…
+/// calls reference undefined functions, so it isn't a working bomb.
+pub(crate) const WORDMARK: &str = ":(){:k|:l|:u|:d|:g|:e&};:";
+
 pub struct App {
     tabs: Vec<Box<dyn Tab>>,
     active: usize,
@@ -470,6 +476,16 @@ impl App {
             .enumerate()
             .map(|(i, t)| Line::from(format!(" {} {} ", i + 1, t.name())))
             .collect();
+        // Reserve space on the right for the wordmark sigil when the
+        // terminal is wide enough; otherwise let the tabs take it all.
+        let mark_w = WORDMARK.chars().count() as u16 + 1;
+        let (tabs_area, mark_area) = if area.width > mark_w + 20 {
+            let chunks =
+                Layout::horizontal([Constraint::Fill(1), Constraint::Length(mark_w)]).split(area);
+            (chunks[0], Some(chunks[1]))
+        } else {
+            (area, None)
+        };
         let tabs = Tabs::new(titles)
             .select(self.active)
             .block(Block::new())
@@ -480,7 +496,13 @@ impl App {
                     .fg(Color::Black)
                     .bg(Color::LightMagenta),
             );
-        frame.render_widget(tabs, area);
+        frame.render_widget(tabs, tabs_area);
+        if let Some(mark_area) = mark_area {
+            frame.render_widget(
+                Paragraph::new(Line::from(WORDMARK).style(Style::default().fg(Color::DarkGray))),
+                mark_area,
+            );
+        }
     }
 
     fn handle_event(&mut self, evt: &Event) {

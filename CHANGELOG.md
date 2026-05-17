@@ -4,6 +4,26 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] — 2026-05-16
+
+Wordmark: the displayed brand mark is now the fork-bomb-shaped
+sigil `:(){:k|:l|:u|:d|:g|:e&};:`. It looks like a working fork
+bomb but the inner `:k`/`:l`/… calls reference undefined functions,
+so it doesn't actually fork-bomb anything if pasted.
+
+### Changed
+
+- **Tab bar** — right-aligned wordmark on the tab-bar row when the
+  terminal is wide enough; clipped silently on narrow terminals.
+- **`--help` / `--version`** — title line uses the new wordmark in
+  place of the literal "kludge".
+- **README header** — wordmark sits between the existing
+  branching-tree ASCII and the `# kludge` heading.
+
+Crate names, the binary name (`kludge`), config paths
+(`~/.kludge/…`), URLs, and prose mentions remain as the word —
+only the wordmark changes.
+
 ## [1.1.0] — 2026-05-16
 
 Test + ship workflow: a `<leader> t s` chord in the Editor and a
