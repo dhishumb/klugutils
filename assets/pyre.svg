@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  pyre icon — terminal-window chrome with a stylised flame inside.
+
+  Colours match the in-app signature theme:
+    background  #282a36   (Dracula bg)
+    border      #44475a   (Dracula selection — inactive border)
+    flame body  #ff9e64 → #ff6e3c   (orange ember accent)
+    flame core  #fff3b0
+    prompt mark #7dcfff   (Tokyo-Night cyan)
+
+  Drawn at 512x512 so the artwork scales cleanly to favicon, README
+  hero, app icon (.icns), and GitHub social-card sizes.
+-->
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 512 512"
+     width="512" height="512"
+     role="img" aria-label="pyre logo">
+  <title>pyre</title>
+
+  <!-- Outer rounded-rect: a terminal window in repose. -->
+  <rect x="32" y="32" width="448" height="448" rx="64" ry="64"
+        fill="#282a36"
+        stroke="#44475a"
+        stroke-width="6"/>
+
+  <!-- "Traffic lights" strip — quietly evoking a window header without
+       being literal about it. Same palette as the rest of the icon so
+       the eye stays on the flame. -->
+  <g transform="translate(72,72)">
+    <circle cx="0"  cy="0" r="9" fill="#ff5555"/>
+    <circle cx="28" cy="0" r="9" fill="#f1fa8c"/>
+    <circle cx="56" cy="0" r="9" fill="#50fa7b"/>
+  </g>
+
+  <!-- Flame body. A two-stop radial gradient gives the embered look
+       the in-app cursor / border accent already uses. -->
+  <defs>
+    <radialGradient id="ember" cx="50%" cy="65%" r="55%">
+      <stop offset="0%"   stop-color="#fff3b0"/>
+      <stop offset="45%"  stop-color="#ff9e64"/>
+      <stop offset="100%" stop-color="#ff6e3c"/>
+    </radialGradient>
+    <radialGradient id="emberCore" cx="50%" cy="65%" r="35%">
+      <stop offset="0%"   stop-color="#fff8dc"/>
+      <stop offset="100%" stop-color="#ff9e64" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- The flame silhouette. Hand-tuned bezier — two outer waves that
+       sweep up into a single point, with an inner notch giving the
+       characteristic "flame split" without being too literal. -->
+  <path d="
+    M 256 416
+    C 168 392, 132 320, 168 252
+    C 178 260, 188 264, 198 260
+    C 184 218, 196 174, 232 144
+    C 226 178, 240 200, 264 212
+    C 272 174, 292 144, 320 124
+    C 318 162, 334 196, 362 224
+    C 388 252, 388 312, 358 348
+    C 332 380, 296 412, 256 416 Z"
+    fill="url(#ember)"/>
+
+  <!-- Inner bright core to add the "live ember" pop. -->
+  <ellipse cx="262" cy="340" rx="56" ry="78"
+           fill="url(#emberCore)"/>
+
+  <!-- Prompt caret near the base — anchors the flame as terminal
+       output rather than a generic logo. -->
+  <g transform="translate(126,406)">
+    <path d="M 0 0 L 22 14 L 0 28 Z" fill="#7dcfff"/>
+    <rect x="32" y="6" width="68" height="16" rx="3" ry="3"
+          fill="#7dcfff" opacity="0.4"/>
+  </g>
+</svg>

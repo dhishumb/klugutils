@@ -1,0 +1,2147 @@
+// Terminal emulator: drives our `Grid` from a stream of ANSI/VT bytes via the
+// `vte` state machine.
+//
+// We use `vte` purely as a parser — it tokenizes bytes into VT semantic events
+// (`Perform::print`, `csi_dispatch`, etc.). All grid/mode/scrollback logic
+// lives here, in pyre's own code.
+
+use std::collections::VecDeque;
+
+use unicode_width::UnicodeWidthChar;
+use vte::{Params, Parser, Perform};
+
+use crate::cell::{Cell, Flags};
+use crate::color::{Color, NamedColor};
+use crate::cursor::CursorStyle;
+use crate::grid::Grid;
+use crate::mode::TermMode;
+
+/// Default scrollback capacity (rows of history kept above the active screen).
+pub const DEFAULT_SCROLLBACK_ROWS: usize = 10_000;
+
+#[derive(Debug, Clone, Copy)]
+struct CursorState {
+    row: u16,
+    col: u16,
+    fg: Color,
+    bg: Color,
+    flags: Flags,
+}
+
+impl Default for CursorState {
+    fn default() -> Self {
+        Self {
+            row: 0,
+            col: 0,
+            fg: Color::Default,
+            bg: Color::Default,
+            flags: Flags::empty(),
+        }
+    }
+}
+
+pub struct Term {
+    parser: Parser,
+    state: State,
+}
+
+struct State {
+    rows: u16,
+    cols: u16,
+    grid: Grid,
+    /// Saved primary grid when we switch to the alternate screen (DEC 1049).
+    saved_primary: Option<Grid>,
+    /// Cursor position saved alongside `saved_primary`. xterm DEC 1049 is
+    /// defined as DECSC + alt screen + clear, so on exit we need to put the
+    /// cursor back where the shell left it before nvim took over.
+    saved_primary_cursor: Option<CursorState>,
+    cursor: CursorState,
+    saved_cursor: CursorState,
+    mode: TermMode,
+
+    /// Rows that scrolled off the top, oldest at the front.
+    history: VecDeque<Vec<Cell>>,
+    max_history: usize,
+    /// How many rows above the active screen the caller is currently viewing.
+    /// 0 = bottom (live).
+    scrollback_offset: u16,
+
+    cursor_style: CursorStyle,
+    title: String,
+    /// Bell strikes since the GUI last consumed them — used to drive visual bell.
+    bell_pending: u32,
+
+    /// Monotonically bumped every time visible content changes. Renderers can
+    /// cache shaped output against this and skip reshape on blink-only frames.
+    revision: u64,
+
+    /// Bytes the terminal owes the host program (DA, DSR, color reports).
+    /// Drained by the GUI/daemon and written back to the PTY master.
+    pending_response: Vec<u8>,
+    /// 0=default, 1=fg, 2=bg, 3=cursor — used to answer OSC 10/11/12 queries.
+    palette_fg_rgb: [u8; 3],
+    palette_bg_rgb: [u8; 3],
+    palette_cursor_rgb: [u8; 3],
+    /// DECSTBM scroll region, 0-based inclusive bounds. Default is the full
+    /// screen `(0, rows-1)`. Neovim/emacs/less depend on this; without it,
+    /// floating windows and status lines scroll along with content and the
+    /// screen looks shredded.
+    scroll_top: u16,
+    scroll_bottom: u16,
+
+    /// Active character set for G0 (the default slot). emacs switches into
+    /// `DecSpecialGraphics` (`ESC ( 0`) to draw window dividers and frame
+    /// edges with ASCII letters that the terminal is supposed to translate
+    /// into box-drawing glyphs.
+    g0_charset: Charset,
+    /// APC (Application Program Command) capture buffer. vte 0.13 silently
+    /// drops bytes inside SOS/PM/APC sequences (its `Perform::put` is never
+    /// called there), so we pre-filter `\x1b _ ... \x1b \\` ourselves before
+    /// feeding the rest to vte. This is how Kitty graphics protocol payloads
+    /// land in pyre.
+    apc: ApcScanner,
+    /// Completed Kitty graphics protocol transmissions waiting for the
+    /// renderer to consume (drained each frame). All chunks have been
+    /// reassembled; the renderer base64-decodes and PNG-decodes off the
+    /// main thread.
+    pub pending_kitty_images: Vec<KittyImage>,
+    /// In-flight Kitty transmissions, keyed by image id. We accumulate
+    /// `m=1` chunks here; on `m=0` we move the assembled bytes into
+    /// `pending_kitty_images` and drop the entry.
+    kitty_pending: std::collections::HashMap<u32, PendingTransmission>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Charset {
+    Ascii,
+    DecSpecialGraphics,
+}
+
+/// State machine that watches the byte stream for APC framing
+/// (`\x1b _ ... \x1b \\` or `\x9c` terminator) and routes captured bytes
+/// to a Kitty graphics handler instead of vte (which drops them).
+#[derive(Debug, Default)]
+struct ApcScanner {
+    state: ApcState,
+    /// Bytes collected inside the current APC sequence (everything between
+    /// the opening `_` and the closing terminator, exclusive).
+    buf: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ApcState {
+    /// Pass-through — every byte is forwarded to vte.
+    #[default]
+    Idle,
+    /// Saw `\x1b`; next byte decides whether this is an APC sequence
+    /// (`_`) or some other ESC sequence that goes back to vte.
+    SawEsc,
+    /// Inside an APC payload. Collect bytes until we see the terminator.
+    InApc,
+    /// Inside an APC payload and just saw `\x1b`; if the next byte is
+    /// `\`, the APC ends. Anything else aborts (silently — malformed
+    /// APCs are common from buggy emitters).
+    InApcSawEsc,
+}
+
+/// Kitty graphics protocol image format. `Png` carries PNG-encoded bytes
+/// (still need to be png-decoded by the renderer); `Rgb` / `Rgba` are raw
+/// pixel data already laid out as width × height. We only emit a
+/// `KittyImage` once all chunks of a transmission have arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KittyFormat {
+    Png,
+    Rgb,
+    Rgba,
+}
+
+/// One *complete* Kitty graphics protocol transmission. The APC-level
+/// `m=1` chunks have all been reassembled into `payload`; the renderer
+/// side base64-decodes it (then PNG-decodes if `format == Png`) on a
+/// worker thread.
+#[derive(Debug, Clone)]
+pub struct KittyImage {
+    /// Image id from `i=` (0 if the sender didn't supply one). Used to
+    /// disambiguate concurrent transmissions and to address the image
+    /// later in `a=p` / `a=d` actions.
+    pub id: u32,
+    /// Raw payload — base64 in almost every real transmission. The
+    /// renderer side decodes it.
+    pub payload: Vec<u8>,
+    pub format: KittyFormat,
+    /// Action — `T` (transmit+display), `d` (delete), `q` (query),
+    /// `p` (place), `t` (transmit-only). Captured verbatim so the
+    /// renderer can branch.
+    pub action: u8,
+    /// `s` / `v`: width / height in pixels for raw pixel formats. Zero
+    /// when the format is PNG (the decoder gets dimensions from the
+    /// file header itself).
+    pub raw_width: u32,
+    pub raw_height: u32,
+    /// Cell coords (0-based) where the cursor sat when the LAST chunk of
+    /// this transmission arrived — i.e. where the image is meant to be
+    /// placed for default `a=T` action. The renderer side uses this to
+    /// position the quad on screen.
+    pub place_row: u16,
+    pub place_col: u16,
+    /// `c=` / `r=`: requested display size in cells. Zero means "use
+    /// the image's natural pixel size mapped 1:1 to cells". chafa and
+    /// `kitty +kitten icat` always set these so the image fits a
+    /// predictable cell rect.
+    pub cells_w: u16,
+    pub cells_h: u16,
+    /// `z=` z-order. Higher values draw on top of lower. Sender can
+    /// supply negative values too — preserved as `i32`.
+    pub z_index: i32,
+    /// `d=` delete-spec for `a=d`. Single capital letter from the
+    /// Kitty graphics-protocol delete vocabulary (`A`/`a` = all,
+    /// `I`/`i` = by id, etc.). 0 when not set.
+    pub delete_spec: u8,
+    /// `X=` / `Y=` sub-cell pixel offsets from the placement cell's
+    /// top-left. chafa never sets these but the spec allows pixel-
+    /// accurate placement so emitters can fine-tune image alignment.
+    pub offset_x: u32,
+    pub offset_y: u32,
+    /// `p=` placement id — distinguishes multiple placements of the
+    /// same image. We currently key on `(pane, image_id)` only and
+    /// keep this for round-tripping to / from the renderer.
+    pub placement_id: u32,
+    /// `I=` image-number — an alternate id space that some emitters
+    /// use when they don't want to manage `i=` ids. Stored verbatim.
+    pub image_number: u32,
+}
+
+/// In-flight transmission state for an image-id. Each `m=1` APC appends
+/// to the buffer; the `m=0` APC finalises and emits a `KittyImage`.
+#[derive(Debug, Default, Clone)]
+struct PendingTransmission {
+    payload: Vec<u8>,
+    format: KittyFormat,
+    action: u8,
+    raw_width: u32,
+    raw_height: u32,
+    cells_w: u16,
+    cells_h: u16,
+    z_index: i32,
+    delete_spec: u8,
+    offset_x: u32,
+    offset_y: u32,
+    placement_id: u32,
+    image_number: u32,
+}
+
+impl Default for KittyFormat {
+    fn default() -> Self {
+        KittyFormat::Png
+    }
+}
+
+impl ApcScanner {
+    /// Feed one byte through the APC filter, releasing zero, one, or two
+    /// bytes downstream to vte via the `forward` callback. Inside an APC
+    /// the bytes are accumulated into `self.buf` instead. The two-byte
+    /// release happens when we'd held an ESC speculatively and it turned
+    /// out NOT to be the start of an APC — we have to flush the buffered
+    /// ESC and the current byte to vte in order.
+    fn step(&mut self, b: u8, mut forward: impl FnMut(u8)) {
+        match self.state {
+            ApcState::Idle => {
+                if b == 0x1b {
+                    self.state = ApcState::SawEsc;
+                } else {
+                    forward(b);
+                }
+            }
+            ApcState::SawEsc => {
+                if b == b'_' {
+                    // APC start — drop both bytes from the vte stream.
+                    self.state = ApcState::InApc;
+                    self.buf.clear();
+                } else {
+                    // False alarm — flush the buffered ESC and the current
+                    // byte to vte so it can dispatch this as a regular ESC
+                    // / CSI / OSC sequence.
+                    forward(0x1b);
+                    if b == 0x1b {
+                        self.state = ApcState::SawEsc;
+                    } else {
+                        forward(b);
+                        self.state = ApcState::Idle;
+                    }
+                }
+            }
+            ApcState::InApc => {
+                if b == 0x1b {
+                    self.state = ApcState::InApcSawEsc;
+                } else if b == 0x9c {
+                    // Single-byte ST terminator.
+                    self.state = ApcState::Idle;
+                } else {
+                    self.buf.push(b);
+                }
+            }
+            ApcState::InApcSawEsc => {
+                if b == b'\\' {
+                    // Proper ESC \ ST terminator — APC is done.
+                    self.state = ApcState::Idle;
+                } else {
+                    // Malformed — the ESC was part of the payload after
+                    // all. Push the ESC into the buffer, treat current
+                    // byte as next.
+                    self.buf.push(0x1b);
+                    if b == 0x9c {
+                        self.state = ApcState::Idle;
+                    } else if b == 0x1b {
+                        self.state = ApcState::InApcSawEsc;
+                    } else {
+                        self.buf.push(b);
+                        self.state = ApcState::InApc;
+                    }
+                }
+            }
+        }
+    }
+
+    /// If the previous `step` just completed an APC, take ownership of the
+    /// captured bytes and split into the Kitty `(keys, payload)` parts.
+    /// Returns `None` if no APC just finished.
+    fn take_completed(&mut self) -> Option<(String, Vec<u8>)> {
+        if !matches!(self.state, ApcState::Idle) || self.buf.is_empty() {
+            return None;
+        }
+        let buf = std::mem::take(&mut self.buf);
+        // Kitty graphics protocol APCs start with `G`; bail on anything
+        // else (could be a different APC namespace).
+        if buf.first() != Some(&b'G') {
+            return None;
+        }
+        let body = &buf[1..];
+        let sep = body.iter().position(|&b| b == b';');
+        let (keys_bytes, payload) = match sep {
+            Some(idx) => (&body[..idx], body[idx + 1..].to_vec()),
+            None => (body, Vec::new()),
+        };
+        let keys = std::str::from_utf8(keys_bytes).ok()?.to_string();
+        Some((keys, payload))
+    }
+}
+
+impl Term {
+    pub fn new(rows: u16, cols: u16) -> Self {
+        Self {
+            parser: Parser::new(),
+            state: State {
+                rows: rows.max(1),
+                cols: cols.max(1),
+                grid: Grid::new(rows.max(1), cols.max(1)),
+                saved_primary: None,
+                saved_primary_cursor: None,
+                cursor: CursorState::default(),
+                saved_cursor: CursorState::default(),
+                mode: TermMode::defaults(),
+                history: VecDeque::new(),
+                max_history: DEFAULT_SCROLLBACK_ROWS,
+                scrollback_offset: 0,
+                cursor_style: CursorStyle::default(),
+                title: String::new(),
+                bell_pending: 0,
+                revision: 0,
+                pending_response: Vec::new(),
+                palette_fg_rgb: [0xdc, 0xdc, 0xdc],
+                palette_bg_rgb: [0x0c, 0x0c, 0x12],
+                palette_cursor_rgb: [0xc8, 0xc8, 0xd2],
+                scroll_top: 0,
+                scroll_bottom: rows.max(1).saturating_sub(1),
+                g0_charset: Charset::Ascii,
+                apc: ApcScanner::default(),
+                pending_kitty_images: Vec::new(),
+                kitty_pending: std::collections::HashMap::new(),
+            },
+        }
+    }
+
+    /// Drain accumulated terminal-side responses (DA / DSR / OSC color
+    /// reports). Caller writes the returned bytes back to the PTY master so
+    /// the program that issued the query receives its answer.
+    pub fn take_responses(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.state.pending_response)
+    }
+
+    /// Inform the parser of the active theme's fg/bg/cursor RGB so it can
+    /// answer OSC 10/11/12 queries with accurate values.
+    pub fn set_palette_colors(&mut self, fg: [u8; 3], bg: [u8; 3], cursor: [u8; 3]) {
+        self.state.palette_fg_rgb = fg;
+        self.state.palette_bg_rgb = bg;
+        self.state.palette_cursor_rgb = cursor;
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        // We pre-filter `\x1b _ ... \x1b \\` (APC) sequences before they
+        // hit vte — vte 0.13 drops every byte of an APC payload on the
+        // floor, which would otherwise lose Kitty graphics protocol
+        // transmissions entirely.
+        for &b in bytes {
+            // Have to split the borrow on `self.state` because
+            // `apc.step` is &mut on `state.apc` and the forward closure
+            // calls `parser.advance` with &mut on the whole `state`.
+            let State { ref mut apc, .. } = self.state;
+            let mut released: [u8; 2] = [0; 2];
+            let mut released_len: usize = 0;
+            apc.step(b, |pb| {
+                if released_len < released.len() {
+                    released[released_len] = pb;
+                    released_len += 1;
+                }
+            });
+            for &pb in &released[..released_len] {
+                self.parser.advance(&mut self.state, pb);
+            }
+            // If the APC just terminated, parse its header keys, append
+            // payload bytes to the in-flight transmission for that image
+            // id, and finalise into a `KittyImage` once `m=0` arrives.
+            if let Some((keys, payload)) = self.state.apc.take_completed() {
+                self.state.handle_kitty_apc(&keys, payload);
+            }
+        }
+        self.state.revision = self.state.revision.wrapping_add(1);
+    }
+
+    /// Cheap content-hash. Bumped whenever the renderer should reshape.
+    pub fn revision(&self) -> u64 {
+        self.state.revision
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        if rows == self.state.rows && cols == self.state.cols {
+            return;
+        }
+        self.state.rows = rows;
+        self.state.cols = cols;
+        self.state.grid.resize(rows, cols);
+        if let Some(g) = &mut self.state.saved_primary {
+            g.resize(rows, cols);
+        }
+        self.state.cursor.row = self.state.cursor.row.min(rows.saturating_sub(1));
+        self.state.cursor.col = self.state.cursor.col.min(cols.saturating_sub(1));
+        // Reset DECSTBM to the new full-screen extents — TUI apps reissue
+        // the region on a SIGWINCH-driven repaint, so clamping/resetting
+        // here is the same thing real xterms do.
+        self.state.scroll_top = 0;
+        self.state.scroll_bottom = rows.saturating_sub(1);
+        self.state.revision = self.state.revision.wrapping_add(1);
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        (self.state.rows, self.state.cols)
+    }
+
+    /// Cell at the *visible* (row, col), respecting scrollback_offset. When
+    /// the viewer has scrolled back, rows from history replace the top of the
+    /// grid.
+    pub fn cell(&self, row: u16, col: u16) -> Option<&Cell> {
+        if self.state.scrollback_offset == 0 || self.state.mode.contains(TermMode::ALT_SCREEN) {
+            return self.state.grid.cell(row, col);
+        }
+        let offset = self.state.scrollback_offset as usize;
+        let r = row as usize;
+        if r < offset {
+            // Pull from history. The bottom of history is the most recent
+            // scrolled-off row.
+            let hist_len = self.state.history.len();
+            let idx = hist_len.checked_sub(offset)? + r;
+            self.state.history.get(idx).and_then(|row_cells| row_cells.get(col as usize))
+        } else {
+            self.state.grid.cell((r - offset) as u16, col)
+        }
+    }
+
+    pub fn cursor(&self) -> (u16, u16) {
+        (self.state.cursor.row, self.state.cursor.col)
+    }
+
+    pub fn cursor_visible(&self) -> bool {
+        !self.state.mode.contains(TermMode::CURSOR_HIDDEN)
+    }
+
+    pub fn cursor_style(&self) -> CursorStyle {
+        self.state.cursor_style
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.state.mode.contains(TermMode::BRACKETED_PASTE)
+    }
+
+    pub fn mouse_enabled(&self) -> bool {
+        self.state.mode.mouse_enabled()
+    }
+
+    pub fn mouse_sgr(&self) -> bool {
+        self.state.mode.contains(TermMode::MOUSE_SGR)
+    }
+
+    pub fn title(&self) -> &str {
+        &self.state.title
+    }
+
+    /// Take + reset any pending bell strikes. The renderer can use the count
+    /// to drive a brief visual flash.
+    pub fn take_bells(&mut self) -> u32 {
+        std::mem::take(&mut self.state.bell_pending)
+    }
+
+    /// Drain any Kitty graphics protocol transmissions that finalised
+    /// in the last `feed()` call. Caller (pyre-gui) dispatches base64 +
+    /// PNG decode to a rayon thread and stores the result for the
+    /// renderer.
+    pub fn drain_kitty_images(&mut self) -> Vec<KittyImage> {
+        std::mem::take(&mut self.state.pending_kitty_images)
+    }
+
+    /// How many rows of history are available to scroll into.
+    pub fn scrollback_len(&self) -> u16 {
+        // Saturate to u16::MAX; in practice DEFAULT_SCROLLBACK_ROWS fits.
+        self.state.history.len().min(u16::MAX as usize) as u16
+    }
+
+    pub fn scrollback_offset(&self) -> u16 {
+        self.state.scrollback_offset
+    }
+
+    /// Move the scrollback viewport up (toward history) by `n` rows. Returns
+    /// the new offset.
+    pub fn scroll_history_up(&mut self, n: u16) -> u16 {
+        let max = self.scrollback_len();
+        let prev = self.state.scrollback_offset;
+        self.state.scrollback_offset = (self.state.scrollback_offset.saturating_add(n)).min(max);
+        if self.state.scrollback_offset != prev {
+            self.state.revision = self.state.revision.wrapping_add(1);
+        }
+        self.state.scrollback_offset
+    }
+
+    /// Move the scrollback viewport down (toward live), saturating at zero.
+    pub fn scroll_history_down(&mut self, n: u16) -> u16 {
+        let prev = self.state.scrollback_offset;
+        self.state.scrollback_offset = self.state.scrollback_offset.saturating_sub(n);
+        if self.state.scrollback_offset != prev {
+            self.state.revision = self.state.revision.wrapping_add(1);
+        }
+        self.state.scrollback_offset
+    }
+
+    /// Snap back to live output. Called when the user types or the layout changes.
+    pub fn snap_to_bottom(&mut self) {
+        if self.state.scrollback_offset != 0 {
+            self.state.scrollback_offset = 0;
+            self.state.revision = self.state.revision.wrapping_add(1);
+        }
+    }
+}
+
+impl State {
+    /// Handle one Kitty graphics protocol APC. `keys` is the comma-
+    /// separated `key=value` header; `chunk` is the raw payload bytes
+    /// (base64-encoded in real-world emitters). Accumulates payloads
+    /// across `m=1` chunks keyed by `i=`; on `m=0` (or a single-shot
+    /// APC with no `m` set) finalises into `pending_kitty_images`.
+    fn handle_kitty_apc(&mut self, keys: &str, chunk: Vec<u8>) {
+        let mut id: u32 = 0;
+        let mut more: u8 = 0;
+        let mut format = KittyFormat::Png;
+        let mut action: u8 = b'T';
+        let mut raw_w: u32 = 0;
+        let mut raw_h: u32 = 0;
+        let mut cells_w: u16 = 0;
+        let mut cells_h: u16 = 0;
+        let mut z_index: i32 = 0;
+        let mut delete_spec: u8 = 0;
+        let mut offset_x: u32 = 0;
+        let mut offset_y: u32 = 0;
+        let mut placement_id: u32 = 0;
+        let mut image_number: u32 = 0;
+        let mut quiet: u8 = 0;
+        for pair in keys.split(',') {
+            let mut it = pair.splitn(2, '=');
+            let k = it.next().unwrap_or("");
+            let v = it.next().unwrap_or("");
+            match k {
+                "i" => id = v.parse().unwrap_or(0),
+                "I" => image_number = v.parse().unwrap_or(0),
+                "m" => more = v.parse().unwrap_or(0),
+                "f" => {
+                    format = match v {
+                        "24" => KittyFormat::Rgb,
+                        "32" => KittyFormat::Rgba,
+                        _ => KittyFormat::Png,
+                    };
+                }
+                "a" => action = v.as_bytes().first().copied().unwrap_or(b'T'),
+                "s" => raw_w = v.parse().unwrap_or(0),
+                "v" => raw_h = v.parse().unwrap_or(0),
+                "c" => cells_w = v.parse().unwrap_or(0),
+                "r" => cells_h = v.parse().unwrap_or(0),
+                "z" => z_index = v.parse().unwrap_or(0),
+                "d" => delete_spec = v.as_bytes().first().copied().unwrap_or(0),
+                "X" => offset_x = v.parse().unwrap_or(0),
+                "Y" => offset_y = v.parse().unwrap_or(0),
+                "p" => placement_id = v.parse().unwrap_or(0),
+                "q" => quiet = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        // `a=q` is a "do you support this image?" probe — no payload, no
+        // display, just an OK response back through the PTY so the
+        // sender knows the terminal can accept the transmission.
+        if action == b'q' {
+            self.send_kitty_ok(id, image_number);
+            return;
+        }
+        // `a=d` is one-shot — it carries no payload to reassemble, so
+        // emit it immediately rather than going through the chunking
+        // path (deletes never set m=1 in practice but be defensive).
+        if action == b'd' {
+            self.pending_kitty_images.push(KittyImage {
+                id,
+                payload: Vec::new(),
+                format,
+                action,
+                raw_width: raw_w,
+                raw_height: raw_h,
+                place_row: self.cursor.row,
+                place_col: self.cursor.col,
+                cells_w,
+                cells_h,
+                z_index,
+                delete_spec,
+                offset_x,
+                offset_y,
+                placement_id,
+                image_number,
+            });
+            return;
+        }
+        // `a=p` is one-shot too — no payload; the renderer reads the
+        // already-decoded image from its transmit-store and places it
+        // at the new coordinates.
+        if action == b'p' {
+            self.pending_kitty_images.push(KittyImage {
+                id,
+                payload: Vec::new(),
+                format,
+                action,
+                raw_width: raw_w,
+                raw_height: raw_h,
+                place_row: self.cursor.row,
+                place_col: self.cursor.col,
+                cells_w,
+                cells_h,
+                z_index,
+                delete_spec,
+                offset_x,
+                offset_y,
+                placement_id,
+                image_number,
+            });
+            return;
+        }
+        let entry = self
+            .kitty_pending
+            .entry(id)
+            .or_insert_with(PendingTransmission::default);
+        entry.payload.extend_from_slice(&chunk);
+        // Header fields can repeat across chunks; the *first* chunk is
+        // authoritative (the spec recommends only setting them there).
+        // Sample anyway in case the sender deviates — last-wins gives
+        // saner behaviour than ignoring later headers entirely.
+        entry.format = format;
+        entry.action = action;
+        if raw_w != 0 {
+            entry.raw_width = raw_w;
+        }
+        if raw_h != 0 {
+            entry.raw_height = raw_h;
+        }
+        if cells_w != 0 {
+            entry.cells_w = cells_w;
+        }
+        if cells_h != 0 {
+            entry.cells_h = cells_h;
+        }
+        if z_index != 0 {
+            entry.z_index = z_index;
+        }
+        if delete_spec != 0 {
+            entry.delete_spec = delete_spec;
+        }
+        if offset_x != 0 {
+            entry.offset_x = offset_x;
+        }
+        if offset_y != 0 {
+            entry.offset_y = offset_y;
+        }
+        if placement_id != 0 {
+            entry.placement_id = placement_id;
+        }
+        if image_number != 0 {
+            entry.image_number = image_number;
+        }
+        if more == 0 {
+            if let Some(done) = self.kitty_pending.remove(&id) {
+                self.pending_kitty_images.push(KittyImage {
+                    id,
+                    payload: done.payload,
+                    format: done.format,
+                    action: done.action,
+                    raw_width: done.raw_width,
+                    raw_height: done.raw_height,
+                    place_row: self.cursor.row,
+                    place_col: self.cursor.col,
+                    cells_w: done.cells_w,
+                    cells_h: done.cells_h,
+                    z_index: done.z_index,
+                    delete_spec: done.delete_spec,
+                    offset_x: done.offset_x,
+                    offset_y: done.offset_y,
+                    placement_id: done.placement_id,
+                    image_number: done.image_number,
+                });
+                // Quiet level 0 = "respond on success", 1 = "no OK,
+                // errors only", 2 = "silence". We honour 2 by skipping
+                // here; everything else gets an OK on the PTY.
+                if quiet < 2 {
+                    self.send_kitty_ok(id, image_number);
+                }
+            }
+        }
+    }
+
+    /// Append a Kitty graphics protocol OK response to `pending_response`.
+    /// Used for `a=q` queries and successful transmissions when the
+    /// sender hasn't asked for silence (`q=2`).
+    fn send_kitty_ok(&mut self, id: u32, image_number: u32) {
+        let resp = if image_number != 0 {
+            format!("\x1b_GI={image_number};OK\x1b\\")
+        } else if id != 0 {
+            format!("\x1b_Gi={id};OK\x1b\\")
+        } else {
+            // No id at all — emit a bare OK so the sender at least
+            // gets a positive response. Real emitters always set i= or
+            // I=; this is just defensive.
+            "\x1b_G;OK\x1b\\".to_string()
+        };
+        self.pending_response.extend_from_slice(resp.as_bytes());
+    }
+
+    fn clamp_cursor(&mut self) {
+        if self.cursor.row >= self.rows {
+            self.cursor.row = self.rows.saturating_sub(1);
+        }
+        if self.cursor.col >= self.cols {
+            self.cursor.col = self.cols.saturating_sub(1);
+        }
+    }
+
+    fn newline(&mut self) {
+        // If cursor is at the bottom of the scroll region, scroll within
+        // the region instead of the whole screen. Floating windows and
+        // status bars depend on this; without it neovim/emacs blow up.
+        if self.cursor.row == self.scroll_bottom {
+            if self.scroll_top == 0 && self.scroll_bottom + 1 == self.rows {
+                // Full-screen region — keep the existing scrollback path so
+                // detach/reattach replays still have history.
+                self.scroll_with_history(1);
+            } else {
+                self.grid
+                    .scroll_up_region(self.scroll_top, self.scroll_bottom, 1);
+            }
+        } else if self.cursor.row + 1 < self.rows {
+            self.cursor.row += 1;
+        }
+    }
+
+    /// Scroll the active screen up by `n`, but first save discarded top rows
+    /// into history (capped at `max_history`). Skips history while on the alt
+    /// screen — apps like vim manage their own viewport.
+    fn scroll_with_history(&mut self, n: u16) {
+        let n = n.min(self.rows);
+        if n == 0 {
+            return;
+        }
+        if !self.mode.contains(TermMode::ALT_SCREEN) {
+            let cols = self.cols as usize;
+            for r in 0..n {
+                let row_cells: Vec<Cell> = (0..cols)
+                    .map(|c| {
+                        self.grid
+                            .cell(r, c as u16)
+                            .cloned()
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                self.history.push_back(row_cells);
+                if self.history.len() > self.max_history {
+                    self.history.pop_front();
+                }
+            }
+            // Keep the scrollback viewport stable: if the user is currently
+            // looking at history, bump their offset by `n` so the same absolute
+            // rows stay on screen as new content arrives at the bottom.
+            if self.scrollback_offset > 0 {
+                let max = self.history.len().min(u16::MAX as usize) as u16;
+                self.scrollback_offset = self.scrollback_offset.saturating_add(n).min(max);
+            }
+        }
+        self.grid.scroll_up(n);
+    }
+
+    fn carriage_return(&mut self) {
+        self.cursor.col = 0;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor.col > 0 {
+            self.cursor.col -= 1;
+        }
+    }
+
+    fn horizontal_tab(&mut self) {
+        // Tab stops every 8 cols.
+        let next = ((self.cursor.col / 8) + 1) * 8;
+        self.cursor.col = next.min(self.cols.saturating_sub(1));
+    }
+
+    fn put_char(&mut self, c: char) {
+        let width = UnicodeWidthChar::width(c).unwrap_or(0);
+        if width == 0 {
+            // Combining character: append to the previous cell if possible.
+            if self.cursor.col == 0 {
+                return;
+            }
+            if let Some(prev) = self.grid.cell_mut(self.cursor.row, self.cursor.col - 1) {
+                prev.ch.push(c);
+            }
+            return;
+        }
+
+        if self.cursor.col >= self.cols {
+            if self.mode.contains(TermMode::AUTOWRAP) {
+                self.cursor.col = 0;
+                self.newline();
+            } else {
+                self.cursor.col = self.cols.saturating_sub(1);
+            }
+        }
+
+        let (row, col) = (self.cursor.row, self.cursor.col);
+        let fg = self.cursor.fg;
+        let bg = self.cursor.bg;
+        let mut flags = self.cursor.flags;
+        if width == 2 {
+            flags.insert(Flags::WIDE);
+        }
+        if let Some(cell) = self.grid.cell_mut(row, col) {
+            cell.ch.clear();
+            cell.ch.push(c);
+            cell.fg = fg;
+            cell.bg = bg;
+            cell.flags = flags;
+        }
+        if width == 2 {
+            if let Some(next) = self.grid.cell_mut(row, col + 1) {
+                next.ch.clear();
+                next.fg = fg;
+                next.bg = bg;
+                next.flags = Flags::WIDE_CONTINUATION;
+            }
+            self.cursor.col = col.saturating_add(2);
+        } else {
+            self.cursor.col = col.saturating_add(1);
+        }
+    }
+
+    fn apply_sgr(&mut self, params: &Params) {
+        let mut iter = params.into_iter().peekable();
+        if iter.peek().is_none() {
+            // Empty SGR = reset.
+            self.cursor.fg = Color::Default;
+            self.cursor.bg = Color::Default;
+            self.cursor.flags = Flags::empty();
+            return;
+        }
+        while let Some(p) = iter.next() {
+            let group = p.as_ref();
+            let n = group.first().copied().unwrap_or(0);
+            // Colon-separated subparameters (ITU T.416): `38:2:R:G:B`, `48:5:n`,
+            // `4:0` (underline off), etc. Modern neovim, emacs, kitty, wezterm
+            // all default to this form. The legacy semicolon form is handled
+            // below by consuming additional param groups.
+            if group.len() > 1 {
+                match n {
+                    38 => {
+                        if let Some(c) = parse_extended_color_subparams(group) {
+                            self.cursor.fg = c;
+                        }
+                        continue;
+                    }
+                    48 => {
+                        if let Some(c) = parse_extended_color_subparams(group) {
+                            self.cursor.bg = c;
+                        }
+                        continue;
+                    }
+                    4 => {
+                        // `4:0` = no underline, anything else = some style of
+                        // underline. We don't distinguish styles yet, so any
+                        // non-zero subparam just enables a flat underline.
+                        let sub = group.get(1).copied().unwrap_or(1);
+                        if sub == 0 {
+                            self.cursor.flags.remove(Flags::UNDERLINE);
+                        } else {
+                            self.cursor.flags.insert(Flags::UNDERLINE);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            match n {
+                0 => {
+                    self.cursor.fg = Color::Default;
+                    self.cursor.bg = Color::Default;
+                    self.cursor.flags = Flags::empty();
+                }
+                1 => self.cursor.flags.insert(Flags::BOLD),
+                2 => self.cursor.flags.insert(Flags::FAINT),
+                3 => self.cursor.flags.insert(Flags::ITALIC),
+                4 => self.cursor.flags.insert(Flags::UNDERLINE),
+                5 | 6 => self.cursor.flags.insert(Flags::BLINK),
+                7 => self.cursor.flags.insert(Flags::INVERSE),
+                8 => self.cursor.flags.insert(Flags::HIDDEN),
+                9 => self.cursor.flags.insert(Flags::STRIKETHROUGH),
+                22 => self.cursor.flags.remove(Flags::BOLD | Flags::FAINT),
+                23 => self.cursor.flags.remove(Flags::ITALIC),
+                24 => self.cursor.flags.remove(Flags::UNDERLINE),
+                25 => self.cursor.flags.remove(Flags::BLINK),
+                27 => self.cursor.flags.remove(Flags::INVERSE),
+                28 => self.cursor.flags.remove(Flags::HIDDEN),
+                29 => self.cursor.flags.remove(Flags::STRIKETHROUGH),
+                30..=37 => self.cursor.fg = Color::Named(named_from_offset(n - 30)),
+                38 => {
+                    if let Some(c) = take_extended_color(&mut iter) {
+                        self.cursor.fg = c;
+                    }
+                }
+                39 => self.cursor.fg = Color::Default,
+                40..=47 => self.cursor.bg = Color::Named(named_from_offset(n - 40)),
+                48 => {
+                    if let Some(c) = take_extended_color(&mut iter) {
+                        self.cursor.bg = c;
+                    }
+                }
+                49 => self.cursor.bg = Color::Default,
+                90..=97 => self.cursor.fg = Color::Named(named_from_offset(n - 90 + 8)),
+                100..=107 => self.cursor.bg = Color::Named(named_from_offset(n - 100 + 8)),
+                _ => {}
+            }
+        }
+    }
+
+    fn set_mode(&mut self, params: &Params, intermediate_q: bool, enable: bool) {
+        for p in params.into_iter() {
+            let n = p.first().copied().unwrap_or(0);
+            if intermediate_q {
+                self.set_dec_mode(n, enable);
+            } else {
+                // Standard ANSI modes; very few matter for us right now.
+            }
+        }
+    }
+
+    fn set_dec_mode(&mut self, n: u16, enable: bool) {
+        match n {
+            1 => self.set_flag(TermMode::APPLICATION_CURSOR, enable),
+            7 => self.set_flag(TermMode::AUTOWRAP, enable),
+            9 => self.set_mouse_level(TermMode::MOUSE_X10, enable),
+            25 => self.set_flag(TermMode::CURSOR_HIDDEN, !enable),
+            1000 => self.set_mouse_level(TermMode::MOUSE_CLICK, enable),
+            1002 => self.set_mouse_level(TermMode::MOUSE_BUTTON, enable),
+            1003 => self.set_mouse_level(TermMode::MOUSE_MOTION, enable),
+            1004 => self.set_flag(TermMode::FOCUS_REPORT, enable),
+            1006 => self.set_flag(TermMode::MOUSE_SGR, enable),
+            1049 | 47 | 1047 => self.set_alt_screen(enable),
+            2004 => self.set_flag(TermMode::BRACKETED_PASTE, enable),
+            _ => {}
+        }
+    }
+
+    fn set_flag(&mut self, flag: TermMode, enable: bool) {
+        if enable {
+            self.mode.insert(flag);
+        } else {
+            self.mode.remove(flag);
+        }
+    }
+
+    fn set_mouse_level(&mut self, level: TermMode, enable: bool) {
+        // Mutually exclusive "what to report" bits. SGR encoding stays as-is.
+        let levels = TermMode::MOUSE_X10
+            | TermMode::MOUSE_CLICK
+            | TermMode::MOUSE_BUTTON
+            | TermMode::MOUSE_MOTION;
+        if enable {
+            self.mode.remove(levels);
+            self.mode.insert(level);
+        } else {
+            self.mode.remove(level);
+        }
+    }
+
+    fn set_alt_screen(&mut self, enable: bool) {
+        if enable == self.mode.contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        // Reset any history scroll when leaving / entering alt screen — the
+        // visual context just switched and stale offsets would point into the
+        // wrong buffer.
+        self.scrollback_offset = 0;
+        if enable {
+            // DEC 1049 = DECSC + alt screen + clear (xterm spec). Save the
+            // cursor so we can restore it on exit, otherwise nvim/emacs
+            // leaves the cursor wherever it ended up on the alt screen
+            // (usually the bottom row) and the shell prompt redraws there
+            // with a huge empty canvas above.
+            self.saved_primary_cursor = Some(self.cursor);
+            let blank = Grid::new(self.rows, self.cols);
+            let primary = std::mem::replace(&mut self.grid, blank);
+            self.saved_primary = Some(primary);
+            self.mode.insert(TermMode::ALT_SCREEN);
+        } else if let Some(primary) = self.saved_primary.take() {
+            self.grid = primary;
+            self.mode.remove(TermMode::ALT_SCREEN);
+            if let Some(c) = self.saved_primary_cursor.take() {
+                self.cursor = c;
+            }
+        }
+    }
+
+    fn cursor_up(&mut self, n: u16) {
+        let n = n.max(1);
+        self.cursor.row = self.cursor.row.saturating_sub(n);
+    }
+
+    fn cursor_down(&mut self, n: u16) {
+        let n = n.max(1);
+        self.cursor.row = (self.cursor.row + n).min(self.rows.saturating_sub(1));
+    }
+
+    fn cursor_forward(&mut self, n: u16) {
+        let n = n.max(1);
+        self.cursor.col = (self.cursor.col + n).min(self.cols.saturating_sub(1));
+    }
+
+    fn cursor_back(&mut self, n: u16) {
+        let n = n.max(1);
+        self.cursor.col = self.cursor.col.saturating_sub(n);
+    }
+
+    fn cursor_position(&mut self, row: u16, col: u16) {
+        // Both args are 1-based in CSI H.
+        self.cursor.row = row.saturating_sub(1).min(self.rows.saturating_sub(1));
+        self.cursor.col = col.saturating_sub(1).min(self.cols.saturating_sub(1));
+    }
+
+    fn erase_in_line(&mut self, n: u16) {
+        let row = self.cursor.row;
+        let col = self.cursor.col;
+        let cols = self.cols;
+        match n {
+            0 => self.grid.clear_range(row, col, cols),  // cursor → end
+            1 => self.grid.clear_range(row, 0, col + 1), // start → cursor (inclusive)
+            2 => self.grid.clear_row(row),
+            _ => {}
+        }
+    }
+
+    fn erase_in_display(&mut self, n: u16) {
+        let row = self.cursor.row;
+        let col = self.cursor.col;
+        let rows = self.rows;
+        let cols = self.cols;
+        match n {
+            0 => {
+                self.grid.clear_range(row, col, cols);
+                for r in row + 1..rows {
+                    self.grid.clear_row(r);
+                }
+            }
+            1 => {
+                for r in 0..row {
+                    self.grid.clear_row(r);
+                }
+                self.grid.clear_range(row, 0, col + 1);
+            }
+            2 | 3 => self.grid.clear(),
+            _ => {}
+        }
+    }
+
+    fn insert_chars(&mut self, n: u16) {
+        let row = self.cursor.row;
+        let col = self.cursor.col;
+        let cols = self.cols;
+        if col >= cols {
+            return;
+        }
+        let n = n.max(1).min(cols - col);
+        // Shift cells from `col..cols-n` to `col+n..cols`, blank `col..col+n`.
+        for c in (col + n..cols).rev() {
+            let src = self
+                .grid
+                .cell(row, c - n)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(dst) = self.grid.cell_mut(row, c) {
+                *dst = src;
+            }
+        }
+        self.grid.clear_range(row, col, col + n);
+    }
+
+    fn delete_chars(&mut self, n: u16) {
+        let row = self.cursor.row;
+        let col = self.cursor.col;
+        let cols = self.cols;
+        if col >= cols {
+            return;
+        }
+        let n = n.max(1).min(cols - col);
+        for c in col..cols - n {
+            let src = self
+                .grid
+                .cell(row, c + n)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(dst) = self.grid.cell_mut(row, c) {
+                *dst = src;
+            }
+        }
+        self.grid.clear_range(row, cols - n, cols);
+    }
+
+    fn save_cursor(&mut self) {
+        self.saved_cursor = self.cursor;
+    }
+
+    fn restore_cursor(&mut self) {
+        self.cursor = self.saved_cursor;
+        self.clamp_cursor();
+    }
+}
+
+fn named_from_offset(o: u16) -> NamedColor {
+    match o {
+        0 => NamedColor::Black,
+        1 => NamedColor::Red,
+        2 => NamedColor::Green,
+        3 => NamedColor::Yellow,
+        4 => NamedColor::Blue,
+        5 => NamedColor::Magenta,
+        6 => NamedColor::Cyan,
+        7 => NamedColor::White,
+        8 => NamedColor::BrightBlack,
+        9 => NamedColor::BrightRed,
+        10 => NamedColor::BrightGreen,
+        11 => NamedColor::BrightYellow,
+        12 => NamedColor::BrightBlue,
+        13 => NamedColor::BrightMagenta,
+        14 => NamedColor::BrightCyan,
+        _ => NamedColor::BrightWhite,
+    }
+}
+
+/// DEC Special Graphics character set (VT100). emacs and older neovim use
+/// this to draw box-drawing glyphs by switching G0 with `ESC ( 0`. The
+/// printable-ASCII range `\u{60}..=\u{7e}` is the only part that's
+/// translated; everything else passes through unchanged.
+fn map_dec_special_graphics(c: char) -> char {
+    match c {
+        '`' => '◆',
+        'a' => '▒',
+        'b' => '\u{2409}', // HT visualisation
+        'c' => '\u{240C}', // FF
+        'd' => '\u{240D}', // CR
+        'e' => '\u{240A}', // LF
+        'f' => '°',
+        'g' => '±',
+        'h' => '\u{2424}', // NL
+        'i' => '\u{240B}', // VT
+        'j' => '┘',
+        'k' => '┐',
+        'l' => '┌',
+        'm' => '└',
+        'n' => '┼',
+        'o' => '⎺',
+        'p' => '⎻',
+        'q' => '─',
+        'r' => '⎼',
+        's' => '⎽',
+        't' => '├',
+        'u' => '┤',
+        'v' => '┴',
+        'w' => '┬',
+        'x' => '│',
+        'y' => '≤',
+        'z' => '≥',
+        '{' => 'π',
+        '|' => '≠',
+        '}' => '£',
+        '~' => '·',
+        _ => c,
+    }
+}
+
+/// Parse extended-color subparameters for `38:...` / `48:...` (ITU T.416
+/// colon syntax). `group` is the whole param group including the leading
+/// `38` or `48`; subparams 1.. describe the color.
+///
+/// Supports the common forms:
+/// - `38:5:N`     → 256-color palette index N
+/// - `38:2:R:G:B` → truecolor RGB
+/// - `38:2::R:G:B` → truecolor RGB with the (rare) color-space ID slot empty
+fn parse_extended_color_subparams(group: &[u16]) -> Option<Color> {
+    let mode = *group.get(1)?;
+    match mode {
+        5 => {
+            let idx = *group.get(2)?;
+            Some(Color::Indexed(idx as u8))
+        }
+        2 => {
+            // Two layouts in the wild:
+            //   38:2:R:G:B           (4-arg, no color space)
+            //   38:2:CS:R:G:B        (5-arg, with color space identifier)
+            // Pick whichever fits.
+            if group.len() >= 6 {
+                let r = *group.get(3)? as u8;
+                let g = *group.get(4)? as u8;
+                let b = *group.get(5)? as u8;
+                Some(Color::Rgb(r, g, b))
+            } else if group.len() >= 5 {
+                let r = *group.get(2)? as u8;
+                let g = *group.get(3)? as u8;
+                let b = *group.get(4)? as u8;
+                Some(Color::Rgb(r, g, b))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Consume an SGR 38;5;n or 38;2;r;g;b style trailing payload.
+fn take_extended_color<I>(iter: &mut std::iter::Peekable<I>) -> Option<Color>
+where
+    I: Iterator,
+    I::Item: AsRef<[u16]>,
+{
+    let mode = iter.next()?;
+    let mode = *mode.as_ref().first()?;
+    match mode {
+        5 => {
+            let idx = *iter.next()?.as_ref().first()?;
+            Some(Color::Indexed(idx as u8))
+        }
+        2 => {
+            let r = *iter.next()?.as_ref().first()? as u8;
+            let g = *iter.next()?.as_ref().first()? as u8;
+            let b = *iter.next()?.as_ref().first()? as u8;
+            Some(Color::Rgb(r, g, b))
+        }
+        _ => None,
+    }
+}
+
+impl Perform for State {
+    fn print(&mut self, c: char) {
+        let c = if self.g0_charset == Charset::DecSpecialGraphics {
+            map_dec_special_graphics(c)
+        } else {
+            c
+        };
+        self.put_char(c);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x07 => self.bell_pending = self.bell_pending.saturating_add(1),
+            0x08 => self.backspace(),
+            0x09 => self.horizontal_tab(),
+            0x0a | 0x0b | 0x0c => self.newline(),
+            0x0d => self.carriage_return(),
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(
+        &mut self,
+        params: &Params,
+        intermediates: &[u8],
+        _ignore: bool,
+        action: char,
+    ) {
+        // DECSCUSR: CSI Ps SP q  (the space is in `intermediates`).
+        if action == 'q' && intermediates.first() == Some(&b' ') {
+            let p = params
+                .iter()
+                .next()
+                .and_then(|s| s.first().copied())
+                .unwrap_or(0);
+            self.cursor_style = CursorStyle::from_decscusr(p);
+            return;
+        }
+        // XTVERSION: CSI > q. Ask the terminal to identify itself.
+        // yazi (and recent kitten / chafa builds) sends this as a
+        // *secondary* check after env-sniffing — if the response
+        // doesn't say `ghostty`/`kitty`/etc, it concludes "no inline
+        // graphics" no matter what the env vars say. The response
+        // payload format is `DCS > | <name> <version> ST`, where DCS
+        // = ESC P and ST = ESC \. We claim to be `ghostty` for the
+        // same reason `TERM_PROGRAM` does — feature-parity with their
+        // Kitty graphics implementation, no kitten-specific extras.
+        if action == 'q' && intermediates.first() == Some(&b'>') {
+            let resp = concat!(
+                "\x1bP>|ghostty ",
+                env!("CARGO_PKG_VERSION"),
+                "\x1b\\",
+            );
+            self.pending_response.extend_from_slice(resp.as_bytes());
+            return;
+        }
+        // Helper to pull the Nth numeric arg, defaulting if missing.
+        let arg = |idx: usize, default: u16| -> u16 {
+            params
+                .iter()
+                .nth(idx)
+                .and_then(|s| s.first().copied())
+                .filter(|v| *v != 0)
+                .unwrap_or(default)
+        };
+        let intermediate_q = intermediates.first() == Some(&b'?');
+
+        match action {
+            'A' => self.cursor_up(arg(0, 1)),
+            'B' | 'e' => self.cursor_down(arg(0, 1)),
+            'C' | 'a' => self.cursor_forward(arg(0, 1)),
+            'D' => self.cursor_back(arg(0, 1)),
+            'E' => {
+                let n = arg(0, 1);
+                self.cursor_down(n);
+                self.cursor.col = 0;
+            }
+            'F' => {
+                let n = arg(0, 1);
+                self.cursor_up(n);
+                self.cursor.col = 0;
+            }
+            'G' | '`' => {
+                self.cursor.col = arg(0, 1).saturating_sub(1).min(self.cols.saturating_sub(1));
+            }
+            'H' | 'f' => self.cursor_position(arg(0, 1), arg(1, 1)),
+            'J' => self.erase_in_display(arg(0, 0)),
+            'K' => self.erase_in_line(arg(0, 0)),
+            'L' => {
+                // IL — insert lines, clamped to the scroll region.
+                if self.cursor.row >= self.scroll_top && self.cursor.row <= self.scroll_bottom {
+                    self.grid.scroll_down_region(
+                        self.cursor.row,
+                        self.scroll_bottom,
+                        arg(0, 1),
+                    );
+                }
+            }
+            'M' => {
+                // DL — delete lines, clamped to the scroll region.
+                if self.cursor.row >= self.scroll_top && self.cursor.row <= self.scroll_bottom {
+                    self.grid.scroll_up_region(
+                        self.cursor.row,
+                        self.scroll_bottom,
+                        arg(0, 1),
+                    );
+                }
+            }
+            'P' => self.delete_chars(arg(0, 1)),
+            'S' => self
+                .grid
+                .scroll_up_region(self.scroll_top, self.scroll_bottom, arg(0, 1)),
+            'T' => self
+                .grid
+                .scroll_down_region(self.scroll_top, self.scroll_bottom, arg(0, 1)),
+            'X' => {
+                let n = arg(0, 1).min(self.cols.saturating_sub(self.cursor.col));
+                let row = self.cursor.row;
+                let col = self.cursor.col;
+                self.grid.clear_range(row, col, col + n);
+            }
+            '@' => self.insert_chars(arg(0, 1)),
+            'd' => {
+                self.cursor.row = arg(0, 1).saturating_sub(1).min(self.rows.saturating_sub(1));
+            }
+            'h' => self.set_mode(params, intermediate_q, true),
+            'l' => self.set_mode(params, intermediate_q, false),
+            'm' => self.apply_sgr(params),
+            's' => self.save_cursor(),
+            'u' => self.restore_cursor(),
+            'r' => {
+                // DECSTBM: set scrolling region. Args are 1-based inclusive
+                // line numbers; `CSI r` (no args) resets to full screen.
+                let top = arg(0, 1).saturating_sub(1);
+                let bottom_arg = arg(1, self.rows);
+                let bottom = bottom_arg.min(self.rows).saturating_sub(1);
+                if top < bottom && bottom < self.rows {
+                    self.scroll_top = top;
+                    self.scroll_bottom = bottom;
+                } else {
+                    // Bogus region → reset to full screen, per xterm.
+                    self.scroll_top = 0;
+                    self.scroll_bottom = self.rows.saturating_sub(1);
+                }
+                // DECSTBM homes the cursor.
+                self.cursor.row = 0;
+                self.cursor.col = 0;
+            }
+            'c' => {
+                // Device Attributes. `CSI c` / `CSI 0 c` => DA1 primary;
+                // `CSI > c` / `CSI > 0 c` => DA2 secondary. Programs like bat,
+                // less, nvim hang waiting on these — answer like xterm.
+                if intermediates.first() == Some(&b'>') {
+                    // DA2: terminal type 0 (VT100), firmware version 276
+                    // (matches xterm), zero ROM cartridge.
+                    self.pending_response.extend_from_slice(b"\x1b[>0;276;0c");
+                } else {
+                    // DA1: claim VT220 (62) with sixel (4), selective erase (6),
+                    // ANSI color (22). Programs use this to enable colour, etc.
+                    self.pending_response.extend_from_slice(b"\x1b[?62;4;6;22c");
+                }
+            }
+            'n' => {
+                // Device Status Report.
+                let kind = arg(0, 0);
+                if intermediate_q {
+                    // CSI ? 6 n — extended cursor position. Same payload as DSR 6.
+                    if kind == 6 {
+                        let r = self.cursor.row.saturating_add(1);
+                        let c = self.cursor.col.saturating_add(1);
+                        self.pending_response
+                            .extend_from_slice(format!("\x1b[?{r};{c}R").as_bytes());
+                    }
+                } else {
+                    match kind {
+                        5 => self.pending_response.extend_from_slice(b"\x1b[0n"),
+                        6 => {
+                            let r = self.cursor.row.saturating_add(1);
+                            let c = self.cursor.col.saturating_add(1);
+                            self.pending_response
+                                .extend_from_slice(format!("\x1b[{r};{c}R").as_bytes());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.clamp_cursor();
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        // SCS — Select Character Set for G0 (`ESC ( <final>`). emacs needs
+        // this to render its window dividers/frame edges; without it those
+        // come through as ASCII letters and the splash bleeds through.
+        if intermediates.first() == Some(&b'(') {
+            self.g0_charset = match byte {
+                b'0' => Charset::DecSpecialGraphics,
+                _ => Charset::Ascii, // 'B' = US ASCII, 'A' = UK, etc.
+            };
+            return;
+        }
+        // G1 charset (`ESC ) <final>`) is selected separately. We don't
+        // currently support `SO`/`SI` for shifting between G0/G1, so just
+        // acknowledge it and move on.
+        if intermediates.first() == Some(&b')') {
+            return;
+        }
+        match byte {
+            b'7' => self.save_cursor(),
+            b'8' => self.restore_cursor(),
+            b'D' => self.newline(),
+            b'E' => {
+                self.newline();
+                self.cursor.col = 0;
+            }
+            b'M' => {
+                // RI — reverse index. Scroll the region down when at the
+                // top of the region; otherwise just move the cursor up.
+                if self.cursor.row == self.scroll_top {
+                    self.grid
+                        .scroll_down_region(self.scroll_top, self.scroll_bottom, 1);
+                } else if self.cursor.row > 0 {
+                    self.cursor.row -= 1;
+                }
+            }
+            b'c' => {
+                // RIS — full reset.
+                self.grid.clear();
+                self.cursor = CursorState::default();
+                self.saved_cursor = CursorState::default();
+                self.mode = TermMode::defaults();
+                self.saved_primary = None;
+                self.saved_primary_cursor = None;
+                self.g0_charset = Charset::Ascii;
+            }
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        // OSC 0 = icon name + window title, OSC 1 = icon name, OSC 2 = title.
+        // We collapse all three to "title" since pyre doesn't render icon
+        // names separately. OSC 52 (clipboard) is handled outside by a
+        // dedicated sniffer in pyre-gui.
+        if params.len() < 2 {
+            return;
+        }
+        let code = params[0];
+        if matches!(code, b"0" | b"1" | b"2") {
+            if let Ok(s) = std::str::from_utf8(params[1]) {
+                self.title.clear();
+                self.title.push_str(s);
+            }
+            return;
+        }
+        // OSC 10/11/12 with `?` ask the terminal to report its fg/bg/cursor
+        // color. Bat, less, neovim use these to pick a syntax theme; not
+        // answering causes them to fall back to mangled output.
+        if matches!(code, b"10" | b"11" | b"12") && params[1] == b"?" {
+            let rgb = match code {
+                b"10" => self.palette_fg_rgb,
+                b"11" => self.palette_bg_rgb,
+                _ => self.palette_cursor_rgb,
+            };
+            // Format: ESC ] <code> ; rgb:RRRR/GGGG/BBBB ESC \
+            let code_str = std::str::from_utf8(code).unwrap_or("11");
+            let response = format!(
+                "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x1b\\",
+                code_str, rgb[0], rgb[0], rgb[1], rgb[1], rgb[2], rgb[2]
+            );
+            self.pending_response.extend_from_slice(response.as_bytes());
+        }
+    }
+
+    fn hook(&mut self, _: &Params, _: &[u8], _: bool, _: char) {}
+    fn put(&mut self, _: u8) {}
+    fn unhook(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prints_simple_text() {
+        let mut t = Term::new(2, 10);
+        t.feed(b"hi");
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "h");
+        assert_eq!(t.cell(0, 1).unwrap().contents(), "i");
+        assert_eq!(t.cursor(), (0, 2));
+    }
+
+    #[test]
+    fn carriage_return_and_newline() {
+        let mut t = Term::new(3, 5);
+        t.feed(b"ab\r\nc");
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "a");
+        assert_eq!(t.cell(0, 1).unwrap().contents(), "b");
+        assert_eq!(t.cell(1, 0).unwrap().contents(), "c");
+        assert_eq!(t.cursor(), (1, 1));
+    }
+
+    #[test]
+    fn sgr_red_foreground() {
+        let mut t = Term::new(1, 5);
+        t.feed(b"\x1b[31mR");
+        let cell = t.cell(0, 0).unwrap();
+        assert_eq!(cell.contents(), "R");
+        assert_eq!(cell.fg(), Color::Named(NamedColor::Red));
+    }
+
+    #[test]
+    fn sgr_reset_after_red() {
+        let mut t = Term::new(1, 5);
+        t.feed(b"\x1b[31mA\x1b[0mB");
+        assert_eq!(t.cell(0, 0).unwrap().fg(), Color::Named(NamedColor::Red));
+        assert_eq!(t.cell(0, 1).unwrap().fg(), Color::Default);
+    }
+
+    #[test]
+    fn cursor_position_csi_h() {
+        let mut t = Term::new(5, 10);
+        t.feed(b"\x1b[3;4H");
+        assert_eq!(t.cursor(), (2, 3));
+    }
+
+    #[test]
+    fn da1_query_gets_answered() {
+        let mut t = Term::new(5, 10);
+        t.feed(b"\x1b[c");
+        let resp = t.take_responses();
+        assert!(resp.starts_with(b"\x1b[?62"), "unexpected DA1: {:?}", resp);
+        assert!(resp.ends_with(b"c"));
+    }
+
+    #[test]
+    fn da2_query_gets_answered() {
+        let mut t = Term::new(5, 10);
+        t.feed(b"\x1b[>c");
+        let resp = t.take_responses();
+        assert!(resp.starts_with(b"\x1b[>"), "unexpected DA2: {:?}", resp);
+    }
+
+    #[test]
+    fn dsr_cursor_position_reports_one_based() {
+        let mut t = Term::new(20, 80);
+        t.feed(b"\x1b[3;7H\x1b[6n");
+        let resp = t.take_responses();
+        assert_eq!(resp, b"\x1b[3;7R");
+    }
+
+    #[test]
+    fn scroll_region_holds_rows_outside_the_region() {
+        // 6-row terminal. Plant a marker at row 0 ("T") and row 5 ("B").
+        // Define a scroll region covering rows 2..=5 (1-based) and pump
+        // enough lines that the region has to scroll. T and B must stay
+        // put — without DECSTBM support they'd get clobbered, which is
+        // exactly the rendering bug LazyVim and emacs were hitting.
+        let mut t = Term::new(6, 5);
+        t.feed(b"\x1b[1;1HT");
+        t.feed(b"\x1b[6;1HB");
+        t.feed(b"\x1b[2;5r");
+        t.feed(b"\x1b[2;1H"); // move inside the region before writing
+        t.feed(b"line1\r\nline2\r\nline3\r\nline4\r\nline5\r\nline6");
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "T");
+        assert_eq!(t.cell(5, 0).unwrap().contents(), "B");
+        // The region itself must show the most recent lines that fit.
+        assert_eq!(t.cell(4, 0).unwrap().contents(), "l");
+    }
+
+    #[test]
+    fn reverse_index_scrolls_region_down_at_top() {
+        let mut t = Term::new(5, 5);
+        t.feed(b"\x1b[2;4r"); // region 0-based 1..=3
+        t.feed(b"\x1b[2;1Hhi");
+        // RI at the top of the region should scroll the region's content
+        // down, leaving the top row blank and shifting "hi" to row 2.
+        t.feed(b"\x1b[2;1H\x1bM");
+        assert_eq!(t.cell(1, 0).unwrap().contents(), "");
+        assert_eq!(t.cell(2, 0).unwrap().contents(), "h");
+    }
+
+    #[test]
+    fn sgr_truecolor_colon_syntax_sets_rgb() {
+        // ITU T.416 colon form — modern neovim/emacs/kitty/wezterm default.
+        // The previous parser only handled the semicolon form, so colored
+        // text from those apps fell back to the terminal default.
+        let mut t = Term::new(1, 4);
+        t.feed(b"\x1b[38:2:255:100:50mR");
+        let cell = t.cell(0, 0).unwrap();
+        assert_eq!(cell.fg(), Color::Rgb(255, 100, 50));
+    }
+
+    #[test]
+    fn sgr_indexed_colon_syntax_sets_color() {
+        let mut t = Term::new(1, 4);
+        t.feed(b"\x1b[38:5:208mO");
+        let cell = t.cell(0, 0).unwrap();
+        assert_eq!(cell.fg(), Color::Indexed(208));
+    }
+
+    #[test]
+    fn sgr_truecolor_colon_with_color_space_slot() {
+        // 5-arg form: `38:2:<color-space>:R:G:B`. The color-space slot is
+        // commonly empty (`38:2::R:G:B`), which vte reports as a zero param.
+        let mut t = Term::new(1, 4);
+        t.feed(b"\x1b[38:2:0:10:20:30mZ");
+        let cell = t.cell(0, 0).unwrap();
+        assert_eq!(cell.fg(), Color::Rgb(10, 20, 30));
+    }
+
+    #[test]
+    fn sgr_basic_ansi_fg_each_color_distinct() {
+        // Mirrors `echo -e "\033[31mR\033[32mG\033[33mY\033[34mB\033[35mM\033[36mC\033[0m"`.
+        // Screenshot bug: every word came back red. This test pins each cell
+        // to its own NamedColor so a regression can't silently re-collapse
+        // them all to Red.
+        let mut t = Term::new(1, 8);
+        t.feed(b"\x1b[31mR\x1b[32mG\x1b[33mY\x1b[34mB\x1b[35mM\x1b[36mC\x1b[0m");
+        assert_eq!(t.cell(0, 0).unwrap().fg(), Color::Named(NamedColor::Red));
+        assert_eq!(t.cell(0, 1).unwrap().fg(), Color::Named(NamedColor::Green));
+        assert_eq!(t.cell(0, 2).unwrap().fg(), Color::Named(NamedColor::Yellow));
+        assert_eq!(t.cell(0, 3).unwrap().fg(), Color::Named(NamedColor::Blue));
+        assert_eq!(t.cell(0, 4).unwrap().fg(), Color::Named(NamedColor::Magenta));
+        assert_eq!(t.cell(0, 5).unwrap().fg(), Color::Named(NamedColor::Cyan));
+    }
+
+    #[test]
+    fn sgr_basic_ansi_fg_full_echo_line() {
+        // Mirrors the FULL failing echo:
+        //   echo -e "\033[31mRED  \033[32mGREEN  \033[33mYELLOW  \033[34mBLUE
+        //            \033[35mMAGENTA  \033[36mCYAN  \033[0m"
+        // Screenshot shows every word in red except a stray green at the
+        // tail of YELLOW and MAGENTA. This test pins every visible cell to
+        // its expected fg so the renderer never sees stale/leaked state.
+        let mut t = Term::new(1, 50);
+        t.feed(b"\x1b[31mRED  \x1b[32mGREEN  \x1b[33mYELLOW  \x1b[34mBLUE  \x1b[35mMAGENTA  \x1b[36mCYAN  \x1b[0m");
+        let expect = [
+            // RED, 2 trailing spaces
+            (0, NamedColor::Red),
+            (1, NamedColor::Red),
+            (2, NamedColor::Red),
+            (3, NamedColor::Red),
+            (4, NamedColor::Red),
+            // GREEN, 2 trailing spaces
+            (5, NamedColor::Green),
+            (6, NamedColor::Green),
+            (7, NamedColor::Green),
+            (8, NamedColor::Green),
+            (9, NamedColor::Green),
+            (10, NamedColor::Green),
+            (11, NamedColor::Green),
+            // YELLOW, 2 trailing spaces
+            (12, NamedColor::Yellow),
+            (13, NamedColor::Yellow),
+            (14, NamedColor::Yellow),
+            (15, NamedColor::Yellow),
+            (16, NamedColor::Yellow),
+            (17, NamedColor::Yellow),
+            (18, NamedColor::Yellow),
+            (19, NamedColor::Yellow),
+            // BLUE, 2 trailing spaces
+            (20, NamedColor::Blue),
+            (21, NamedColor::Blue),
+            (22, NamedColor::Blue),
+            (23, NamedColor::Blue),
+            (24, NamedColor::Blue),
+            (25, NamedColor::Blue),
+            // MAGENTA, 2 trailing spaces
+            (26, NamedColor::Magenta),
+            (27, NamedColor::Magenta),
+            (28, NamedColor::Magenta),
+            (29, NamedColor::Magenta),
+            (30, NamedColor::Magenta),
+            (31, NamedColor::Magenta),
+            (32, NamedColor::Magenta),
+            (33, NamedColor::Magenta),
+            (34, NamedColor::Magenta),
+            // CYAN, 2 trailing spaces
+            (35, NamedColor::Cyan),
+            (36, NamedColor::Cyan),
+            (37, NamedColor::Cyan),
+            (38, NamedColor::Cyan),
+            (39, NamedColor::Cyan),
+            (40, NamedColor::Cyan),
+        ];
+        for (col, want) in expect {
+            let cell = t.cell(0, col as u16).unwrap();
+            assert_eq!(
+                cell.fg(),
+                Color::Named(want),
+                "col {col} text {:?} expected {want:?}",
+                cell.contents()
+            );
+        }
+    }
+
+    #[test]
+    fn sgr_underline_off_via_colon_zero() {
+        // `4:0` is the modern "underline off" — neovim uses this to turn
+        // off underline mid-line without sending the full `\x1b[24m`.
+        let mut t = Term::new(1, 4);
+        t.feed(b"\x1b[4mA\x1b[4:0mB");
+        assert!(t.cell(0, 0).unwrap().underline());
+        assert!(!t.cell(0, 1).unwrap().underline());
+    }
+
+    #[test]
+    fn dec_special_graphics_translates_letters() {
+        // Emacs / older neovim switch into DEC Special Graphics (`ESC ( 0`)
+        // to draw window dividers and frame edges. 'q' → '─', 'x' → '│',
+        // 'l' → '┌'. Without translation those came through as literal
+        // letters and the splash screen rendered as garbage.
+        let mut t = Term::new(2, 5);
+        t.feed(b"\x1b(0lqqqk");
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "┌");
+        assert_eq!(t.cell(0, 1).unwrap().contents(), "─");
+        assert_eq!(t.cell(0, 4).unwrap().contents(), "┐");
+        // Switching back to ASCII (`ESC ( B`) restores literal letters. The
+        // cursor wrapped after the first batch so the next char lands on
+        // the second row.
+        t.feed(b"\x1b(Bjkl");
+        assert_eq!(t.cell(1, 0).unwrap().contents(), "j");
+    }
+
+    #[test]
+    fn decstbm_reset_with_no_args() {
+        let mut t = Term::new(6, 5);
+        t.feed(b"\x1b[2;4r");
+        t.feed(b"\x1b[r"); // reset
+        t.feed(b"\x1b[6;1HX");
+        t.feed(b"\r\n");
+        // After reset, region is full screen — \r\n at the bottom row
+        // scrolls the whole grid and X moves up to row 4.
+        assert_eq!(t.cell(4, 0).unwrap().contents(), "X");
+    }
+
+    #[test]
+    fn osc_11_query_returns_bg_color() {
+        let mut t = Term::new(5, 10);
+        t.set_palette_colors([0xff, 0xaa, 0x00], [0x11, 0x22, 0x33], [0x80, 0x80, 0x80]);
+        t.feed(b"\x1b]11;?\x1b\\");
+        let resp = t.take_responses();
+        let s = String::from_utf8_lossy(&resp);
+        assert!(s.contains("11;rgb:1111/2222/3333"), "unexpected resp: {}", s);
+    }
+
+    #[test]
+    fn dec_set_bracketed_paste() {
+        let mut t = Term::new(1, 5);
+        assert!(!t.bracketed_paste());
+        t.feed(b"\x1b[?2004h");
+        assert!(t.bracketed_paste());
+        t.feed(b"\x1b[?2004l");
+        assert!(!t.bracketed_paste());
+    }
+
+    #[test]
+    fn cursor_hide_show() {
+        let mut t = Term::new(1, 5);
+        assert!(t.cursor_visible());
+        t.feed(b"\x1b[?25l");
+        assert!(!t.cursor_visible());
+        t.feed(b"\x1b[?25h");
+        assert!(t.cursor_visible());
+    }
+
+    #[test]
+    fn mouse_sgr_mode() {
+        let mut t = Term::new(1, 5);
+        t.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert!(t.mouse_enabled());
+        assert!(t.mouse_sgr());
+    }
+
+    #[test]
+    fn alt_screen_swap_preserves_primary() {
+        let mut t = Term::new(2, 5);
+        t.feed(b"hi");
+        t.feed(b"\x1b[?1049h");
+        // Alt screen is blank.
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "");
+        t.feed(b"\x1b[?1049l");
+        // Back to primary.
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "h");
+    }
+
+    #[test]
+    fn alt_screen_restores_cursor_position() {
+        // DEC 1049 is DECSC + alt + clear. On exit the cursor must land back
+        // where the shell left it before nvim took over — otherwise nvim
+        // exits with the cursor at the bottom of the screen and the next
+        // shell prompt redraws there, leaving a huge empty canvas above.
+        let mut t = Term::new(20, 80);
+        t.feed(b"hi");
+        let (row_before, col_before) = t.cursor();
+        t.feed(b"\x1b[?1049h");
+        // Move cursor to the bottom-right corner inside the alt screen.
+        t.feed(b"\x1b[20;80H");
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(t.cursor(), (row_before, col_before));
+    }
+
+    #[test]
+    fn erase_in_line_to_end() {
+        let mut t = Term::new(1, 5);
+        t.feed(b"hello");
+        t.feed(b"\x1b[3G"); // cursor to col 3 (1-based)
+        t.feed(b"\x1b[0K"); // erase to end
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "h");
+        assert_eq!(t.cell(0, 1).unwrap().contents(), "e");
+        assert_eq!(t.cell(0, 2).unwrap().contents(), "");
+        assert_eq!(t.cell(0, 3).unwrap().contents(), "");
+    }
+
+    #[test]
+    fn wide_char_marks_continuation() {
+        let mut t = Term::new(1, 5);
+        t.feed("中".as_bytes());
+        assert!(t.cell(0, 0).unwrap().is_wide());
+        assert!(t.cell(0, 1).unwrap().is_wide_continuation());
+        assert_eq!(t.cursor(), (0, 2));
+    }
+
+    #[test]
+    fn scrollback_records_lines_pushed_off_top() {
+        let mut t = Term::new(3, 5);
+        t.feed(b"a\n");
+        t.feed(b"b\n");
+        t.feed(b"c\n"); // cursor wraps to last row, next \n scrolls
+        t.feed(b"d\n");
+        t.feed(b"e\n");
+        // We expect 'a' and 'b' to be in history.
+        assert!(t.scrollback_len() >= 2);
+    }
+
+    #[test]
+    fn decscusr_sets_bar_cursor() {
+        use crate::CursorShape;
+        let mut t = Term::new(2, 5);
+        t.feed(b"\x1b[6 q"); // steady bar
+        let s = t.cursor_style();
+        assert_eq!(s.shape, CursorShape::Bar);
+        assert!(!s.blink);
+    }
+
+    #[test]
+    fn osc_2_sets_title() {
+        let mut t = Term::new(2, 5);
+        t.feed(b"\x1b]2;Hello\x07");
+        assert_eq!(t.title(), "Hello");
+    }
+
+    #[test]
+    fn bel_increments_counter() {
+        let mut t = Term::new(1, 5);
+        t.feed(b"a\x07b\x07\x07");
+        assert_eq!(t.take_bells(), 3);
+        assert_eq!(t.take_bells(), 0); // drained on take
+    }
+
+    #[test]
+    fn scrollback_view_shows_history_on_top() {
+        let mut t = Term::new(2, 3);
+        t.feed(b"AAA\nBBB\nCCC\nDDD\n");
+        // Scroll all the way back. The very first row "AAA" should now sit at
+        // visible row 0 (oldest history).
+        let max = t.scrollback_len();
+        let n = t.scroll_history_up(max);
+        assert_eq!(n, max);
+        let mut top = String::new();
+        for c in 0..3 {
+            top.push_str(t.cell(0, c).unwrap().contents());
+        }
+        assert_eq!(top, "AAA");
+    }
+
+    #[test]
+    fn save_and_restore_cursor_esc_78() {
+        let mut t = Term::new(3, 5);
+        t.feed(b"\x1b[2;3H"); // (1,2)
+        t.feed(b"\x1b7"); // save
+        t.feed(b"\x1b[1;1H"); // (0,0)
+        t.feed(b"\x1b8"); // restore
+        assert_eq!(t.cursor(), (1, 2));
+    }
+
+    #[test]
+    fn kitty_apc_captured_around_normal_text() {
+        // `vte 0.13`'s built-in dispatcher drops every byte inside an APC
+        // (SOS/PM/APC) sequence, so without pre-filtering Kitty graphics
+        // protocol transmissions would never reach pyre. This test pins
+        // the pre-filter: text before/after an APC reaches the grid, and
+        // the APC payload is parsed + finalised into `pending_kitty_images`.
+        let mut t = Term::new(2, 20);
+        t.feed(b"a\x1b_Gi=7,f=100,a=T;AAA\x1b\\b");
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "a");
+        assert_eq!(t.cell(0, 1).unwrap().contents(), "b");
+        let imgs = std::mem::take(&mut t.state.pending_kitty_images);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].id, 7);
+        assert_eq!(imgs[0].format, KittyFormat::Png);
+        assert_eq!(imgs[0].action, b'T');
+        assert_eq!(imgs[0].payload, b"AAA");
+    }
+
+    #[test]
+    fn kitty_apc_chunks_reassemble_by_id() {
+        // `m=1` means "more chunks follow", `m=0` is the last chunk.
+        // Pyre keys the in-flight buffer by `i=` and only emits once
+        // the closing chunk arrives.
+        let mut t = Term::new(1, 5);
+        t.feed(b"\x1b_Gi=3,m=1;AAAA\x1b\\");
+        t.feed(b"\x1b_Gi=3,m=1;BBBB\x1b\\");
+        t.feed(b"\x1b_Gi=3,m=0;CCCC\x1b\\");
+        let imgs = std::mem::take(&mut t.state.pending_kitty_images);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].payload, b"AAAABBBBCCCC");
+    }
+
+    #[test]
+    fn apc_false_alarm_passes_esc_through_to_vte() {
+        // `\e[` and `\e7` shouldn't be eaten by the APC filter. Verify by
+        // checking that DECSC (`\e7`) still saves the cursor when it
+        // arrives byte-by-byte.
+        let mut t = Term::new(2, 5);
+        t.feed(b"\x1b[1;2H");
+        t.feed(b"\x1b7"); // save cursor
+        t.feed(b"\x1b[1;5H");
+        t.feed(b"\x1b8"); // restore
+        assert_eq!(t.cursor(), (0, 1));
+    }
+
+    #[test]
+    fn kitty_apc_captures_r_c_z_keys() {
+        // Phase 4 added parsing for the protocol's display-size + z-order
+        // keys. Verify they make it onto the emitted `KittyImage`.
+        let mut t = Term::new(1, 5);
+        t.feed(b"\x1b_Ga=T,c=8,r=4,z=2,i=7;DATA\x1b\\");
+        let imgs = std::mem::take(&mut t.state.pending_kitty_images);
+        assert_eq!(imgs.len(), 1);
+        let img = &imgs[0];
+        assert_eq!(img.cells_w, 8);
+        assert_eq!(img.cells_h, 4);
+        assert_eq!(img.z_index, 2);
+        assert_eq!(img.id, 7);
+    }
+
+    #[test]
+    fn ratatui_image_probe_yields_kitty_capability() {
+        // ratatui-image (used by kludge for its file-preview pane)
+        // sends this exact cascade and expects to parse Kitty + Sixel
+        // + cell-size + DSR responses back. If `_Gi=31;OK\e\` isn't in
+        // the answer, kludge falls through to ProtocolType::Halfblocks
+        // and renders "image preview not supported".
+        let mut t = Term::new(24, 80);
+        t.feed(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[16t\x1b[5n");
+        let resp = t.take_responses();
+        let s = std::str::from_utf8(&resp).expect("utf8");
+        assert!(
+            s.contains("\x1b_Gi=31;OK\x1b\\"),
+            "no kitty OK in response: {s:?}"
+        );
+        assert!(s.contains("\x1b[?62;4"), "no DA1 sixel cap: {s:?}");
+        assert!(s.ends_with("\x1b[0n") || s.contains("\x1b[0n"), "no DSR 5 reply: {s:?}");
+    }
+
+    #[test]
+    fn xtversion_query_responds_as_ghostty() {
+        // yazi probes for inline-graphics support by sending `\e[>q`
+        // and parsing the response. Without an answer it falls back
+        // to "no graphics" regardless of env vars. We claim to be
+        // ghostty so its Kitty-graphics adapter activates.
+        let mut t = Term::new(1, 10);
+        t.feed(b"\x1b[>q");
+        let resp = t.take_responses();
+        let s = std::str::from_utf8(&resp).expect("utf8 xtversion response");
+        assert!(s.starts_with("\x1bP>|"), "missing DCS header: {s:?}");
+        assert!(s.contains("ghostty"), "no ghostty name in response: {s:?}");
+        assert!(s.ends_with("\x1b\\"), "missing ST terminator: {s:?}");
+    }
+
+    #[test]
+    fn kitty_apc_delete_emits_without_chunking() {
+        // `a=d` carries no payload — it should land on
+        // `pending_kitty_images` immediately, even without an `m=0` close.
+        let mut t = Term::new(1, 5);
+        t.feed(b"\x1b_Ga=d,d=I,i=42;\x1b\\");
+        let imgs = std::mem::take(&mut t.state.pending_kitty_images);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].action, b'd');
+        assert_eq!(imgs[0].delete_spec, b'I');
+        assert_eq!(imgs[0].id, 42);
+    }
+
+    #[test]
+    fn kitty_apc_captures_xy_offsets_and_placement_id() {
+        // Phase 5: sub-cell pixel offsets + placement-id parsing.
+        let mut t = Term::new(1, 5);
+        t.feed(b"\x1b_Ga=T,X=12,Y=24,p=9,i=4;DATA\x1b\\");
+        let imgs = std::mem::take(&mut t.state.pending_kitty_images);
+        assert_eq!(imgs.len(), 1);
+        let img = &imgs[0];
+        assert_eq!(img.offset_x, 12);
+        assert_eq!(img.offset_y, 24);
+        assert_eq!(img.placement_id, 9);
+        assert_eq!(img.id, 4);
+    }
+
+    #[test]
+    fn kitty_apc_query_responds_ok_on_pty() {
+        // `a=q` must produce a Kitty-protocol OK response back through
+        // pending_response (which the GUI ships back to the PTY master).
+        let mut t = Term::new(1, 5);
+        t.feed(b"\x1b_Ga=q,i=17;DATA\x1b\\");
+        // No image gets emitted from a query.
+        assert!(t.state.pending_kitty_images.is_empty());
+        let resp = t.take_responses();
+        let s = std::str::from_utf8(&resp).expect("utf8 response");
+        assert!(s.contains("OK"), "no OK in {s:?}");
+        assert!(s.contains("i=17"), "id missing in {s:?}");
+    }
+
+    #[test]
+    fn kitty_apc_place_action_carries_coords() {
+        // `a=p` is a placement-only message — no payload, but cells_w,
+        // cells_h, X/Y, z all need to land on the emitted KittyImage so
+        // the GUI can move a previously-transmitted image.
+        let mut t = Term::new(10, 20);
+        t.feed(b"\x1b[3;5H"); // move cursor to (col 4, row 2)
+        t.feed(b"\x1b_Ga=p,i=11,c=4,r=2,z=3,X=1,Y=2;\x1b\\");
+        let imgs = std::mem::take(&mut t.state.pending_kitty_images);
+        assert_eq!(imgs.len(), 1);
+        let img = &imgs[0];
+        assert_eq!(img.action, b'p');
+        assert_eq!(img.id, 11);
+        assert_eq!(img.cells_w, 4);
+        assert_eq!(img.cells_h, 2);
+        assert_eq!(img.z_index, 3);
+        assert_eq!(img.offset_x, 1);
+        assert_eq!(img.offset_y, 2);
+        assert_eq!(img.place_row, 2);
+        assert_eq!(img.place_col, 4);
+    }
+
+    #[test]
+    fn kitty_apc_transmit_then_place() {
+        // Send a=t (transmit only) followed by a=p (place by id). Both
+        // should emit KittyImages with the right actions.
+        let mut t = Term::new(1, 5);
+        t.feed(b"\x1b_Ga=t,f=32,s=2,v=2,i=5;AAAA\x1b\\");
+        let imgs = std::mem::take(&mut t.state.pending_kitty_images);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].action, b't');
+        assert_eq!(imgs[0].id, 5);
+
+        t.feed(b"\x1b_Ga=p,i=5,c=8,r=2;\x1b\\");
+        let imgs = std::mem::take(&mut t.state.pending_kitty_images);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].action, b'p');
+        assert_eq!(imgs[0].id, 5);
+        assert_eq!(imgs[0].cells_w, 8);
+        assert_eq!(imgs[0].cells_h, 2);
+    }
+
+    #[test]
+    fn apc_terminated_by_single_byte_st() {
+        // The other valid APC terminator is the single-byte 0x9c (ST).
+        let mut t = Term::new(1, 5);
+        t.feed(b"x\x1b_Ga=t;BBB\x9cy");
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "x");
+        assert_eq!(t.cell(0, 1).unwrap().contents(), "y");
+        let imgs = std::mem::take(&mut t.state.pending_kitty_images);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].action, b't');
+        assert_eq!(imgs[0].payload, b"BBB");
+    }
+}

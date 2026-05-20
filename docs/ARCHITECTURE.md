@@ -1,0 +1,236 @@
+# pyre architecture
+
+How the code is organised, what each crate owns, and the reasoning
+behind the non-obvious choices. Read this when you want to change
+something below `pyre-gui::app.rs` — most user-facing changes don't
+need it.
+
+## Process model
+
+Two long-running processes plus on-demand workers:
+
+```
+                       ┌──────────────┐
+                       │  pyre (GUI)  │   one per OS window
+                       │  winit/wgpu  │
+                       └──────┬───────┘
+                              │ postcard frames over Unix socket
+                              │ (~/.pyre/pyred.sock)
+                       ┌──────▼───────┐
+                       │   pyred      │   one per user account
+                       │  (daemon)    │
+                       └──────┬───────┘
+                              │ PTY master ↔ slave per pane
+                              │
+                       ┌──────▼───────┐  ┌──────────────┐
+                       │ user shell   │  │ pyre-ai      │   pane commands
+                       │   (zsh/…)    │  │ (when ⌘i)    │
+                       └──────────────┘  └──────────────┘
+```
+
+- **GUI** owns the wgpu surface, glyph atlas, input dispatch, and
+  the ANSI parser. It's stateless across runs: the next launch
+  re-attaches to the daemon's view of the world.
+- **Daemon** owns the PTYs. It persists session layouts + replay
+  ring buffers to redb so the GUI can re-attach after a crash and
+  immediately resync the visible state.
+- **pyre-ai** is just another process the daemon spawns into a pane.
+  No special integration — the GUI uses the existing `SplitPane`
+  protocol with a `cmd` override.
+
+## Crate map
+
+```
+crates/
+├── pyre-core/         # PaneId, Color, NamedColor, Cell, Flags
+├── pyre-protocol/     # postcard wire types (ClientMsg, ServerMsg, …)
+├── pyre-mux/          # Session/window/pane tree + layout math
+├── pyre-config/       # ~/.pyre/config.toml schema + defaults
+├── pyre-term/         # vte-based ANSI parser + grid + scrollback
+│                      # + Kitty graphics decoder
+├── pyre-palette/      # `:`-prefix command parser
+├── pyre-finder/       # file walker / ripgrep / nucleo fuzzy
+├── pyre-daemon/       # pyred main + connection handlers + storage
+├── pyre-gui/          # pyre main + renderer + app event loop
+└── pyre-ai/           # pyre-ai REPL + provider clients
+```
+
+Dependency rules:
+
+- Nothing in `pyre-protocol`, `pyre-core`, `pyre-mux`, or
+  `pyre-config` knows about rendering or PTYs. They are leaf libs
+  consumed by everyone.
+- `pyre-term` is the parser; it has zero networking / PTY code.
+- `pyre-daemon` does **not** depend on `pyre-term`. Parsing lives
+  in the GUI, which lets us iterate on ANSI handling without
+  bouncing the daemon process every time.
+- `pyre-ai` depends on no other pyre crate — it can be tested
+  standalone with no GUI / daemon running.
+
+## Rendering pipeline (`pyre-gui::render`)
+
+Per frame, in order:
+
+1. **Pre-pass: image bucket + coverage.** Walk `decoded_images`,
+   group by pane, sort each pane's group by `z_index`. Compute
+   per-pane `HashSet<(col, row)>` of cells under any image so the
+   bg-rect + glyph passes can skip them.
+2. **Pane pass**: `update_pane` for each pane. Per-row content
+   hash → if unchanged, reuse the cached buffer. Otherwise, mark
+   row for parallel reshape. Within the loop, push:
+   - cell bg rects (suppressed for covered cells),
+   - cursor decorations (block fill / bar / underline / hollow),
+   - copy-mode cursor outline,
+   - underline rects only when there's a visible glyph and the
+     cell isn't covered.
+3. **Parallel reshape**: rayon `par_iter_mut` over rows flagged in
+   the previous step. Each rayon worker uses a thread-local
+   `FontSystem` since cosmic-text isn't Sync. p95 ~60 ms maximised.
+4. **Solid quads**: `quads.update` — uploads `Vec<Rect>` to a
+   single vertex buffer; one draw call.
+5. **Image pipeline**: `image_pipeline.prepare` writes vertex data
+   for the per-frame `Vec<ImageDraw>`; per-image `BindGroup` is
+   bound at draw time. Drawn between bg quads and text glyphs.
+6. **Text**: `glyphon::TextRenderer` renders the per-row buffers
+   into the atlas; one draw call.
+7. **Overlays**: title strip, palette, finder card, hint bar,
+   help overlay — each contributes more rects + text areas.
+
+### Why per-row buffers?
+
+A whole-pane single `Buffer` triggered `set_rich_text` over ~5000
+cells on every keystroke (600 ms+ release). Switching to one
+buffer per row + an FNV content hash gates reshape to just the
+rows that actually changed. Combined with rayon parallelism, this
+took p95 frame time from 269 ms → ~60 ms on the worst-case
+maximised grid.
+
+### Why thread-local FontSystem?
+
+`cosmic_text::FontSystem` isn't `Sync` and `set_rich_text` /
+`shape_until_scroll` both take it as `&mut`. Serialising behind
+a Mutex would erase the parallelism. Each rayon worker gets its
+own; `prewarm_font_systems()` runs at startup so the first heavy
+frame doesn't pay the initial font-scan cost.
+
+## ANSI parser (`pyre-term::Term`)
+
+`vte` 0.13 tokenises the byte stream into events; pyre handles them:
+
+- `Perform::print` writes a cell.
+- `Perform::execute` handles control characters (BEL, BS, CR, LF,
+  HT, …).
+- `Perform::csi_dispatch` implements cursor moves, SGR, DA1/DA2,
+  DSR, XTVERSION, DECSCUSR, DECSET/DECRST, scroll regions, …
+- `Perform::osc_dispatch` handles OSC 0/1/2 (title), OSC 10/11/12
+  (color queries), OSC 52 (clipboard — sniffed downstream in the
+  GUI, not in the parser).
+- `Perform::esc_dispatch` covers ESC ( <final> (SCS for charset
+  switches; emacs needs `ESC ( 0` → DEC Special Graphics).
+
+### APC pre-filter
+
+vte 0.13 maps every byte of an APC payload (`\e_…\e\\`) to
+`Action::Ignore`. The Kitty graphics protocol rides inside APCs,
+so we'd lose every image transmission to the parser.
+
+Solution: an `ApcScanner` state machine inside `Term::feed`
+pre-filters the byte stream. False ESC + `_` sequences flush the
+buffered bytes back to vte in order. Real APCs accumulate into
+the scanner's own buffer; on terminator we split into `(keys,
+payload)` and run the Kitty graphics handler.
+
+### Kitty graphics phases
+
+Implemented in five layered passes:
+
+1. **APC pre-filter** + key parsing (`i`, `m`, `f`, `a`, `s`, `v`).
+2. **Decode pipeline** — base64 + image-crate decode on a rayon
+   worker; emits `UserEvent::ImageDecoded` into the GUI's event loop.
+3. **Textured-quad render** — one `wgpu::Texture` per image,
+   per-image `BindGroup`, drawn between bg quads and glyphs.
+4. **Placement protocol** — `r=` / `c=` cell sizing, `z=` order,
+   `a=d` delete, cell coverage hashing (so glyphs don't overdraw).
+5. **Query / transmit-store / LRU** — `a=q` OK responses, `a=t`
+   transmit-only with `hidden=true`, `a=p` place-by-id flipping
+   `hidden=false` + updating coords, 256 MiB byte-budgeted LRU
+   over `decoded_images`.
+
+Code lives in `pyre-term/src/term.rs` (parsing) and
+`pyre-gui/src/{app.rs,render.rs,image_pipeline.rs}` (rendering).
+See [`feedback_kitty_apc_filter.md`](../../.claude/projects/-Users-vgupta-source-rust-term/memory/feedback_kitty_apc_filter.md)
+in the auto-memory for phase-by-phase implementation notes.
+
+## Multiplexer (`pyre-mux` + `pyre-daemon::mux`)
+
+`PaneTree` is a binary tree of leaves and splits. Leaves are
+`PaneId`s; splits carry a `SplitDir` (vertical line → side-by-side
+panes, horizontal line → stacked) and a ratio.
+
+`Tree::layout(rect)` walks the tree into a `Vec<(PaneId, Rect)>`.
+`Tree::resize(pane, dir, delta)` finds the nearest ancestor split
+matching `dir` and bumps its ratio.
+
+The daemon's `Session` holds:
+
+- `panes: HashMap<PaneId, Arc<Pane>>` — actual PTY-owning struct.
+- `tree: PaneTree` — the layout.
+- `pane_names: HashMap<PaneId, String>` — user-visible labels.
+- `events_tx: broadcast::Sender<SessionEvent>` — what the GUI
+  subscribes to.
+
+A pane's PTY reader thread loops on `read` and broadcasts
+`Output(id, bytes)`. The GUI's tokio task receives, forwards as
+`ServerMsg::PaneOutput`, and the GUI's main thread feeds it into
+the appropriate `Term` parser.
+
+Persistence: `Storage` (redb) saves layouts (`postcard::to_allocvec`
+of `LayoutSnapshot`) and replay ring buffers (~`2 MiB` per pane,
+trimmed on the fly).
+
+## AI sidecar (`pyre-ai`)
+
+The whole binary is ~600 LOC across `lib.rs`, `repl.rs`,
+`config.rs`, `history.rs`, `main.rs`.
+
+- **Provider enum** — three variants (`Ollama` / `Anthropic` /
+  `Openai`), runtime-dispatched. No `Box<dyn ...>` or
+  `async-trait`; the hot streaming loop inlines per back-end.
+- **Streaming primitives** — `bytes_stream` from reqwest plus a
+  shared `drive_sse` that handles SSE-event framing across partial
+  HTTP chunks. NDJSON (Ollama) is a separate parser; ends with
+  `done: true` instead of `[DONE]`.
+- **System prompt** — `DEFAULT_SYSTEM_PROMPT` ships pyre context
+  (chord summary, slash commands, image protocol etc.) so the
+  model can answer "how do I X in pyre?" without re-RTFM-ing.
+- **History** — JSONL appended per-session under
+  `~/.pyre/ai_history/<session>.jsonl`. Sanitised filenames; load
+  is forgiving (malformed lines are warn-logged, skipped).
+
+## Performance notes
+
+Key timings on an M-series MacBook, release build, maximised pyre
+window:
+
+| Scenario                            | p50    | p95    |
+| ----------------------------------- | ------ | ------ |
+| Idle redraw                         | < 1 ms | < 2 ms |
+| Single char typed (cached row)      | ~4 ms  | ~6 ms  |
+| Doom emacs splash (heavy reshape)   | ~28 ms | ~60 ms |
+| `nvim :%y +` over 5 K-line file     | ~32 ms | ~70 ms |
+| Kitty graphics PNG (256×256)        | ~5 ms  | ~9 ms  |
+
+The instrumentation tag is `PYRE_LATENCY=1 pyre` — that opts in a
+per-frame `tracing::info!(render_us=…, "frame")` line.
+
+## Conventions
+
+- Internal lib calls return `anyhow::Result<…>`; boundary types
+  (protocol) carry their own error enums.
+- Naming: `super_key()` for ⌘ (winit's term), `alt_key()` for ⌥;
+  "Cmd" + "Option" in user-facing docs.
+- Coordinates: row-major, top-to-bottom, 0-indexed inside the
+  parser; CSI uses 1-indexed (we convert at the boundary).
+- Colors: 8-bit RGB `[u8; 3]` in config, converted to
+  `glyphon::Color` (`u8` channels) and `wgpu::Color` (linear `f64`)
+  at boundaries.

@@ -1,2 +1,397 @@
-# pyre
-another useless terminal
+<p align="center">
+  <img src="assets/pyre-256.png" alt="pyre" width="200" />
+</p>
+
+<h1 align="center">pyre</h1>
+
+<p align="center">
+  A GPU-rendered terminal with a built-in tmux-style multiplexer,
+  vim-flavored copy mode, an AI sidecar, and full Kitty graphics support.
+</p>
+
+<p align="center">
+  <a href="https://github.com/dhishumb/pyre/releases"><img alt="release" src="https://img.shields.io/github/v/release/dhishumb/pyre?display_name=tag&style=flat-square"/></a>
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square"/></a>
+  <img alt="platform" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-lightgrey?style=flat-square"/>
+</p>
+
+> Built with [Claude](https://claude.ai). Most of the implementation work — and
+> a fair amount of these docs — came out of pair-programming sessions.
+
+> **First time here?** Read [Quick start](#quick-start) →
+> [First five minutes](#first-five-minutes) → keep
+> [Troubleshooting](#troubleshooting) open. If something breaks, see
+> [Filing a bug](#filing-a-bug).
+
+## Contents
+
+- [What you get](#what-you-get)
+- [Quick start](#quick-start)
+  - [Install from a release](#install-from-a-release)
+  - [Build from source](#build-from-source)
+- [First five minutes](#first-five-minutes)
+- [Architecture](#architecture)
+- [Keybinds](#keybinds)
+- [AI sidecar](#ai-sidecar)
+- [Image previews](#image-previews)
+- [Sessions](#sessions)
+- [Copy mode + selection](#copy-mode--selection)
+- [Configuration](#configuration)
+- [Troubleshooting](#troubleshooting)
+- [Filing a bug](#filing-a-bug)
+- [Going deeper](#going-deeper)
+
+## What you get
+
+A single workspace producing three binaries:
+
+- **`pyre`** — the GUI client. winit + wgpu + glyphon; cosmic-text glyph
+  shaping via a rayon pool; full Kitty graphics protocol (transmit,
+  place-by-id, deletes, z-ordering, cell coverage, LRU eviction).
+- **`pyred`** — the daemon. Owns PTYs, persists session layouts in redb,
+  keeps session state across GUI restarts.
+- **`pyre-ai`** — the AI sidecar binary. Streams chat from Ollama
+  (default), Anthropic, or any OpenAI-compatible endpoint. Spawned as
+  a pane command by the GUI via `⌘i`.
+
+Features at a glance:
+
+- **Multiplexer** built in — sessions, splits, panes, attach/detach,
+  named sessions persisted across restarts.
+- **GPU rendering** — wgpu textured-quad pipeline + glyphon for text,
+  parallel row-reshape on a rayon pool. p95 frame time ~60 ms on a
+  full 76×302 maximised grid.
+- **Vim-style copy mode** — `⌘⇧K` enters; `hjkl`/arrows move; `v`
+  linear / `Ctrl+v` block visual; `y` yank; selection-aware actions
+  for sdiff (`d`) and trash (`t`).
+- **Fzf/ripgrep overlays** — `⌘p` file picker, `⌘f` ripgrep,
+  `⌘⇧p` command palette.
+- **AI sidecar** — `⌘i` opens a streaming chat pane. Selection in
+  copy mode rides into the prompt as context. Per-pyre-session chat
+  history persisted at `~/.pyre/ai_history/<session>.jsonl`. `/models`,
+  `/reset`, `/help`, `/q` slash commands.
+- **Inline images** — Kitty graphics protocol implementation
+  passes [ratatui-image] cap-detection so chafa-free yazi, kludge,
+  and direct `kitty +kitten icat`-style emitters all just work.
+- **Theme** — Dracula bg, Tokyo-Night ANSI, orange ember accent.
+  Reverse-video block cursor. Configurable opacity.
+
+[ratatui-image]: https://github.com/benjajaja/ratatui-image
+
+## Quick start
+
+### Install from a release
+
+```sh
+# Pick your triple from the release page; example for Apple Silicon:
+VERSION=0.1.0
+TRIPLE=aarch64-apple-darwin
+curl -L -O https://github.com/dhishumb/pyre/releases/download/v${VERSION}/pyre-${VERSION}-${TRIPLE}.tar.gz
+tar xzf pyre-${VERSION}-${TRIPLE}.tar.gz
+cd pyre-${VERSION}-${TRIPLE}
+PYRE_BIN=. ./scripts/install.sh          # first-time install
+# or
+PYRE_BIN=. ./scripts/install.sh --upgrade # binary-only update
+```
+
+`install.sh` puts the three binaries (`pyre`, `pyred`, `pyre-ai`) in
+`~/.local/bin/` by default. Override with `PREFIX=/usr/local` or
+`PYRE_CONFIG_DIR=<dir>`.
+
+```sh
+pyre --version   # → pyre 0.1.0
+```
+
+### Build from source
+
+```sh
+git clone https://github.com/dhishumb/pyre.git
+cd pyre
+git checkout v0.1.0
+./scripts/install.sh
+```
+
+Or skip the install script and run dev builds in place:
+
+```sh
+cargo run --release -p pyre-gui
+```
+
+## First five minutes
+
+1. **Launch pyre.** It re-attaches to the last session you used (or
+   creates `default`).
+2. Press **`⌘?`** to open the help overlay — the full keymap is in
+   there, searchable.
+3. Press **`⌘d`** to split right, **`⌘⇧d`** to split down. Move
+   focus with **`⌘h/j/k/l`**.
+4. Press **`⌘i`** to toggle an AI sidecar — needs Ollama running
+   locally (`brew install ollama && ollama serve` once;
+   `ollama pull llama3.2` for a starter model). See
+   [AI sidecar](#ai-sidecar) for Anthropic / OpenAI providers.
+5. Press **`⌘o`** to open the session picker. Type a new name +
+   `Enter` to spawn a session under it.
+
+## Architecture
+
+Workspace layout under `crates/`:
+
+| Crate           | Owns                                                                |
+| --------------- | ------------------------------------------------------------------- |
+| `pyre-gui`      | winit window, wgpu renderer, glyphon text, input dispatch, palette  |
+| `pyre-daemon`   | PTY ownership, session/window/pane lifecycle, redb persistence      |
+| `pyre-protocol` | postcard wire types between GUI and daemon                          |
+| `pyre-term`     | ANSI parser (vte 0.13) + grid + scrollback + Kitty graphics decoder |
+| `pyre-mux`      | session/pane tree + layout math                                     |
+| `pyre-config`   | `~/.pyre/config.toml` schema + defaults                             |
+| `pyre-finder`   | file walker / ripgrep wrapper / nucleo fuzzy matcher                |
+| `pyre-palette`  | `:`-prefix command parser                                           |
+| `pyre-ai`       | Ollama / Anthropic / OpenAI streaming + REPL                        |
+| `pyre-core`     | shared types (PaneId, color, etc.)                                  |
+
+Full architectural detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Keybinds
+
+The complete list is `⌘?` inside pyre — what follows is the most
+useful subset. macOS uses ⌘; Linux/Windows muscle memory works via
+`Ctrl+Shift` as a fallback.
+
+### Splits & panes
+
+| Chord          | Action                                                |
+| -------------- | ----------------------------------------------------- |
+| `⌘d`           | New split right (side-by-side)                        |
+| `⌘⇧d`          | New split down (stacked)                              |
+| `⌘w`           | Close focused pane                                    |
+| `⌘h ⌘j ⌘k ⌘l`  | Move focus left / down / up / right                   |
+| `⌘⇧← → ↑ ↓`    | Resize the active split                               |
+| `⌘r`           | Rename focused pane                                   |
+
+### Sessions
+
+| Chord    | Action                                                  |
+| -------- | ------------------------------------------------------- |
+| `⌘o`     | Session picker (Tab on a row expands its panes)         |
+| `⌘r`     | Rename highlighted session/pane in the picker           |
+| `⌘⇧X`    | Wipe **all** sessions on the daemon (with confirmation) |
+
+### Finders & palette
+
+| Chord  | Action                                                                  |
+| ------ | ----------------------------------------------------------------------- |
+| `⌘p`   | File picker (`fd` if installed, else built-in walker; nucleo ranks)     |
+| `⌘f`   | Ripgrep — `pat` for raw rg, ` filter` to fuzzy-refine: `rg pat \| fzf`  |
+| `⌘⇧p`  | Command palette — `sp · vsp · close · focus h\|j\|k\|l · new <name>`   |
+
+### Selection & clipboard
+
+| Chord     | Action                                          |
+| --------- | ----------------------------------------------- |
+| `⌘c ⌘v`   | Copy / paste                                    |
+| Drag      | Mouse select                                    |
+| `⌘⇧K`     | Enter vim copy mode (see [Copy mode](#copy-mode--selection)) |
+| `Shift`+scroll | Scrollback                                |
+
+### AI sidecar
+
+| Chord  | Action                                                                              |
+| ------ | ----------------------------------------------------------------------------------- |
+| `⌘i`   | Toggle AI sidecar (right split); closes on second press                             |
+| `⌘⇧i`  | Toggle AI sidecar (split below)                                                     |
+
+With a copy-mode selection active, the selected text rides into the
+new sidecar as context — your first prompt asks *about* it.
+
+### Misc
+
+| Chord  | Action                                                          |
+| ------ | --------------------------------------------------------------- |
+| `⌘b`   | Toggle window decorations                                       |
+| `⌘.`   | Toggle the bottom hint bar                                      |
+| `⌘?`   | Open the full help overlay                                      |
+| `Esc`  | Close any overlay                                               |
+| `⌘q`   | Quit (sessions live on; reattach next launch)                   |
+
+## AI sidecar
+
+`⌘i` runs `pyre-ai` in a fresh pane. Providers:
+
+```toml
+# ~/.pyre/config.toml
+[ai]
+default = "ollama"
+
+[ai.providers.ollama]
+kind  = "ollama"
+url   = "http://localhost:11434"
+# model = "llama3.2"   # optional; auto-picks from `ollama list` when omitted
+
+[ai.providers.claude]
+kind        = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+model       = "claude-sonnet-4-6"
+
+[ai.providers.gpt]
+kind        = "openai"
+api_key_env = "OPENAI_API_KEY"
+model       = "gpt-4o"
+```
+
+Slash commands inside the pane:
+
+- `/models [name]` — list installed Ollama models (or print the
+  current one for paid providers). With a name, switch immediately.
+- `/reset` — clear chat history (in-memory **and** the on-disk log).
+- `/q` · `/quit` · `/exit` — close the pane.
+- `/help` — list these.
+
+Chat history is per-pyre-session at
+`~/.pyre/ai_history/<session>.jsonl`. Opening / closing the sidecar
+resumes the same conversation; the banner reads
+`resumed — N prior turns loaded`.
+
+Standalone use outside pyre:
+
+```sh
+pyre-ai --provider claude --once "explain this stack trace" < trace.txt
+pyre-ai --list-models
+```
+
+## Image previews
+
+Pyre implements the Kitty graphics protocol end-to-end: APC pre-filter
+(works around vte 0.13 dropping APC payload bytes), full transmit /
+`a=p` place / `a=d` delete / `a=q` query, sub-cell `X` / `Y` offsets,
+`z` ordering, per-cell coverage so glyphs don't overdraw images, and
+LRU eviction on a 256 MiB RGBA budget.
+
+It advertises as `TERM_PROGRAM=ghostty` + `KITTY_WINDOW_ID=pyre` and
+responds to XTVERSION (`\e[>q`) with `ghostty <version>` so detection
+in yazi, ratatui-image-based tools, kitten-style probes, etc. all
+pick the Kitty adapter.
+
+```sh
+# Direct test:
+chafa some.png
+# Inside yazi: just navigate to an image — preview lights up.
+```
+
+If a tool still falls back to ASCII, run the included probe to see
+which bytes pyre is (or isn't) sending:
+
+```sh
+python3 /tmp/pyre_kitty_probe.py
+```
+
+(See [Troubleshooting](#troubleshooting) below.)
+
+## Sessions
+
+Sessions persist in `~/.pyre/state.redb`. A session keeps its pane
+tree + scrollback so re-attaching gives you yesterday's layout. The
+shells themselves live for as long as `pyred` does — a daemon kill
+loses the live process state but redb still remembers the layout.
+
+`⌘o` opens the picker; type a new name + Enter to spawn one. CLI:
+
+```sh
+pyre attach <name>
+pyre ls
+pyre rename <old> <new>
+pyre delete <name>
+```
+
+To wipe **everything** on the daemon at once: **`⌘⇧X`**, confirm with
+`y` (kills every shell, drops every redb entry, leaves you in a
+fresh session under the name you were on).
+
+## Copy mode + selection
+
+`⌘⇧K` enters vim-style copy mode. The cursor lives on the grid; the
+status hint bar shows the available chords.
+
+| Key             | Action                                            |
+| --------------- | ------------------------------------------------- |
+| `hjkl` / arrows | Move                                              |
+| `0` / `$`       | Line start / end                                  |
+| `g` / `G`       | Top / bottom                                      |
+| `v`             | Linear visual                                     |
+| `Ctrl+v`        | Block visual (trims trailing blanks on yank)      |
+| `y`             | Yank to clipboard                                 |
+| `d`             | Stage file path at cursor for delta diff          |
+| `c`             | Cancel diff staging                               |
+| `t`             | `gtrash put` file at cursor                       |
+| `Esc`           | Exit copy mode                                    |
+
+With a selection live, `⌘i` feeds the selection to the AI sidecar
+as context for your next question.
+
+## Configuration
+
+`~/.pyre/config.toml`. Every section is optional — missing fields
+fall back to baked-in defaults that match the in-app look.
+
+```toml
+[font]
+size        = 14.0
+line_height = 18.0
+
+[theme]
+preset      = "dracula"        # or "one_dark"
+bg_opacity  = 0.92
+
+[window]
+decorations = true
+maximized   = false
+
+[cursor]
+blink_ms = 500
+
+[ai]
+default = "ollama"
+# [ai.providers.<name>] — see AI sidecar section.
+```
+
+Per-launch override via env:
+
+```sh
+PYRE_AI_BIN=/path/to/pyre-ai pyre   # for dev builds
+PYRE_NO_RC=1 pyre                   # spawn shells with --noprofile/--norc
+PYRE_LOGIN_SHELL=1 pyre             # force login shells (rare)
+```
+
+## Troubleshooting
+
+| Symptom                                              | Most likely cause / fix                                                                                            |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Empty window for several seconds on launch          | macOS maximize animation. Pyre starts with `with_visible(false)` and shows after 3 stable frames; expected.        |
+| Old keybind / env not picking up                    | The long-lived `pyred` daemon needs to bounce. `kill <pid>` + relaunch — session state persists in redb.           |
+| AI sidecar says "no models installed"               | `ollama pull llama3.2` (or any model), then `/models` in the AI pane.                                              |
+| Image preview says "no inline graphics"             | Open a *new* pane (env applies to fresh spawns only). If still failing, see /tmp/pyre_kitty_probe.py for which response is missing. |
+| `⌘i` opens but immediately closes                   | `pyre-ai` binary not on `PATH` and not next to `pyre`. Set `PYRE_AI_BIN=/path/to/pyre-ai` or move it next to the GUI binary. |
+| Garbled output after attaching to an old session    | Stale replay buffer in redb. `⌘⇧X` → `y` wipes it.                                                                 |
+
+## Filing a bug
+
+Open an issue at <https://github.com/dhishumb/pyre/issues> with:
+
+1. The output of `pyre --version` and `uname -srm`.
+2. What you were trying to do.
+3. What you observed.
+4. The relevant chunk of `RUST_LOG=info pyre 2> pyre.log` (run that
+   way, repro, then attach the log).
+
+For image-preview bugs, also include the output of
+`python3 /tmp/pyre_kitty_probe.py` (the probe is generated by recent
+builds; if missing, grab it from the repo).
+
+## Going deeper
+
+- [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — day-to-day reference,
+  task recipes ("how do I X?").
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — crate map, design
+  rationale, performance notes.
+- [docs/RELEASING.md](docs/RELEASING.md) — how the version + tarball
+  + GitHub release pipeline works.
+- [CHANGELOG.md](CHANGELOG.md) — what shipped when.

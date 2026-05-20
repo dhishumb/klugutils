@@ -1,0 +1,78 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+authors = ["vikram <vikramgupta2@gmail.com>"]
+
+[workspace.dependencies]
+# Internal
+pyre-core = { path = "crates/pyre-core" }
+pyre-protocol = { path = "crates/pyre-protocol" }
+pyre-daemon = { path = "crates/pyre-daemon" }
+pyre-mux = { path = "crates/pyre-mux" }
+pyre-palette = { path = "crates/pyre-palette" }
+pyre-finder = { path = "crates/pyre-finder" }
+pyre-config = { path = "crates/pyre-config" }
+pyre-term = { path = "crates/pyre-term" }
+pyre-ai = { path = "crates/pyre-ai" }
+
+# Errors
+anyhow = "1"
+thiserror = "2"
+
+# PTY + terminal
+portable-pty = "0.9"
+vt100 = "0.16"
+
+# Async (used Phase 2+)
+tokio = { version = "1", features = ["full"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+
+# GUI stack
+winit = "0.30"
+wgpu = "22"
+glyphon = "0.6"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+arboard = "3"
+redb = "2"
+nucleo-matcher = "0.3"
+ignore = "0.4"
+grep = "0.3"
+vte = "0.13"
+base64 = "0.22"
+toml = "0.8"
+bitflags = "2"
+unicode-width = "0.2"
+rayon = "1"
+# `default-features = false` strips the heavy AVIF / WebP / TIFF codecs we
+# don't need; PNG + JPEG cover everything Kitty graphics protocol clients
+# in the wild emit.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+# HTTP + streaming for AI provider clients (Ollama, Anthropic, OpenAI).
+# rustls-tls keeps us off OpenSSL on macOS; json + stream features cover
+# both NDJSON (Ollama) and SSE (Anthropic / OpenAI) responses.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+futures-util = "0.3"
+serde_json = "1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true
+
+[profile.dev]
+opt-level = 1

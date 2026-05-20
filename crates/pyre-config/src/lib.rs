@@ -1,0 +1,453 @@
+// Pyre user configuration.
+//
+// `~/.pyre/config.toml` (or `$XDG_CONFIG_HOME/pyre/config.toml`) optionally
+// overrides font dimensions and theme colors. Missing fields fall back to
+// hardcoded defaults that match the historical look.
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub font: Font,
+    pub theme: Theme,
+    pub cursor: Cursor,
+    pub window: Window,
+}
+
+#[derive(Debug, Clone)]
+pub struct Window {
+    /// Show the OS-level window decorations (title bar, traffic lights).
+    pub decorations: bool,
+    /// Open the window maximized (fills the available screen rect).
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Font {
+    pub size: f32,
+    pub line_height: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Theme {
+    pub bg: [u8; 3],
+    pub fg: [u8; 3],
+    pub cursor: [u8; 3],
+    pub selection: [u8; 3],
+    pub border_active: [u8; 3],
+    pub border_inactive: [u8; 3],
+    /// Background opacity: 0.0 (fully transparent) .. 1.0 (opaque). Anything
+    /// below 1.0 puts the window into transparent compositing mode.
+    pub bg_opacity: f32,
+    /// 16-entry ANSI palette (0..7 normal, 8..15 bright). Used to resolve
+    /// `Color::Named` and the low end of `Color::Indexed`.
+    pub ansi: [[u8; 3]; 16],
+}
+
+#[derive(Debug, Clone)]
+pub struct Cursor {
+    pub blink_ms: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            font: Font {
+                size: 14.0,
+                line_height: 18.0,
+            },
+            theme: Theme {
+                // Pyre signature: keep in sync with PYRE_PRESET below.
+                bg: [0x21, 0x22, 0x2c],
+                fg: [0xf8, 0xf8, 0xf2],
+                cursor: [0xff, 0x9e, 0x64],
+                selection: [0xff, 0x9e, 0x64],
+                border_active: [0xff, 0x9e, 0x64],
+                border_inactive: [0x29, 0x2e, 0x42],
+                bg_opacity: 0.92,
+                ansi: PYRE_ANSI,
+            },
+            cursor: Cursor { blink_ms: 500 },
+            window: Window {
+                decorations: true,
+                maximized: false,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawConfig {
+    #[serde(default)]
+    font: RawFont,
+    #[serde(default)]
+    theme: RawTheme,
+    #[serde(default)]
+    cursor: RawCursor,
+    #[serde(default)]
+    window: RawWindow,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawWindow {
+    decorations: Option<bool>,
+    maximized: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawFont {
+    size: Option<f32>,
+    line_height: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawTheme {
+    bg: Option<String>,
+    fg: Option<String>,
+    cursor: Option<String>,
+    selection: Option<String>,
+    border_active: Option<String>,
+    border_inactive: Option<String>,
+    bg_opacity: Option<f32>,
+    /// Preset name: "dracula" (default), "one_dark". Wins over individual
+    /// ansi0..ansi15 entries only as the starting point — explicit overrides
+    /// still apply on top.
+    preset: Option<String>,
+    ansi0: Option<String>,
+    ansi1: Option<String>,
+    ansi2: Option<String>,
+    ansi3: Option<String>,
+    ansi4: Option<String>,
+    ansi5: Option<String>,
+    ansi6: Option<String>,
+    ansi7: Option<String>,
+    ansi8: Option<String>,
+    ansi9: Option<String>,
+    ansi10: Option<String>,
+    ansi11: Option<String>,
+    ansi12: Option<String>,
+    ansi13: Option<String>,
+    ansi14: Option<String>,
+    ansi15: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawCursor {
+    blink_ms: Option<u64>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("parse: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid color {0:?}: expected #rrggbb")]
+    BadColor(String),
+}
+
+/// Standard config-file location. PYRE_CONFIG overrides; otherwise prefers
+/// `$XDG_CONFIG_HOME/pyre/config.toml`, then `$HOME/.pyre/config.toml`.
+pub fn default_path() -> PathBuf {
+    if let Ok(p) = std::env::var("PYRE_CONFIG") {
+        return PathBuf::from(p);
+    }
+    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
+        return PathBuf::from(dir).join("pyre").join("config.toml");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".pyre").join("config.toml");
+    }
+    PathBuf::from("/tmp").join(format!(
+        "pyre-{}-config.toml",
+        std::env::var("USER").unwrap_or_else(|_| "anon".into())
+    ))
+}
+
+/// Load config from `path`. Missing file = `Ok(Config::default())`. Parse
+/// errors log and fall back to defaults so a typo doesn't lock you out.
+pub fn load(path: &std::path::Path) -> Config {
+    match try_load(path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            tracing::warn!(error = %e, ?path, "config load failed; using defaults");
+            Config::default()
+        }
+    }
+}
+
+fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
+    if !path.exists() {
+        return Ok(Config::default());
+    }
+    let text = std::fs::read_to_string(path)?;
+    let raw: RawConfig = toml::from_str(&text)?;
+    let mut cfg = Config::default();
+    if let Some(s) = raw.font.size {
+        cfg.font.size = s;
+    }
+    if let Some(s) = raw.font.line_height {
+        cfg.font.line_height = s;
+    }
+    // Preset first: it's the starting point. Apply BEFORE per-color overrides
+    // so explicit `bg = "..."` in user config still wins. A preset swaps the
+    // whole theme (bg/fg/cursor/selection/borders + ANSI 16), which is what
+    // someone setting `preset = "dracula"` actually wants — otherwise the
+    // Dracula palette lands on Pyre's near-black bg and any Dracula-themed
+    // TUI (LazyVim, etc.) sees a clashing terminal canvas.
+    if let Some(name) = raw.theme.preset.as_deref() {
+        match name.to_ascii_lowercase().as_str() {
+            "pyre" => apply_preset(&mut cfg.theme, &PYRE_PRESET),
+            "dracula" => apply_preset(&mut cfg.theme, &DRACULA_PRESET),
+            "one_dark" | "onedark" | "one-dark" => apply_preset(&mut cfg.theme, &ONE_DARK_PRESET),
+            other => tracing::warn!(preset = other, "unknown theme.preset; keeping defaults"),
+        }
+    }
+    if let Some(s) = raw.theme.bg {
+        cfg.theme.bg = parse_hex(&s)?;
+    }
+    if let Some(s) = raw.theme.fg {
+        cfg.theme.fg = parse_hex(&s)?;
+    }
+    if let Some(s) = raw.theme.cursor {
+        cfg.theme.cursor = parse_hex(&s)?;
+    }
+    if let Some(s) = raw.theme.selection {
+        cfg.theme.selection = parse_hex(&s)?;
+    }
+    if let Some(s) = raw.theme.border_active {
+        cfg.theme.border_active = parse_hex(&s)?;
+    }
+    if let Some(s) = raw.theme.border_inactive {
+        cfg.theme.border_inactive = parse_hex(&s)?;
+    }
+    if let Some(o) = raw.theme.bg_opacity {
+        cfg.theme.bg_opacity = o.clamp(0.0, 1.0);
+    }
+    let slots: [(&Option<String>, usize); 16] = [
+        (&raw.theme.ansi0, 0),
+        (&raw.theme.ansi1, 1),
+        (&raw.theme.ansi2, 2),
+        (&raw.theme.ansi3, 3),
+        (&raw.theme.ansi4, 4),
+        (&raw.theme.ansi5, 5),
+        (&raw.theme.ansi6, 6),
+        (&raw.theme.ansi7, 7),
+        (&raw.theme.ansi8, 8),
+        (&raw.theme.ansi9, 9),
+        (&raw.theme.ansi10, 10),
+        (&raw.theme.ansi11, 11),
+        (&raw.theme.ansi12, 12),
+        (&raw.theme.ansi13, 13),
+        (&raw.theme.ansi14, 14),
+        (&raw.theme.ansi15, 15),
+    ];
+    for (slot, idx) in slots {
+        if let Some(s) = slot {
+            cfg.theme.ansi[idx] = parse_hex(s)?;
+        }
+    }
+    if let Some(ms) = raw.cursor.blink_ms {
+        cfg.cursor.blink_ms = ms;
+    }
+    if let Some(d) = raw.window.decorations {
+        cfg.window.decorations = d;
+    }
+    if let Some(m) = raw.window.maximized {
+        cfg.window.maximized = m;
+    }
+    Ok(cfg)
+}
+
+/// Pyre signature ANSI palette: Tokyo-Night / Zellij family — modern,
+/// balanced, easy on the eyes against the dark blue-gray canvas. Reds and
+/// yellows lean slightly warmer than vanilla Tokyo Night so they tie back
+/// to pyre's ember-orange cursor/border accent.
+pub const PYRE_ANSI: [[u8; 3]; 16] = [
+    [0x15, 0x16, 0x1e], // 0  black — deeper than bg, for contrast
+    [0xf7, 0x76, 0x8e], // 1  red — coral
+    [0x9e, 0xce, 0x6a], // 2  green — sage
+    [0xe0, 0xaf, 0x68], // 3  yellow — amber
+    [0x7a, 0xa2, 0xf7], // 4  blue — soft cobalt
+    [0xbb, 0x9a, 0xf7], // 5  magenta — lavender
+    [0x7d, 0xcf, 0xff], // 6  cyan — sky
+    [0xa9, 0xb1, 0xd6], // 7  white — soft blue-cream
+    [0x41, 0x48, 0x68], // 8  bright black — muted blue-gray
+    [0xff, 0x9e, 0x64], // 9  bright red — warm orange (pyre accent tie-in)
+    [0xb9, 0xe7, 0x88], // 10 bright green
+    [0xff, 0xd9, 0x8c], // 11 bright yellow
+    [0x9e, 0xc5, 0xfa], // 12 bright blue
+    [0xd7, 0xb8, 0xff], // 13 bright magenta
+    [0xa5, 0xe8, 0xff], // 14 bright cyan
+    [0xf5, 0xef, 0xdf], // 15 bright white
+];
+
+pub const DRACULA_ANSI: [[u8; 3]; 16] = [
+    [0x21, 0x22, 0x2c], // 0  black
+    [0xff, 0x55, 0x55], // 1  red
+    [0x50, 0xfa, 0x7b], // 2  green
+    [0xf1, 0xfa, 0x8c], // 3  yellow
+    [0xbd, 0x93, 0xf9], // 4  blue
+    [0xff, 0x79, 0xc6], // 5  magenta
+    [0x8b, 0xe9, 0xfd], // 6  cyan
+    [0xf8, 0xf8, 0xf2], // 7  white
+    [0x62, 0x72, 0xa4], // 8  bright black
+    [0xff, 0x6e, 0x6e], // 9  bright red
+    [0x69, 0xff, 0x94], // 10 bright green
+    [0xff, 0xff, 0xa5], // 11 bright yellow
+    [0xd6, 0xac, 0xff], // 12 bright blue
+    [0xff, 0x92, 0xdf], // 13 bright magenta
+    [0xa4, 0xff, 0xff], // 14 bright cyan
+    [0xff, 0xff, 0xff], // 15 bright white
+];
+
+/// A full theme bundle. `preset = "name"` in user config applies all of this
+/// at once. Per-color overrides (`bg = "..."`) still override the preset's
+/// pick.
+struct ThemePreset {
+    bg: [u8; 3],
+    fg: [u8; 3],
+    cursor: [u8; 3],
+    selection: [u8; 3],
+    border_active: [u8; 3],
+    border_inactive: [u8; 3],
+    ansi: [[u8; 3]; 16],
+}
+
+fn apply_preset(theme: &mut Theme, p: &ThemePreset) {
+    theme.bg = p.bg;
+    theme.fg = p.fg;
+    theme.cursor = p.cursor;
+    theme.selection = p.selection;
+    theme.border_active = p.border_active;
+    theme.border_inactive = p.border_inactive;
+    theme.ansi = p.ansi;
+}
+
+const PYRE_PRESET: ThemePreset = ThemePreset {
+    // Canvas tuned to match the popup card look the user signed off on —
+    // a touch darker than Dracula bg so the orange ember accents (cursor
+    // + focus border + selection highlight) pop harder. Popup card uses a
+    // slightly lighter shade for visual elevation (see `ThemeColors` in
+    // pyre-gui/src/palette.rs).
+    bg: [0x21, 0x22, 0x2c],            // sunken dark slate
+    fg: [0xf8, 0xf8, 0xf2],            // cream-white
+    cursor: [0xff, 0x9e, 0x64],        // warm orange — pyre signature
+    selection: [0xff, 0x9e, 0x64],     // orange ember (matches popup selected row)
+    border_active: [0xff, 0x9e, 0x64], // warm orange border on focus
+    border_inactive: [0x29, 0x2e, 0x42],
+    ansi: PYRE_ANSI,
+};
+
+const DRACULA_PRESET: ThemePreset = ThemePreset {
+    bg: [0x28, 0x2a, 0x36],            // Dracula background
+    fg: [0xf8, 0xf8, 0xf2],            // Dracula foreground
+    cursor: [0xf8, 0xf8, 0xf2],        // Dracula cursor (mirrors fg)
+    selection: [0x44, 0x47, 0x5a],     // Dracula selection
+    border_active: [0xbd, 0x93, 0xf9], // Dracula purple
+    border_inactive: [0x44, 0x47, 0x5a],
+    ansi: DRACULA_ANSI,
+};
+
+const ONE_DARK_PRESET: ThemePreset = ThemePreset {
+    bg: [0x28, 0x2c, 0x34],
+    fg: [0xab, 0xb2, 0xbf],
+    cursor: [0x52, 0x8b, 0xff],
+    selection: [0x3e, 0x44, 0x51],
+    border_active: [0x61, 0xaf, 0xef],
+    border_inactive: [0x3e, 0x44, 0x51],
+    ansi: ONE_DARK_ANSI,
+};
+
+pub const ONE_DARK_ANSI: [[u8; 3]; 16] = [
+    [0, 0, 0],
+    [224, 108, 117],
+    [152, 195, 121],
+    [229, 192, 123],
+    [97, 175, 239],
+    [198, 120, 221],
+    [86, 182, 194],
+    [171, 178, 191],
+    [92, 99, 112],
+    [240, 130, 140],
+    [180, 220, 145],
+    [240, 210, 145],
+    [120, 195, 240],
+    [220, 145, 240],
+    [110, 210, 220],
+    [220, 230, 240],
+];
+
+fn parse_hex(s: &str) -> Result<[u8; 3], ConfigError> {
+    let rest = s.strip_prefix('#').unwrap_or(s);
+    if rest.len() != 6 {
+        return Err(ConfigError::BadColor(s.to_string()));
+    }
+    let r = u8::from_str_radix(&rest[0..2], 16).map_err(|_| ConfigError::BadColor(s.into()))?;
+    let g = u8::from_str_radix(&rest[2..4], 16).map_err(|_| ConfigError::BadColor(s.into()))?;
+    let b = u8::from_str_radix(&rest[4..6], 16).map_err(|_| ConfigError::BadColor(s.into()))?;
+    Ok([r, g, b])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_pyre_signature() {
+        // Pyre's signature: dark canvas that doesn't clash with common
+        // app themes (Dracula bg #282a36) + warm orange cursor/border as
+        // the ember accent. Should match PYRE_PRESET — change together.
+        let cfg = Config::default();
+        assert_eq!(cfg.theme.bg, [0x21, 0x22, 0x2c]);
+        assert_eq!(cfg.theme.fg, [0xf8, 0xf8, 0xf2]);
+        assert_eq!(cfg.theme.cursor, [0xff, 0x9e, 0x64]);
+        assert_eq!(cfg.theme.selection, [0xff, 0x9e, 0x64]);
+        assert_eq!(cfg.theme.border_active, [0xff, 0x9e, 0x64]);
+        assert_eq!(cfg.theme.bg_opacity, 0.92);
+        // ANSI palette is the Tokyo-Night-family PYRE_ANSI.
+        assert_eq!(cfg.theme.ansi[1], [0xf7, 0x76, 0x8e]); // coral red
+        assert_eq!(cfg.theme.ansi[4], [0x7a, 0xa2, 0xf7]); // cobalt blue
+        assert_eq!(cfg.theme.ansi[9], [0xff, 0x9e, 0x64]); // bright red = pyre accent
+        assert_eq!(cfg.font.size, 14.0);
+    }
+
+    #[test]
+    fn parses_overrides() {
+        let toml_text = r##"
+            [font]
+            size = 16.0
+
+            [theme]
+            bg = "#101010"
+            fg = "#eeeeee"
+        "##;
+        let raw: RawConfig = toml::from_str(toml_text).unwrap();
+        let mut cfg = Config::default();
+        if let Some(s) = raw.font.size {
+            cfg.font.size = s;
+        }
+        if let Some(s) = raw.theme.bg {
+            cfg.theme.bg = parse_hex(&s).unwrap();
+        }
+        if let Some(s) = raw.theme.fg {
+            cfg.theme.fg = parse_hex(&s).unwrap();
+        }
+        assert_eq!(cfg.font.size, 16.0);
+        assert_eq!(cfg.theme.bg, [0x10, 0x10, 0x10]);
+        assert_eq!(cfg.theme.fg, [0xee, 0xee, 0xee]);
+    }
+
+    #[test]
+    fn parses_hex_with_or_without_hash() {
+        assert_eq!(parse_hex("#abcdef").unwrap(), [0xab, 0xcd, 0xef]);
+        assert_eq!(parse_hex("abcdef").unwrap(), [0xab, 0xcd, 0xef]);
+    }
+
+    #[test]
+    fn rejects_short_hex() {
+        assert!(parse_hex("#abc").is_err());
+    }
+}

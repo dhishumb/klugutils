@@ -1,0 +1,36 @@
+[package]
+name = "pyre-gui"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "pyre"
+path = "src/main.rs"
+
+[dependencies]
+pyre-core = { workspace = true }
+pyre-protocol = { workspace = true }
+pyre-mux = { workspace = true }
+pyre-palette = { workspace = true }
+pyre-finder = { workspace = true }
+pyre-config = { workspace = true }
+pyre-term = { workspace = true }
+vte = { workspace = true }
+# vt100 was replaced by our own pyre-term crate.
+base64 = { workspace = true }
+
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tokio = { workspace = true }
+
+winit = { workspace = true }
+wgpu = { workspace = true }
+glyphon = { workspace = true }
+pollster = { workspace = true }
+bytemuck = { workspace = true }
+arboard = { workspace = true }
+rayon = { workspace = true }
+image = { workspace = true }

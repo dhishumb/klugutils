@@ -1,0 +1,629 @@
+// Interactive REPL for the pyre-ai pane.
+//
+// Runs on top of tokio + reqwest. Each iteration reads one prompt
+// from stdin (potentially multi-line — a trailing backslash continues),
+// streams the provider's response to stdout, and loops. The pane that
+// owns this process is just a regular PTY pane in pyre, so we render
+// using basic ANSI escapes that the pyre-term renderer already
+// supports — no custom integration.
+
+use anyhow::{Context, Result};
+use std::io::Write;
+use tokio::io::AsyncBufReadExt;
+
+use crate::history::Persist;
+use crate::{Message, Provider, TokenSink};
+
+/// Plain stdout sink: writes each token as it arrives + flushes so the
+/// pane renders the partial line immediately. `done()` emits the
+/// trailing newline + a divider so consecutive answers stay readable.
+pub struct StdoutSink {
+    buf: std::io::Stdout,
+}
+
+impl StdoutSink {
+    pub fn new() -> Self {
+        Self { buf: std::io::stdout() }
+    }
+}
+
+impl Default for StdoutSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TokenSink for StdoutSink {
+    fn token(&mut self, s: &str) -> Result<()> {
+        // SAFETY: stdout is line-buffered when attached to a TTY; force a
+        // flush after each token so the user sees the stream rather than
+        // waiting for an end-of-line. Write to a locked handle so the
+        // chunk lands atomically — important when the response contains
+        // newlines mid-token.
+        let mut h = self.buf.lock();
+        h.write_all(s.as_bytes()).context("stdout write")?;
+        h.flush().context("stdout flush")?;
+        Ok(())
+    }
+    fn done(&mut self) -> Result<()> {
+        let mut h = self.buf.lock();
+        writeln!(h).context("stdout newline")?;
+        h.flush().context("stdout flush")?;
+        Ok(())
+    }
+}
+
+/// Strip ANSI escapes from a string. We use it on prompts that arrive
+/// via stdin so a stray escape (e.g. from a paste of colored output)
+/// doesn't pollute the provider's view of the user's intent.
+pub fn strip_ansi(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            // CSI: skip until a final byte in 0x40..=0x7e.
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            i += 1;
+        } else if bytes[i] == 0x1b {
+            i += 1; // bare ESC
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// ANSI colour helpers — kept minimal so the binary doesn't pull a
+/// styling crate. The renderer interprets these the same way Ghostty
+/// / iTerm do.
+mod ansi {
+    pub const RESET: &str = "\x1b[0m";
+    pub const DIM: &str = "\x1b[2m";
+    pub const BOLD: &str = "\x1b[1m";
+    pub const ORANGE: &str = "\x1b[38;2;255;158;100m"; // matches pyre ember
+    pub const CYAN: &str = "\x1b[38;2;125;207;255m";
+}
+
+/// Run the REPL loop until stdin closes. `system` is an optional
+/// system prompt that primes the first turn; `seed` is an optional
+/// first user message (e.g. the selection that was passed in via the
+/// pyre keybind).
+pub async fn run(
+    provider: Provider,
+    provider_name: String,
+    system: Option<String>,
+    seed: Option<String>,
+) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("pyre-ai/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("build http client")?;
+
+    // Resolve a missing Ollama model from the server's installed list
+    // BEFORE printing the banner so the label is accurate. Surfaces a
+    // clear "is ollama running?" error rather than a cryptic stream
+    // failure on the first prompt.
+    let mut provider = provider;
+    let available_models = provider.resolve_model(&client).await?;
+
+    // Decide whether to persist history. The GUI sets `PYRE_AI_SESSION`
+    // when it spawns the sidecar so multiple pyre sessions don't share
+    // a chat thread; running `pyre-ai` directly from a shell with no
+    // env var keeps history in-memory only (no surprise files).
+    let persist = match std::env::var("PYRE_AI_SESSION") {
+        Ok(s) if !s.trim().is_empty() => Persist::enabled(s.trim()),
+        _ => Persist::disabled(),
+    };
+
+    // Load any prior turns so the AI sidecar resumes the conversation
+    // when the user toggles it open again.
+    let mut messages: Vec<Message> = Vec::new();
+    if let Some(s) = system {
+        messages.push(Message::system(s));
+    }
+    let mut loaded_turns = 0usize;
+    if persist.enabled {
+        let prior = crate::history::load(&persist.path);
+        loaded_turns = prior.iter().filter(|m| m.role != "system").count();
+        messages.extend(prior);
+    }
+
+    // Banner — visible the moment the pane opens so the user knows
+    // which provider/model is wired up.
+    {
+        let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
+            "{bold}{orange}pyre-ai{reset} {dim}— {label} ({provider_name}){reset}",
+            bold = ansi::BOLD,
+            orange = ansi::ORANGE,
+            reset = ansi::RESET,
+            dim = ansi::DIM,
+            label = provider.label(),
+        )?;
+        if let Some(models) = available_models.as_ref() {
+            if models.len() > 1 {
+                writeln!(
+                    out,
+                    "{dim}available: {list}  ·  override with [ai.providers.<name>].model or `/models`{reset}",
+                    dim = ansi::DIM,
+                    reset = ansi::RESET,
+                    list = models.join(", "),
+                )?;
+            }
+        }
+        if loaded_turns > 0 {
+            writeln!(
+                out,
+                "{dim}resumed — {n} prior turn{plural} loaded from session history{reset}",
+                dim = ansi::DIM,
+                reset = ansi::RESET,
+                n = loaded_turns,
+                plural = if loaded_turns == 1 { "" } else { "s" },
+            )?;
+        }
+        writeln!(
+            out,
+            "{dim}type a prompt and press Enter. `/q` to exit · `/reset` clears history · `/models` switches model.{reset}",
+            dim = ansi::DIM,
+            reset = ansi::RESET,
+        )?;
+        writeln!(out)?;
+        out.flush()?;
+    }
+
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+
+    // A seed (selection passed in by the GUI's ⌘i chord) is NOT a
+    // question — it's context the user wants to ask ABOUT. Stash it
+    // and echo a visible "selection captured" block; we'll prepend
+    // it to whatever the user actually types as their first prompt.
+    let mut pending_context: Option<String> = match seed {
+        Some(s) => {
+            let cleaned = strip_ansi(s.trim());
+            if cleaned.is_empty() {
+                None
+            } else {
+                print_captured_selection(&cleaned)?;
+                Some(cleaned)
+            }
+        }
+        None => None,
+    };
+
+    loop {
+        print_prompt(&provider_name)?;
+        let line = match stdin.next_line().await? {
+            Some(l) => l,
+            None => {
+                // Ctrl-D — print a friendly goodbye so the pane doesn't
+                // just blank out.
+                writeln!(
+                    std::io::stdout(),
+                    "\n{dim}bye{reset}",
+                    dim = ansi::DIM,
+                    reset = ansi::RESET
+                )?;
+                break;
+            }
+        };
+        let line = strip_ansi(&line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Slash and colon are both accepted command prefixes — `/` matches
+        // most chat UI conventions and the user asked for it, `:` keeps
+        // working for muscle memory from earlier versions.
+        let cmd = trimmed
+            .strip_prefix('/')
+            .or_else(|| trimmed.strip_prefix(':'));
+        if let Some(cmd) = cmd {
+            let (head, rest) = match cmd.split_once(char::is_whitespace) {
+                Some((h, r)) => (h, r.trim()),
+                None => (cmd, ""),
+            };
+            match head {
+                "q" | "quit" | "exit" => break,
+                "reset" => {
+                    messages.retain(|m| m.role == "system");
+                    persist.clear();
+                    let mut out = std::io::stdout().lock();
+                    writeln!(
+                        out,
+                        "{dim}history cleared{reset}",
+                        dim = ansi::DIM,
+                        reset = ansi::RESET
+                    )?;
+                    out.flush()?;
+                    continue;
+                }
+                "models" => {
+                    if let Err(e) =
+                        select_model(&client, &mut provider, &mut stdin, rest).await
+                    {
+                        let mut out = std::io::stdout().lock();
+                        writeln!(
+                            out,
+                            "{bold}models error:{reset} {e:#}",
+                            bold = ansi::BOLD,
+                            reset = ansi::RESET
+                        )?;
+                        out.flush()?;
+                    }
+                    continue;
+                }
+                "help" | "?" => {
+                    print_help_block()?;
+                    continue;
+                }
+                _ => {
+                    let mut out = std::io::stdout().lock();
+                    writeln!(
+                        out,
+                        "{dim}unknown command `/{head}` — try `/help`{reset}",
+                        dim = ansi::DIM,
+                        reset = ansi::RESET
+                    )?;
+                    out.flush()?;
+                    continue;
+                }
+            }
+        }
+        // First user turn after a selection: prepend the seed as
+        // labelled context so the model understands what the question
+        // refers to. Subsequent turns see no extra wrapping.
+        let content = match pending_context.take() {
+            Some(ctx) => format!(
+                "Selected text:\n```\n{ctx}\n```\n\nQuestion: {q}",
+                ctx = ctx,
+                q = trimmed,
+            ),
+            None => trimmed.to_string(),
+        };
+        let msg = Message::user(content);
+        persist.append(&msg);
+        messages.push(msg);
+        if let Err(e) = run_turn(&client, &provider, &mut messages, &persist).await {
+            // Pop the failed user turn so the next attempt isn't built
+            // on a half-complete exchange. (We persisted it already —
+            // strip the trailing one off disk too via a no-op approach:
+            // on the next successful turn the file appends past it,
+            // which is fine. We accept that the bad turn lingers in
+            // history rather than mid-file truncating.)
+            messages.pop();
+            let mut out = std::io::stdout().lock();
+            writeln!(
+                out,
+                "\n{bold}error:{reset} {e:#}",
+                bold = ansi::BOLD,
+                reset = ansi::RESET
+            )?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Print the inline help shown by `/help`. Listing commands here keeps
+/// the source of truth next to the dispatcher above.
+fn print_help_block() -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "{dim}commands:{reset}",
+        dim = ansi::DIM,
+        reset = ansi::RESET
+    )?;
+    for (k, v) in [
+        ("/models", "list installed models, then pick one by number or name"),
+        ("/reset", "clear chat history (also wipes the on-disk session log)"),
+        ("/q · /quit", "exit the AI pane"),
+        ("/help", "this list"),
+    ] {
+        writeln!(
+            out,
+            "  {bold}{k:<14}{reset} {dim}{v}{reset}",
+            bold = ansi::BOLD,
+            k = k,
+            reset = ansi::RESET,
+            dim = ansi::DIM,
+            v = v,
+        )?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// `/models` — list Ollama models, prompt for a choice, and update the
+/// active provider. For non-Ollama providers we can't enumerate
+/// remotely without per-model auth, so we just print a hint.
+async fn select_model(
+    client: &reqwest::Client,
+    provider: &mut Provider,
+    stdin: &mut tokio::io::Lines<tokio::io::BufReader<tokio::io::Stdin>>,
+    arg: &str,
+) -> Result<()> {
+    let (url, current) = match provider {
+        Provider::Ollama { url, model } => (url.clone(), model.clone()),
+        Provider::Anthropic { model, .. } | Provider::Openai { model, .. } => {
+            let mut out = std::io::stdout().lock();
+            writeln!(
+                out,
+                "{dim}/models: current is `{model}` — switch by relaunching with `--model <name>`, or edit [ai.providers.<name>].model{reset}",
+                dim = ansi::DIM,
+                reset = ansi::RESET,
+            )?;
+            out.flush()?;
+            return Ok(());
+        }
+    };
+    let names = Provider::list_ollama_models(client, &url).await?;
+    if names.is_empty() {
+        let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
+            "{dim}(no models installed; try `ollama pull llama3.2`){reset}",
+            dim = ansi::DIM,
+            reset = ansi::RESET,
+        )?;
+        out.flush()?;
+        return Ok(());
+    }
+
+    // `/models <name>` shortcut: skip the picker UI and switch
+    // immediately if the argument matches.
+    if !arg.is_empty() {
+        if let Some(matched) = match_model(&names, arg) {
+            set_ollama_model(provider, matched.clone());
+            print_switched(&matched)?;
+            return Ok(());
+        }
+        // Fall through and show the picker — the typed arg wasn't a
+        // valid match, but the user clearly wants the picker open.
+    }
+
+    {
+        let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
+            "{bold}{orange}ollama models{reset}",
+            bold = ansi::BOLD,
+            orange = ansi::ORANGE,
+            reset = ansi::RESET,
+        )?;
+        for (i, n) in names.iter().enumerate() {
+            let marker = if *n == current { "*" } else { " " };
+            writeln!(
+                out,
+                "  {marker} {idx:>2}) {n}",
+                marker = marker,
+                idx = i + 1,
+                n = n,
+            )?;
+        }
+        write!(
+            out,
+            "{dim}pick a number or name (Enter cancels): {reset}",
+            dim = ansi::DIM,
+            reset = ansi::RESET,
+        )?;
+        out.flush()?;
+    }
+    let line = stdin.next_line().await?;
+    let Some(line) = line else { return Ok(()) };
+    let pick = strip_ansi(line.trim());
+    if pick.is_empty() {
+        let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
+            "{dim}(cancelled){reset}",
+            dim = ansi::DIM,
+            reset = ansi::RESET
+        )?;
+        out.flush()?;
+        return Ok(());
+    }
+    let chosen = if let Ok(n) = pick.parse::<usize>() {
+        names.get(n.checked_sub(1).unwrap_or(usize::MAX)).cloned()
+    } else {
+        match_model(&names, &pick)
+    };
+    match chosen {
+        Some(name) => {
+            set_ollama_model(provider, name.clone());
+            print_switched(&name)?;
+        }
+        None => {
+            let mut out = std::io::stdout().lock();
+            writeln!(
+                out,
+                "{dim}no model matches {pick:?} — staying on {current}{reset}",
+                dim = ansi::DIM,
+                reset = ansi::RESET,
+                pick = pick,
+                current = current,
+            )?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Case-insensitive name lookup with substring fallback. Lets the user
+/// type `mistral` instead of `mistral-medium-3.5:128b-q4_K_M`.
+fn match_model(names: &[String], query: &str) -> Option<String> {
+    if let Some(exact) = names.iter().find(|n| n.eq_ignore_ascii_case(query)) {
+        return Some(exact.clone());
+    }
+    let q = query.to_ascii_lowercase();
+    let mut hits = names
+        .iter()
+        .filter(|n| n.to_ascii_lowercase().contains(&q));
+    let first = hits.next()?.clone();
+    if hits.next().is_some() {
+        // Ambiguous — refuse rather than guess wrong.
+        return None;
+    }
+    Some(first)
+}
+
+fn set_ollama_model(provider: &mut Provider, name: String) {
+    if let Provider::Ollama { model, .. } = provider {
+        *model = name;
+    }
+}
+
+fn print_switched(name: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "{bold}{orange}→ switched to ollama/{name}{reset}",
+        bold = ansi::BOLD,
+        orange = ansi::ORANGE,
+        reset = ansi::RESET,
+        name = name,
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
+fn print_prompt(_provider_name: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    write!(
+        out,
+        "{bold}{cyan}you{reset} {dim}>{reset} ",
+        bold = ansi::BOLD,
+        cyan = ansi::CYAN,
+        reset = ansi::RESET,
+        dim = ansi::DIM,
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Echo a captured selection at the top of the pane so the user sees
+/// exactly what's been packaged up as context. The selection IS NOT
+/// submitted as a turn — the next prompt the user types will be sent
+/// alongside it.
+fn print_captured_selection(s: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "{bold}{orange}selection captured{reset} {dim}— ask a question about it below{reset}",
+        bold = ansi::BOLD,
+        orange = ansi::ORANGE,
+        reset = ansi::RESET,
+        dim = ansi::DIM,
+    )?;
+    // Indent each line so the snippet is visually distinct from
+    // surrounding chat. Truncate very long selections so a huge paste
+    // doesn't blow out the pane — the model still gets the full text
+    // on submission, this is just the visible echo.
+    const MAX_LINES_ECHO: usize = 12;
+    let lines: Vec<&str> = s.lines().collect();
+    let head = lines.iter().take(MAX_LINES_ECHO);
+    for line in head {
+        writeln!(out, "{dim}  │ {line}{reset}", dim = ansi::DIM, reset = ansi::RESET, line = line)?;
+    }
+    if lines.len() > MAX_LINES_ECHO {
+        writeln!(
+            out,
+            "{dim}  │ … {n} more line{plural} (full text included with your question){reset}",
+            dim = ansi::DIM,
+            reset = ansi::RESET,
+            n = lines.len() - MAX_LINES_ECHO,
+            plural = if lines.len() - MAX_LINES_ECHO == 1 { "" } else { "s" },
+        )?;
+    }
+    writeln!(out)?;
+    out.flush()?;
+    Ok(())
+}
+
+
+async fn run_turn(
+    client: &reqwest::Client,
+    provider: &Provider,
+    history: &mut Vec<Message>,
+    persist: &Persist,
+) -> Result<()> {
+    // Print the header for the assistant's turn, then stream tokens
+    // straight into stdout via a capturing sink so we can append the
+    // full text back to history at the end + write it to disk.
+    {
+        let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
+            "{bold}{orange}{label}{reset}",
+            bold = ansi::BOLD,
+            orange = ansi::ORANGE,
+            reset = ansi::RESET,
+            label = provider.label(),
+        )?;
+        out.flush()?;
+    }
+    let mut sink = CapturingSink::default();
+    provider.stream(client, history, &mut sink).await?;
+    let assistant = Message::assistant(sink.captured);
+    persist.append(&assistant);
+    history.push(assistant);
+    Ok(())
+}
+
+/// Forwards tokens to stdout (so the user sees them live) AND captures
+/// them into a buffer so the REPL can append the full assistant turn
+/// to the conversation history.
+#[derive(Default)]
+struct CapturingSink {
+    captured: String,
+    stdout: StdoutSinkLite,
+}
+
+impl TokenSink for CapturingSink {
+    fn token(&mut self, s: &str) -> Result<()> {
+        self.captured.push_str(s);
+        self.stdout.token(s)
+    }
+    fn done(&mut self) -> Result<()> {
+        self.stdout.done()
+    }
+}
+
+/// Minimal stdout-flushing sink with no banner state — used as the
+/// inner sink for `CapturingSink`.
+#[derive(Default)]
+struct StdoutSinkLite;
+
+impl TokenSink for StdoutSinkLite {
+    fn token(&mut self, s: &str) -> Result<()> {
+        let mut h = std::io::stdout().lock();
+        h.write_all(s.as_bytes())?;
+        h.flush()?;
+        Ok(())
+    }
+    fn done(&mut self) -> Result<()> {
+        let mut h = std::io::stdout().lock();
+        writeln!(h)?;
+        writeln!(h)?;
+        h.flush()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_ansi_removes_csi() {
+        assert_eq!(strip_ansi("\x1b[31mhello\x1b[0m world"), "hello world");
+        assert_eq!(strip_ansi("plain"), "plain");
+        assert_eq!(strip_ansi("\x1b[38;2;1;2;3mx"), "x");
+    }
+}

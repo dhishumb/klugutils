@@ -1,0 +1,456 @@
+// pyre-ai: a small AI-chat REPL designed to run as a pyre sidecar pane.
+//
+// One binary, three back-ends: Ollama (local default), Anthropic (Claude),
+// and an OpenAI-compatible client that covers OpenAI itself plus the
+// many third-party services that ape its API. All three stream tokens
+// so the user sees output as it generates rather than after a 10s wait.
+//
+// The pane runs `pyre-ai` instead of `$SHELL`. The REPL reads prompts
+// line-by-line from stdin (the GUI sends them as PTY input just like a
+// shell would), prints styled output to stdout, and loops. Provider +
+// model are picked from `~/.pyre/config.toml` under `[ai]`; the
+// `--provider` flag overrides at launch.
+
+use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+
+pub mod config;
+pub mod history;
+pub mod repl;
+
+/// Default system prompt — used when neither `--system` nor
+/// `PYRE_AI_SYSTEM_PROMPT` supplies one. Tells the model where it's
+/// running and what the user can do, so questions like "how do I
+/// open a new pane?" get pyre-specific answers rather than
+/// terminal-emulator-in-general guesses.
+///
+/// Kept compact on purpose — long system prompts eat the context
+/// window the user actually wants for their conversation. The chord
+/// list mirrors what the help overlay shows in `crates/pyre-gui`.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "\
+You are pyre-ai, an AI assistant embedded in a pyre terminal pane. \
+You can answer general programming / devops / shell questions, \
+explain selected text or output the user shares with you, and \
+answer questions about pyre itself.
+
+PYRE is a GPU-accelerated terminal with a built-in tmux-style \
+multiplexer, written in Rust. Helpful facts for answering pyre \
+questions:
+
+* Splits: ⌘d new split right, ⌘⇧d new split down, ⌘w close pane, \
+  ⌘h/⌘j/⌘k/⌘l move focus, ⌘⇧← ⌘⇧→ ⌘⇧↑ ⌘⇧↓ resize.
+* Sessions: ⌘o session picker, ⌘r rename pane, ⌘⇧Q wipes ALL sessions \
+  on the daemon (confirmation required).
+* Finders: ⌘p file picker, ⌘f ripgrep, ⌘⇧p command palette.
+* Copy mode: ⌘⇧K enters; hjkl/arrows to move, v linear visual, \
+  Ctrl+v block visual, y yank, d stage file for delta diff.
+* AI sidecar: ⌘i toggles a pyre-ai pane to the right, ⌘⇧i toggles \
+  one below. Selecting text first then pressing ⌘i sends the \
+  selection as context.
+* Inside the AI pane: `/models` lists / switches the model, \
+  `/reset` clears chat history, `/q` quits the pane.
+* Chat history persists per pyre session at \
+  `~/.pyre/ai_history/<session>.jsonl`.
+* Image support: Kitty graphics protocol is fully implemented; \
+  pyre advertises as `TERM_PROGRAM=ghostty` so tools like yazi, \
+  chafa, kitty +kitten icat enable inline previews.
+
+When the user shares selected text or pasted output, treat it as \
+context they're asking ABOUT and respond accordingly — don't \
+re-explain that you see it, just answer their actual question.
+
+Keep answers concise unless the user asks for depth. Default to \
+markdown for code; the pane renders it raw, which is readable in \
+a terminal.";
+
+pub use config::{AiConfig, ProviderConfig};
+
+/// One turn in the chat history. `role` is `user` or `assistant`. We
+/// keep this serializable so each provider can map it onto whatever
+/// shape its API wants without inventing intermediate types.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub role: String,
+    pub content: String,
+}
+
+impl Message {
+    pub fn user(s: impl Into<String>) -> Self {
+        Self { role: "user".into(), content: s.into() }
+    }
+    pub fn assistant(s: impl Into<String>) -> Self {
+        Self { role: "assistant".into(), content: s.into() }
+    }
+    pub fn system(s: impl Into<String>) -> Self {
+        Self { role: "system".into(), content: s.into() }
+    }
+}
+
+/// Where streamed tokens end up. The REPL implements this to print to
+/// stdout as soon as bytes arrive; tests can implement it to capture
+/// the stream into a buffer.
+pub trait TokenSink: Send {
+    fn token(&mut self, s: &str) -> Result<()>;
+    fn done(&mut self) -> Result<()>;
+}
+
+/// Runtime-dispatched provider. The enum (rather than `Box<dyn ...>`)
+/// keeps us off `async-trait` and lets the compiler inline the hot
+/// streaming loop per back-end.
+#[derive(Debug, Clone)]
+pub enum Provider {
+    Ollama { url: String, model: String },
+    Anthropic { url: String, api_key: String, model: String, max_tokens: u32 },
+    Openai { url: String, api_key: String, model: String },
+}
+
+impl Provider {
+    /// Display name like `ollama/llama3.2` — what the prompt header
+    /// shows so the user always knows which model they're talking to.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Ollama { model, .. } => format!("ollama/{model}"),
+            Self::Anthropic { model, .. } => format!("claude/{model}"),
+            Self::Openai { model, .. } => format!("openai/{model}"),
+        }
+    }
+
+    /// `true` when this provider's `model` is unset (the user left
+    /// `[ai.providers.<name>].model` empty so pyre-ai picks one).
+    /// Currently only meaningful for Ollama — Anthropic / OpenAI
+    /// require explicit model names since they bill per name.
+    pub fn needs_model_resolve(&self) -> bool {
+        matches!(self, Self::Ollama { model, .. } if model.is_empty())
+    }
+
+    /// Ask Ollama which models the user has actually pulled. Returns
+    /// names in the order the server lists them (which Ollama keeps
+    /// most-recently-modified first). Bails on a network error so the
+    /// caller can surface "is ollama running?" to the user.
+    pub async fn list_ollama_models(
+        client: &reqwest::Client,
+        url: &str,
+    ) -> Result<Vec<String>> {
+        let endpoint = format!("{}/api/tags", url.trim_end_matches('/'));
+        let resp = client
+            .get(&endpoint)
+            .send()
+            .await
+            .with_context(|| format!("GET {endpoint} (is `ollama serve` running?)"))?;
+        if !resp.status().is_success() {
+            let s = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("ollama tags {s}: {body}");
+        }
+        #[derive(Deserialize)]
+        struct Tags {
+            models: Vec<TagEntry>,
+        }
+        #[derive(Deserialize)]
+        struct TagEntry {
+            name: String,
+        }
+        let tags: Tags = resp.json().await.context("parse /api/tags")?;
+        Ok(tags.models.into_iter().map(|t| t.name).collect())
+    }
+
+    /// Fill in a missing `model` field for Ollama by picking the first
+    /// model the server reports. Returns the resolved model name + the
+    /// full list (so the caller can show "available models" in the
+    /// banner). No-op for providers that already know their model.
+    pub async fn resolve_model(
+        &mut self,
+        client: &reqwest::Client,
+    ) -> Result<Option<Vec<String>>> {
+        match self {
+            Self::Ollama { url, model } if model.is_empty() => {
+                let models = Self::list_ollama_models(client, url).await?;
+                if models.is_empty() {
+                    bail!(
+                        "ollama at {url}: no models installed — try `ollama pull llama3.2`"
+                    );
+                }
+                *model = models[0].clone();
+                Ok(Some(models))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub async fn stream(
+        &self,
+        client: &reqwest::Client,
+        messages: &[Message],
+        out: &mut dyn TokenSink,
+    ) -> Result<()> {
+        match self {
+            Self::Ollama { url, model } => {
+                stream_ollama(client, url, model, messages, out).await
+            }
+            Self::Anthropic { url, api_key, model, max_tokens } => {
+                stream_anthropic(client, url, api_key, model, *max_tokens, messages, out).await
+            }
+            Self::Openai { url, api_key, model } => {
+                stream_openai(client, url, api_key, model, messages, out).await
+            }
+        }
+    }
+}
+
+// ---- Ollama ---------------------------------------------------------------
+
+#[derive(Serialize)]
+struct OllamaReq<'a> {
+    model: &'a str,
+    messages: &'a [Message],
+    stream: bool,
+}
+
+#[derive(Deserialize)]
+struct OllamaChunk {
+    #[serde(default)]
+    message: Option<OllamaChunkMsg>,
+    #[serde(default)]
+    done: bool,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OllamaChunkMsg {
+    #[serde(default)]
+    content: String,
+}
+
+async fn stream_ollama(
+    client: &reqwest::Client,
+    base_url: &str,
+    model: &str,
+    messages: &[Message],
+    out: &mut dyn TokenSink,
+) -> Result<()> {
+    let url = format!("{}/api/chat", base_url.trim_end_matches('/'));
+    let req = OllamaReq { model, messages, stream: true };
+    let resp = client
+        .post(&url)
+        .json(&req)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("ollama {status}: {body}");
+    }
+    let mut stream = resp.bytes_stream();
+    // Ollama emits newline-delimited JSON. Buffer partial lines until a
+    // newline arrives — chunks don't always land on a JSON boundary.
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("ollama stream chunk")?;
+        buf.extend_from_slice(&chunk);
+        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let line = buf.drain(..=nl).collect::<Vec<u8>>();
+            let line = &line[..line.len() - 1]; // drop the trailing newline
+            if line.is_empty() {
+                continue;
+            }
+            let parsed: OllamaChunk = match serde_json::from_slice(line) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error = %e, "skipping malformed ollama chunk");
+                    continue;
+                }
+            };
+            if let Some(err) = parsed.error {
+                bail!("ollama error: {err}");
+            }
+            if let Some(msg) = parsed.message {
+                if !msg.content.is_empty() {
+                    out.token(&msg.content)?;
+                }
+            }
+            if parsed.done {
+                break;
+            }
+        }
+    }
+    out.done()?;
+    Ok(())
+}
+
+// ---- Anthropic (Claude) --------------------------------------------------
+
+#[derive(Serialize)]
+struct AnthropicReq<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    stream: bool,
+    messages: Vec<AnthropicMsg<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct AnthropicMsg<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+
+async fn stream_anthropic(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    max_tokens: u32,
+    messages: &[Message],
+    out: &mut dyn TokenSink,
+) -> Result<()> {
+    if api_key.is_empty() {
+        bail!("anthropic: api_key is empty (set ANTHROPIC_API_KEY or [ai.providers.<name>] api_key_env)");
+    }
+    // Anthropic's Messages API takes `system` as a top-level field, not
+    // as a role inside `messages`. Split it out.
+    let mut system: Option<&str> = None;
+    let mut turns: Vec<AnthropicMsg<'_>> = Vec::with_capacity(messages.len());
+    for m in messages {
+        match m.role.as_str() {
+            "system" => system = Some(m.content.as_str()),
+            r => turns.push(AnthropicMsg { role: r, content: m.content.as_str() }),
+        }
+    }
+    let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
+    let body = AnthropicReq {
+        model,
+        max_tokens,
+        stream: true,
+        messages: turns,
+        system,
+    };
+    let resp = client
+        .post(&url)
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("anthropic {status}: {body}");
+    }
+    drive_sse(resp, out, parse_anthropic_event).await
+}
+
+/// Pull `delta.text` out of an Anthropic SSE event line. Returns `None`
+/// for events we don't care about (message_start, message_stop, ping,
+/// content_block_start, content_block_stop, message_delta).
+fn parse_anthropic_event(data: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(data).ok()?;
+    let kind = v.get("type")?.as_str()?;
+    if kind != "content_block_delta" {
+        return None;
+    }
+    let text = v.get("delta")?.get("text")?.as_str()?;
+    Some(text.to_string())
+}
+
+// ---- OpenAI (and OpenAI-compatible) --------------------------------------
+
+#[derive(Serialize)]
+struct OpenAiReq<'a> {
+    model: &'a str,
+    stream: bool,
+    messages: &'a [Message],
+}
+
+async fn stream_openai(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[Message],
+    out: &mut dyn TokenSink,
+) -> Result<()> {
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let req = OpenAiReq { model, stream: true, messages };
+    let mut builder = client.post(&url).json(&req);
+    if !api_key.is_empty() {
+        builder = builder.bearer_auth(api_key);
+    }
+    let resp = builder
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("openai {status}: {body}");
+    }
+    drive_sse(resp, out, parse_openai_event).await
+}
+
+/// OpenAI streaming chunks land in `choices[0].delta.content`. The
+/// stream ends with `data: [DONE]\n\n` which we filter before parsing.
+fn parse_openai_event(data: &str) -> Option<String> {
+    if data == "[DONE]" {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(data).ok()?;
+    let s = v
+        .get("choices")?
+        .get(0)?
+        .get("delta")?
+        .get("content")?
+        .as_str()?;
+    Some(s.to_string())
+}
+
+// ---- Shared SSE driver ---------------------------------------------------
+
+/// Run an SSE response through `parse`, pushing each non-empty returned
+/// string into `out`. Handles partial-line buffering across HTTP chunk
+/// boundaries — the server can split a single `data: ...` line across
+/// two TCP packets and the parser still has to see it as one.
+async fn drive_sse(
+    resp: reqwest::Response,
+    out: &mut dyn TokenSink,
+    parse: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("sse stream chunk")?;
+        // SSE is text/event-stream; reqwest gives us raw bytes but the
+        // payload is always UTF-8. Lossy decode keeps a stray malformed
+        // byte from killing the whole stream.
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        // Events end at "\n\n" (or sometimes "\r\n\r\n").
+        while let Some(end) = buf.find("\n\n").or_else(|| buf.find("\r\n\r\n")) {
+            let sep_len = if buf[end..].starts_with("\n\n") { 2 } else { 4 };
+            let event: String = buf.drain(..end + sep_len).collect();
+            for line in event.lines() {
+                let line = line.trim_end_matches('\r');
+                if let Some(data) = line.strip_prefix("data:") {
+                    let data = data.trim();
+                    if data.is_empty() {
+                        continue;
+                    }
+                    if let Some(piece) = parse(data) {
+                        if !piece.is_empty() {
+                            out.token(&piece)?;
+                        }
+                    }
+                }
+                // Other field types (`event:`, `id:`, comments starting
+                // with `:`) are intentionally ignored — none of the
+                // provider streams use them for content delivery.
+            }
+        }
+    }
+    out.done()?;
+    Ok(())
+}

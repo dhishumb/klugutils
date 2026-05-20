@@ -1,0 +1,296 @@
+// Wire protocol between `pyre` (client) and `pyred` (daemon).
+//
+// Frames are length-prefixed: 4-byte big-endian u32 length, then a postcard
+// payload. Client and server send distinct enums (ClientMsg / ServerMsg) so
+// they evolve independently.
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PaneId(pub u64);
+
+impl std::fmt::Display for PaneId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pane#{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SplitDir {
+    /// Horizontal split line ⇒ panes stacked vertically.
+    Horizontal,
+    /// Vertical split line ⇒ panes side-by-side.
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FocusMove {
+    Left,
+    Down,
+    Up,
+    Right,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TreeNode {
+    Leaf(PaneId),
+    Split {
+        dir: SplitDir,
+        ratio: f32,
+        a: Box<TreeNode>,
+        b: Box<TreeNode>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayoutSnapshot {
+    pub tree: TreeNode,
+    pub focused: PaneId,
+    /// Window rect the daemon laid panes out against (cell-space).
+    pub cols: u16,
+    pub rows: u16,
+    /// User-set pane labels. Empty for panes the user hasn't named.
+    #[serde(default)]
+    pub pane_names: std::collections::HashMap<PaneId, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hello {
+    pub version: String,
+    pub protocol_version: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaneSummary {
+    pub id: PaneId,
+    /// Last OSC 2 window title from the shell (empty if never set).
+    pub title: String,
+    /// 1-based index inside the session's pane list at snapshot time.
+    pub index: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub name: String,
+    pub pane_count: u32,
+    pub attached: bool,
+    /// Filled in for live sessions; empty for purely on-disk sessions the
+    /// daemon hasn't loaded yet.
+    pub panes: Vec<PaneSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ClientMsg {
+    Hello(Hello),
+    /// Attach to an existing session by name, or create one if missing.
+    Attach {
+        session: String,
+        cols: u16,
+        rows: u16,
+    },
+    SendInput {
+        pane: PaneId,
+        bytes: Vec<u8>,
+    },
+    /// Resize the *window* — the daemon redistributes the rect across panes.
+    ResizeWindow {
+        cols: u16,
+        rows: u16,
+    },
+    SplitPane {
+        from: PaneId,
+        dir: SplitDir,
+        /// Override the command run inside the new pane. `None` falls
+        /// back to `$SHELL` like every existing call site expects;
+        /// `Some(argv)` is used by the AI sidecar feature to spawn
+        /// `pyre-ai` (or any other helper) instead of a shell.
+        #[serde(default)]
+        cmd: Option<Vec<String>>,
+        /// Extra env vars to set on the spawned process. Used by the
+        /// AI sidecar to pass `PYRE_AI_PROVIDER` / `PYRE_AI_SEED` etc.
+        /// to `pyre-ai` without futzing with argv quoting.
+        #[serde(default)]
+        env: Vec<(String, String)>,
+    },
+    ClosePane {
+        pane: PaneId,
+    },
+    FocusPane {
+        pane: PaneId,
+    },
+    FocusMove(FocusMove),
+    ResizeSplit {
+        pane: PaneId,
+        dir: SplitDir,
+        /// Signed delta in ratio units (e.g. 0.05 = 5% wider for `pane`).
+        delta: f32,
+    },
+    ListSessions,
+    /// Rename a session by name. `old` may equal the currently-attached
+    /// session (rename in place) or any other session managed by the daemon.
+    /// Daemon replies with `ServerMsg::SessionRenamed` on success, or
+    /// `ServerMsg::Error` if `old` doesn't exist or `new` already does.
+    RenameSession {
+        old: String,
+        new: String,
+    },
+    /// Delete a session by name. Kills its shells, frees its panes, and
+    /// removes the entry from on-disk state. If the deleted session is the
+    /// one currently attached, the server replies with `SessionDeleted`
+    /// and the client should fall back to attaching to another session
+    /// (or `default`).
+    DeleteSession {
+        name: String,
+    },
+    /// Set a user-visible label on a pane. Empty string clears the label.
+    RenamePane {
+        pane: PaneId,
+        name: String,
+    },
+    /// Wipe every session on the daemon. Kills all shells across every
+    /// session, then clears on-disk state so the next attach starts
+    /// from a clean slate. The currently-attached client receives a
+    /// `SessionsCleared { kept }` so it can re-attach to `kept` (the
+    /// freshly-created replacement for the session that was active
+    /// when the chord fired) — without that, the GUI would be
+    /// stranded on a dangling session name.
+    ClearAllSessions,
+    Detach,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ServerMsg {
+    Hello(Hello),
+    Attached {
+        session: String,
+        layout: LayoutSnapshot,
+    },
+    /// Per-pane replay sent after Attached so the client's parsers catch up.
+    PaneReplay {
+        pane: PaneId,
+        bytes: Vec<u8>,
+    },
+    PaneOutput {
+        pane: PaneId,
+        bytes: Vec<u8>,
+    },
+    PaneExit {
+        pane: PaneId,
+        status: Option<i32>,
+    },
+    /// Layout changed (split/close/focus/resize). Replaces the prior layout.
+    Layout(LayoutSnapshot),
+    Sessions(Vec<SessionInfo>),
+    SessionRenamed {
+        old: String,
+        new: String,
+    },
+    /// Sent in response to `ClientMsg::DeleteSession` after the daemon has
+    /// killed the session's shells and removed it from on-disk state. The
+    /// client uses this to drop the entry from its picker and, if the
+    /// deleted name was its current session, attach somewhere else.
+    SessionDeleted {
+        name: String,
+    },
+    /// Sent after `ClearAllSessions`. `kept` is the replacement
+    /// session the daemon spun up for the still-attached client
+    /// (using the same name it was on, so re-attach is seamless).
+    SessionsCleared {
+        kept: String,
+    },
+    Error(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProtocolError {
+    #[error("serialization failed: {0}")]
+    Serde(#[from] postcard::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("frame exceeds {MAX_FRAME_BYTES} bytes: {0}")]
+    FrameTooLarge(usize),
+    #[error("peer closed connection")]
+    Closed,
+}
+
+pub fn encode<M: Serialize>(msg: &M) -> Result<Vec<u8>, ProtocolError> {
+    let body = postcard::to_allocvec(msg)?;
+    if body.len() > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge(body.len()));
+    }
+    let mut frame = Vec::with_capacity(body.len() + 4);
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+pub fn decode<M: for<'de> Deserialize<'de>>(payload: &[u8]) -> Result<M, ProtocolError> {
+    Ok(postcard::from_bytes(payload)?)
+}
+
+pub async fn write_frame<W, M>(w: &mut W, msg: &M) -> Result<(), ProtocolError>
+where
+    W: AsyncWriteExt + Unpin,
+    M: Serialize,
+{
+    let frame = encode(msg)?;
+    w.write_all(&frame).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+pub async fn read_frame<R, M>(r: &mut R) -> Result<M, ProtocolError>
+where
+    R: AsyncReadExt + Unpin,
+    M: for<'de> Deserialize<'de>,
+{
+    let mut len_buf = [0u8; 4];
+    match r.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(ProtocolError::Closed);
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge(len));
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).await?;
+    decode(&body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_client_msg() {
+        let msg = ClientMsg::SendInput {
+            pane: PaneId(7),
+            bytes: vec![b'h', b'i'],
+        };
+        let bytes = encode(&msg).unwrap();
+        let back: ClientMsg = decode(&bytes[4..]).unwrap();
+        match back {
+            ClientMsg::SendInput { pane, bytes } => {
+                assert_eq!(pane, PaneId(7));
+                assert_eq!(bytes, b"hi");
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn frame_length_matches_payload() {
+        let msg = ClientMsg::ListSessions;
+        let frame = encode(&msg).unwrap();
+        let len = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+        assert_eq!(len + 4, frame.len());
+    }
+}
