@@ -7,6 +7,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, OnceLock},
 };
 
@@ -21,11 +22,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
-use ratatui_image::{
-    StatefulImage,
-    picker::{Picker, ProtocolType},
-    protocol::StatefulProtocol,
-};
+use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
 use syntect::{
     easy::HighlightLines,
     highlighting::{FontStyle, ThemeSet},
@@ -46,6 +43,14 @@ pub struct ExplorerTab {
     show_hidden: bool,
     preview: Preview,
     picker: Picker,
+    /// Whether the `chafa` binary is on `$PATH`. Detected once at
+    /// construction. When true and the picker resolved to halfblocks
+    /// mode (the common path inside Zellij / tmux / non-graphics
+    /// terminals), image previews shell out to chafa instead of
+    /// using `ratatui-image`'s built-in halfblocks renderer — chafa
+    /// uses richer unicode blocks (sextants, quadrants, half-blocks)
+    /// for roughly 4× the apparent resolution.
+    chafa_available: bool,
     edit: Option<Buffer>,
     pending_action: Option<TabAction>,
     lsp: Arc<LspManager>,
@@ -91,7 +96,14 @@ enum Preview {
     Dir(Vec<Entry>),
     Binary(u64),
     Image(Box<StatefulProtocol>),
-    ImageUnsupported,
+    /// Cell-based image preview rendered via the `chafa` external
+    /// binary. The path lives on the variant so we can re-run chafa
+    /// at the current preview-pane dimensions; `cache` holds the last
+    /// (cols, rows, lines) so we skip the fork+exec on idle frames.
+    Chafa {
+        path: PathBuf,
+        cache: Option<(u16, u16, Vec<Line<'static>>)>,
+    },
     External { kind: &'static str, size: u64 },
     Empty,
     Error(String),
@@ -109,6 +121,7 @@ impl ExplorerTab {
             show_hidden: false,
             preview: Preview::Empty,
             picker,
+            chafa_available: detect_chafa(),
             edit: None,
             pending_action: None,
             lsp,
@@ -200,8 +213,15 @@ impl ExplorerTab {
     }
 
     fn load_svg(&self, path: &Path) -> Preview {
-        if matches!(self.picker.protocol_type(), ProtocolType::Halfblocks) {
-            return Preview::ImageUnsupported;
+        // Chafa supports SVG natively (per `chafa --version` loaders),
+        // so when we're in halfblocks mode we can skip the resvg
+        // rasterization entirely and hand the SVG path straight to
+        // chafa for a sharper symbol-based render.
+        if self.chafa_available && self.picker_is_halfblocks() {
+            return Preview::Chafa {
+                path: path.to_path_buf(),
+                cache: None,
+            };
         }
         let bytes = match fs::read(path) {
             Ok(b) => b,
@@ -239,13 +259,20 @@ impl ExplorerTab {
     }
 
     fn load_image(&self, path: &Path) -> Preview {
-        if matches!(self.picker.protocol_type(), ProtocolType::Halfblocks) {
-            return Preview::ImageUnsupported;
-        }
         match fs::metadata(path) {
             Ok(m) if m.len() > IMAGE_BYTE_LIMIT => return Preview::Binary(m.len()),
             Err(e) => return Preview::Error(e.to_string()),
             _ => {}
+        }
+        // Halfblocks via ratatui-image is the universal fallback, but
+        // chafa renders the same image with quadrants / sextants / etc.
+        // for ~4× the visible detail per cell. Prefer it whenever the
+        // picker resolved to halfblocks and chafa is installed.
+        if self.chafa_available && self.picker_is_halfblocks() {
+            return Preview::Chafa {
+                path: path.to_path_buf(),
+                cache: None,
+            };
         }
         let reader = match image::ImageReader::open(path)
             .and_then(|r| r.with_guessed_format())
@@ -257,6 +284,13 @@ impl ExplorerTab {
             Ok(img) => Preview::Image(Box::new(self.picker.new_resize_protocol(img))),
             Err(e) => Preview::Error(e.to_string()),
         }
+    }
+
+    fn picker_is_halfblocks(&self) -> bool {
+        matches!(
+            self.picker.protocol_type(),
+            ratatui_image::picker::ProtocolType::Halfblocks
+        )
     }
 
     fn enter(&mut self) {
@@ -1373,49 +1407,28 @@ fn render_preview(frame: &mut Frame, area: Rect, preview: &mut Preview) {
         Preview::Image(proto) => {
             frame.render_stateful_widget(StatefulImage::default(), inner, proto.as_mut());
         }
-        Preview::ImageUnsupported => {
-            let lines = vec![
-                Line::from(Span::styled(
-                    "image preview not supported",
-                    Style::default().fg(Color::LightYellow).bold(),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "this terminal lacks an inline-graphics protocol.",
-                    Style::default().fg(Color::Gray),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "recommended terminals:",
-                    Style::default().fg(Color::DarkGray),
-                )),
-                Line::from(vec![
-                    Span::styled("  • ", Style::default().fg(Color::DarkGray)),
-                    Span::styled("Kitty", Style::default().fg(Color::LightMagenta).bold()),
-                    Span::styled(" — kitty graphics protocol", Style::default().fg(Color::Gray)),
-                ]),
-                Line::from(vec![
-                    Span::styled("  • ", Style::default().fg(Color::DarkGray)),
-                    Span::styled("Ghostty", Style::default().fg(Color::LightMagenta).bold()),
-                    Span::styled(" — kitty graphics protocol", Style::default().fg(Color::Gray)),
-                ]),
-                Line::from(vec![
-                    Span::styled("  • ", Style::default().fg(Color::DarkGray)),
-                    Span::styled("WezTerm", Style::default().fg(Color::LightMagenta).bold()),
-                    Span::styled(" — kitty + iTerm2 + sixel", Style::default().fg(Color::Gray)),
-                ]),
-                Line::from(vec![
-                    Span::styled("  • ", Style::default().fg(Color::DarkGray)),
-                    Span::styled("iTerm2", Style::default().fg(Color::LightMagenta).bold()),
-                    Span::styled(" — iTerm2 inline images", Style::default().fg(Color::Gray)),
-                ]),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "note: zellij and tmux often block these protocols.",
-                    Style::default().fg(Color::DarkGray).italic(),
-                )),
-            ];
-            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        Preview::Chafa { path, cache } => {
+            let cols = inner.width;
+            let rows = inner.height;
+            if cols == 0 || rows == 0 {
+                return;
+            }
+            let needs_render = match cache {
+                Some((c, r, _)) => *c != cols || *r != rows,
+                None => true,
+            };
+            if needs_render {
+                let lines = run_chafa(path, cols, rows).unwrap_or_else(|e| {
+                    vec![Line::from(Span::styled(
+                        format!("chafa: {e}"),
+                        Style::default().fg(Color::Red),
+                    ))]
+                });
+                *cache = Some((cols, rows, lines));
+            }
+            if let Some((_, _, lines)) = cache.as_ref() {
+                frame.render_widget(Paragraph::new(lines.clone()), inner);
+            }
         }
         Preview::External { kind, size } => {
             let lines = vec![
@@ -1504,4 +1517,171 @@ fn syntax_set() -> &'static SyntaxSet {
 fn theme_set() -> &'static ThemeSet {
     static T: OnceLock<ThemeSet> = OnceLock::new();
     T.get_or_init(ThemeSet::load_defaults)
+}
+
+/// Is the `chafa` binary on `$PATH`? Checked once at startup via
+/// `chafa --version`; we don't probe again. If the user installs
+/// chafa later, they'll need to restart kludge — keeping the check
+/// out of the hot preview path is worth that small inconvenience.
+fn detect_chafa() -> bool {
+    Command::new("chafa")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Shell out to chafa to render an image into ANSI-colored unicode
+/// blocks fitting the given preview-pane dimensions, then parse the
+/// output into ratatui spans. Errors bubble up as a string so the
+/// render path can surface them inline.
+fn run_chafa(path: &Path, cols: u16, rows: u16) -> Result<Vec<Line<'static>>, String> {
+    let output = Command::new("chafa")
+        .args([
+            "--format=symbols",
+            "--animate=off",
+            "--polite=on",
+            &format!("--size={}x{}", cols, rows),
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("spawn: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(if stderr.is_empty() {
+            format!("exit {}", output.status)
+        } else {
+            stderr.trim().to_string()
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_chafa_ansi(&text))
+}
+
+/// Tiny ANSI parser for the subset of escapes chafa emits with
+/// `--format=symbols`: `\x1b[…m` SGR for foreground / background
+/// colors (16-color, 256-color, 24-bit). Other CSI escapes are
+/// dropped; visible unicode passes through unchanged.
+fn parse_chafa_ansi(s: &str) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut text = String::new();
+    let mut style = Style::default();
+
+    let flush_text = |text: &mut String, spans: &mut Vec<Span<'static>>, style: Style| {
+        if !text.is_empty() {
+            spans.push(Span::styled(std::mem::take(text), style));
+        }
+    };
+
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => {
+                flush_text(&mut text, &mut spans, style);
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    let mut params = String::new();
+                    let mut final_byte = None;
+                    for p in chars.by_ref() {
+                        if p.is_ascii_alphabetic() {
+                            final_byte = Some(p);
+                            break;
+                        }
+                        params.push(p);
+                    }
+                    if final_byte == Some('m') {
+                        apply_sgr(&params, &mut style);
+                    }
+                }
+            }
+            '\n' => {
+                flush_text(&mut text, &mut spans, style);
+                lines.push(Line::from(std::mem::take(&mut spans)));
+            }
+            '\r' => {} // chafa shouldn't emit CR, but ignore if it does
+            _ => text.push(c),
+        }
+    }
+    flush_text(&mut text, &mut spans, style);
+    if !spans.is_empty() {
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+fn apply_sgr(params: &str, style: &mut Style) {
+    let parts: Vec<u16> = params
+        .split(';')
+        .map(|p| p.parse::<u16>().unwrap_or(0))
+        .collect();
+    let mut i = 0;
+    while i < parts.len() {
+        let n = parts[i];
+        match n {
+            0 => *style = Style::default(),
+            // Chafa toggles `\x1b[7m` (reverse) frequently — it picks
+            // a unicode symbol whose "ink" sits on whichever side
+            // (fg/bg) better matches the cell's dominant color, then
+            // flips reverse to make the colors line up. Without
+            // honoring this the rendered image looks inverted in
+            // patches.
+            7 => *style = style.add_modifier(Modifier::REVERSED),
+            27 => *style = style.remove_modifier(Modifier::REVERSED),
+            30..=37 => style.fg = Some(ansi_color(n - 30)),
+            40..=47 => style.bg = Some(ansi_color(n - 40)),
+            90..=97 => style.fg = Some(ansi_color(n - 90 + 8)),
+            100..=107 => style.bg = Some(ansi_color(n - 100 + 8)),
+            38 | 48 => match parts.get(i + 1).copied() {
+                Some(2) if parts.len() >= i + 5 => {
+                    let r = parts[i + 2] as u8;
+                    let g = parts[i + 3] as u8;
+                    let b = parts[i + 4] as u8;
+                    let color = Color::Rgb(r, g, b);
+                    if n == 38 {
+                        style.fg = Some(color);
+                    } else {
+                        style.bg = Some(color);
+                    }
+                    i += 4;
+                }
+                Some(5) if parts.len() >= i + 3 => {
+                    let color = Color::Indexed(parts[i + 2] as u8);
+                    if n == 38 {
+                        style.fg = Some(color);
+                    } else {
+                        style.bg = Some(color);
+                    }
+                    i += 2;
+                }
+                _ => {}
+            },
+            _ => {} // bold/italic/etc. — chafa doesn't use these for symbols mode
+        }
+        i += 1;
+    }
+}
+
+fn ansi_color(n: u16) -> Color {
+    match n {
+        0 => Color::Black,
+        1 => Color::Red,
+        2 => Color::Green,
+        3 => Color::Yellow,
+        4 => Color::Blue,
+        5 => Color::Magenta,
+        6 => Color::Cyan,
+        7 => Color::Gray,
+        8 => Color::DarkGray,
+        9 => Color::LightRed,
+        10 => Color::LightGreen,
+        11 => Color::LightYellow,
+        12 => Color::LightBlue,
+        13 => Color::LightMagenta,
+        14 => Color::LightCyan,
+        15 => Color::White,
+        n => Color::Indexed(n as u8),
+    }
 }

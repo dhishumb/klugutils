@@ -4,6 +4,49 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] — 2026-05-22
+
+Files-tab image previews work everywhere now — including inside
+Zellij and other multiplexers that block the kitty / sixel / iTerm2
+capability probes. The previous build silently showed an "image
+preview not supported" placeholder whenever detection fell back to
+halfblocks; this release renders the image regardless of protocol
+and routes through `chafa` (when installed) for sharper symbol-based
+cell rendering than ratatui-image's built-in halfblocks.
+
+### Added
+
+- **`[explorer] image_protocol`** config option in `~/.kludge/config.toml`.
+  `"auto"` (default) probes the terminal at startup; `"kitty"`,
+  `"sixel"`, `"iterm2"`, or `"halfblocks"` forces a specific protocol
+  for setups where detection misfires (Zellij+Ghostty being the
+  recurring case).
+- **`chafa` integration** for the cell-based render path. When the
+  picker resolves to halfblocks mode and `chafa` is on `$PATH`, the
+  Files tab shells out to `chafa --format=symbols` and parses the
+  ANSI-colored output into ratatui spans for ~4× the apparent
+  resolution of plain halfblocks. SVGs route through chafa directly
+  (chafa has its own SVG loader, so resvg rasterization is skipped
+  on that path). Cached by (path, pane cols, pane rows) so resizing
+  re-renders but idle frames are free.
+
+### Fixed
+
+- **Image preview placeholder bypass.** The `Halfblocks` short-circuit
+  in `load_image` / `load_svg` is gone; the explorer now renders an
+  actual preview in every detected protocol mode. The
+  `Preview::ImageUnsupported` variant and its long-form "recommended
+  terminals" message have been removed.
+- **Garbage in shell scrollback on kludge exit.** The kitty graphics
+  capability query (`\x1b_Gi=…,a=q,…;AAAA\x1b\\`) emitted by
+  `ratatui-image`'s `Picker::from_query_stdio()` would leak its
+  payload into the primary scrollback when a multiplexer ate only
+  the APC introducer. The picker call is now wrapped in
+  `\x1b7` (DECSC) + `\x1b8\x1b[J` (DECRC + erase-to-end) so any
+  partially-consumed query bytes get wiped before kludge enters
+  the alternate screen. Setting `image_protocol = "halfblocks"`
+  skips the probe entirely.
+
 ## [1.2.1] — 2026-05-17
 
 Wordmark follow-up — the chat pane's startup line was still printing

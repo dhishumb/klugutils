@@ -13,7 +13,7 @@ use app::App;
 use kludge_config::Config;
 use kludge_lsp::LspManager;
 use kludge_storage::{KvStore, LanceStore, SledStore, VectorStore};
-use ratatui_image::picker::Picker;
+use ratatui_image::picker::{Picker, ProtocolType};
 use runtime::Runtime;
 
 fn main() -> color_eyre::Result<()> {
@@ -38,7 +38,8 @@ fn main() -> color_eyre::Result<()> {
         _ => {}
     }
 
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    let (config, config_warning) = Config::load_or_default();
+    let picker = build_picker(&config.explorer.image_protocol);
     let runtime = Runtime::spawn();
     let lsp = Arc::new(LspManager::new(runtime.handle().clone()));
 
@@ -51,8 +52,6 @@ fn main() -> color_eyre::Result<()> {
     );
     let kv: Arc<dyn KvStore> = lance.clone();
     let vec: Arc<dyn VectorStore> = lance;
-
-    let (config, config_warning) = Config::load_or_default();
     let (keymap, keymap_warnings) = keymaps::load();
     let config = Arc::new(config);
     let mut app = App::new(
@@ -236,6 +235,44 @@ fn install_tty_signal_ignores() {
 
 #[cfg(not(unix))]
 fn install_tty_signal_ignores() {}
+
+/// Build the `ratatui-image` Picker, honoring `[explorer] image_protocol`.
+///
+/// Wraps `Picker::from_query_stdio` with DECSC/DECRC + erase-to-end so any
+/// bytes the capability query leaks (when the terminal or multiplexer
+/// only partially understands the APC framing — Zellij is the recurring
+/// offender) get wiped from the primary scrollback before kludge enters
+/// the alternate screen. Without this you see literal
+/// `Gi=...,a=q,...AAAA` text on shell exit.
+///
+/// An explicit `"halfblocks"` setting skips the probe entirely (no
+/// stdout writes, no leak risk). Other explicit values run the probe
+/// (to capture font-size) then force the requested protocol — useful
+/// inside Zellij + a kitty-capable terminal where detection misfires.
+fn build_picker(image_protocol: &str) -> Picker {
+    use std::io::{self, Write};
+
+    let raw = image_protocol.trim().to_ascii_lowercase();
+    if raw == "halfblocks" {
+        return Picker::halfblocks();
+    }
+
+    let mut stdout = io::stdout();
+    let _ = stdout.write_all(b"\x1b7");
+    let _ = stdout.flush();
+    let mut picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    let _ = stdout.write_all(b"\x1b8\x1b[J");
+    let _ = stdout.flush();
+
+    match raw.as_str() {
+        "" | "auto" => {}
+        "kitty" => picker.set_protocol_type(ProtocolType::Kitty),
+        "sixel" => picker.set_protocol_type(ProtocolType::Sixel),
+        "iterm2" | "iterm" => picker.set_protocol_type(ProtocolType::Iterm2),
+        _ => {} // unknown values: log nothing, keep detected protocol
+    }
+    picker
+}
 
 fn install_panic_hook() {
     let original = std::panic::take_hook();

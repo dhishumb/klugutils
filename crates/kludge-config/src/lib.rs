@@ -26,6 +26,7 @@ pub struct Config {
     pub coder: CoderConfig,
     pub git: GitConfig,
     pub editor: EditorConfig,
+    pub explorer: ExplorerConfig,
     pub toonsmith: ToonsmithConfig,
     pub yoink: YoinkConfig,
 }
@@ -56,6 +57,29 @@ impl EditorConfig {
         match self.leader.as_str() {
             "space" | "Space" | " " => ' ',
             s => s.chars().next().unwrap_or(' '),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExplorerConfig {
+    /// Image protocol override for the Files-tab preview pane.
+    /// `"auto"` (default) — query the terminal via ratatui-image. The
+    /// query is fragile inside multiplexers like Zellij that don't
+    /// passthrough kitty/sixel capability probes, in which case
+    /// detection falls back to halfblocks (colored unicode-block
+    /// rendering, like yazi's chafa). Set explicitly when you know
+    /// your terminal supports a particular protocol and detection
+    /// is misfiring: `"kitty"`, `"sixel"`, `"iterm2"`, or
+    /// `"halfblocks"` to force the universal cell-based fallback.
+    pub image_protocol: String,
+}
+
+impl Default for ExplorerConfig {
+    fn default() -> Self {
+        Self {
+            image_protocol: "auto".into(),
         }
     }
 }
@@ -313,6 +337,7 @@ impl Default for Config {
             coder: CoderConfig::default(),
             git: GitConfig::default(),
             editor: EditorConfig::default(),
+            explorer: ExplorerConfig::default(),
             toonsmith: ToonsmithConfig::default(),
             yoink: YoinkConfig::default(),
         }
@@ -636,6 +661,21 @@ repos = []
 leader        = "space"
 # "absolute" (default), "relative", "off".
 line_numbers  = "absolute"
+
+# Files tab — three-pane yazi-style explorer.
+[explorer]
+# Image preview protocol. `"auto"` queries the terminal at startup;
+# falls back to halfblocks (colored unicode-block rendering, like
+# yazi's chafa) when detection fails. Set explicitly to bypass the
+# probe — useful inside multiplexers like Zellij/tmux that block
+# capability queries even when the outer terminal supports a real
+# graphics protocol:
+#   "auto"       — detect at startup (default)
+#   "kitty"      — kitty graphics protocol (Kitty, Ghostty, WezTerm)
+#   "iterm2"     — iTerm2 inline images (iTerm2, WezTerm)
+#   "sixel"      — sixel (xterm, foot, WezTerm, Konsole)
+#   "halfblocks" — universal colored-block fallback
+image_protocol = "auto"
 
 # Yoink tab — read-only viewer for a yoink password vault. Edits live
 # in the standalone yoink TUI; the tab here just decrypts and copies.
