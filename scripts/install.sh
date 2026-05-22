@@ -126,8 +126,34 @@ else
     warn "smoke test failed — \`$BIN_DIR/pyre --version\` did not run cleanly"
 fi
 
-# 3. Upgrade mode stops here — leave config alone.
+# 2b. macOS-only: build & install Pyre.app so the Dock / Launchpad /
+# Cmd-Tab show the real pyre icon. The .app is a thin shim around
+# the binary we just installed, so updates flow through automatically.
+maybe_install_macapp() {
+    if [[ "${PYRE_SKIP_MACAPP:-0}" == "1" ]]; then
+        info "PYRE_SKIP_MACAPP=1 — skipping Pyre.app build"
+        return
+    fi
+    if [[ "$(uname -s)" != "Darwin" ]]; then return; fi
+    if [[ ! -x "$REPO_ROOT/scripts/macapp.sh" ]]; then return; fi
+    if [[ ! -f "$REPO_ROOT/assets/pyre.icns" ]]; then
+        info "no assets/pyre.icns in tree — skipping Pyre.app build"
+        info "(rebuild it with \`iconutil -c icns assets/pyre.iconset -o assets/pyre.icns\`)"
+        return
+    fi
+    info "building Pyre.app for the Dock + Launchpad…"
+    if "$REPO_ROOT/scripts/macapp.sh" --install >/dev/null 2>&1; then
+        ok "installed /Applications/Pyre.app (drag onto Dock to pin)"
+    else
+        warn "Pyre.app build/install failed — pyre still works from CLI"
+        warn "(run \`./scripts/macapp.sh\` directly for the error)"
+    fi
+}
+
+# 3. Upgrade mode stops here — leave config alone (but still refresh
+# the Mac .app so its shim points at the new binary).
 if [[ "$MODE" == "upgrade" ]]; then
+    maybe_install_macapp
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
         *)
@@ -193,6 +219,9 @@ url   = "http://localhost:11434"
 EOF
     ok "wrote default config to $CONFIG_FILE"
 fi
+
+# 4b. Build & install Pyre.app (macOS only — silently no-ops elsewhere).
+maybe_install_macapp
 
 # 5. Tell the user what to do next.
 echo

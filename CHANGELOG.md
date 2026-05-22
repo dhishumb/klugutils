@@ -4,6 +4,53 @@ All notable changes to pyre will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); pyre follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] — 2026-05-22
+
+Patch release: app icon support in the OS chrome + an opt-out for the
+`TERM_PROGRAM=ghostty` masquerade.
+
+### Added
+
+- **Window icon** baked into the GUI binary (`include_bytes!` of the
+  256×256 PNG) so the macOS title-bar and Linux/Windows taskbars all
+  show the pyre flame.
+- **macOS `.app` bundle support** — new `scripts/macapp.sh` builds
+  `dist/Pyre.app` (or `--install` drops it in `/Applications`). The
+  bundle is a 6 KiB shim around the installed binary so Dock /
+  Launchpad / ⌘-Tab pick up the proper icon via
+  `Contents/Resources/pyre.icns` + `Info.plist`.
+- **Generated `assets/pyre.icns`** — multi-size iconset produced from
+  the SVG via `rsvg-convert` + `iconutil`. Shipped in release tarballs
+  so end users can build the .app without a working svg toolchain.
+- **`PYRE_TERM_PROGRAM` env knob** (read by `pyred` on shell spawn).
+  Defaults to `"ghostty"` so image-preview detection keeps working;
+  setting it to `"pyre"` (or anything non-ghostty) drops the
+  Kitty hint env vars too. Lets users opt out when a shell's
+  Ghostty-integration script gets in the way.
+- **`--version` / `-V`** on every binary (`pyre`, `pyred`, `pyre-ai`).
+  Release script smoke-tests them before tarballing.
+
+### Changed
+
+- `scripts/install.sh` runs `scripts/macapp.sh --install` on macOS by
+  default — both fresh installs and `--upgrade` refreshes. Skip with
+  `PYRE_SKIP_MACAPP=1`.
+- `scripts/release.sh` bundles `assets/pyre.icns` + `scripts/macapp.sh`
+  into the tarball alongside the existing payload.
+
+### Fixed
+
+- Resize chord arrow mapping was inverted relative to the divider
+  naming convention. `⌘⇧← / →` now resizes side-by-side splits
+  (`|`); `⌘⇧↑ / ↓` resizes stacked splits (`—`).
+- Split-creation chord aligned with the help text + Ghostty
+  convention: `⌘d` / `⌘i` create side-by-side; `⌘⇧d` / `⌘⇧i`
+  create stacked.
+- `⌘⇧Q` chord (clear-all-sessions) moved to `⌘⇧X` to dodge the
+  macOS Log-Out global shortcut.
+
+[0.1.1]: https://github.com/dhishumb/pyre/releases/tag/v0.1.1
+
 ## [0.1.0] — 2026-05-19
 
 Initial public release. Everything below is the surface area pyre ships

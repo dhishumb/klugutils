@@ -121,9 +121,19 @@ impl Pane {
         // truly need to know it's pyre check `PYRE=1` which we still set.
         // `KITTY_WINDOW_ID` is the other common env-sniff target — present
         // on any Kitty-spec terminal — so we set it too.
-        cmd.env("TERM_PROGRAM", "ghostty");
+        //
+        // The masquerade can be turned off via `PYRE_TERM_PROGRAM=pyre`
+        // (or any other value). Useful when a shell rc has a Ghostty
+        // integration block that conflicts with pyre — drop back to
+        // `pyre` to keep the env clean at the cost of image-preview
+        // tools needing manual configuration.
+        let term_program =
+            std::env::var("PYRE_TERM_PROGRAM").unwrap_or_else(|_| "ghostty".into());
+        cmd.env("TERM_PROGRAM", &term_program);
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
-        cmd.env("KITTY_WINDOW_ID", "pyre");
+        if term_program == "ghostty" || std::env::var("PYRE_KITTY_HINT").is_ok() {
+            cmd.env("KITTY_WINDOW_ID", "pyre");
+        }
         // Strip a few env vars that bleed in from whichever terminal launched
         // pyre, so the child shell starts close to a clean macOS Terminal.app
         // / iTerm baseline. These specifically trigger node-version prompt

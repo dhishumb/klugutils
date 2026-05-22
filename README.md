@@ -84,7 +84,7 @@ Features at a glance:
 
 ```sh
 # Pick your triple from the release page; example for Apple Silicon:
-VERSION=0.1.0
+VERSION=0.1.1
 TRIPLE=aarch64-apple-darwin
 curl -L -O https://github.com/dhishumb/pyre/releases/download/v${VERSION}/pyre-${VERSION}-${TRIPLE}.tar.gz
 tar xzf pyre-${VERSION}-${TRIPLE}.tar.gz
@@ -98,8 +98,14 @@ PYRE_BIN=. ./scripts/install.sh --upgrade # binary-only update
 `~/.local/bin/` by default. Override with `PREFIX=/usr/local` or
 `PYRE_CONFIG_DIR=<dir>`.
 
+On macOS the installer also drops `/Applications/Pyre.app` — a thin
+shim around the binary so the Dock, Launchpad, and ⌘-Tab show the
+real pyre flame instead of the generic Terminal icon. Drag it onto
+the Dock once to pin. Skip with `PYRE_SKIP_MACAPP=1` if you'd rather
+launch from CLI only.
+
 ```sh
-pyre --version   # → pyre 0.1.0
+pyre --version   # → pyre 0.1.1
 ```
 
 ### Build from source
@@ -107,7 +113,7 @@ pyre --version   # → pyre 0.1.0
 ```sh
 git clone https://github.com/dhishumb/pyre.git
 cd pyre
-git checkout v0.1.0
+git checkout v0.1.1
 ./scripts/install.sh
 ```
 

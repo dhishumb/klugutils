@@ -130,8 +130,17 @@ for b in "${BINS[@]}"; do
     install -m 755 "target/release/$b" "$STAGE/$b"
 done
 install -m 755 scripts/install.sh "$STAGE/scripts/install.sh"
+if [[ -f scripts/macapp.sh ]]; then
+    install -m 755 scripts/macapp.sh "$STAGE/scripts/macapp.sh"
+fi
 if [[ -f assets/pyre.svg ]]; then
     cp assets/pyre.svg "$STAGE/assets/pyre.svg"
+fi
+# Ship the prebuilt .icns so the macOS .app can be built from the
+# tarball without needing rsvg-convert / iconutil on the user's
+# machine.
+if [[ -f assets/pyre.icns ]]; then
+    cp assets/pyre.icns "$STAGE/assets/pyre.icns"
 fi
 for f in README.md CHANGELOG.md LICENSE; do
     if [[ -f "$f" ]]; then

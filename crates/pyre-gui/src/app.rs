@@ -607,6 +607,15 @@ impl ApplicationHandler<UserEvent> for App {
             .with_decorations(self.config.window.decorations)
             .with_maximized(self.config.window.maximized)
             .with_visible(false);
+        // Bake the pyre icon into the binary so the window has its own
+        // identity in the OS title bar / taskbar / Cmd-Tab switcher.
+        // On macOS this doesn't change the dock icon (that needs a
+        // `.app` bundle or an NSApplication call) but it does mean
+        // the small icon in the window title chrome is pyre's flame.
+        // On Linux WMs this is the taskbar icon directly.
+        if let Some(icon) = load_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
         // Only pin an initial size when we're NOT maximizing — on macOS the
         // combination of `with_maximized(true)` + `with_inner_size(small)`
         // can leave the window logically large but the inner_size stuck at
@@ -2910,6 +2919,19 @@ fn display_path(p: &std::path::Path) -> String {
         }
     }
     p.display().to_string()
+}
+
+/// Load the pyre app icon (baked into the binary at compile time) into
+/// a `winit::window::Icon`. Returns `None` if decoding fails — the
+/// window just falls back to the platform default, which is a degraded
+/// experience but never a launch blocker.
+fn load_window_icon() -> Option<winit::window::Icon> {
+    // 256×256 is the largest size winit will use on most platforms;
+    // baking the smallest sufficient PNG keeps the binary slim.
+    const ICON_PNG: &[u8] = include_bytes!("../../../assets/pyre-256.png");
+    let img = image::load_from_memory(ICON_PNG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
 /// Resolve the absolute path to the `pyre-ai` binary. Precedence:
