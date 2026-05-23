@@ -100,7 +100,17 @@ else
     info "shim will exec: $RESOLVED"
 fi
 
-VERSION="$(grep -E '^version = ' Cargo.toml | head -1 | sed -E 's/^version = "([^"]+)"/\1/')"
+# Version: prefer the source-tree's Cargo.toml when we're running from
+# a checkout; fall back to the resolved binary's `--version` output for
+# release-tarball flows where there's no Cargo.toml in tree.
+VERSION=""
+if [[ -f "Cargo.toml" ]]; then
+    VERSION="$(grep -E '^version = ' Cargo.toml | head -1 | sed -E 's/^version = "([^"]+)"/\1/')"
+fi
+if [[ -z "$VERSION" && -n "$RESOLVED" ]]; then
+    VERSION="$("$RESOLVED" --version 2>/dev/null | awk '{print $2}')"
+fi
+VERSION="${VERSION:-0.0.0}"
 
 # Stage.
 DEFAULT_TARGET="$REPO_ROOT/dist"
