@@ -6,7 +6,7 @@ description = "kludge DB tab — read-only browser + vector search (addon, featu
 license = "MIT"
 
 [dependencies]
-kludge-agents  = { path = "../kludge-agents" }
+kludge-agents  = { path = "../kludge-agents", default-features = false }
 kludge-storage = { path = "../kludge-storage" }
 kludge-tab-api = { path = "../kludge-tab-api" }
 

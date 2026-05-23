@@ -10,7 +10,17 @@ use kludge_config::AgentConfig;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{AgentEvent, Session, Usage, UserMsg, estimate_tokens, render_context_block};
+use super::{AgentEvent, AgentFactory, Session, Usage, UserMsg, estimate_tokens, render_context_block};
+
+pub struct EchoFactory;
+impl AgentFactory for EchoFactory {
+    fn kind(&self) -> &str {
+        "echo"
+    }
+    fn spawn(&self, cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
+        Ok(spawn(cfg, rt))
+    }
+}
 
 pub fn spawn(cfg: &AgentConfig, rt: &Handle) -> Session {
     let (event_tx, event_rx) = mpsc::channel::<AgentEvent>();

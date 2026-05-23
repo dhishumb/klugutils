@@ -71,12 +71,84 @@ pub struct Session {
     pub event_rx: mpsc::Receiver<AgentEvent>,
 }
 
+/// Spawns a `Session` for a given `kind`. Each built-in (echo / acp /
+/// ollama) provides an impl in its own module; addon crates can
+/// implement this for new kinds (e.g. `azure-oauth`) and register the
+/// factory with `AgentRegistry::register` at App startup.
+pub trait AgentFactory: Send + Sync {
+    fn kind(&self) -> &str;
+    fn spawn(&self, cfg: &AgentConfig, rt: &Handle) -> Result<Session, String>;
+}
+
+/// Indexed collection of `AgentFactory`s, keyed by `kind()`. Used by
+/// `AgentManager` to dispatch agent spawns through plug-in factories.
+/// `with_builtins()` is the typical entry point; addon crates call
+/// `register` to add their kinds before the manager starts.
+pub struct AgentRegistry {
+    factories: Vec<Box<dyn AgentFactory>>,
+}
+
+impl AgentRegistry {
+    pub fn empty() -> Self {
+        Self {
+            factories: Vec::new(),
+        }
+    }
+
+    /// Registry seeded with every kind that ships in `kludge-agents`
+    /// itself: echo, acp, ollama.
+    pub fn with_builtins() -> Self {
+        let mut r = Self::empty();
+        r.register(Box::new(echo::EchoFactory));
+        r.register(Box::new(acp::AcpFactory));
+        r.register(Box::new(ollama::OllamaFactory));
+        r
+    }
+
+    /// Insert (or replace) the factory for `kind()`. Last writer wins —
+    /// addons can override a built-in by registering after `with_builtins`.
+    pub fn register(&mut self, f: Box<dyn AgentFactory>) {
+        let k = f.kind().to_string();
+        self.factories.retain(|x| x.kind() != k);
+        self.factories.push(f);
+    }
+
+    /// Dispatch on `cfg.kind`. Returns an "unknown agent kind" error
+    /// when no factory is registered — symmetrical with the legacy
+    /// `spawn_session` shape so call sites need no error-handling tweaks.
+    pub fn spawn(&self, cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
+        for f in &self.factories {
+            if f.kind() == cfg.kind {
+                return f.spawn(cfg, rt);
+            }
+        }
+        Err(format!("unknown agent kind: {}", cfg.kind))
+    }
+
+    /// All registered kinds, in registration order. Useful for `!agents`
+    /// listings and diagnostic dumps.
+    pub fn kinds(&self) -> Vec<&str> {
+        self.factories.iter().map(|f| f.kind()).collect()
+    }
+}
+
+impl Default for AgentRegistry {
+    fn default() -> Self {
+        Self::with_builtins()
+    }
+}
+
 /// Owns the configuration and currently-live sessions. Sessions are spawned
 /// lazily on first use and cached per-agent.
 pub struct AgentManager {
     config: Arc<Config>,
     rt: Handle,
     sessions: std::collections::BTreeMap<String, Session>,
+    /// Tracks the model each cached session was spawned with so
+    /// `prompt_with_model` can decide whether to reuse or respawn.
+    /// Parallel to `sessions` — same keys, same lifetimes.
+    session_models: std::collections::BTreeMap<String, Option<String>>,
+    registry: Arc<AgentRegistry>,
     /// Auto-generated kludge help (keymap + tab descriptions). When set,
     /// it's prepended to the system prompt of any agent whose `roles`
     /// list includes `"help"` — so the user can ask "how do I make a
@@ -86,10 +158,23 @@ pub struct AgentManager {
 
 impl AgentManager {
     pub fn new(config: Arc<Config>, rt: Handle) -> Self {
+        Self::with_registry(config, rt, Arc::new(AgentRegistry::with_builtins()))
+    }
+
+    /// Like `new`, but the caller picks the registry — used by the app
+    /// shell to install addon factories (e.g. `agent-azure-oauth`)
+    /// behind feature flags before any session is spawned.
+    pub fn with_registry(
+        config: Arc<Config>,
+        rt: Handle,
+        registry: Arc<AgentRegistry>,
+    ) -> Self {
         Self {
             config,
             rt,
             sessions: Default::default(),
+            session_models: Default::default(),
+            registry,
             help_text: None,
         }
     }
@@ -111,6 +196,7 @@ impl AgentManager {
         // Killing every cached session is the simplest correct thing — the
         // agent list / commands / shims may all have changed.
         self.sessions.clear();
+        self.session_models.clear();
         self.config = config;
     }
 
@@ -126,6 +212,7 @@ impl AgentManager {
 
     /// Drop the cached session for `agent_name`, if any.
     pub fn reset(&mut self, agent_name: &str) -> bool {
+        self.session_models.remove(agent_name);
         self.sessions.remove(agent_name).is_some()
     }
 
@@ -147,6 +234,7 @@ impl AgentManager {
     pub fn reset_all(&mut self) -> usize {
         let n = self.sessions.len();
         self.sessions.clear();
+        self.session_models.clear();
         n
     }
 
@@ -160,15 +248,33 @@ impl AgentManager {
         ctx: Option<ChatContext>,
         attachments: Vec<Attachment>,
     ) -> Result<&Session, String> {
-        let cfg = self.config.agent(agent_name);
-        let base_prompt = cfg.and_then(|a| a.system_prompt.clone());
-        let wants_help = cfg
+        self.prompt_with_model(agent_name, None, text, ctx, attachments)
+    }
+
+    /// Like `prompt`, but transiently overrides the agent's model for
+    /// this and subsequent sends until the override changes again.
+    ///
+    /// When `model_override` differs from the model the cached session
+    /// was spawned with, the cached session is dropped and a fresh one
+    /// is spawned with `cfg.model = Some(model_override)`. The kind-
+    /// specific spawn closure (ollama / azure-oauth / etc.) bakes the
+    /// model into its hot loop, so respawn is the only correct way to
+    /// switch. For agents whose model is structural (ACP via `command`),
+    /// the override is silently ignored — the agent kind's spawn
+    /// function is free to interpret `cfg.model` however it wants.
+    pub fn prompt_with_model(
+        &mut self,
+        agent_name: &str,
+        model_override: Option<&str>,
+        text: String,
+        ctx: Option<ChatContext>,
+        attachments: Vec<Attachment>,
+    ) -> Result<&Session, String> {
+        let cfg_ref = self.config.agent(agent_name);
+        let base_prompt = cfg_ref.and_then(|a| a.system_prompt.clone());
+        let wants_help = cfg_ref
             .map(|a| a.roles.iter().any(|r| r == "help"))
             .unwrap_or(false);
-        // Prepend the auto-generated kludge help (keymap + tab descriptions)
-        // for agents that opt in via `roles = [..., "help", ...]`. Coding
-        // agents don't need it muddying their context; the local ollama
-        // `chat` agent does.
         let system_prompt = match (wants_help, self.help_text.as_deref()) {
             (true, Some(help)) => match base_prompt {
                 Some(base) if !base.trim().is_empty() => {
@@ -178,15 +284,37 @@ impl AgentManager {
             },
             _ => base_prompt,
         };
+
+        // Decide whether the cached session can serve this prompt or
+        // needs respawning. Only `Some(override)` triggers a check; a
+        // None override means "use whatever the session was built with".
+        if let Some(want) = model_override {
+            let cached = self
+                .session_models
+                .get(agent_name)
+                .and_then(|m| m.as_deref());
+            let switching = cached != Some(want);
+            if switching {
+                self.sessions.remove(agent_name);
+                self.session_models.remove(agent_name);
+            }
+        }
+
         if !self.sessions.contains_key(agent_name) {
-            let cfg = self
+            let mut cfg = self
                 .config
                 .agent(agent_name)
                 .cloned()
                 .ok_or_else(|| format!("unknown agent: {agent_name}"))?;
-            let session = spawn_session(&cfg, &self.rt)?;
+            if let Some(m) = model_override {
+                cfg.model = Some(m.to_string());
+            }
+            let session = self.registry.spawn(&cfg, &self.rt)?;
             self.sessions.insert(agent_name.to_string(), session);
+            self.session_models
+                .insert(agent_name.to_string(), cfg.model.clone());
         }
+
         let session = self.sessions.get(agent_name).unwrap();
         session
             .user_tx
@@ -198,6 +326,14 @@ impl AgentManager {
             })
             .map_err(|e| format!("agent unreachable: {e}"))?;
         Ok(session)
+    }
+
+    /// Model the cached session for `agent_name` was spawned with, if
+    /// any. Used by the chat hint bar to display "next: <agent> · <model>".
+    pub fn cached_model(&self, agent_name: &str) -> Option<&str> {
+        self.session_models
+            .get(agent_name)
+            .and_then(|m| m.as_deref())
     }
 
     /// Drain pending events from every cached session. Returns
@@ -230,13 +366,14 @@ impl AgentManager {
 /// spawns a session, sends one prompt, drains the response, and drops
 /// the session). Errors out for unknown agent kinds and for kind-specific
 /// preconditions (empty `command` for ACP, missing `model` for ollama).
+///
+/// Only the built-in kinds (echo / acp / ollama) resolve through this
+/// shim; addon kinds are reached via `AgentRegistry::spawn` (call sites
+/// holding the manager-installed registry). The one-shot Git path
+/// today only uses ollama / acp, so it stays correct without plumbing
+/// a registry into the Git tab.
 pub fn spawn_session(cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
-    match cfg.kind.as_str() {
-        "echo" => Ok(echo::spawn(cfg, rt)),
-        "acp" => acp::spawn(cfg, rt),
-        "ollama" => ollama::spawn(cfg, rt),
-        other => Err(format!("unknown agent kind: {other}")),
-    }
+    AgentRegistry::with_builtins().spawn(cfg, rt)
 }
 
 /// Best-effort token count from a piece of text. Used as a fallback when

@@ -49,7 +49,9 @@ one consistent interface:
 | Terminal backend     | `crossterm` 0.29            |                                         |
 | Error reporting      | `color-eyre` 0.6            |                                         |
 | Storage (KV + vec)   | `lancedb` 0.27 + `arrow` 57 | All persistence. KV tables = 2-col binary; vector tables = id + embedding + payload_json |
-| HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama (embeddings + native chat agent) |
+| HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama / openai-compat / azure-oauth chat + embeddings |
+| In-process embeddings | `fastembed` 4 (+ ORT)      | `[router.embeddings] backend = "bundled"` — air-gap-friendly. Behind feature `bundled-embeddings` (default-on), drop with `--no-default-features` |
+| Bundled tarball       | `flate2` 1 + `tar` 0.4      | `kludge fetch-models` extracts the bundled-embedder release asset. Both transitively from lance — zero added bytes. |
 | Async runtime        | `tokio` 1                   | Worker thread for HTTP / LSP / DAP / pty / coder loop; LanceDB calls `block_on` against this |
 | Serialization        | `serde` + `serde_json`      | Request/response models, payloads      |
 | TOML config          | `toml` 0.8                  | `~/.kludge/config.toml`, `keymaps.toml`, `debug.toml`, `rules.toml` |
@@ -90,6 +92,7 @@ kludge-tab-http/         # addon, feature `tab-http` (default-on)
 kludge-tab-db/           # addon, feature `tab-db` (default-on)
 kludge-tab-notes/        # addon, feature `tab-notes` (default-on)
 kludge-tab-yoink/        # addon, feature `tab-yoink` (default-on) — depends on cross-repo yoink-core
+kludge-agent-azure-oauth/ # addon, feature `agent-azure` (default-OFF) — Azure OpenAI via APIM + OAuth
 ```
 
 Addon tab crates are pulled in via `optional = true` deps on `kludge-core`,
@@ -97,6 +100,13 @@ gated by `tab-http` / `tab-db` / `tab-notes` features. `cargo check
 -p kludge-core --no-default-features` produces a slim build of just the
 core tabs (Explorer / Editor / Git). No tab crate depends on another
 tab crate — cross-tab communication routes through `TabAction` only.
+
+Addon **agent** crates follow the same pattern but go through
+`kludge_agents::AgentFactory` registration instead of the `Tab` trait.
+`crates/kludge-agent-azure-oauth/` is the reference shape; build with
+`cargo build --features agent-azure` at work. Built-in kinds
+(`echo` / `acp` / `ollama`) register from inside `kludge-agents` so
+they're always available.
 
 ## Per-crate guides
 

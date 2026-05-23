@@ -6,7 +6,7 @@ description = "kludge Git tab — lazygit-flavoured browser + LLM commit drafter
 license = "MIT"
 
 [dependencies]
-kludge-agents  = { path = "../kludge-agents" }
+kludge-agents  = { path = "../kludge-agents", default-features = false }
 kludge-buffer  = { path = "../kludge-buffer" }
 kludge-config  = { path = "../kludge-config" }
 kludge-tab-api = { path = "../kludge-tab-api" }

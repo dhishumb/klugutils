@@ -20,7 +20,17 @@ use tokio::runtime::Handle;
 
 use kludge_config::AgentConfig;
 
-use super::{AgentEvent, Session, Usage, UserMsg, estimate_tokens, render_context_block};
+use super::{AgentEvent, AgentFactory, Session, Usage, UserMsg, estimate_tokens, render_context_block};
+
+pub struct OllamaFactory;
+impl AgentFactory for OllamaFactory {
+    fn kind(&self) -> &str {
+        "ollama"
+    }
+    fn spawn(&self, cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
+        spawn(cfg, rt)
+    }
+}
 
 /// One NDJSON line off `/api/chat`. Both shapes — the per-token chunks
 /// and the terminal `done: true` summary — fit here; missing fields

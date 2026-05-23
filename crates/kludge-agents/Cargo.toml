@@ -5,6 +5,14 @@ edition = "2024"
 description = "Multi-agent layer for kludge (ACP / ollama / echo + router + plan + coder index)"
 license = "MIT"
 
+[features]
+# `bundled-embeddings` ships an in-process ONNX embedder (fastembed +
+# ORT) so vector search works without network access — primary use case
+# is corp environments where ollama / external embedding APIs are
+# blocked. Default-on; `cargo check --no-default-features` opts out.
+default = ["bundled-embeddings"]
+bundled-embeddings = ["dep:fastembed"]
+
 [dependencies]
 kludge-config  = { path = "../kludge-config" }
 kludge-storage = { path = "../kludge-storage" }
@@ -16,3 +24,6 @@ serde_json = "1.0.149"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 sha2 = "0.10"
 ignore = "0.4"
+# In-process ONNX embedder. Only pulled in when `bundled-embeddings`
+# is enabled — the ORT native lib bloats the build by ~50MB.
+fastembed = { version = "4", optional = true }

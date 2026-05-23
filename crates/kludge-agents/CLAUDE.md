@@ -14,6 +14,53 @@ role match → ordered by weight), then `default_agent()` (returns
 `router.fallback` or the first agent in the list).
 
 User can override per-message with `!<agent-name>` (e.g. `!aider`).
+Optional model token: `!claude opus "..."` resolves the alias
+through `AgentConfig::resolve_model`, or `!claude @claude-opus-4-7 "..."`
+takes an explicit model id. The one-shot override is consumed by
+the next `submit_prompt`; the cached session is respawned when the
+model changes (per-(agent, model) caching).
+
+## Pluggable agent kinds — AgentFactory
+
+Agent kinds register through the `AgentFactory` trait
+(`lib.rs::AgentFactory`). Built-ins (`echo`, `acp`, `ollama`) expose
+`EchoFactory` / `AcpFactory` / `OllamaFactory` and are pre-installed
+by `AgentRegistry::with_builtins()`. The app shell builds the
+registry, conditionally registers addon factories behind cargo
+features, and hands an `Arc<AgentRegistry>` to
+`AgentManager::with_registry`. New addon kinds:
+
+1. New crate `crates/kludge-agent-<name>/` with a `Cargo.toml` depending
+   on `kludge-agents` (default-features = false) and `kludge-config`.
+2. `pub struct <Name>Factory;` + `impl AgentFactory for <Name>Factory`.
+3. Add as `optional = true` dep + feature flag on `kludge-core` (mirror
+   `agent-azure` in `crates/kludge-core/Cargo.toml`).
+4. Register inside `crates/kludge-core/src/chat.rs` behind
+   `#[cfg(feature = "agent-<name>")]`.
+
+The legacy free function `kludge_agents::spawn_session` still works —
+it dispatches through `AgentRegistry::with_builtins()`, so the Git
+tab's one-shot commit-drafter path stays correct without plumbing a
+registry through. Addon kinds are not reachable from `spawn_session`;
+they must go through the manager.
+
+## Model catalog + cost policy
+
+`AgentConfig` carries an optional `models: Vec<ModelEntry>` (id,
+multiplier, tier, aliases, confirm) plus `default_model` /
+`fallback_model` and an `AgentPolicy` (max_multiplier, prefer_free,
+warn_above, daily_budget_units). When `models[]` is empty the agent
+falls back to using the legacy `model` field literally. Resolution
+helpers: `AgentConfig::resolve_model(alias_or_id)` and
+`AgentConfig::effective_default_model()`.
+
+Top-level `[policy.roles.<role>]` overrides bind a role to a specific
+(agent, model) pair; takes precedence over per-agent defaults.
+
+Chat enforces the multiplier cap before dispatch — sends past
+`max_multiplier` are refused with a hint about the explicit-id
+override; nothing prompts (yet — confirm-flow + hint-bar are a
+separate v1.5 work item).
 
 ## Coder index (`!agent`)
 

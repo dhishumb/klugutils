@@ -1,0 +1,21 @@
+[package]
+name = "kludge-agent-azure-oauth"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+description = "Azure OpenAI (via APIM) chat agent with OAuth auth — addon for kludge, gated by the `agent-azure` feature on kludge-core."
+
+# Addon crate. Default-off on kludge-core; enable at work with
+# `cargo build --features agent-azure`. Pulls in no work-only crates
+# directly — Stage-2 scaffold reads a bearer token from an env var
+# (skeleton mode). Stage-3 work wires the real OAuth flows behind a
+# sub-feature without touching this scaffolding.
+
+[dependencies]
+kludge-agents = { path = "../kludge-agents", default-features = false }
+kludge-config = { path = "../kludge-config" }
+
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "sync", "time"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.149"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

@@ -17,7 +17,17 @@ use tokio::sync::mpsc as tmpsc;
 
 use kludge_config::AgentConfig;
 
-use super::{AgentEvent, Session, Usage, UserMsg, estimate_tokens, render_context_block};
+use super::{AgentEvent, AgentFactory, Session, Usage, UserMsg, estimate_tokens, render_context_block};
+
+pub struct AcpFactory;
+impl AgentFactory for AcpFactory {
+    fn kind(&self) -> &str {
+        "acp"
+    }
+    fn spawn(&self, cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
+        spawn(cfg, rt)
+    }
+}
 
 pub fn spawn(cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
     if cfg.command.is_empty() {

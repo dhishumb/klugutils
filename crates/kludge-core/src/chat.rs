@@ -65,6 +65,10 @@ pub struct ChatPane {
     config_warning: Option<String>,
 
     route_override: Option<String>,
+    /// One-shot model override consumed by the next `submit_prompt`.
+    /// Set by `!<agent> [model] ...` parsing; cleared after dispatch.
+    /// Distinct from `route_override` which sticks until `!route auto`.
+    next_model_override: Option<String>,
     broadcast_next: bool,
     strategy_override: Option<BroadcastStrategy>,
     pending_attachments: Vec<Attachment>,
@@ -384,7 +388,19 @@ impl ChatPane {
         sysmon: Arc<crate::sysmon::SysMonitor>,
         index: Arc<Index>,
     ) -> Self {
-        let agents = AgentManager::new(config.clone(), rt.clone());
+        // Build the agent registry: every kind that ships in
+        // `kludge-agents` (echo / acp / ollama), plus addon kinds gated
+        // by their cargo features. New addons follow the `agent-azure`
+        // pattern below — register a single factory; everything else
+        // (config schema, chat dispatch) flows through it.
+        #[allow(unused_mut)]
+        let mut registry = kludge_agents::AgentRegistry::with_builtins();
+        #[cfg(feature = "agent-azure")]
+        {
+            registry.register(Box::new(kludge_agent_azure_oauth::AzureOAuthFactory));
+        }
+        let registry = Arc::new(registry);
+        let agents = AgentManager::with_registry(config.clone(), rt.clone(), registry);
         let coder = Coder::new(config.clone());
         let (rules, rule_warnings) = Rules::load();
         let mut transcript: Vec<Entry> = Vec::new();
@@ -410,6 +426,7 @@ impl ChatPane {
             config,
             config_warning,
             route_override: None,
+            next_model_override: None,
             broadcast_next: false,
             strategy_override: None,
             pending_attachments: Vec::new(),
@@ -1187,6 +1204,13 @@ impl ChatPane {
         } else {
             std::mem::take(&mut self.pending_attachments)
         };
+        // Consume the one-shot model override here so a stray send
+        // after a per-message prompt doesn't accidentally re-use it.
+        // For broadcasts, the override applies to every target — by
+        // convention the user types `!<agent> [model] ...` against a
+        // specific agent, so broadcasts via `!route auto` carry no
+        // override.
+        let model_override = self.next_model_override.take();
         let mut errors: Vec<String> = Vec::new();
         for name in &targets {
             let timeout_ms = self
@@ -1201,8 +1225,9 @@ impl ChatPane {
             // budget shouldn't be burned on speculative chunks.
             let mut per_agent_atts = attachments.clone();
             self.maybe_augment_with_rag(name, &text, &mut per_agent_atts);
-            if let Err(e) = self.agents.prompt(
+            if let Err(e) = self.agents.prompt_with_model(
                 name,
+                model_override.as_deref(),
                 text.clone(),
                 attach_ctx.clone(),
                 per_agent_atts.clone(),
@@ -1396,10 +1421,86 @@ impl ChatPane {
             "resume" => self.cmd_resume(&rest),
             "plan-deps" | "plandeps" => self.cmd_plan_deps(),
             "ship" => self.cmd_ship(&rest),
-            other => self
-                .transcript
-                .push(Entry::Error(format!("unknown command: !{other}"))),
+            other => {
+                // Per-message override: `!<agent> [model] <prompt>` or
+                // `!<agent> @<explicit-model-id> <prompt>`. Falls through
+                // to "unknown command" when the first token isn't a
+                // configured agent name. Reserved subcommands above win
+                // over agents whose name collides with them, so naming an
+                // agent `route` or `agent` is a footgun the user owns.
+                if let Some(prompt_ctx) = self.try_per_message_override(other, &rest, &mut ctx) {
+                    self.submit_prompt(prompt_ctx.0, prompt_ctx.1);
+                } else {
+                    self.transcript
+                        .push(Entry::Error(format!("unknown command: !{other}")));
+                }
+            }
         }
+    }
+
+    /// Match a `!<agent> [...]` invocation. Returns the (prompt, ctx)
+    /// pair to feed to `submit_prompt` once a one-shot route + model
+    /// override have been latched onto `self`. Returns `None` when
+    /// `head` doesn't name a configured agent so the caller can fall
+    /// through to the "unknown command" path.
+    fn try_per_message_override<F: FnOnce() -> Option<ChatContext>>(
+        &mut self,
+        head: &str,
+        rest: &[&str],
+        ctx: &mut LazyCtx<F>,
+    ) -> Option<(String, Option<ChatContext>)> {
+        let agent_cfg = self.config.agent(head)?.clone();
+
+        // Pull out the optional model token. Three forms:
+        //   `!claude opus  "..."`   alias resolution → must hit a models[] alias/id
+        //   `!claude @opus "..."`   explicit literal model id — bypasses alias
+        //   `!claude       "..."`   no model — uses the agent's effective_default_model
+        let mut prompt_words = rest.to_vec();
+        let model_override: Option<String> = match prompt_words.first().copied() {
+            Some(tok) if tok.starts_with('@') => {
+                let id = tok.trim_start_matches('@').to_string();
+                prompt_words.remove(0);
+                Some(id)
+            }
+            Some(tok) if agent_cfg.resolve_model(tok).is_some() => {
+                let resolved = agent_cfg.resolve_model(tok).unwrap().id.clone();
+                prompt_words.remove(0);
+                Some(resolved)
+            }
+            _ => None,
+        };
+
+        // Policy gate: refuse multiplier > max_multiplier (when configured).
+        // Implicit confirm-flow isn't wired here — chat refuses outright and
+        // points the user at the explicit model id they'd need to type to
+        // override the cap. (Hint-bar / confirm UI lands in a later pass.)
+        if let Some(model_id) = &model_override {
+            if let Some(entry) = agent_cfg.resolve_model(model_id) {
+                let cap = agent_cfg.policy.max_multiplier;
+                if cap > 0.0 && entry.multiplier > cap {
+                    self.transcript.push(Entry::Error(format!(
+                        "policy: {}/{} multiplier {:.1}x > cap {:.1}x (raise [agents.{}.policy] max_multiplier to override)",
+                        agent_cfg.name, entry.id, entry.multiplier, cap, agent_cfg.name
+                    )));
+                    return None;
+                }
+            }
+        }
+
+        let prompt = prompt_words.join(" ").trim().to_string();
+        if prompt.is_empty() {
+            self.transcript.push(Entry::Error(format!(
+                "usage: !{} [model|@model-id] <prompt>",
+                agent_cfg.name
+            )));
+            return None;
+        }
+
+        // Latch the one-shot route + model overrides; `submit_prompt`'s
+        // dispatch path picks them up and clears them after the send.
+        self.route_override = Some(agent_cfg.name.clone());
+        self.next_model_override = model_override;
+        Some((prompt, ctx.take()))
     }
 
     fn cmd_file(&mut self, rest: &[&str]) {

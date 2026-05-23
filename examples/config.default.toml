@@ -7,6 +7,32 @@
 # `!reload` in the chat pane re-reads this file without restarting.
 
 # -------------------------------------------------------------------- #
+# Profile overlay                                                      #
+# -------------------------------------------------------------------- #
+# When `active` is non-empty (or $KLUDGE_PROFILE is set) kludge deep-
+# merges <dir>/<active>.toml on top of this base file at load time.
+# Handy for per-machine swaps like "ollama at home, Azure gateway +
+# bundled embedder at work". Env var wins over the value here.
+#
+# [profile]
+# active = "work"           # → ~/.kludge/profiles/work.toml
+# dir    = ""               # default: ~/.kludge/profiles
+
+# -------------------------------------------------------------------- #
+# Network defaults                                                     #
+# -------------------------------------------------------------------- #
+# Shared HTTP plumbing for every embedder / agent that hits a remote
+# endpoint. Per-embedder / per-agent [network] blocks override these.
+# Empty fields fall back to env vars (HTTPS_PROXY, SSL_CERT_FILE).
+# Header values may interpolate `${VAR}` against the process env.
+#
+# [network]
+# proxy      = "http://proxy.corp:8080"
+# ca_bundle  = "/etc/ssl/certs/corp-ca.pem"
+# timeout_ms = 30000
+# extra_headers = { "X-User-Email" = "${USER_EMAIL}" }
+
+# -------------------------------------------------------------------- #
 # Chat                                                                 #
 # -------------------------------------------------------------------- #
 
@@ -31,11 +57,43 @@ mode     = "rules"
 # safe fallback.
 fallback = "echo"
 
+# `backend` picks the embedder implementation:
+#   "ollama"        (default) — POST to ollama's /api/embeddings.
+#   "openai_compat" — Azure APIM / OpenAI / Voyage / vLLM. See block below.
+#   "bundled"       — In-process ONNX via fastembed. Needs model files
+#                     under ~/.kludge/models/<model>/ — run
+#                     `kludge fetch-models` to download them. The
+#                     `bundled-embeddings` cargo feature must be on
+#                     (default at build time).
+#   "disabled"      — Vector search off. Embed calls return an error;
+#                     callers degrade silently.
 [router.embeddings]
+backend    = "ollama"
 endpoint   = "http://localhost:11434"   # ollama
 model      = "nomic-embed-text"
 timeout_ms = 1500
 top_k      = 1
+
+# OpenAI-compatible embedder. Used when backend = "openai_compat".
+# Azure: set deployment + api_version. OpenAI / Voyage: leave them blank.
+#
+# [router.embeddings.openai_compat]
+# endpoint    = "https://apim.corp.example.com/openai"
+# auth_header = "api_key"            # "bearer" (default) or "api_key" (Azure)
+# api_key_env = "AZURE_GW_KEY"
+# api_version = "2024-10-21"         # Azure only
+# deployment  = "text-embedding-3-small-prod"
+
+# Bundled-ONNX embedder. Used when backend = "bundled". `model` (above)
+# is the directory name under <model_dir>/.
+#
+# [router.embeddings.bundled]
+# model_dir     = "~/.kludge/models"   # or set $KLUDGE_MODELS_DIR
+# sha256        = ""                    # optional integrity pin
+# auto_fetch    = true
+# release_repo  = "dhishumb/kludge"
+# release_tag   = "models-v1"           # pin per release
+# release_asset = "kludge-models-bge-small-en-v1.5.tar.gz"
 
 # -------------------------------------------------------------------- #
 # Agents                                                               #
@@ -51,6 +109,74 @@ kind        = "echo"
 roles       = ["debug", "fallback"]
 weight      = 0.1
 description = "bounces input back; useful for plumbing tests"
+
+# Cost-aware model catalog. Each agent can carry:
+#   models = [{ id, multiplier, tier, aliases, confirm }, ...]
+#   default_model = "<id>"
+#   fallback_model = "<id>"
+#   [agents.<n>.policy] max_multiplier = 1.0   # auto-routing cap
+#                       prefer_free    = true
+#                       warn_above     = 0.5
+#                       daily_budget_units = 50
+#
+# Chat overrides honor model aliases:
+#   !claude opus "..."           → resolved through aliases
+#   !claude @claude-opus-4-7 "..."  → explicit id
+#
+# `kludge models list` prints the catalog; `kludge models refresh <agent>`
+# queries the agent's /models endpoint and prints paste-ready TOML.
+#
+# [[agents]]
+# name           = "copilot"
+# kind           = "acp"
+# command        = ["gh-copilot-acp"]
+# default_model  = "gpt-4o-mini"
+# fallback_model = "gpt-4.1"
+# roles          = ["snippet", "completion", "edit"]
+# weight         = 0.8
+# description    = "GitHub Copilot via ACP — snippets, completions, fast edits."
+# models = [
+#   { id = "gpt-4o-mini",       multiplier = 0.0,  tier = "free",     aliases = ["mini", "free"] },
+#   { id = "gpt-4.1",           multiplier = 1.0,  tier = "standard" },
+#   { id = "claude-sonnet-4-6", multiplier = 1.0,  tier = "premium",  aliases = ["sonnet"] },
+#   { id = "claude-opus-4-7",   multiplier = 10.0, tier = "premium",  aliases = ["opus"], confirm = true },
+# ]
+# policy = { max_multiplier = 1.0, prefer_free = true, warn_above = 0.5, daily_budget_units = 50 }
+#
+# Azure OpenAI (via APIM) — requires `cargo build --features agent-azure`.
+# Stage-2 skeleton reads a bearer token from $AZURE_GW_TOKEN; override
+# via env.AZURE_TOKEN_ENV. env.AZURE_HEADER_* become literal HTTP headers.
+#
+# [[agents]]
+# name        = "azure-claude"
+# kind        = "azure-oauth"
+# endpoint    = "https://apim.corp.example.com/openai"
+# model       = "claude-sonnet-prod"     # Azure deployment name
+# roles       = ["plan", "review", "code"]
+# weight      = 1.0
+# description = "Work Claude via Azure APIM + OAuth"
+# timeout_ms  = 60000
+#
+# # `[agents.env]` attaches to the most recent [[agents]] block above.
+# # Stage-2 reads these keys from `env`; Stage-3 will promote them to
+# # first-class `[agents.azure-claude.auth]` / `[...].deployments` blocks.
+# [agents.env]
+# AZURE_API_VERSION         = "2024-10-21"
+# AZURE_AUTH_METHOD         = "env_token"        # Stage-2 only mode today
+# AZURE_TOKEN_ENV           = "AZURE_GW_TOKEN"
+# AZURE_AUTH_HEADER         = "bearer"            # or "api_key" (Azure native)
+# AZURE_HEADER_X_USER_EMAIL = "${USER_EMAIL}"
+#
+# Role-keyed routing: pin both agent + model per role.
+#
+# [policy.roles.plan]
+# agent = "copilot"
+# model = "mini"
+#
+# [policy.roles.review]
+# agent   = "claude"
+# model   = "opus"
+# confirm = true
 
 # -------------------------------------------------------------------- #
 # Routes (only used when [router] mode = "rules")                      #

@@ -4,6 +4,97 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] — 2026-05-23
+
+Cloud-or-corp story: kludge now boots without ollama, learns about
+new agents through addon crates instead of hard-coded `match` arms,
+and treats per-agent models as a first-class catalog with cost
+metadata so multi-tier providers (Copilot / Azure) can be used with
+guardrails. Designed around the "ollama at home, Azure gateway at
+work" split: the same binary covers both via swappable profiles.
+
+### Added
+
+- **Profile overlays.** `[profile] active = "work"` (or
+  `$KLUDGE_PROFILE=work`) deep-merges `~/.kludge/profiles/work.toml`
+  on top of the base config at load time. Keeps the home / work
+  splits out of one another's sync paths and lets a single binary
+  serve both environments.
+- **Pluggable embeddings.** `[router.embeddings] backend = "..."`
+  picks the embedder implementation:
+    - `ollama` (default) — preserves prior behavior.
+    - `openai_compat` — Azure APIM / OpenAI / Voyage / vLLM; deployment
+      + api-version URL shape; bearer or `api-key` auth via env var.
+    - `bundled` — in-process ONNX via fastembed (~33MB BGE-small).
+      No network. Default-on; opt out with `--no-default-features` on
+      kludge-core to drop the ~50MB ORT native lib.
+    - `disabled` — degrade silently; chat still works, vector search
+      no-ops.
+- **`kludge fetch-models`** — downloads the bundled-embedder asset
+  from a tagged GitHub release into `$KLUDGE_MODELS_DIR`
+  (default `~/.kludge/models/`). Optional SHA-256 pin. Honors
+  `[network]` proxy / ca_bundle / extra_headers for corp setups.
+  Failure mode prints the manual-fallback hint.
+- **`[network]` config block.** Shared HTTP plumbing — `proxy`,
+  `ca_bundle`, `timeout_ms`, `extra_headers` — for every component
+  that hits a remote endpoint. Header values may reference env vars
+  as `${VAR}` (handy for `X-User-Email`-style corp gateway headers).
+  Per-embedder / per-agent blocks override the top-level one.
+- **AgentFactory + registry.** `kludge-agents` exposes an
+  `AgentFactory` trait and `AgentRegistry` so new agent kinds plug
+  in without touching the agents crate. Built-ins (`echo`, `acp`,
+  `ollama`) register automatically; addons append their factories at
+  `App::new` time behind cargo features.
+- **`kludge-agent-azure-oauth` addon** — Azure OpenAI (via APIM) chat
+  agent. Speaks OpenAI-compat against
+  `{endpoint}/deployments/{deployment}/chat/completions?api-version={v}`.
+  Stage-2 token source is `$AZURE_GW_TOKEN`
+  (override via `env.AZURE_TOKEN_ENV` in the agent config);
+  `env.AZURE_HEADER_*` entries become literal HTTP headers. Real
+  OAuth flows (device code, interactive, client credentials, managed
+  identity) land behind a sub-feature once work crates are wired in.
+  Opt in with `cargo build --features agent-azure` — default-off so
+  the home build never pulls Azure SDK code paths.
+- **Cost-aware model catalog.** Each `[[agents]]` block can now carry:
+    - `models = [{ id, multiplier, tier, aliases, confirm }, ...]`
+    - `default_model` / `fallback_model`
+    - `[agents.<name>.policy] max_multiplier / prefer_free /
+      warn_above / daily_budget_units`
+  Plus a top-level `[policy.roles.<role>] agent / model / confirm`
+  for role-keyed routing overrides. The chat now parses
+  `!claude opus "..."` (alias resolution) and `!claude @claude-opus-4-7 "..."`
+  (explicit id); the policy gate refuses sends whose multiplier
+  exceeds `max_multiplier` (raise the cap to override).
+- **`kludge models`** subcommand. `list` pretty-prints every agent's
+  configured models / defaults / policy; `refresh <agent>` queries
+  the agent endpoint (`ollama /api/tags`,
+  `azure-oauth /models?api-version=...`) and prints a paste-ready
+  TOML `models = [...]` block. Multipliers / tiers / aliases stay
+  manual — they're billing knowledge, not API fields.
+
+### Changed
+
+- **`AgentManager::prompt_with_model`** new method on top of the
+  existing `prompt`. Cached sessions get respawned when the model
+  override changes, so switching models mid-chat (`!claude opus`
+  then `!claude sonnet`) routes to a fresh session of the right
+  model rather than reusing the wrong one.
+- **Embedding consumers degrade rather than crash** when the
+  configured backend can't initialize (missing files / unset API
+  key / bad gateway). `EmbeddingClient::is_enabled()` lets callers
+  short-circuit before issuing queries.
+
+### Internal
+
+- `crates/kludge-agents/src/embeddings.rs` split into
+  `embeddings/{mod,bundled}.rs` to feature-gate the ONNX backend.
+- `kludge-core` carries new optional deps on `kludge-agent-azure-oauth`,
+  `flate2`, `tar` (the latter two pulled in transitively by lance, so
+  zero added bytes).
+- Workspace `cargo test` ↑ to 162 passing (added 5 config tests for
+  profile merge / network overlay / env interpolation / model
+  resolution / policy round-trip).
+
 ## [1.3.0] — 2026-05-22
 
 Files-tab image previews work everywhere now — including inside

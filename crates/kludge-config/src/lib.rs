@@ -19,6 +19,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Active profile + profile directory. When `profile.active` is non-empty
+    /// (or `$KLUDGE_PROFILE` is set) the named file under `profile.dir` is
+    /// deep-merged on top of the base config at load time.
+    pub profile: ProfileConfig,
+    /// Default network knobs (proxy, ca_bundle, extra_headers, timeout).
+    /// Per-agent / per-embedder `[network]` blocks override these.
+    pub network: NetworkConfig,
+    /// Cost-aware routing policy: which agent + model fills each role.
+    /// Top-level role bindings here override the per-agent default model
+    /// (i.e. `[policy.roles.review] agent = "claude" model = "opus"`
+    /// wins over `agents.claude.default_model`).
+    pub policy: PolicyConfig,
     pub chat: ChatConfig,
     pub router: RouterConfig,
     pub agents: Vec<AgentConfig>,
@@ -29,6 +41,120 @@ pub struct Config {
     pub explorer: ExplorerConfig,
     pub toonsmith: ToonsmithConfig,
     pub yoink: YoinkConfig,
+}
+
+/// Role-keyed routing overrides. `[policy.roles.<role>]` pins both
+/// the agent and the model for a given role tag. Roles match the
+/// `roles = [...]` lists in `[[agents]]` — `plan`, `code`, `review`,
+/// `commit`, … — so a `RoleBinding { agent = "claude", model = "opus" }`
+/// under `[policy.roles.review]` makes every `review`-routed request
+/// resolve to claude/opus regardless of agent-level defaults.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PolicyConfig {
+    pub roles: BTreeMap<String, RoleBinding>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoleBinding {
+    /// Agent name (must match an entry in `[[agents]]`).
+    pub agent: String,
+    /// Model id or alias on that agent. Empty falls back to the
+    /// agent's `default_model` / `model`.
+    pub model: String,
+    /// Per-binding confirmation override — useful when the named
+    /// model is normally auto-confirm but you want a guard for this
+    /// specific role (or vice versa).
+    pub confirm: Option<bool>,
+}
+
+/// Picks which profile overlay to merge onto the base config at load time.
+/// `$KLUDGE_PROFILE` takes precedence over `[profile] active` so users can
+/// flip profiles per-shell without editing the file.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileConfig {
+    /// Profile name. Resolves to `<dir>/<active>.toml`. Empty = no overlay.
+    pub active: String,
+    /// Directory holding profile files. Tilde-expanded. Empty defaults to
+    /// `~/.kludge/profiles`.
+    pub dir: String,
+}
+
+/// Reusable HTTP plumbing for agents and embedders that hit a remote
+/// endpoint. Every field has an env-var fallback so leaving the block empty
+/// does the right thing on a stock machine. Designed to be embedded inside
+/// per-agent or per-embedder config sections — the agent/embedder merges
+/// its local block on top of the top-level `[network]` to produce its
+/// effective config.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    /// HTTP(S) proxy URL. Empty = honor `HTTPS_PROXY` / `HTTP_PROXY` env.
+    pub proxy: String,
+    /// Path to a PEM bundle of additional roots (e.g. corp MITM CA).
+    /// Empty = honor `SSL_CERT_FILE` env / system roots.
+    pub ca_bundle: String,
+    /// Per-request timeout in ms. 0 = backend-default.
+    pub timeout_ms: u64,
+    /// Extra headers injected on every request. Values may reference env
+    /// vars as `${VAR_NAME}`; missing vars resolve to empty string.
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+impl NetworkConfig {
+    /// Merge `local` on top of `self` — local non-empty fields win; empty
+    /// fields fall through. Extra headers are unioned with `local` keys
+    /// overriding.
+    pub fn overlay(&self, local: &NetworkConfig) -> NetworkConfig {
+        let mut out = self.clone();
+        if !local.proxy.is_empty() {
+            out.proxy = local.proxy.clone();
+        }
+        if !local.ca_bundle.is_empty() {
+            out.ca_bundle = local.ca_bundle.clone();
+        }
+        if local.timeout_ms != 0 {
+            out.timeout_ms = local.timeout_ms;
+        }
+        for (k, v) in &local.extra_headers {
+            out.extra_headers.insert(k.clone(), v.clone());
+        }
+        out
+    }
+
+    /// Resolve `${VAR}` placeholders in header values against the process
+    /// environment. Returns a fresh map; the original config is unchanged.
+    pub fn resolved_headers(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (k, v) in &self.extra_headers {
+            out.insert(k.clone(), expand_env(v));
+        }
+        out
+    }
+}
+
+/// Expand `${NAME}` placeholders against the process env. Missing vars
+/// resolve to empty string. No escaping today — the use case is corp
+/// header values, not arbitrary user input.
+fn expand_env(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            let name = &after[..end];
+            out.push_str(&std::env::var(name).unwrap_or_default());
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -226,13 +352,92 @@ pub struct RouterConfig {
     pub embeddings: EmbeddingsConfig,
 }
 
+/// Which embedder implementation to use. `ollama` (default) preserves
+/// pre-profile behavior. `openai_compat` covers Azure APIM / OpenAI /
+/// Voyage / vLLM. `bundled` runs in-process via ONNX, no network. `disabled`
+/// returns an error from every `embed()` call — useful when the profile
+/// wants vector search off entirely (e.g. air-gapped + no model fetched).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddingBackend {
+    #[default]
+    Ollama,
+    OpenaiCompat,
+    Bundled,
+    Disabled,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EmbeddingsConfig {
+    /// Backend selector. Defaults to `ollama` for back-compat.
+    pub backend: EmbeddingBackend,
+    /// Ollama base URL. Ignored by other backends.
     pub endpoint: String,
+    /// Model id. Ollama tag (`nomic-embed-text`), OpenAI-compat model id /
+    /// Azure deployment, or bundled model dir name (`bge-small-en-v1.5`).
     pub model: String,
     pub timeout_ms: u64,
     pub top_k: usize,
+    /// OpenAI-compat backend specifics. Ignored unless `backend = "openai_compat"`.
+    pub openai_compat: OpenAiCompatEmbedConfig,
+    /// Bundled ONNX backend specifics. Ignored unless `backend = "bundled"`.
+    pub bundled: BundledEmbedConfig,
+    /// Per-embedder network overrides. Merged onto the top-level
+    /// `[network]` block at runtime.
+    pub network: NetworkConfig,
+}
+
+/// OpenAI-compatible HTTP embedder. Covers vanilla OpenAI, Azure OpenAI
+/// (via APIM), Voyage, vLLM, and anything else that speaks
+/// `POST /embeddings` with `{ "input": ..., "model": ... }`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenAiCompatEmbedConfig {
+    /// Base URL of the embeddings endpoint. Examples:
+    ///   - OpenAI: `https://api.openai.com/v1`
+    ///   - Azure APIM: `https://apim.corp.example.com/openai`
+    ///   - Voyage: `https://api.voyageai.com/v1`
+    pub endpoint: String,
+    /// `bearer` (default — `Authorization: Bearer <key>`) or `api_key`
+    /// (`api-key: <key>`, Azure-style).
+    pub auth_header: String,
+    /// Env var holding the key. Preferred over `api_key` for committed configs.
+    pub api_key_env: String,
+    /// Literal key — fallback when `api_key_env` is unset/empty. Avoid checking in.
+    pub api_key: String,
+    /// For Azure: appended as `?api-version=<value>` on the request URL.
+    /// Empty disables.
+    pub api_version: String,
+    /// For Azure: deployment name. When set, URL becomes
+    /// `<endpoint>/deployments/<deployment>/embeddings`. Empty falls back
+    /// to `<endpoint>/embeddings` (OpenAI / Voyage style).
+    pub deployment: String,
+}
+
+/// In-process ONNX embedder. Files live under `model_dir/<model>/` and are
+/// loaded via fastembed's user-defined-model path so we never reach out to
+/// HuggingFace at runtime. `auto_fetch = true` triggers a GitHub-release
+/// download on first use if files are missing; air-gapped users set
+/// `auto_fetch = false` and drop files in manually.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BundledEmbedConfig {
+    /// Root directory holding model subdirs. Tilde-expanded. Empty defaults
+    /// to `$KLUDGE_MODELS_DIR` or `~/.kludge/models`.
+    pub model_dir: String,
+    /// SHA-256 of `model.onnx` for integrity checking. Empty = skip check.
+    pub sha256: String,
+    /// Try a GitHub-release download via `kludge fetch-models` (or implicitly
+    /// on first use) when files are missing. Set false for air-gapped.
+    pub auto_fetch: bool,
+    /// GitHub repo holding the model release asset.
+    pub release_repo: String,
+    /// Release tag carrying the asset. Pin per kludge release.
+    pub release_tag: String,
+    /// Release asset filename — a tar/tgz that extracts into
+    /// `<model_dir>/<model>/`.
+    pub release_asset: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -263,6 +468,98 @@ pub struct AgentConfig {
     /// otherwise. Required when `kind = "ollama"`.
     #[serde(default)]
     pub model: Option<String>,
+    /// Catalog of models the agent can serve. When empty, the agent
+    /// uses `default_model` / `model` literally — no aliases, no
+    /// multipliers, no policy gating. When non-empty, chat overrides
+    /// like `!agent mini` resolve through `id` + `aliases`.
+    #[serde(default)]
+    pub models: Vec<ModelEntry>,
+    /// Model id (must match a `models[].id`) used when the user picks
+    /// the agent without naming a model. Falls back to `model` for
+    /// back-compat when unset.
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// Model id (must match a `models[].id`) used when the default
+    /// model is unavailable or its multiplier exceeds policy. Empty
+    /// = no fallback (errors out instead).
+    #[serde(default)]
+    pub fallback_model: Option<String>,
+    /// Per-agent policy: cost caps + budget knobs. Top-level
+    /// `[policy.roles]` table still wins for role-tagged routes.
+    #[serde(default)]
+    pub policy: AgentPolicy,
+}
+
+/// One model entry in `[[agents.models]]`. `multiplier` is the cost
+/// unit (1.0 = standard premium request, 0.0 = free / included, >1 =
+/// premium with surcharge). `tier` is a free-form label kept around
+/// so the UI can show "free / standard / premium" badges without
+/// inferring from a float.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelEntry {
+    pub id: String,
+    pub multiplier: f32,
+    pub tier: String,
+    pub aliases: Vec<String>,
+    /// Ask the user for confirmation before each send. Set on the
+    /// expensive models (e.g. opus at 10x) so accidental selection
+    /// doesn't burn budget.
+    pub confirm: bool,
+}
+
+impl Default for ModelEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            multiplier: 1.0,
+            tier: "standard".into(),
+            aliases: Vec::new(),
+            confirm: false,
+        }
+    }
+}
+
+/// Per-agent policy. Zero / empty values mean "no constraint".
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentPolicy {
+    /// Auto-routing refuses (or downgrades to `fallback_model`) any
+    /// model whose multiplier exceeds this. 0.0 = no cap.
+    pub max_multiplier: f32,
+    /// When true, picks the lowest-multiplier model that can fill the
+    /// role over the configured default.
+    pub prefer_free: bool,
+    /// Surface a "this will cost ~Nx" hint before sending when the
+    /// chosen model's multiplier is at or above this value. 0.0 = always.
+    pub warn_above: f32,
+    /// Soft daily budget in multiplier units. 0 = no budget tracking.
+    /// Crossing the threshold triggers a warning; doesn't refuse.
+    pub daily_budget_units: f32,
+}
+
+impl AgentConfig {
+    /// Resolve `key` (either a `models[].id` or one of its `aliases`)
+    /// to the matching entry. Case-sensitive — model ids and aliases
+    /// are stable identifiers, not display text.
+    pub fn resolve_model(&self, key: &str) -> Option<&ModelEntry> {
+        self.models
+            .iter()
+            .find(|m| m.id == key || m.aliases.iter().any(|a| a == key))
+    }
+
+    /// The model id the agent uses when the caller didn't name one.
+    /// Falls through `default_model` → `model` → first entry in
+    /// `models[]`. Returns None when none of those are set.
+    pub fn effective_default_model(&self) -> Option<String> {
+        if let Some(d) = self.default_model.as_ref().filter(|s| !s.is_empty()) {
+            return Some(d.clone());
+        }
+        if let Some(m) = self.model.as_ref().filter(|s| !s.is_empty()) {
+            return Some(m.clone());
+        }
+        self.models.first().map(|m| m.id.clone())
+    }
 }
 
 impl Default for ChatConfig {
@@ -294,12 +591,80 @@ impl Default for RouterConfig {
 impl Default for EmbeddingsConfig {
     fn default() -> Self {
         Self {
+            backend: EmbeddingBackend::Ollama,
             endpoint: "http://localhost:11434".into(),
             model: "nomic-embed-text".into(),
             timeout_ms: 1500,
             top_k: 1,
+            openai_compat: OpenAiCompatEmbedConfig::default(),
+            bundled: BundledEmbedConfig::default(),
+            network: NetworkConfig::default(),
         }
     }
+}
+
+impl Default for OpenAiCompatEmbedConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            auth_header: "bearer".into(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            api_version: String::new(),
+            deployment: String::new(),
+        }
+    }
+}
+
+impl Default for BundledEmbedConfig {
+    fn default() -> Self {
+        Self {
+            model_dir: String::new(),
+            sha256: String::new(),
+            auto_fetch: true,
+            release_repo: "dhishumb/kludge".into(),
+            release_tag: String::new(),
+            release_asset: String::new(),
+        }
+    }
+}
+
+impl BundledEmbedConfig {
+    /// Resolve `model_dir` against `$KLUDGE_MODELS_DIR` → `~/.kludge/models`.
+    /// Tilde expansion handled here.
+    pub fn resolved_model_dir(&self) -> PathBuf {
+        let raw = if !self.model_dir.is_empty() {
+            self.model_dir.clone()
+        } else if let Ok(env) = std::env::var("KLUDGE_MODELS_DIR") {
+            env
+        } else {
+            "~/.kludge/models".into()
+        };
+        expand_tilde(&raw)
+    }
+}
+
+impl ProfileConfig {
+    /// Resolve `dir` against `$HOME` (handles `~/...`). Empty falls back
+    /// to `~/.kludge/profiles`.
+    pub fn resolved_dir(&self) -> PathBuf {
+        let raw = if self.dir.is_empty() {
+            "~/.kludge/profiles".into()
+        } else {
+            self.dir.clone()
+        };
+        expand_tilde(&raw)
+    }
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    let p = raw.trim();
+    if let Some(rest) = p.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(p)
 }
 
 impl Default for AgentConfig {
@@ -317,6 +682,10 @@ impl Default for AgentConfig {
             system_prompt: None,
             endpoint: None,
             model: None,
+            models: Vec::new(),
+            default_model: None,
+            fallback_model: None,
+            policy: AgentPolicy::default(),
         }
     }
 }
@@ -324,6 +693,9 @@ impl Default for AgentConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            profile: ProfileConfig::default(),
+            network: NetworkConfig::default(),
+            policy: PolicyConfig::default(),
             chat: ChatConfig::default(),
             router: RouterConfig::default(),
             agents: vec![AgentConfig {
@@ -497,6 +869,27 @@ impl Default for CoderIterationConfig {
 const DEFAULT_TOML: &str = r#"# kludge config — see docs/AGENTS.md for details.
 # Lives at ~/.kludge/config.toml. Reload at runtime with !reload.
 
+# Profile overlay. When `active` is non-empty (or $KLUDGE_PROFILE is set)
+# kludge deep-merges <dir>/<active>.toml on top of this base file at
+# load time — handy for per-machine swaps like "ollama at home, Azure
+# gateway + bundled embedder at work". Env var wins over the value here.
+#
+# [profile]
+# active = "work"           # → ~/.kludge/profiles/work.toml
+# dir    = ""               # default: ~/.kludge/profiles
+
+# Default HTTP plumbing shared by every embedder / agent that hits a
+# remote endpoint. Per-embedder / per-agent [network] blocks override
+# these. Empty fields fall back to env vars (HTTPS_PROXY,
+# SSL_CERT_FILE). Header values may interpolate `${VAR}` against the
+# process env.
+#
+# [network]
+# proxy      = "http://proxy.corp:8080"
+# ca_bundle  = "/etc/ssl/certs/corp-ca.pem"
+# timeout_ms = 30000
+# extra_headers = { "X-User-Email" = "${USER_EMAIL}" }
+
 [chat]
 default_routing  = "auto"     # "auto" | "broadcast" | "<agent name>"
 attach_active_tab = true
@@ -513,14 +906,52 @@ broadcast_threshold = 0.5
 mode     = "rules"            # "rules" | "embeddings"  (llm: tbd)
 fallback = "ollama"           # local 8B catches anything the rules miss
 
-# Used only when router.mode = "embeddings". Calls a local Ollama instance
-# to embed the prompt + each agent's description; picks top_k by cosine
-# similarity. Falls back to rules on any error or timeout.
+# Used only when router.mode = "embeddings". Calls the configured
+# embedder to embed the prompt + each agent's description; picks top_k
+# by cosine similarity. Falls back to rules on any error or timeout.
+#
+# `backend` picks the embedder implementation:
+#   "ollama"        (default) — POST to ollama's /api/embeddings.
+#   "openai_compat" — POST to an OpenAI-style /embeddings endpoint
+#                     (Azure APIM / OpenAI / Voyage / vLLM). Configure
+#                     [router.embeddings.openai_compat] below.
+#   "bundled"       — In-process ONNX via fastembed. Needs the model
+#                     files under ~/.kludge/models/<model>/ (run
+#                     `kludge fetch-models` to download them). Compile
+#                     with --features bundled-embeddings (default-on).
+#   "disabled"      — Vector search off. Embed calls return an error;
+#                     callers degrade silently.
 [router.embeddings]
+backend    = "ollama"
 endpoint   = "http://localhost:11434"
 model      = "nomic-embed-text"
 timeout_ms = 1500
 top_k      = 1
+
+# OpenAI-compatible embedder. Used when backend = "openai_compat".
+# Works for Azure APIM (set deployment + api_version), OpenAI, Voyage,
+# and self-hosted vLLM. Auth: pick api_key_env (preferred) or api_key.
+#
+# [router.embeddings.openai_compat]
+# endpoint    = "https://apim.corp.example.com/openai"
+# auth_header = "api_key"            # "bearer" (default) or "api_key" (Azure)
+# api_key_env = "AZURE_GW_KEY"
+# api_version = "2024-10-21"         # Azure only
+# deployment  = "text-embedding-3-small-prod"
+
+# Bundled-ONNX embedder. Used when backend = "bundled". The model files
+# live under <model_dir>/<model>/ — set `model` above to the dir name
+# (e.g. "bge-small-en-v1.5"). `kludge fetch-models` downloads the
+# tarball from a tagged GitHub Release; air-gapped users set
+# auto_fetch = false and drop the files in manually.
+#
+# [router.embeddings.bundled]
+# model_dir     = "~/.kludge/models"  # or set $KLUDGE_MODELS_DIR
+# sha256        = ""                   # optional integrity pin
+# auto_fetch    = true
+# release_repo  = "dhishumb/kludge"
+# release_tag   = "models-v1"          # pin per release
+# release_asset = "kludge-models-bge-small-en-v1.5.tar.gz"
 
 # Local Ollama 8B — general-purpose chat + answers kludge usage questions.
 # `roles = [..., "help", ...]` opts this agent into the auto-generated
@@ -698,7 +1129,14 @@ impl Config {
     pub fn load_or_default() -> (Self, Option<String>) {
         let path = Self::path();
         match Self::read(&path) {
-            Ok(cfg) => (cfg, None),
+            Ok(out) => (
+                out.cfg,
+                if out.warnings.is_empty() {
+                    None
+                } else {
+                    Some(out.warnings.join("\n"))
+                },
+            ),
             Err(LoadError::Missing) => match Self::write_default(&path) {
                 Ok(()) => (Self::default(), None),
                 Err(e) => (
@@ -717,13 +1155,62 @@ impl Config {
         }
     }
 
-    fn read(path: &Path) -> Result<Self, LoadError> {
+    /// Read the base config, then (when a profile is selected via
+    /// `$KLUDGE_PROFILE` or `[profile] active`) deep-merge the matching
+    /// `<profile.dir>/<name>.toml` on top before deserialization. Profile
+    /// failures are non-fatal — surfaced as warnings, base config still
+    /// loads.
+    fn read(path: &Path) -> Result<LoadOutcome, LoadError> {
         if !path.exists() {
             return Err(LoadError::Missing);
         }
-        let text = fs::read_to_string(path).map_err(|e| LoadError::Io(e.to_string()))?;
-        let cfg: Self = toml::from_str(&text).map_err(|e| LoadError::Parse(e.to_string()))?;
-        Ok(cfg)
+        let base_text = fs::read_to_string(path).map_err(|e| LoadError::Io(e.to_string()))?;
+        let mut value: toml::Value =
+            toml::from_str(&base_text).map_err(|e| LoadError::Parse(e.to_string()))?;
+        let mut warnings: Vec<String> = Vec::new();
+
+        // Profile selection: env var wins over [profile] active. Empty
+        // strings are treated as unset.
+        let env_profile = std::env::var("KLUDGE_PROFILE")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let cfg_profile_active = value
+            .get("profile")
+            .and_then(|p| p.get("active"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.is_empty());
+        let cfg_profile_dir = value
+            .get("profile")
+            .and_then(|p| p.get("dir"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_default();
+
+        if let Some(name) = env_profile.or(cfg_profile_active) {
+            let dir = if cfg_profile_dir.is_empty() {
+                expand_tilde("~/.kludge/profiles")
+            } else {
+                expand_tilde(&cfg_profile_dir)
+            };
+            let profile_path = dir.join(format!("{name}.toml"));
+            match fs::read_to_string(&profile_path) {
+                Ok(text) => match toml::from_str::<toml::Value>(&text) {
+                    Ok(overlay) => merge_value(&mut value, overlay),
+                    Err(e) => warnings
+                        .push(format!("invalid profile {}: {e}", profile_path.display())),
+                },
+                Err(e) => warnings.push(format!(
+                    "profile overlay {} unreadable: {e}",
+                    profile_path.display()
+                )),
+            }
+        }
+
+        let cfg: Config = value
+            .try_into()
+            .map_err(|e| LoadError::Parse(e.to_string()))?;
+        Ok(LoadOutcome { cfg, warnings })
     }
 
     fn write_default(path: &Path) -> std::io::Result<()> {
@@ -769,4 +1256,177 @@ enum LoadError {
     Missing,
     Io(String),
     Parse(String),
+}
+
+struct LoadOutcome {
+    cfg: Config,
+    warnings: Vec<String>,
+}
+
+/// Deep-merge `overlay` into `base`. Tables merge key-wise; everything else
+/// (scalars, arrays, datetimes) replaces wholesale. Array-merge semantics
+/// are intentionally not supported — config arrays are usually whole-list
+/// overrides and a smart merge would surprise as often as it helped.
+fn merge_value(base: &mut toml::Value, overlay: toml::Value) {
+    use toml::Value;
+    match (base, overlay) {
+        (Value::Table(b), Value::Table(o)) => {
+            for (k, v) in o {
+                if let Some(slot) = b.get_mut(&k) {
+                    merge_value(slot, v);
+                } else {
+                    b.insert(k, v);
+                }
+            }
+        }
+        (slot, overlay) => *slot = overlay,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_value_overlays_scalars_and_tables() {
+        let mut base: toml::Value = toml::from_str(
+            "[a]\nb = 1\nc = \"keep\"\n[d]\ne = true\n"
+        ).unwrap();
+        let overlay: toml::Value = toml::from_str(
+            "[a]\nb = 99\n[d]\ne = false\nf = \"new\"\n"
+        ).unwrap();
+        merge_value(&mut base, overlay);
+        let s = toml::to_string(&base).unwrap();
+        assert!(s.contains("b = 99"), "scalar should be overridden: {s}");
+        assert!(s.contains("c = \"keep\""), "untouched scalar should remain: {s}");
+        assert!(s.contains("e = false"), "nested override should win: {s}");
+        assert!(s.contains("f = \"new\""), "new nested key should be added: {s}");
+    }
+
+    #[test]
+    fn merge_value_arrays_replace_wholesale() {
+        let mut base: toml::Value = toml::from_str("xs = [1, 2, 3]").unwrap();
+        let overlay: toml::Value = toml::from_str("xs = [9]").unwrap();
+        merge_value(&mut base, overlay);
+        assert_eq!(base.get("xs").unwrap().as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn expand_env_resolves_and_passes_through() {
+        unsafe { std::env::set_var("KLUDGE_TEST_VAR", "hello"); }
+        assert_eq!(expand_env("v=${KLUDGE_TEST_VAR}!"), "v=hello!");
+        assert_eq!(expand_env("plain"), "plain");
+        assert_eq!(expand_env("$open${ENDS"), "$open${ENDS"); // unterminated → kept verbatim from $
+        unsafe { std::env::remove_var("KLUDGE_TEST_VAR"); }
+        assert_eq!(expand_env("${MISSING}x"), "x"); // missing → empty
+    }
+
+    #[test]
+    fn network_overlay_replaces_non_empty_and_unions_headers() {
+        let base = NetworkConfig {
+            proxy: "http://proxy".into(),
+            ca_bundle: "/etc/ssl/ca.pem".into(),
+            timeout_ms: 1000,
+            extra_headers: [("X-Base".to_string(), "v1".to_string())].into(),
+        };
+        let local = NetworkConfig {
+            proxy: String::new(),
+            ca_bundle: "/other.pem".into(),
+            timeout_ms: 0,
+            extra_headers: [("X-Local".to_string(), "v2".to_string())].into(),
+        };
+        let out = base.overlay(&local);
+        assert_eq!(out.proxy, "http://proxy", "empty local proxy → keep base");
+        assert_eq!(out.ca_bundle, "/other.pem", "non-empty local ca_bundle wins");
+        assert_eq!(out.timeout_ms, 1000, "zero local timeout → keep base");
+        assert!(out.extra_headers.contains_key("X-Base"));
+        assert!(out.extra_headers.contains_key("X-Local"));
+    }
+
+    /// DEFAULT_TOML is written to disk on first launch. A regression here
+    /// would mean every new install ships a broken config, so guard the
+    /// parse path with a smoke test. Also pin the defaults that the
+    /// embedder dispatch keys off so nobody removes them by accident.
+    #[test]
+    fn default_toml_parses_and_keeps_embedder_defaults() {
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML must parse");
+        assert_eq!(cfg.router.embeddings.backend, EmbeddingBackend::Ollama);
+        assert_eq!(cfg.router.embeddings.model, "nomic-embed-text");
+        assert!(cfg.router.embeddings.bundled.auto_fetch);
+    }
+
+    #[test]
+    fn resolve_model_matches_id_and_aliases() {
+        let agent = AgentConfig {
+            models: vec![
+                ModelEntry {
+                    id: "gpt-4.1".into(),
+                    aliases: vec![],
+                    ..Default::default()
+                },
+                ModelEntry {
+                    id: "gpt-4o-mini".into(),
+                    aliases: vec!["mini".into(), "free".into()],
+                    multiplier: 0.0,
+                    tier: "free".into(),
+                    confirm: false,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(agent.resolve_model("gpt-4o-mini").unwrap().multiplier, 0.0);
+        assert_eq!(agent.resolve_model("mini").unwrap().id, "gpt-4o-mini");
+        assert_eq!(agent.resolve_model("free").unwrap().tier, "free");
+        assert!(agent.resolve_model("nope").is_none());
+    }
+
+    #[test]
+    fn effective_default_model_falls_through_layers() {
+        // default_model wins when set.
+        let a = AgentConfig {
+            default_model: Some("a".into()),
+            model: Some("b".into()),
+            ..Default::default()
+        };
+        assert_eq!(a.effective_default_model().as_deref(), Some("a"));
+
+        // Falls back to legacy `model` field for back-compat.
+        let b = AgentConfig {
+            default_model: None,
+            model: Some("legacy".into()),
+            ..Default::default()
+        };
+        assert_eq!(b.effective_default_model().as_deref(), Some("legacy"));
+
+        // Falls back to first models entry when neither is set.
+        let c = AgentConfig {
+            default_model: None,
+            model: None,
+            models: vec![ModelEntry {
+                id: "only-one".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(c.effective_default_model().as_deref(), Some("only-one"));
+
+        // None when no source has anything.
+        let d = AgentConfig::default();
+        assert!(d.effective_default_model().is_none());
+    }
+
+    #[test]
+    fn policy_roles_round_trip_via_toml() {
+        let src = r#"
+            [policy.roles.review]
+            agent = "claude"
+            model = "opus"
+            confirm = true
+        "#;
+        let cfg: Config = toml::from_str(src).unwrap();
+        let bind = cfg.policy.roles.get("review").unwrap();
+        assert_eq!(bind.agent, "claude");
+        assert_eq!(bind.model, "opus");
+        assert_eq!(bind.confirm, Some(true));
+    }
 }

@@ -17,12 +17,22 @@ path = "src/main.rs"
 # Default features mirror the current monolithic build. Each addon tab
 # is wired to its own crate so `--no-default-features` produces a slim
 # build of just the core tabs (Explorer, Editor, Git).
-default = ["tab-http", "tab-db", "tab-notes", "tab-toonsmith", "tab-yoink"]
+default = ["tab-http", "tab-db", "tab-notes", "tab-toonsmith", "tab-yoink", "bundled-embeddings"]
 tab-http      = ["dep:kludge-tab-http"]
 tab-db        = ["dep:kludge-tab-db"]
 tab-notes     = ["dep:kludge-tab-notes"]
 tab-toonsmith = ["dep:kludge-tab-toonsmith"]
 tab-yoink     = ["dep:kludge-tab-yoink"]
+# Forward the in-process ONNX embedder feature to kludge-agents. Opt out
+# with `--no-default-features` to drop the ~50MB ORT native lib.
+bundled-embeddings = ["kludge-agents/bundled-embeddings"]
+# Azure OpenAI (via APIM) + OAuth agent. Default-off — opt in at work
+# with `cargo build --features agent-azure`. Stage-2 skeleton reads a
+# bearer token from $AZURE_GW_TOKEN (override via `env.AZURE_TOKEN_ENV`
+# in the agent config). Stage-3 OAuth integration lives behind a
+# sub-feature of the addon crate and pulls in the work-only crates
+# there, not here.
+agent-azure = ["dep:kludge-agent-azure-oauth"]
 
 [dependencies]
 # Workspace members
@@ -40,7 +50,8 @@ kludge-tab-db       = { path = "../kludge-tab-db",    optional = true }
 kludge-tab-notes    = { path = "../kludge-tab-notes", optional = true }
 kludge-tab-toonsmith = { path = "../kludge-tab-toonsmith", optional = true }
 kludge-tab-yoink    = { path = "../kludge-tab-yoink", optional = true }
-kludge-agents       = { path = "../kludge-agents" }
+kludge-agents       = { path = "../kludge-agents", default-features = false }
+kludge-agent-azure-oauth = { path = "../kludge-agent-azure-oauth", optional = true }
 
 # External
 color-eyre = "0.6.3"
@@ -80,6 +91,11 @@ syn = { version = "2", features = ["full", "visit", "extra-traits"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 base64 = "0.22"
 serde_urlencoded = "0.7"
+# `kludge fetch-models` downloads + extracts the bundled embedder
+# tarball. Already pulled in transitively by lance, so direct deps
+# don't add bytes to the build.
+flate2 = "1"
+tar = "0.4"
 shell-words = "1"
 sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 # File-watcher for auto-reindex on save. `notify` 6 ships native
