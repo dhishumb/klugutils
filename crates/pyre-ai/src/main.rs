@@ -18,6 +18,7 @@ use pyre_ai::{AiConfig, repl};
 #[derive(Debug, Default)]
 struct Args {
     provider: Option<String>,
+    profile: Option<String>,
     seed: Option<String>,
     once: Option<String>,
     system: Option<String>,
@@ -34,6 +35,9 @@ fn parse_args() -> Result<Args> {
         match arg.as_str() {
             "--provider" | "-p" => {
                 a.provider = Some(it.next().context("--provider needs a value")?);
+            }
+            "--profile" => {
+                a.profile = Some(it.next().context("--profile needs a value")?);
             }
             "--seed" => {
                 a.seed = Some(it.next().context("--seed needs a value")?);
@@ -83,22 +87,32 @@ fn print_help() {
     println!("pyre-ai — AI chat REPL designed to run inside a pyre pane");
     println!();
     println!("USAGE:");
-    println!("  pyre-ai [--provider <name>] [--model <name>] [--seed <text>] [--system <text>]");
+    println!("  pyre-ai [--provider <name>] [--profile <name>] [--model <name>]");
+    println!("           [--seed <text>] [--system <text>]");
     println!("  pyre-ai --once \"<prompt>\"           one-shot, prints answer + exits");
     println!("  pyre-ai --list-models               list models the provider has installed");
     println!();
+    println!("PROFILES:");
+    println!("  Profiles let one config serve multiple environments (home, work, …)");
+    println!("  by routing the default provider differently. Active profile picked by:");
+    println!("    1. --profile <name>");
+    println!("    2. PYRE_AI_PROFILE env var");
+    println!("    3. [ai].default_profile in the config");
+    println!();
     println!("CONFIG (~/.pyre/config.toml):");
     println!("  [ai]");
-    println!("  default = \"ollama\"");
-    println!("  [ai.providers.ollama]");
-    println!("  kind  = \"ollama\"");
-    println!("  url   = \"http://localhost:11434\"");
-    println!("  model = \"llama3.2\"");
+    println!("  default_profile = \"home\"");
     println!();
-    println!("  [ai.providers.claude]");
-    println!("  kind          = \"anthropic\"");
-    println!("  api_key_env   = \"ANTHROPIC_API_KEY\"");
-    println!("  model         = \"claude-sonnet-4-6\"");
+    println!("  [ai.profiles.home]");
+    println!("  default = \"claude\"");
+    println!();
+    println!("  [ai.profiles.work]");
+    println!("  default = \"copilot\"");
+    println!();
+    println!("  [ai.providers.ollama]   kind = \"ollama\"");
+    println!("  [ai.providers.claude]   kind = \"anthropic\"   api_key_env = \"ANTHROPIC_API_KEY\"");
+    println!("  [ai.providers.copilot]  kind = \"copilot\"     model = \"gpt-4o-mini\"");
+    println!("  [ai.providers.gateway]  kind = \"openai\"      url = \"https://gateway.example.com/v1\"");
 }
 
 fn main() -> Result<()> {
@@ -121,7 +135,8 @@ fn main() -> Result<()> {
         .clone()
         .unwrap_or_else(AiConfig::default_path);
     let cfg = AiConfig::load(&path)?;
-    let (name, mut provider) = cfg.pick(args.provider.as_deref())?;
+    let (name, profile, mut provider) =
+        cfg.pick(args.provider.as_deref(), args.profile.as_deref())?;
 
     // `--model foo` overrides the configured model on the fly.
     // Useful for one-shot tests against a specific model without
@@ -130,7 +145,8 @@ fn main() -> Result<()> {
         match &mut provider {
             pyre_ai::Provider::Ollama { model, .. }
             | pyre_ai::Provider::Anthropic { model, .. }
-            | pyre_ai::Provider::Openai { model, .. } => *model = m.to_string(),
+            | pyre_ai::Provider::Openai { model, .. }
+            | pyre_ai::Provider::Copilot { model, .. } => *model = m.to_string(),
         }
     }
 
@@ -155,7 +171,15 @@ fn main() -> Result<()> {
     if let Some(once) = args.once {
         return rt.block_on(run_once(provider, name, once, system));
     }
-    rt.block_on(repl::run(provider, name, system, args.seed))
+    // Encode the active profile into the displayed provider name so
+    // the REPL banner shows e.g. `claude (home)` — useful confirmation
+    // when the user runs `--profile work` and wants to see they got
+    // the right one.
+    let label = match profile {
+        Some(p) => format!("{name} · profile {p}"),
+        None => name,
+    };
+    rt.block_on(repl::run(provider, label, system, args.seed))
 }
 
 /// `--list-models` — print whatever models the provider exposes via
@@ -180,7 +204,12 @@ async fn list_models(provider: pyre_ai::Provider) -> Result<()> {
             }
         }
         pyre_ai::Provider::Anthropic { model, .. }
-        | pyre_ai::Provider::Openai { model, .. } => {
+        | pyre_ai::Provider::Openai { model, .. }
+        | pyre_ai::Provider::Copilot { model, .. } => {
+            // No first-party "/models" endpoint for these — Copilot
+            // exposes one but it requires the same session-token
+            // dance as a real request. Worth wiring later; for now
+            // just echo the configured name.
             println!("{model}");
         }
     }

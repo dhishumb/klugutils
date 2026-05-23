@@ -1872,6 +1872,16 @@ impl State {
                 let _ = self.commands.send(ClientMsg::ClosePane { pane: pane.unwrap() });
                 true
             }
+            // ⌘⇧M — toggle window maximize. macOS reserves ⌘M for
+            // minimize-to-dock (which we never want to fight) so the
+            // chord uses Shift. The PTY grid resize follows via the
+            // existing WindowEvent::Resized handler, so opening or
+            // closing the maximized window reflows panes correctly.
+            'm' if shift => {
+                let now_maxed = !self.window.is_maximized();
+                self.window.set_maximized(now_maxed);
+                true
+            }
             // ⌘⇧X — wipe every session on the daemon. Destructive
             // (kills all shells across every named session + clears
             // redb state), so it gates behind a confirmation modal.
@@ -3149,6 +3159,7 @@ fn hint_chips_for_mode(mode: &Mode) -> Vec<HintChip<'static>> {
             HintChip { key: "⌘⇧p", desc: "command palette" },
             HintChip { key: "⌘c ⌘v", desc: "copy / paste" },
             HintChip { key: "⌘b", desc: "toggle borders" },
+            HintChip { key: "⌘⇧m", desc: "toggle maximize" },
             HintChip { key: "⌘.", desc: "hide this bar" },
         ],
         Mode::Help { .. } => vec![
@@ -3234,6 +3245,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     ];
     static MISC: &[HintChip] = &[
         HintChip { key: "Toggle window decorations", desc: "⌘b" },
+        HintChip { key: "Toggle maximize", desc: "⌘⇧m  — ⌘m stays as macOS minimize-to-Dock" },
         HintChip { key: "Hide / show this bottom hint bar", desc: "⌘." },
         HintChip { key: "Show / hide this help", desc: "⌘?" },
         HintChip { key: "Close any overlay (help, palette, finder)", desc: "Esc" },

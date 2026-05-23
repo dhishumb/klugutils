@@ -139,9 +139,11 @@ impl Storage {
     }
 
     /// Drop the persisted replay buffers for a session without touching its
-    /// layout. Used when the daemon restarts: the previous shell processes
-    /// are gone, so their captured bytes paint a screen that no longer
-    /// matches the freshly-spawned shells.
+    /// layout. Currently unused — kept for a manual "wipe replay
+    /// only" surface (e.g., a future palette command). The daemon's
+    /// `recreate_from_saved` now preserves saved replays to restore
+    /// scrollback on restart instead of dropping them.
+    #[allow(dead_code)]
     pub fn clear_replays(&self, name: &str) -> Result<()> {
         let txn = self.db.begin_write()?;
         {

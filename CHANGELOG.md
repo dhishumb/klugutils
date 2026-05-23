@@ -4,6 +4,60 @@ All notable changes to pyre will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); pyre follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] — 2026-05-23
+
+Patch release: session scrollback now actually survives a daemon
+restart, plus AI profiles + GitHub Copilot support so one config
+can drive different environments (home → ollama, work → copilot,
+etc.).
+
+### Added — multiplexer
+
+- **Scrollback restoration on daemon restart.** Previously the
+  daemon's `recreate_from_saved` deliberately discarded saved replay
+  buffers because they could overlay on top of a fresh shell. It now
+  primes each new pane's replay from the saved bytes with a
+  `\e[?1049l` prelude (so a daemon kill mid-nvim doesn't strand the
+  user in a stale alt-screen) and a dim `[restored from previous
+  session]` separator. Reopening pyre brings back the previous
+  output above the new prompt.
+
+### Added — chords
+
+- **`⌘⇧M`** toggles window maximize. `⌘M` is left alone for the
+  macOS minimize-to-Dock global.
+
+### Added — AI
+
+- **Profiles** (`[ai.profiles.<name>]` + `default_profile` +
+  `PYRE_AI_PROFILE` env + `--profile <name>` flag). Resolution chain:
+  `--provider` → active profile's `default` → `[ai].default` →
+  first provider. Lets one config serve home / work / wherever
+  without editing the providers themselves.
+- **GitHub Copilot provider** (`kind = "copilot"`). Calls
+  `gh auth token` once per session, exchanges via
+  `/copilot_internal/v2/token`, caches the short-lived Copilot
+  session token in-memory (refreshes 60 s before expiry), streams
+  through `api.githubcopilot.com/chat/completions` with the
+  required `Editor-Version` + `Copilot-Integration-Id` headers.
+  Free Copilot models (`gpt-4o-mini`, `claude-3.5-sonnet`, etc.)
+  work out of the box on any Copilot subscription.
+- README + `docs/USER_GUIDE.md` cover the new config shape plus
+  a generic `kind = "openai"` block for corporate gen-AI gateways.
+
+### Fixed
+
+- `scripts/macapp.sh` no longer fails inside a release tarball where
+  `Cargo.toml` doesn't exist — falls back to parsing
+  `pyre --version` for the bundle version.
+
+### Tests
+
+- 4 new profile-resolution cases in `pyre-ai`'s lib tests; all 7
+  green.
+
+[0.1.2]: https://github.com/dhishumb/pyre/releases/tag/v0.1.2
+
 ## [0.1.1] — 2026-05-22
 
 Patch release: app icon support in the OS chrome + an opt-out for the

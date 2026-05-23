@@ -84,7 +84,7 @@ Features at a glance:
 
 ```sh
 # Pick your triple from the release page; example for Apple Silicon:
-VERSION=0.1.1
+VERSION=0.1.2
 TRIPLE=aarch64-apple-darwin
 curl -L -O https://github.com/dhishumb/pyre/releases/download/v${VERSION}/pyre-${VERSION}-${TRIPLE}.tar.gz
 tar xzf pyre-${VERSION}-${TRIPLE}.tar.gz
@@ -105,7 +105,7 @@ the Dock once to pin. Skip with `PYRE_SKIP_MACAPP=1` if you'd rather
 launch from CLI only.
 
 ```sh
-pyre --version   # → pyre 0.1.1
+pyre --version   # → pyre 0.1.2
 ```
 
 ### Build from source
@@ -113,7 +113,7 @@ pyre --version   # → pyre 0.1.1
 ```sh
 git clone https://github.com/dhishumb/pyre.git
 cd pyre
-git checkout v0.1.1
+git checkout v0.1.2
 ./scripts/install.sh
 ```
 
@@ -221,28 +221,45 @@ new sidecar as context — your first prompt asks *about* it.
 
 ## AI sidecar
 
-`⌘i` runs `pyre-ai` in a fresh pane. Providers:
+`⌘i` runs `pyre-ai` in a fresh pane. Providers + profiles:
 
 ```toml
 # ~/.pyre/config.toml
 [ai]
-default = "ollama"
+default_profile = "home"   # PYRE_AI_PROFILE env or `--profile <name>` overrides
+
+[ai.profiles.home]
+default = "claude"
+
+[ai.profiles.work]
+default = "copilot"        # ollama blocked at work? swap defaults per profile
 
 [ai.providers.ollama]
 kind  = "ollama"
 url   = "http://localhost:11434"
-# model = "llama3.2"   # optional; auto-picks from `ollama list` when omitted
+# model = "llama3.2"        # optional; auto-picks from `ollama list` when omitted
 
 [ai.providers.claude]
 kind        = "anthropic"
 api_key_env = "ANTHROPIC_API_KEY"
 model       = "claude-sonnet-4-6"
 
-[ai.providers.gpt]
-kind        = "openai"
-api_key_env = "OPENAI_API_KEY"
-model       = "gpt-4o"
+[ai.providers.copilot]
+kind  = "copilot"           # GitHub Copilot via the gh CLI; free models on a Copilot license
+model = "gpt-4o-mini"
+# editor_version  = "vscode/1.95.0"   # masquerade if your corp gates by Editor-Version
+# integration_id  = "vscode-chat"      # default; rarely needs changing
+
+[ai.providers.gateway]
+kind        = "openai"      # any OpenAI-compatible gateway (corp gen-AI gateway,
+url         = "https://gateway.example.com/v1"   # vLLM, DeepSeek, etc.)
+api_key_env = "GATEWAY_TOKEN"
+model       = "gpt-4o-mini"
 ```
+
+Resolution order: `--provider <name>` → active profile's `default` →
+`[ai].default` → first provider. Active profile picked by
+`--profile <name>` → `PYRE_AI_PROFILE` env → `[ai].default_profile`.
 
 Slash commands inside the pane:
 

@@ -103,6 +103,30 @@ pub enum Provider {
     Ollama { url: String, model: String },
     Anthropic { url: String, api_key: String, model: String, max_tokens: u32 },
     Openai { url: String, api_key: String, model: String },
+    /// GitHub Copilot Chat. Uses the `gh` CLI to fetch a GitHub
+    /// token, exchanges it for a short-lived Copilot session token,
+    /// and streams via the (OpenAI-compatible) Copilot chat endpoint.
+    /// Requires a Copilot subscription on the gh-logged-in account.
+    Copilot {
+        gh_bin: String,
+        api_url: String,
+        token_exchange_url: String,
+        editor_version: String,
+        integration_id: String,
+        model: String,
+        /// Shared with clones via `Arc<Mutex>` so one REPL session
+        /// keeps the same Copilot session token across many turns.
+        token_cache: std::sync::Arc<tokio::sync::Mutex<Option<CachedCopilotToken>>>,
+    },
+}
+
+/// Cached short-lived Copilot session token. The exchange API tells
+/// us when it expires (`exp` field, unix seconds); we refresh ~60s
+/// before that to avoid mid-request 401s.
+#[derive(Debug, Clone)]
+pub struct CachedCopilotToken {
+    pub token: String,
+    pub expires_at: std::time::SystemTime,
 }
 
 impl Provider {
@@ -113,6 +137,7 @@ impl Provider {
             Self::Ollama { model, .. } => format!("ollama/{model}"),
             Self::Anthropic { model, .. } => format!("claude/{model}"),
             Self::Openai { model, .. } => format!("openai/{model}"),
+            Self::Copilot { model, .. } => format!("copilot/{model}"),
         }
     }
 
@@ -193,6 +218,29 @@ impl Provider {
             }
             Self::Openai { url, api_key, model } => {
                 stream_openai(client, url, api_key, model, messages, out).await
+            }
+            Self::Copilot {
+                gh_bin,
+                api_url,
+                token_exchange_url,
+                editor_version,
+                integration_id,
+                model,
+                token_cache,
+            } => {
+                stream_copilot(
+                    client,
+                    gh_bin,
+                    api_url,
+                    token_exchange_url,
+                    editor_version,
+                    integration_id,
+                    model,
+                    token_cache,
+                    messages,
+                    out,
+                )
+                .await
             }
         }
     }
@@ -407,6 +455,135 @@ fn parse_openai_event(data: &str) -> Option<String> {
         .get("content")?
         .as_str()?;
     Some(s.to_string())
+}
+
+// ---- GitHub Copilot ------------------------------------------------------
+
+/// Default Editor-Version string we send when the user hasn't
+/// overridden it in config. Copilot uses this both to gate access
+/// (some integrations are restricted by ID) and to attribute usage.
+pub fn default_copilot_editor_version() -> String {
+    format!("pyre/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Fetch (or reuse a cached) Copilot session token. The exchange API
+/// returns a token like `tid=...;ol=...;exp=<unix>;...`, plus an
+/// `expires_at` field we use for cache invalidation. We refresh 60s
+/// before expiry to avoid mid-request 401s.
+async fn fetch_copilot_token(
+    client: &reqwest::Client,
+    gh_bin: &str,
+    token_exchange_url: &str,
+    editor_version: &str,
+    cache: &std::sync::Arc<tokio::sync::Mutex<Option<CachedCopilotToken>>>,
+) -> Result<String> {
+    use std::time::{Duration, SystemTime};
+    let mut guard = cache.lock().await;
+    if let Some(c) = &*guard {
+        if c.expires_at > SystemTime::now() + Duration::from_secs(60) {
+            return Ok(c.token.clone());
+        }
+    }
+    // Step 1: grab the underlying GitHub token via `gh auth token`.
+    // This is the user's PAT/OAuth token, *not* the Copilot session
+    // token — we exchange it in step 2.
+    let gh_output = std::process::Command::new(gh_bin)
+        .arg("auth")
+        .arg("token")
+        .output()
+        .with_context(|| format!("run `{gh_bin} auth token` (is gh installed?)"))?;
+    if !gh_output.status.success() {
+        bail!(
+            "`{gh_bin} auth token` failed: {}",
+            String::from_utf8_lossy(&gh_output.stderr).trim()
+        );
+    }
+    let gh_token = String::from_utf8(gh_output.stdout)
+        .context("gh token wasn't valid utf-8")?
+        .trim()
+        .to_string();
+    if gh_token.is_empty() {
+        bail!("`{gh_bin} auth token` returned empty — run `{gh_bin} auth login` first");
+    }
+
+    // Step 2: exchange for a short-lived Copilot session token.
+    let resp = client
+        .get(token_exchange_url)
+        .header("Authorization", format!("token {gh_token}"))
+        .header("Accept", "application/json")
+        .header("User-Agent", editor_version)
+        .send()
+        .await
+        .with_context(|| format!("GET {token_exchange_url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!(
+            "copilot token exchange {status}: {body} \
+             (does your GitHub account have a Copilot license?)"
+        );
+    }
+    #[derive(Deserialize)]
+    struct Exchange {
+        token: String,
+        expires_at: u64,
+    }
+    let body: Exchange = resp
+        .json()
+        .await
+        .context("parse copilot token-exchange response")?;
+    let cached = CachedCopilotToken {
+        token: body.token.clone(),
+        expires_at: SystemTime::UNIX_EPOCH + Duration::from_secs(body.expires_at),
+    };
+    *guard = Some(cached);
+    Ok(body.token)
+}
+
+async fn stream_copilot(
+    client: &reqwest::Client,
+    gh_bin: &str,
+    api_url: &str,
+    token_exchange_url: &str,
+    editor_version: &str,
+    integration_id: &str,
+    model: &str,
+    token_cache: &std::sync::Arc<tokio::sync::Mutex<Option<CachedCopilotToken>>>,
+    messages: &[Message],
+    out: &mut dyn TokenSink,
+) -> Result<()> {
+    let token = fetch_copilot_token(
+        client,
+        gh_bin,
+        token_exchange_url,
+        editor_version,
+        token_cache,
+    )
+    .await?;
+    let url = format!("{}/chat/completions", api_url.trim_end_matches('/'));
+    let req = OpenAiReq { model, stream: true, messages };
+    // Copilot's API is OpenAI-shaped but strict about the surrounding
+    // headers. Without `Editor-Version` + `Copilot-Integration-Id`
+    // you get a 400/403 even with a valid Bearer token; tools that
+    // skip them fall through to "auth failed" errors that look like
+    // the token is wrong when really the request is missing context.
+    let resp = client
+        .post(&url)
+        .bearer_auth(&token)
+        .header("Editor-Version", editor_version)
+        .header("Copilot-Integration-Id", integration_id)
+        .header("Openai-Intent", "conversation-panel")
+        .header("content-type", "application/json")
+        .json(&req)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("copilot {status}: {body}");
+    }
+    drive_sse(resp, out, parse_openai_event).await
 }
 
 // ---- Shared SSE driver ---------------------------------------------------

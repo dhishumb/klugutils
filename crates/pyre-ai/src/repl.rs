@@ -351,7 +351,9 @@ async fn select_model(
 ) -> Result<()> {
     let (url, current) = match provider {
         Provider::Ollama { url, model } => (url.clone(), model.clone()),
-        Provider::Anthropic { model, .. } | Provider::Openai { model, .. } => {
+        Provider::Anthropic { model, .. }
+        | Provider::Openai { model, .. }
+        | Provider::Copilot { model, .. } => {
             let mut out = std::io::stdout().lock();
             writeln!(
                 out,

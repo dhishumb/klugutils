@@ -402,23 +402,45 @@ impl Mux {
     ) -> Result<Session> {
         let saved_tree = pyre_mux::from_wire(&saved.tree);
         let saved_leaves = leaves(&saved_tree);
+        // Load the previously-saved replay bytes once up front so we can
+        // hand each new pane its predecessor's scrollback. Replay gets
+        // a small reset-prelude appended so a daemon kill while the
+        // user was inside nvim/less/etc doesn't restore them to a stale
+        // alt-screen with no live process inside it.
+        let saved_replays = self
+            .storage
+            .load_replays(name)
+            .unwrap_or_default();
         let mut mapping: HashMap<PaneId, PaneId> = HashMap::new();
         let mut panes: HashMap<PaneId, Arc<Pane>> = HashMap::new();
         for old_id in &saved_leaves {
             let new_id = self.alloc_pane_id();
             mapping.insert(*old_id, new_id);
-            // NOTE: we deliberately don't prime `pane.replay` from the disk-
-            // persisted bytes here. The previous shell process is gone; those
-            // bytes describe a screen state that no longer matches the new,
-            // freshly-spawned shell. Replaying them on attach overlays old
-            // output on top of the new prompt and looks like random garbage
-            // until the user runs `clear`. We keep replay strictly to the
-            // current shell's own ring buffer.
             let pane = Pane::spawn(new_id, rows, cols, events_tx.clone())?;
+            // Seed `pane.replay` from the saved bytes (if any) so the
+            // GUI's first PaneReplay on attach reconstructs the
+            // previous screen state. We deliberately suffix:
+            //   * `\e[?1049l` — exit alt-screen, so if the user was
+            //     in nvim/less when the daemon died, the new shell's
+            //     prompt lands on the primary screen and the editor's
+            //     last frame falls into scrollback instead.
+            //   * `\r\n[restored from previous session]\r\n` — a
+            //     visible separator so the user knows where the old
+            //     content ends and the new shell starts.
+            if let Some(prev_bytes) = saved_replays.get(old_id) {
+                if let Ok(mut r) = pane.replay.lock() {
+                    r.extend_from_slice(prev_bytes);
+                    r.extend_from_slice(
+                        b"\x1b[?1049l\r\n\x1b[2m[restored from previous session]\x1b[0m\r\n",
+                    );
+                }
+            }
             panes.insert(new_id, Arc::new(pane));
         }
-        // Drop the now-stale replay table on disk so it doesn't accumulate.
-        let _ = self.storage.clear_replays(name);
+        // Disk side: keep the saved replay around. `periodic_flush`
+        // will overwrite it with the new shells' output as they run,
+        // so we don't accumulate stale entries — but until then it
+        // remains a recovery point if pyred dies again before flush.
         let new_tree = remap_tree(&saved_tree, &mapping);
         let focused = mapping
             .get(&saved.focused)

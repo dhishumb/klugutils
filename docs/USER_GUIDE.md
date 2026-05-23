@@ -161,7 +161,63 @@ model       = "gpt-4o"
 
 Switch on the fly with `pyre-ai --provider claude` or by editing
 `default`. Custom OpenAI-compatible endpoints (vLLM, DeepSeek,
-local servers) — same `kind = "openai"` block with a different `url`.
+local servers, corp gen-AI gateways) — same `kind = "openai"` block
+with a different `url`.
+
+### Profiles — home vs work vs whatever
+
+Profiles let one config serve multiple environments by swapping
+which provider is the default. Typical use case: Ollama at home,
+Copilot or a corporate gateway at work.
+
+```toml
+[ai]
+default_profile = "home"           # active profile when no --profile flag
+
+[ai.profiles.home]
+default = "claude"
+
+[ai.profiles.work]
+default = "copilot"
+
+# providers as above ↑
+```
+
+Active profile picked by (in order):
+1. `pyre-ai --profile work`
+2. `PYRE_AI_PROFILE=work` env var
+3. `[ai].default_profile`
+
+Within a profile, the *provider* is still pickable per-launch via
+`--provider`. So `--profile work --provider gateway` is a perfectly
+valid one-off override. Inside the REPL, `/models` continues to
+switch the model within the active provider.
+
+### GitHub Copilot
+
+`kind = "copilot"` is a thin wrapper over the Copilot Chat API.
+Requires:
+- `gh` CLI on `$PATH` and logged in (`gh auth status` shows your account)
+- An active Copilot license on that GitHub account
+
+```toml
+[ai.providers.copilot]
+kind  = "copilot"
+model = "gpt-4o-mini"          # free on every Copilot subscription
+# Optional knobs — only touch these if your corp policy gates by them:
+# gh_bin            = "gh"
+# editor_version    = "pyre/0.1.2"   # default; spoof to "vscode/1.x" if needed
+# integration_id    = "vscode-chat"
+# token_exchange_url = "https://api.github.com/copilot_internal/v2/token"
+```
+
+pyre-ai runs `gh auth token` once per session, exchanges the result
+for a short-lived Copilot session token, caches it in-memory, and
+refreshes 60 s before expiry. No clear-text tokens hit disk.
+
+Free Copilot models worth trying: `gpt-4o-mini`, `gpt-4o`,
+`claude-3.5-sonnet`, `o1-mini`, `gemini-2.0-flash`. The exact set
+depends on your subscription tier.
 
 ### Chat history
 
