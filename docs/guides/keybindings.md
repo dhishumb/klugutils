@@ -13,8 +13,11 @@ shows the same data, scoped to the current focused widget.
 | -------------- | --------------------------------------------------- |
 | `?`            | Toggle help overlay                                 |
 | `q`            | Quit                                                |
-| `Tab` / `S-Tab`| Cycle tabs (Files · HTTP · Editor · Git · DB)       |
+| `Tab` / `S-Tab`| Cycle tabs (Files · HTTP · Editor · Git · DB · Notes · Yoink · Toonsmith) |
 | `1`–`9`        | Jump to tab N                                       |
+| `Alt+1`–`Alt+9`| Jump to tab N — works even from inside an editor buffer |
+| `Alt+Tab` / `Alt+S-Tab` | Cycle tabs from anywhere                    |
+| `Alt+P`        | Cross-app command palette (App / Tab / Chat entries) |
 | `i`            | Focus chat input                                    |
 | `Esc`          | Leave chat / terminal focus                         |
 | `\`            | Cycle chat pane: collapsed → normal → maximized     |
@@ -129,7 +132,9 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 
 | Key             | Action                                                 |
 | --------------- | ------------------------------------------------------ |
-| `e` / `Enter`   | Start editing                                          |
+| `t` / `T`       | Cycle body kind: None → Raw → JSON → Form → Multipart → GraphQL |
+| `e` / `Enter`   | Start editing (or `q` in GraphQL mode)                 |
+| `v`             | (GraphQL mode) edit variables JSON                     |
 | (editing) `Enter` | Insert newline                                       |
 | (editing) `Esc`   | Stop editing                                         |
 
@@ -146,6 +151,17 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | Key                        | Action                                  |
 | -------------------------- | --------------------------------------- |
 | `h` / `l` / `H` / `L`      | Cycle sub-tab (Body / Headers / Cookies / Logs) |
+
+### WebSocket (when method = `WS`)
+
+The response pane is replaced with a streaming transcript.
+
+| Key             | Action                                                 |
+| --------------- | ------------------------------------------------------ |
+| `i`             | Enter the input bar (only while session is `open`)     |
+| `Enter`         | Send the typed line as a Text frame                    |
+| `Esc`           | Leave input mode                                        |
+| `x`             | Close the socket + dismiss the WS pane                 |
 
 ## Editor tab (tab 3)
 
@@ -167,6 +183,7 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `Y` / `P`                            | Yank line to / paste from system clipboard |
 | `:set nu` / `:set rnu` / `:set nonu` | Line numbers absolute / relative / off  |
 | `:wsave <name>` / `:wload <name>`    | Save / load a named workspace           |
+| `:grep <pattern>`                    | Project-wide search overlay — `rg` if present, in-process `ignore` + `regex` fallback. `j`/`k` move, `Enter` opens + seeks, `Esc`/`q` close |
 | `:help` / `:h`                       | Pop the global `?` help overlay         |
 
 ### Splits + leader chords
@@ -271,6 +288,7 @@ Read-only browser over the embedded LanceDB store + inline vector search.
 | `s`             | Vector search prompt                           |
 | `P`             | Toggle pin (📌)                                |
 | `f`             | Follow first `[[wiki-link]]` in the body       |
+| (auto)          | Detail pane shows `↩ backlinks (N)` footer when the focused note is referenced elsewhere |
 | `E`             | Bulk-export to a target directory              |
 | `i`             | Attach image (file-path prompt, ≤ 8MB; appends `![alt](kludge://image/<id>)` to body) |
 | `da`            | Detach chord — `0`-`9` removes the Nth attachment + strips its body ref |

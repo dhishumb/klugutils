@@ -152,6 +152,35 @@ To open a file: press `E` (capital) on it in the Files tab, or
 `l`/Enter still does the in-place preview-edit in the Files tab
 itself — choose whichever fits the moment.
 
+## Project search (`:grep`)
+
+`:grep <pattern>` walks the project root and opens an overlay with
+every hit. Search root is the current auto-workspace root (or, if
+none yet, the active buffer's project root, falling back to cwd).
+
+| Key                 | Action                                   |
+| ------------------- | ---------------------------------------- |
+| `:grep <pattern>`   | Start a search; pattern is a regex       |
+| `j` / `k` · Down/Up | Move cursor in results                   |
+| `g` / `G`           | Top / bottom                              |
+| `PgUp` / `PgDn`     | Jump 10 rows                              |
+| `Enter`             | Open the hit, jump cursor to (line, col) |
+| `Esc` / `q`         | Close the overlay (cancels in-flight search) |
+
+Backend is hybrid: `rg` (ripgrep) is preferred when it's on `$PATH`
+— honors `.gitignore`, fast, parses well. When missing, the
+in-process fallback uses the `ignore` crate to walk the tree and
+`regex` to scan each file. The overlay header shows which backend
+ran (`rg` or `in-proc`). The fallback is gitignore-aware too but
+single-threaded; either way results stream into the overlay as
+they're found and are capped at 500 hits.
+
+Pattern is passed through unchanged, so rg-flavored regexes
+(`--regexp` default) and Rust-`regex`-flavored regexes are both
+fine for the common cases (literal text, character classes,
+`a|b`). Backslashes inside a `:`-prompt may need doubling depending
+on shell-level quoting.
+
 ## Debugger
 
 LSP-integration details live in

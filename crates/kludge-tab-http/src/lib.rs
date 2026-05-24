@@ -21,7 +21,8 @@ use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab};
 const REQUEST_TABS: &[&str] =
     &["Params", "Headers", "Body", "Auth", "Vars", "Settings", "Scripts"];
 const RESPONSE_TABS: &[&str] = &["Body", "Headers", "Cookies", "Logs"];
-const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+const METHODS: &[&str] =
+    &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "WS"];
 
 const TREE_COLLECTIONS: &str = "http/collections";
 const TREE_ENVS: &str = "http/envs";
@@ -82,6 +83,7 @@ macro_rules! with_http_slot_fields {
             ; settings_cursor: copy
             ; body_kind: copy
             ; body_content_type: take
+            ; body_variables: take
             ; body_form: take
             ; body_multipart: take
             ; multipart_cursor: copy
@@ -294,6 +296,14 @@ pub enum BodyKind {
     Json,
     Form,
     Multipart,
+    /// GraphQL: the request body editor holds a query (or mutation),
+    /// the variables editor holds a JSON object. On send the request
+    /// is forced to POST + `application/json` with body
+    /// `{"query":..., "variables":...}`. Selecting this body kind
+    /// overrides the user's method choice for the send — the method
+    /// picker UI still shows whatever they had set so switching back
+    /// to a non-GraphQL kind keeps the original.
+    GraphQL,
 }
 
 impl BodyKind {
@@ -304,6 +314,7 @@ impl BodyKind {
             Self::Json => "JSON",
             Self::Form => "Form",
             Self::Multipart => "Multipart",
+            Self::GraphQL => "GraphQL",
         }
     }
     fn next(self) -> Self {
@@ -312,16 +323,18 @@ impl BodyKind {
             Self::Raw => Self::Json,
             Self::Json => Self::Form,
             Self::Form => Self::Multipart,
-            Self::Multipart => Self::None,
+            Self::Multipart => Self::GraphQL,
+            Self::GraphQL => Self::None,
         }
     }
     fn prev(self) -> Self {
         match self {
-            Self::None => Self::Multipart,
+            Self::None => Self::GraphQL,
             Self::Raw => Self::None,
             Self::Json => Self::Raw,
             Self::Form => Self::Json,
             Self::Multipart => Self::Form,
+            Self::GraphQL => Self::Multipart,
         }
     }
 }
@@ -666,6 +679,8 @@ enum EditTarget {
     Url,
     Body,
     BodyContentType,
+    /// JSON variables editor (visible only in GraphQL body mode).
+    BodyVariables,
     PreScript,
     PostScript,
     KvCell {
@@ -802,6 +817,12 @@ pub struct HttpTab {
     settings_cursor: usize,
     body_kind: BodyKind,
     body_content_type: String,
+    /// JSON variables for GraphQL requests (used only when
+    /// `body_kind == GraphQL`). Parsed on send; if it doesn't parse
+    /// to a JSON object we fall back to an empty `{}` so a
+    /// malformed line never breaks the request silently — the
+    /// failure surfaces as an error status the user can see.
+    body_variables: String,
     body_form: Vec<KvPair>,
     body_multipart: Vec<MultipartRow>,
     multipart_cursor: usize,
@@ -839,6 +860,56 @@ pub struct HttpTab {
     /// instead of removing it, so the empty state still works.
     slots: Vec<RequestSlot>,
     active_slot: usize,
+
+    /// Active WebSocket session. Created when `s` is hit with method
+    /// = `WS`; replaces the normal HTTP response pane with a
+    /// streaming transcript. Set back to `None` on disconnect.
+    /// Intentionally not part of `RequestSlot` for v2.0 — slot
+    /// switching while a WS is open would silently leak the socket;
+    /// instead WS state lives at the tab level and any send
+    /// (HTTP-or-WS) closes the existing connection first.
+    ws_session: Option<WsSession>,
+}
+
+/// Active WebSocket session driving the response pane. The actual
+/// I/O lives on tokio tasks spawned in `start_ws_session`; this
+/// struct holds the cross-thread channels + UI-side state.
+struct WsSession {
+    /// URL we connected to (or are connecting to). Frozen at spawn.
+    url: String,
+    status: WsStatus,
+    messages: Vec<WsMessage>,
+    /// Outbound sender — push a `String` and the writer task forwards
+    /// it as a Text frame. `None` once the writer has shut down.
+    outbound_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Inbound receiver — every Open / Closed / Inbound / Error
+    /// event lands here and is drained on tick by `drain_ws`.
+    rx: mpsc::Receiver<WsServerMsg>,
+    /// Live edit buffer for the bottom input bar. `editing` toggles
+    /// whether typed chars extend it vs. navigate the response pane.
+    input: String,
+    editing: bool,
+}
+
+#[derive(Clone, Debug)]
+enum WsStatus {
+    Connecting,
+    Open,
+    Closed(String),
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+enum WsMessage {
+    System(String),
+    Sent(String),
+    Received(String),
+}
+
+#[derive(Debug)]
+enum WsServerMsg {
+    Status(WsStatus),
+    Inbound(String),
 }
 
 /// Snapshot of every per-request field on `HttpTab`. We keep the
@@ -871,6 +942,7 @@ struct RequestSlot {
     settings_cursor: usize,
     body_kind: BodyKind,
     body_content_type: String,
+    body_variables: String,
     body_form: Vec<KvPair>,
     body_multipart: Vec<MultipartRow>,
     multipart_cursor: usize,
@@ -944,6 +1016,7 @@ impl HttpTab {
             settings_cursor: 0,
             body_kind: BodyKind::default(),
             body_content_type: String::new(),
+            body_variables: String::new(),
             body_form: Vec::new(),
             body_multipart: Vec::new(),
             multipart_cursor: 0,
@@ -964,6 +1037,7 @@ impl HttpTab {
             status: None,
             slots: vec![RequestSlot::default()],
             active_slot: 0,
+            ws_session: None,
         }
     }
 
@@ -2235,6 +2309,18 @@ impl HttpTab {
             },
             BodyKind::Form => self.handle_kv_normal(KvWhich::Form, code),
             BodyKind::Multipart => self.handle_multipart_normal(code),
+            // GraphQL: `q` / Enter edits the query (top pane), `v`
+            // edits the variables JSON (bottom pane). Mirrors how
+            // Raw mode uses `c` for content-type + `e` for body.
+            BodyKind::GraphQL => match code {
+                KeyCode::Char('q') | KeyCode::Char('e') | KeyCode::Enter => {
+                    self.start_edit(EditTarget::Body);
+                }
+                KeyCode::Char('v') => {
+                    self.start_edit(EditTarget::BodyVariables);
+                }
+                _ => {}
+            },
         }
     }
 
@@ -2421,6 +2507,13 @@ impl HttpTab {
     }
 
     fn handle_response_key(&mut self, code: KeyCode) {
+        // WS sessions own the response pane completely. Bypass the
+        // normal tab-cycling so `H` / `L` don't reach the
+        // RESPONSE_TABS bar (it isn't drawn in WS mode).
+        if self.ws_session.is_some() {
+            self.handle_ws_response_key(code);
+            return;
+        }
         match code {
             KeyCode::Char('H') | KeyCode::Char('h') | KeyCode::Left => {
                 self.response_tab =
@@ -2428,6 +2521,42 @@ impl HttpTab {
             }
             KeyCode::Char('L') | KeyCode::Char('l') | KeyCode::Right => {
                 self.response_tab = (self.response_tab + 1) % RESPONSE_TABS.len();
+            }
+            _ => {}
+        }
+    }
+
+    /// Keyboard handling for the WS response pane. `i` enters the
+    /// input bar; while editing, plain chars extend, Backspace
+    /// truncates, Enter sends, Esc leaves input mode. Outside input
+    /// mode, `x` closes the socket and dismisses the WS pane.
+    fn handle_ws_response_key(&mut self, code: KeyCode) {
+        let Some(session) = self.ws_session.as_mut() else { return };
+        if session.editing {
+            match code {
+                KeyCode::Esc => session.editing = false,
+                KeyCode::Enter => {
+                    session.editing = false;
+                    self.ws_send_input();
+                }
+                KeyCode::Backspace => {
+                    session.input.pop();
+                }
+                KeyCode::Char(c) => session.input.push(c),
+                _ => {}
+            }
+            return;
+        }
+        match code {
+            KeyCode::Char('i') => {
+                if matches!(session.status, WsStatus::Open) {
+                    session.editing = true;
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Esc => {
+                // Drop the session — outbound sender goes away,
+                // writer / reader exit on their own.
+                self.ws_session = None;
             }
             _ => {}
         }
@@ -2450,6 +2579,7 @@ impl HttpTab {
             EditTarget::Url => self.url.as_str(),
             EditTarget::Body => self.body.as_str(),
             EditTarget::BodyContentType => self.body_content_type.as_str(),
+            EditTarget::BodyVariables => self.body_variables.as_str(),
             EditTarget::PreScript => self.pre_script.as_str(),
             EditTarget::PostScript => self.post_script.as_str(),
             EditTarget::AuthBearer => self.auth.bearer_token.as_str(),
@@ -2486,6 +2616,7 @@ impl HttpTab {
             EditTarget::Url => self.url.len(),
             EditTarget::Body => self.body.len(),
             EditTarget::BodyContentType => self.body_content_type.len(),
+            EditTarget::BodyVariables => self.body_variables.len(),
             EditTarget::PreScript => self.pre_script.len(),
             EditTarget::PostScript => self.post_script.len(),
             EditTarget::AuthBearer => self.auth.bearer_token.len(),
@@ -2616,6 +2747,7 @@ impl HttpTab {
             EditTarget::Url => self.edit_simple_string(code, false, true),
             EditTarget::Body => self.edit_simple_string(code, true, false),
             EditTarget::BodyContentType => self.edit_simple_string(code, false, false),
+            EditTarget::BodyVariables => self.edit_simple_string(code, true, false),
             EditTarget::PreScript | EditTarget::PostScript => {
                 self.edit_simple_string(code, true, false)
             }
@@ -2676,6 +2808,7 @@ impl HttpTab {
         let allow_newline = matches!(
             target,
             EditTarget::Body
+                | EditTarget::BodyVariables
                 | EditTarget::PreScript
                 | EditTarget::PostScript
                 | EditTarget::KvCell { .. }
@@ -2699,6 +2832,7 @@ impl HttpTab {
             EditTarget::Url
             | EditTarget::Body
             | EditTarget::BodyContentType
+            | EditTarget::BodyVariables
             | EditTarget::PreScript
             | EditTarget::PostScript
             | EditTarget::AuthBearer
@@ -2710,6 +2844,7 @@ impl HttpTab {
                     EditTarget::Url => &mut self.url,
                     EditTarget::Body => &mut self.body,
                     EditTarget::BodyContentType => &mut self.body_content_type,
+                    EditTarget::BodyVariables => &mut self.body_variables,
                     EditTarget::PreScript => &mut self.pre_script,
                     EditTarget::PostScript => &mut self.post_script,
                     EditTarget::AuthBearer => &mut self.auth.bearer_token,
@@ -2763,6 +2898,7 @@ impl HttpTab {
             EditTarget::Url => &mut self.url,
             EditTarget::Body => &mut self.body,
             EditTarget::BodyContentType => &mut self.body_content_type,
+            EditTarget::BodyVariables => &mut self.body_variables,
             EditTarget::PreScript => &mut self.pre_script,
             EditTarget::PostScript => &mut self.post_script,
             EditTarget::AuthBearer => &mut self.auth.bearer_token,
@@ -3328,6 +3464,13 @@ impl HttpTab {
             self.set_status("url is empty".into(), StatusKind::Error);
             return;
         }
+        // WebSocket method short-circuits the HTTP pipeline. Any
+        // existing WS session is dropped (sender goes away, writer
+        // task exits) before the new one starts so we don't leak.
+        if METHODS[self.method_idx] == "WS" {
+            self.start_ws_session(url_raw);
+            return;
+        }
 
         let env_vars = self.merged_vars_map();
         let env_name = self
@@ -3374,15 +3517,172 @@ impl HttpTab {
         let timeout_ms = self.timeout_ms;
         let follow_redirects = self.follow_redirects;
         let max_redirects = self.max_redirects;
+        let body_variables = self.body_variables.clone();
         self.rt.spawn(async move {
             run_send_pipeline(
                 tx, method, url_raw, headers, params, body, body_kind, body_content_type,
-                body_form, body_multipart, auth, cookies_to_send, timeout_ms, follow_redirects,
-                max_redirects, env_name, env_vars, pre_script,
+                body_variables, body_form, body_multipart, auth, cookies_to_send, timeout_ms,
+                follow_redirects, max_redirects, env_name, env_vars, pre_script,
                 post_script,
             )
             .await;
         });
+    }
+
+    /// Open (or replace) a WebSocket session against `url`. The
+    /// `tokio_tungstenite` connect happens on the runtime; the
+    /// reader and writer tasks bridge to the sync UI via
+    /// `std::sync::mpsc`-style channels. Dropping the `WsSession`
+    /// (e.g. by reassigning `self.ws_session`) closes the
+    /// outbound channel, which makes the writer task exit, which
+    /// drops the socket.
+    fn start_ws_session(&mut self, url: String) {
+        // Drop any prior session first — its sender goes out of
+        // scope, the writer task exits, and the reader task hits
+        // EOF naturally.
+        self.ws_session = None;
+
+        let resolved = apply_vars(&url, &self.merged_vars_map());
+        let (server_tx, server_rx) = mpsc::channel::<WsServerMsg>();
+        let (outbound_tx, mut outbound_rx) =
+            tokio::sync::mpsc::unbounded_channel::<String>();
+
+        self.set_status(format!("ws connect: {resolved}"), StatusKind::Info);
+        let tx_for_task = server_tx.clone();
+        self.rt.spawn(async move {
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message;
+            let _ = tx_for_task.send(WsServerMsg::Status(WsStatus::Connecting));
+            let ws = match tokio_tungstenite::connect_async(&resolved).await {
+                Ok((s, _resp)) => s,
+                Err(e) => {
+                    let _ = tx_for_task.send(WsServerMsg::Status(WsStatus::Error(format!(
+                        "{e}"
+                    ))));
+                    return;
+                }
+            };
+            let _ = tx_for_task.send(WsServerMsg::Status(WsStatus::Open));
+
+            let (mut sink, mut stream) = ws.split();
+
+            // Writer task: pulls outbound strings, sends as Text.
+            let writer = tokio::spawn(async move {
+                while let Some(text) = outbound_rx.recv().await {
+                    if sink.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = sink.close().await;
+            });
+
+            // Reader loop: forward Text frames; surface Close.
+            while let Some(msg) = stream.next().await {
+                match msg {
+                    Ok(Message::Text(t)) => {
+                        if tx_for_task
+                            .send(WsServerMsg::Inbound(t.to_string()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Message::Binary(b)) => {
+                        // Surface binary as a marker; not rendering raw bytes.
+                        if tx_for_task
+                            .send(WsServerMsg::Inbound(format!(
+                                "<binary {} bytes>",
+                                b.len()
+                            )))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Message::Close(frame)) => {
+                        let detail = frame
+                            .map(|f| format!("code {} {}", f.code, f.reason))
+                            .unwrap_or_else(|| "no frame".into());
+                        let _ = tx_for_task.send(WsServerMsg::Status(WsStatus::Closed(detail)));
+                        break;
+                    }
+                    Ok(_) => {} // Ping / Pong / Frame — ignore in v2.0.
+                    Err(e) => {
+                        let _ = tx_for_task.send(WsServerMsg::Status(WsStatus::Error(format!(
+                            "{e}"
+                        ))));
+                        break;
+                    }
+                }
+            }
+            writer.abort();
+        });
+
+        self.ws_session = Some(WsSession {
+            url,
+            status: WsStatus::Connecting,
+            messages: vec![WsMessage::System("connecting…".into())],
+            outbound_tx: Some(outbound_tx),
+            rx: server_rx,
+            input: String::new(),
+            editing: false,
+        });
+    }
+
+    /// Drain server-side WS messages onto the live session. Called
+    /// every render tick. No-op when no session is open.
+    fn drain_ws(&mut self) {
+        let Some(session) = self.ws_session.as_mut() else { return };
+        loop {
+            match session.rx.try_recv() {
+                Ok(WsServerMsg::Status(status)) => {
+                    let label = match &status {
+                        WsStatus::Connecting => "connecting…".to_string(),
+                        WsStatus::Open => "open".into(),
+                        WsStatus::Closed(detail) => format!("closed ({detail})"),
+                        WsStatus::Error(e) => format!("error: {e}"),
+                    };
+                    session.messages.push(WsMessage::System(label));
+                    // On close / error the writer is going away;
+                    // drop the outbound sender so the user can't
+                    // queue more sends against a dead socket.
+                    if matches!(status, WsStatus::Closed(_) | WsStatus::Error(_)) {
+                        session.outbound_tx = None;
+                    }
+                    session.status = status;
+                }
+                Ok(WsServerMsg::Inbound(text)) => {
+                    session.messages.push(WsMessage::Received(text));
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    session.outbound_tx = None;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn ws_send_input(&mut self) {
+        let Some(session) = self.ws_session.as_mut() else { return };
+        let text = std::mem::take(&mut session.input);
+        if text.is_empty() {
+            return;
+        }
+        if let Some(tx) = session.outbound_tx.as_ref() {
+            if tx.send(text.clone()).is_ok() {
+                session.messages.push(WsMessage::Sent(text));
+            } else {
+                session.messages.push(WsMessage::System(
+                    "send failed: writer task gone".into(),
+                ));
+                session.outbound_tx = None;
+            }
+        } else {
+            session.messages.push(WsMessage::System(
+                "send refused: socket not open".into(),
+            ));
+        }
     }
 
     fn drain_send(&mut self) {
@@ -3753,12 +4053,15 @@ impl Tab for HttpTab {
     }
 
     fn captures_input(&self) -> bool {
-        self.edit_target.is_some() || self.prompt.is_some()
+        self.edit_target.is_some()
+            || self.prompt.is_some()
+            || self.ws_session.as_ref().map(|s| s.editing).unwrap_or(false)
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
         self.drain_send();
         self.drain_oauth();
+        self.drain_ws();
 
         // Allocate the footer row whenever it has anything to say.
         // The `{{var}}` hover hint is part of that — without this
@@ -3845,7 +4148,10 @@ impl Tab for HttpTab {
                 | EditTarget::AuthApiKeyValue => {
                     vec![("Esc/⏎", "stop"), ("type", "input")]
                 }
-                EditTarget::Body | EditTarget::PreScript | EditTarget::PostScript => {
+                EditTarget::Body
+                | EditTarget::BodyVariables
+                | EditTarget::PreScript
+                | EditTarget::PostScript => {
                     vec![("Esc", "stop"), ("⏎", "newline"), ("type", "input")]
                 }
                 EditTarget::KvCell { .. } => vec![
@@ -3924,6 +4230,10 @@ impl Tab for HttpTab {
                                 v.push(("f", "file/text"));
                                 v.push(("c", "type"));
                                 v.push(("e/⏎", "edit"));
+                            }
+                            BodyKind::GraphQL => {
+                                v.push(("q/⏎", "edit query"));
+                                v.push(("v", "edit variables"));
                             }
                         }
                     }
@@ -4843,6 +5153,7 @@ impl HttpTab {
             BodyKind::Json,
             BodyKind::Form,
             BodyKind::Multipart,
+            BodyKind::GraphQL,
         ];
         let header = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
         let header_line = body_kind_selector_line(self.body_kind, &kinds);
@@ -4853,7 +5164,7 @@ impl HttpTab {
             BodyKind::None => {
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
-                        "(no body) · press `t` to cycle: None → Raw → JSON → Form → Multipart",
+                        "(no body) · press `t` to cycle: None → Raw → JSON → Form → Multipart → GraphQL",
                         Style::default().fg(Color::DarkGray).italic(),
                     ))),
                     inner,
@@ -4863,7 +5174,106 @@ impl HttpTab {
             BodyKind::Json => self.render_body_text(frame, inner, "application/json"),
             BodyKind::Form => self.render_kv_table(frame, inner, KvWhich::Form),
             BodyKind::Multipart => self.render_multipart_table(frame, inner),
+            BodyKind::GraphQL => self.render_body_graphql(frame, inner),
         }
+    }
+
+    /// Split-pane GraphQL editor: top 2/3 is the query, bottom 1/3
+    /// is the variables JSON. Press `q` (or Enter) to edit the
+    /// query, `v` to edit variables. On send the request is
+    /// auto-forced to POST + `application/json` with body
+    /// `{"query": <query>, "variables": <parsed variables>}`.
+    fn render_body_graphql(&self, frame: &mut Frame, area: Rect) {
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(2),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .split(area);
+
+        let editing_q = self.edit_target == Some(EditTarget::Body);
+        let editing_v = self.edit_target == Some(EditTarget::BodyVariables);
+
+        let header_q = Line::from(vec![
+            Span::styled(
+                "query ",
+                if editing_q {
+                    Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+                } else {
+                    Style::default().fg(Color::LightCyan).bold()
+                },
+            ),
+            Span::styled(
+                "  (`q` or Enter to edit; Esc to stop)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(header_q), chunks[0]);
+
+        let query_lines: Vec<Line<'static>> = if self.body.is_empty() && !editing_q {
+            vec![Line::from(Span::styled(
+                "(empty — `q` to edit; type `query { ... }` or `mutation { ... }`)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ))]
+        } else {
+            let mut ls: Vec<Line<'static>> = self
+                .body
+                .split('\n')
+                .map(|l| Line::from(Span::raw(l.to_string())))
+                .collect();
+            if editing_q {
+                if let Some(last) = ls.last_mut() {
+                    last.spans
+                        .push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));
+                }
+            }
+            ls
+        };
+        frame.render_widget(
+            Paragraph::new(query_lines).wrap(Wrap { trim: false }),
+            chunks[1],
+        );
+
+        let header_v = Line::from(vec![
+            Span::styled(
+                "variables (JSON) ",
+                if editing_v {
+                    Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+                } else {
+                    Style::default().fg(Color::LightCyan).bold()
+                },
+            ),
+            Span::styled(
+                "  (`v` to edit)",
+                Style::default().fg(Color::DarkGray).italic(),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(header_v), chunks[2]);
+
+        let var_lines: Vec<Line<'static>> = if self.body_variables.is_empty() && !editing_v {
+            vec![Line::from(Span::styled(
+                "(empty — `v` to edit; e.g. {\"name\": \"world\"})",
+                Style::default().fg(Color::DarkGray).italic(),
+            ))]
+        } else {
+            let mut ls: Vec<Line<'static>> = self
+                .body_variables
+                .split('\n')
+                .map(|l| Line::from(Span::raw(l.to_string())))
+                .collect();
+            if editing_v {
+                if let Some(last) = ls.last_mut() {
+                    last.spans
+                        .push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));
+                }
+            }
+            ls
+        };
+        frame.render_widget(
+            Paragraph::new(var_lines).wrap(Wrap { trim: false }),
+            chunks[3],
+        );
     }
 
     fn render_body_raw(&self, frame: &mut Frame, area: Rect) {
@@ -5382,6 +5792,13 @@ impl HttpTab {
     }
 
     fn render_response_pane(&self, frame: &mut Frame, area: Rect) {
+        // WebSocket sessions take over the whole response pane —
+        // tabs / cookies / logs make no sense for a streaming
+        // connection.
+        if self.ws_session.is_some() {
+            self.render_ws_pane(frame, area);
+            return;
+        }
         let (border_color, _) = pane_colors(self.focused == Pane::Response);
         let v = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
         let titles: Vec<Line> = RESPONSE_TABS.iter().map(|t| Line::from(*t)).collect();
@@ -5456,6 +5873,103 @@ impl HttpTab {
 
         let p = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
         frame.render_widget(p, v[1]);
+    }
+
+    /// Streaming-WS variant of `render_response_pane`. Header line
+    /// shows the URL + status; body lists every message; footer is
+    /// the input bar. Doesn't take over the focus / pane wiring —
+    /// the keyboard handler still routes here through
+    /// `handle_response_key` (so `[` / `]` / `H` / `L` continue to
+    /// work for pane / tab nav).
+    fn render_ws_pane(&self, frame: &mut Frame, area: Rect) {
+        let (border_color, _) = pane_colors(self.focused == Pane::Response);
+        let Some(session) = self.ws_session.as_ref() else { return };
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_color));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+        // Header.
+        let (status_label, status_color) = match &session.status {
+            WsStatus::Connecting => ("connecting".to_string(), Color::LightYellow),
+            WsStatus::Open => ("open".into(), Color::LightGreen),
+            WsStatus::Closed(d) => (format!("closed ({d})"), Color::DarkGray),
+            WsStatus::Error(e) => (format!("error: {e}"), Color::LightRed),
+        };
+        let header = Line::from(vec![
+            Span::styled(
+                " WS ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::LightCyan)
+                    .bold(),
+            ),
+            Span::raw(" "),
+            Span::styled(session.url.clone(), Style::default().fg(Color::LightBlue)),
+            Span::raw("  "),
+            Span::styled(status_label, Style::default().fg(status_color).bold()),
+        ]);
+        frame.render_widget(Paragraph::new(header), chunks[0]);
+
+        // Transcript. Show the trailing N messages where N fits the
+        // pane height. Simple drop-from-the-top model — the input
+        // bar always sits at the bottom.
+        let body_h = chunks[1].height as usize;
+        let start = session.messages.len().saturating_sub(body_h);
+        let lines: Vec<Line<'static>> = session.messages[start..]
+            .iter()
+            .map(|m| match m {
+                WsMessage::System(text) => Line::from(Span::styled(
+                    format!("· {text}"),
+                    Style::default().fg(Color::DarkGray).italic(),
+                )),
+                WsMessage::Sent(text) => Line::from(vec![
+                    Span::styled("> ", Style::default().fg(Color::LightGreen).bold()),
+                    Span::styled(text.clone(), Style::default().fg(Color::Gray)),
+                ]),
+                WsMessage::Received(text) => Line::from(vec![
+                    Span::styled("< ", Style::default().fg(Color::LightCyan).bold()),
+                    Span::styled(text.clone(), Style::default().fg(Color::White)),
+                ]),
+            })
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: false }),
+            chunks[1],
+        );
+
+        // Input bar.
+        let footer_spans = if session.editing {
+            vec![
+                Span::styled(
+                    " › ",
+                    Style::default().fg(Color::LightCyan).bold(),
+                ),
+                Span::styled(
+                    session.input.clone(),
+                    Style::default().fg(Color::White).bold(),
+                ),
+                Span::styled("▏", Style::default().fg(Color::LightMagenta)),
+            ]
+        } else {
+            let live = matches!(session.status, WsStatus::Open);
+            let hint = if live {
+                "press `i` to type a message · Enter to send · `x` to close socket"
+            } else {
+                "session not open · `x` to dismiss · `s` (on URL) to reconnect"
+            };
+            vec![Span::styled(hint, Style::default().fg(Color::DarkGray))]
+        };
+        frame.render_widget(Paragraph::new(Line::from(footer_spans)), chunks[2]);
     }
 }
 
@@ -6620,6 +7134,7 @@ async fn run_send_pipeline(
     body: String,
     body_kind: BodyKind,
     body_content_type: String,
+    body_variables: String,
     body_form: Vec<KvPair>,
     body_multipart: Vec<MultipartRow>,
     auth: Auth,
@@ -6640,6 +7155,7 @@ async fn run_send_pipeline(
         body,
         body_kind,
         body_content_type,
+        body_variables,
         body_form,
         body_multipart,
         auth,
@@ -6748,6 +7264,9 @@ struct WorkingState {
     body: String,
     body_kind: BodyKind,
     body_content_type: String,
+    /// Only meaningful when `body_kind == GraphQL`. Parsed on send;
+    /// invalid JSON yields an error before the request fires.
+    body_variables: String,
     body_form: Vec<KvPair>,
     body_multipart: Vec<MultipartRow>,
     auth: Auth,
@@ -6770,8 +7289,16 @@ async fn perform_send(
     follow_redirects: bool,
     max_redirects: u32,
 ) -> Result<DoneResponseRaw, String> {
-    let parsed_method = state
-        .method
+    // GraphQL body kind always POSTs — the user's method picker is
+    // ignored for the wire request. Keeps the picker non-modal:
+    // they can flip back to JSON / Raw without first changing the
+    // method.
+    let effective_method = if state.body_kind == BodyKind::GraphQL {
+        "POST"
+    } else {
+        state.method.as_str()
+    };
+    let parsed_method = effective_method
         .parse::<reqwest::Method>()
         .map_err(|e| format!("bad method: {e}"))?;
     let final_url = apply_vars(&state.url, env_vars);
@@ -6902,6 +7429,30 @@ async fn perform_send(
                     "content-type",
                     "application/x-www-form-urlencoded",
                 );
+            }
+        }
+        BodyKind::GraphQL => {
+            // Wrap the query + parsed variables as the standard
+            // GraphQL POST shape. An empty / blank variables field
+            // sends `"variables": {}`; a non-JSON variables field
+            // bails so the user sees the parse error instead of a
+            // mysterious 4xx from the server.
+            let query = apply_vars(&state.body, env_vars);
+            let vars_raw = state.body_variables.trim();
+            let variables: serde_json::Value = if vars_raw.is_empty() {
+                serde_json::json!({})
+            } else {
+                let expanded = apply_vars(vars_raw, env_vars);
+                serde_json::from_str(&expanded)
+                    .map_err(|e| format!("graphql variables: invalid JSON: {e}"))?
+            };
+            let payload = serde_json::json!({
+                "query": query,
+                "variables": variables,
+            });
+            req_b = req_b.body(payload.to_string());
+            if !user_set_content_type {
+                req_b = req_b.header("content-type", "application/json");
             }
         }
         BodyKind::Multipart => {

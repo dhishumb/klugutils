@@ -36,6 +36,11 @@ one consistent interface:
   Edits happen in the standalone yoink TUI binary; kludge never writes
   the vault. Compile with `tab-yoink` feature (default-on); hide
   per-user with `[yoink] enabled = false`.
+- **Tab 8 — Toonsmith (addon).** Read viewer over the cross-repo
+  toonsmith agent store (redb at `~/.toonsmith/store.redb`) + remote-
+  control runner backed by the toonsmith desktop API. Compile with
+  `tab-toonsmith` feature (default-on); hide per-user with
+  `[toonsmith] enabled = false`.
 - **Bottom chat pane.** Always-on chat agent that routes to ollama /
   ACP-backed agents (claude / aider / copilot). Can dispatch typed
   commands to the active tab.
@@ -92,6 +97,7 @@ kludge-tab-http/         # addon, feature `tab-http` (default-on)
 kludge-tab-db/           # addon, feature `tab-db` (default-on)
 kludge-tab-notes/        # addon, feature `tab-notes` (default-on)
 kludge-tab-yoink/        # addon, feature `tab-yoink` (default-on) — depends on cross-repo yoink-core
+kludge-tab-toonsmith/    # addon, feature `tab-toonsmith` (default-on) — depends on cross-repo toonsmith-{schema,storage-redb,contracts,api-client}
 kludge-agent-azure-oauth/ # addon, feature `agent-azure` (default-OFF) — Azure OpenAI via APIM + OAuth
 ```
 
@@ -115,7 +121,8 @@ Detailed prose / keybinding tables / integration notes live in
 are touched:
 
 - [`kludge-core`](crates/kludge-core/CLAUDE.md) — chat `@`-picker,
-  `~` process popup, runtime threading
+  `~` process popup, runtime threading, command palette, session restore,
+  `kludge init` wizard
 - [`kludge-storage`](crates/kludge-storage/CLAUDE.md) — KV/vector
   traits, LanceDB backend, table-name sanitization
 - [`kludge-agents`](crates/kludge-agents/CLAUDE.md) — router rules,
@@ -124,16 +131,30 @@ are touched:
   completion, hover, go-to-def, code actions, signature help
 - [`kludge-dap`](crates/kludge-dap/CLAUDE.md) — adapter discovery,
   pre_launch, vscode-js-debug parent/child sessions
+- [`kludge-buffer`](crates/kludge-buffer/CLAUDE.md) — vim-modal Buffer
+  shared by editor / git / notes / PR inline editors
+- [`kludge-config`](crates/kludge-config/CLAUDE.md) — `~/.kludge/config.toml`
+  schema, profile overlay, `DEFAULT_TOML`
+- [`kludge-tab-api`](crates/kludge-tab-api/CLAUDE.md) — Tab trait,
+  TabAction, ChatContext, Attachment, HelpSection, TabRole
 - [`kludge-tab-explorer`](crates/kludge-tab-explorer/CLAUDE.md) —
   Files tab + `f`/`/` fuzzy search
 - [`kludge-tab-editor`](crates/kludge-tab-editor/CLAUDE.md) —
-  Editor tab keybindings / splits / workspaces
+  Editor tab keybindings / splits / workspaces / `:grep`
 - [`kludge-tab-git`](crates/kludge-tab-git/CLAUDE.md) — Git tab +
   `gh` PR flow
+- [`kludge-tab-http`](crates/kludge-tab-http/CLAUDE.md) — HTTP tab,
+  GraphQL, WebSocket, collections / envs / OAuth
 - [`kludge-tab-db`](crates/kludge-tab-db/CLAUDE.md) — DB tab +
   vector search
 - [`kludge-tab-notes`](crates/kludge-tab-notes/CLAUDE.md) — Notes
-  tab
+  tab, backlinks, image attachments
+- [`kludge-tab-yoink`](crates/kludge-tab-yoink/CLAUDE.md) — read-only
+  yoink password vault viewer
+- [`kludge-tab-toonsmith`](crates/kludge-tab-toonsmith/CLAUDE.md) —
+  toonsmith agent store viewer + desktop-API runner
+- [`kludge-agent-azure-oauth`](crates/kludge-agent-azure-oauth/CLAUDE.md) —
+  Azure OpenAI via APIM + OAuth (reference addon-agent shape)
 
 See `docs/ARCHITECTURE.md` for the module diagram and data flow.
 
@@ -188,6 +209,7 @@ collide with the multiplexer's keymap.
 | `Alt+Tab` / `Alt+S-Tab` | Cycle tabs — works even from input-capturing tabs |
 | `1`..`9`       | Jump to tab N (when active tab doesn't capture input) |
 | `Alt+1`..`Alt+9` | Jump to tab N from anywhere                |
+| `Alt+P`        | Open the cross-app command palette (works from anywhere) |
 | `i`            | Focus chat input                        |
 | `<leader> i` (editor) | Focus chat input from inside a buffer    |
 | `Esc`          | Defocus chat input → return to tab      |

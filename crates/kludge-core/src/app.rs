@@ -43,7 +43,9 @@ use kludge_tab_yoink::YoinkTab;
 use crate::{
     chat::ChatPane,
     keymaps::{Action, KeyMap},
+    palette::{self, PaletteKind, PaletteState},
     process_view::{ProcessOutcome, ProcessView},
+    session::{self, Session},
     sysmon::SysMonitor,
     term::TerminalPane,
 };
@@ -99,6 +101,14 @@ pub struct App {
     /// after every built-in arm in `handle_event` has had a chance — so
     /// kludge defaults always win, the user file just adds aliases.
     keymap: KeyMap,
+    /// Cross-app command palette. `Some(state)` while the overlay is
+    /// open; opening with `Alt+P` builds a fresh state each time so
+    /// new tabs / commands appear immediately.
+    palette: Option<PaletteState>,
+    /// KV handle kept for the cross-restart session checkpoint
+    /// written on quit. Tabs already hold their own clones; this
+    /// one is just the App's tail-end persistence path.
+    kv: Arc<dyn KvStore>,
 }
 
 /// Chat-pane visibility. `\` cycles Collapsed → Normal → Maximized.
@@ -221,9 +231,34 @@ impl App {
         if let Some(w) = debug_warning {
             chat.push_startup_warning(format!("debug: {w}"));
         }
+        // Cross-restart session state: persisted as a single JSON
+        // blob in `session/v1`. Read once here, then re-applied to
+        // the constructed tabs / chat below.
+        let saved = session::load(&*kv);
+
+        // Restore the editor's last project root via the existing
+        // auto-workspace machinery. We do this through the cached
+        // role lookup so addon-tab disable / reordering doesn't
+        // break the restore.
+        if let Some(root_str) = saved.editor_last_project_root.as_deref() {
+            let root = std::path::PathBuf::from(root_str);
+            if root.is_dir() {
+                if let Some(&idx) = roles.get(&TabRole::Editor) {
+                    if let Some(ed) = tabs[idx]
+                        .as_any_mut()
+                        .and_then(|a| a.downcast_mut::<EditorTab>())
+                    {
+                        ed.restore_project(root);
+                    }
+                }
+            }
+        }
+        chat.restore_viewport(saved.chat_viewport_top, saved.chat_auto_follow);
+        let active = (saved.active_tab as usize).min(tabs.len().saturating_sub(1));
+
         Self {
             tabs,
-            active: 0,
+            active,
             roles,
             chat,
             chat_focused: false,
@@ -241,6 +276,104 @@ impl App {
             process_view: ProcessView::new(),
             process_open: false,
             keymap,
+            palette: None,
+            kv,
+        }
+    }
+
+    /// Walk the live state, build a [`Session`], and persist it.
+    /// Called once on quit so the next launch's `App::new` sees the
+    /// latest snapshot. Errors are swallowed inside `session::save`
+    /// — a failed write shouldn't keep the user from quitting.
+    fn checkpoint_session(&mut self) {
+        // Editor first — it needs to flush its current auto-workspace
+        // before we capture the project root, otherwise the workspace
+        // blob misses any post-switch buffer edits.
+        let mut editor_root: Option<String> = None;
+        if let Some(&idx) = self.roles.get(&TabRole::Editor) {
+            if let Some(ed) = self.tabs[idx]
+                .as_any_mut()
+                .and_then(|a| a.downcast_mut::<EditorTab>())
+            {
+                ed.checkpoint();
+                editor_root = ed
+                    .current_project_root_path()
+                    .map(|p| p.display().to_string());
+            }
+        }
+        let (chat_top, chat_follow) = self.chat.viewport_state();
+        let s = Session {
+            active_tab: u8::try_from(self.active).unwrap_or(u8::MAX),
+            chat_viewport_top: chat_top,
+            chat_auto_follow: chat_follow,
+            editor_last_project_root: editor_root,
+        };
+        session::save(&*self.kv, &s);
+    }
+
+    /// Open the cross-app command palette. Rebuilds the entry list
+    /// each time so any addon tab disabled at compile time is
+    /// auto-excluded.
+    fn open_palette(&mut self) {
+        let tab_names: Vec<&str> = self.tabs.iter().map(|t| t.name()).collect();
+        let entries = palette::build_entries(&tab_names, ChatPane::commands());
+        self.palette = Some(PaletteState::new(entries));
+    }
+
+    fn close_palette(&mut self) {
+        self.palette = None;
+    }
+
+    /// Dispatch the selected palette entry. Always closes the
+    /// palette first so any side-effect (like focus_chat) lands on a
+    /// clean state.
+    fn dispatch_palette(&mut self) {
+        let Some(state) = self.palette.as_ref() else { return };
+        let Some(entry) = state.selected().cloned() else { return };
+        self.close_palette();
+        match entry.kind {
+            PaletteKind::App(action) => self.dispatch_action(action),
+            PaletteKind::Tab(idx) => {
+                if idx < self.tabs.len() {
+                    self.active = idx;
+                }
+            }
+            PaletteKind::Chat(cmd) => {
+                self.focus_chat();
+                self.chat.prefill_input(&format!("!{cmd} "));
+            }
+        }
+    }
+
+    /// Key handling while the palette is open. Type to filter, j/k
+    /// (or arrows) to navigate, Enter to dispatch, Esc to close.
+    fn handle_palette_key(&mut self, key: crossterm::event::KeyEvent) {
+        let Some(state) = self.palette.as_mut() else { return };
+        match key.code {
+            KeyCode::Esc => self.close_palette(),
+            KeyCode::Enter => self.dispatch_palette(),
+            KeyCode::Down => state.move_cursor(1),
+            KeyCode::Up => state.move_cursor(-1),
+            KeyCode::PageDown => state.move_cursor(10),
+            KeyCode::PageUp => state.move_cursor(-10),
+            KeyCode::Home => state.jump_first(),
+            KeyCode::End => state.jump_last(),
+            // Vim-style j/k navigation is only safe when the modifier
+            // matrix shows no Shift — bare 'j'/'k' would otherwise
+            // collide with the user typing those letters into the
+            // filter. We special-case the empty-query state so j/k
+            // navigate then; once typing starts, only arrows move.
+            KeyCode::Char('j') if state.query.is_empty() => state.move_cursor(1),
+            KeyCode::Char('k') if state.query.is_empty() => state.move_cursor(-1),
+            KeyCode::Char(c) => {
+                state.query.push(c);
+                state.update_filter();
+            }
+            KeyCode::Backspace => {
+                state.query.pop();
+                state.update_filter();
+            }
+            _ => {}
         }
     }
 
@@ -325,6 +458,11 @@ impl App {
                 }
             }
         }
+        // Last-mile session checkpoint. Done after the loop exits so
+        // any in-flight tab actions on the final tick have settled.
+        // Errors are absorbed inside `checkpoint_session` — quitting
+        // shouldn't be blocked by a stale-DB write.
+        self.checkpoint_session();
         let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
         Ok(())
     }
@@ -357,6 +495,9 @@ impl App {
             }
             if self.process_open {
                 self.process_view.render(frame, frame.area(), &self.sysmon);
+            }
+            if let Some(state) = self.palette.as_ref() {
+                render_palette_overlay(frame, state);
             }
             return;
         }
@@ -420,6 +561,9 @@ impl App {
         }
         if self.process_open {
             self.process_view.render(frame, frame.area(), &self.sysmon);
+        }
+        if let Some(state) = self.palette.as_ref() {
+            render_palette_overlay(frame, state);
         }
     }
 
@@ -524,6 +668,11 @@ impl App {
             return;
         }
 
+        if self.palette.is_some() {
+            self.handle_palette_key(*key);
+            return;
+        }
+
         if self.term_focused {
             // Esc is the single-key escape hatch: hide the terminal
             // entirely and return focus to whatever tab/chat the user
@@ -566,6 +715,10 @@ impl App {
                     if idx < self.tabs.len() {
                         self.active = idx;
                     }
+                    return;
+                }
+                KeyCode::Char('p') | KeyCode::Char('P') => {
+                    self.open_palette();
                     return;
                 }
                 KeyCode::Tab => {
@@ -722,6 +875,7 @@ impl App {
                     self.active = idx;
                 }
             }
+            Action::Palette => self.open_palette(),
         }
     }
 
@@ -898,6 +1052,95 @@ fn render_help_overlay(
     );
 }
 
+/// Render the cross-app command palette overlay. Layout mirrors the
+/// `?` help overlay (centered rect, title border, inline filter row,
+/// scrollable body, footer) but with a fuzzy-filtered list of
+/// [`crate::palette::PaletteEntry`] rows.
+fn render_palette_overlay(frame: &mut Frame, state: &PaletteState) {
+    let area = centered_rect(frame.area(), 70, 70);
+    frame.render_widget(Clear, area);
+
+    let title = format!(" command palette · {} matches ", state.filtered.len());
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(
+            title,
+            Style::default().fg(Color::LightCyan).bold(),
+        ))
+        .border_style(Style::default().fg(Color::LightCyan));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let prompt = Line::from(vec![
+        Span::styled(" › ", Style::default().fg(Color::LightCyan).bold()),
+        Span::styled(state.query.clone(), Style::default().fg(Color::White).bold()),
+        Span::styled("_", Style::default().fg(Color::LightCyan).bold()),
+    ]);
+    frame.render_widget(Paragraph::new(prompt), chunks[0]);
+
+    let body_h = chunks[1].height as usize;
+    let total = state.filtered.len();
+    let scroll = if total <= body_h {
+        0
+    } else {
+        // Keep the cursor visible — clamp scroll so cursor sits at
+        // body_h/2 when possible, then within bounds at the edges.
+        let half = body_h / 2;
+        state.cursor.saturating_sub(half).min(total - body_h)
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(body_h);
+    for (fil_idx, &idx) in state.filtered.iter().enumerate().skip(scroll).take(body_h) {
+        let Some(entry) = state.entries.get(idx) else { continue };
+        let selected = fil_idx == state.cursor;
+        let arrow = if selected { "▶ " } else { "  " };
+        let label_style = if selected {
+            Style::default().fg(Color::Black).bg(Color::LightCyan).bold()
+        } else {
+            Style::default().fg(Color::White)
+        };
+        let hint_style = if selected {
+            Style::default().fg(Color::Black).bg(Color::LightCyan)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let arrow_style = if selected {
+            Style::default().fg(Color::LightMagenta).bold()
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(arrow.to_string(), arrow_style),
+            Span::styled(entry.label.clone(), label_style),
+            Span::raw("  "),
+            Span::styled(entry.hint.clone(), hint_style),
+        ]));
+    }
+    if state.filtered.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no matches)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), chunks[1]);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            " type to filter · ↑↓ navigate · Enter run · Esc cancel ",
+            Style::default().fg(Color::DarkGray),
+        ))),
+        chunks[2],
+    );
+}
+
 /// Total visible width (in cells) of the hint-bar spans, divided by the
 /// terminal width and clamped, so the bar wraps onto extra rows when long
 /// instead of getting truncated. Capped at 3 to keep the body generous.
@@ -935,6 +1178,7 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ("!", "Suspend to $SHELL (exit shell to return)"),
                 ("Tab / S-Tab", "Cycle tabs"),
                 ("1..9", "Jump to tab N"),
+                ("Alt+P", "Open the cross-app command palette (works from anywhere)"),
             ],
         },
         HelpSection {

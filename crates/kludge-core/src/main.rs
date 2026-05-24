@@ -1,11 +1,14 @@
 mod app;
 mod chat;
 mod fetch_models;
+mod init;
 mod keymaps;
 mod models_cmd;
+mod palette;
 mod process_view;
 mod rules;
 mod runtime;
+mod session;
 mod sysmon;
 mod term;
 
@@ -32,6 +35,10 @@ fn main() -> color_eyre::Result<()> {
         Some("fetch-models") => {
             let runtime = Runtime::spawn();
             return fetch_models::run(runtime.handle().clone(), &args[1..]);
+        }
+        Some("init") => {
+            let runtime = Runtime::spawn();
+            return init::run(runtime.handle().clone(), &args[1..]);
         }
         Some("models") => {
             let runtime = Runtime::spawn();
@@ -97,6 +104,7 @@ fn print_help() {
              kludge                        Launch the TUI (backed by LanceDB at ~/.kludge/lance).\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
+             kludge init [--force]         Interactive first-run wizard (profile + embedding backend).\n  \
              kludge models <list|refresh>  Inspect or refresh the per-agent models[] catalog.\n  \
              kludge --help                 Show this help.\n  \
              kludge --version              Print the binary's release version.\n\

@@ -168,7 +168,7 @@ ollama serve &       # background process; one-time per session
 | ------------------------------------- | -------------------------------------------------------- | ------------------------------------------------ |
 | `gh` (auth'd via `gh auth login`)     | Git tab PR popup (`H` key) — list / view / approve / comment / threads | `brew install gh` · `apt install gh`             |
 | `fzf`                                 | Files-tab fuzzy navigation (`f` / `/`)                   | `brew install fzf` · `apt install fzf`           |
-| `fd` / `rg` (ripgrep)                 | Faster file walks + `!grep`                              | `brew install fd ripgrep` · `apt install fd-find ripgrep` |
+| `fd` / `rg` (ripgrep)                 | Faster file walks + `!grep` + Editor `:grep` (in-process fallback works without it) | `brew install fd ripgrep` · `apt install fd-find ripgrep` |
 | `rust-analyzer`                       | Editor LSP for Rust                                      | `rustup component add rust-analyzer`             |
 | `gopls`                               | Editor LSP for Go                                        | `go install golang.org/x/tools/gopls@latest`     |
 | `pyright-langserver`                  | Editor LSP for Python                                    | `npm i -g pyright`                               |
@@ -278,8 +278,20 @@ Confirm:
 
 ```sh
 kludge --version
-# → kludge 1.1.0
+# → kludge 2.0.0
 ```
+
+For a guided first-run setup (profile name, embedding backend,
+optional bundled-model download), run:
+
+```sh
+kludge init
+```
+
+The wizard mutates `DEFAULT_TOML` in place so the commented
+examples stay intact. Refuses if `~/.kludge/config.toml` already
+exists — pass `--force` to overwrite (the existing file is moved
+to `<path>.bak` first).
 
 ---
 
@@ -499,6 +511,9 @@ These work from any tab when no widget is capturing input.
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs                                          |
 | `1`–`9`        | Jump to tab N                                       |
+| `Alt+1`–`Alt+9`| Jump to tab N — works even from inside an editor buffer |
+| `Alt+Tab` / `Alt+S-Tab` | Cycle tabs from anywhere                    |
+| `Alt+P`        | Open the cross-app command palette (works from anywhere) |
 | `i`            | Focus chat input                                    |
 | `Esc`          | Leave chat / modal / focused widget                 |
 | `\`            | Cycle chat pane: collapsed → normal → maximized     |
@@ -509,6 +524,31 @@ These work from any tab when no widget is capturing input.
 There are intentionally **no `Ctrl-*` shortcuts** — kludge is meant to
 run inside a terminal multiplexer, and Ctrl combos collide with the
 multiplexer's own keymap.
+
+### Command palette
+
+`Alt+P` opens a fuzzy palette listing every app action (help,
+focus chat, cycle terminal, quit, …), every tab (jump to N),
+and every chat slash-command (`!index`, `!agent`, `!ship`, …).
+Type to filter (case-insensitive substring; matches on the
+visible label rank ahead of matches in the hint text). Picking
+an App entry runs it. Picking a Tab jumps to it. Picking a Chat
+entry pre-fills `!<cmd> ` into the chat input and focuses chat
+so you can complete arguments before pressing Enter.
+
+The palette is built fresh each time it opens, so addon tabs
+disabled via cargo features auto-drop and don't appear in the
+list.
+
+### Session restore
+
+Kludge persists the active tab, chat viewport position, and the
+editor's last project root to a small JSON blob at KV table
+`session/v1`. On next launch they're restored so you come back
+where you left off — no cold-start. The editor's existing
+auto-workspace machinery carries the actual buffer set + split
+layout + cursors; the session blob just remembers which project
+to re-enter. Missing files are silently skipped on restore.
 
 ## Tab 1 — Files
 
@@ -554,15 +594,26 @@ Detail: [`docs/guides/files.md`](docs/guides/files.md).
 
 A request builder: collection sidebar on the left, method + URL bar on
 top, tabs in the middle for params / headers / body / auth, response
-pane (status / headers / body) underneath.
+pane (status / headers / body) underneath. Multiple request slots
+open at once across the top (`]` / `[` to cycle).
 
-Today this is mostly UI scaffolding; persistence into the embedded
-database is in progress. Don't expect end-to-end "save a collection,
-restart, get it back" yet — that's the next milestone.
+Body kinds: `None` / `Raw` / `JSON` / `Form` / `Multipart` / `GraphQL`.
+`t` / `T` cycles forward / backward.
 
-What works: typing a URL + method, sending a request, seeing the
-response status / headers / body. Use `httpbin.org` or your own
-endpoint to smoke-test it.
+- **GraphQL** splits the body pane into query (top 2/3) + variables
+  JSON (bottom 1/3). `q` (or `Enter`) edits the query, `v` edits
+  the variables. Send auto-forces POST + `application/json` and
+  wraps the body as `{"query":..., "variables":...}` — the
+  method-picker selection stays put so flipping body kind doesn't
+  clobber it.
+- **WebSocket** — pick `WS` from the method picker. Send opens a
+  streaming session via `tokio-tungstenite` (rustls). Response pane
+  becomes a transcript (`> sent` / `< received` / `· system`).
+  Bottom input bar: `i` to type, `Enter` to send, `Esc` to leave
+  input mode, `x` to close the socket.
+
+Collections, environments, history, and OAuth tokens persist into
+LanceDB under `http/*` tables.
 
 Detail: [`docs/guides/http.md`](docs/guides/http.md).
 
@@ -600,6 +651,7 @@ buffer, or the explorer sidebar.
 | `:set nu` / `:set rnu` / `:set nonu` | Line numbers: absolute / relative / off |
 | `:wsave <name>` / `:wload <name>`    | Save / load a named workspace           |
 | `<leader> w n` / `<leader> w p`      | Cycle workspaces                        |
+| `:grep <pattern>`                    | Project-wide search overlay (rg if present, in-process fallback) |
 | `K` (normal mode)                    | LSP hover at the cursor                 |
 | `<leader> d` (normal mode)           | LSP go-to-definition (opens / focuses target file, seeks cursor) |
 | `<leader> a` (normal mode)           | LSP code actions popup                  |
@@ -835,6 +887,13 @@ the LanceDB `notes/items` table with payloads `{ title, body_md,
 tags, pinned, category, attachments, created_at, updated_at }`. The
 inline editor is the standard `kludge_buffer::Buffer` with vim
 modes.
+
+The detail pane also shows a **`↩ backlinks (N)`** footer listing
+every note that references the focused one via `[[link]]`. The
+index is built case-insensitively (so `[[alpha]]` reaches a note
+titled `Alpha`) and deduped per source, so a note that mentions
+the same target twice still appears once. Full guide:
+[`docs/guides/notes.md`](docs/guides/notes.md).
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |

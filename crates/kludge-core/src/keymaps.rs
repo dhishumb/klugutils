@@ -48,6 +48,10 @@ pub enum Action {
     TabNext,
     TabPrev,
     Tab(u8),
+    /// Open the cross-app command palette (Alt+P built-in). User
+    /// keymaps can bind this with `"palette"` so a remap to e.g.
+    /// `Ctrl+Space` works without losing the default.
+    Palette,
 }
 
 /// Loaded keymap. Lookups are by `(KeyCode, KeyModifiers)` — we strip
@@ -154,6 +158,7 @@ const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps — additive overlay on t
 #   tab.next          — next kludge tab
 #   tab.prev          — previous kludge tab
 #   tab.1 .. tab.9    — jump to tab N
+#   palette           — open the cross-app command palette (Alt+P built-in)
 #
 # Per-tab keys (vim motions, `:wq`, fold chords, the diff pane's `za`,
 # the editor's `<leader> e`, etc.) are NOT remappable from this file —
@@ -307,9 +312,10 @@ fn parse_action(s: &str) -> Result<Action, String> {
         "shell.suspend" => Action::ShellSuspend,
         "tab.next" => Action::TabNext,
         "tab.prev" => Action::TabPrev,
+        "palette" => Action::Palette,
         other => {
             return Err(format!(
-                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9>)"
+                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / palette)"
             ));
         }
     })

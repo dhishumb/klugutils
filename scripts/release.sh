@@ -147,6 +147,11 @@ Install (existing user — binary only, leaves config alone):
 The script installs to ~/.local/bin/kludge by default (no sudo).
 Override with PREFIX=/usr/local or KLUDGE_CONFIG_DIR=<dir>.
 
+First-run setup (interactive: pick profile + embedding backend +
+optional bundled-model download):
+
+  kludge init
+
 Confirm:
 
   kludge --version       # → kludge $VERSION

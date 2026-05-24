@@ -21,3 +21,8 @@ base64 = "0.22"
 sha2 = "0.10"
 similar = "2"
 arboard = "3"
+# WebSocket client for the WS pseudo-method. rustls-only to match
+# the rest of the workspace (no native-tls anywhere). No URL crate
+# feature; the user-typed URL is passed through verbatim.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

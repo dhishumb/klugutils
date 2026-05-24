@@ -1379,6 +1379,73 @@ impl ChatPane {
         self.run_command(trimmed, LazyCtx::new(|| None));
     }
 
+    /// Pre-fill the chat input with `text` (without sending). Used by
+    /// the cross-app command palette to drop `!<cmd> ` into the input
+    /// so the user can complete arguments before pressing Enter.
+    pub(crate) fn prefill_input(&mut self, text: &str) {
+        self.input.clear();
+        self.input.push_str(text);
+    }
+
+    /// Snapshot of the chat viewport for session save: where the
+    /// scrollback was sitting (`viewport_top`) and whether the user
+    /// was in "follow latest" mode. Cheap accessor; no I/O.
+    pub(crate) fn viewport_state(&self) -> (usize, bool) {
+        (self.viewport_top, self.auto_follow)
+    }
+
+    /// Restore a saved viewport. Bounds-checking happens lazily —
+    /// the next render clamps `viewport_top` against the current
+    /// transcript height. Auto-follow `true` means the next render
+    /// will pull the viewport to the bottom regardless of the saved
+    /// `top`, which is the right behavior (the saved transcript may
+    /// have grown since checkpoint).
+    pub(crate) fn restore_viewport(&mut self, top: usize, auto_follow: bool) {
+        self.viewport_top = top;
+        self.auto_follow = auto_follow;
+    }
+
+    /// Catalog of every chat slash-command surfaced in the command
+    /// palette. Mirrors the match arms in [`Self::run_command`]; keep
+    /// in sync when adding a new command.
+    pub(crate) fn commands() -> &'static [(&'static str, &'static str)] {
+        &[
+            ("help", "list chat commands"),
+            ("agents", "show configured agents + which is active"),
+            ("route", "switch the active agent (or `route default`)"),
+            ("broadcast", "send next prompt to every configured agent"),
+            ("attach", "queue a file / range / text as next-turn context"),
+            ("detach", "clear queued attachments"),
+            ("ctx", "dump the next-turn context preview"),
+            ("reload", "re-read ~/.kludge/config.toml live"),
+            ("reset", "reset the conversation buffer"),
+            ("apply", "apply the last fenced code block"),
+            ("strategy", "show / set the apply-block strategy"),
+            ("file", "attach a file (or range) as context"),
+            ("grep", "attach a chat-side grep hit as context"),
+            ("sh", "run a shell command and attach its output"),
+            ("save", "save the current transcript by name"),
+            ("load", "load a saved transcript"),
+            ("transcripts", "list saved transcripts"),
+            ("cancel", "cancel any in-flight LLM / coder run"),
+            ("clear", "clear visible transcript (history kept)"),
+            ("index", "build / refresh the coder vector index"),
+            ("search", "vector-search the coder index"),
+            ("tree", "show the project tree the coder sees"),
+            ("rules", "show / reload [[lints]] rules"),
+            ("lint", "run the lint rules over a path"),
+            ("agent", "kick off the coder !agent loop"),
+            ("skip", "tag a phase / step to skip in the active run"),
+            ("unskip", "un-skip a previously skipped phase / step"),
+            ("usage", "show per-agent token + cost usage"),
+            ("runs", "list past coder runs"),
+            ("run", "show details for one coder run"),
+            ("resume", "resume an in-flight coder run"),
+            ("plan-deps", "dump step-DAG analysis for the active plan"),
+            ("ship", "run the test+format+pre-commit pass over a path"),
+        ]
+    }
+
     fn run_command<F: FnOnce() -> Option<ChatContext>>(
         &mut self,
         raw: &str,

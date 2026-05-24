@@ -127,7 +127,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot 0.12.5",
  "percent-encoding",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
  "x11rb",
 ]
 
@@ -1387,6 +1387,12 @@ dependencies = [
  "once_cell",
  "parking_lot_core 0.9.12",
 ]
+
+[[package]]
+name = "data-encoding"
+version = "2.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
 
 [[package]]
 name = "data-url"
@@ -3514,7 +3520,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-agent-azure-oauth"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "kludge-agents",
  "kludge-config",
@@ -3526,7 +3532,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-agents"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "fastembed",
  "ignore",
@@ -3542,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-buffer"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "crossterm",
  "edtui",
@@ -3555,7 +3561,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-config"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "dirs 5.0.1",
  "serde",
@@ -3564,7 +3570,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-core"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "async-lsp",
@@ -3624,7 +3630,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-dap"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "dirs 5.0.1",
  "libc",
@@ -3636,7 +3642,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-lsp"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "async-lsp",
  "dirs 5.0.1",
@@ -3649,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-storage"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -3665,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-api"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -3674,7 +3680,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-db"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "crossterm",
  "kludge-agents",
@@ -3687,12 +3693,13 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-editor"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "crossterm",
  "dirs 5.0.1",
  "edtui",
+ "ignore",
  "kludge-buffer",
  "kludge-config",
  "kludge-dap",
@@ -3700,13 +3707,14 @@ dependencies = [
  "kludge-storage",
  "kludge-tab-api",
  "ratatui",
+ "regex",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "kludge-tab-explorer"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -3725,7 +3733,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-git"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "crossterm",
  "dirs 5.0.1",
@@ -3742,11 +3750,12 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-http"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
  "crossterm",
+ "futures-util",
  "kludge-storage",
  "kludge-tab-api",
  "ratatui",
@@ -3758,11 +3767,12 @@ dependencies = [
  "shell-words",
  "similar",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
 name = "kludge-tab-notes"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "crossterm",
  "dirs 5.0.1",
@@ -3781,7 +3791,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-toonsmith"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -3798,7 +3808,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-yoink"
-version = "1.4.0"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -5966,7 +5976,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -6889,6 +6899,17 @@ dependencies = [
  "cfg-if",
  "libc",
  "winapi",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
 ]
 
 [[package]]
@@ -7846,6 +7867,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edc5f74e248dc973e0dbb7b74c7e0d6fcc301c694ff50049504004ef4d0cdcd9"
+dependencies = [
+ "futures-util",
+ "log",
+ "rustls",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
+ "tungstenite",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8096,6 +8133,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tungstenite"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18e5b8366ee7a95b16d32197d0b2604b43a0be89dc5fac9f8e96ccafbaedda8a"
+dependencies = [
+ "byteorder",
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.8.6",
+ "rustls",
+ "rustls-pki-types",
+ "sha1",
+ "thiserror 1.0.69",
+ "utf-8",
+]
+
+[[package]]
 name = "twox-hash"
 version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8290,6 +8347,12 @@ dependencies = [
  "unicode-vo",
  "xmlwriter",
 ]
+
+[[package]]
+name = "utf-8"
+version = "0.7.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
 
 [[package]]
 name = "utf8-ranges"

@@ -156,6 +156,7 @@ forward (`T` cycles back) through:
 | JSON   | Same multi-line editor as Raw; `Content-Type: application/json` is auto-set.          |
 | Form   | KV table (same UX as Headers / Params). Sent as `application/x-www-form-urlencoded`.  |
 | Multipart | Multi-part form-data. Each part is text or a file path. Boundary auto-set by reqwest.  |
+| GraphQL | Split-pane query + variables JSON. Send auto-forces POST + `application/json` and wraps as `{"query":..., "variables":...}`. |
 
 | Key (Body sub-tab)       | Action                                          |
 | ------------------------ | ----------------------------------------------- |
@@ -169,6 +170,35 @@ forward (`T` cycles back) through:
 | (Multipart) `f` | Toggle the cursor row between text and file part |
 | (Multipart) `c` | Edit the cursor row's `Content-Type` (file parts) |
 | (Multipart-edit) `Tab` | Cycle Name → Value → Content-Type within the row |
+| (GraphQL) `q` / `Enter` | Edit the query                                 |
+| (GraphQL) `v`            | Edit the variables JSON                         |
+
+#### GraphQL
+
+Picking GraphQL splits the body pane vertically — top 2/3 is the
+query, bottom 1/3 is the variables JSON. `q` (or `Enter`) edits
+the query; `v` edits variables. On send, kludge overrides the
+method to POST (regardless of what the picker is showing), sets
+`Content-Type: application/json` (unless you've overridden it
+under Headers), and POSTs the wrapped payload:
+
+```json
+{ "query": "<your query>", "variables": <parsed variables> }
+```
+
+Blank variables sends `{}`. If the variables field isn't valid
+JSON the send fails before fires with a clear error in the
+status line — you don't get a mysterious 4xx from the server.
+
+`{{var}}` interpolation runs over both the query and variables
+strings, so collection / env vars can drive parameterised
+queries.
+
+The method-picker selection is preserved — flipping body kind
+back to JSON / Raw keeps your original method.
+
+Out of scope for v2: introspection / autocomplete, persisted
+queries (`apq`), GraphQL-over-WS subscriptions.
 
 For file parts, set the row's value to the path to upload. The file
 is read at send time; if the file is missing or unreadable, the send
@@ -342,6 +372,33 @@ print(json.dumps({"set_vars": {"token": token}}))
 While in-flight the response status line shows a `⋯ sending` chip.
 When the response lands you get a colored badge with status code,
 elapsed ms, and size.
+
+## WebSocket
+
+Pick **`WS`** from the method picker (cycle past the standard
+verbs with `Space` / `m`). On `s`, kludge upgrades to a
+WebSocket via `tokio-tungstenite` (rustls). The normal response
+pane is replaced with a streaming transcript:
+
+- `> sent` — outbound text frames you typed.
+- `< received` — inbound text frames from the server (binary
+  frames render as `<binary N bytes>`).
+- `· system` — connect / open / close / error status changes.
+
+| Key (response pane in WS mode) | Action                          |
+| ------------------------------ | ------------------------------- |
+| `i`                            | Enter the input bar (only while session is `open`) |
+| `Enter` (in input)             | Send the typed line as a Text frame |
+| `Esc` (in input)               | Leave input mode                |
+| `Backspace` (in input)         | Delete one char                 |
+| `x` / `Esc` (out of input)     | Close the socket + dismiss the WS pane |
+
+Single session per tab — hitting `s` again with `WS` selected
+closes the current connection and opens a new one against
+whatever URL is in the URL bar.
+
+Out of scope for v2: binary frame composition, ping / pong UI,
+per-message-deflate negotiation, auto-reconnect on drop.
 
 ## Response pane
 

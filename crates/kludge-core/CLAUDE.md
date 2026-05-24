@@ -40,6 +40,105 @@ marker when sticky mode is on. Auto-attach of the active tab's
 `chat_context` is unaffected (still controlled by
 `[chat] attach_active_tab`).
 
+## First-run wizard (`kludge init`)
+
+`crates/kludge-core/src/init.rs` is the interactive subcommand for
+new users (or anyone setting up a fresh machine). Runs before the
+TUI starts, prints to stdout / reads from stdin — so the prompts
+end up in terminal scrollback and are easy to debug.
+
+What it asks:
+
+1. Profile name (blank = no profile; otherwise writes
+   `~/.kludge/profiles/<name>.toml` as the embedder overlay).
+2. Embedding backend: `ollama` / `openai_compat` / `bundled` /
+   `disabled`.
+3. If `bundled`: model name + whether to invoke `kludge
+   fetch-models` right away (reuses `fetch_models::run`).
+
+Refuses by default if `~/.kludge/config.toml` already exists. Pass
+`--force` to overwrite — the existing file is moved aside to
+`<path>.bak` before the new one is written.
+
+Implementation notes:
+
+- The config text is built by minimal textual edits on top of
+  `DEFAULT_TOML` (exposed publicly from `kludge-config`). Keeps the
+  commented examples + `[[agents]]` defaults intact.
+- Anchor lines used for `replace_line` are guarded by a test
+  (`default_toml_has_expected_anchor_lines`) so a `DEFAULT_TOML`
+  refactor that drifts those lines fails fast in CI.
+- "Reconfigure" (rerun on top of an existing config) is v2.x — for
+  now the workflow is "edit `config.toml` directly" or "rerun
+  `kludge init --force`".
+
+## Session restore (cross-restart)
+
+`crates/kludge-core/src/session.rs` writes a small JSON blob to KV
+table `session/v1` (key `state`) on quit and reads it back in
+`App::new`. Lets kludge come back where you left off instead of
+cold-starting every launch.
+
+Persisted:
+
+- **Active tab** — `tabs[active].index`. Clamped on restore so an
+  addon tab dropped via cargo features can't leave the index past
+  the end.
+- **Editor project root** — the editor's existing per-project
+  auto-workspaces (`.proj<absolute-path>` in `editor/workspaces`)
+  carry the buffer set + split layout + cursors. The session blob
+  only needs the root key, which `App::new` passes back to
+  `EditorTab::restore_project`. Missing root dir / missing files
+  silently skip — no panic, no banner.
+- **Chat viewport** — `viewport_top` + `auto_follow`, so the user
+  comes back to wherever they were in the transcript.
+
+Intentionally NOT persisted in v2.0:
+
+- HTTP active slot (slots have no stable id; the saved
+  collections / envs in `http/*` re-populate the tab anyway).
+- Per-file cursor inside auto-workspaces (already lives in the
+  workspace blob).
+
+`App::checkpoint_session` flushes the editor's current
+auto-workspace before snapshotting the project root, closing the
+"open project, edit a file, quit without project-switching" gap
+that pre-v2 lost.
+
+## Command palette (`Alt+P`)
+
+Cross-app launcher overlay. Available from anywhere (including
+inside an editor buffer — Alt-modified keys bypass the
+`captures_input` check, same as Alt+1..9). Lists every globally
+addressable thing:
+
+- **App actions** — the `Action` enum in `keymaps.rs`: help,
+  process popup, focus chat, cycle chat/terminal, suspend to shell,
+  tab next/prev, quit, palette (self).
+- **Tabs** — one row per registered tab; addons disabled via cargo
+  features auto-drop.
+- **Chat slash-commands** — pulled from `ChatPane::commands()` so
+  `chat.rs` stays the single source of truth. Picking one
+  pre-fills `!<cmd> ` into the chat input and focuses chat; press
+  Enter to run (or complete arguments first).
+
+| Key                  | Action                                  |
+| -------------------- | --------------------------------------- |
+| `Alt+P`              | Open the palette                         |
+| type                 | Filter (case-insensitive substring; label beats hint) |
+| `↑` / `↓`            | Navigate                                 |
+| `j` / `k`            | Same, but only while filter is empty (so typing them works) |
+| `PgUp` / `PgDn`      | Jump 10 rows                             |
+| `Home` / `End`       | First / last match                       |
+| `Enter`              | Dispatch the selected entry              |
+| `Esc`                | Cancel                                   |
+
+Implementation: `crates/kludge-core/src/palette.rs` owns the entry
+list, fuzzy matcher (~30 lines, hand-rolled substring scoring — no
+`nucleo-matcher` / `fuzzy-matcher` dep), and overlay state. The
+overlay is rendered next to the existing help / process popups in
+`app.rs::render_palette_overlay`.
+
 ## System / process popup (`~`)
 
 A modal overlay available from any tab. CPU% and used-memory%

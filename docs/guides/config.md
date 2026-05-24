@@ -4,6 +4,11 @@ Loaded on startup; reload at runtime with **`!reload`** in chat.
 
 Override the path with the `KLUDGE_CONFIG_PATH` env var.
 
+For a guided first-time setup, run `kludge init` — it walks
+profile name → embedding backend → optional bundled-model
+download and writes a sensible default config without you having
+to hand-edit. See [`init`](#init) below.
+
 ## Top-level structure
 
 ```toml
@@ -204,6 +209,52 @@ Separate files, loaded together with project winning. See the
 | `KLUDGE_LANCE_PATH`    | Path to the LanceDB store instead of `~/.kludge/lance`|
 | `EDITOR` / `VISUAL`    | Used by Files tab `e` / `:open` to launch your editor |
 | `SHELL`                | Used by `!` (suspend) and the inline pty terminal     |
+
+## init
+
+```sh
+kludge init           # interactive; refuses if config already exists
+kludge init --force   # overwrite (old file moved to <path>.bak first)
+```
+
+The wizard prompts (defaults in `[brackets]`):
+
+1. Profile name — blank for none; non-empty writes
+   `~/.kludge/profiles/<name>.toml` as the embedder overlay and
+   uncomments `[profile] active` in the base.
+2. Embedding backend — `ollama` (default) · `openai_compat` ·
+   `bundled` · `disabled`.
+3. (If `bundled`) Model name + optional `kludge fetch-models`
+   invocation right now.
+
+Output mutates `DEFAULT_TOML` in place via minimal textual edits
+so the commented `[[agents]]` examples and per-section docs stay
+intact for later reading. Per-backend overlays carry just the
+embedder-specific keys; the base config keeps ollama defaults
+even when a profile is selected, so a no-profile load still
+works.
+
+## Session restore
+
+Kludge persists a tiny JSON blob at KV table `session/v1` (key
+`state`) on quit and reads it back on the next launch. Fields:
+
+| Key                             | What it carries                       |
+| ------------------------------- | ------------------------------------- |
+| `active_tab`                    | Tab index at quit time (clamped)      |
+| `chat_viewport_top`             | Where the chat scroll was sitting     |
+| `chat_auto_follow`              | Whether chat was tracking the bottom  |
+| `editor_last_project_root`      | Last project root the editor was in   |
+
+The editor's actual buffer set + split layout + cursors live in
+the existing `editor/workspaces` auto-workspace blob
+(`.proj<absolute-path>` key); the session record just remembers
+which project to re-enter. Missing-file restore failures are
+silent — the editor falls back to its empty state.
+
+No config knob today; turn it off by wiping `session/v1` if it
+ever causes trouble (`!reload` in chat doesn't reload sessions,
+since they're per-process).
 
 ## Tips
 

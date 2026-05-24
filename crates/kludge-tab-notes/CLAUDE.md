@@ -26,6 +26,24 @@ HashMap<String, NotePayload>` from the same `vec.list` call.
 `refresh_detail` on cursor move is a HashMap lookup by id, not a
 re-scan of the full table.
 
+## Backlinks
+
+A third map, `backlinks: HashMap<String, Vec<String>>`, is built
+in the same `reload()` pass via `build_backlinks` over every
+`(title, body)` pair. Keys are lowercased target titles (matches
+the case-insensitive resolution in `follow_link`); values are the
+deduped, sorted list of source titles that reference the target
+via `[[link]]`. Each (source, target) pair counts once even if
+the body repeats the link.
+
+The detail pane shows a "↩ backlinks (N)" footer when the focused
+note is referenced by anything else. Layout reserves
+`footer_height` rows at the bottom of the inner rect; the body
+takes whatever's left, so the existing `parse_body_segments` clip
+marker stays accurate. No new keybinding — to navigate to a
+source, switch focus to the list pane and pick it (the entry is
+underlined cyan for visibility, but not directly clickable in v2).
+
 ## Keybindings (browse mode)
 
 | Key | Action                                        |

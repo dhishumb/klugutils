@@ -4,6 +4,86 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] — 2026-05-24
+
+Completeness + polish release. Closes the "almost there" gaps vs.
+vim / lazygit / Bruno / yazi: project-wide search in the editor, a
+cross-app command palette, persistent session state, a first-run
+wizard, notes backlinks, and HTTP GraphQL + WebSocket support. No
+breaking changes to existing on-disk data — old configs / sled or
+lance stores / notes / collections load and round-trip cleanly.
+
+### Added
+
+- **Editor `:grep <pattern>`** — project-wide search overlay. Hybrid
+  backend: `rg` on `$PATH` is preferred (faster, gitignore-aware);
+  the in-process fallback uses `ignore` + `regex` so kludge still
+  works on machines without ripgrep. Streams results into a scrollable
+  popup; `Enter` opens the file and seeks the cursor.
+- **Command palette (`Alt+P`)** — cross-app fuzzy launcher. Lists
+  every app action (help, focus chat, cycle terminal, quit, …),
+  every tab (jump to N), and every chat slash-command (`!index`,
+  `!agent`, `!ship`, …). Picking a chat command pre-fills `!<cmd> `
+  into the chat input + focuses chat so you can complete arguments.
+  Works from anywhere — including inside an editor buffer — same
+  intercept pattern as `Alt+1..9`.
+- **Session restore.** Persists active tab, chat viewport, and the
+  editor's last project root across restarts in a single JSON blob
+  at KV table `session/v1`. The editor's existing auto-workspace
+  machinery (`.proj<absolute-path>` in `editor/workspaces`) carries
+  the buffer set + split layout + cursors; the session blob just
+  remembers which project to re-enter. App also flushes the current
+  auto-workspace before quit so the latest edits make it to disk.
+- **`kludge init`** — interactive first-run wizard. Walks profile
+  name → embedding backend → optional `fetch-models`. Writes
+  `~/.kludge/config.toml` (mutates `DEFAULT_TOML` in place so the
+  commented examples stay intact). Refuses by default if the config
+  exists; `--force` moves it to `<path>.bak` first.
+- **Notes backlinks.** Detail pane shows an `↩ backlinks (N)` footer
+  listing every note that references the focused one via `[[link]]`.
+  Built in the same `reload()` pass that populates `details`; keys
+  are lowercased to match the case-insensitive `follow_link`
+  resolution. Underlined cyan entries make the cross-refs scannable.
+- **HTTP GraphQL.** New `BodyKind::GraphQL`. Body pane splits into
+  query (top 2/3) + variables JSON (bottom 1/3); `q`/`Enter` edits
+  query, `v` edits variables. Send auto-forces POST +
+  `application/json` and wraps as `{"query":..., "variables":...}`.
+  Method-picker selection is preserved (the override is per-send),
+  so flipping body kind doesn't clobber it. `{{var}}` interpolation
+  runs over both query and variables.
+- **HTTP WebSocket.** `WS` method opens a streaming session via
+  `tokio-tungstenite` (rustls). Response pane becomes a transcript:
+  `> sent` / `< received` / `· system` lines. Bottom input bar (`i`
+  to enter, `Enter` to send, `Esc` to leave input mode); `x` closes
+  the socket. Single session per tab — opening a new connection
+  closes the previous one.
+
+### Changed
+
+- **Root `CLAUDE.md`.** Added Tab 8 (Toonsmith) to the Goal list and
+  the Workspace layout tree (pre-v2 drift fix). Per-crate guide
+  list now covers every crate in the workspace, not just the
+  originally-doc'd subset.
+- **Per-crate `CLAUDE.md`.** Wrote the seven missing files:
+  `kludge-buffer`, `kludge-config`, `kludge-tab-api`,
+  `kludge-tab-http`, `kludge-tab-yoink`, `kludge-tab-toonsmith`,
+  `kludge-agent-azure-oauth`. New users (and AI contributors) can
+  now find docs at every crate boundary.
+- **`Tab` trait.** Added optional `as_any_mut() -> Option<&mut dyn
+  Any>` hook (default `None`). Lets the app shell downcast to
+  concrete tab types for cross-cutting work (used by session
+  restore). Backwards-compatible — addon tabs don't need to touch
+  the impl unless they want the hook.
+
+### Notes
+
+- New cargo dep: `tokio-tungstenite = "0.24"` (rustls-tls-webpki-
+  roots) + `futures-util = "0.3"` — both gated under
+  `kludge-tab-http` so the slim build (no `tab-http`) doesn't pay
+  for them.
+- DAP watch expressions: already shipped in v1.x; the original v2
+  plan listed them as deferred but that memory was stale.
+
 ## [1.4.0] — 2026-05-23
 
 Cloud-or-corp story: kludge now boots without ollama, learns about

@@ -14,10 +14,14 @@ so you don't have to leave the app.
 ## Quick start
 
 ```sh
+kludge init           # interactive first-run wizard (profile + embedder)
 cargo run --release
 ```
 
-The app launches into the **Files** tab with a chat pane along the bottom.
+The app launches into the **Files** tab with a chat pane along the
+bottom. `kludge init` is optional — skipping it just means the
+default `ollama` embedder is used and you can edit
+`~/.kludge/config.toml` later.
 
 If you're new and want to try the coding-agent loop:
 
@@ -56,17 +60,18 @@ search (`v`).
 | Guide                                       | What it covers                                  |
 | ------------------------------------------- | ------------------------------------------------ |
 | [Files tab](guides/files.md)                | Three-pane explorer, marks, previews, editor    |
-| [HTTP tab](guides/http.md)                  | HTTP client with LanceDB persistence            |
+| [HTTP tab](guides/http.md)                  | HTTP client (REST + GraphQL + WebSocket) with LanceDB persistence |
+| [Notes tab](guides/notes.md)                | Markdown notebook · wiki-links · backlinks · attachments |
 | [Chat & agents](guides/chat.md)             | Configure agents, route, broadcast, !apply, !tree |
 | [Coding-agent loop](guides/coder.md)        | `!agent` decompose → generate → apply → test → review (incl. multi-hop, `!resume`, AST lints, `!plan-deps`) |
 | [Repo indexing](guides/indexing.md)         | `!index` / `!search` / `!tree` over the local repo |
 | [Rules](guides/rules.md)                    | Project + user `rules.toml` schema (regex + AST lints) |
 | [Inline terminal](guides/terminal.md)       | Embedded pty in the chat slot                    |
-| [Config file](guides/config.md)             | Every key in `~/.kludge/config.toml`             |
+| [Config file](guides/config.md)             | Every key in `~/.kludge/config.toml` · `kludge init` · session restore namespace |
 | [Keybinding cheatsheet](guides/keybindings.md) | All bindings on one page                      |
 
-Editor, DB, Notes, Yoink, and Toonsmith tabs aren't covered in their
-own guide files yet — see the relevant sections in the top-level
+Editor, DB, Yoink, and Toonsmith tabs aren't covered in their own
+guide files yet — see the relevant sections in the top-level
 [`../README.md`](../README.md).
 
 ## Where things live on disk
@@ -98,6 +103,8 @@ These work from any tab when no widget is capturing input.
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs                                          |
 | `1`–`9`        | Jump to tab N                                       |
+| `Alt+1`–`Alt+9`| Jump to tab N — works even from inside an editor buffer |
+| `Alt+P`        | Cross-app command palette (App / Tab / Chat entries) |
 | `i`            | Focus chat input                                    |
 | `Esc`          | Leave chat / terminal focus                         |
 | `\`            | Cycle chat pane: collapsed → normal → maximized     |

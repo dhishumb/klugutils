@@ -182,4 +182,14 @@ pub trait Tab {
     fn chat_context(&self) -> Option<ChatContext> {
         None
     }
+
+    /// Optional downcast hook for the app shell. Tabs that need to
+    /// be reached by concrete type (e.g. session restore wanting to
+    /// call a method only `EditorTab` exposes) implement this as
+    /// `Some(self)`; everyone else gets the default `None`. Keeps
+    /// the trait additive without forcing every tab crate to learn
+    /// `std::any`.
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
 }

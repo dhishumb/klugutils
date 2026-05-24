@@ -866,7 +866,11 @@ impl Default for CoderIterationConfig {
     }
 }
 
-const DEFAULT_TOML: &str = r#"# kludge config — see docs/AGENTS.md for details.
+/// Verbatim text written to `~/.kludge/config.toml` on first launch
+/// (and used by `kludge init` as the base it mutates). Exposed
+/// publicly so the init wizard can reuse the commented template
+/// instead of inventing a parallel one.
+pub const DEFAULT_TOML: &str = r#"# kludge config — see docs/AGENTS.md for details.
 # Lives at ~/.kludge/config.toml. Reload at runtime with !reload.
 
 # Profile overlay. When `active` is non-empty (or $KLUDGE_PROFILE is set)

@@ -1,0 +1,56 @@
+# kludge-config — `~/.kludge/config.toml`
+
+Owns the schema for the kludge runtime config: chat / router /
+agents / coder / explorer / notes / yoink / toonsmith / network.
+The crate is sync-only (file I/O via `std::fs`); profile overlay
+merge happens at load time before deserialization.
+
+## Path resolution
+
+- `Config::path()` — `$KLUDGE_CONFIG_PATH` wins; otherwise
+  `~/.kludge/config.toml`.
+- `Config::load_or_default()` — read + merge profile overlay;
+  missing file writes `DEFAULT_TOML` and returns `Config::default()`.
+
+## Profile overlay
+
+When `[profile] active` is non-empty (or `$KLUDGE_PROFILE` is
+set), the loader deep-merges `<profile.dir>/<name>.toml` on top
+of the base file before deserialization. Env var wins over the
+in-file `active`. Profile dir defaults to `~/.kludge/profiles`.
+
+Profile failures (file missing, bad TOML) are non-fatal —
+surfaced as warnings, base config still loads.
+
+## DEFAULT_TOML
+
+`pub const DEFAULT_TOML` exposes the verbatim commented template
+written on first launch. `kludge init` (in `kludge-core`) reuses
+this as the base it mutates so the init wizard's output keeps
+all the inline docs + `[[agents]]` examples intact.
+
+If you refactor `DEFAULT_TOML` lines that `init.rs::render_config`
+keys off (`backend    = "ollama"`, `model      = "nomic-embed-text"`,
+`# [profile]` block), update the anchor-line test in
+`crates/kludge-core/src/init.rs` so the wizard doesn't silently
+no-op.
+
+## Sections
+
+- `[chat]` — default routing, broadcast strategy.
+- `[router]` — rules vs. embeddings mode + fallback.
+- `[router.embeddings]` — backend pick + sub-sections for
+  `openai_compat` / `bundled`.
+- `[[agents]]` — ollama / claude / copilot / aider / azure-oauth
+  table. Each carries `models[]`, `policy`, `roles`, weight.
+- `[coder]` — index + RAG + run / ship config.
+- `[explorer]`, `[notes]`, `[yoink]`, `[toonsmith]` — per-tab.
+- `[network]` — proxy / ca_bundle / extra_headers shared across
+  every HTTP-style call (overridable per embedder / per agent).
+
+## Reload
+
+`!reload` from chat re-runs `Config::load_or_default()` and
+re-wires the router / agents. Per-tab config snapshots (HTTP
+collections, editor workspaces, breakpoints) live in their own
+KV namespaces and are NOT touched by `!reload`.

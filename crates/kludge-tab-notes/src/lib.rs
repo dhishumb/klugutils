@@ -169,6 +169,14 @@ pub struct NotesTab {
     /// `reload()` from the same `vec.list` call so cursor moves don't
     /// re-scan the whole table to pull the focused row's body.
     details: HashMap<String, NotePayload>,
+    /// Reverse `[[wiki-link]]` index — given a target title (always
+    /// lowercased so the lookup matches the case-insensitive
+    /// resolution in `follow_link`), the value is the list of
+    /// **source** titles (preserved case for display) that mention
+    /// it. Built in `reload()` in the same pass that populates
+    /// `details`; rendered as a "Backlinks" footer in the detail
+    /// pane when the focused note is referenced anywhere.
+    backlinks: HashMap<String, Vec<String>>,
     list_cursor: usize,
     focus: Pane,
     detail: Option<NotePayload>,
@@ -221,6 +229,7 @@ impl NotesTab {
             rt,
             notes: Vec::new(),
             details: HashMap::new(),
+            backlinks: HashMap::new(),
             list_cursor: 0,
             focus: Pane::List,
             detail: None,
@@ -327,6 +336,7 @@ impl NotesTab {
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
         });
         self.notes = notes;
+        self.backlinks = build_backlinks(details.values().map(|p| (&p.title, &p.body_md)));
         self.details = details;
         if self.list_cursor >= self.notes.len() {
             self.list_cursor = self.notes.len().saturating_sub(1);
@@ -1250,10 +1260,29 @@ impl NotesTab {
         };
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(display_title)
+            .title(display_title.clone())
             .border_style(border_style(focused));
         let inner = block.inner(area);
         frame.render_widget(block, area);
+
+        // Pre-compute the backlinks footer for the focused note (if
+        // any). Splitting the inner rect here means the body gets a
+        // smaller area and naturally stops shy of the footer rather
+        // than overlapping it.
+        let footer_lines = self.backlinks_lines(&display_title);
+        let footer_height = footer_lines.len() as u16;
+        let (body_area, footer_area) = if footer_height > 0
+            && inner.height > footer_height + 2
+        {
+            let chunks = Layout::vertical([
+                Constraint::Fill(1),
+                Constraint::Length(footer_height),
+            ])
+            .split(inner);
+            (chunks[0], Some(chunks[1]))
+        } else {
+            (inner, None)
+        };
 
         // Parse the body into a sequence of `(Text, ImageRef)`
         // segments, then render each one in its own sub-rect so
@@ -1262,7 +1291,44 @@ impl NotesTab {
         // text — they need their own area — so we stack segments
         // top-down. Bottom overflow is clipped with a `…` marker.
         let segments = parse_body_segments(&body);
-        self.render_body_segments(frame, inner, &segments, &attachments);
+        self.render_body_segments(frame, body_area, &segments, &attachments);
+
+        if let Some(rect) = footer_area {
+            frame.render_widget(Paragraph::new(footer_lines), rect);
+        }
+    }
+
+    /// Build the backlinks footer text for `title`. Empty when no
+    /// other note links to this one; otherwise one header line plus
+    /// one indented row per source. The list is intentionally flat
+    /// — the user can press `f` once they're in the source note to
+    /// follow the original `[[link]]` back if they want.
+    fn backlinks_lines(&self, title: &str) -> Vec<Line<'static>> {
+        if title.is_empty() {
+            return Vec::new();
+        }
+        let key = title.to_lowercase();
+        let Some(sources) = self.backlinks.get(&key) else {
+            return Vec::new();
+        };
+        if sources.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<Line<'static>> = Vec::with_capacity(sources.len() + 1);
+        out.push(Line::from(Span::styled(
+            format!("↩ backlinks ({})", sources.len()),
+            Style::default().fg(Color::LightMagenta).bold(),
+        )));
+        for src in sources {
+            out.push(Line::from(vec![
+                Span::styled("  ", Style::default()),
+                Span::styled(
+                    src.clone(),
+                    Style::default().fg(Color::LightCyan).underlined(),
+                ),
+            ]));
+        }
+        out
     }
 
     /// Walk the parsed body segments, layouting them top-down inside
@@ -1980,6 +2046,38 @@ fn highlight_wiki_links(line: &str, known_titles: &BTreeSet<String>) -> Line<'st
 
 /// Pull every `[[…]]` link out of `body` in source order.
 /// Duplicates kept so the order matches what the user sees.
+/// Build the reverse-link index across a set of notes. Returns a
+/// map from `target-title (lowercased)` to the list of source titles
+/// (preserved case, deduped, sorted) that reference it via
+/// `[[target]]` somewhere in their body. Each (source, target) pair
+/// is counted once even if the body repeats the link.
+///
+/// Lowercased keys mirror the case-insensitive resolution in
+/// `follow_link`, so a `[[alpha]]` ref reaches a note titled
+/// `Alpha`. Iteration order of the input doesn't affect the output
+/// — sources are sorted per target.
+fn build_backlinks<'a, I>(notes: I) -> HashMap<String, Vec<String>>
+where
+    I: IntoIterator<Item = (&'a String, &'a String)>,
+{
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for (title, body) in notes {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for link in extract_wiki_links(body) {
+            let key = link.trim().to_lowercase();
+            if key.is_empty() || !seen.insert(key.clone()) {
+                continue;
+            }
+            out.entry(key).or_default().push(title.clone());
+        }
+    }
+    for sources in out.values_mut() {
+        sources.sort();
+        sources.dedup();
+    }
+    out
+}
+
 fn extract_wiki_links(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = body.as_bytes();
@@ -2407,6 +2505,52 @@ mod notes_v3_tests {
     fn render_frontmatter_includes_category() {
         let s = render_frontmatter(&[], false, Some("work/x"));
         assert!(s.contains("category: work/x"));
+    }
+
+    #[test]
+    fn backlinks_index_basic() {
+        let alpha = ("Alpha".to_string(), "see [[Beta]]".to_string());
+        let beta = ("Beta".to_string(), "no links here".to_string());
+        let gamma = ("Gamma".to_string(), "also [[Beta]] and [[Alpha]]".to_string());
+        let notes = [&alpha, &beta, &gamma];
+        let idx = build_backlinks(notes.iter().map(|(t, b)| (t, b)));
+        assert_eq!(
+            idx.get("beta"),
+            Some(&vec!["Alpha".to_string(), "Gamma".to_string()])
+        );
+        assert_eq!(idx.get("alpha"), Some(&vec!["Gamma".to_string()]));
+        assert!(idx.get("gamma").is_none());
+    }
+
+    #[test]
+    fn backlinks_index_dedupes_repeated_links_per_source() {
+        let n = (
+            "Source".to_string(),
+            "[[Target]] then [[target]] then [[Target]] again".to_string(),
+        );
+        let idx = build_backlinks(std::iter::once((&n.0, &n.1)));
+        // Source only counts once for Target, regardless of how
+        // many times the body mentions it (case-insensitive).
+        assert_eq!(idx.get("target"), Some(&vec!["Source".to_string()]));
+    }
+
+    #[test]
+    fn backlinks_index_is_case_insensitive_keying() {
+        let n = ("S".to_string(), "[[CamelCase]]".to_string());
+        let idx = build_backlinks(std::iter::once((&n.0, &n.1)));
+        // Lookup uses lowercased key — matches the resolution in
+        // `follow_link` which also lowercases for comparison.
+        assert!(idx.contains_key("camelcase"));
+        assert!(!idx.contains_key("CamelCase"));
+    }
+
+    #[test]
+    fn backlinks_index_handles_empty_link() {
+        let n = ("S".to_string(), "broken [[]] and [[Real]]".to_string());
+        let idx = build_backlinks(std::iter::once((&n.0, &n.1)));
+        // Empty `[[]]` is silently dropped — only `Real` gets indexed.
+        assert_eq!(idx.len(), 1);
+        assert!(idx.contains_key("real"));
     }
 }
 
