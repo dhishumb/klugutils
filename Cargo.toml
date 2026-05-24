@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-version = "0.1.2"
+version = "0.1.3"
 license = "MIT"
 authors = ["vikram <vikramgupta2@gmail.com>"]
 
@@ -46,6 +46,10 @@ glyphon = "0.6"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 arboard = "3"
+# Config hot-reload (~/.pyre/config.toml file watcher). `notify-debouncer-mini`
+# collapses the editor-temp-then-rename pattern into one event per save so we
+# don't apply the same config twice.
+notify-debouncer-mini = "0.4"
 redb = "2"
 nucleo-matcher = "0.3"
 ignore = "0.4"

@@ -4,6 +4,74 @@ All notable changes to pyre will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); pyre follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] — 2026-05-24
+
+General mouse support, live config reload, a session tab bar across
+the top, and a sanity-net CI workflow. No breaking changes — every
+new knob defaults to the v0.1.2 behavior.
+
+### Added — mouse
+
+- **Drag-select + copy-on-release.** Click and drag inside a pane to
+  select text; on mouse-up the selection lands on the system clipboard
+  (Ghostty/iTerm default). Cmd+V to paste, as before.
+- **Double-click → word, triple-click → line.** Two clicks on the
+  same cell within 400 ms expand to the surrounding non-whitespace
+  run; three clicks expand to the full line.
+- **Drag pane dividers to resize.** Drop the cursor on a split
+  boundary and drag — pyre walks the pane tree to find the right
+  ancestor split and streams incremental `ResizeSplit` messages so
+  the daemon reflows live.
+- **`[mouse] enabled = true` config knob.** Single toggle (default
+  on) that gates all of the above. Existing per-pane SGR mouse
+  forwarding to TUI apps (vim/htop) is untouched — it's driven by
+  the app's own DECSET requests and stays always-on.
+
+### Added — config hot-reload
+
+- `~/.pyre/config.toml` is now file-watched
+  (`notify-debouncer-mini`). Saving the file re-applies theme colors,
+  font size + line height, cursor blink interval, mouse toggle, and
+  window decorations live — no relaunch.
+- `bg_opacity` crossing the 1.0 (transparent ↔ opaque) threshold
+  still requires a restart (winit can't toggle that flag after
+  window creation) and logs a warn so the user knows.
+
+### Added — UI
+
+- **Session tab bar.** The top strip now shows every session the
+  daemon knows about as a horizontal tab; the attached one is
+  filled with the orange ember accent. Click a tab to switch — uses
+  the new mouse plumbing under the hood (`ClientMsg::Attach`).
+- **One-line help footer.** The bottom hint bar is constrained to a
+  single row at every window width — chips past the right edge get
+  clipped instead of wrapping to a second line (the old 2-row layout
+  looked odd at narrow widths).
+
+### Added — CI
+
+- `.github/workflows/ci.yml` runs `cargo check` + `cargo test`
+  (workspace-wide, `--locked`, `--test-threads=1`) on every push to
+  main and every PR. macos-14 (M1) runner, free on public repos.
+  Release path stays "build locally → tag → upload" via
+  `scripts/release.sh` — CI is purely a safety net.
+
+### Fixed
+
+- `crates/pyre-daemon/tests/scrollback_persistence.rs` was last
+  touched in v0.1.0 and still asserted the pre-v0.1.2 "scrollback
+  is discarded on daemon restart" behavior, which contradicted the
+  v0.1.2 changelog. Flipped to assert the actual restore behavior
+  (renamed to `scrollback_restored_after_daemon_restart`).
+
+### Internal
+
+- `pyre_mux::split_rect` is now `pub` so the divider hit-test in
+  `pyre-gui` can compute child rects without duplicating the
+  layout math.
+
+[0.1.3]: https://github.com/dhishumb/pyre/releases/tag/v0.1.3
+
 ## [0.1.2] — 2026-05-23
 
 Patch release: session scrollback now actually survives a daemon

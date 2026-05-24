@@ -32,5 +32,6 @@ glyphon = { workspace = true }
 pollster = { workspace = true }
 bytemuck = { workspace = true }
 arboard = { workspace = true }
+notify-debouncer-mini = { workspace = true }
 rayon = { workspace = true }
 image = { workspace = true }

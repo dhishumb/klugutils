@@ -1,17 +1,20 @@
-// End-to-end test that daemon-restart wipes scrollback for restored sessions:
+// End-to-end test that daemon-restart preserves scrollback for restored
+// sessions (the v0.1.2 behavior):
 //   1. Spawn pyred, attach to "sb", run `echo PYRE_MARKER_42`.
 //   2. Wait long enough that the periodic flush has saved replay bytes.
 //   3. Kill the daemon (don't gracefully detach) so the shell process dies.
 //   4. Spawn pyred again with the same state dir — the session layout is
-//      restored, but the shell processes are fresh.
-//   5. Reattach to "sb" and check that the PaneReplay frame DOES NOT contain
-//      "PYRE_MARKER_42" — replaying the dead shell's bytes on top of a fresh
-//      prompt is what the user perceived as "random data on startup".
+//      restored, AND `recreate_from_saved` primes each new pane's replay
+//      from the disk-persisted bytes (with a `\e[?1049l` prelude and a
+//      dim "[restored from previous session]" separator).
+//   5. Reattach to "sb" and check that the PaneReplay frame DOES contain
+//      "PYRE_MARKER_42" — re-opening pyre should bring the previous
+//      output back above the new prompt.
 //
-// Live in-process reattach (same daemon, client reconnects) still replays
-// scrollback because the shell process and its in-memory ring buffer are
-// still alive. That path is exercised by `replay_round_trips_in_memory` in
-// the integration-tests module.
+// Pre-v0.1.2 this test asserted the *opposite* (replay bytes were
+// discarded as "random data on startup"). v0.1.2's CHANGELOG flipped
+// the behavior; this test was updated to match when the CI workflow
+// landed.
 
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -97,7 +100,7 @@ async fn hello_and_attach(
 }
 
 #[tokio::test]
-async fn scrollback_cleared_after_daemon_restart() {
+async fn scrollback_restored_after_daemon_restart() {
     let tmp = short_tempdir();
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
@@ -155,8 +158,9 @@ async fn scrollback_cleared_after_daemon_restart() {
     wait_for_socket(&sock).await;
 
     // Drain everything the restored session emits during the first second
-    // post-attach. PaneReplay should be empty (the disk-persisted bytes are
-    // discarded on recreate); PaneOutput is just the fresh shell's prompt.
+    // post-attach. PaneReplay should carry the previously-saved bytes
+    // (primed by `recreate_from_saved` with the `\e[?1049l` prelude and
+    // restore separator), so we expect to see `PYRE_MARKER_42` again.
     let saw_marker = timeout(Duration::from_secs(3), async {
         let (mut r, _w, _pane) = hello_and_attach(&sock, "sb").await;
         let mut accum: Vec<u8> = Vec::new();
@@ -184,9 +188,10 @@ async fn scrollback_cleared_after_daemon_restart() {
     let _ = std::fs::remove_dir_all(&tmp);
 
     assert!(
-        !saw_marker,
-        "PYRE_MARKER_42 reappeared after daemon restart — \
-         stale replay bytes are being primed on top of the fresh shell, \
-         which manifests to the user as random data on startup."
+        saw_marker,
+        "PYRE_MARKER_42 did not survive a daemon restart — \
+         `recreate_from_saved` is supposed to prime each restored pane's \
+         replay from the on-disk bytes so re-opening pyre brings the \
+         previous output back above the fresh prompt (v0.1.2 behavior)."
     );
 }

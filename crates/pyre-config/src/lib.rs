@@ -14,6 +14,24 @@ pub struct Config {
     pub theme: Theme,
     pub cursor: Cursor,
     pub window: Window,
+    pub mouse: Mouse,
+}
+
+#[derive(Debug, Clone)]
+pub struct Mouse {
+    /// Master toggle for mouse-driven UI: drag-select + copy-on-release,
+    /// double/triple-click word/line, click-to-focus pane, drag pane
+    /// dividers to resize. When `false`, all of the above are inert and
+    /// pyre behaves like it did pre-v0.1.3. Scroll wheel and SGR mouse
+    /// forwarding to TUI apps (vim/htop) are unaffected — those are
+    /// always-on per-pane based on the app's own DECSET requests.
+    pub enabled: bool,
+}
+
+impl Default for Mouse {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +92,7 @@ impl Default for Config {
                 decorations: true,
                 maximized: false,
             },
+            mouse: Mouse::default(),
         }
     }
 }
@@ -88,6 +107,13 @@ struct RawConfig {
     cursor: RawCursor,
     #[serde(default)]
     window: RawWindow,
+    #[serde(default)]
+    mouse: RawMouse,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawMouse {
+    enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -257,6 +283,9 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(m) = raw.window.maximized {
         cfg.window.maximized = m;
+    }
+    if let Some(e) = raw.mouse.enabled {
+        cfg.mouse.enabled = e;
     }
     Ok(cfg)
 }

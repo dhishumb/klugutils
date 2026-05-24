@@ -39,7 +39,7 @@ struct ReshapeTask {
     spans: Vec<SpanEntry>,
     new_hash: u64,
 }
-use pyre_protocol::PaneId;
+use pyre_protocol::{PaneId, SessionInfo};
 use wgpu::{
     Backends, CompositeAlphaMode, Device, DeviceDescriptor, Instance, InstanceDescriptor,
     LoadOp, MultisampleState, Operations, PresentMode, Queue, RenderPassColorAttachment,
@@ -89,6 +89,11 @@ pub struct Renderer {
     cell_width: f32,
     padding: f32,
     theme: ThemeColors,
+    /// Rendered tab rectangles from the last frame. Each entry is
+    /// `(session_name, [x, y, w, h])` in physical pixels. Populated
+    /// every frame the title strip draws; queried by the mouse
+    /// handler via `tab_at(px, py)` for click-to-switch.
+    tab_bounds: Vec<(String, [f32; 4])>,
 
     rects: Vec<Rect>,
     /// `true` when the surface format is sRGB-encoded; tells the quad
@@ -134,6 +139,11 @@ pub struct PaneRender<'a> {
 pub struct WindowRender<'a> {
     /// Attached session name. None when not yet attached (early-attach gap).
     pub session: Option<&'a str>,
+    /// All sessions the daemon knows about. Drives the top-strip tab
+    /// bar; the entry whose `name` matches `session` is rendered with
+    /// the focused-tab accent. Pass an empty slice to fall back to the
+    /// single-tab rendering used pre-tab-bar.
+    pub sessions: &'a [SessionInfo],
     /// Path of the first file staged via copy-mode `d` for the two-file
     /// diff. Shown in the title strip so the user has a visible marker
     /// that they've selected one and what it was.
@@ -375,6 +385,7 @@ impl Renderer {
             cell_width,
             padding,
             theme,
+            tab_bounds: Vec::new(),
             rects: Vec::new(),
             apply_srgb: !plain_surface,
         })
@@ -422,6 +433,72 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
     }
 
+    pub fn cell_width(&self) -> f32 {
+        self.cell_width
+    }
+
+    pub fn line_height(&self) -> f32 {
+        self.line_height
+    }
+
+    /// Swap in a new theme (used by config hot-reload). Caller must
+    /// `request_redraw` after — this only updates the cached colors
+    /// the next frame will read.
+    pub fn set_theme(&mut self, theme: ThemeColors) {
+        self.theme = theme;
+    }
+
+    /// Swap in new font metrics (used by config hot-reload). Re-creates
+    /// the chrome buffers at the new line height + re-estimates
+    /// cell_width. Returns the new (cell_width, line_height) so the
+    /// caller can recompute the daemon-side grid size and send a
+    /// ResizeWindow. Caller must `request_redraw` after.
+    pub fn set_font(&mut self, logical_size: f32, logical_line_height: f32) -> (f32, f32) {
+        self.logical_font_size = logical_size;
+        self.logical_line_height = logical_line_height;
+        self.font_size = logical_size * self.scale_factor;
+        self.line_height = logical_line_height * self.scale_factor;
+        self.cell_width = estimate_cell_width(
+            &mut self.font_system,
+            self.font_size,
+            self.line_height,
+        );
+        self.palette_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.finder_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.hint_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.help_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.title_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        (self.cell_width, self.line_height)
+    }
+
+    /// Hit-test against the session tabs rendered in the top title
+    /// strip. Returns the session name whose tab rectangle contains
+    /// `(px, py)`. The rectangles are populated each frame the strip
+    /// draws (see the title-strip block in `render`).
+    pub fn tab_at(&self, px: f32, py: f32) -> Option<&str> {
+        for (name, [x, y, w, h]) in self.tab_bounds.iter() {
+            if px >= *x && px < *x + *w && py >= *y && py < *y + *h {
+                return Some(name.as_str());
+            }
+        }
+        None
+    }
+
     pub fn cell_at(&self, px: f32, py: f32) -> (u16, u16) {
         let (cols, rows) = self.grid_size();
         let top_chrome = self.padding + self.title_strip_height();
@@ -433,13 +510,14 @@ impl Renderer {
     }
 
     /// Returns the bottom-strip height (in physical px) reserved for the hint
-    /// bar when it's visible. Two text rows tall so a maximized window can
-    /// fit ~12 chips comfortably and a narrow window wraps to a second line.
+    /// bar when it's visible. One text row tall — chips that don't fit are
+    /// clipped on the right rather than wrapped to a second line, since the
+    /// 2-line wrap looked awkward at narrow widths.
     fn hint_strip_height(&self) -> f32 {
         if dial_back() {
             return 0.0;
         }
-        self.line_height * 2.0 + self.padding
+        self.line_height + self.padding
     }
 
     /// Reserved height at the top for the title strip ("session · pane N/M ·
@@ -585,9 +663,16 @@ impl Renderer {
             }
         }
 
-        // ---- Title strip (top): "<session> · pane N/M · split: H|V".
+        // ---- Title strip (top): session tab bar on the left, pane info on
+        // the right. Each session in `win.sessions` gets a tab; the one
+        // matching `win.session` is highlighted with the orange accent
+        // (theme.border_active) and dark fg (theme.bg) for contrast against
+        // the fill. Tab rects are stashed in `self.tab_bounds` so the
+        // mouse handler can hit-test via `Renderer::tab_at`.
+        self.tab_bounds.clear();
         if !dial_back() {
             let strip_h = self.title_strip_height();
+            let accent = self.scale_factor.max(1.0).round();
             self.rects.push(Rect {
                 x: 0.0,
                 y: 0.0,
@@ -596,7 +681,6 @@ impl Renderer {
                 color: self.theme.palette_bg,
             ..Default::default()
             });
-            let accent = self.scale_factor.max(1.0).round();
             self.rects.push(Rect {
                 x: 0.0,
                 y: strip_h - accent,
@@ -606,50 +690,182 @@ impl Renderer {
             ..Default::default()
             });
 
-            // Find the focused pane so we can render its specific info.
             let focused = panes.iter().find(|p| p.is_focused);
             let pane_total = panes.len();
+
+            // Compose the strip text. Layout: "  <tab1>    <tab2>    ...
+            // <tabN>     · <pane-info> · diff-info?". Single string +
+            // rich-text spans keep cosmic-text happy (one buffer per
+            // frame); per-tab background rects align with each label
+            // via the monospace cell_width.
+            const TAB_PAD: usize = 1; // single-space padding inside each tab
+            const TAB_GAP: usize = 2; // spaces between tabs
+            const TAB_NAME_MAX: usize = 16;
+
+            // Build the tabs section + collect per-tab char ranges.
+            // `tab_char_ranges[i]` covers tab i's *label only* (no inner
+            // padding); the background rect extends one cell on each
+            // side via TAB_PAD.
+            let mut text = String::new();
+            // (range, kind) where kind: 0=label-inactive, 1=label-active,
+            // 2=separator/padding, 3=meta-right
+            let mut spans: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
+            let mut tab_label_ranges: Vec<(std::ops::Range<usize>, bool, String)> = Vec::new();
+
+            for (i, s) in win.sessions.iter().enumerate() {
+                if i > 0 {
+                    let g_start = text.len();
+                    for _ in 0..TAB_GAP { text.push(' '); }
+                    spans.push((g_start..text.len(), 2));
+                }
+                // Left pad
+                let p_start = text.len();
+                for _ in 0..TAB_PAD { text.push(' '); }
+                spans.push((p_start..text.len(), 2));
+                // Label (truncated)
+                let display: String = if s.name.chars().count() > TAB_NAME_MAX {
+                    let mut t: String = s.name.chars().take(TAB_NAME_MAX - 1).collect();
+                    t.push('…');
+                    t
+                } else {
+                    s.name.clone()
+                };
+                let is_active = win.session.map(|cur| cur == s.name.as_str()).unwrap_or(false);
+                let l_start = text.len();
+                text.push_str(&display);
+                let l_end = text.len();
+                spans.push((l_start..l_end, if is_active { 1 } else { 0 }));
+                tab_label_ranges.push((l_start..l_end, is_active, s.name.clone()));
+                // Right pad
+                let pr_start = text.len();
+                for _ in 0..TAB_PAD { text.push(' '); }
+                spans.push((pr_start..text.len(), 2));
+            }
+
+            // Fallback when daemon hasn't replied yet: show the current
+            // session as a single label so the strip isn't empty.
+            if win.sessions.is_empty() {
+                if let Some(s) = win.session {
+                    let p_start = text.len();
+                    for _ in 0..TAB_PAD { text.push(' '); }
+                    spans.push((p_start..text.len(), 2));
+                    let l_start = text.len();
+                    text.push_str(s);
+                    spans.push((l_start..text.len(), 1));
+                    tab_label_ranges.push((l_start..text.len(), true, s.to_string()));
+                    let pr_start = text.len();
+                    for _ in 0..TAB_PAD { text.push(' '); }
+                    spans.push((pr_start..text.len(), 2));
+                }
+            }
+
+            // Pane meta on the right. We just append to the same text;
+            // it'll naturally land to the right of the tabs. If there's
+            // not enough width, cosmic-text clips on the right edge of
+            // the buffer (set_size below) and that's OK.
             let split_marker = if pane_total > 1 { "split" } else { "single" };
-            let mut title = match (win.session, focused) {
-                (Some(s), Some(p)) => {
+            let meta_text = match focused {
+                Some(p) => {
                     let name = p
                         .name
                         .map(|s| s.to_string())
-                        .unwrap_or_else(|| format!("pane {}/{}", p.index, pane_total));
-                    format!("⌘ {s}  ·  {name}  ·  {split_marker}")
+                        .unwrap_or_else(|| format!("p{}/{}", p.index, pane_total));
+                    format!("    ·  {name}  ·  {split_marker}")
                 }
-                (Some(s), None) => format!("⌘ {s}  ·  detached"),
-                (None, _) => "⌘ pyre".to_string(),
+                None => "    ·  detached".to_string(),
             };
+            let m_start = text.len();
+            text.push_str(&meta_text);
+            spans.push((m_start..text.len(), 3));
             if let Some(staged) = win.diff_staged {
-                // Trim long paths so the title doesn't wrap; we only need
-                // enough of the basename for the user to recognise it.
                 let shown = if staged.len() > 40 {
                     format!("…{}", &staged[staged.len() - 39..])
                 } else {
                     staged.to_string()
                 };
-                title.push_str(&format!("  ·  diff staged: {shown}  (c to cancel)"));
+                let extra = format!("  ·  diff staged: {shown}  (c to cancel)");
+                let s_start = text.len();
+                text.push_str(&extra);
+                spans.push((s_start..text.len(), 3));
             }
 
-            if self.title_last != title {
-                let attrs = Attrs::new()
-                    .family(Family::Monospace)
-                    .color(Color::rgb(
-                        self.theme.palette_fg[0],
-                        self.theme.palette_fg[1],
-                        self.theme.palette_fg[2],
-                    ));
+            // Per-tab background rects. Active gets the orange accent;
+            // inactive stays on the strip canvas so only the label
+            // colour distinguishes them. Active rect extends one cell
+            // on each side of the label to include TAB_PAD padding.
+            let tab_top = 0.0;
+            let tab_h = strip_h - accent;
+            for (range, is_active, name) in &tab_label_ranges {
+                let label_x =
+                    self.padding + (range.start as f32) * self.cell_width;
+                let label_w = (range.len() as f32) * self.cell_width;
+                let pad_px = TAB_PAD as f32 * self.cell_width;
+                let rect_x = label_x - pad_px;
+                let rect_w = label_w + pad_px * 2.0;
+                if *is_active {
+                    self.rects.push(Rect {
+                        x: rect_x,
+                        y: tab_top,
+                        w: rect_w,
+                        h: tab_h,
+                        color: self.theme.border_active,
+                        ..Default::default()
+                    });
+                }
+                self.tab_bounds
+                    .push((name.clone(), [rect_x, tab_top, rect_w, tab_h]));
+            }
+
+            // Build attrs and feed the buffer. We only rebuild the
+            // buffer when the composed text changes (matches the old
+            // `title_last` cache so we don't reshape every frame).
+            if self.title_last != text {
+                let base = Attrs::new().family(Family::Monospace);
+                let inactive_attrs = base.color(Color::rgb(
+                    self.theme.palette_fg[0],
+                    self.theme.palette_fg[1],
+                    self.theme.palette_fg[2],
+                ));
+                let active_attrs = base.color(Color::rgb(
+                    self.theme.bg[0],
+                    self.theme.bg[1],
+                    self.theme.bg[2],
+                ));
+                let sep_attrs = base.color(Color::rgba(
+                    self.theme.palette_fg[0],
+                    self.theme.palette_fg[1],
+                    self.theme.palette_fg[2],
+                    0x80,
+                ));
+                let meta_attrs = base.color(Color::rgba(
+                    self.theme.palette_fg[0],
+                    self.theme.palette_fg[1],
+                    self.theme.palette_fg[2],
+                    0xc0,
+                ));
                 self.title_buffer.set_size(
                     &mut self.font_system,
                     Some(self.config.width as f32 - self.padding * 2.0),
                     Some(self.line_height),
                 );
-                self.title_buffer
-                    .set_text(&mut self.font_system, &title, attrs, Shaping::Basic);
+                let spans_iter = spans.iter().map(|(r, kind)| {
+                    let attrs = match kind {
+                        0 => inactive_attrs,
+                        1 => active_attrs,
+                        2 => sep_attrs,
+                        _ => meta_attrs,
+                    };
+                    (&text[r.clone()], attrs)
+                });
+                self.title_buffer.set_rich_text(
+                    &mut self.font_system,
+                    spans_iter,
+                    base,
+                    Shaping::Advanced,
+                );
                 self.title_buffer
                     .shape_until_scroll(&mut self.font_system, false);
-                self.title_last = title;
+                self.title_last = text;
             }
 
             text_areas.push(TextArea {
@@ -1064,7 +1280,7 @@ impl Renderer {
             self.hint_buffer.set_size(
                 &mut self.font_system,
                 Some(self.config.width as f32 - self.padding * 2.0),
-                Some(self.line_height * 2.0),
+                Some(self.line_height),
             );
             let spans_iter = ranges.iter().map(|(r, kind)| {
                 let attrs = match kind {

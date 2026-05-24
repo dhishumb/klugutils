@@ -31,7 +31,7 @@ impl Rect {
     }
 }
 
-pub(crate) fn split_rect(rect: Rect, dir: SplitDir, ratio: f32) -> (Rect, Rect) {
+pub fn split_rect(rect: Rect, dir: SplitDir, ratio: f32) -> (Rect, Rect) {
     let ratio = ratio.clamp(0.05, 0.95);
     match dir {
         // Horizontal split = horizontal split line ⇒ stacked vertically.

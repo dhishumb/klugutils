@@ -1,6 +1,11 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use notify_debouncer_mini::{
+    DebounceEventResult, Debouncer, new_debouncer, notify::RecursiveMode,
+};
 
 use arboard::Clipboard;
 use pyre_core::input::{Key, Mods, MouseButton, MouseEventKind, key_to_bytes, mouse_to_bytes_sgr};
@@ -123,6 +128,14 @@ pub enum UserEvent {
         id: u32,
         reason: String,
     },
+    /// The user saved `~/.pyre/config.toml`. The debounced watcher in
+    /// State posts this; the handler re-reads the file via
+    /// `pyre_config::load` and re-applies theme / font / cursor / mouse
+    /// settings live. Transparent ↔ opaque transitions (bg_opacity
+    /// crossing 1.0) still require a relaunch — winit can't flip the
+    /// transparent flag after window creation — so we just log a warn
+    /// when that happens.
+    ConfigReload,
 }
 
 #[derive(Debug)]
@@ -177,6 +190,21 @@ struct CopyState {
     /// Shape of the active selection. Re-set when toggling between `v` and
     /// `Ctrl-V`.
     mode: SelectionMode,
+}
+
+/// Active mouse-drag on a split divider. `pane_in_a` is the first leaf of
+/// the parent split's `a` subtree — passing it to `PaneTree::resize` makes
+/// positive `delta` widen `a` (i.e. drag right/down). `parent_axis_px` is
+/// the pixel extent of the parent split along the resize axis; we convert
+/// cursor displacement to a ratio by dividing by it. `accumulated` tracks
+/// the total ratio delta already sent so we can emit incremental updates.
+#[derive(Debug, Clone, Copy)]
+struct DividerDrag {
+    pane_in_a: PaneId,
+    dir: SplitDir,
+    start_cursor_px: f32,
+    parent_axis_px: f32,
+    accumulated: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,6 +490,31 @@ struct State {
     left_pressed: bool,
     selection: Option<Selection>,
     clipboard: Option<Clipboard>,
+    /// Master toggle for mouse-driven UI (drag-select + copy, double/
+    /// triple-click word/line, click-to-focus, drag-resize). Mirrors
+    /// `cfg.mouse.enabled` so handlers can short-circuit without
+    /// touching Config every event. Scroll wheel + SGR mouse forwarding
+    /// stay always-on regardless.
+    mouse_enabled: bool,
+    /// Last-click tracking for double/triple-click detection. Tuple is
+    /// (instant, pane, col, row, count) — count saturates at 3.
+    last_click: Option<(Instant, PaneId, u16, u16, u8)>,
+    /// Active divider drag. Set when left-mouse-down lands on a split
+    /// divider; consumed by CursorMoved (which sends incremental
+    /// `ResizeSplit`) and cleared on Released.
+    resize_drag: Option<DividerDrag>,
+    /// Path the watcher is observing. Stashed so the reload handler
+    /// reads from the same place the watcher fires on, even if
+    /// `default_path()` were to change between calls.
+    config_path: PathBuf,
+    /// Background opacity at startup. Remembered so the reload handler
+    /// can warn when the user crosses the transparent ↔ opaque
+    /// threshold (winit can't toggle that flag post-creation).
+    startup_bg_opacity: f32,
+    /// Keep the debouncer alive for the lifetime of State; dropping it
+    /// stops the watcher. Field is read-via-Drop only.
+    #[allow(dead_code)]
+    config_watcher: Option<Debouncer<notify_debouncer_mini::notify::RecommendedWatcher>>,
 
     focused: bool,
     blink_anchor: Instant,
@@ -487,6 +540,10 @@ struct State {
     /// `ServerMsg::Attached`. Drives `:rename` (and any future palette
     /// commands that operate on the current session).
     current_session: Option<String>,
+    /// All sessions the daemon knows about. Kept current via
+    /// `ServerMsg::Sessions` (re-requested on startup + after each
+    /// lifecycle event). Drives the top-strip session tab bar.
+    sessions: Vec<pyre_protocol::SessionInfo>,
     /// User-set pane labels (from `ClientMsg::RenamePane` round-trips).
     pane_names: HashMap<PaneId, String>,
     /// Vim-mode sdiff staging. Press `d` in copy mode with a selection to
@@ -650,6 +707,48 @@ impl ApplicationHandler<UserEvent> for App {
             .map_err(|e| tracing::warn!(error = %e, "clipboard unavailable"))
             .ok();
 
+        // File-watch the config path so saves can be applied live. The
+        // debouncer collapses editor write-then-rename into one event so
+        // we don't double-apply on each save. Watching the parent dir
+        // (non-recursive) is robust to atomic-rename saves where the file
+        // briefly doesn't exist; the closure filters to just our path.
+        let cfg_path = pyre_config::default_path();
+        let watcher = {
+            let proxy = self.proxy.clone();
+            let target = cfg_path.clone();
+            let res = new_debouncer(
+                Duration::from_millis(300),
+                move |res: DebounceEventResult| {
+                    if let Ok(events) = res {
+                        if events.iter().any(|e| e.path == target) {
+                            let _ = proxy.send_event(UserEvent::ConfigReload);
+                        }
+                    }
+                },
+            );
+            match res {
+                Ok(mut d) => {
+                    let watch_dir = cfg_path
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    if let Err(e) =
+                        d.watcher().watch(&watch_dir, RecursiveMode::NonRecursive)
+                    {
+                        tracing::warn!(error = %e, ?watch_dir, "config watch failed");
+                        None
+                    } else {
+                        tracing::info!(?watch_dir, "config hot-reload watcher active");
+                        Some(d)
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "couldn't start config debouncer");
+                    None
+                }
+            }
+        };
+
         self.state = Some(State {
             window,
             renderer,
@@ -664,6 +763,12 @@ impl ApplicationHandler<UserEvent> for App {
             left_pressed: false,
             selection: None,
             clipboard,
+            mouse_enabled: self.config.mouse.enabled,
+            last_click: None,
+            resize_drag: None,
+            config_path: cfg_path,
+            startup_bg_opacity: self.config.theme.bg_opacity,
+            config_watcher: watcher,
             focused: true,
             blink_anchor: Instant::now(),
             last_blink_on: true,
@@ -679,6 +784,7 @@ impl ApplicationHandler<UserEvent> for App {
             bg_rgb: self.config.theme.bg,
             cursor_rgb: self.config.theme.cursor,
             current_session: None,
+            sessions: Vec::new(),
             pane_names: HashMap::new(),
             pending_diff_files: Vec::new(),
             decoded_images: HashMap::new(),
@@ -714,6 +820,12 @@ impl ApplicationHandler<UserEvent> for App {
             let (cols, rows) = state.renderer.grid_size_with_hint(state.hint_visible);
             let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
         }
+        // Populate the top-strip session tab bar. The reply comes back
+        // as `ServerMsg::Sessions(list)`; we cache it on State and
+        // re-request after any session lifecycle event (Attach /
+        // Renamed / Cleared) so the tabs stay in sync without the
+        // daemon needing a push channel.
+        let _ = self.commands.send(ClientMsg::ListSessions);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -727,6 +839,11 @@ impl ApplicationHandler<UserEvent> for App {
                 save_last_session(&session);
                 state.current_session = Some(session);
                 state.apply_layout(layout);
+                // Refresh the tab bar — Attach may have just created a
+                // brand-new session that's not in our cached list, and
+                // even if the name was known the daemon's attached/
+                // pane_count fields just changed.
+                let _ = self.commands.send(ClientMsg::ListSessions);
                 // Tell the daemon our actual window grid size so it can re-lay out.
                 let (cols, rows) = state.renderer.grid_size_with_hint(state.hint_visible);
                 if cols != state.layout_cols || rows != state.layout_rows {
@@ -937,6 +1054,11 @@ impl ApplicationHandler<UserEvent> for App {
                 state.window.request_redraw();
             }
             UserEvent::Server(ServerMsg::Sessions(list)) => {
+                // Always cache the session list so the top-strip tab
+                // bar has data even when the finder isn't open. The
+                // finder branch below still re-uses it for the picker.
+                state.sessions = list.clone();
+                state.window.request_redraw();
                 if let Mode::Finder(fs) = &mut state.mode {
                     if fs.kind == FinderKind::Sessions {
                         fs.sessions = list;
@@ -966,6 +1088,12 @@ impl ApplicationHandler<UserEvent> for App {
                 tracing::info!(session = %kept, "daemon cleared all sessions");
                 state.panes.clear();
                 state.pane_names.clear();
+                // Re-fetch the session list so the tab bar reflects
+                // the single surviving session (Attached's follow-up
+                // ListSessions will also refresh this, but doing it
+                // here avoids a moment of stale tabs).
+                state.sessions.clear();
+                let _ = self.commands.send(ClientMsg::ListSessions);
                 state.decoded_images.clear();
                 state.image_bytes_total = 0;
                 state.ai_panes.clear();
@@ -976,8 +1104,17 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Server(ServerMsg::SessionRenamed { old, new }) => {
                 if state.current_session.as_deref() == Some(old.as_str()) {
-                    state.current_session = Some(new);
+                    state.current_session = Some(new.clone());
                 }
+                // Patch the cached session list in place so the tab
+                // bar doesn't flicker waiting for a fresh ListSessions
+                // round-trip.
+                for s in state.sessions.iter_mut() {
+                    if s.name == old {
+                        s.name = new.clone();
+                    }
+                }
+                state.window.request_redraw();
             }
             UserEvent::Server(ServerMsg::Error(e)) => {
                 tracing::error!(error = %e, "server error");
@@ -1076,6 +1213,9 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::ImageDecodeFailed { pane, id, reason } => {
                 tracing::warn!(pane = pane.0, id, %reason, "kitty image decode failed");
             }
+            UserEvent::ConfigReload => {
+                state.reload_config();
+            }
         }
     }
 
@@ -1131,6 +1271,14 @@ impl ApplicationHandler<UserEvent> for App {
 
             WindowEvent::CursorMoved { position, .. } => {
                 state.cursor_px = position;
+                // Divider drag takes priority over selection-extend. The
+                // drag handler quantizes sub-pixel deltas and sends
+                // incremental `ResizeSplit` messages; the daemon's
+                // layout reply triggers the redraw.
+                if state.resize_drag.is_some() {
+                    state.handle_divider_drag(position.x as f32, position.y as f32);
+                    return;
+                }
                 if state.left_pressed {
                     if let Some(rel) = state.pane_relative_cell(position.x as f32, position.y as f32) {
                         if Some(rel.0) == state.focused_pane {
@@ -1149,23 +1297,95 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => match bstate {
                 ElementState::Pressed => {
-                    state.left_pressed = true;
-                    if let Some((pane_id, col, row)) =
-                        state.pane_relative_cell(state.cursor_px.x as f32, state.cursor_px.y as f32)
-                    {
-                        if Some(pane_id) != state.focused_pane {
-                            let _ = state.commands.send(ClientMsg::FocusPane { pane: pane_id });
-                        }
-                        state.selection = Some(Selection::new(CellPos::new(col, row)));
-                        state.window.request_redraw();
+                    if !state.mouse_enabled {
+                        return;
                     }
+                    state.left_pressed = true;
+                    let px = state.cursor_px.x as f32;
+                    let py = state.cursor_px.y as f32;
+
+                    // Session-tab click: topmost UI element, so check
+                    // before any pane / divider hit-test. Sending Attach
+                    // for the currently-attached session is harmless
+                    // (the daemon just replies with the same layout),
+                    // so we don't bother filtering that case.
+                    if let Some(name) =
+                        state.renderer.tab_at(px, py).map(|n| n.to_string())
+                    {
+                        let (cols, rows) =
+                            state.renderer.grid_size_with_hint(state.hint_visible);
+                        let _ = state.commands.send(ClientMsg::Attach {
+                            session: name,
+                            cols,
+                            rows,
+                        });
+                        state.left_pressed = false;
+                        return;
+                    }
+
+                    // Divider drag has priority over selection: if the
+                    // cursor is sitting on a split boundary, start a
+                    // resize instead of beginning a selection.
+                    if let Some(drag) = state.divider_hit(px, py) {
+                        state.resize_drag = Some(drag);
+                        return;
+                    }
+
+                    let Some((pane_id, col, row)) = state.pane_relative_cell(px, py) else {
+                        return;
+                    };
+                    if Some(pane_id) != state.focused_pane {
+                        let _ = state.commands.send(ClientMsg::FocusPane { pane: pane_id });
+                    }
+
+                    // Click-count tracking. Two consecutive clicks on
+                    // the same cell within DOUBLE_CLICK_MS promote to
+                    // word (2×) or whole-line (3×) selection. Anything
+                    // else resets to a single-cell drag-start.
+                    const DOUBLE_CLICK_MS: u128 = 400;
+                    let now = Instant::now();
+                    let count = match state.last_click {
+                        Some((t, p, c, r, n))
+                            if p == pane_id
+                                && c == col
+                                && r == row
+                                && now.duration_since(t).as_millis() <= DOUBLE_CLICK_MS
+                                && n < 3 =>
+                        {
+                            n + 1
+                        }
+                        _ => 1,
+                    };
+                    state.last_click = Some((now, pane_id, col, row, count));
+
+                    state.selection = match count {
+                        2 => state
+                            .word_selection_at(pane_id, col, row)
+                            .or_else(|| Some(Selection::new(CellPos::new(col, row)))),
+                        3 => state
+                            .line_selection_at(pane_id, row)
+                            .or_else(|| Some(Selection::new(CellPos::new(col, row)))),
+                        _ => Some(Selection::new(CellPos::new(col, row))),
+                    };
+                    state.window.request_redraw();
                 }
                 ElementState::Released => {
                     state.left_pressed = false;
+                    // End an in-progress divider drag, if any. Cleared
+                    // unconditionally — gating happens at press time, so
+                    // by the time we get here resize_drag is either Some
+                    // (because mouse_enabled was on at press) or None.
+                    state.resize_drag = None;
                     if let Some(sel) = state.selection {
                         if sel.is_empty() {
                             state.selection = None;
                             state.window.request_redraw();
+                        } else if state.mouse_enabled {
+                            // Copy-on-release (Ghostty/iTerm default).
+                            // Selection stays painted so the user can
+                            // still see what they grabbed; Cmd-C and the
+                            // existing copy-mode chords keep working.
+                            state.copy_selection_to_clipboard();
                         }
                     }
                 }
@@ -1524,6 +1744,7 @@ impl State {
         let render_start = Instant::now();
         let window_render = WindowRender {
             session: self.current_session.as_deref(),
+            sessions: &self.sessions,
             diff_staged: self.pending_diff_files.first().map(|s| s.as_str()),
         };
         if let Err(e) = self.renderer.render(
@@ -2793,6 +3014,265 @@ impl State {
         // the next Layout. Bump a pending counter so `apply_layout`
         // can attribute the newcomer to our AI bucket.
         self.pending_ai_splits = self.pending_ai_splits.saturating_add(1);
+    }
+
+    /// Expand a click at (col,row) into a word-bounded selection. A
+    /// "word" here is the maximal run of non-whitespace cells that
+    /// includes (col,row). Returns `None` if the click landed on
+    /// whitespace (the caller falls back to a single-cell selection).
+    fn word_selection_at(&self, pane: PaneId, col: u16, row: u16) -> Option<Selection> {
+        let term = self.panes.get(&pane)?;
+        let (_rows, cols) = term.size();
+        if cols == 0 {
+            return None;
+        }
+        let is_ws = |c: u16| -> bool {
+            match term.cell(row, c) {
+                Some(cell) => {
+                    let s = cell.contents();
+                    s.is_empty() || s.chars().all(|ch| ch.is_whitespace())
+                }
+                None => true,
+            }
+        };
+        if is_ws(col) {
+            return None;
+        }
+        let mut lo = col;
+        while lo > 0 && !is_ws(lo - 1) {
+            lo -= 1;
+        }
+        let mut hi = col;
+        while hi + 1 < cols && !is_ws(hi + 1) {
+            hi += 1;
+        }
+        let mut sel = Selection::new(CellPos::new(lo, row));
+        sel.extend(CellPos::new(hi, row));
+        Some(sel)
+    }
+
+    /// Expand a click at row `row` into a full-line selection covering
+    /// every column from 0 through the last non-blank cell on that row.
+    /// Returns `None` if the row is blank (caller falls back to a
+    /// single-cell selection at the click point).
+    fn line_selection_at(&self, pane: PaneId, row: u16) -> Option<Selection> {
+        let term = self.panes.get(&pane)?;
+        let (_rows, cols) = term.size();
+        if cols == 0 {
+            return None;
+        }
+        let mut last: Option<u16> = None;
+        for c in 0..cols {
+            if let Some(cell) = term.cell(row, c) {
+                let s = cell.contents();
+                if !(s.is_empty() || s.chars().all(|ch| ch.is_whitespace())) {
+                    last = Some(c);
+                }
+            }
+        }
+        let last = last?;
+        let mut sel = Selection::new(CellPos::new(0, row));
+        sel.extend(CellPos::new(last, row));
+        Some(sel)
+    }
+
+    /// Hit-test the cursor against split dividers. Walks the pane tree;
+    /// at each internal node the divider sits at the boundary between
+    /// the `a` and `b` subtrees. We treat anything within `tol_cells`
+    /// of that boundary along the perpendicular axis (and inside the
+    /// parent rect along the parallel axis) as a divider hit. Returns
+    /// the first match found in pre-order, which is also the
+    /// shallowest (matters when nested splits stack their dividers).
+    fn divider_hit(&self, px: f32, py: f32) -> Option<DividerDrag> {
+        let tree = self.tree.as_ref()?;
+        let (gcol, grow) = self.renderer.cell_at(px, py);
+        let rect = pyre_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
+        const TOL_CELLS: u16 = 1;
+
+        fn first_leaf(tree: &PaneTree) -> PaneId {
+            match tree {
+                PaneTree::Leaf(id) => *id,
+                PaneTree::Split { a, .. } => first_leaf(a),
+            }
+        }
+
+        fn rec(
+            tree: &PaneTree,
+            rect: pyre_mux::Rect,
+            gcol: u16,
+            grow: u16,
+            tol: u16,
+            cell_width: f32,
+            line_height: f32,
+        ) -> Option<DividerDrag> {
+            match tree {
+                PaneTree::Leaf(_) => None,
+                PaneTree::Split { dir, ratio, a, b } => {
+                    let (ra, _rb) = pyre_mux::split_rect(rect, *dir, *ratio);
+                    let pane_in_a = first_leaf(a);
+                    let hit = match dir {
+                        SplitDir::Vertical => {
+                            // Side-by-side: divider is the vertical
+                            // line at `rect.x + ra.w`, spanning the
+                            // parent's full height. `grow` must be
+                            // inside the parent; `gcol` must be within
+                            // `tol` of the boundary.
+                            let bx = rect.x + ra.w;
+                            let in_band = gcol + tol >= bx && gcol < bx + tol;
+                            let in_extent = grow >= rect.y && grow < rect.y + rect.h;
+                            if in_band && in_extent {
+                                Some(DividerDrag {
+                                    pane_in_a,
+                                    dir: *dir,
+                                    start_cursor_px: 0.0,
+                                    parent_axis_px: rect.w as f32 * cell_width,
+                                    accumulated: 0.0,
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        SplitDir::Horizontal => {
+                            // Stacked: divider is the horizontal line
+                            // at `rect.y + ra.h`.
+                            let by = rect.y + ra.h;
+                            let in_band = grow + tol >= by && grow < by + tol;
+                            let in_extent = gcol >= rect.x && gcol < rect.x + rect.w;
+                            if in_band && in_extent {
+                                Some(DividerDrag {
+                                    pane_in_a,
+                                    dir: *dir,
+                                    start_cursor_px: 0.0,
+                                    parent_axis_px: rect.h as f32 * line_height,
+                                    accumulated: 0.0,
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if hit.is_some() {
+                        return hit;
+                    }
+                    let (ra, rb) = pyre_mux::split_rect(rect, *dir, *ratio);
+                    rec(a, ra, gcol, grow, tol, cell_width, line_height)
+                        .or_else(|| rec(b, rb, gcol, grow, tol, cell_width, line_height))
+                }
+            }
+        }
+
+        let mut drag = rec(
+            tree,
+            rect,
+            gcol,
+            grow,
+            TOL_CELLS,
+            self.renderer.cell_width(),
+            self.renderer.line_height(),
+        )?;
+        // Stamp the press-time cursor position on the relevant axis so
+        // CursorMoved can compute incremental ratio deltas.
+        drag.start_cursor_px = match drag.dir {
+            SplitDir::Vertical => px,
+            SplitDir::Horizontal => py,
+        };
+        Some(drag)
+    }
+
+    /// Advance an in-progress divider drag. Computes the total cursor
+    /// displacement along the resize axis, converts it to a ratio of
+    /// the parent split's pixel extent, and sends an *incremental*
+    /// `ResizeSplit` to the daemon (the difference between this frame
+    /// and the previous frame's ratio). Cumulative tracking lives in
+    /// `DividerDrag.accumulated`.
+    fn handle_divider_drag(&mut self, px: f32, py: f32) {
+        let Some(mut drag) = self.resize_drag else {
+            return;
+        };
+        if drag.parent_axis_px <= f32::EPSILON {
+            return;
+        }
+        let now_px = match drag.dir {
+            SplitDir::Vertical => px,
+            SplitDir::Horizontal => py,
+        };
+        let total_delta = (now_px - drag.start_cursor_px) / drag.parent_axis_px;
+        let incremental = total_delta - drag.accumulated;
+        // Quantize to a small step so we don't flood the daemon with
+        // sub-pixel updates that the tree.resize clamp would round
+        // back to the same ratio.
+        if incremental.abs() < 0.002 {
+            return;
+        }
+        drag.accumulated = total_delta;
+        self.resize_drag = Some(drag);
+        let _ = self.commands.send(ClientMsg::ResizeSplit {
+            pane: drag.pane_in_a,
+            dir: drag.dir,
+            delta: incremental,
+        });
+    }
+
+    /// Re-read `~/.pyre/config.toml` and apply the changes live. Called
+    /// by `UserEvent::ConfigReload` (which is in turn posted by the
+    /// debounced file watcher set up in `App::resumed`). Per-knob
+    /// behavior:
+    ///
+    /// - theme colors / opacity → renderer + state caches.
+    /// - font size / line height → renderer rebuild + ResizeWindow ping
+    ///   so the daemon redraws PTYs at the new grid.
+    /// - cursor.blink_ms → state blink anchor.
+    /// - mouse.enabled → state toggle (also clears any in-progress
+    ///   click/drag so disabling mid-interaction doesn't strand state).
+    /// - window.decorations → live via winit's `set_decorations`.
+    /// - bg_opacity crossing 1.0 ↔ <1.0 → can't toggle live (winit
+    ///   can't flip the transparent flag after window creation); we
+    ///   log a warn so the user knows a restart is needed for that
+    ///   specific transition.
+    fn reload_config(&mut self) {
+        let cfg = pyre_config::load(&self.config_path);
+
+        let theme: crate::palette::ThemeColors = (&cfg.theme).into();
+        self.renderer.set_theme(theme);
+        self.fg_rgb = cfg.theme.fg;
+        self.bg_rgb = cfg.theme.bg;
+        self.cursor_rgb = cfg.theme.cursor;
+
+        let was_transparent = self.startup_bg_opacity < 1.0;
+        let is_transparent = cfg.theme.bg_opacity < 1.0;
+        if was_transparent != is_transparent {
+            tracing::warn!(
+                startup = self.startup_bg_opacity,
+                now = cfg.theme.bg_opacity,
+                "bg_opacity crossed the 1.0 (transparent ↔ opaque) \
+                 threshold — winit can't toggle this post-creation; \
+                 restart pyre for the new window mode to take effect."
+            );
+        }
+
+        let (_cw, _lh) = self
+            .renderer
+            .set_font(cfg.font.size, cfg.font.line_height);
+        let (cols, rows) = self.renderer.grid_size_with_hint(self.hint_visible);
+        let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
+
+        self.blink_half_period_ms = cfg.cursor.blink_ms as u128;
+
+        self.mouse_enabled = cfg.mouse.enabled;
+        if !cfg.mouse.enabled {
+            self.left_pressed = false;
+            self.selection = None;
+            self.resize_drag = None;
+            self.last_click = None;
+        }
+
+        if cfg.window.decorations != self.decorations_on {
+            self.window.set_decorations(cfg.window.decorations);
+            self.decorations_on = cfg.window.decorations;
+        }
+
+        self.window.request_redraw();
+        tracing::info!(path = ?self.config_path, "config reloaded");
     }
 
     fn copy_selection_to_clipboard(&mut self) {
