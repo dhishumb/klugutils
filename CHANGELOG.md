@@ -4,6 +4,21 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] — 2026-05-24
+
+Patch release: point the bundled-embedder defaults at the published
+[`models-v1`](https://github.com/dhishumb/kludge/releases/tag/models-v1)
+release so `kludge fetch-models` works against a fresh config without
+forcing the user to pass `--tag`. v2.0 binary unchanged otherwise.
+
+### Fixed
+
+- `[router.embeddings.bundled]` defaults set `release_tag = "models-v1"`
+  and `release_asset = "kludge-models-bge-small-en-v1.5.tar.gz"`.
+  Pre-2.0.1 both were empty strings → `fetch-models` errored with
+  "needs both release_tag and release_asset" until the user hand-edited
+  `~/.kludge/config.toml` or invoked `kludge fetch-models --tag models-v1`.
+
 ## [2.0.0] — 2026-05-24
 
 Completeness + polish release. Closes the "almost there" gaps vs.

@@ -623,8 +623,12 @@ impl Default for BundledEmbedConfig {
             sha256: String::new(),
             auto_fetch: true,
             release_repo: "dhishumb/kludge".into(),
-            release_tag: String::new(),
-            release_asset: String::new(),
+            // Point at the published `models-v1` release so
+            // `kludge fetch-models` works against a fresh config
+            // without forcing the user to pass `--tag`. Bump when a
+            // new model bundle lands.
+            release_tag: "models-v1".into(),
+            release_asset: "kludge-models-bge-small-en-v1.5.tar.gz".into(),
         }
     }
 }
