@@ -68,12 +68,36 @@ impl Pane {
             .and_then(|n| n.to_str())
             .unwrap_or("");
         let use_override = argv_override.is_some();
+        // On Apple Silicon, wrap the spawn in `/usr/bin/arch -arm64`. Why:
+        // portable-pty uses Rust's std::process::Command (fork+exec) and
+        // doesn't call `posix_spawnattr_setbinpref_np`, so when it execs
+        // a universal binary that has `arm64e + x86_64` slices but no
+        // plain `arm64` slice (notably `/bin/zsh` and `/bin/bash`),
+        // dyld picks x86_64 → Rosetta — which then breaks `brew install`
+        // (homebrew refuses x86_64 callers from its arm64 prefix) and
+        // any other tool that sniffs the running arch. Prepending
+        // `arch -arm64` forces an arm64-class child explicitly. The
+        // override path (used by pyre-ai etc.) doesn't need this — those
+        // are pyre binaries already known to be arm64.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let arch_prefix: &[&str] = &["/usr/bin/arch", "-arm64"];
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let arch_prefix: &[&str] = &[];
+
         let mut cmd = match argv_override {
             Some(argv) if !argv.is_empty() => {
                 let mut c = CommandBuilder::new(&argv[0]);
                 for a in &argv[1..] {
                     c.arg(a);
                 }
+                c
+            }
+            _ if !arch_prefix.is_empty() => {
+                let mut c = CommandBuilder::new(arch_prefix[0]);
+                for a in &arch_prefix[1..] {
+                    c.arg(a);
+                }
+                c.arg(&shell);
                 c
             }
             _ => CommandBuilder::new(&shell),

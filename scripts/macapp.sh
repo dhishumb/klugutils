@@ -188,6 +188,25 @@ EOF
 # mtime; without it Finder sometimes caches the previous icon.
 touch "$APP"
 
+# Code-sign the bundle with a stable self-signed identity so macOS TCC
+# grants persist across rebuilds (mirrors what install.sh does for the
+# loose binaries). Skipped silently if the cert isn't around — see
+# docs/CODE_SIGNING.md for the one-time setup.
+sign_app_for_tcc() {
+    local target="$1"
+    local cert="${PYRE_CODESIGN_CERT:-pyre-codesign}"
+    if ! security find-identity -p codesigning -v 2>/dev/null \
+            | grep -q "\"$cert\""; then
+        return
+    fi
+    if codesign --force --deep --sign "$cert" "$target" 2>/dev/null; then
+        ok "signed $(basename "$target") with '$cert'"
+    else
+        warn "codesign failed for $target — bundle stays unsigned"
+    fi
+}
+sign_app_for_tcc "$APP"
+
 ok "built $APP"
 
 if [[ "$INSTALL" == "1" ]]; then
@@ -195,6 +214,11 @@ if [[ "$INSTALL" == "1" ]]; then
     info "installing to $DEST (will overwrite any existing Pyre.app)"
     rm -rf "$DEST"
     cp -R "$APP" "$DEST"
+    # Re-sign the installed copy. `cp -R` preserves the extended
+    # attributes that carry the signature, but re-signing is cheap
+    # and pins the identity to the canonical /Applications path so
+    # TCC's bundle-path heuristic kicks in.
+    sign_app_for_tcc "$DEST"
     ok "installed $DEST"
     cat <<EOF
 

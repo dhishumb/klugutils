@@ -119,6 +119,148 @@ for b in "${BINS[@]}"; do
     ok "installed $BIN_DIR/$b"
 done
 
+# 2a-pre. macOS-only: code-sign the binaries with a stable self-signed
+# identity so TCC permission grants (Documents/Downloads/Desktop access)
+# persist across rebuilds. Without this, every new build has a fresh
+# cdhash and macOS re-prompts the user every single time.
+#
+# We auto-create the cert on first run via openssl + `security import`.
+# The trust step uses user-domain `add-trusted-cert`, which on modern
+# macOS prompts for Touch ID / password once and then sticks.
+# `PYRE_SKIP_CODESIGN=1` opts out entirely.
+
+create_codesign_cert() {
+    local cert="$1"
+    info "creating '$cert' self-signed code-signing cert (one-time)…"
+    info "macOS may ask for your password to mark it as trusted."
+
+    # macOS-bundled LibreSSL produces a PKCS#12 that `security import`
+    # accepts; Homebrew's OpenSSL 3.x defaults break unless you pin
+    # specific algorithms. Prefer /usr/bin/openssl when present.
+    local ossl="openssl"
+    if [[ -x /usr/bin/openssl ]]; then ossl="/usr/bin/openssl"; fi
+
+    local tmpdir
+    tmpdir="$(mktemp -d)"
+    local conf="$tmpdir/openssl.cnf"
+    # Cert shape that codesign + Apple's keychain actually accept:
+    # - keyUsage = digitalSignature, NON-critical. Marking it critical
+    #   or adding keyCertSign makes `find-identity` annotate "Invalid
+    #   Key Usage for policy" and codesign refuses.
+    # - extendedKeyUsage = codeSigning, NON-critical for the same
+    #   reason.
+    # - basicConstraints = CA:FALSE (no critical flag).
+    cat > "$conf" <<EOF
+[req]
+distinguished_name = req_dn
+prompt = no
+x509_extensions = v3_codesign
+
+[req_dn]
+CN = $cert
+
+[v3_codesign]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature
+extendedKeyUsage = codeSigning
+subjectKeyIdentifier = hash
+EOF
+
+    if ! "$ossl" req -x509 -newkey rsa:2048 -nodes -days 3650 \
+            -keyout "$tmpdir/key.pem" -out "$tmpdir/cert.pem" \
+            -config "$conf" >/dev/null 2>&1; then
+        warn "openssl req failed — cert NOT created"
+        rm -rf "$tmpdir"
+        return 1
+    fi
+
+    # PKCS#12 bundle so `security import` can take both halves at once.
+    # NB: empty PKCS#12 passwords trigger "MAC verification failed"
+    # on macOS — `security import` has a long-standing bug there. We
+    # pick a fixed local-only password; the bundle is deleted right
+    # after import so the password never escapes this function.
+    local p12_pass="pyre-codesign-installer"
+    if ! "$ossl" pkcs12 -export \
+            -inkey "$tmpdir/key.pem" -in "$tmpdir/cert.pem" \
+            -out "$tmpdir/bundle.p12" \
+            -password "pass:$p12_pass" -name "$cert" \
+            >/dev/null 2>&1; then
+        warn "openssl pkcs12 failed — cert NOT created"
+        rm -rf "$tmpdir"
+        return 1
+    fi
+
+    local login_kc="$HOME/Library/Keychains/login.keychain-db"
+    # -A makes the imported key usable by any app without per-use
+    # prompts (notably codesign). -T whitelists specific binaries
+    # — keep both for belt-and-suspenders.
+    if ! security import "$tmpdir/bundle.p12" \
+            -k "$login_kc" -P "$p12_pass" -A \
+            -T /usr/bin/codesign -T /usr/bin/security \
+            >/dev/null 2>&1; then
+        warn "security import failed — cert NOT created"
+        rm -rf "$tmpdir"
+        return 1
+    fi
+
+    # Trust step: without this, `find-identity -p codesigning -v` won't
+    # list the cert and `codesign --sign` refuses to use it. User-domain
+    # trust (no -d flag) avoids needing sudo on modern macOS but does
+    # surface a one-time auth prompt. We don't fail the install if this
+    # bombs — `sign_for_tcc` will just skip and the user can re-run.
+    security add-trusted-cert -r trustRoot -p codeSign \
+        -k "$login_kc" "$tmpdir/cert.pem" >/dev/null 2>&1 \
+        || warn "trust setup didn't complete (you can re-run install.sh to retry)"
+
+    rm -rf "$tmpdir"
+
+    if security find-identity -p codesigning -v 2>/dev/null \
+            | grep -q "\"$cert\""; then
+        ok "created '$cert' in your login keychain"
+        return 0
+    else
+        warn "cert imported but not visible as a code-signing identity"
+        warn "(see docs/CODE_SIGNING.md → Troubleshooting)"
+        return 1
+    fi
+}
+
+sign_for_tcc() {
+    if [[ "$(uname -s)" != "Darwin" ]]; then return; fi
+    if [[ "${PYRE_SKIP_CODESIGN:-0}" == "1" ]]; then
+        info "PYRE_SKIP_CODESIGN=1 — skipping signing"
+        return
+    fi
+    local cert="${PYRE_CODESIGN_CERT:-pyre-codesign}"
+    if ! security find-identity -p codesigning -v 2>/dev/null \
+            | grep -q "\"$cert\""; then
+        # Only auto-create the default cert. If the user explicitly set
+        # PYRE_CODESIGN_CERT to something else, assume they manage that
+        # cert themselves and don't surprise them with creation.
+        if [[ "$cert" == "pyre-codesign" ]]; then
+            if ! create_codesign_cert "$cert"; then
+                return
+            fi
+        else
+            info "no '$cert' code-signing identity in your login keychain"
+            info "(skipping signing — set PYRE_CODESIGN_CERT or see docs/CODE_SIGNING.md)"
+            return
+        fi
+    fi
+    info "signing binaries with '$cert' (TCC grants will persist)…"
+    local failed=0
+    for b in "${BINS[@]}"; do
+        if ! codesign --force --sign "$cert" "$BIN_DIR/$b" 2>/dev/null; then
+            warn "codesign failed for $BIN_DIR/$b"
+            failed=1
+        fi
+    done
+    if [[ "$failed" == "0" ]]; then
+        ok "signed binaries with '$cert'"
+    fi
+}
+sign_for_tcc
+
 # 2a. Smoke-test the freshly-installed pyre. `--version` is cheap.
 if version_out="$("$BIN_DIR/pyre" --version 2>&1)"; then
     ok "smoke test: $version_out"

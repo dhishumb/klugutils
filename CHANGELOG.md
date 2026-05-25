@@ -4,6 +4,48 @@ All notable changes to pyre will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); pyre follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] — 2026-05-24
+
+Two macOS install-quality fixes that shipped tooling-only changes —
+no new in-app features.
+
+### Fixed
+
+- **Shell inside pyre was running under Rosetta 2 on Apple Silicon.**
+  `/bin/zsh` and `/bin/bash` ship as universal binaries with `arm64e`
+  + `x86_64` slices but no plain `arm64` slice. pyred is built as
+  plain `arm64`, and `portable-pty` spawns through Rust's
+  fork+exec path without calling `posix_spawnattr_setbinpref_np`.
+  dyld then didn't fall through to `arm64e` and picked `x86_64`,
+  leaving the shell translated. The visible symptom was `brew
+  install <pkg>` refusing to run with "Cannot install under
+  Rosetta 2 in ARM default prefix". Fix: wrap the spawn in
+  `/usr/bin/arch -arm64` on macOS aarch64 builds so the loader
+  is told an arm64-class child is wanted.
+
+### Added
+
+- **Auto-create the `pyre-codesign` cert.** `install.sh` now
+  generates a 2048-bit self-signed code-signing cert, imports it
+  into the login keychain, and marks it as trusted on first run.
+  The macOS TCC framework keys access grants to the cert's
+  identity — without one, every rebuild changes the cdhash and
+  re-prompts the user for Documents/Downloads/Desktop access.
+  Cert generation uses `openssl req` + `openssl pkcs12` (a
+  non-empty PKCS#12 password sidesteps macOS's
+  "MAC verification failed" import bug; non-critical keyUsage
+  sidesteps codesign's "Invalid Key Usage for policy" rejection).
+  Set `PYRE_SKIP_CODESIGN=1` to opt out.
+- **`scripts/install.sh` and `scripts/macapp.sh` now sign**
+  `~/.local/bin/{pyre,pyred,pyre-ai}` and `/Applications/Pyre.app`
+  with the `pyre-codesign` identity (or whatever
+  `PYRE_CODESIGN_CERT` points at).
+- **`docs/CODE_SIGNING.md`** — what TCC is, what the cert does,
+  the env vars, and a Keychain Access fallback for users who'd
+  rather create the cert by hand.
+
+[0.1.4]: https://github.com/dhishumb/pyre/releases/tag/v0.1.4
+
 ## [0.1.3] — 2026-05-24
 
 General mouse support, live config reload, a session tab bar across

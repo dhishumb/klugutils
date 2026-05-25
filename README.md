@@ -84,7 +84,7 @@ Features at a glance:
 
 ```sh
 # Pick your triple from the release page; example for Apple Silicon:
-VERSION=0.1.3
+VERSION=0.1.4
 TRIPLE=aarch64-apple-darwin
 curl -L -O https://github.com/dhishumb/pyre/releases/download/v${VERSION}/pyre-${VERSION}-${TRIPLE}.tar.gz
 tar xzf pyre-${VERSION}-${TRIPLE}.tar.gz
@@ -105,7 +105,7 @@ the Dock once to pin. Skip with `PYRE_SKIP_MACAPP=1` if you'd rather
 launch from CLI only.
 
 ```sh
-pyre --version   # → pyre 0.1.3
+pyre --version   # → pyre 0.1.4
 ```
 
 ### Build from source
@@ -113,7 +113,7 @@ pyre --version   # → pyre 0.1.3
 ```sh
 git clone https://github.com/dhishumb/pyre.git
 cd pyre
-git checkout v0.1.3
+git checkout v0.1.4
 ./scripts/install.sh
 ```
 
@@ -417,4 +417,7 @@ builds; if missing, grab it from the repo).
   rationale, performance notes.
 - [docs/RELEASING.md](docs/RELEASING.md) — how the version + tarball
   + GitHub release pipeline works.
+- [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md) — one-time self-signed
+  cert setup so macOS TCC permissions (Documents/Downloads/Desktop
+  access) survive across rebuilds. Optional but recommended.
 - [CHANGELOG.md](CHANGELOG.md) — what shipped when.
