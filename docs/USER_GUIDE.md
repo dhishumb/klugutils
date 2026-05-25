@@ -206,7 +206,7 @@ kind  = "copilot"
 model = "gpt-4o-mini"          # free on every Copilot subscription
 # Optional knobs — only touch these if your corp policy gates by them:
 # gh_bin            = "gh"
-# editor_version    = "pyre/0.1.4"   # default; spoof to "vscode/1.x" if needed
+# editor_version    = "pyre/1.0.0"   # default; spoof to "vscode/1.x" if needed
 # integration_id    = "vscode-chat"
 # token_exchange_url = "https://api.github.com/copilot_internal/v2/token"
 ```

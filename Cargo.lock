@@ -2389,7 +2389,7 @@ checksum = "e0c5ccf5294c6ccd63a74f1565028353830a9c2f5eb0c682c355c471726a6e3f"
 
 [[package]]
 name = "pyre-ai"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2404,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "pyre-config"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "serde",
  "thiserror 2.0.18",
@@ -2414,7 +2414,7 @@ dependencies = [
 
 [[package]]
 name = "pyre-core"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "thiserror 2.0.18",
  "tracing",
@@ -2422,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "pyre-daemon"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "portable-pty",
@@ -2439,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "pyre-finder"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "grep",
  "ignore",
@@ -2448,7 +2448,7 @@ dependencies = [
 
 [[package]]
 name = "pyre-gui"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2476,7 +2476,7 @@ dependencies = [
 
 [[package]]
 name = "pyre-mux"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "pyre-protocol",
  "serde",
@@ -2484,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "pyre-palette"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "pyre-protocol",
  "thiserror 2.0.18",
@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "pyre-protocol"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "postcard",
  "serde",
@@ -2502,7 +2502,7 @@ dependencies = [
 
 [[package]]
 name = "pyre-term"
-version = "0.1.4"
+version = "1.0.0"
 dependencies = [
  "bitflags 2.11.1",
  "unicode-width 0.2.2",

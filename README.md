@@ -84,7 +84,7 @@ Features at a glance:
 
 ```sh
 # Pick your triple from the release page; example for Apple Silicon:
-VERSION=0.1.4
+VERSION=1.0.0
 TRIPLE=aarch64-apple-darwin
 curl -L -O https://github.com/dhishumb/pyre/releases/download/v${VERSION}/pyre-${VERSION}-${TRIPLE}.tar.gz
 tar xzf pyre-${VERSION}-${TRIPLE}.tar.gz
@@ -105,7 +105,7 @@ the Dock once to pin. Skip with `PYRE_SKIP_MACAPP=1` if you'd rather
 launch from CLI only.
 
 ```sh
-pyre --version   # → pyre 0.1.4
+pyre --version   # → pyre 1.0.0
 ```
 
 ### Build from source
@@ -113,7 +113,7 @@ pyre --version   # → pyre 0.1.4
 ```sh
 git clone https://github.com/dhishumb/pyre.git
 cd pyre
-git checkout v0.1.4
+git checkout v1.0.0
 ./scripts/install.sh
 ```
 

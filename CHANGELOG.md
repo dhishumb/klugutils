@@ -4,6 +4,54 @@ All notable changes to pyre will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); pyre follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] — 2026-05-25
+
+The daily-driver milestone. No functional changes from 0.1.4 — the
+version bump marks pyre as feature-complete for everyday use on
+Apple Silicon macOS. Subsequent breaking changes will require a
+major bump per [semver](https://semver.org/spec/v2.0.0.html).
+
+What's considered stable as of 1.0:
+
+- GPU-accelerated terminal emulator (vte-based parser, wgpu +
+  glyphon renderer, sRGB-correct compositing, parallel reshape via
+  rayon).
+- tmux-style multiplexer with sessions, splits, named panes, vim-
+  style copy mode, scrollback ring buffers that survive a daemon
+  kill (priming via `\e[?1049l` + dim "[restored from previous
+  session]" separator).
+- Mouse: drag-select + copy-on-release, double/triple-click word
+  and line, click-to-focus pane, drag pane dividers to resize.
+  Configurable via `[mouse] enabled`.
+- Live config hot-reload: theme / font / cursor / mouse /
+  decorations all apply on save of `~/.pyre/config.toml`.
+- Session tab bar across the top strip; click-to-switch.
+- AI sidecar (`pyre-ai`) with Ollama (default, auto-detected
+  models), Anthropic, OpenAI-compatible gateways, and GitHub
+  Copilot providers, plus `[ai.profiles.<name>]` for home/work
+  splits.
+- Kitty graphics protocol — full pipeline: APC capture, chunked
+  transmits, rayon decode, wgpu texture upload, draw quads with
+  `c=`/`r=`/`z=`/`X=`/`Y=` honored, cell masking under images,
+  `a=t`/`a=p`/`a=d`/`a=q` actions, 256 MiB byte-budget eviction.
+- Code signing for TCC grant persistence: `install.sh`
+  auto-generates a `pyre-codesign` self-signed cert on first
+  run and signs every binary + bundle thereafter, so macOS
+  Documents/Downloads/Desktop access grants survive rebuilds.
+
+Known limits in 1.0:
+
+- macOS Apple Silicon only. Linux + x86_64 Mac builds work from
+  source but daemon integration tests aren't shaken out there;
+  release tarballs are aarch64-apple-darwin only.
+- Not notarized (no Apple Developer ID). Other machines see a
+  Gatekeeper warning on first launch of a downloaded tarball.
+- Cold-launch session picker still blocked on the macOS winit
+  visibility/maximize composite issue (see `project_backlog`);
+  the in-session picker (`⌘ p t`) is the production path.
+
+[1.0.0]: https://github.com/dhishumb/pyre/releases/tag/v1.0.0
+
 ## [0.1.4] — 2026-05-24
 
 Two macOS install-quality fixes that shipped tooling-only changes —
