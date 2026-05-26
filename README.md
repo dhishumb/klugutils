@@ -244,6 +244,10 @@ uploaded manually. CI doesn't fan out builds (that costs runner
 time on every tag), so the asset list per release reflects what
 the maintainer ran `scripts/release.sh` against.
 
+For step-by-step recipes including the **restricted-network /
+air-gap install** (binary + bundled embedder, no runtime
+`fetch-models` call), see [`INSTALL.md`](INSTALL.md).
+
 Currently shipped:
 
 | Triple                       | Hosts                                  |
