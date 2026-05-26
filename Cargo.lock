@@ -7975,11 +7975,13 @@ name = "toonsmith-storage-redb"
 version = "1.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "dirs 5.0.1",
  "redb",
  "serde",
  "serde_yaml",
  "thiserror 1.0.69",
+ "tokio",
  "toonsmith-contracts",
  "toonsmith-schema",
  "tracing",
