@@ -216,7 +216,7 @@ in the top strip to switch.
 | ------ | ----------------------------------------------------------------------- |
 | `⌘p` `⌘t` | File picker (`fd` if installed, else built-in walker; nucleo ranks)  |
 | `⌘f`   | Ripgrep — `pat` for raw rg, ` filter` to fuzzy-refine: `rg pat \| fzf`  |
-| `⌘⇧p`  | Command palette — `sp · vsp · close · focus h\|j\|k\|l · new <name>`   |
+| `⌘⇧p`  | Command palette — every action by name: `split right`, `new tab`, `move pane left`, `theme dracula`, `search`, … |
 
 ### Search
 
