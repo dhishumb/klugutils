@@ -16,6 +16,9 @@ pyre-mux = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 portable-pty = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+pyre-config = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

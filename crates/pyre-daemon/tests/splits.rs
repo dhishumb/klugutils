@@ -63,7 +63,7 @@ async fn split_pane_emits_layout_with_two_leaves() {
         write_frame(
             &mut w,
             &ClientMsg::Hello(Hello {
-                version: "test".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
                 protocol_version: PROTOCOL_VERSION,
             }),
         )

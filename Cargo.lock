@@ -2425,11 +2425,14 @@ name = "pyre-daemon"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "libc",
  "portable-pty",
  "postcard",
+ "pyre-config",
  "pyre-mux",
  "pyre-protocol",
  "redb",
+ "serde",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

@@ -7,7 +7,12 @@
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Bump on ANY change to `ClientMsg` / `ServerMsg` / `LayoutSnapshot`.
+/// postcard encodes enum variants by index, so a daemon that doesn't know
+/// a variant decodes garbage rather than failing cleanly — the handshake
+/// is the only thing standing between an upgrade and a silently dead
+/// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds.
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -56,6 +61,10 @@ pub struct LayoutSnapshot {
     /// User-set pane labels. Empty for panes the user hasn't named.
     #[serde(default)]
     pub pane_names: std::collections::HashMap<PaneId, String>,
+    /// Working directory of each pane's foreground process at snapshot
+    /// time, so a daemon restart respawns shells where they were.
+    #[serde(default)]
+    pub cwds: std::collections::HashMap<PaneId, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,6 +212,13 @@ pub enum ServerMsg {
         kept: String,
     },
     Error(String),
+    /// The daemon binary is a different release than the client. Sent in
+    /// place of `Hello`; the daemon then persists and exits so the client
+    /// can spawn one that matches its own version.
+    VersionMismatch {
+        daemon: String,
+        client: String,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]

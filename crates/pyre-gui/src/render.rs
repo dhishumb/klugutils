@@ -1957,7 +1957,12 @@ impl Renderer {
                     Some(c) => {
                         let (fg, bg) = palette::resolve_fg_bg(c, &self.theme);
                         let raw = c.contents();
-                        let glyph: &str = if raw.is_empty() { " " } else { raw };
+                        // SGR 8 (hidden): paint the cell's bg, no glyph.
+                        let glyph: &str = if raw.is_empty() || c.hidden() {
+                            " "
+                        } else {
+                            raw
+                        };
                         (fg, bg, c.bold(), c.italic(), glyph)
                     }
                     None => (self.theme.fg, self.theme.bg, false, false, " "),
@@ -2130,10 +2135,33 @@ impl Renderer {
                     let raw = c.contents();
                     let has_glyph = !raw.is_empty() && raw != " ";
                     if has_glyph {
+                        let color = match c.underline_color() {
+                            pyre_term::Color::Default => effective_fg,
+                            other => crate::palette::term_color_to_rgb(other, true, &self.theme),
+                        };
+                        push_underline(
+                            &mut self.rects,
+                            self.scale_factor,
+                            self.line_height,
+                            c.underline_style(),
+                            cell_x,
+                            cell_y,
+                            cell_w_px,
+                            color,
+                        );
+                    }
+                }
+                // SGR 9 strikethrough: a bar through the x-height.
+                if let Some(c) = cell
+                    && c.strikethrough()
+                    && !covered
+                {
+                    let raw = c.contents();
+                    if !raw.is_empty() && raw != " " {
                         let t = self.scale_factor.max(1.0).round();
                         self.rects.push(Rect {
                             x: cell_x,
-                            y: cell_y + self.line_height - t,
+                            y: (cell_y + self.line_height * 0.55 - t / 2.0).round(),
                             w: cell_w_px,
                             h: t,
                             color: effective_fg,
@@ -2503,8 +2531,12 @@ fn cell_key(cell: Option<&pyre_term::Cell>) -> u64 {
         | ((c.inverse() as u64) << 3)
         | ((c.is_wide() as u64) << 4)
         | ((c.is_wide_continuation() as u64) << 5)
-        | ((c.faint() as u64) << 6);
+        | ((c.faint() as u64) << 6)
+        | ((c.hidden() as u64) << 7)
+        | ((c.strikethrough() as u64) << 8)
+        | ((c.underline_style() as u64) << 9);
     k ^= flags << 40;
+    k ^= color_key(c.underline_color()).rotate_left(29);
     k
 }
 
@@ -2567,6 +2599,67 @@ fn estimate_cell_width(fs: &mut FontSystem, font_size: f32, line_height: f32) ->
         "renderer metrics"
     );
     advance
+}
+
+/// Emit the rects for one cell's underline in the requested style.
+/// Everything is built from axis-aligned quads (the only primitive the
+/// solid pipeline has), so curly is a square wave and dotted is a row of
+/// short dashes. A free function so it can run while the renderer's
+/// per-pane state is mutably borrowed.
+#[allow(clippy::too_many_arguments)]
+fn push_underline(
+    rects: &mut Vec<Rect>,
+    scale_factor: f32,
+    line_height: f32,
+    style: pyre_term::UnderlineStyle,
+    cell_x: f32,
+    cell_y: f32,
+    cell_w: f32,
+    color: [u8; 3],
+) {
+    use pyre_term::UnderlineStyle as U;
+    let t = scale_factor.max(1.0).round();
+    let base = cell_y + line_height - t;
+    let mut bar = |x: f32, y: f32, w: f32, h: f32| {
+        rects.push(Rect {
+            x,
+            y,
+            w,
+            h,
+            color,
+            ..Default::default()
+        });
+    };
+    match style {
+        U::None => {}
+        U::Single => bar(cell_x, base, cell_w, t),
+        U::Double => {
+            bar(cell_x, base - 2.0 * t, cell_w, t);
+            bar(cell_x, base, cell_w, t);
+        }
+        U::Dashed => bar(cell_x, base, (cell_w * 0.6).round(), t),
+        U::Dotted => {
+            let dot = t.max(1.0);
+            let mut x = cell_x;
+            while x < cell_x + cell_w - dot * 0.5 {
+                bar(x, base, dot, t);
+                x += dot * 2.0;
+            }
+        }
+        U::Curly => {
+            // Square-wave approximation: alternate high / low segments,
+            // four per cell, joined by tiny risers so it reads as a
+            // continuous squiggle at normal sizes.
+            let seg = (cell_w / 4.0).max(1.0);
+            let hi = base - t;
+            for i in 0..4 {
+                let x = cell_x + seg * i as f32;
+                let y = if i % 2 == 0 { hi } else { base };
+                bar(x, y, seg.ceil(), t);
+                bar(x, hi, t, 2.0 * t);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -16,6 +16,41 @@ pub struct Storage {
     db: Database,
 }
 
+/// `LayoutSnapshot` as written by v1.0.0 and earlier (no `cwds`).
+/// postcard is not self-describing, so a trailing field added later
+/// can't be defaulted on read — we try the current shape first and fall
+/// back to this one so an upgrade keeps everyone's layouts.
+#[derive(serde::Deserialize)]
+struct LayoutSnapshotV1 {
+    tree: pyre_protocol::TreeNode,
+    focused: PaneId,
+    cols: u16,
+    rows: u16,
+    #[serde(default)]
+    pane_names: std::collections::HashMap<PaneId, String>,
+}
+
+fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
+    // postcard's `from_bytes` ignores trailing bytes, so a v1 blob can
+    // decode "successfully" as v2 with a garbage `cwds` map — use
+    // `take_from_bytes` and insist the whole buffer was consumed.
+    if let Ok((snap, rest)) = postcard::take_from_bytes::<LayoutSnapshot>(bytes)
+        && rest.is_empty()
+    {
+        return Ok(snap);
+    }
+    let (v1, _) = postcard::take_from_bytes::<LayoutSnapshotV1>(bytes)
+        .context("decode layout snapshot (v1 fallback)")?;
+    Ok(LayoutSnapshot {
+        tree: v1.tree,
+        focused: v1.focused,
+        cols: v1.cols,
+        rows: v1.rows,
+        pane_names: v1.pane_names,
+        cwds: Default::default(),
+    })
+}
+
 impl Storage {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         if let Some(parent) = path.as_ref().parent() {
@@ -51,8 +86,7 @@ impl Storage {
         let Some(v) = table.get(name)? else {
             return Ok(None);
         };
-        let snap: LayoutSnapshot = postcard::from_bytes(v.value())?;
-        Ok(Some(snap))
+        Ok(Some(decode_layout(v.value())?))
     }
 
     pub fn list_session_names(&self) -> Result<Vec<String>> {
@@ -187,6 +221,31 @@ pub fn default_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_v1_layout_without_cwds() {
+        let v1 = LayoutSnapshotV1Write {
+            tree: pyre_protocol::TreeNode::Leaf(PaneId(7)),
+            focused: PaneId(7),
+            cols: 80,
+            rows: 24,
+            pane_names: Default::default(),
+        };
+        let bytes = postcard::to_allocvec(&v1).unwrap();
+        let snap = decode_layout(&bytes).unwrap();
+        assert_eq!(snap.focused, PaneId(7));
+        assert_eq!(snap.cols, 80);
+        assert!(snap.cwds.is_empty());
+    }
+
+    #[derive(serde::Serialize)]
+    struct LayoutSnapshotV1Write {
+        tree: pyre_protocol::TreeNode,
+        focused: PaneId,
+        cols: u16,
+        rows: u16,
+        pane_names: std::collections::HashMap<PaneId, String>,
+    }
     use pyre_protocol::TreeNode;
 
     fn snapshot(rows: u16, cols: u16) -> LayoutSnapshot {
@@ -196,6 +255,7 @@ mod tests {
             rows,
             cols,
             pane_names: std::collections::HashMap::new(),
+            cwds: Default::default(),
         }
     }
 

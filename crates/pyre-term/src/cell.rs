@@ -18,7 +18,31 @@ bitflags! {
         const WIDE = 1 << 8;
         /// Second cell occupied by a wide character; carries no glyph.
         const WIDE_CONTINUATION = 1 << 9;
+        // Underline style refinements. `UNDERLINE` is always set alongside
+        // one of these; none set = single.
+        const UNDERLINE_DOUBLE = 1 << 10;
+        const UNDERLINE_CURLY = 1 << 11;
+        const UNDERLINE_DOTTED = 1 << 12;
+        const UNDERLINE_DASHED = 1 << 13;
     }
+}
+
+impl Flags {
+    pub const UNDERLINE_STYLES: Flags = Flags::UNDERLINE_DOUBLE
+        .union(Flags::UNDERLINE_CURLY)
+        .union(Flags::UNDERLINE_DOTTED)
+        .union(Flags::UNDERLINE_DASHED);
+}
+
+/// SGR 4:n underline styles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnderlineStyle {
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +53,8 @@ pub struct Cell {
     pub fg: Color,
     pub bg: Color,
     pub flags: Flags,
+    /// SGR 58 underline colour. `Default` means "same as the foreground".
+    pub ul: Color,
 }
 
 impl Default for Cell {
@@ -38,6 +64,7 @@ impl Default for Cell {
             fg: Color::Default,
             bg: Color::Default,
             flags: Flags::empty(),
+            ul: Color::Default,
         }
     }
 }
@@ -75,6 +102,35 @@ impl Cell {
         self.flags.contains(Flags::UNDERLINE)
     }
 
+    pub fn underline_style(&self) -> UnderlineStyle {
+        if !self.flags.contains(Flags::UNDERLINE) {
+            UnderlineStyle::None
+        } else if self.flags.contains(Flags::UNDERLINE_DOUBLE) {
+            UnderlineStyle::Double
+        } else if self.flags.contains(Flags::UNDERLINE_CURLY) {
+            UnderlineStyle::Curly
+        } else if self.flags.contains(Flags::UNDERLINE_DOTTED) {
+            UnderlineStyle::Dotted
+        } else if self.flags.contains(Flags::UNDERLINE_DASHED) {
+            UnderlineStyle::Dashed
+        } else {
+            UnderlineStyle::Single
+        }
+    }
+
+    /// Underline colour; `Color::Default` means use the cell's foreground.
+    pub fn underline_color(&self) -> Color {
+        self.ul
+    }
+
+    pub fn strikethrough(&self) -> bool {
+        self.flags.contains(Flags::STRIKETHROUGH)
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.flags.contains(Flags::HIDDEN)
+    }
+
     pub fn inverse(&self) -> bool {
         self.flags.contains(Flags::INVERSE)
     }
@@ -92,5 +148,6 @@ impl Cell {
         self.fg = Color::Default;
         self.bg = Color::Default;
         self.flags = Flags::empty();
+        self.ul = Color::Default;
     }
 }

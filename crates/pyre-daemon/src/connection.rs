@@ -18,6 +18,29 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
     // 1. Handshake.
     let hello: ClientMsg = read_frame(&mut reader).await?;
     match hello {
+        ClientMsg::Hello(h)
+            if h.protocol_version == PROTOCOL_VERSION && h.version != env!("CARGO_PKG_VERSION") =>
+        {
+            // Same wire protocol, different release. The client's binary is
+            // what `pyre` will spawn next, so step aside: persist, tell the
+            // client, and exit. Sessions come back from redb on the next
+            // attach (shells are respawned in their saved cwd).
+            tracing::info!(
+                daemon = env!("CARGO_PKG_VERSION"),
+                client = %h.version,
+                "version mismatch; exiting so the client can restart pyred"
+            );
+            let _ = send(
+                &writer,
+                &ServerMsg::VersionMismatch {
+                    daemon: env!("CARGO_PKG_VERSION").into(),
+                    client: h.version,
+                },
+            )
+            .await;
+            mux.lock().await.persist_all().await;
+            std::process::exit(0);
+        }
         ClientMsg::Hello(h) if h.protocol_version == PROTOCOL_VERSION => {
             send(
                 &writer,

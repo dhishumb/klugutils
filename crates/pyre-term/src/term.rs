@@ -26,6 +26,7 @@ struct CursorState {
     fg: Color,
     bg: Color,
     flags: Flags,
+    ul: Color,
 }
 
 impl Default for CursorState {
@@ -36,6 +37,7 @@ impl Default for CursorState {
             fg: Color::Default,
             bg: Color::Default,
             flags: Flags::empty(),
+            ul: Color::Default,
         }
     }
 }
@@ -964,16 +966,74 @@ impl State {
         self.cursor.col = next.min(self.cols.saturating_sub(1));
     }
 
+    /// Column of the cell holding the glyph immediately before the
+    /// cursor, stepping over a wide character's continuation cell.
+    fn prev_glyph_col(&self) -> Option<u16> {
+        let col = self.cursor.col.min(self.cols);
+        if col == 0 {
+            return None;
+        }
+        let prev = col - 1;
+        let is_cont = self
+            .grid
+            .cell(self.cursor.row, prev)
+            .map(|c| c.is_wide_continuation())
+            .unwrap_or(false);
+        if is_cont {
+            prev.checked_sub(1)
+        } else {
+            Some(prev)
+        }
+    }
+
     fn put_char(&mut self, c: char) {
-        let width = UnicodeWidthChar::width(c).unwrap_or(0);
+        let mut width = UnicodeWidthChar::width(c).unwrap_or(0);
         if width == 0 {
-            // Combining character: append to the previous cell if possible.
-            if self.cursor.col == 0 {
+            // Combining character / variation selector / ZWJ: attach to
+            // the previous glyph's cell.
+            let Some(prev_col) = self.prev_glyph_col() else {
                 return;
-            }
-            if let Some(prev) = self.grid.cell_mut(self.cursor.row, self.cursor.col - 1) {
+            };
+            let row = self.cursor.row;
+            let cols = self.cols;
+            // U+FE0F asks for the emoji presentation, which is two cells
+            // wide even when the base char (❤, ☂, ⚠) is narrow. Promote
+            // the cell in place, claiming the next column as continuation.
+            let promote = c == '\u{FE0F}'
+                && self.cursor.col < cols
+                && self
+                    .grid
+                    .cell(row, prev_col)
+                    .map(|p| !p.is_wide() && !p.ch.is_empty())
+                    .unwrap_or(false);
+            if let Some(prev) = self.grid.cell_mut(row, prev_col) {
                 prev.ch.push(c);
+                if promote {
+                    prev.flags.insert(Flags::WIDE);
+                }
             }
+            if promote {
+                let (fg, bg) = (self.cursor.fg, self.cursor.bg);
+                let cont_col = prev_col + 1;
+                if let Some(next) = self.grid.cell_mut(row, cont_col) {
+                    next.ch.clear();
+                    next.fg = fg;
+                    next.bg = bg;
+                    next.flags = Flags::WIDE_CONTINUATION;
+                }
+                self.cursor.col = self.cursor.col.max(cont_col + 1);
+            }
+            return;
+        }
+
+        // A wide char following a ZWJ joins the previous cell's cluster
+        // (👨‍👩‍👧 is one glyph, not three), so no new cell is opened.
+        if width == 2
+            && let Some(prev_col) = self.prev_glyph_col()
+            && let Some(prev) = self.grid.cell_mut(self.cursor.row, prev_col)
+            && prev.ch.ends_with('\u{200D}')
+        {
+            prev.ch.push(c);
             return;
         }
 
@@ -985,10 +1045,23 @@ impl State {
                 self.cursor.col = self.cols.saturating_sub(1);
             }
         }
+        // A wide char doesn't fit in the last column: wrap first (or, with
+        // autowrap off, draw it one column early rather than half of it).
+        if width == 2 && self.cursor.col + 1 >= self.cols {
+            if self.cols < 2 {
+                width = 1;
+            } else if self.mode.contains(TermMode::AUTOWRAP) {
+                self.cursor.col = 0;
+                self.newline();
+            } else {
+                self.cursor.col = self.cols - 2;
+            }
+        }
 
         let (row, col) = (self.cursor.row, self.cursor.col);
         let fg = self.cursor.fg;
         let bg = self.cursor.bg;
+        let ul = self.cursor.ul;
         let mut flags = self.cursor.flags;
         if width == 2 {
             flags.insert(Flags::WIDE);
@@ -998,6 +1071,7 @@ impl State {
             cell.ch.push(c);
             cell.fg = fg;
             cell.bg = bg;
+            cell.ul = ul;
             cell.flags = flags;
         }
         if width == 2 {
@@ -1005,6 +1079,7 @@ impl State {
                 next.ch.clear();
                 next.fg = fg;
                 next.bg = bg;
+                next.ul = ul;
                 next.flags = Flags::WIDE_CONTINUATION;
             }
             self.cursor.col = col.saturating_add(2);
@@ -1044,14 +1119,15 @@ impl State {
                         continue;
                     }
                     4 => {
-                        // `4:0` = no underline, anything else = some style of
-                        // underline. We don't distinguish styles yet, so any
-                        // non-zero subparam just enables a flat underline.
-                        let sub = group.get(1).copied().unwrap_or(1);
-                        if sub == 0 {
-                            self.cursor.flags.remove(Flags::UNDERLINE);
-                        } else {
-                            self.cursor.flags.insert(Flags::UNDERLINE);
+                        // `4:0` off, `4:1` single, `4:2` double, `4:3`
+                        // curly, `4:4` dotted, `4:5` dashed. nvim uses
+                        // curly for LSP diagnostics.
+                        self.set_underline(group.get(1).copied().unwrap_or(1));
+                        continue;
+                    }
+                    58 => {
+                        if let Some(c) = parse_extended_color_subparams(group) {
+                            self.cursor.ul = c;
                         }
                         continue;
                     }
@@ -1062,19 +1138,22 @@ impl State {
                 0 => {
                     self.cursor.fg = Color::Default;
                     self.cursor.bg = Color::Default;
+                    self.cursor.ul = Color::Default;
                     self.cursor.flags = Flags::empty();
                 }
                 1 => self.cursor.flags.insert(Flags::BOLD),
                 2 => self.cursor.flags.insert(Flags::FAINT),
                 3 => self.cursor.flags.insert(Flags::ITALIC),
-                4 => self.cursor.flags.insert(Flags::UNDERLINE),
+                4 => self.set_underline(1),
                 5 | 6 => self.cursor.flags.insert(Flags::BLINK),
                 7 => self.cursor.flags.insert(Flags::INVERSE),
                 8 => self.cursor.flags.insert(Flags::HIDDEN),
                 9 => self.cursor.flags.insert(Flags::STRIKETHROUGH),
+                // ECMA-48: doubly underlined.
+                21 => self.set_underline(2),
                 22 => self.cursor.flags.remove(Flags::BOLD | Flags::FAINT),
                 23 => self.cursor.flags.remove(Flags::ITALIC),
-                24 => self.cursor.flags.remove(Flags::UNDERLINE),
+                24 => self.set_underline(0),
                 25 => self.cursor.flags.remove(Flags::BLINK),
                 27 => self.cursor.flags.remove(Flags::INVERSE),
                 28 => self.cursor.flags.remove(Flags::HIDDEN),
@@ -1093,11 +1172,32 @@ impl State {
                     }
                 }
                 49 => self.cursor.bg = Color::Default,
+                58 => {
+                    if let Some(c) = take_extended_color(&mut iter) {
+                        self.cursor.ul = c;
+                    }
+                }
+                59 => self.cursor.ul = Color::Default,
                 90..=97 => self.cursor.fg = Color::Named(named_from_offset(n - 90 + 8)),
                 100..=107 => self.cursor.bg = Color::Named(named_from_offset(n - 100 + 8)),
                 _ => {}
             }
         }
+    }
+
+    /// SGR 4:n — set the underline style (0 = off).
+    fn set_underline(&mut self, style: u16) {
+        let f = &mut self.cursor.flags;
+        f.remove(Flags::UNDERLINE | Flags::UNDERLINE_STYLES);
+        let bit = match style {
+            0 => return,
+            2 => Flags::UNDERLINE_DOUBLE,
+            3 => Flags::UNDERLINE_CURLY,
+            4 => Flags::UNDERLINE_DOTTED,
+            5 => Flags::UNDERLINE_DASHED,
+            _ => Flags::empty(),
+        };
+        f.insert(Flags::UNDERLINE | bit);
     }
 
     fn set_mode(&mut self, params: &Params, intermediate_q: bool, enable: bool) {
@@ -1841,6 +1941,75 @@ impl Perform for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cell::UnderlineStyle;
+
+    #[test]
+    fn underline_styles_and_color() {
+        let mut t = Term::new(1, 8);
+        t.feed(b"\x1b[4:3m\x1b[58:2:255:0:0mA\x1b[4:2mB\x1b[21mC\x1b[24mD\x1b[4mE\x1b[59mF");
+        let a = t.cell(0, 0).unwrap();
+        assert_eq!(a.underline_style(), UnderlineStyle::Curly);
+        assert_eq!(a.underline_color(), Color::Rgb(255, 0, 0));
+        assert_eq!(
+            t.cell(0, 1).unwrap().underline_style(),
+            UnderlineStyle::Double
+        );
+        assert_eq!(
+            t.cell(0, 2).unwrap().underline_style(),
+            UnderlineStyle::Double
+        );
+        assert_eq!(
+            t.cell(0, 3).unwrap().underline_style(),
+            UnderlineStyle::None
+        );
+        assert_eq!(
+            t.cell(0, 4).unwrap().underline_style(),
+            UnderlineStyle::Single
+        );
+        assert_eq!(t.cell(0, 5).unwrap().underline_color(), Color::Default);
+    }
+
+    #[test]
+    fn strikethrough_and_hidden_flags() {
+        let mut t = Term::new(1, 4);
+        t.feed(b"\x1b[9mS\x1b[29m\x1b[8mH\x1b[0mN");
+        assert!(t.cell(0, 0).unwrap().strikethrough());
+        assert!(!t.cell(0, 1).unwrap().strikethrough());
+        assert!(t.cell(0, 1).unwrap().hidden());
+        assert!(!t.cell(0, 2).unwrap().hidden());
+    }
+
+    #[test]
+    fn wide_char_in_last_column_wraps() {
+        let mut t = Term::new(2, 4);
+        t.feed("abc漢".as_bytes());
+        assert_eq!(t.cell(0, 3).unwrap().contents(), "", "last col left blank");
+        assert_eq!(t.cell(1, 0).unwrap().contents(), "漢");
+        assert!(t.cell(1, 0).unwrap().is_wide());
+        assert!(t.cell(1, 1).unwrap().is_wide_continuation());
+        assert_eq!(t.cursor(), (1, 2));
+    }
+
+    #[test]
+    fn vs16_promotes_to_wide() {
+        let mut t = Term::new(1, 6);
+        t.feed("❤\u{FE0F}x".as_bytes());
+        let c = t.cell(0, 0).unwrap();
+        assert!(c.is_wide());
+        assert_eq!(c.contents(), "❤\u{FE0F}");
+        assert!(t.cell(0, 1).unwrap().is_wide_continuation());
+        assert_eq!(t.cell(0, 2).unwrap().contents(), "x");
+    }
+
+    #[test]
+    fn zwj_emoji_stays_in_one_cell() {
+        let mut t = Term::new(1, 8);
+        t.feed("👨\u{200D}👩\u{200D}👧x".as_bytes());
+        let c = t.cell(0, 0).unwrap();
+        assert_eq!(c.contents(), "👨\u{200D}👩\u{200D}👧");
+        assert!(c.is_wide());
+        assert_eq!(t.cell(0, 2).unwrap().contents(), "x");
+    }
 
     #[test]
     fn synchronized_output_holds_until_esu() {

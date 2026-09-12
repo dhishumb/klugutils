@@ -57,7 +57,7 @@ async fn shell_exit_emits_pane_exit() {
         write_frame(
             &mut w,
             &ClientMsg::Hello(Hello {
-                version: "test".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
                 protocol_version: PROTOCOL_VERSION,
             }),
         )

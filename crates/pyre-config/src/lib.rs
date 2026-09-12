@@ -15,6 +15,25 @@ pub struct Config {
     pub cursor: Cursor,
     pub window: Window,
     pub mouse: Mouse,
+    pub shell: Shell,
+}
+
+#[derive(Debug, Clone)]
+pub struct Shell {
+    /// Program to run in new panes. `None` = `$SHELL`, then `/bin/sh`.
+    pub program: Option<String>,
+    /// Start it as a login shell (`-l`). Defaults on for macOS, where
+    /// `/etc/zprofile` is what puts Homebrew and friends on PATH.
+    pub login: bool,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Self {
+            program: None,
+            login: cfg!(target_os = "macos"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +112,7 @@ impl Default for Config {
                 maximized: false,
             },
             mouse: Mouse::default(),
+            shell: Shell::default(),
         }
     }
 }
@@ -109,6 +129,14 @@ struct RawConfig {
     window: RawWindow,
     #[serde(default)]
     mouse: RawMouse,
+    #[serde(default)]
+    shell: RawShell,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawShell {
+    program: Option<String>,
+    login: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -216,6 +244,12 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(s) = raw.font.line_height {
         cfg.font.line_height = s;
+    }
+    if let Some(p) = raw.shell.program.filter(|p| !p.trim().is_empty()) {
+        cfg.shell.program = Some(p);
+    }
+    if let Some(l) = raw.shell.login {
+        cfg.shell.login = l;
     }
     // Preset first: it's the starting point. Apply BEFORE per-color overrides
     // so explicit `bg = "..."` in user config still wins. A preset swaps the

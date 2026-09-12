@@ -59,6 +59,7 @@ toml = "0.8"
 bitflags = "2"
 unicode-width = "0.2"
 rayon = "1"
+libc = "0.2"
 # `default-features = false` strips the heavy AVIF / WebP / TIFF codecs we
 # don't need; PNG + JPEG cover everything Kitty graphics protocol clients
 # in the wild emit.

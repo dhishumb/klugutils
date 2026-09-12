@@ -70,7 +70,7 @@ async fn hello_and_attach(
     write_frame(
         &mut w,
         &ClientMsg::Hello(Hello {
-            version: "test".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             protocol_version: PROTOCOL_VERSION,
         }),
     )

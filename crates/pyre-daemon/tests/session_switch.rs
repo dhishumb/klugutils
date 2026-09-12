@@ -53,7 +53,7 @@ async fn attach_switches_session_on_existing_connection() {
         write_frame(
             &mut w,
             &ClientMsg::Hello(Hello {
-                version: "test".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
                 protocol_version: PROTOCOL_VERSION,
             }),
         )

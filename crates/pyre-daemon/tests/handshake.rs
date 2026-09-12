@@ -52,7 +52,7 @@ async fn daemon_handshake_attach_and_echo() {
         write_frame(
             &mut w,
             &ClientMsg::Hello(Hello {
-                version: "test".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
                 protocol_version: PROTOCOL_VERSION,
             }),
         )

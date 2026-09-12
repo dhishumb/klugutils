@@ -12,7 +12,7 @@ mod grid;
 mod mode;
 mod term;
 
-pub use cell::{Cell, Flags};
+pub use cell::{Cell, Flags, UnderlineStyle};
 pub use color::{Color, NamedColor};
 pub use cursor::{CursorShape, CursorStyle};
 pub use grid::Grid;

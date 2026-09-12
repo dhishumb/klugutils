@@ -37,7 +37,19 @@ impl Pane {
         cols: u16,
         events_tx: broadcast::Sender<SessionEvent>,
     ) -> Result<Self> {
-        Self::spawn_with(id, rows, cols, events_tx, None, &[])
+        Self::spawn_with(id, rows, cols, events_tx, None, &[], None)
+    }
+
+    /// `Pane::spawn` in a specific directory (falls back to `$HOME` if
+    /// the path no longer exists).
+    pub fn spawn_in(
+        id: PaneId,
+        rows: u16,
+        cols: u16,
+        events_tx: broadcast::Sender<SessionEvent>,
+        cwd: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        Self::spawn_with(id, rows, cols, events_tx, None, &[], cwd)
     }
 
     /// `Pane::spawn` variant that takes an optional `argv` override and
@@ -51,7 +63,11 @@ impl Pane {
         events_tx: broadcast::Sender<SessionEvent>,
         argv_override: Option<Vec<String>>,
         extra_env: &[(String, String)],
+        cwd: Option<std::path::PathBuf>,
     ) -> Result<Self> {
+        // `[shell]` from ~/.pyre/config.toml. Re-read per spawn so a config
+        // edit applies to the next pane without bouncing the daemon.
+        let cfg = pyre_config::load(&pyre_config::default_path());
         let pty = native_pty_system();
         let pair = pty
             .openpty(PtySize {
@@ -62,7 +78,12 @@ impl Pane {
             })
             .context("openpty failed")?;
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        let shell = cfg
+            .shell
+            .program
+            .clone()
+            .or_else(|| std::env::var("SHELL").ok())
+            .unwrap_or_else(|| "/bin/sh".into());
         let shell_name = std::path::Path::new(&shell)
             .file_name()
             .and_then(|n| n.to_str())
@@ -102,9 +123,10 @@ impl Pane {
             }
             _ => CommandBuilder::new(&shell),
         };
-        // Don't force login mode — zsh/bash on a real PTY already source rc
-        // files in interactive mode. Opt-in via PYRE_LOGIN_SHELL=1 when needed.
-        if !use_override && std::env::var("PYRE_LOGIN_SHELL").is_ok() {
+        // Login shell: on by default on macOS so `/etc/zprofile` runs
+        // `path_helper` and PATH matches Terminal.app / Ghostty. `[shell]
+        // login = false` opts out; `PYRE_LOGIN_SHELL=1` forces it on.
+        if !use_override && (cfg.shell.login || std::env::var("PYRE_LOGIN_SHELL").is_ok()) {
             cmd.arg("-l");
         }
         // Diagnostic escape hatch: skip every rc file. Useful for isolating
@@ -126,9 +148,14 @@ impl Pane {
                 _ => {}
             }
         }
-        if let Ok(cwd) = std::env::current_dir() {
-            cmd.cwd(cwd);
-        }
+        // Start where the user expects: the directory the split came from
+        // or the saved one on restore, never wherever pyred was launched.
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let start_dir = cwd
+            .filter(|p| p.is_dir())
+            .or(home)
+            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+        cmd.cwd(start_dir);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         // Let user shells / prompt frameworks detect that they're running
@@ -248,6 +275,24 @@ impl Pane {
         })
     }
 
+    /// Working directory of the pane's foreground process (the shell, or
+    /// whatever it is running). Best-effort: `None` if the PTY is gone
+    /// or the OS won't tell us.
+    pub fn cwd(&self) -> Option<std::path::PathBuf> {
+        let master = self.master.try_lock().ok()?;
+        let fd = master.as_raw_fd()?;
+        // Foreground process group of the terminal, falling back to the
+        // child we spawned. The group leader's pid is the group id.
+        let fg = unsafe { libc::tcgetpgrp(fd) };
+        let pid = if fg > 0 {
+            fg
+        } else {
+            master.process_group_leader()?
+        };
+        drop(master);
+        proc_cwd(pid)
+    }
+
     pub async fn write_input(&self, bytes: &[u8]) -> std::io::Result<()> {
         let mut w = self.writer.lock().await;
         w.write_all(bytes)?;
@@ -299,12 +344,18 @@ impl Session {
             .filter(|(_, v)| !v.is_empty())
             .map(|(k, v)| (*k, v.clone()))
             .collect();
+        let cwds = self
+            .panes
+            .iter()
+            .filter_map(|(id, p)| p.cwd().map(|c| (*id, c.to_string_lossy().into_owned())))
+            .collect();
         LayoutSnapshot {
             tree: to_wire(&self.tree),
             focused: self.focused,
             cols: self.cols,
             rows: self.rows,
             pane_names,
+            cwds,
         }
     }
 
@@ -436,7 +487,8 @@ impl Mux {
         for old_id in &saved_leaves {
             let new_id = self.alloc_pane_id();
             mapping.insert(*old_id, new_id);
-            let pane = Pane::spawn(new_id, rows, cols, events_tx.clone())?;
+            let cwd = saved.cwds.get(old_id).map(std::path::PathBuf::from);
+            let pane = Pane::spawn_in(new_id, rows, cols, events_tx.clone(), cwd)?;
             // Seed `pane.replay` from the saved bytes (if any) so the
             // GUI's first PaneReplay on attach reconstructs the
             // previous screen state. We deliberately suffix:
@@ -493,6 +545,16 @@ impl Mux {
     /// Snapshot of `(name, Arc<Mutex<Session>>)` for every in-memory session.
     /// Each handle is independently lockable, so the caller can drop the mux
     /// lock and then walk each session in turn.
+    /// Write every session's layout + replay to disk. Used right before
+    /// the daemon exits on purpose (version mismatch) so the client that
+    /// spawns the replacement finds everything where it was.
+    pub async fn persist_all(&self) {
+        for (_, s) in self.snapshot_handles() {
+            let s = s.lock().await;
+            persist(&self.storage, &s);
+        }
+    }
+
     pub fn snapshot_handles(&self) -> Vec<(String, Arc<Mutex<Session>>)> {
         self.sessions
             .iter()
@@ -596,6 +658,51 @@ fn remap_tree(tree: &PaneTree, mapping: &HashMap<PaneId, PaneId>) -> PaneTree {
 
 /// Save the current snapshot + replay buffers to storage. Logs (doesn't fail)
 /// on errors so the daemon stays up if disk is misbehaving.
+/// Current working directory of `pid`.
+#[cfg(target_os = "macos")]
+fn proc_cwd(pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    // `vip_path` is `[[c_char; 32]; 32]` = one MAXPATHLEN NUL-terminated
+    // buffer split for libc's MSRV; treat it as flat bytes.
+    let raw: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            info.pvi_cdir.vip_path.as_ptr() as *const u8,
+            std::mem::size_of_val(&info.pvi_cdir.vip_path),
+        )
+    };
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    if end == 0 {
+        return None;
+    }
+    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+        &raw[..end],
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_cwd(pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn proc_cwd(_pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    None
+}
+
 fn persist(storage: &Storage, session: &Session) {
     if let Err(e) = storage.save_layout(&session.name, &session.snapshot()) {
         tracing::warn!(error = ?e, name = %session.name, "save layout failed");
@@ -667,11 +774,12 @@ pub async fn split_pane(
         let s = session.lock().await;
         s.events_tx.clone()
     };
-    let (rows, cols) = {
+    let (rows, cols, cwd) = {
         let s = session.lock().await;
-        (s.rows, s.cols)
+        let cwd = s.panes.get(&from).and_then(|p| p.cwd());
+        (s.rows, s.cols, cwd)
     };
-    let pane = Pane::spawn_with(new_id, rows, cols, events_tx, cmd, &env)?;
+    let pane = Pane::spawn_with(new_id, rows, cols, events_tx, cmd, &env, cwd)?;
     let mut s = session.lock().await;
     if !s.tree.split(from, new_id, dir) {
         anyhow::bail!("split: pane {from} not found");

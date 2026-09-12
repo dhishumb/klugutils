@@ -28,6 +28,74 @@ pub fn daemon_socket_path() -> PathBuf {
     }
 }
 
+/// Connect and complete the `Hello` exchange. A daemon from a different
+/// release replies `VersionMismatch` and exits; a daemon too old to know
+/// that variant refuses with `Error`. Either way we replace it with the
+/// `pyred` that ships next to this binary and try once more.
+async fn connect_and_handshake() -> Result<UnixStream> {
+    for attempt in 0..2 {
+        let stream = ensure_connection().await?;
+        let (mut reader, mut writer) = stream.into_split();
+        write_frame(
+            &mut writer,
+            &ClientMsg::Hello(Hello {
+                version: env!("CARGO_PKG_VERSION").into(),
+                protocol_version: PROTOCOL_VERSION,
+            }),
+        )
+        .await?;
+        let server_hello: ServerMsg = read_frame(&mut reader).await?;
+        match server_hello {
+            ServerMsg::Hello(_) => return Ok(reader.reunite(writer)?),
+            ServerMsg::VersionMismatch { daemon, client } if attempt == 0 => {
+                tracing::info!(%daemon, %client, "restarting pyred to match this build");
+                drop(writer);
+                drop(reader);
+                wait_for_daemon_exit().await;
+            }
+            ServerMsg::Error(e) if attempt == 0 => {
+                // Pre-1.1 daemons can't say VersionMismatch; they refuse
+                // the newer protocol number instead. They also don't exit
+                // on their own, so ask the OS to stop them.
+                tracing::warn!(%e, "stale pyred refused handshake; replacing it");
+                drop(writer);
+                drop(reader);
+                stop_stale_daemon();
+                wait_for_daemon_exit().await;
+            }
+            ServerMsg::VersionMismatch { daemon, client } => {
+                anyhow::bail!("pyred {daemon} keeps refusing pyre {client}")
+            }
+            ServerMsg::Error(e) => anyhow::bail!("daemon refused handshake: {e}"),
+            _ => anyhow::bail!("unexpected first frame from daemon"),
+        }
+    }
+    anyhow::bail!("could not complete handshake with pyred")
+}
+
+/// Wait (bounded) for the old daemon's socket to stop accepting, so the
+/// next `ensure_connection` spawns a fresh one instead of reconnecting.
+async fn wait_for_daemon_exit() {
+    let path = daemon_socket_path();
+    for _ in 0..50 {
+        if UnixStream::connect(&path).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    tracing::warn!("old pyred still listening after 2s; spawning anyway");
+}
+
+/// Last resort for daemons older than the version handshake: terminate
+/// any `pyred` owned by this user.
+fn stop_stale_daemon() {
+    let _ = std::process::Command::new("pkill")
+        .args(["-x", "pyred"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// Try to connect; on first failure, spawn pyred next to current_exe and retry.
 pub async fn ensure_connection() -> Result<UnixStream> {
     let path = daemon_socket_path();
@@ -72,24 +140,8 @@ pub async fn run(
     session: String,
     auto_attach: bool,
 ) -> Result<()> {
-    let stream = ensure_connection().await?;
+    let stream = connect_and_handshake().await?;
     let (mut reader, mut writer) = stream.into_split();
-
-    // Handshake.
-    write_frame(
-        &mut writer,
-        &ClientMsg::Hello(Hello {
-            version: env!("CARGO_PKG_VERSION").into(),
-            protocol_version: PROTOCOL_VERSION,
-        }),
-    )
-    .await?;
-    let server_hello: ServerMsg = read_frame(&mut reader).await?;
-    match server_hello {
-        ServerMsg::Hello(_) => {}
-        ServerMsg::Error(e) => anyhow::bail!("daemon refused handshake: {e}"),
-        _ => anyhow::bail!("unexpected first frame from daemon"),
-    }
 
     if auto_attach {
         // Attach (or create) the named session immediately.
