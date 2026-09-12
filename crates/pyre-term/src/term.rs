@@ -1241,10 +1241,12 @@ impl Term {
             return false;
         };
         let offset = st.abs_base.saturating_sub(t).min(st.history.len() as u64) as u16;
-        if offset != self.state.scrollback_offset {
-            self.state.scrollback_offset = offset;
-            self.state.revision = self.state.revision.wrapping_add(1);
+        if offset == self.state.scrollback_offset {
+            // The target is already where the viewport is (or on screen).
+            return false;
         }
+        self.state.scrollback_offset = offset;
+        self.state.revision = self.state.revision.wrapping_add(1);
         true
     }
 
