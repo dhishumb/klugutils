@@ -139,6 +139,7 @@ pub enum UserEvent {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Mode {
     Terminal,
     /// Full-screen help overlay listing every multiplexer chord. `query`
@@ -425,7 +426,7 @@ impl FinderState {
                             .get(&p.id)
                             .map(|n| n.as_str())
                             .filter(|n| !n.is_empty())
-                            .or_else(|| {
+                            .or({
                                 if p.title.is_empty() {
                                     None
                                 } else {
@@ -546,10 +547,10 @@ struct State {
     sessions: Vec<pyre_protocol::SessionInfo>,
     /// User-set pane labels (from `ClientMsg::RenamePane` round-trips).
     pane_names: HashMap<PaneId, String>,
-    /// Vim-mode sdiff staging. Press `d` in copy mode with a selection to
+    /// Vim-mode diff staging. Press `d` in copy mode with a selection to
     /// stage the selection text as a file path. After two are staged,
-    /// pyre injects `sdiff $f1 $f2` into the focused pane and clears the
-    /// stage. Holds at most 2 entries.
+    /// pyre injects `delta --side-by-side $f1 $f2` into the focused pane
+    /// and clears the stage. Holds at most 2 entries.
     pending_diff_files: Vec<String>,
     /// Decoded Kitty graphics protocol images, keyed by `(pane, id)`.
     /// Populated when a rayon worker finishes base64 + PNG decode and
@@ -613,7 +614,7 @@ impl App {
 }
 
 fn blink_state(anchor: Instant, half_period_ms: u128) -> bool {
-    (anchor.elapsed().as_millis() / half_period_ms) % 2 == 0
+    (anchor.elapsed().as_millis() / half_period_ms).is_multiple_of(2)
 }
 
 fn bytes_to_hex(b: &[u8]) -> String {
@@ -629,7 +630,7 @@ fn bytes_printable(b: &[u8]) -> String {
     let mut out = String::with_capacity(b.len() * 2);
     for &byte in b {
         match byte {
-            0x1b => out.push_str("⎋"),
+            0x1b => out.push('⎋'),
             0x0a => out.push_str("\\n"),
             0x0d => out.push_str("\\r"),
             0x07 => out.push_str("\\a"),
@@ -719,11 +720,10 @@ impl ApplicationHandler<UserEvent> for App {
             let res = new_debouncer(
                 Duration::from_millis(300),
                 move |res: DebounceEventResult| {
-                    if let Ok(events) = res {
-                        if events.iter().any(|e| e.path == target) {
+                    if let Ok(events) = res
+                        && events.iter().any(|e| e.path == target) {
                             let _ = proxy.send_event(UserEvent::ConfigReload);
                         }
-                    }
                 },
             );
             match res {
@@ -858,15 +858,14 @@ impl ApplicationHandler<UserEvent> for App {
                 // immediately. Without this, the daemon's `Sessions` reply
                 // can land BEFORE the `Layout` event in flight, and the
                 // picker rebuilds with stale `pane_names`.
-                if let Mode::Finder(fs) = &mut state.mode {
-                    if fs.kind == FinderKind::Sessions {
+                if let Mode::Finder(fs) = &mut state.mode
+                    && fs.kind == FinderKind::Sessions {
                         fs.rebuild_session_rows(
                             &state.pane_names,
                             state.current_session.as_deref(),
                         );
                         fs.rerank(&mut state.finder_matcher);
                     }
-                }
                 state.window.request_redraw();
             }
             UserEvent::Server(ServerMsg::PaneReplay { pane, bytes }) => {
@@ -900,12 +899,11 @@ impl ApplicationHandler<UserEvent> for App {
                         "pty bytes"
                     );
                 }
-                if std::env::var_os("PYRE_LATENCY").is_some() {
-                    if let Some(t) = state.last_input_at.take() {
+                if std::env::var_os("PYRE_LATENCY").is_some()
+                    && let Some(t) = state.last_input_at.take() {
                         let rt_us = t.elapsed().as_micros();
                         tracing::info!(rt_us = rt_us as u64, "rx output (round-trip)");
                     }
-                }
                 parser.feed(&bytes);
                 // Drain any Kitty graphics protocol images this batch just
                 // finalised, and dispatch base64+PNG decode to a rayon
@@ -1028,11 +1026,10 @@ impl ApplicationHandler<UserEvent> for App {
                 // "pyre". Hiding the shell-emitted PWD path was an explicit
                 // preference.
                 for text in state.osc_sniffer.feed(&bytes) {
-                    if let Some(cb) = state.clipboard.as_mut() {
-                        if let Err(e) = cb.set_text(text) {
+                    if let Some(cb) = state.clipboard.as_mut()
+                        && let Err(e) = cb.set_text(text) {
                             tracing::warn!(error = %e, "OSC 52 clipboard set failed");
                         }
-                    }
                 }
                 state.window.request_redraw();
             }
@@ -1059,8 +1056,8 @@ impl ApplicationHandler<UserEvent> for App {
                 // finder branch below still re-uses it for the picker.
                 state.sessions = list.clone();
                 state.window.request_redraw();
-                if let Mode::Finder(fs) = &mut state.mode {
-                    if fs.kind == FinderKind::Sessions {
+                if let Mode::Finder(fs) = &mut state.mode
+                    && fs.kind == FinderKind::Sessions {
                         fs.sessions = list;
                         fs.hits.clear();
                         fs.pending = false;
@@ -1077,7 +1074,6 @@ impl ApplicationHandler<UserEvent> for App {
                         fs.selected = 0;
                         state.window.request_redraw();
                     }
-                }
             }
             UserEvent::Server(ServerMsg::SessionsCleared { kept }) => {
                 // Daemon wiped every session and made a fresh one for
@@ -1150,8 +1146,7 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                     let current_pattern = fs
-                        .input
-                        .splitn(2, ' ')
+                        .input.split(' ')
                         .next()
                         .unwrap_or("")
                         .trim();
@@ -1279,16 +1274,13 @@ impl ApplicationHandler<UserEvent> for App {
                     state.handle_divider_drag(position.x as f32, position.y as f32);
                     return;
                 }
-                if state.left_pressed {
-                    if let Some(rel) = state.pane_relative_cell(position.x as f32, position.y as f32) {
-                        if Some(rel.0) == state.focused_pane {
-                            if let Some(sel) = state.selection.as_mut() {
+                if state.left_pressed
+                    && let Some(rel) = state.pane_relative_cell(position.x as f32, position.y as f32)
+                        && Some(rel.0) == state.focused_pane
+                            && let Some(sel) = state.selection.as_mut() {
                                 sel.extend(CellPos::new(rel.1, rel.2));
                                 state.window.request_redraw();
                             }
-                        }
-                    }
-                }
             }
 
             WindowEvent::MouseInput {
@@ -1489,7 +1481,7 @@ impl State {
 
         let mut remaining = self.image_bytes_total;
         let mut victims: Vec<(PaneId, u32)> = Vec::new();
-        for (k, _, bytes) in hidden.into_iter().chain(visible.into_iter()) {
+        for (k, _, bytes) in hidden.into_iter().chain(visible) {
             if remaining <= IMAGE_BYTE_BUDGET {
                 break;
             }
@@ -1923,9 +1915,9 @@ impl State {
         // Easy to get reversed; mismatched dir is also why earlier
         // builds appeared to "do nothing" when resizing side-by-side
         // splits with ⌘⇧← / →.
-        if shift {
-            if let WKey::Named(named) = &event.logical_key {
-                if let Some(p) = pane {
+        if shift
+            && let WKey::Named(named) = &event.logical_key
+                && let Some(p) = pane {
                     let (dir, delta) = match named {
                         NamedKey::ArrowLeft => (SplitDir::Vertical, -RESIZE_STEP),
                         NamedKey::ArrowRight => (SplitDir::Vertical, RESIZE_STEP),
@@ -1940,8 +1932,6 @@ impl State {
                     });
                     return true;
                 }
-            }
-        }
         let ch = match &event.logical_key {
             WKey::Character(s) => s.chars().next().map(|c| c.to_ascii_lowercase()),
             _ => None,
@@ -2275,7 +2265,7 @@ impl State {
                         Some('y') if cs.anchor.is_some() => {
                             yank = true;
                         }
-                        // Stage a file path for `sdiff`. Uses the visual
+                        // Stage a file path for `delta`. Uses the visual
                         // selection if there is one, otherwise grabs the
                         // whitespace-delimited word under the cursor (so
                         // you can just point and press, no `v…motion` dance
@@ -2305,14 +2295,13 @@ impl State {
                     sel.extend(CellPos::new(cs.cur_col, cs.cur_row));
                     Some(sel)
                 };
-                if yank {
-                    if let Some(sel) = mirror_selection(&cs) {
+                if yank
+                    && let Some(sel) = mirror_selection(&cs) {
                         self.selection = Some(sel);
                         self.copy_selection_to_clipboard();
                         self.selection = None;
                         exit = true;
                     }
-                }
                 // Shell-quote a path for safe injection — wraps in single
                 // quotes and escapes embedded single quotes as `'\''`.
                 let shell_quote = |p: &str| format!("'{}'", p.replace('\'', r"'\''"));
@@ -2329,11 +2318,10 @@ impl State {
                     word_at_cursor(parser, cs.cur_row, cs.cur_col)
                 };
                 if stage_diff {
-                    if let Some(parser) = self.panes.get(&pane_id) {
-                        if let Some(text) = staged_text(&cs, parser) {
+                    if let Some(parser) = self.panes.get(&pane_id)
+                        && let Some(text) = staged_text(&cs, parser) {
                             self.pending_diff_files.push(text);
                         }
-                    }
                     if self.pending_diff_files.len() >= 2 {
                         let f1 = self.pending_diff_files.remove(0);
                         let f2 = self.pending_diff_files.remove(0);
@@ -2363,9 +2351,9 @@ impl State {
                         cs.anchor = None;
                     }
                 }
-                if stage_trash {
-                    if let Some(parser) = self.panes.get(&pane_id) {
-                        if let Some(text) = staged_text(&cs, parser) {
+                if stage_trash
+                    && let Some(parser) = self.panes.get(&pane_id)
+                        && let Some(text) = staged_text(&cs, parser) {
                             let cmd = format!("gtrash put {}\r", shell_quote(&text));
                             let _ = self.commands.send(ClientMsg::SendInput {
                                 pane: pane_id,
@@ -2374,8 +2362,6 @@ impl State {
                             self.selection = None;
                             exit = true;
                         }
-                    }
-                }
                 if exit {
                     self.mode = Mode::Terminal;
                 } else {
@@ -2531,8 +2517,8 @@ impl State {
                             logical = ?event.logical_key,
                             "session-picker delete chord fired"
                         );
-                        if let Some(SessionRowKind::Session(_)) = fs.selected_row() {
-                            if let Some(info) = fs.selected_session() {
+                        if let Some(SessionRowKind::Session(_)) = fs.selected_row()
+                            && let Some(info) = fs.selected_session() {
                                 let name = info.name.clone();
                                 let attached_to_self = self
                                     .current_session
@@ -2553,7 +2539,6 @@ impl State {
                                     fs.pending = true;
                                 }
                             }
-                        }
                         self.mode = Mode::Finder(fs);
                         self.window.request_redraw();
                         return;
@@ -2561,8 +2546,8 @@ impl State {
                     // Tab toggles inline pane drilldown on the highlighted
                     // session row. On a pane row, Tab does nothing.
                     if matches!(&event.logical_key, WKey::Named(NamedKey::Tab)) {
-                        if let Some(SessionRowKind::Session(_)) = fs.selected_row() {
-                            if let Some(info) = fs.selected_session() {
+                        if let Some(SessionRowKind::Session(_)) = fs.selected_row()
+                            && let Some(info) = fs.selected_session() {
                                 let name = info.name.clone();
                                 if !fs.expanded.remove(&name) {
                                     fs.expanded.insert(name);
@@ -2573,7 +2558,6 @@ impl State {
                                 );
                                 fs.rerank(&mut self.finder_matcher);
                             }
-                        }
                         self.mode = Mode::Finder(fs);
                         self.blink_anchor = Instant::now();
                         self.window.request_redraw();
@@ -2973,11 +2957,10 @@ impl State {
         if self.ai_panes.is_empty() {
             return None;
         }
-        if let Some(focus) = self.focused_pane {
-            if self.ai_panes.contains(&focus) {
+        if let Some(focus) = self.focused_pane
+            && self.ai_panes.contains(&focus) {
                 return Some(focus);
             }
-        }
         // Otherwise close the most-recently-spawned AI pane (highest
         // id under the daemon's monotonic id allocation).
         self.ai_panes.iter().copied().max()
@@ -3289,11 +3272,10 @@ impl State {
             return;
         };
         let text = sel.to_text(parser);
-        if let Some(cb) = self.clipboard.as_mut() {
-            if let Err(e) = cb.set_text(text) {
+        if let Some(cb) = self.clipboard.as_mut()
+            && let Err(e) = cb.set_text(text) {
                 tracing::warn!(error = %e, "clipboard set failed");
             }
-        }
     }
 
     /// Either scroll local history or forward to the PTY, depending on the
@@ -3433,25 +3415,23 @@ fn load_window_icon() -> Option<winit::window::Icon> {
 ///   3. The literal string `"pyre-ai"` — relies on `$PATH` lookup at
 ///      `spawn_command` time. Used for installed builds.
 fn ai_binary_path() -> String {
-    if let Ok(v) = std::env::var("PYRE_AI_BIN") {
-        if !v.is_empty() {
+    if let Ok(v) = std::env::var("PYRE_AI_BIN")
+        && !v.is_empty() {
             return v;
         }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
             let sibling = dir.join("pyre-ai");
             if sibling.exists() {
                 return sibling.to_string_lossy().into_owned();
             }
         }
-    }
     "pyre-ai".to_string()
 }
 
 /// Return the whitespace-delimited token at (row, col) in the focused
 /// pane's grid. Used as the implicit selection in copy-mode commands that
-/// take a path (`d` for sdiff, `t` for gtrash). Returns `None` if the
+/// take a path (`d` for delta, `t` for gtrash). Returns `None` if the
 /// cursor sits on whitespace or off-grid.
 fn word_at_cursor(parser: &pyre_term::Term, row: u16, col: u16) -> Option<String> {
     let (_rows, cols) = parser.size();
@@ -3688,7 +3668,7 @@ fn hint_chips_for_mode(mode: &Mode) -> Vec<HintChip<'static>> {
 fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     static SPLITS: &[HintChip] = &[
         HintChip { key: "Make a new split to the right", desc: "⌘d  (or Ctrl+Shift+D)" },
-        HintChip { key: "Make a new split below", desc: "⌘⇧d  (or Ctrl+Shift+Shift+D)" },
+        HintChip { key: "Make a new split below", desc: "⌘⇧d  (or Ctrl+Shift+D)" },
         HintChip { key: "Close the focused pane", desc: "⌘w  (or Ctrl+Shift+W)" },
         HintChip { key: "Move focus left / down / up / right", desc: "⌘h  ⌘j  ⌘k  ⌘l" },
         HintChip { key: "Resize the active split", desc: "⌘⇧↑ ⌘⇧↓ ⌘⇧← ⌘⇧→" },

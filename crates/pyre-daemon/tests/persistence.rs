@@ -49,12 +49,11 @@ async fn wait_for_socket(sock: &std::path::Path) {
     // Poll by actually connecting — the socket *file* may exist as a stale
     // entry from a previous daemon while the replacement is still binding.
     for _ in 0..100 {
-        if sock.exists() {
-            if let Ok(s) = UnixStream::connect(sock).await {
+        if sock.exists()
+            && let Ok(s) = UnixStream::connect(sock).await {
                 drop(s);
                 return;
             }
-        }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     panic!("socket never became reachable at {sock:?}");
@@ -127,12 +126,10 @@ async fn split_layout_survives_daemon_restart() {
         for _ in 0..50 {
             if let Ok(Ok(msg)) =
                 timeout(Duration::from_millis(250), read_frame::<_, ServerMsg>(&mut r)).await
-            {
-                if let ServerMsg::Layout(snap) = msg {
+                && let ServerMsg::Layout(snap) = msg {
                     assert_eq!(count_leaves(&snap.tree), 2);
                     return;
                 }
-            }
         }
         panic!("no Layout with 2 leaves seen");
     })

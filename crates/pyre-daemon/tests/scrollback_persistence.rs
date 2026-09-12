@@ -51,11 +51,10 @@ fn spawn_daemon(tmp: &std::path::Path) -> Child {
 
 async fn wait_for_socket(sock: &std::path::Path) {
     for _ in 0..100 {
-        if sock.exists() {
-            if UnixStream::connect(sock).await.is_ok() {
+        if sock.exists()
+            && UnixStream::connect(sock).await.is_ok() {
                 return;
             }
-        }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     panic!("socket never became reachable at {sock:?}");
@@ -165,15 +164,10 @@ async fn scrollback_restored_after_daemon_restart() {
         let (mut r, _w, _pane) = hello_and_attach(&sock, "sb").await;
         let mut accum: Vec<u8> = Vec::new();
         for _ in 0..20 {
-            if let Ok(Ok(msg)) =
+            if let Ok(Ok(ServerMsg::PaneReplay { bytes, .. } | ServerMsg::PaneOutput { bytes, .. })) =
                 timeout(Duration::from_millis(150), read_frame::<_, ServerMsg>(&mut r)).await
             {
-                match msg {
-                    ServerMsg::PaneReplay { bytes, .. } | ServerMsg::PaneOutput { bytes, .. } => {
-                        accum.extend_from_slice(&bytes);
-                    }
-                    _ => {}
-                }
+                accum.extend_from_slice(&bytes);
             }
         }
         accum

@@ -106,7 +106,7 @@ impl Selection {
 
     /// Extract selected text from the terminal, with trailing whitespace
     /// trimmed per line and newlines between rows.
-    pub fn to_text(&self, term: &pyre_term::Term) -> String {
+    pub fn to_text(self, term: &pyre_term::Term) -> String {
         let (_rows, cols) = term.size();
         let (start, end) = match self.mode {
             SelectionMode::Block => self.ordered_block(),
@@ -195,7 +195,7 @@ mod tests {
         assert_eq!(s.mode, SelectionMode::Block);
         for r in 0..6 {
             for c in 0..6 {
-                let in_rect = r >= 1 && r <= 3 && c >= 1 && c <= 4;
+                let in_rect = (1..=3).contains(&r) && (1..=4).contains(&c);
                 assert_eq!(s.contains(c, r), in_rect, "cell ({c},{r})");
             }
         }

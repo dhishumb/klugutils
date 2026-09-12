@@ -96,15 +96,13 @@ async fn attach_switches_session_on_existing_connection() {
         for _ in 0..40 {
             if let Ok(Ok(msg)) =
                 timeout(Duration::from_millis(250), read_frame::<_, ServerMsg>(&mut r)).await
-            {
-                if let ServerMsg::Attached { layout, .. } = msg {
+                && let ServerMsg::Attached { layout, .. } = msg {
                     assert_ne!(
                         layout.focused, alpha_pane,
                         "beta should have a different pane id from alpha"
                     );
                     return;
                 }
-            }
         }
         panic!("never saw Attached for beta");
     })

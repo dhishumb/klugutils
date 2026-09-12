@@ -40,7 +40,7 @@ questions:
 
 * Splits: ⌘d new split right, ⌘⇧d new split down, ⌘w close pane, \
   ⌘h/⌘j/⌘k/⌘l move focus, ⌘⇧← ⌘⇧→ ⌘⇧↑ ⌘⇧↓ resize.
-* Sessions: ⌘o session picker, ⌘r rename pane, ⌘⇧Q wipes ALL sessions \
+* Sessions: ⌘o session picker, ⌘r rename pane, ⌘⇧X wipes ALL sessions \
   on the daemon (confirmation required).
 * Finders: ⌘p file picker, ⌘f ripgrep, ⌘⇧p command palette.
 * Copy mode: ⌘⇧K enters; hjkl/arrows to move, v linear visual, \
@@ -314,11 +314,10 @@ async fn stream_ollama(
             if let Some(err) = parsed.error {
                 bail!("ollama error: {err}");
             }
-            if let Some(msg) = parsed.message {
-                if !msg.content.is_empty() {
+            if let Some(msg) = parsed.message
+                && !msg.content.is_empty() {
                     out.token(&msg.content)?;
                 }
-            }
             if parsed.done {
                 break;
             }
@@ -479,11 +478,10 @@ async fn fetch_copilot_token(
 ) -> Result<String> {
     use std::time::{Duration, SystemTime};
     let mut guard = cache.lock().await;
-    if let Some(c) = &*guard {
-        if c.expires_at > SystemTime::now() + Duration::from_secs(60) {
+    if let Some(c) = &*guard
+        && c.expires_at > SystemTime::now() + Duration::from_secs(60) {
             return Ok(c.token.clone());
         }
-    }
     // Step 1: grab the underlying GitHub token via `gh auth token`.
     // This is the user's PAT/OAuth token, *not* the Copilot session
     // token — we exchange it in step 2.
@@ -540,6 +538,7 @@ async fn fetch_copilot_token(
     Ok(body.token)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_copilot(
     client: &reqwest::Client,
     gh_bin: &str,
@@ -616,11 +615,10 @@ async fn drive_sse(
                     if data.is_empty() {
                         continue;
                     }
-                    if let Some(piece) = parse(data) {
-                        if !piece.is_empty() {
+                    if let Some(piece) = parse(data)
+                        && !piece.is_empty() {
                             out.token(&piece)?;
                         }
-                    }
                 }
                 // Other field types (`event:`, `id:`, comments starting
                 // with `:`) are intentionally ignored — none of the

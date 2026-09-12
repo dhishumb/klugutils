@@ -267,16 +267,14 @@ impl AiConfig {
     /// means "no profile in effect" — fall through to the legacy
     /// `[ai].default` resolution.
     pub fn active_profile(&self, override_profile: Option<&str>) -> Option<String> {
-        if let Some(p) = override_profile {
-            if !p.is_empty() {
+        if let Some(p) = override_profile
+            && !p.is_empty() {
                 return Some(p.to_string());
             }
-        }
-        if let Ok(p) = std::env::var("PYRE_AI_PROFILE") {
-            if !p.trim().is_empty() {
+        if let Ok(p) = std::env::var("PYRE_AI_PROFILE")
+            && !p.trim().is_empty() {
                 return Some(p.trim().to_string());
             }
-        }
         self.default_profile.clone()
     }
 
@@ -300,8 +298,8 @@ impl AiConfig {
         // Validate the named profile exists when one was requested — a
         // typo'd `--profile work` shouldn't silently fall through to
         // a `[ai].default` that might not be the right machine.
-        if let Some(name) = profile_name.as_ref() {
-            if !self.profiles.contains_key(name)
+        if let Some(name) = profile_name.as_ref()
+            && !self.profiles.contains_key(name)
                 && override_profile.map(|s| !s.is_empty()).unwrap_or(false)
             {
                 bail!(
@@ -310,7 +308,6 @@ impl AiConfig {
                     self.profiles.keys().collect::<Vec<_>>()
                 );
             }
-        }
 
         let provider_name = override_provider
             .map(|s| s.to_string())

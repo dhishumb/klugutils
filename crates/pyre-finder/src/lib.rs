@@ -49,7 +49,7 @@ impl Finder {
                     .map(|s| RankedMatch { index: i, score: s })
             })
             .collect();
-        scored.sort_unstable_by(|a, b| b.score.cmp(&a.score));
+        scored.sort_unstable_by_key(|s| std::cmp::Reverse(s.score));
         scored
     }
 }
@@ -137,11 +137,10 @@ pub fn search(root: &Path, pattern: &str, max_results: usize) -> Vec<SearchHit> 
 /// still work. The `fd_or_fdfind()` lookup matches what fzf does in its
 /// shell integration, so users get the same semantics as `fd | fzf`.
 pub fn walk_files(root: &Path) -> Vec<String> {
-    if let Some(bin) = fd_or_fdfind() {
-        if let Some(items) = walk_with_fd(&bin, root) {
+    if let Some(bin) = fd_or_fdfind()
+        && let Some(items) = walk_with_fd(bin, root) {
             return items;
         }
-    }
     walk_with_ignore(root)
 }
 

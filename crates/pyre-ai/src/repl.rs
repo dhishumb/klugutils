@@ -146,8 +146,8 @@ pub async fn run(
             dim = ansi::DIM,
             label = provider.label(),
         )?;
-        if let Some(models) = available_models.as_ref() {
-            if models.len() > 1 {
+        if let Some(models) = available_models.as_ref()
+            && models.len() > 1 {
                 writeln!(
                     out,
                     "{dim}available: {list}  ·  override with [ai.providers.<name>].model or `/models`{reset}",
@@ -156,7 +156,6 @@ pub async fn run(
                     list = models.join(", "),
                 )?;
             }
-        }
         if loaded_turns > 0 {
             writeln!(
                 out,
@@ -380,15 +379,14 @@ async fn select_model(
 
     // `/models <name>` shortcut: skip the picker UI and switch
     // immediately if the argument matches.
-    if !arg.is_empty() {
-        if let Some(matched) = match_model(&names, arg) {
+    if !arg.is_empty()
+        && let Some(matched) = match_model(&names, arg) {
             set_ollama_model(provider, matched.clone());
             print_switched(&matched)?;
             return Ok(());
         }
         // Fall through and show the picker — the typed arg wasn't a
         // valid match, but the user clearly wants the picker open.
-    }
 
     {
         let mut out = std::io::stdout().lock();

@@ -166,6 +166,22 @@ impl Storage {
     }
 }
 
+pub fn default_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("PYRE_STATE_DIR") {
+        return PathBuf::from(dir).join("state.redb");
+    }
+    if let Ok(dir) = std::env::var("XDG_DATA_HOME") {
+        return PathBuf::from(dir).join("pyre").join("state.redb");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".pyre").join("state.redb");
+    }
+    PathBuf::from("/tmp").join(format!(
+        "pyre-{}-state.redb",
+        std::env::var("USER").unwrap_or_else(|_| "anon".into())
+    ))
+}
+
 /// Default state-file path. PYRE_STATE_DIR overrides; otherwise prefers
 /// $XDG_DATA_HOME/pyre, then $HOME/.pyre, then /tmp.
 #[cfg(test)]
@@ -208,20 +224,4 @@ mod tests {
         let s = Storage::open(dir.path().join("t.redb")).unwrap();
         assert!(!s.rename_session("ghost", "phantom").unwrap());
     }
-}
-
-pub fn default_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("PYRE_STATE_DIR") {
-        return PathBuf::from(dir).join("state.redb");
-    }
-    if let Ok(dir) = std::env::var("XDG_DATA_HOME") {
-        return PathBuf::from(dir).join("pyre").join("state.redb");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".pyre").join("state.redb");
-    }
-    PathBuf::from("/tmp").join(format!(
-        "pyre-{}-state.redb",
-        std::env::var("USER").unwrap_or_else(|_| "anon".into())
-    ))
 }

@@ -107,11 +107,10 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             ClientMsg::SendInput { pane, bytes } => {
                 if let Some(s) = &session {
                     let s = s.lock().await;
-                    if let Some(p) = s.panes.get(&pane) {
-                        if let Err(e) = p.write_input(&bytes).await {
+                    if let Some(p) = s.panes.get(&pane)
+                        && let Err(e) = p.write_input(&bytes).await {
                             tracing::warn!(error = %e, "pty write failed");
                         }
-                    }
                 }
             }
 
@@ -123,11 +122,10 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             }
 
             ClientMsg::SplitPane { from, dir, cmd, env } => {
-                if let Some(s) = &session {
-                    if let Err(e) = crate::mux::split_pane(&mux, s, from, dir, cmd, env).await {
+                if let Some(s) = &session
+                    && let Err(e) = crate::mux::split_pane(&mux, s, from, dir, cmd, env).await {
                         send(&writer, &ServerMsg::Error(format!("split failed: {e}"))).await?;
                     }
-                }
             }
 
             ClientMsg::ClosePane { pane } => {

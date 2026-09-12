@@ -295,16 +295,12 @@ impl Renderer {
         let caps = surface.get_capabilities(&adapter);
         let alpha_mode = if theme.bg_opacity < 1.0
             && caps
-                .alpha_modes
-                .iter()
-                .any(|m| *m == CompositeAlphaMode::PreMultiplied)
+                .alpha_modes.contains(&CompositeAlphaMode::PreMultiplied)
         {
             CompositeAlphaMode::PreMultiplied
         } else if theme.bg_opacity < 1.0
             && caps
-                .alpha_modes
-                .iter()
-                .any(|m| *m == CompositeAlphaMode::PostMultiplied)
+                .alpha_modes.contains(&CompositeAlphaMode::PostMultiplied)
         {
             CompositeAlphaMode::PostMultiplied
         } else {
@@ -562,6 +558,7 @@ impl Renderer {
         self.pane_state.clear();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         panes: &[PaneRender],
@@ -744,8 +741,8 @@ impl Renderer {
 
             // Fallback when daemon hasn't replied yet: show the current
             // session as a single label so the strip isn't empty.
-            if win.sessions.is_empty() {
-                if let Some(s) = win.session {
+            if win.sessions.is_empty()
+                && let Some(s) = win.session {
                     let p_start = text.len();
                     for _ in 0..TAB_PAD { text.push(' '); }
                     spans.push((p_start..text.len(), 2));
@@ -757,7 +754,6 @@ impl Renderer {
                     for _ in 0..TAB_PAD { text.push(' '); }
                     spans.push((pr_start..text.len(), 2));
                 }
-            }
 
             // Pane meta on the right. We just append to the same text;
             // it'll naturally land to the right of the tabs. If there's
@@ -778,8 +774,13 @@ impl Renderer {
             text.push_str(&meta_text);
             spans.push((m_start..text.len(), 3));
             if let Some(staged) = win.diff_staged {
-                let shown = if staged.len() > 40 {
-                    format!("…{}", &staged[staged.len() - 39..])
+                // Tail-truncate on char boundaries: the staged text is
+                // whatever the user selected, so a fixed byte offset
+                // could land inside a multi-byte char and panic.
+                let n_chars = staged.chars().count();
+                let shown = if n_chars > 40 {
+                    let tail: String = staged.chars().skip(n_chars - 39).collect();
+                    format!("…{tail}")
                 } else {
                     staged.to_string()
                 };
@@ -1424,7 +1425,7 @@ impl Renderer {
                 ranges.push((start..text.len(), 3));
             } else {
                 let start = text.len();
-                text.push_str(&h.query.to_string());
+                text.push_str(h.query);
                 ranges.push((start..text.len(), 4));
                 let start = text.len();
                 text.push_str(&format!("   ({}/{})\n\n", total_chip_rows, total_count));
@@ -1711,6 +1712,7 @@ impl Renderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_pane(
         &mut self,
         pr: &PaneRender,
@@ -2057,8 +2059,8 @@ impl Renderer {
                 // produces a 2-px stripe on every cell row if we draw under
                 // empty cells. Ghostty and most modern terminals only paint
                 // the underline beneath an actual glyph.
-                if let Some(c) = cell {
-                    if c.underline() && !covered {
+                if let Some(c) = cell
+                    && c.underline() && !covered {
                         let raw = c.contents();
                         let has_glyph = !raw.is_empty() && raw != " ";
                         if has_glyph {
@@ -2073,7 +2075,6 @@ impl Renderer {
                             });
                         }
                     }
-                }
 
                 // Track whether the row has any visible content. Blank rows
                 // (all default fg/bg, no glyph, no styling) skip TextArea
@@ -2103,10 +2104,12 @@ impl Renderer {
                         && run_italic == style_key.2
                         && run_is_ws == is_ws;
                     if !same_run {
-                        if run_color.is_some() && text.len() > run_start {
+                        if let Some(color) = run_color
+                            && text.len() > run_start
+                        {
                             spans.push(SpanEntry {
                                 range: run_start..text.len(),
-                                color: run_color.unwrap(),
+                                color,
                                 bold: run_bold,
                                 italic: run_italic,
                             });
@@ -2122,8 +2125,8 @@ impl Renderer {
             }
             if needs_reshape {
                 // Finalize the last run of this row.
-                if let Some(c) = run_color {
-                    if text.len() > run_start {
+                if let Some(c) = run_color
+                    && text.len() > run_start {
                         spans.push(SpanEntry {
                             range: run_start..text.len(),
                             color: c,
@@ -2131,7 +2134,6 @@ impl Renderer {
                             italic: run_italic,
                         });
                     }
-                }
                 reshape_tasks.push(ReshapeTask {
                     row_idx: row,
                     text,
@@ -2267,10 +2269,12 @@ fn build_row_spans(term: &pyre_term::Term, row: u16, theme: &ThemeColors) -> (St
             && run_italic == italic
             && run_is_ws == is_ws;
         if !same_run {
-            if run_color.is_some() && text.len() > run_start {
+            if let Some(color) = run_color
+                && text.len() > run_start
+            {
                 spans.push(SpanEntry {
                     range: run_start..text.len(),
-                    color: run_color.unwrap(),
+                    color,
                     bold: run_bold,
                     italic: run_italic,
                 });
@@ -2283,8 +2287,8 @@ fn build_row_spans(term: &pyre_term::Term, row: u16, theme: &ThemeColors) -> (St
         }
         text.push_str(glyph);
     }
-    if let Some(c) = run_color {
-        if text.len() > run_start {
+    if let Some(c) = run_color
+        && text.len() > run_start {
             spans.push(SpanEntry {
                 range: run_start..text.len(),
                 color: c,
@@ -2292,7 +2296,6 @@ fn build_row_spans(term: &pyre_term::Term, row: u16, theme: &ThemeColors) -> (St
                 italic: run_italic,
             });
         }
-    }
     (text, spans)
 }
 
@@ -2328,7 +2331,7 @@ fn style_rg_line(line: &str, content: &mut String, ranges: &mut Vec<(std::ops::R
     // Walk to the first ':' (path), then the second ':' (line number).
     let mut bytes = line.bytes().enumerate();
     let mut first_colon: Option<usize> = None;
-    while let Some((i, b)) = bytes.next() {
+    for (i, b) in bytes.by_ref() {
         if b == b':' {
             first_colon = Some(i);
             break;
@@ -2339,7 +2342,7 @@ fn style_rg_line(line: &str, content: &mut String, ranges: &mut Vec<(std::ops::R
         return;
     };
     let mut second_colon: Option<usize> = None;
-    while let Some((i, b)) = bytes.next() {
+    for (i, b) in bytes {
         if b == b':' {
             second_colon = Some(i);
             break;

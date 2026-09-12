@@ -105,7 +105,7 @@ sp · split            new horizontal split (stacked)
 vsp · vsplit          new vertical split (side-by-side)
 close                 close focused pane
 focus h | j | k | l   move focus
-rename <name>         rename focused pane
+rename <name>         rename the current session
 new <name>            spawn a new session
 ```
 
@@ -285,16 +285,10 @@ pgrep -laf pyre             # is pyred running? from which binary?
 gh release view v$(pyre --version | awk '{print $2}') --json assets
 ```
 
-If image previews refuse to render in a third-party tool, the
-quickest disambiguation is the probe script (also shipped in `dist/`
-release tarballs):
-
-```sh
-python3 /tmp/pyre_kitty_probe.py
-```
-
-It sends the same cap-detect cascade `ratatui-image` does and prints
-which of (Kitty OK / DA1 sixel / DSR sentinel) made the round trip.
+If image previews refuse to render in a third-party tool, first open
+a fresh pane — the detection env vars only reach shells spawned after
+pyre launched. If it still fails, `chafa some.png` is the simplest
+direct check of the Kitty graphics path.
 
 For AI sidecar problems, peek at the per-session history file —
 malformed lines are logged but never crash the REPL.

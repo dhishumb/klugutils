@@ -266,11 +266,10 @@ impl Pane {
     }
 
     pub fn kill(&self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(c) = guard.as_mut() {
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(c) = guard.as_mut() {
                 let _ = c.kill();
             }
-        }
     }
 }
 
@@ -321,11 +320,10 @@ impl Session {
     pub fn snapshot_replays(&self) -> Vec<(PaneId, Vec<u8>)> {
         let mut out = Vec::with_capacity(self.panes.len());
         for id in leaves(&self.tree) {
-            if let Some(p) = self.panes.get(&id) {
-                if let Ok(r) = p.replay.lock() {
+            if let Some(p) = self.panes.get(&id)
+                && let Ok(r) = p.replay.lock() {
                     out.push((id, r.clone()));
                 }
-            }
         }
         out
     }
@@ -451,14 +449,13 @@ impl Mux {
             //   * `\r\n[restored from previous session]\r\n` — a
             //     visible separator so the user knows where the old
             //     content ends and the new shell starts.
-            if let Some(prev_bytes) = saved_replays.get(old_id) {
-                if let Ok(mut r) = pane.replay.lock() {
+            if let Some(prev_bytes) = saved_replays.get(old_id)
+                && let Ok(mut r) = pane.replay.lock() {
                     r.extend_from_slice(prev_bytes);
                     r.extend_from_slice(
                         b"\x1b[?1049l\r\n\x1b[2m[restored from previous session]\x1b[0m\r\n",
                     );
                 }
-            }
             panes.insert(new_id, Arc::new(pane));
         }
         // Disk side: keep the saved replay around. `periodic_flush`

@@ -149,7 +149,9 @@ enum ApcState {
 /// pixel data already laid out as width × height. We only emit a
 /// `KittyImage` once all chunks of a transmission have arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum KittyFormat {
+    #[default]
     Png,
     Rgb,
     Rgba,
@@ -230,11 +232,6 @@ struct PendingTransmission {
     image_number: u32,
 }
 
-impl Default for KittyFormat {
-    fn default() -> Self {
-        KittyFormat::Png
-    }
-}
 
 impl ApcScanner {
     /// Feed one byte through the APC filter, releasing zero, one, or two
@@ -652,7 +649,7 @@ impl State {
         let entry = self
             .kitty_pending
             .entry(id)
-            .or_insert_with(PendingTransmission::default);
+            .or_default();
         entry.payload.extend_from_slice(&chunk);
         // Header fields can repeat across chunks; the *first* chunk is
         // authoritative (the spec recommends only setting them there).
@@ -690,8 +687,8 @@ impl State {
         if image_number != 0 {
             entry.image_number = image_number;
         }
-        if more == 0 {
-            if let Some(done) = self.kitty_pending.remove(&id) {
+        if more == 0
+            && let Some(done) = self.kitty_pending.remove(&id) {
                 self.pending_kitty_images.push(KittyImage {
                     id,
                     payload: done.payload,
@@ -717,7 +714,6 @@ impl State {
                     self.send_kitty_ok(id, image_number);
                 }
             }
-        }
     }
 
     /// Append a Kitty graphics protocol OK response to `pending_response`.
@@ -874,7 +870,7 @@ impl State {
             return;
         }
         while let Some(p) = iter.next() {
-            let group = p.as_ref();
+            let group = p;
             let n = group.first().copied().unwrap_or(0);
             // Colon-separated subparameters (ITU T.416): `38:2:R:G:B`, `48:5:n`,
             // `4:0` (underline off), etc. Modern neovim, emacs, kitty, wezterm
@@ -1281,7 +1277,7 @@ impl Perform for State {
             0x07 => self.bell_pending = self.bell_pending.saturating_add(1),
             0x08 => self.backspace(),
             0x09 => self.horizontal_tab(),
-            0x0a | 0x0b | 0x0c => self.newline(),
+            0x0a..=0x0c => self.newline(),
             0x0d => self.carriage_return(),
             _ => {}
         }
@@ -1354,26 +1350,24 @@ impl Perform for State {
             'H' | 'f' => self.cursor_position(arg(0, 1), arg(1, 1)),
             'J' => self.erase_in_display(arg(0, 0)),
             'K' => self.erase_in_line(arg(0, 0)),
-            'L' => {
+            'L'
                 // IL — insert lines, clamped to the scroll region.
-                if self.cursor.row >= self.scroll_top && self.cursor.row <= self.scroll_bottom {
+                if self.cursor.row >= self.scroll_top && self.cursor.row <= self.scroll_bottom => {
                     self.grid.scroll_down_region(
                         self.cursor.row,
                         self.scroll_bottom,
                         arg(0, 1),
                     );
                 }
-            }
-            'M' => {
+            'M'
                 // DL — delete lines, clamped to the scroll region.
-                if self.cursor.row >= self.scroll_top && self.cursor.row <= self.scroll_bottom {
+                if self.cursor.row >= self.scroll_top && self.cursor.row <= self.scroll_bottom => {
                     self.grid.scroll_up_region(
                         self.cursor.row,
                         self.scroll_bottom,
                         arg(0, 1),
                     );
                 }
-            }
             'P' => self.delete_chars(arg(0, 1)),
             'S' => self
                 .grid

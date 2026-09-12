@@ -43,16 +43,18 @@ async fn shell_exit_emits_pane_exit() {
 
     let sock = tmp.join("pyre/sock");
     for _ in 0..100 {
-        if sock.exists() {
-            if UnixStream::connect(&sock).await.is_ok() {
+        if sock.exists()
+            && UnixStream::connect(&sock).await.is_ok() {
                 break;
             }
-        }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     assert!(sock.exists(), "socket missing");
 
-    let res = timeout(Duration::from_secs(8), async move {
+    // 20 s total: under a parallel `cargo test` the shell's own startup
+    // (rc files, brew shellenv) can take several seconds before `exit`
+    // is even read.
+    let res = timeout(Duration::from_secs(20), async move {
         let stream = UnixStream::connect(&sock).await.unwrap();
         let (mut r, mut w) = stream.into_split();
         write_frame(
@@ -93,16 +95,17 @@ async fn shell_exit_emits_pane_exit() {
         .await
         .unwrap();
 
-        // Look for PaneExit among the stream of frames.
-        for _ in 0..200 {
+        // Look for PaneExit among the stream of frames. Poll on wall
+        // time, not iteration count — each iteration can return early
+        // with an unrelated frame.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
             if let Ok(Ok(msg)) =
                 timeout(Duration::from_millis(100), read_frame::<_, ServerMsg>(&mut r)).await
-            {
-                if let ServerMsg::PaneExit { pane: p, .. } = msg {
+                && let ServerMsg::PaneExit { pane: p, .. } = msg {
                     assert_eq!(p, pane);
                     return;
                 }
-            }
         }
         panic!("never saw PaneExit");
     })

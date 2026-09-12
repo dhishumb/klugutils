@@ -38,11 +38,10 @@ async fn daemon_handshake_attach_and_echo() {
 
     let sock = tmp.join("pyre/sock");
     for _ in 0..100 {
-        if sock.exists() {
-            if UnixStream::connect(&sock).await.is_ok() {
+        if sock.exists()
+            && UnixStream::connect(&sock).await.is_ok() {
                 break;
             }
-        }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     assert!(sock.exists(), "socket did not appear at {sock:?}");
@@ -118,6 +117,6 @@ async fn daemon_handshake_attach_and_echo() {
 fn tempdir_like(_name: &str) -> std::path::PathBuf {
     // macOS caps Unix socket paths at ~104 bytes (SUN_LEN). The full path is
     // $tmp/pyre/sock, so we keep $tmp short: /tmp/p<pid hex>.
-    let p = std::path::PathBuf::from(format!("/tmp/p{:x}", std::process::id()));
-    p
+    
+    std::path::PathBuf::from(format!("/tmp/p{:x}", std::process::id()))
 }

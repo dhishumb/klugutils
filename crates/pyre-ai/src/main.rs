@@ -66,20 +66,16 @@ fn parse_args() -> Result<Args> {
     }
     // Env fallbacks (so the GUI can wire context without futzing with
     // argv quoting).
-    if a.provider.is_none() {
-        if let Ok(v) = std::env::var("PYRE_AI_PROVIDER") {
-            if !v.is_empty() {
+    if a.provider.is_none()
+        && let Ok(v) = std::env::var("PYRE_AI_PROVIDER")
+            && !v.is_empty() {
                 a.provider = Some(v);
             }
-        }
-    }
-    if a.seed.is_none() {
-        if let Ok(v) = std::env::var("PYRE_AI_SEED") {
-            if !v.is_empty() {
+    if a.seed.is_none()
+        && let Ok(v) = std::env::var("PYRE_AI_SEED")
+            && !v.is_empty() {
                 a.seed = Some(v);
             }
-        }
-    }
     Ok(a)
 }
 
