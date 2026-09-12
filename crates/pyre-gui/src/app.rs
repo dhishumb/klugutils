@@ -734,6 +734,7 @@ impl ApplicationHandler<UserEvent> for App {
             window.clone(),
             font_size,
             line_height,
+            self.config.font.family.as_deref().unwrap_or(""),
             theme,
         )) {
             Ok(r) => r,
@@ -3594,7 +3595,11 @@ impl State {
             );
         }
 
-        let (_cw, _lh) = self.renderer.set_font(cfg.font.size, cfg.font.line_height);
+        let (_cw, _lh) = self.renderer.set_font(
+            cfg.font.size,
+            cfg.font.line_height,
+            cfg.font.family.as_deref().unwrap_or(""),
+        );
         let (cols, rows) = self.renderer.grid_size_with_hint(self.hint_visible);
         let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
 

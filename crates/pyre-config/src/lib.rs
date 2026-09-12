@@ -69,6 +69,12 @@ pub struct Window {
 pub struct Font {
     pub size: f32,
     pub line_height: f32,
+    /// Font family name as fontdb knows it (e.g. "MesloLGS NF",
+    /// "JetBrains Mono"). `None` = the platform's default monospace face.
+    /// Matters for speed as much as looks: glyphs the primary font lacks
+    /// (Nerd Font icons, powerline) send cosmic-text through a system-wide
+    /// fallback scan on every reshape.
+    pub family: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +104,7 @@ impl Default for Config {
             font: Font {
                 size: 14.0,
                 line_height: 18.0,
+                family: None,
             },
             theme: Theme {
                 // Pyre signature: keep in sync with PYRE_PRESET below.
@@ -160,6 +167,7 @@ struct RawWindow {
 struct RawFont {
     size: Option<f32>,
     line_height: Option<f32>,
+    family: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -250,6 +258,9 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(s) = raw.font.line_height {
         cfg.font.line_height = s;
+    }
+    if let Some(f) = raw.font.family.filter(|f| !f.trim().is_empty()) {
+        cfg.font.family = Some(f);
     }
     if let Some(p) = raw.shell.program.filter(|p| !p.trim().is_empty()) {
         cfg.shell.program = Some(p);

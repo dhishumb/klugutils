@@ -62,6 +62,8 @@ pub struct Renderer {
 
     font_system: FontSystem,
     swash_cache: SwashCache,
+    /// Configured font family; empty = platform monospace default.
+    family: Arc<str>,
     viewport: Viewport,
     atlas: TextAtlas,
     text_renderer: TextRenderer,
@@ -165,6 +167,19 @@ fn shaping_for(text: &str) -> Shaping {
                 Shaping::Advanced
             }
         }
+    }
+}
+
+static SHAPE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHAPE_CHARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHAPE_SPANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// cosmic-text family for a configured name (empty = monospace default).
+fn fam(name: &str) -> Family<'_> {
+    if name.is_empty() {
+        Family::Monospace
+    } else {
+        Family::Name(name)
     }
 }
 
@@ -294,8 +309,10 @@ impl Renderer {
         window: Arc<Window>,
         logical_font_size: f32,
         logical_line_height: f32,
+        family: &str,
         theme: ThemeColors,
     ) -> Result<Self> {
+        let family: Arc<str> = Arc::from(family);
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -417,7 +434,7 @@ impl Renderer {
         let text_renderer =
             TextRenderer::new(&mut atlas, &device, MultisampleState::default(), None);
 
-        let cell_width = estimate_cell_width(&mut font_system, font_size, line_height);
+        let cell_width = estimate_cell_width(&mut font_system, font_size, line_height, &family);
         let quads = QuadPipeline::new(&device, surface_format);
         let overlay_quads = QuadPipeline::new(&device, surface_format);
         let cursor_text = TextRenderer::new(&mut atlas, &device, MultisampleState::default(), None);
@@ -436,6 +453,7 @@ impl Renderer {
             config,
             font_system,
             swash_cache,
+            family,
             viewport,
             atlas,
             text_renderer,
@@ -483,8 +501,12 @@ impl Renderer {
         self.font_size = self.logical_font_size * sf;
         self.line_height = self.logical_line_height * sf;
         self.padding = PADDING_LOGICAL * sf;
-        self.cell_width =
-            estimate_cell_width(&mut self.font_system, self.font_size, self.line_height);
+        self.cell_width = estimate_cell_width(
+            &mut self.font_system,
+            self.font_size,
+            self.line_height,
+            &self.family,
+        );
         // Drop per-pane buffers — they'll be recreated with new metrics next frame.
         self.pane_state.clear();
         self.palette_buffer = Buffer::new(
@@ -559,13 +581,32 @@ impl Renderer {
     /// cell_width. Returns the new (cell_width, line_height) so the
     /// caller can recompute the daemon-side grid size and send a
     /// ResizeWindow. Caller must `request_redraw` after.
-    pub fn set_font(&mut self, logical_size: f32, logical_line_height: f32) -> (f32, f32) {
+    pub fn set_font(
+        &mut self,
+        logical_size: f32,
+        logical_line_height: f32,
+        family: &str,
+    ) -> (f32, f32) {
+        if &*self.family != family {
+            self.family = Arc::from(family);
+            // Shaped rows bake in the face.
+            for st in self.pane_state.values_mut() {
+                for r in st.rows.iter_mut() {
+                    r.content_hash = u64::MAX;
+                    r.key = u64::MAX;
+                }
+            }
+        }
         self.logical_font_size = logical_size;
         self.logical_line_height = logical_line_height;
         self.font_size = logical_size * self.scale_factor;
         self.line_height = logical_line_height * self.scale_factor;
-        self.cell_width =
-            estimate_cell_width(&mut self.font_system, self.font_size, self.line_height);
+        self.cell_width = estimate_cell_width(
+            &mut self.font_system,
+            self.font_size,
+            self.line_height,
+            &self.family,
+        );
         self.palette_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
@@ -964,7 +1005,7 @@ impl Renderer {
             // buffer when the composed text changes (matches the old
             // `title_last` cache so we don't reshape every frame).
             if self.title_last != text {
-                let base = Attrs::new().family(Family::Monospace);
+                let base = Attrs::new().family(fam(&self.family));
                 let inactive_attrs = base.color(Color::rgb(
                     self.theme.palette_fg[0],
                     self.theme.palette_fg[1],
@@ -1082,7 +1123,7 @@ impl Renderer {
             } else {
                 self.theme.palette_fg
             };
-            let attrs = Attrs::new().family(Family::Monospace).color(Color::rgb(
+            let attrs = Attrs::new().family(fam(&self.family)).color(Color::rgb(
                 attrs_color[0],
                 attrs_color[1],
                 attrs_color[2],
@@ -1277,7 +1318,7 @@ impl Renderer {
                 });
             }
 
-            let base = Attrs::new().family(Family::Monospace);
+            let base = Attrs::new().family(fam(&self.family));
             let default_attrs = base.color(Color::rgb(
                 self.theme.finder_fg[0],
                 self.theme.finder_fg[1],
@@ -1397,7 +1438,7 @@ impl Renderer {
                 self.theme.palette_fg[2],
                 0x80,
             );
-            let base = Attrs::new().family(Family::Monospace);
+            let base = Attrs::new().family(fam(&self.family));
             let key_attrs = base.color(key_color);
             let desc_attrs = base.color(desc_color);
             let sep_attrs = base.color(dim_color);
@@ -1549,7 +1590,7 @@ impl Renderer {
                 self.theme.palette_fg[1],
                 self.theme.palette_fg[2],
             );
-            let base = Attrs::new().family(Family::Monospace);
+            let base = Attrs::new().family(fam(&self.family));
 
             // Build a multi-line string with span markers for fg color.
             let mut text = String::new();
@@ -1967,6 +2008,9 @@ impl Renderer {
                 walk_why = self.stat_rows_walked_why,
                 reshape_us = self.stat_reshape_us,
                 rows_reshaped = self.stat_rows_reshaped,
+                shape_call_us = SHAPE_US.swap(0, std::sync::atomic::Ordering::Relaxed),
+                shape_chars = SHAPE_CHARS.swap(0, std::sync::atomic::Ordering::Relaxed),
+                shape_spans = SHAPE_SPANS.swap(0, std::sync::atomic::Ordering::Relaxed),
                 "frame stages"
             );
         }
@@ -2069,7 +2113,7 @@ impl Renderer {
                         self.cursor_buffer
                             .set_size(&mut self.font_system, Some(w * 2.0), Some(lh));
                         let mut attrs = Attrs::new()
-                            .family(Family::Monospace)
+                            .family(fam(&self.family))
                             .color(Color::rgb(bg[0], bg[1], bg[2]));
                         if c.bold() {
                             attrs = attrs.weight(Weight::BOLD);
@@ -2525,6 +2569,8 @@ impl Renderer {
         let n_reshape = reshape_tasks.len() as u32;
         if !reshape_tasks.is_empty() {
             let default_color = self.theme.fg;
+            let family: Arc<str> = self.family.clone();
+            let trace_reshape = latency_trace();
             let tasks_by_row: HashMap<u16, &ReshapeTask> =
                 reshape_tasks.iter().map(|t| (t.row_idx, t)).collect();
             state
@@ -2538,9 +2584,11 @@ impl Renderer {
                     };
                     THREAD_FONT_SYSTEM.with(|fs_cell| {
                         let mut fs = fs_cell.borrow_mut();
-                        let default_attrs = Attrs::new().family(Family::Monospace).color(
-                            Color::rgb(default_color[0], default_color[1], default_color[2]),
-                        );
+                        let default_attrs = Attrs::new().family(fam(&family)).color(Color::rgb(
+                            default_color[0],
+                            default_color[1],
+                            default_color[2],
+                        ));
                         if task.spans.is_empty() {
                             row_render
                                 .buffer
@@ -2548,7 +2596,7 @@ impl Renderer {
                         } else {
                             let rich = task.spans.iter().map(|s| {
                                 let mut a = Attrs::new()
-                                    .family(Family::Monospace)
+                                    .family(fam(&family))
                                     .color(Color::rgb(s.color[0], s.color[1], s.color[2]));
                                 if s.bold {
                                     a = a.weight(Weight::BOLD);
@@ -2565,7 +2613,22 @@ impl Renderer {
                                 shaping_for(&task.text),
                             );
                         }
+                        let t_sh = std::time::Instant::now();
                         row_render.buffer.shape_until_scroll(&mut fs, false);
+                        if trace_reshape {
+                            SHAPE_US.fetch_add(
+                                t_sh.elapsed().as_micros() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            SHAPE_CHARS.fetch_add(
+                                task.text.len() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            SHAPE_SPANS.fetch_add(
+                                task.spans.len() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
                     });
                     row_render.content_hash = task.new_hash;
                 });
@@ -2863,13 +2926,13 @@ struct RowRender {
     has_content: bool,
 }
 
-fn estimate_cell_width(fs: &mut FontSystem, font_size: f32, line_height: f32) -> f32 {
+fn estimate_cell_width(fs: &mut FontSystem, font_size: f32, line_height: f32, family: &str) -> f32 {
     let mut probe = Buffer::new(fs, Metrics::new(font_size, line_height));
     probe.set_size(fs, Some(2048.0), Some(line_height));
     probe.set_text(
         fs,
         "MMMMMMMMMM",
-        Attrs::new().family(Family::Monospace),
+        Attrs::new().family(fam(family)),
         Shaping::Basic,
     );
     probe.shape_until_scroll(fs, false);
