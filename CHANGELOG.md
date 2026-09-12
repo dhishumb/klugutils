@@ -55,6 +55,10 @@ in pyre all day.
   coalesces PTY reads, and resyncs a lagging client from screen state.
   ⌘f ripgrep is debounced and cancelled when superseded; ⌘p reuses a
   walk from the last minute.
+- Configurable keybindings: `[keys] preset = "pyre" | "zellij"` plus
+  per-chord overrides and zellij-style key modes (`[keys.modes.<name>]`).
+  Every binding maps to a palette action, so the `⌘⇧p` palette now
+  reaches everything (it covered 6 of 18 chords before).
 - Config: `[font] family`, `[window] padding`, `[cursor] shape` /
   `blink`, `[scrollback] lines`, `[bell] visual` / `audible`.
 - Daemon socket is owner-only (dir 0700, socket 0600) and connections

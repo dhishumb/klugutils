@@ -11,7 +11,7 @@ use pyre_core::input::{
     mouse_to_bytes_x10,
 };
 use pyre_mux::PaneTree;
-use pyre_protocol::{ClientMsg, FocusMove, LayoutSnapshot, PaneId, ServerMsg, SplitDir};
+use pyre_protocol::{ClientMsg, LayoutSnapshot, PaneId, ServerMsg, SplitDir};
 use pyre_term::MouseMode;
 use pyre_term::Term;
 use tokio::sync::mpsc::UnboundedSender;
@@ -30,7 +30,9 @@ use crate::render::{
 use crate::selection::{CellPos, Selection, SelectionMode};
 
 use pyre_finder::{Finder, RankedMatch, SearchHit};
-use pyre_palette::{Command as PaletteCommand, Palette};
+use pyre_palette::{Action, Direction as PDir, Palette};
+
+use crate::keymap::{KeyChord, Keymap};
 
 pub const INITIAL_COLS: u16 = 100;
 pub const INITIAL_ROWS: u16 = 32;
@@ -568,6 +570,11 @@ struct State {
 
     mode: Mode,
     finder_matcher: Finder,
+    /// Chord → action table (preset + config overrides).
+    keymap: Keymap,
+    /// Active zellij-style key mode; `None` = normal.
+    key_mode: Option<String>,
+    quit_requested: bool,
     /// Last ⌘p file walk: (cwd, when, items). See the ⌘p chord.
     walk_cache: Option<(std::path::PathBuf, Instant, Arc<Vec<String>>)>,
     /// Ripgrep runs are debounced (typing `foobar` used to launch six full
@@ -840,6 +847,9 @@ impl ApplicationHandler<UserEvent> for App {
             default_cursor: cursor_style_from_config(&self.config.cursor),
             mode: Mode::Terminal,
             finder_matcher: Finder::new(),
+            keymap: Keymap::from_config(&self.config.keys),
+            key_mode: None,
+            quit_requested: false,
             walk_cache: None,
             rg_due: None,
             rg_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1521,6 +1531,10 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+        if state.quit_requested {
+            event_loop.exit();
+            return;
+        }
         let now = Instant::now();
         // Earliest of every timer we run; `None` = sleep until an event.
         let mut wake: Option<Instant> = None;
@@ -1864,12 +1878,21 @@ impl State {
             .bell_flash_until
             .map(|until| now < until)
             .unwrap_or(false);
-        let chips = if self.hint_visible {
-            hint_chips_for_mode(&self.mode)
+        let chip_strings: Vec<(String, String)> = if self.hint_visible {
+            match &self.mode {
+                Mode::Terminal => self.keymap.hints(self.key_mode.as_deref()),
+                other => hint_chips_for_mode(other),
+            }
         } else {
             Vec::new()
         };
+        let chips: Vec<HintChip> = chip_strings
+            .iter()
+            .map(|(k, d)| HintChip { key: k, desc: d })
+            .collect();
+        let mode_label = self.key_mode.as_deref().map(|m| format!("{m} mode"));
         let hint_label = match &self.mode {
+            Mode::Terminal => mode_label.as_deref(),
             Mode::Help { .. } => Some("help"),
             // Confirmation modal — show the warning message right in
             // the hint bar so the user can read what they're about to
@@ -1900,6 +1923,7 @@ impl State {
             session: self.current_session.as_deref(),
             sessions: &self.sessions,
             diff_staged: self.pending_diff_files.first().map(|s| s.as_str()),
+            key_mode: self.key_mode.as_deref(),
         };
         if let Err(e) = self.renderer.render(
             &panes,
@@ -2022,33 +2046,113 @@ impl State {
     /// Translate a parsed palette command into protocol messages. Returns
     /// `None` on success or `Some(err)` if the command can't run in this
     /// context (e.g. `:rename` without a focused pane or known session).
-    fn dispatch_palette_command(&mut self, cmd: PaletteCommand) -> Option<String> {
+    /// Run one action. Returns an error string for the palette to show.
+    fn run_action(&mut self, action: Action) -> Option<String> {
         let pane = self.focused_pane;
-        match cmd {
-            PaletteCommand::Split(dir) => {
-                let Some(p) = pane else {
-                    return Some("no focused pane".into());
+        let need_pane = |p: Option<PaneId>| p.ok_or_else(|| "no focused pane".to_string());
+        match action {
+            Action::SplitRight | Action::SplitDown => {
+                let from = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
                 };
+                let dir = pyre_palette::split_dir(&action).unwrap_or(SplitDir::Vertical);
                 let _ = self.commands.send(ClientMsg::SplitPane {
-                    from: p,
+                    from,
                     dir,
                     cmd: None,
                     env: Vec::new(),
                 });
-                None
             }
-            PaletteCommand::Close => {
-                let Some(p) = pane else {
-                    return Some("no focused pane".into());
+            Action::NewPane => {
+                let from = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                // Split along the longer side so panes stay roughly square.
+                let dir = self
+                    .pane_rect(from)
+                    .map(|r| {
+                        let w_px = r.w as f32 * self.renderer.cell_width();
+                        let h_px = r.h as f32 * self.renderer.line_height();
+                        if w_px >= h_px {
+                            SplitDir::Vertical
+                        } else {
+                            SplitDir::Horizontal
+                        }
+                    })
+                    .unwrap_or(SplitDir::Vertical);
+                let _ = self.commands.send(ClientMsg::SplitPane {
+                    from,
+                    dir,
+                    cmd: None,
+                    env: Vec::new(),
+                });
+            }
+            Action::ClosePane => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
                 };
                 let _ = self.commands.send(ClientMsg::ClosePane { pane: p });
-                None
             }
-            PaletteCommand::Focus(dir) => {
+            Action::Focus(dir) => {
                 let _ = self.commands.send(ClientMsg::FocusMove(dir.into()));
-                None
             }
-            PaletteCommand::RenameSession(new) => {
+            Action::FocusNext => {
+                if let Some(next) = self.next_pane_in_layout() {
+                    let _ = self.commands.send(ClientMsg::FocusPane { pane: next });
+                }
+            }
+            Action::Resize(dir) => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let (sdir, delta) = match dir {
+                    PDir::Left => (SplitDir::Vertical, -RESIZE_STEP),
+                    PDir::Right => (SplitDir::Vertical, RESIZE_STEP),
+                    PDir::Up => (SplitDir::Horizontal, -RESIZE_STEP),
+                    PDir::Down => (SplitDir::Horizontal, RESIZE_STEP),
+                };
+                let _ = self.commands.send(ClientMsg::ResizeSplit {
+                    pane: p,
+                    dir: sdir,
+                    delta,
+                });
+            }
+            Action::ResizeGrow | Action::ResizeShrink => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let sign = if action == Action::ResizeGrow {
+                    1.0
+                } else {
+                    -1.0
+                };
+                for sdir in [SplitDir::Vertical, SplitDir::Horizontal] {
+                    let _ = self.commands.send(ClientMsg::ResizeSplit {
+                        pane: p,
+                        dir: sdir,
+                        delta: sign * RESIZE_STEP,
+                    });
+                }
+            }
+            Action::RenamePane => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let existing = self.pane_names.get(&p).cloned().unwrap_or_default();
+                let cursor = existing.len();
+                self.mode = Mode::PaneRename {
+                    pane: p,
+                    input: existing,
+                    cursor,
+                };
+            }
+            Action::RenameSession(new) => {
                 let Some(old) = self.current_session.clone() else {
                     return Some("not attached to a session".into());
                 };
@@ -2056,9 +2160,8 @@ impl State {
                     return Some("new name cannot be empty".into());
                 }
                 let _ = self.commands.send(ClientMsg::RenameSession { old, new });
-                None
             }
-            PaletteCommand::NewSession(name) => {
+            Action::NewSession(name) => {
                 if name.trim().is_empty() {
                     return Some("session name cannot be empty".into());
                 }
@@ -2068,258 +2171,72 @@ impl State {
                     cols,
                     rows,
                 });
-                None
             }
-        }
-    }
-
-    /// Dispatch a command chord. The primary modifier is **Cmd** (super key)
-    /// on macOS — feels native and doesn't shadow `Ctrl-C` / `Ctrl-D` etc.
-    /// **Ctrl+Shift** is accepted as a cross-platform alias so muscle memory
-    /// from Linux/Windows terminals still works.
-    ///
-    /// Returns true when a chord matched and was consumed (caller skips
-    /// `translate_key` so the chord isn't forwarded to the shell).
-    fn dispatch_command_chord(&mut self, event: &winit::event::KeyEvent) -> bool {
-        use winit::keyboard::{Key as WKey, NamedKey};
-        let cmd = self.mods.super_key();
-        let ctrl_shift = self.mods.control_key() && self.mods.shift_key();
-        if !(cmd || ctrl_shift) {
-            return false;
-        }
-        let shift = self.mods.shift_key();
-        let pane = self.focused_pane;
-
-        // Arrow-key resize: ⌘⇧← / → / ↑ / ↓ adjusts the nearest split.
-        // Discoverable, doesn't fight Cmd+= / Cmd+- which macOS reserves for
-        // zoom in some apps.
-        //
-        // Naming gotcha in `pyre-mux`: `SplitDir::Vertical` is a
-        // vertical *split line* — i.e. panes sit side-by-side (`|`),
-        // and the divider moves left/right. `SplitDir::Horizontal` is
-        // a horizontal split line — stacked panes (`—`) with an
-        // up/down divider. So horizontal arrows must target Vertical
-        // splits, and vertical arrows must target Horizontal ones.
-        // Easy to get reversed; mismatched dir is also why earlier
-        // builds appeared to "do nothing" when resizing side-by-side
-        // splits with ⌘⇧← / →.
-        if shift
-            && let WKey::Named(named) = &event.logical_key
-            && let Some(p) = pane
-        {
-            let (dir, delta) = match named {
-                NamedKey::ArrowLeft => (SplitDir::Vertical, -RESIZE_STEP),
-                NamedKey::ArrowRight => (SplitDir::Vertical, RESIZE_STEP),
-                NamedKey::ArrowUp => (SplitDir::Horizontal, -RESIZE_STEP),
-                NamedKey::ArrowDown => (SplitDir::Horizontal, RESIZE_STEP),
-                _ => return false,
-            };
-            let _ = self.commands.send(ClientMsg::ResizeSplit {
-                pane: p,
-                dir,
-                delta,
-            });
-            return true;
-        }
-        let ch = match &event.logical_key {
-            WKey::Character(s) => s.chars().next().map(|c| c.to_ascii_lowercase()),
-            _ => None,
-        };
-        let Some(ch) = ch else {
-            return false;
-        };
-        match ch {
-            // Help. winit on macOS sometimes reports the shifted glyph (`?`)
-            // and sometimes the base key (`/` with shift=true) for the same
-            // physical chord — accept both so the keybind isn't fussy. ⌘.
-            // (period) hides the hint bar so the two operations don't collide.
-            '?' | '/' => {
-                self.mode = Mode::Help {
-                    query: String::new(),
+            Action::CopyMode => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
                 };
-                true
+                let (cur_row, cur_col) = self.panes.get(&p).map(|t| t.cursor()).unwrap_or((0, 0));
+                self.mode = Mode::Copy(CopyState {
+                    cur_row,
+                    cur_col,
+                    anchor: None,
+                    mode: SelectionMode::Linear,
+                });
             }
-            // Rename the focused pane. Opens a small inline popup pre-filled
-            // with the pane's current label (or empty if it hasn't been
-            // named yet). Splits aren't separately renameable — they're
-            // just glue between panes — so this is the only "rename" chord
-            // outside the session picker.
-            'r' if pane.is_some() => {
-                if let Some(p) = pane {
-                    let existing = self.pane_names.get(&p).cloned().unwrap_or_default();
-                    let cursor = existing.len();
-                    self.mode = Mode::PaneRename {
-                        pane: p,
-                        input: existing,
-                        cursor,
-                    };
-                }
-                true
-            }
-            // Copy mode: ⌘⇧k drops a vim-style cursor onto the focused pane.
-            // Seed it at the terminal's actual cursor (the prompt) so the
-            // user starts from where they were typing — landing at an
-            // arbitrary "rows-2, col 0" feels random.
-            'k' if cmd && shift => {
-                if let Some(p) = pane {
-                    let term = self.panes.get(&p);
-                    let (cur_row, cur_col) = term.map(|t| t.cursor()).unwrap_or((0, 0));
-                    self.mode = Mode::Copy(CopyState {
-                        cur_row,
-                        cur_col,
-                        anchor: None,
-                        mode: SelectionMode::Linear,
-                    });
-                }
-                true
-            }
-            // Hide the bottom hint bar.
-            '.' | '>' => {
+            Action::ToggleHints => {
                 self.hint_visible = !self.hint_visible;
                 let (cols, rows) = self.renderer.grid_size_with_hint(self.hint_visible);
                 let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
-                true
             }
-            // Command palette: ⌘⇧p (VSCode-style). ⌘p alone is file finder.
-            'p' if shift => {
+            Action::Palette => {
                 self.mode = Mode::Palette {
                     buffer: Palette::new(),
                     error: None,
                 };
-                true
             }
-            'p' | 't' => {
-                // Open the picker immediately with an empty list + scanning
-                // banner; a worker thread walks the cwd off the main thread
-                // so a large repo (kludge-style monorepo, node_modules…)
-                // doesn't freeze the UI.
-                let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-                // A walk from the last minute for the same directory is
-                // reused instantly; the picker used to re-walk on every ⌘p.
-                if let Some((ccwd, at, items)) = &self.walk_cache
-                    && *ccwd == cwd
-                    && at.elapsed() < std::time::Duration::from_secs(60)
-                {
-                    self.mode = Mode::Finder(FinderState::new_files(cwd, items.clone()));
-                    self.blink_anchor = Instant::now();
-                    return true;
-                }
-                let mut fs = FinderState::new_files(cwd.clone(), Arc::new(Vec::new()));
-                fs.pending = true;
-                self.mode = Mode::Finder(fs);
-                self.blink_anchor = Instant::now();
-                let proxy = self.proxy.clone();
-                let worker_cwd = cwd.clone();
-                std::thread::Builder::new()
-                    .name("pyre-walker".into())
-                    .spawn(move || {
-                        const MAX: usize = 50_000;
-                        let mut items = pyre_finder::walk_files(&worker_cwd);
-                        let truncated = items.len() > MAX;
-                        if truncated {
-                            items.truncate(MAX);
-                        }
-                        let _ = proxy.send_event(UserEvent::FilesScanned {
-                            cwd: worker_cwd,
-                            items,
-                            truncated,
-                        });
-                    })
-                    .ok();
-                true
-            }
-            'f' => {
+            Action::Files => self.open_file_picker(),
+            Action::Ripgrep => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
                 self.mode = Mode::Finder(FinderState::new_ripgrep(cwd));
                 self.blink_anchor = Instant::now();
-                true
             }
-            'o' => {
+            Action::Sessions => {
                 let _ = self.commands.send(ClientMsg::ListSessions);
                 self.mode = Mode::Finder(FinderState::new_sessions());
                 self.blink_anchor = Instant::now();
-                true
             }
-            'b' => {
+            Action::ToggleDecorations => {
                 self.decorations_on = !self.decorations_on;
                 self.window.set_decorations(self.decorations_on);
-                // macOS doesn't always fire WindowEvent::Resized when only the
-                // decorations toggle, even though the content area shrinks /
-                // grows. Manually re-sync the renderer + PTY grid. Existing
-                // row buffers are preserved (their width didn't change), so
-                // only the newly-added rows (if any) reshape.
+                // macOS doesn't always fire Resized when only the
+                // decorations toggle; re-sync the renderer + PTY grid.
                 let size = self.window.inner_size();
                 self.renderer.resize(size);
                 let (cols, rows) = self.renderer.grid_size_with_hint(self.hint_visible);
                 let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
-                true
             }
-            // Splits, Ghostty-style: ⌘d = split right (side-by-side),
-            // ⌘⇧d = split down (stacked). In pyre-mux's naming
-            // `SplitDir::Vertical` is a vertical *divider line* — so
-            // side-by-side panes — which is the "split right" case.
-            'd' if shift && pane.is_some() => {
-                let _ = self.commands.send(ClientMsg::SplitPane {
-                    from: pane.unwrap(),
-                    dir: SplitDir::Horizontal,
-                    cmd: None,
-                    env: Vec::new(),
-                });
-                true
-            }
-            'd' if pane.is_some() => {
-                let _ = self.commands.send(ClientMsg::SplitPane {
-                    from: pane.unwrap(),
-                    dir: SplitDir::Vertical,
-                    cmd: None,
-                    env: Vec::new(),
-                });
-                true
-            }
-            'w' if pane.is_some() => {
-                let _ = self.commands.send(ClientMsg::ClosePane {
-                    pane: pane.unwrap(),
-                });
-                true
-            }
-            // ⌘⇧M — toggle window maximize. macOS reserves ⌘M for
-            // minimize-to-dock (which we never want to fight) so the
-            // chord uses Shift. The PTY grid resize follows via the
-            // existing WindowEvent::Resized handler, so opening or
-            // closing the maximized window reflows panes correctly.
-            'm' if shift => {
+            Action::ToggleMaximize => {
                 let now_maxed = !self.window.is_maximized();
                 self.window.set_maximized(now_maxed);
-                true
             }
-            // ⌘⇧X — wipe every session on the daemon. Destructive
-            // (kills all shells across every named session + clears
-            // redb state), so it gates behind a confirmation modal.
-            // We can't reuse ⌘⇧Q because macOS reserves it globally
-            // for Log Out; X is unused by macOS and reads as
-            // "exterminate", which fits the action.
-            'x' if shift => {
+            Action::ClearAllSessions => {
                 self.mode = Mode::Confirm {
                     message: "clear ALL sessions on the server? this kills every shell.",
                     on_confirm: ConfirmAction::ClearAllSessions,
                 };
-                true
             }
-            // AI sidecar pane: ⌘i toggles. First press opens an AI
-            // split (horizontal; ⌘⇧i opens it as a vertical split);
-            // subsequent presses close the most-recent AI pane. When
-            // the user is in copy-mode with a selection, the selected
-            // text rides along as the first prompt via `PYRE_AI_SEED`.
-            'i' if pane.is_some() => {
+            Action::AiRight | Action::AiDown => {
+                let from = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
                 if let Some(victim) = self.find_ai_pane_to_close() {
                     let _ = self.commands.send(ClientMsg::ClosePane { pane: victim });
                     self.ai_panes.remove(&victim);
                 } else {
-                    let from = pane.unwrap();
-                    // Mirrors ⌘d / ⌘⇧d: plain ⌘i = right split
-                    // (Vertical divider), ⌘⇧i = below (Horizontal
-                    // divider). See split-direction comment above.
-                    let dir = if shift {
+                    let dir = if action == Action::AiDown {
                         SplitDir::Horizontal
                     } else {
                         SplitDir::Vertical
@@ -2327,29 +2244,156 @@ impl State {
                     let seed = self.copy_mode_selection_text();
                     self.send_ai_split(from, dir, seed);
                 }
+            }
+            Action::Help => {
+                self.mode = Mode::Help {
+                    query: String::new(),
+                };
+            }
+            Action::Copy => self.copy_selection_to_clipboard(),
+            Action::Paste => self.paste_from_clipboard(),
+            Action::Quit => self.quit_requested = true,
+            Action::ScrollUp
+            | Action::ScrollDown
+            | Action::ScrollPageUp
+            | Action::ScrollPageDown
+            | Action::ScrollHalfUp
+            | Action::ScrollHalfDown
+            | Action::ScrollBottom => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                if let Some(t) = self.panes.get_mut(&p) {
+                    let rows = t.size().0.max(2);
+                    match action {
+                        Action::ScrollUp => {
+                            t.scroll_history_up(1);
+                        }
+                        Action::ScrollDown => {
+                            t.scroll_history_down(1);
+                        }
+                        Action::ScrollPageUp => {
+                            t.scroll_history_up(rows - 1);
+                        }
+                        Action::ScrollPageDown => {
+                            t.scroll_history_down(rows - 1);
+                        }
+                        Action::ScrollHalfUp => {
+                            t.scroll_history_up(rows / 2);
+                        }
+                        Action::ScrollHalfDown => {
+                            t.scroll_history_down(rows / 2);
+                        }
+                        _ => t.snap_to_bottom(),
+                    }
+                }
+            }
+            Action::Mode(m) => {
+                if m == "normal" {
+                    self.key_mode = None;
+                } else if self.keymap.has_mode(&m) {
+                    self.key_mode = Some(m);
+                } else {
+                    return Some(format!("no key mode named {m}"));
+                }
+            }
+            Action::NewTab
+            | Action::CloseTab
+            | Action::NextTab
+            | Action::PrevTab
+            | Action::GoToTab(_)
+            | Action::RenameTab
+            | Action::ToggleSync
+            | Action::Zoom
+            | Action::BreakPane
+            | Action::MoveTab(_) => {
+                return Some(format!("{} is not available yet", action.label()));
+            }
+            Action::Nop => {}
+        }
+        None
+    }
+
+    /// Cell rect of a pane in the current layout.
+    fn pane_rect(&self, id: PaneId) -> Option<pyre_mux::Rect> {
+        let tree = self.tree.as_ref()?;
+        let rect = pyre_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
+        tree.layout(rect)
+            .into_iter()
+            .find(|(p, _)| *p == id)
+            .map(|(_, r)| r)
+    }
+
+    /// The pane after the focused one in layout order (wrapping).
+    fn next_pane_in_layout(&self) -> Option<PaneId> {
+        let tree = self.tree.as_ref()?;
+        let rect = pyre_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
+        let ids: Vec<PaneId> = tree.layout(rect).into_iter().map(|(p, _)| p).collect();
+        let cur = self.focused_pane?;
+        let idx = ids.iter().position(|p| *p == cur)?;
+        ids.get((idx + 1) % ids.len()).copied()
+    }
+
+    /// ⌘p: open the file picker, reusing a walk from the last minute.
+    fn open_file_picker(&mut self) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        if let Some((ccwd, at, items)) = &self.walk_cache
+            && *ccwd == cwd
+            && at.elapsed() < std::time::Duration::from_secs(60)
+        {
+            self.mode = Mode::Finder(FinderState::new_files(cwd, items.clone()));
+            self.blink_anchor = Instant::now();
+            return;
+        }
+        let mut fs = FinderState::new_files(cwd.clone(), Arc::new(Vec::new()));
+        fs.pending = true;
+        self.mode = Mode::Finder(fs);
+        self.blink_anchor = Instant::now();
+        let proxy = self.proxy.clone();
+        let worker_cwd = cwd.clone();
+        std::thread::Builder::new()
+            .name("pyre-walker".into())
+            .spawn(move || {
+                const MAX: usize = 50_000;
+                let mut items = pyre_finder::walk_files(&worker_cwd);
+                let truncated = items.len() > MAX;
+                if truncated {
+                    items.truncate(MAX);
+                }
+                let _ = proxy.send_event(UserEvent::FilesScanned {
+                    cwd: worker_cwd,
+                    items,
+                    truncated,
+                });
+            })
+            .ok();
+    }
+
+    /// Key-binding dispatch for terminal mode. Returns true if the event
+    /// was consumed (bound, or swallowed by an active key mode).
+    fn dispatch_keymap(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let Some(chord) = KeyChord::from_event(event, self.mods) else {
+            return false;
+        };
+        let actions: Option<Vec<Action>> = self
+            .keymap
+            .lookup(self.key_mode.as_deref(), &chord)
+            .map(|a| a.to_vec());
+        match actions {
+            Some(acts) => {
+                for a in acts {
+                    if let Some(err) = self.run_action(a) {
+                        tracing::info!(%err, "action");
+                    }
+                }
                 true
             }
-            // Pane focus: ⌘h/j/k/l. (⌘h normally hides the app on macOS —
-            // we shadow it while pyre is focused, which we'd rather have
-            // than two-modifier resize chords every developer guesses wrong.)
-            'h' => {
-                let _ = self.commands.send(ClientMsg::FocusMove(FocusMove::Left));
-                true
-            }
-            'j' => {
-                let _ = self.commands.send(ClientMsg::FocusMove(FocusMove::Down));
-                true
-            }
-            'k' => {
-                let _ = self.commands.send(ClientMsg::FocusMove(FocusMove::Up));
-                true
-            }
-            'l' => {
-                let _ = self.commands.send(ClientMsg::FocusMove(FocusMove::Right));
-                true
-            }
-            // Resize lives on ⌘⇧ + arrow keys (handled above).
-            _ => false,
+            None => match &self.key_mode {
+                // In a mode, unbound keys don't reach the shell.
+                Some(m) => !self.keymap.is_passthrough(m),
+                None => false,
+            },
         }
     }
 
@@ -2366,7 +2410,7 @@ impl State {
                     self.paste_from_clipboard();
                     return;
                 }
-                if self.dispatch_command_chord(&event) {
+                if self.dispatch_keymap(&event) {
                     self.window.request_redraw();
                     return;
                 }
@@ -2890,7 +2934,7 @@ impl State {
                         let result = buffer.submit();
                         match result {
                             Ok(cmd) => {
-                                if let Some(err) = self.dispatch_palette_command(cmd) {
+                                if let Some(err) = self.run_action(cmd) {
                                     self.mode = Mode::Palette {
                                         buffer,
                                         error: Some(err),
@@ -3649,6 +3693,12 @@ impl State {
             t.set_default_cursor_style(self.default_cursor);
         }
         self.renderer.set_padding(cfg.window.padding);
+        self.keymap = Keymap::from_config(&cfg.keys);
+        if let Some(m) = &self.key_mode
+            && !self.keymap.has_mode(m)
+        {
+            self.key_mode = None;
+        }
 
         self.mouse_enabled = cfg.mouse.enabled;
         if !cfg.mouse.enabled {
@@ -4013,185 +4063,54 @@ fn format_session_row(info: &pyre_protocol::SessionInfo, current_session: Option
 /// instructions lives in the help overlay (⌘?). Chips are lowercase to match
 /// the keys you actually press (⌘ is the leader; no need to hold shift for
 /// most commands).
-fn hint_chips_for_mode(mode: &Mode) -> Vec<HintChip<'static>> {
+fn hint_chips_for_mode(mode: &Mode) -> Vec<(String, String)> {
     match mode {
-        Mode::Terminal => vec![
-            HintChip {
-                key: "⌘?",
-                desc: "full help",
-            },
-            HintChip {
-                key: "⌘d",
-                desc: "new split →",
-            },
-            HintChip {
-                key: "⌘⇧d",
-                desc: "new split ↓",
-            },
-            HintChip {
-                key: "⌘i",
-                desc: "AI split →",
-            },
-            HintChip {
-                key: "⌘⇧i",
-                desc: "AI split ↓",
-            },
-            HintChip {
-                key: "⌘w",
-                desc: "close pane",
-            },
-            HintChip {
-                key: "⌘hjkl",
-                desc: "focus pane",
-            },
-            HintChip {
-                key: "⌘⇧←→↑↓",
-                desc: "resize",
-            },
-            HintChip {
-                key: "⌘p",
-                desc: "open file",
-            },
-            HintChip {
-                key: "⌘f",
-                desc: "ripgrep",
-            },
-            HintChip {
-                key: "⌘o",
-                desc: "switch session",
-            },
-            HintChip {
-                key: "⌘⇧p",
-                desc: "command palette",
-            },
-            HintChip {
-                key: "⌘c ⌘v",
-                desc: "copy / paste",
-            },
-            HintChip {
-                key: "⌘b",
-                desc: "toggle borders",
-            },
-            HintChip {
-                key: "⌘⇧m",
-                desc: "toggle maximize",
-            },
-            HintChip {
-                key: "⌘.",
-                desc: "hide this bar",
-            },
-        ],
+        Mode::Terminal => Vec::new(),
         Mode::Help { .. } => vec![
-            HintChip {
-                key: "type",
-                desc: "filter help",
-            },
-            HintChip {
-                key: "Backspace",
-                desc: "delete char",
-            },
-            HintChip {
-                key: "Esc",
-                desc: "close help",
-            },
+            ("type".to_string(), "filter help".to_string()),
+            ("Backspace".to_string(), "delete char".to_string()),
+            ("Esc".to_string(), "close help".to_string()),
         ],
         Mode::Copy(_) => vec![
-            HintChip {
-                key: "hjkl or ←↓↑→",
-                desc: "move",
-            },
-            HintChip {
-                key: "0 $",
-                desc: "line start/end",
-            },
-            HintChip {
-                key: "g G",
-                desc: "top / bottom",
-            },
-            HintChip {
-                key: "v",
-                desc: "linear visual",
-            },
-            HintChip {
-                key: "Ctrl+v",
-                desc: "block visual (no trailing blanks)",
-            },
-            HintChip {
-                key: "y",
-                desc: "yank to clipboard",
-            },
-            HintChip {
-                key: "d",
-                desc: "stage file at cursor for delta diff (twice = run)",
-            },
-            HintChip {
-                key: "c",
-                desc: "cancel diff staging",
-            },
-            HintChip {
-                key: "t",
-                desc: "gtrash put file at cursor",
-            },
-            HintChip {
-                key: "Esc",
-                desc: "exit copy mode",
-            },
+            ("hjkl or ←↓↑→".to_string(), "move".to_string()),
+            ("0 $".to_string(), "line start/end".to_string()),
+            ("g G".to_string(), "top / bottom".to_string()),
+            ("v".to_string(), "linear visual".to_string()),
+            (
+                "Ctrl+v".to_string(),
+                "block visual (no trailing blanks)".to_string(),
+            ),
+            ("y".to_string(), "yank to clipboard".to_string()),
+            (
+                "d".to_string(),
+                "stage file at cursor for delta diff (twice = run)".to_string(),
+            ),
+            ("c".to_string(), "cancel diff staging".to_string()),
+            ("t".to_string(), "gtrash put file at cursor".to_string()),
+            ("Esc".to_string(), "exit copy mode".to_string()),
         ],
         Mode::Palette { .. } => vec![
-            HintChip {
-                key: "Enter",
-                desc: "run",
-            },
-            HintChip {
-                key: "Esc",
-                desc: "cancel",
-            },
-            HintChip {
-                key: "try",
-                desc: "sp · vsp · close · focus h|j|k|l",
-            },
+            ("Enter".to_string(), "run".to_string()),
+            ("Esc".to_string(), "cancel".to_string()),
+            (
+                "try".to_string(),
+                "sp · vsp · close · focus h|j|k|l".to_string(),
+            ),
         ],
         Mode::PaneRename { .. } => vec![
-            HintChip {
-                key: "type",
-                desc: "edit pane label",
-            },
-            HintChip {
-                key: "Enter",
-                desc: "save",
-            },
-            HintChip {
-                key: "Esc",
-                desc: "cancel",
-            },
+            ("type".to_string(), "edit pane label".to_string()),
+            ("Enter".to_string(), "save".to_string()),
+            ("Esc".to_string(), "cancel".to_string()),
         ],
         Mode::Finder(_) => vec![
-            HintChip {
-                key: "type",
-                desc: "fuzzy filter",
-            },
-            HintChip {
-                key: "↑↓",
-                desc: "navigate",
-            },
-            HintChip {
-                key: "Enter",
-                desc: "open",
-            },
-            HintChip {
-                key: "Esc",
-                desc: "cancel",
-            },
+            ("type".to_string(), "fuzzy filter".to_string()),
+            ("↑↓".to_string(), "navigate".to_string()),
+            ("Enter".to_string(), "open".to_string()),
+            ("Esc".to_string(), "cancel".to_string()),
         ],
         Mode::Confirm { .. } => vec![
-            HintChip {
-                key: "y / Enter",
-                desc: "confirm — destructive",
-            },
-            HintChip {
-                key: "n / Esc",
-                desc: "cancel",
-            },
+            ("y / Enter".to_string(), "confirm — destructive".to_string()),
+            ("n / Esc".to_string(), "cancel".to_string()),
         ],
     }
 }

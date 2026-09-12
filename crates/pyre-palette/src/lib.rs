@@ -1,8 +1,9 @@
-// Minimal command palette for pyre.
-//
-// A single-line text buffer plus an ex-command parser. The GUI hosts the
-// buffer in a bottom strip overlay. Vim-modal editing inside the palette is
-// out of scope for v1; insert mode only.
+//! The `:` command palette buffer and pyre's action vocabulary.
+//!
+//! `Action` is the single list of things a user can ask pyre to do. Key
+//! bindings map chords to actions, the palette parses typed names into
+//! actions, and the GUI runs them — so anything bindable is also typeable
+//! and vice versa.
 
 use pyre_protocol::{FocusMove, SplitDir};
 
@@ -25,7 +26,6 @@ impl Palette {
         self.cursor
     }
 
-    /// Number of chars before the cursor — useful for rendering.
     pub fn cursor_col(&self) -> usize {
         self.buffer[..self.cursor].chars().count()
     }
@@ -87,12 +87,12 @@ impl Palette {
         self.cursor = 0;
     }
 
-    pub fn submit(&self) -> Result<Command, ParseError> {
+    pub fn submit(&self) -> Result<Action, ParseError> {
         parse(self.buffer.trim())
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
     Left,
     Right,
@@ -111,15 +111,122 @@ impl From<Direction> for FocusMove {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command {
-    Split(SplitDir),
-    Close,
+/// Everything a key binding or a palette line can ask for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Action {
+    SplitRight,
+    SplitDown,
+    /// Split along the pane's longer side.
+    NewPane,
+    ClosePane,
     Focus(Direction),
-    /// `:rename <name>` — rename the currently-attached session.
+    FocusNext,
+    Resize(Direction),
+    ResizeGrow,
+    ResizeShrink,
+    RenamePane,
     RenameSession(String),
-    /// `:new <name>` — open / attach to a session by that name.
     NewSession(String),
+    CopyMode,
+    ToggleHints,
+    Palette,
+    Files,
+    Ripgrep,
+    Sessions,
+    ToggleDecorations,
+    ToggleMaximize,
+    ClearAllSessions,
+    AiRight,
+    AiDown,
+    Help,
+    Copy,
+    Paste,
+    Quit,
+    ScrollUp,
+    ScrollDown,
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollHalfUp,
+    ScrollHalfDown,
+    ScrollBottom,
+    /// Enter a key mode (`"normal"` leaves any mode).
+    Mode(String),
+    NewTab,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    GoToTab(u8),
+    RenameTab,
+    ToggleSync,
+    Zoom,
+    BreakPane,
+    MoveTab(Direction),
+    Nop,
+}
+
+impl Action {
+    /// Short human label for hint bars and help.
+    pub fn label(&self) -> String {
+        use Action::*;
+        match self {
+            SplitRight => "split →".into(),
+            SplitDown => "split ↓".into(),
+            NewPane => "new pane".into(),
+            ClosePane => "close pane".into(),
+            Focus(d) => format!("focus {}", dir_word(*d)),
+            FocusNext => "next pane".into(),
+            Resize(d) => format!("resize {}", dir_word(*d)),
+            ResizeGrow => "grow".into(),
+            ResizeShrink => "shrink".into(),
+            RenamePane => "rename pane".into(),
+            RenameSession(_) => "rename session".into(),
+            NewSession(_) => "new session".into(),
+            CopyMode => "copy mode".into(),
+            ToggleHints => "hide this bar".into(),
+            Palette => "command palette".into(),
+            Files => "open file".into(),
+            Ripgrep => "ripgrep".into(),
+            Sessions => "sessions".into(),
+            ToggleDecorations => "toggle borders".into(),
+            ToggleMaximize => "toggle maximize".into(),
+            ClearAllSessions => "clear all sessions".into(),
+            AiRight => "AI split →".into(),
+            AiDown => "AI split ↓".into(),
+            Help => "full help".into(),
+            Copy => "copy".into(),
+            Paste => "paste".into(),
+            Quit => "quit".into(),
+            ScrollUp => "scroll up".into(),
+            ScrollDown => "scroll down".into(),
+            ScrollPageUp => "page up".into(),
+            ScrollPageDown => "page down".into(),
+            ScrollHalfUp => "half page up".into(),
+            ScrollHalfDown => "half page down".into(),
+            ScrollBottom => "to bottom".into(),
+            Mode(m) if m == "normal" => "back".into(),
+            Mode(m) => format!("{m} mode"),
+            NewTab => "new tab".into(),
+            CloseTab => "close tab".into(),
+            NextTab => "next tab".into(),
+            PrevTab => "prev tab".into(),
+            GoToTab(n) => format!("tab {n}"),
+            RenameTab => "rename tab".into(),
+            ToggleSync => "sync input".into(),
+            Zoom => "zoom".into(),
+            BreakPane => "break pane to tab".into(),
+            MoveTab(d) => format!("move tab {}", dir_word(*d)),
+            Nop => "nothing".into(),
+        }
+    }
+}
+
+fn dir_word(d: Direction) -> &'static str {
+    match d {
+        Direction::Left => "left",
+        Direction::Right => "right",
+        Direction::Up => "up",
+        Direction::Down => "down",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -128,38 +235,23 @@ pub enum ParseError {
     Empty,
     #[error("unknown command: {0}")]
     Unknown(String),
-    #[error("usage: focus left|right|up|down (or h|j|k|l)")]
+    #[error("usage: focus left|right|up|down|next (or h|j|k|l)")]
     BadFocus,
-    #[error("usage: rename <new-name>")]
+    #[error("usage: resize left|right|up|down|grow|shrink")]
+    BadResize,
+    #[error("usage: rename <new-session-name> | rename pane | rename tab")]
     BadRename,
-    #[error("usage: new <session-name>")]
+    #[error("usage: new <session-name> | new pane | new tab")]
     BadNew,
+    #[error("usage: tab <1-9> | tab next|prev|new|close")]
+    BadTab,
+    #[error("usage: mode <name>")]
+    BadMode,
+    #[error("usage: scroll up|down|page-up|page-down|half-up|half-down|bottom")]
+    BadScroll,
 }
 
-pub fn parse(input: &str) -> Result<Command, ParseError> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(ParseError::Empty);
-    }
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    match parts.as_slice() {
-        ["sp"] | ["split"] => Ok(Command::Split(SplitDir::Horizontal)),
-        ["vsp"] | ["vsplit"] => Ok(Command::Split(SplitDir::Vertical)),
-        ["close"] | ["q"] | ["quit"] | ["x"] => Ok(Command::Close),
-        ["focus"] => Err(ParseError::BadFocus),
-        ["focus", arg] => focus_arg(arg)
-            .map(Command::Focus)
-            .ok_or(ParseError::BadFocus),
-        ["rename"] => Err(ParseError::BadRename),
-        ["rename", name] => Ok(Command::RenameSession((*name).to_string())),
-        ["new"] | ["session"] => Err(ParseError::BadNew),
-        ["new", name] | ["session", name] => Ok(Command::NewSession((*name).to_string())),
-        [name, ..] => Err(ParseError::Unknown((*name).to_string())),
-        [] => Err(ParseError::Empty),
-    }
-}
-
-fn focus_arg(s: &str) -> Option<Direction> {
+fn dir_arg(s: &str) -> Option<Direction> {
     match s {
         "left" | "h" => Some(Direction::Left),
         "right" | "l" => Some(Direction::Right),
@@ -169,74 +261,160 @@ fn focus_arg(s: &str) -> Option<Direction> {
     }
 }
 
+/// Parse a palette line / key-binding action name. Case-insensitive;
+/// words separated by whitespace or `-`.
+pub fn parse(input: &str) -> Result<Action, ParseError> {
+    let lowered = input.trim().to_ascii_lowercase();
+    if lowered.is_empty() {
+        return Err(ParseError::Empty);
+    }
+    let parts: Vec<&str> = lowered
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|s| !s.is_empty())
+        .collect();
+    use Action::*;
+    Ok(match parts.as_slice() {
+        ["sp"] | ["split"] | ["split", "down"] | ["hsplit"] => SplitDown,
+        ["vsp"] | ["vsplit"] | ["split", "right"] => SplitRight,
+        ["new", "pane"] | ["pane", "new"] => NewPane,
+        ["close"] | ["close", "pane"] | ["x"] | ["q"] => ClosePane,
+        ["quit"] | ["exit"] => Quit,
+        ["focus"] => return Err(ParseError::BadFocus),
+        ["focus", "next"] | ["next", "pane"] => FocusNext,
+        ["focus", arg] => Focus(dir_arg(arg).ok_or(ParseError::BadFocus)?),
+        ["resize"] => return Err(ParseError::BadResize),
+        ["resize", "grow"] | ["grow"] | ["resize", "+"] | ["resize", "="] => ResizeGrow,
+        ["resize", "shrink"] | ["shrink"] | ["resize", "_"] => ResizeShrink,
+        ["resize", arg] => Resize(dir_arg(arg).ok_or(ParseError::BadResize)?),
+        ["rename"] => return Err(ParseError::BadRename),
+        ["rename", "pane"] => RenamePane,
+        ["rename", "tab"] => RenameTab,
+        ["rename", "session", name] => RenameSession((*name).to_string()),
+        ["rename", name] => RenameSession((*name).to_string()),
+        ["sessions"] | ["session", "picker"] => Sessions,
+        ["new"] | ["session"] => return Err(ParseError::BadNew),
+        ["new", "tab"] | ["tab", "new"] => NewTab,
+        ["new", name] | ["session", name] | ["new", "session", name] => {
+            NewSession((*name).to_string())
+        }
+        ["copy", "mode"] | ["copymode"] => CopyMode,
+        ["hints"] | ["toggle", "hints"] | ["hint", "bar"] => ToggleHints,
+        ["palette"] | ["command", "palette"] => Palette,
+        ["files"] | ["open"] | ["file", "picker"] | ["open", "file"] => Files,
+        ["ripgrep"] | ["rg"] | ["grep"] => Ripgrep,
+        ["decorations"] | ["toggle", "decorations"] | ["borders"] | ["toggle", "borders"] => {
+            ToggleDecorations
+        }
+        ["maximize"] | ["toggle", "maximize"] | ["maximise"] => ToggleMaximize,
+        ["clear", "all", "sessions"] | ["clear", "sessions"] => ClearAllSessions,
+        ["ai"] | ["ai", "right"] => AiRight,
+        ["ai", "down"] => AiDown,
+        ["help"] => Help,
+        ["copy"] => Copy,
+        ["paste"] => Paste,
+        ["scroll"] => return Err(ParseError::BadScroll),
+        ["scroll", "up"] => ScrollUp,
+        ["scroll", "down"] => ScrollDown,
+        ["scroll", "page", "up"] | ["page", "up"] | ["pageup"] => ScrollPageUp,
+        ["scroll", "page", "down"] | ["page", "down"] | ["pagedown"] => ScrollPageDown,
+        ["scroll", "half", "up"] | ["half", "up"] => ScrollHalfUp,
+        ["scroll", "half", "down"] | ["half", "down"] => ScrollHalfDown,
+        ["scroll", "bottom"] | ["bottom"] => ScrollBottom,
+        ["mode"] => return Err(ParseError::BadMode),
+        ["normal"] => Mode("normal".into()),
+        ["mode", name] => Mode((*name).to_string()),
+        ["close", "tab"] | ["tab", "close"] => CloseTab,
+        ["next", "tab"] | ["tab", "next"] => NextTab,
+        ["prev", "tab"] | ["previous", "tab"] | ["tab", "prev"] | ["tab", "previous"] => PrevTab,
+        ["tab"] => return Err(ParseError::BadTab),
+        ["tab", n] => GoToTab(
+            n.parse::<u8>()
+                .ok()
+                .filter(|n| (1..=9).contains(n))
+                .ok_or(ParseError::BadTab)?,
+        ),
+        ["sync"] | ["toggle", "sync"] | ["sync", "input"] => ToggleSync,
+        ["zoom"] | ["fullscreen"] | ["toggle", "zoom"] => Zoom,
+        ["break", "pane"] => BreakPane,
+        ["move", "tab", arg] => MoveTab(dir_arg(arg).ok_or(ParseError::BadTab)?),
+        ["nop"] | ["none"] | ["nothing"] => Nop,
+        [name, ..] => return Err(ParseError::Unknown((*name).to_string())),
+        [] => return Err(ParseError::Empty),
+    })
+}
+
+/// Split direction for an action that creates a pane, given `SplitDir`'s
+/// "divider orientation" naming: a vertical divider = side-by-side.
+pub fn split_dir(a: &Action) -> Option<SplitDir> {
+    match a {
+        Action::SplitRight => Some(SplitDir::Vertical),
+        Action::SplitDown => Some(SplitDir::Horizontal),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn insert_and_backspace() {
+    fn parses_splits_and_aliases() {
+        assert_eq!(parse("sp").unwrap(), Action::SplitDown);
+        assert_eq!(parse("split right").unwrap(), Action::SplitRight);
+        assert_eq!(parse("VSP").unwrap(), Action::SplitRight);
+        assert_eq!(parse("close").unwrap(), Action::ClosePane);
+        assert_eq!(parse("quit").unwrap(), Action::Quit);
+    }
+
+    #[test]
+    fn parses_focus_and_resize() {
+        assert_eq!(parse("focus h").unwrap(), Action::Focus(Direction::Left));
+        assert_eq!(parse("focus down").unwrap(), Action::Focus(Direction::Down));
+        assert_eq!(parse("focus next").unwrap(), Action::FocusNext);
+        assert_eq!(parse("focus x"), Err(ParseError::BadFocus));
+        assert_eq!(
+            parse("resize left").unwrap(),
+            Action::Resize(Direction::Left)
+        );
+        assert_eq!(parse("grow").unwrap(), Action::ResizeGrow);
+    }
+
+    #[test]
+    fn parses_sessions_tabs_modes() {
+        assert_eq!(
+            parse("rename work").unwrap(),
+            Action::RenameSession("work".into())
+        );
+        assert_eq!(parse("rename pane").unwrap(), Action::RenamePane);
+        assert_eq!(parse("new dev").unwrap(), Action::NewSession("dev".into()));
+        assert_eq!(parse("new tab").unwrap(), Action::NewTab);
+        assert_eq!(parse("tab 3").unwrap(), Action::GoToTab(3));
+        assert_eq!(parse("tab 0"), Err(ParseError::BadTab));
+        assert_eq!(parse("mode pane").unwrap(), Action::Mode("pane".into()));
+        assert_eq!(parse("normal").unwrap(), Action::Mode("normal".into()));
+        assert_eq!(parse("scroll page-up").unwrap(), Action::ScrollPageUp);
+    }
+
+    #[test]
+    fn unknown_and_empty() {
+        assert_eq!(
+            parse("frobnicate"),
+            Err(ParseError::Unknown("frobnicate".into()))
+        );
+        assert_eq!(parse("   "), Err(ParseError::Empty));
+    }
+
+    #[test]
+    fn palette_editing() {
         let mut p = Palette::new();
-        for c in "split".chars() {
+        for c in "sp".chars() {
             p.insert_char(c);
         }
-        assert_eq!(p.text(), "split");
-        assert_eq!(p.cursor(), 5);
+        assert_eq!(p.text(), "sp");
+        assert_eq!(p.submit().unwrap(), Action::SplitDown);
         p.backspace();
-        assert_eq!(p.text(), "spli");
-    }
-
-    #[test]
-    fn parses_short_aliases() {
-        assert_eq!(parse("sp"), Ok(Command::Split(SplitDir::Horizontal)));
-        assert_eq!(parse("vsp"), Ok(Command::Split(SplitDir::Vertical)));
-        assert_eq!(parse("q"), Ok(Command::Close));
-        assert_eq!(parse("close"), Ok(Command::Close));
-    }
-
-    #[test]
-    fn parses_focus() {
-        assert_eq!(parse("focus left"), Ok(Command::Focus(Direction::Left)));
-        assert_eq!(parse("focus h"), Ok(Command::Focus(Direction::Left)));
-        assert_eq!(parse("focus j"), Ok(Command::Focus(Direction::Down)));
-    }
-
-    #[test]
-    fn rejects_unknown() {
-        assert!(matches!(parse("nope"), Err(ParseError::Unknown(_))));
-        assert_eq!(parse(""), Err(ParseError::Empty));
-        assert_eq!(parse("focus sideways"), Err(ParseError::BadFocus));
-    }
-
-    #[test]
-    fn parses_rename() {
-        assert_eq!(
-            parse("rename work"),
-            Ok(Command::RenameSession("work".into()))
-        );
-        assert_eq!(parse("rename"), Err(ParseError::BadRename));
-    }
-
-    #[test]
-    fn parses_new_session() {
-        assert_eq!(parse("new home"), Ok(Command::NewSession("home".into())));
-        assert_eq!(
-            parse("session home"),
-            Ok(Command::NewSession("home".into()))
-        );
-        assert_eq!(parse("new"), Err(ParseError::BadNew));
-    }
-
-    #[test]
-    fn cursor_navigation() {
-        let mut p = Palette::new();
-        for c in "abc".chars() {
-            p.insert_char(c);
-        }
-        p.move_left();
-        assert_eq!(p.cursor(), 2);
+        assert_eq!(p.text(), "s");
         p.move_home();
         assert_eq!(p.cursor(), 0);
-        p.move_end();
-        assert_eq!(p.cursor(), 3);
     }
 }

@@ -163,6 +163,22 @@ The complete list is `⌘?` inside pyre — what follows is the most
 useful subset. macOS uses ⌘; Linux/Windows muscle memory works via
 `Ctrl+Shift` as a fallback.
 
+Bindings come from a preset plus your overrides in `config.toml`:
+
+```toml
+[keys]
+preset = "zellij"          # "pyre" (⌘ chords, default) or "zellij"
+"cmd+d" = "split down"     # any chord → an action (or a list of actions)
+[keys.modes.pane]          # zellij-style modes: ctrl+p enters "pane"
+"z" = ["zoom", "normal"]   # …then plain keys run actions; "normal" leaves
+```
+
+Action names are the same words the `⌘⇧p` palette accepts (`split
+right`, `focus left`, `new tab`, `mode scroll`, …). The `zellij` preset
+mirrors zellij's defaults: `Ctrl+p` pane, `Ctrl+t` tab, `Ctrl+n`
+resize, `Ctrl+s` scroll, `Ctrl+o` session, `Ctrl+g` lock, `Alt+hjkl`
+focus, and the ⌘ chords still work.
+
 ### Splits & panes
 
 | Chord          | Action                                                |

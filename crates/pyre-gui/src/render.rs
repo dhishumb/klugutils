@@ -229,6 +229,9 @@ pub struct WindowRender<'a> {
     /// diff. Shown in the title strip so the user has a visible marker
     /// that they've selected one and what it was.
     pub diff_staged: Option<&'a str>,
+    /// Active key mode (zellij-style), shown in the strip so the user knows
+    /// their keys aren't going to the shell right now.
+    pub key_mode: Option<&'a str>,
 }
 
 /// Optional palette overlay drawn at the bottom of the window.
@@ -963,6 +966,10 @@ impl Renderer {
                     format!("    ·  {name}  ·  {split_marker}")
                 }
                 None => "    ·  detached".to_string(),
+            };
+            let meta_text = match win.key_mode {
+                Some(m) => format!("{meta_text}  ·  [{}]", m.to_uppercase()),
+                None => meta_text,
             };
             let m_start = text.len();
             text.push_str(&meta_text);

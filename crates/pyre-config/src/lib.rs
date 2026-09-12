@@ -18,6 +18,23 @@ pub struct Config {
     pub shell: Shell,
     pub scrollback: Scrollback,
     pub bell: Bell,
+    pub keys: Keys,
+}
+
+/// `[keys]`: a preset plus overrides. Chords and action names are kept as
+/// strings here; the GUI parses them (it owns the key model) and logs
+/// anything it can't understand.
+/// `[(chord, actions)]` for one key mode.
+pub type ModeBinds = Vec<(String, Vec<String>)>;
+
+#[derive(Debug, Clone, Default)]
+pub struct Keys {
+    /// `"pyre"` (⌘ chords, default) or `"zellij"` (Ctrl-p/t/n/… modes).
+    pub preset: String,
+    /// Direct bindings: `("cmd+d", ["split right"])`.
+    pub direct: Vec<(String, Vec<String>)>,
+    /// Per-mode bindings: `("pane", [("d", ["split down", "normal"])])`.
+    pub modes: Vec<(String, ModeBinds)>,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +193,11 @@ impl Default for Config {
             shell: Shell::default(),
             scrollback: Scrollback::default(),
             bell: Bell::default(),
+            keys: Keys {
+                preset: "pyre".into(),
+                direct: Vec::new(),
+                modes: Vec::new(),
+            },
         }
     }
 }
@@ -198,6 +220,62 @@ struct RawConfig {
     scrollback: RawScrollback,
     #[serde(default)]
     bell: RawBell,
+    #[serde(default)]
+    keys: Option<toml::Value>,
+}
+
+/// `"action"` or `["action", "action"]` → list.
+fn action_list(v: &toml::Value) -> Option<Vec<String>> {
+    match v {
+        toml::Value::String(s) => Some(vec![s.clone()]),
+        toml::Value::Array(a) => a
+            .iter()
+            .map(|x| x.as_str().map(|s| s.to_string()))
+            .collect(),
+        _ => None,
+    }
+}
+
+fn parse_keys(v: &toml::Value) -> Keys {
+    let mut keys = Keys {
+        preset: "pyre".into(),
+        direct: Vec::new(),
+        modes: Vec::new(),
+    };
+    let Some(table) = v.as_table() else {
+        tracing::warn!("[keys] must be a table; ignoring");
+        return keys;
+    };
+    for (k, val) in table {
+        match k.as_str() {
+            "preset" => {
+                if let Some(p) = val.as_str() {
+                    keys.preset = p.to_string();
+                }
+            }
+            "modes" => {
+                let Some(modes) = val.as_table() else {
+                    tracing::warn!("[keys.modes] must be a table; ignoring");
+                    continue;
+                };
+                for (mode, binds) in modes {
+                    let Some(bt) = binds.as_table() else {
+                        continue;
+                    };
+                    let list: ModeBinds = bt
+                        .iter()
+                        .filter_map(|(chord, a)| action_list(a).map(|l| (chord.clone(), l)))
+                        .collect();
+                    keys.modes.push((mode.clone(), list));
+                }
+            }
+            chord => match action_list(val) {
+                Some(l) => keys.direct.push((chord.to_string(), l)),
+                None => tracing::warn!(chord, "[keys] value must be a string or list"),
+            },
+        }
+    }
+    keys
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -362,6 +440,9 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(b) = raw.cursor.blink {
         cfg.cursor.blink = b;
+    }
+    if let Some(k) = raw.keys.as_ref() {
+        cfg.keys = parse_keys(k);
     }
     // Preset first: it's the starting point. Apply BEFORE per-color overrides
     // so explicit `bg = "..."` in user config still wins. A preset swaps the
@@ -587,6 +668,39 @@ mod tests {
         assert_eq!(cfg.theme.ansi[4], [0x7a, 0xa2, 0xf7]); // cobalt blue
         assert_eq!(cfg.theme.ansi[9], [0xff, 0x9e, 0x64]); // bright red = pyre accent
         assert_eq!(cfg.font.size, 14.0);
+    }
+
+    #[test]
+    fn parses_keys_section() {
+        let dir = tempfile_dir();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[keys]
+preset = "zellij"
+"cmd+d" = "split down"
+"cmd+y" = ["zoom", "normal"]
+[keys.modes.pane]
+"z" = ["zoom", "normal"]
+"#,
+        )
+        .unwrap();
+        let cfg = load(&path);
+        assert_eq!(cfg.keys.preset, "zellij");
+        assert_eq!(cfg.keys.direct.len(), 2);
+        assert_eq!(cfg.keys.modes[0].0, "pane");
+        assert_eq!(
+            cfg.keys.modes[0].1[0].1,
+            vec!["zoom".to_string(), "normal".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn tempfile_dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pyre-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
     }
 
     #[test]
