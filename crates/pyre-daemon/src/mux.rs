@@ -237,12 +237,31 @@ impl Pane {
             std::thread::Builder::new()
                 .name(format!("pyred-pty-reader-{}", id.0))
                 .spawn(move || {
-                    let mut buf = [0u8; 8192];
+                    // 32 KiB reads; when a read comes back full there is
+                    // almost certainly more queued (a `cat`, a build log), so
+                    // keep reading up to the coalesce cap before publishing —
+                    // one frame on the socket instead of dozens. A short read
+                    // (an echoed keystroke, a prompt) publishes immediately,
+                    // so interactive latency is untouched.
+                    const READ_BUF: usize = 32 * 1024;
+                    const COALESCE_CAP: usize = 256 * 1024;
+                    let mut buf = vec![0u8; READ_BUF];
                     loop {
                         match std::io::Read::read(&mut reader, &mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
-                                let chunk = buf[..n].to_vec();
+                                let mut chunk = buf[..n].to_vec();
+                                let mut last = n;
+                                while last == READ_BUF && chunk.len() < COALESCE_CAP {
+                                    match std::io::Read::read(&mut reader, &mut buf) {
+                                        Ok(0) => break,
+                                        Ok(m) => {
+                                            chunk.extend_from_slice(&buf[..m]);
+                                            last = m;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
                                 if let Ok(mut t) = term.lock() {
                                     t.feed(&chunk);
                                     // The client's parser answers queries
@@ -299,8 +318,21 @@ impl Pane {
 
     pub async fn write_input(&self, bytes: &[u8]) -> std::io::Result<()> {
         let mut w = self.writer.lock().await;
-        w.write_all(bytes)?;
-        w.flush()
+        // The PTY writer is a plain blocking fd. If the child has stopped
+        // draining its input the write blocks; keep that off the async
+        // worker so other panes keep flowing.
+        tokio::task::block_in_place(|| {
+            w.write_all(bytes)?;
+            w.flush()
+        })
+    }
+
+    /// The reader thread has already reaped the child (EOF on the PTY).
+    pub fn has_exited(&self) -> bool {
+        self.child
+            .lock()
+            .map(|slot| slot.is_none())
+            .unwrap_or(false)
     }
 
     pub async fn resize(&self, rows: u16, cols: u16) {
@@ -740,7 +772,34 @@ async fn supervisor(session_arc: Arc<Mutex<Session>>, storage: Arc<Storage>) {
             }
             Ok(_) => {}
             Err(broadcast::error::RecvError::Closed) => break,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                // We may have missed a PaneExit. Anything whose child has
+                // already been reaped but is still in the tree is dead;
+                // close it now rather than leave a zombie pane forever.
+                let mut s = session_arc.lock().await;
+                let dead: Vec<PaneId> = s
+                    .panes
+                    .iter()
+                    .filter(|(_, p)| p.has_exited())
+                    .map(|(id, _)| *id)
+                    .collect();
+                let mut changed = false;
+                for id in dead {
+                    if s.tree.close(id) {
+                        s.panes.remove(&id);
+                        if s.focused == id {
+                            s.focused = leaves(&s.tree).first().copied().unwrap_or(id);
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    s.apply_layout().await;
+                    let snap = s.snapshot();
+                    let _ = s.events_tx.send(SessionEvent::Layout(snap));
+                    persist(&storage, &s);
+                }
+            }
         }
     }
 }

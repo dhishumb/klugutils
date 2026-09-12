@@ -15,7 +15,10 @@ use connection::handle_client;
 use mux::Mux;
 use storage::Storage;
 
-#[tokio::main(flavor = "current_thread")]
+// Multi-threaded so one client's PTY write or redb commit can't stall
+// every other session's output pump. Two workers is plenty: the daemon's
+// work is I/O fan-out, not compute.
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     // Cheap pre-runtime flag handling so `--version` / `--help` can
     // smoke-test cleanly without spinning up the listener (and so

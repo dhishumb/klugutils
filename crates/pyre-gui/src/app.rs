@@ -80,6 +80,20 @@ pub struct DecodedImage {
 /// scrollback + the wgpu atlas.
 const IMAGE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
+/// `PYRE_LATENCY=1` — per-frame / per-keystroke timing lines. Read once;
+/// `std::env::var_os` takes the process env lock and this sits on the
+/// output and frame hot paths.
+fn latency_trace() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PYRE_LATENCY").is_some())
+}
+
+/// `PYRE_DUMP_PTY=1` — hex-dump every PTY chunk. Read once, as above.
+fn dump_pty() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PYRE_DUMP_PTY").is_some())
+}
+
 #[derive(Debug)]
 pub enum UserEvent {
     Server(ServerMsg),
@@ -915,14 +929,14 @@ impl ApplicationHandler<UserEvent> for App {
                     t.set_palette_colors(fg, bg, cur);
                     t
                 });
-                if std::env::var_os("PYRE_DUMP_PTY").is_some() {
+                if dump_pty() {
                     tracing::info!(
                         bytes_hex = %bytes_to_hex(&bytes),
                         bytes_str = %bytes_printable(&bytes),
                         "pty bytes"
                     );
                 }
-                if std::env::var_os("PYRE_LATENCY").is_some()
+                if latency_trace()
                     && let Some(t) = state.last_input_at.take()
                 {
                     let rt_us = t.elapsed().as_micros();
@@ -1031,7 +1045,7 @@ impl ApplicationHandler<UserEvent> for App {
                         bytes: responses,
                     });
                 }
-                if std::env::var_os("PYRE_DUMP_PTY").is_some() {
+                if dump_pty() {
                     let (rows, cols) = parser.size();
                     let (cr, cc) = parser.cursor();
                     tracing::info!(rows, cols, cursor_row = cr, cursor_col = cc, "after feed");
@@ -1823,8 +1837,11 @@ impl State {
             bell_flash,
         ) {
             tracing::warn!(error = ?e, "render failed");
+            // A skipped frame (surface reconfigured / acquire timeout)
+            // leaves stale pixels on screen; try again shortly.
+            self.window.request_redraw();
         }
-        if std::env::var_os("PYRE_LATENCY").is_some() {
+        if latency_trace() {
             tracing::info!(
                 render_us = render_start.elapsed().as_micros() as u64,
                 "frame"
@@ -2244,7 +2261,7 @@ impl State {
                 let enc = self.focused_key_encoding();
                 if let Some(bytes) = translate_key(&event, self.mods, enc) {
                     if let Some(pane) = self.focused_pane {
-                        if std::env::var_os("PYRE_LATENCY").is_some() {
+                        if latency_trace() {
                             tracing::info!(
                                 t_us = Instant::now().elapsed().as_micros() as u64,
                                 bytes = bytes.len(),

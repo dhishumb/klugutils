@@ -117,7 +117,9 @@ pub fn term_color_to_rgb(c: pyre_term::Color, default_is_fg: bool, theme: &Theme
 pub fn resolve_fg_bg(cell: &pyre_term::Cell, theme: &ThemeColors) -> ([u8; 3], [u8; 3]) {
     let mut fg = term_color_to_rgb(cell.fg(), true, theme);
     let bg = term_color_to_rgb(cell.bg(), false, theme);
-    let dial = std::env::var_os("PYRE_DIAL_BACK").is_some();
+    // Read once: this runs per cell per frame.
+    static DIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dial = *DIAL.get_or_init(|| std::env::var_os("PYRE_DIAL_BACK").is_some());
     if cell.faint() && !dial {
         fg = blend(fg, bg, 0.55);
     }

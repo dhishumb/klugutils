@@ -80,6 +80,9 @@ pub struct Renderer {
     help_buffer: Buffer,
     title_buffer: Buffer,
     title_last: String,
+    /// Last composed hint-bar text (+ width), so the strip is only
+    /// reshaped when a chord set or the window width changes.
+    hint_last: String,
 
     scale_factor: f32,
     logical_font_size: f32,
@@ -100,6 +103,8 @@ pub struct Renderer {
     /// shader to convert sRGB→linear before writing so the round-trip
     /// nets to the configured color.
     apply_srgb: bool,
+    /// A resize arrived since the last `surface.configure`.
+    surface_dirty: bool,
 }
 
 const PADDING_LOGICAL: f32 = 4.0;
@@ -110,6 +115,12 @@ const PADDING_LOGICAL: f32 = 4.0;
 /// `+1px` cell bg bleed, faint-blend, copy-mode cursor outline. Lets us
 /// A/B against another terminal to figure out which layer is masking a bug
 /// in the cell pipeline.
+/// `PYRE_LATENCY=1`: per-stage frame timing. Read once.
+fn latency_trace() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("PYRE_LATENCY").is_some())
+}
+
 fn dial_back() -> bool {
     static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHE.get_or_init(|| std::env::var_os("PYRE_DIAL_BACK").is_some())
@@ -308,15 +319,26 @@ impl Renderer {
         } else {
             CompositeAlphaMode::Opaque
         };
+        // Mailbox never blocks the event loop on vblank (a new frame
+        // simply replaces the queued one), which is what keeps typing
+        // responsive while a pane is flooding. Fall back to Fifo where
+        // the backend doesn't offer it, but with a one-frame queue so
+        // input-to-pixel stays short.
+        let present_mode = if caps.present_modes.contains(&PresentMode::Mailbox) {
+            PresentMode::Mailbox
+        } else {
+            PresentMode::Fifo
+        };
+        tracing::info!(?present_mode, "surface present mode");
         let config = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             width,
             height,
-            present_mode: PresentMode::Fifo,
+            present_mode,
             alpha_mode,
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 
@@ -371,6 +393,8 @@ impl Renderer {
             help_buffer,
             title_buffer,
             title_last: String::new(),
+            hint_last: String::new(),
+            surface_dirty: false,
             scale_factor,
             logical_font_size,
             logical_line_height,
@@ -418,14 +442,22 @@ impl Renderer {
             Metrics::new(self.font_size, self.line_height),
         );
         self.title_last.clear();
+        self.hint_last.clear();
     }
 
+    /// Record a new surface size. The actual `surface.configure` happens
+    /// lazily at the top of the next frame, so a live window drag (dozens
+    /// of `Resized` events per second) costs one reconfigure per drawn
+    /// frame instead of one per event.
     pub fn resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
         let width = size.width.max(1);
         let height = size.height.max(1);
+        if width == self.config.width && height == self.config.height {
+            return;
+        }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        self.surface_dirty = true;
     }
 
     pub fn cell_width(&self) -> f32 {
@@ -571,6 +603,10 @@ impl Renderer {
         bell_flash: bool,
     ) -> Result<()> {
         self.rects.clear();
+        let trace = latency_trace();
+        let t0 = std::time::Instant::now();
+        let mut t_panes_us = 0u64;
+        let mut t_overlays_us = 0u64;
 
         let multi = panes.len() > 1;
         let pane_total = panes.len();
@@ -610,6 +646,7 @@ impl Renderer {
         }
 
         // ---- Pass 1: update each pane's buffer + collect bg rects + borders.
+        let t_panes = std::time::Instant::now();
         for pr in panes {
             let pane_coverage = coverage.get(&pr.id);
             self.update_pane(
@@ -622,6 +659,10 @@ impl Renderer {
                 pane_coverage,
             );
         }
+        if trace {
+            t_panes_us = t_panes.elapsed().as_micros() as u64;
+        }
+        let t_overlays = std::time::Instant::now();
 
         // ---- Pass 2: build pane text areas — one per ROW per pane.
         let bounds_w = self.config.width as i32;
@@ -1296,27 +1337,34 @@ impl Renderer {
                 ranges.push((start..text.len(), 1));
             }
 
-            self.hint_buffer.set_size(
-                &mut self.font_system,
-                Some(self.config.width as f32 - self.padding * 2.0),
-                Some(self.line_height),
-            );
-            let spans_iter = ranges.iter().map(|(r, kind)| {
-                let attrs = match kind {
-                    0 => key_attrs,
-                    1 => desc_attrs,
-                    _ => sep_attrs,
-                };
-                (&text[r.clone()], attrs)
-            });
-            self.hint_buffer.set_rich_text(
-                &mut self.font_system,
-                spans_iter,
-                base,
-                Shaping::Advanced,
-            );
-            self.hint_buffer
-                .shape_until_scroll(&mut self.font_system, false);
+            // The strip changes only when the mode's chord set or the
+            // window width does; reshaping it every frame was one of the
+            // larger fixed costs of an idle blink frame.
+            let hint_key = format!("{}\u{0}{}", self.config.width, text);
+            if self.hint_last != hint_key {
+                self.hint_buffer.set_size(
+                    &mut self.font_system,
+                    Some(self.config.width as f32 - self.padding * 2.0),
+                    Some(self.line_height),
+                );
+                let spans_iter = ranges.iter().map(|(r, kind)| {
+                    let attrs = match kind {
+                        0 => key_attrs,
+                        1 => desc_attrs,
+                        _ => sep_attrs,
+                    };
+                    (&text[r.clone()], attrs)
+                });
+                self.hint_buffer.set_rich_text(
+                    &mut self.font_system,
+                    spans_iter,
+                    base,
+                    Shaping::Advanced,
+                );
+                self.hint_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                self.hint_last = hint_key;
+            }
 
             text_areas.push(TextArea {
                 buffer: &self.hint_buffer,
@@ -1659,6 +1707,11 @@ impl Renderer {
                 });
             }
         }
+        if trace {
+            t_overlays_us = t_overlays.elapsed().as_micros() as u64;
+        }
+        let t_gpu = std::time::Instant::now();
+        let text_areas_len = text_areas.len();
         self.image_pipeline.prepare(
             &self.device,
             &self.queue,
@@ -1680,10 +1733,26 @@ impl Renderer {
             )
             .context("text_renderer.prepare")?;
 
-        let frame = self
-            .surface
-            .get_current_texture()
-            .context("acquire frame")?;
+        if self.surface_dirty {
+            self.surface.configure(&self.device, &self.config);
+            self.surface_dirty = false;
+        }
+        let frame = match self.surface.get_current_texture() {
+            Ok(f) => f,
+            // The swapchain is stale (display sleep, monitor change, GPU
+            // reset, a resize we haven't applied). Reconfigure and skip
+            // this frame; the caller asks for another. Before this, every
+            // later frame failed the same way and the window went dead.
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                tracing::warn!("surface lost/outdated; reconfiguring");
+                self.surface.configure(&self.device, &self.config);
+                return Err(anyhow::anyhow!("surface reconfigured; frame skipped"));
+            }
+            Err(wgpu::SurfaceError::Timeout) => {
+                return Err(anyhow::anyhow!("surface acquire timed out; frame skipped"));
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context("acquire frame")),
+        };
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self
             .device
@@ -1746,9 +1815,22 @@ impl Renderer {
                 .render(&self.atlas, &self.viewport, &mut pass)
                 .context("text_renderer.render")?;
         }
+        let t_submit = std::time::Instant::now();
         self.queue.submit(std::iter::once(encoder.finish()));
         frame.present();
         self.atlas.trim();
+        if trace {
+            tracing::info!(
+                total_us = t0.elapsed().as_micros() as u64,
+                panes_us = t_panes_us,
+                overlays_us = t_overlays_us,
+                prepare_us = (t_submit - t_gpu).as_micros() as u64,
+                submit_us = t_submit.elapsed().as_micros() as u64,
+                text_areas = text_areas_len,
+                rects = self.rects.len(),
+                "frame stages"
+            );
+        }
         Ok(())
     }
 
