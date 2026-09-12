@@ -74,6 +74,8 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
 
     let mut session: Option<Arc<Mutex<Session>>> = None;
     let mut output_task: Option<tokio::task::JoinHandle<()>> = None;
+    static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let conn_id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     loop {
         let msg: ClientMsg = match read_frame(&mut reader).await {
@@ -95,14 +97,20 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     let mut mux = mux.lock().await;
                     mux.get_or_create(&name, rows, cols)?
                 };
+                // Leaving another session: stop counting our size there.
+                if let Some(prev) = session.take()
+                    && !Arc::ptr_eq(&prev, &sess)
+                {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::detach_client(&prev, &storage, conn_id).await;
+                }
 
                 // Sync window geometry, snapshot replays, subscribe — under
                 // the same lock so we don't miss any events between subscribe
                 // and the first forwarded event.
                 let (snapshot, replays, rx) = {
                     let mut s = sess.lock().await;
-                    s.cols = cols;
-                    s.rows = rows;
+                    s.set_client_size(conn_id, cols, rows);
                     s.apply_layout().await;
                     let rx = s.events_tx.subscribe();
                     let snap = s.snapshot();
@@ -148,7 +156,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             ClientMsg::ResizeWindow { cols, rows } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
-                    crate::mux::resize_window(s, &storage, cols, rows).await?;
+                    crate::mux::resize_window(s, &storage, conn_id, cols, rows).await?;
                 }
             }
 
@@ -499,6 +507,10 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
 
     if let Some(t) = output_task.take() {
         t.abort();
+    }
+    if let Some(s) = session.take() {
+        let storage = mux.lock().await.storage();
+        crate::mux::detach_client(&s, &storage, conn_id).await;
     }
     Ok(())
 }

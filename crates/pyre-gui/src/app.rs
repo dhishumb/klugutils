@@ -2561,6 +2561,15 @@ impl State {
                     dir: dir.map(Into::into),
                 });
             }
+            Action::Theme(name) => {
+                let Some(theme) = pyre_config::preset_theme(&name) else {
+                    return Some(format!(
+                        "unknown theme {name}; presets: {}",
+                        pyre_config::THEME_PRESETS.join(", ")
+                    ));
+                };
+                self.apply_theme(&theme);
+            }
             Action::Search => {
                 let p = match need_pane(pane) {
                     Ok(p) => p,
@@ -2723,6 +2732,20 @@ impl State {
         if !recent {
             self.write_context_file(pane);
         }
+    }
+
+    /// Apply a theme live: renderer colours, and the parsers' idea of the
+    /// default fg/bg/cursor (for OSC 10/11/12 replies).
+    fn apply_theme(&mut self, theme: &pyre_config::Theme) {
+        let colors: crate::palette::ThemeColors = theme.into();
+        self.renderer.set_theme(colors);
+        self.fg_rgb = theme.fg;
+        self.bg_rgb = theme.bg;
+        self.cursor_rgb = theme.cursor;
+        for t in self.panes.values_mut() {
+            t.set_palette_colors(theme.fg, theme.bg, theme.cursor);
+        }
+        self.window.request_redraw();
     }
 
     fn set_clipboard_text(&mut self, text: String) {

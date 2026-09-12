@@ -588,6 +588,21 @@ struct ThemePreset {
     ansi: [[u8; 3]; 16],
 }
 
+/// Names accepted by `[theme] preset` and the `theme` palette command.
+pub const THEME_PRESETS: &[&str] = &["pyre", "dracula", "one_dark"];
+
+/// The full theme for a preset name (defaults for everything else).
+pub fn preset_theme(name: &str) -> Option<Theme> {
+    let mut theme = Config::default().theme;
+    match name.to_ascii_lowercase().as_str() {
+        "pyre" => apply_preset(&mut theme, &PYRE_PRESET),
+        "dracula" => apply_preset(&mut theme, &DRACULA_PRESET),
+        "one_dark" | "onedark" | "one-dark" => apply_preset(&mut theme, &ONE_DARK_PRESET),
+        _ => return None,
+    }
+    Some(theme)
+}
+
 fn apply_preset(theme: &mut Theme, p: &ThemePreset) {
     theme.bg = p.bg;
     theme.fg = p.fg;

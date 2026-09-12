@@ -61,6 +61,10 @@ in pyre all day.
   pane into its own tab). The tab bar shows the attached session's
   windows; the strip meta shows `ZOOM` / `SYNC`. Persisted across
   daemon restarts. Protocol version 4.
+- Two windows on one session run at the smaller window's size and
+  grow back when it detaches (tmux semantics); before, the last
+  resize won and the other window was cut off.
+- `theme <name>` in the palette switches the colour preset live.
 - Scrollback search (`⌘⇧f`, palette `search`, zellij scroll-mode `s`):
   incremental, case-insensitive, matches highlighted, Enter / ⇧Enter
   step older / newer.

@@ -172,6 +172,8 @@ pub enum Action {
     CopyLastOutput,
     /// Incremental search through scrollback.
     Search,
+    /// Switch the colour theme live (`theme dracula`).
+    Theme(String),
     Nop,
 }
 
@@ -233,6 +235,7 @@ impl Action {
             PromptNext => "next prompt".into(),
             CopyLastOutput => "copy last output".into(),
             Search => "search scrollback".into(),
+            Theme(_) => "theme".into(),
             Nop => "nothing".into(),
         }
     }
@@ -364,6 +367,8 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["prompt", "next"] | ["next", "prompt"] => PromptNext,
         ["copy", "output"] | ["copy", "last", "output"] => CopyLastOutput,
         ["search"] | ["find"] => Search,
+        ["theme", name] => Theme((*name).to_string()),
+        ["theme"] => return Err(ParseError::Unknown("theme (needs a name)".into())),
         ["nop"] | ["none"] | ["nothing"] => Nop,
         [name, ..] => return Err(ParseError::Unknown((*name).to_string())),
         [] => return Err(ParseError::Empty),

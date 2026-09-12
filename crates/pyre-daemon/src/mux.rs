@@ -425,9 +425,43 @@ pub struct Session {
     pub events_tx: broadcast::Sender<SessionEvent>,
     /// User-set labels per pane (empty entries means "no override").
     pub pane_names: HashMap<PaneId, String>,
+    /// Window size of every attached client, by connection id. The
+    /// session runs at the smallest of them (tmux semantics) so a second,
+    /// smaller window doesn't cut off what the first one shows.
+    pub client_sizes: HashMap<u64, (u16, u16)>,
 }
 
 impl Session {
+    /// Record a client's window size; returns true if the session's
+    /// effective size changed.
+    pub fn set_client_size(&mut self, conn: u64, cols: u16, rows: u16) -> bool {
+        self.client_sizes.insert(conn, (cols.max(1), rows.max(1)));
+        self.recompute_size()
+    }
+
+    /// Forget a client; returns true if the effective size changed.
+    pub fn drop_client(&mut self, conn: u64) -> bool {
+        if self.client_sizes.remove(&conn).is_none() {
+            return false;
+        }
+        self.recompute_size()
+    }
+
+    fn recompute_size(&mut self) -> bool {
+        let Some((cols, rows)) = self
+            .client_sizes
+            .values()
+            .copied()
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+        else {
+            return false;
+        };
+        let changed = cols != self.cols || rows != self.rows;
+        self.cols = cols;
+        self.rows = rows;
+        changed
+    }
+
     pub fn rect(&self) -> Rect {
         Rect::new(0, 0, self.cols, self.rows)
     }
@@ -635,6 +669,7 @@ impl Mux {
             rows,
             events_tx,
             pane_names: HashMap::new(),
+            client_sizes: HashMap::new(),
         })
     }
 
@@ -711,6 +746,7 @@ impl Mux {
             rows,
             events_tx,
             pane_names,
+            client_sizes: HashMap::new(),
         })
     }
 
@@ -1082,17 +1118,34 @@ pub async fn resize_split(
 pub async fn resize_window(
     session: &Arc<Mutex<Session>>,
     storage: &Arc<Storage>,
+    conn: u64,
     cols: u16,
     rows: u16,
 ) -> Result<()> {
     let mut s = session.lock().await;
-    s.cols = cols;
-    s.rows = rows;
+    if !s.set_client_size(conn, cols, rows) {
+        // Another client is smaller; this one just learns the session size.
+        let snap = s.snapshot();
+        let _ = s.events_tx.send(SessionEvent::Layout(snap));
+        return Ok(());
+    }
     s.apply_layout().await;
     let snap = s.snapshot();
     let _ = s.events_tx.send(SessionEvent::Layout(snap));
     persist(storage, &s);
     Ok(())
+}
+
+/// A client went away (or moved to another session): drop its size and
+/// let the remaining clients grow back if it was the smallest.
+pub async fn detach_client(session: &Arc<Mutex<Session>>, storage: &Arc<Storage>, conn: u64) {
+    let mut s = session.lock().await;
+    if s.drop_client(conn) {
+        s.apply_layout().await;
+        let snap = s.snapshot();
+        let _ = s.events_tx.send(SessionEvent::Layout(snap));
+        persist(storage, &s);
+    }
 }
 
 /// Broadcast the layout after a window-level change and persist it.
