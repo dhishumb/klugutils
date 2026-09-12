@@ -8,9 +8,11 @@ use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer, notif
 use arboard::Clipboard;
 use pyre_core::input::{
     Key, KeyEncoding, Mods, MouseButton, MouseEventKind, key_to_bytes, mouse_to_bytes_sgr,
+    mouse_to_bytes_x10,
 };
 use pyre_mux::PaneTree;
 use pyre_protocol::{ClientMsg, FocusMove, LayoutSnapshot, PaneId, ServerMsg, SplitDir};
+use pyre_term::MouseMode;
 use pyre_term::Term;
 use tokio::sync::mpsc::UnboundedSender;
 use winit::application::ApplicationHandler;
@@ -489,6 +491,14 @@ struct State {
     pixel_scroll_accum: f32,
 
     left_pressed: bool,
+    /// A button press that was forwarded to an application with mouse
+    /// reporting on: `(pane, button)`. While set, motion is reported as a
+    /// drag to that pane and the release goes there too, even if the
+    /// cursor has left the pane. Cleared on release.
+    mouse_report: Option<(PaneId, MouseButton)>,
+    /// Last cell we reported motion for, so we send one event per cell
+    /// crossed rather than one per pixel.
+    mouse_last_cell: Option<(PaneId, u16, u16)>,
     selection: Option<Selection>,
     clipboard: Option<Clipboard>,
     /// Master toggle for mouse-driven UI (drag-select + copy, double/
@@ -765,6 +775,8 @@ impl ApplicationHandler<UserEvent> for App {
             cursor_px: PhysicalPosition::new(0.0, 0.0),
             pixel_scroll_accum: 0.0,
             left_pressed: false,
+            mouse_report: None,
+            mouse_last_cell: None,
             selection: None,
             clipboard,
             mouse_enabled: self.config.mouse.enabled,
@@ -1265,6 +1277,9 @@ impl ApplicationHandler<UserEvent> for App {
                     state.handle_divider_drag(position.x as f32, position.y as f32);
                     return;
                 }
+                if state.report_mouse_motion(position.x as f32, position.y as f32) {
+                    return;
+                }
                 if state.left_pressed
                     && let Some(rel) =
                         state.pane_relative_cell(position.x as f32, position.y as f32)
@@ -1273,6 +1288,28 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     sel.extend(CellPos::new(rel.1, rel.2));
                     state.window.request_redraw();
+                }
+            }
+
+            WindowEvent::MouseInput {
+                state: bstate,
+                button: wbutton @ (WMouseButton::Middle | WMouseButton::Right),
+                ..
+            } => {
+                let button = if matches!(wbutton, WMouseButton::Middle) {
+                    MouseButton::Middle
+                } else {
+                    MouseButton::Right
+                };
+                match bstate {
+                    ElementState::Pressed => {
+                        let px = state.cursor_px.x as f32;
+                        let py = state.cursor_px.y as f32;
+                        state.report_mouse_press(button, px, py);
+                    }
+                    ElementState::Released => {
+                        state.report_mouse_release(button);
+                    }
                 }
             }
 
@@ -1310,6 +1347,14 @@ impl ApplicationHandler<UserEvent> for App {
                     // resize instead of beginning a selection.
                     if let Some(drag) = state.divider_hit(px, py) {
                         state.resize_drag = Some(drag);
+                        return;
+                    }
+
+                    // An application that asked for mouse reporting gets
+                    // the click instead of pyre's selection — unless Shift
+                    // is held, which is the universal "let me select
+                    // anyway" override.
+                    if state.report_mouse_press(MouseButton::Left, px, py) {
                         return;
                     }
 
@@ -1353,6 +1398,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 ElementState::Released => {
                     state.left_pressed = false;
+                    if state.report_mouse_release(MouseButton::Left) {
+                        return;
+                    }
                     // End an in-progress divider drag, if any. Cleared
                     // unconditionally — gating happens at press time, so
                     // by the time we get here resize_drag is either Some
@@ -1403,6 +1451,24 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+        // A program that sent BSU (DEC 2026) and then stalled must not
+        // leave its pane frozen: release anything held past the timeout,
+        // and make sure we wake up to check even with no other events.
+        let mut sync_pending = false;
+        let mut released = false;
+        for t in state.panes.values_mut() {
+            released |= t.flush_expired_sync();
+            sync_pending |= t.synchronized();
+        }
+        if released {
+            state.window.request_redraw();
+        }
+        if sync_pending && !state.focused {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                Instant::now() + std::time::Duration::from_millis(1100),
+            ));
+            return;
+        }
         if state.focused {
             let now_blink = blink_state(state.blink_anchor, state.blink_half_period_ms);
             if now_blink != state.last_blink_on {
@@ -2917,6 +2983,151 @@ impl State {
     /// Read the system clipboard and send to the focused pane, wrapping in
     /// bracketed paste (\x1b[200~ … \x1b[201~) when the focused parser has
     /// DEC mode 2004 enabled.
+    fn current_mods(&self) -> Mods {
+        Mods {
+            ctrl: self.mods.control_key(),
+            alt: self.mods.alt_key(),
+            shift: self.mods.shift_key(),
+        }
+    }
+
+    /// Encode a mouse event for `pane` in whichever flavour its
+    /// application negotiated and send it. Returns false if the pane
+    /// isn't reporting the mouse at all.
+    fn send_mouse(
+        &self,
+        pane: PaneId,
+        button: MouseButton,
+        kind: MouseEventKind,
+        col: u16,
+        row: u16,
+    ) -> bool {
+        let Some(t) = self.panes.get(&pane) else {
+            return false;
+        };
+        let mode = t.mouse_mode();
+        if mode == MouseMode::Off {
+            return false;
+        }
+        // X10 (DEC 9) is presses only.
+        if mode == MouseMode::X10 && kind != MouseEventKind::Press {
+            return true;
+        }
+        let mods = self.current_mods();
+        let bytes = if t.mouse_sgr() {
+            mouse_to_bytes_sgr(button, kind, col, row, mods)
+        } else {
+            mouse_to_bytes_x10(button, kind, col, row, mods)
+        };
+        let _ = self.commands.send(ClientMsg::SendInput { pane, bytes });
+        true
+    }
+
+    /// Forward a button press to the application under the cursor if it
+    /// asked for mouse reporting and Shift isn't held. Focuses that pane
+    /// first, the way tmux does. Returns true if the press was consumed.
+    fn report_mouse_press(&mut self, button: MouseButton, px: f32, py: f32) -> bool {
+        if self.mods.shift_key() {
+            return false;
+        }
+        let Some((pane, col, row)) = self.pane_relative_cell(px, py) else {
+            return false;
+        };
+        if !self.send_mouse(pane, button, MouseEventKind::Press, col, row) {
+            return false;
+        }
+        if Some(pane) != self.focused_pane {
+            let _ = self.commands.send(ClientMsg::FocusPane { pane });
+        }
+        self.mouse_report = Some((pane, button));
+        self.mouse_last_cell = Some((pane, col, row));
+        true
+    }
+
+    /// Release goes to the pane that got the press, at the cursor's
+    /// current cell clamped into that pane. Returns true if consumed.
+    fn report_mouse_release(&mut self, button: MouseButton) -> bool {
+        let Some((pane, pressed)) = self.mouse_report else {
+            return false;
+        };
+        if pressed != button {
+            return false;
+        }
+        self.mouse_report = None;
+        let (col, row) = self.cell_in_pane(pane, self.cursor_px.x as f32, self.cursor_px.y as f32);
+        self.send_mouse(pane, button, MouseEventKind::Release, col, row);
+        self.mouse_last_cell = None;
+        true
+    }
+
+    /// Motion: a drag to the pressed pane (DEC 1002 / 1003), or bare
+    /// motion to the pane under the cursor (DEC 1003 only). One event per
+    /// cell crossed. Returns true if the motion belonged to an app.
+    fn report_mouse_motion(&mut self, px: f32, py: f32) -> bool {
+        if let Some((pane, button)) = self.mouse_report {
+            let (col, row) = self.cell_in_pane(pane, px, py);
+            if self.mouse_last_cell == Some((pane, col, row)) {
+                return true;
+            }
+            let wants_drag = self
+                .panes
+                .get(&pane)
+                .map(|t| {
+                    matches!(
+                        t.mouse_mode(),
+                        MouseMode::ButtonMotion | MouseMode::AnyMotion
+                    )
+                })
+                .unwrap_or(false);
+            if wants_drag {
+                self.send_mouse(pane, button, MouseEventKind::Drag, col, row);
+            }
+            self.mouse_last_cell = Some((pane, col, row));
+            return true;
+        }
+        if self.mods.shift_key() {
+            return false;
+        }
+        let Some((pane, col, row)) = self.pane_relative_cell(px, py) else {
+            return false;
+        };
+        let any_motion = self
+            .panes
+            .get(&pane)
+            .map(|t| t.mouse_mode() == MouseMode::AnyMotion)
+            .unwrap_or(false);
+        if !any_motion {
+            return false;
+        }
+        if self.mouse_last_cell != Some((pane, col, row)) {
+            // No button held: SGR reports motion as button 35 (3 + 32).
+            // Our encoder derives 32 from the kind; use Left+Move for the
+            // conventional value apps expect.
+            self.send_mouse(pane, MouseButton::Left, MouseEventKind::Move, col, row);
+            self.mouse_last_cell = Some((pane, col, row));
+        }
+        true
+    }
+
+    /// Cell coordinates of a pixel position relative to `pane`, clamped
+    /// into the pane's rect (so drags that leave the pane keep reporting
+    /// its edge cell, like xterm).
+    fn cell_in_pane(&self, pane: PaneId, px: f32, py: f32) -> (u16, u16) {
+        let (gcol, grow) = self.renderer.cell_at(px, py);
+        let Some(tree) = self.tree.as_ref() else {
+            return (0, 0);
+        };
+        let rect = pyre_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
+        for (id, r) in tree.layout(rect) {
+            if id == pane {
+                let c = gcol.clamp(r.x, r.x + r.w.saturating_sub(1)) - r.x;
+                let rr = grow.clamp(r.y, r.y + r.h.saturating_sub(1)) - r.y;
+                return (c, rr);
+            }
+        }
+        (0, 0)
+    }
+
     /// How keys should be encoded for the focused pane right now: DECCKM
     /// and the Kitty keyboard protocol flags its parser has recorded.
     fn focused_key_encoding(&self) -> KeyEncoding {
@@ -3370,13 +3581,15 @@ impl State {
             alt: self.mods.alt_key(),
             shift: self.mods.shift_key(),
         };
+        let button = if up {
+            MouseButton::WheelUp
+        } else {
+            MouseButton::WheelDown
+        };
         let bytes_per_tick: Vec<u8> = if mouse_on && sgr {
-            let button = if up {
-                MouseButton::WheelUp
-            } else {
-                MouseButton::WheelDown
-            };
             mouse_to_bytes_sgr(button, MouseEventKind::Press, col, row, mods)
+        } else if mouse_on {
+            mouse_to_bytes_x10(button, MouseEventKind::Press, col, row, mods)
         } else {
             let key = if up { Key::Up } else { Key::Down };
             key_to_bytes(&key, Mods::default(), self.focused_key_encoding())

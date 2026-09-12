@@ -317,9 +317,96 @@ pub fn mouse_to_bytes_sgr(
     format!("\x1b[<{};{};{}{}", cb, col + 1, row + 1, trailer).into_bytes()
 }
 
+/// Legacy X10 / normal-tracking mouse encoding (`CSI M Cb Cx Cy`, each
+/// value offset by 32). Used when the application turned on mouse
+/// reporting without DEC 1006. Coordinates past 223 can't be expressed
+/// and are clamped.
+pub fn mouse_to_bytes_x10(
+    button: MouseButton,
+    kind: MouseEventKind,
+    col: u16,
+    row: u16,
+    mods: Mods,
+) -> Vec<u8> {
+    let mut cb: u8 = match (kind, button) {
+        // Release is button 3 in this encoding; the button is not reported.
+        (MouseEventKind::Release, _) => 3,
+        (_, MouseButton::Left) => 0,
+        (_, MouseButton::Middle) => 1,
+        (_, MouseButton::Right) => 2,
+        (_, MouseButton::WheelUp) => 64,
+        (_, MouseButton::WheelDown) => 65,
+    };
+    if mods.shift {
+        cb |= 4;
+    }
+    if mods.alt {
+        cb |= 8;
+    }
+    if mods.ctrl {
+        cb |= 16;
+    }
+    if matches!(kind, MouseEventKind::Drag | MouseEventKind::Move) {
+        cb |= 32;
+    }
+    let cx = (col.saturating_add(1)).min(223) as u8;
+    let cy = (row.saturating_add(1)).min(223) as u8;
+    vec![0x1b, b'[', b'M', 32 + cb, 32 + cx, 32 + cy]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x10_press_and_release() {
+        let p = mouse_to_bytes_x10(
+            MouseButton::Left,
+            MouseEventKind::Press,
+            0,
+            0,
+            Mods::default(),
+        );
+        assert_eq!(p, b"\x1b[M !!");
+        let r = mouse_to_bytes_x10(
+            MouseButton::Left,
+            MouseEventKind::Release,
+            4,
+            9,
+            Mods::default(),
+        );
+        assert_eq!(r, vec![0x1b, b'[', b'M', 32 + 3, 32 + 5, 32 + 10]);
+    }
+
+    #[test]
+    fn sgr_press_release_drag() {
+        let p = mouse_to_bytes_sgr(
+            MouseButton::Left,
+            MouseEventKind::Press,
+            2,
+            3,
+            Mods::default(),
+        );
+        assert_eq!(p, b"\x1b[<0;3;4M");
+        let d = mouse_to_bytes_sgr(
+            MouseButton::Left,
+            MouseEventKind::Drag,
+            2,
+            4,
+            Mods::default(),
+        );
+        assert_eq!(d, b"\x1b[<32;3;5M");
+        let r = mouse_to_bytes_sgr(
+            MouseButton::Left,
+            MouseEventKind::Release,
+            2,
+            4,
+            Mods::default(),
+        );
+        assert_eq!(r, b"\x1b[<0;3;5m");
+        let m = mouse_to_bytes_sgr(MouseButton::Right, MouseEventKind::Press, 0, 0, CTRL);
+        assert_eq!(m, b"\x1b[<18;1;1M");
+    }
 
     const LEGACY: KeyEncoding = KeyEncoding {
         app_cursor: false,

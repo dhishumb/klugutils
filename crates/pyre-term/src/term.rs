@@ -45,6 +45,20 @@ pub struct Term {
     state: State,
 }
 
+/// What the application asked to hear about the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseMode {
+    Off,
+    /// DEC 9: presses only, X10 encoding.
+    X10,
+    /// DEC 1000: press + release.
+    Click,
+    /// DEC 1002: press + release + motion while a button is held.
+    ButtonMotion,
+    /// DEC 1003: everything, including motion with no button.
+    AnyMotion,
+}
+
 struct State {
     rows: u16,
     cols: u16,
@@ -65,6 +79,12 @@ struct State {
     /// stack is the flag set in effect; empty stack = legacy encoding.
     kitty_kbd_main: Vec<u8>,
     kitty_kbd_alt: Vec<u8>,
+    /// DEC 2026 synchronized output. While `Some`, every byte after the
+    /// BSU (`CSI ? 2026 h`) is buffered here instead of parsed, so the
+    /// grid never shows a half-drawn frame. Released by ESU
+    /// (`CSI ? 2026 l`), by the byte cap, or by the timeout — a program
+    /// that crashes mid-frame must not freeze the pane.
+    sync: Option<SyncBuffer>,
 
     /// Rows that scrolled off the top, oldest at the front.
     history: VecDeque<Vec<Cell>>,
@@ -117,6 +137,19 @@ struct State {
     /// `pending_kitty_images` and drop the entry.
     kitty_pending: std::collections::HashMap<u32, PendingTransmission>,
 }
+
+/// Bytes held back during a DEC 2026 synchronized update.
+struct SyncBuffer {
+    started: std::time::Instant,
+    buf: Vec<u8>,
+}
+
+/// Longest a program may hold a synchronized update before we draw what
+/// we have. Kitty uses ~1 s as well.
+const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+/// Hard cap on buffered bytes during a synchronized update.
+const SYNC_MAX_BYTES: usize = 4 * 1024 * 1024;
+const ESU: &[u8] = b"\x1b[?2026l";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Charset {
@@ -343,6 +376,7 @@ impl Term {
                 mode: TermMode::defaults(),
                 kitty_kbd_main: Vec::new(),
                 kitty_kbd_alt: Vec::new(),
+                sync: None,
                 history: VecDeque::new(),
                 max_history: DEFAULT_SCROLLBACK_ROWS,
                 scrollback_offset: 0,
@@ -383,11 +417,89 @@ impl Term {
         if bytes.is_empty() {
             return;
         }
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if self.state.sync.is_some() {
+                rest = self.feed_synchronized(rest);
+            } else {
+                rest = self.feed_raw(rest);
+            }
+        }
+    }
+
+    /// Buffer bytes during a synchronized update. Returns whatever follows
+    /// the ESU so the caller can keep parsing normally.
+    fn feed_synchronized<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
+        let sync = self.state.sync.as_mut().expect("in sync mode");
+        // Search for ESU across the seam with what's already buffered.
+        let scan_from = sync.buf.len().saturating_sub(ESU.len() - 1);
+        sync.buf.extend_from_slice(bytes);
+        let found = sync.buf[scan_from..]
+            .windows(ESU.len())
+            .position(|w| w == ESU)
+            .map(|p| scan_from + p);
+        if let Some(pos) = found {
+            let end = pos + ESU.len();
+            // Bytes past the ESU in *this* call belong to the caller.
+            let consumed_now = end - (sync.buf.len() - bytes.len());
+            let mut held = std::mem::take(&mut self.state.sync)
+                .expect("in sync mode")
+                .buf;
+            held.truncate(end);
+            self.parse_all(&held);
+            return &bytes[consumed_now..];
+        }
+        if sync.started.elapsed() > SYNC_TIMEOUT || sync.buf.len() > SYNC_MAX_BYTES {
+            let held = std::mem::take(&mut self.state.sync)
+                .expect("in sync mode")
+                .buf;
+            self.parse_all(&held);
+        }
+        &[]
+    }
+
+    /// Parse bytes ignoring any BSU inside them (used to drain a held
+    /// synchronized update in one go).
+    fn parse_all(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            rest = self.feed_raw(rest);
+            if self.state.sync.is_some() {
+                // A nested BSU inside a held update: don't start buffering
+                // again, just keep parsing.
+                self.state.sync = None;
+            }
+        }
+    }
+
+    /// Draw a held synchronized update if the program has taken too long.
+    /// The GUI calls this from its idle tick so a program that emits BSU
+    /// and then stalls doesn't leave the pane frozen. Returns true if
+    /// content was released.
+    pub fn flush_expired_sync(&mut self) -> bool {
+        match &self.state.sync {
+            Some(s) if s.started.elapsed() > SYNC_TIMEOUT => {
+                let held = std::mem::take(&mut self.state.sync).expect("checked").buf;
+                self.parse_all(&held);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// True while a synchronized update is being held.
+    pub fn synchronized(&self) -> bool {
+        self.state.sync.is_some()
+    }
+
+    /// Parse until the end of `bytes` or until a BSU switches us into
+    /// buffering mode; returns the unparsed remainder.
+    fn feed_raw<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
         // We pre-filter `\x1b _ ... \x1b \\` (APC) sequences before they
         // hit vte — vte 0.13 drops every byte of an APC payload on the
         // floor, which would otherwise lose Kitty graphics protocol
         // transmissions entirely.
-        for &b in bytes {
+        for (i, &b) in bytes.iter().enumerate() {
             // Have to split the borrow on `self.state` because
             // `apc.step` is &mut on `state.apc` and the forward closure
             // calls `parser.advance` with &mut on the whole `state`.
@@ -409,8 +521,14 @@ impl Term {
             if let Some((keys, payload)) = self.state.apc.take_completed() {
                 self.state.handle_kitty_apc(&keys, payload);
             }
+            if self.state.sync.is_some() {
+                // BSU just landed: everything after it is held.
+                self.state.revision = self.state.revision.wrapping_add(1);
+                return &bytes[i + 1..];
+            }
         }
         self.state.revision = self.state.revision.wrapping_add(1);
+        &[]
     }
 
     /// Cheap content-hash. Bumped whenever the renderer should reshape.
@@ -489,6 +607,22 @@ impl Term {
 
     pub fn mouse_sgr(&self) -> bool {
         self.state.mode.contains(TermMode::MOUSE_SGR)
+    }
+
+    /// Mouse reporting level requested by the application.
+    pub fn mouse_mode(&self) -> MouseMode {
+        let m = self.state.mode;
+        if m.contains(TermMode::MOUSE_MOTION) {
+            MouseMode::AnyMotion
+        } else if m.contains(TermMode::MOUSE_BUTTON) {
+            MouseMode::ButtonMotion
+        } else if m.contains(TermMode::MOUSE_CLICK) {
+            MouseMode::Click
+        } else if m.contains(TermMode::MOUSE_X10) {
+            MouseMode::X10
+        } else {
+            MouseMode::Off
+        }
     }
 
     /// DECCKM application cursor keys mode (`CSI ? 1 h`).
@@ -990,6 +1124,14 @@ impl State {
             1006 => self.set_flag(TermMode::MOUSE_SGR, enable),
             1049 | 47 | 1047 => self.set_alt_screen(enable),
             2004 => self.set_flag(TermMode::BRACKETED_PASTE, enable),
+            // ESU is consumed by the buffering path; reaching here on
+            // disable means we weren't holding anything.
+            2026 if enable && self.sync.is_none() => {
+                self.sync = Some(SyncBuffer {
+                    started: std::time::Instant::now(),
+                    buf: Vec::new(),
+                });
+            }
             _ => {}
         }
     }
@@ -1263,6 +1405,9 @@ impl State {
                     }
                     if set { 1 } else { 2 }
                 }
+                // 2026 is supported; a query can only ever be answered
+                // while no update is held, so it always reads "reset".
+                None if ps == 2026 => 2,
                 None => 0,
             }
         } else {
@@ -1696,6 +1841,58 @@ impl Perform for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synchronized_output_holds_until_esu() {
+        let mut t = Term::new(2, 10);
+        t.feed(b"\x1b[?2026h");
+        assert!(t.synchronized());
+        let r0 = t.revision();
+        t.feed(b"held");
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "", "nothing drawn yet");
+        assert_eq!(t.revision(), r0, "revision frozen while held");
+        t.feed(b"\x1b[?2026lafter");
+        assert!(!t.synchronized());
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "h");
+        assert_eq!(
+            t.cell(0, 4).unwrap().contents(),
+            "a",
+            "bytes after ESU parse normally"
+        );
+        assert!(t.revision() > r0);
+    }
+
+    #[test]
+    fn synchronized_output_esu_split_across_feeds() {
+        let mut t = Term::new(2, 10);
+        t.feed(b"\x1b[?2026hX\x1b[?20");
+        assert!(t.synchronized());
+        t.feed(b"26lY");
+        assert!(!t.synchronized());
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "X");
+        assert_eq!(t.cell(0, 1).unwrap().contents(), "Y");
+    }
+
+    #[test]
+    fn synchronized_output_query_reports_supported() {
+        let mut t = Term::new(2, 10);
+        t.feed(b"\x1b[?2026$p");
+        assert_eq!(t.take_responses(), b"\x1b[?2026;2$y");
+    }
+
+    #[test]
+    fn mouse_mode_levels() {
+        let mut t = Term::new(2, 10);
+        assert_eq!(t.mouse_mode(), MouseMode::Off);
+        t.feed(b"\x1b[?1000h");
+        assert_eq!(t.mouse_mode(), MouseMode::Click);
+        t.feed(b"\x1b[?1002h");
+        assert_eq!(t.mouse_mode(), MouseMode::ButtonMotion);
+        t.feed(b"\x1b[?1003h");
+        assert_eq!(t.mouse_mode(), MouseMode::AnyMotion);
+        t.feed(b"\x1b[?1003l");
+        assert_eq!(t.mouse_mode(), MouseMode::Off);
+    }
 
     #[test]
     fn kitty_keyboard_push_query_pop() {
