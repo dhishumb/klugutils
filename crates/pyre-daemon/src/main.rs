@@ -18,6 +18,27 @@ use storage::Storage;
 // Multi-threaded so one client's PTY write or redb commit can't stall
 // every other session's output pump. Two workers is plenty: the daemon's
 // work is I/O fan-out, not compute.
+/// Effective uid of the process on the other end of a Unix socket.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn peer_uid(stream: &tokio::net::UnixStream) -> Option<libc::uid_t> {
+    use std::os::unix::io::AsRawFd;
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: plain syscall on a valid fd with out-params we own.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    (rc == 0).then_some(uid)
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &tokio::net::UnixStream) -> Option<libc::uid_t> {
+    stream.peer_cred().ok().map(|c| c.uid())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "linux")))]
+fn peer_uid(_stream: &tokio::net::UnixStream) -> Option<libc::uid_t> {
+    None
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     // Cheap pre-runtime flag handling so `--version` / `--help` can
@@ -60,6 +81,12 @@ async fn main() -> Result<()> {
     }
 
     let listener = UnixListener::bind(&path).with_context(|| format!("bind {path:?}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 600 {path:?}"))?;
+    }
     tracing::info!(?path, "pyred listening");
 
     let state_path = storage::default_path();
@@ -69,6 +96,14 @@ async fn main() -> Result<()> {
 
     loop {
         let (stream, _addr) = listener.accept().await?;
+        // Belt and braces on top of the 0600 socket: only our own uid
+        // may drive the daemon.
+        if let Some(uid) = peer_uid(&stream)
+            && uid != unsafe { libc::getuid() }
+        {
+            tracing::warn!(uid, "rejecting connection from another user");
+            continue;
+        }
         let mux = mux.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_client(stream, mux).await {

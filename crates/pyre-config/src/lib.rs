@@ -16,6 +16,45 @@ pub struct Config {
     pub window: Window,
     pub mouse: Mouse,
     pub shell: Shell,
+    pub scrollback: Scrollback,
+    pub bell: Bell,
+}
+
+#[derive(Debug, Clone)]
+pub struct Scrollback {
+    /// Rows of history kept per pane (in the GUI parser).
+    pub lines: usize,
+}
+
+impl Default for Scrollback {
+    fn default() -> Self {
+        Self { lines: 10_000 }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Bell {
+    /// Flash the focus border on BEL.
+    pub visual: bool,
+    /// Play the system alert sound on BEL.
+    pub audible: bool,
+}
+
+impl Default for Bell {
+    fn default() -> Self {
+        Self {
+            visual: true,
+            audible: false,
+        }
+    }
+}
+
+/// Default cursor look until an application sets its own via DECSCUSR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Bar,
+    Underline,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +102,8 @@ pub struct Window {
     /// (`bg_opacity < 1`). 0 = off. Ghostty's `background-blur = 20`
     /// is the look most people mean by "transparent terminal".
     pub blur: u32,
+    /// Logical pixels between the window edge and the grid.
+    pub padding: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +137,9 @@ pub struct Theme {
 #[derive(Debug, Clone)]
 pub struct Cursor {
     pub blink_ms: u64,
+    pub shape: CursorShape,
+    /// Whether the default cursor blinks (DECSCUSR can override).
+    pub blink: bool,
 }
 
 impl Default for Config {
@@ -117,14 +161,21 @@ impl Default for Config {
                 bg_opacity: 0.92,
                 ansi: PYRE_ANSI,
             },
-            cursor: Cursor { blink_ms: 500 },
+            cursor: Cursor {
+                blink_ms: 500,
+                shape: CursorShape::Block,
+                blink: true,
+            },
             window: Window {
                 decorations: true,
                 maximized: false,
                 blur: 0,
+                padding: 4.0,
             },
             mouse: Mouse::default(),
             shell: Shell::default(),
+            scrollback: Scrollback::default(),
+            bell: Bell::default(),
         }
     }
 }
@@ -143,6 +194,21 @@ struct RawConfig {
     mouse: RawMouse,
     #[serde(default)]
     shell: RawShell,
+    #[serde(default)]
+    scrollback: RawScrollback,
+    #[serde(default)]
+    bell: RawBell,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawScrollback {
+    lines: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawBell {
+    visual: Option<bool>,
+    audible: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -161,6 +227,7 @@ struct RawWindow {
     decorations: Option<bool>,
     maximized: Option<bool>,
     blur: Option<u32>,
+    padding: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -204,6 +271,8 @@ struct RawTheme {
 #[derive(Debug, Deserialize, Default)]
 struct RawCursor {
     blink_ms: Option<u64>,
+    shape: Option<String>,
+    blink: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -270,6 +339,29 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(b) = raw.window.blur {
         cfg.window.blur = b.min(64);
+    }
+    if let Some(p) = raw.window.padding {
+        cfg.window.padding = p.clamp(0.0, 64.0);
+    }
+    if let Some(n) = raw.scrollback.lines {
+        cfg.scrollback.lines = n.clamp(100, 200_000);
+    }
+    if let Some(v) = raw.bell.visual {
+        cfg.bell.visual = v;
+    }
+    if let Some(a) = raw.bell.audible {
+        cfg.bell.audible = a;
+    }
+    if let Some(s) = raw.cursor.shape.as_deref() {
+        match s.to_ascii_lowercase().as_str() {
+            "block" => cfg.cursor.shape = CursorShape::Block,
+            "bar" | "beam" => cfg.cursor.shape = CursorShape::Bar,
+            "underline" => cfg.cursor.shape = CursorShape::Underline,
+            other => tracing::warn!(shape = other, "unknown cursor.shape; keeping block"),
+        }
+    }
+    if let Some(b) = raw.cursor.blink {
+        cfg.cursor.blink = b;
     }
     // Preset first: it's the starting point. Apply BEFORE per-color overrides
     // so explicit `bg = "..."` in user config still wins. A preset swaps the

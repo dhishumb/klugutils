@@ -105,6 +105,8 @@ pub struct Renderer {
     line_height: f32,
     cell_width: f32,
     padding: f32,
+    /// Configured padding in logical px (`[window] padding`).
+    padding_logical: f32,
     theme: ThemeColors,
     /// Rendered tab rectangles from the last frame. Each entry is
     /// `(session_name, [x, y, w, h])` in physical pixels. Populated
@@ -486,11 +488,18 @@ impl Renderer {
             line_height,
             cell_width,
             padding,
+            padding_logical: PADDING_LOGICAL,
             theme,
             tab_bounds: Vec::new(),
             rects: Vec::new(),
             apply_srgb: !plain_surface,
         })
+    }
+
+    /// `[window] padding`: logical px between the window edge and the grid.
+    pub fn set_padding(&mut self, logical: f32) {
+        self.padding_logical = logical.max(0.0);
+        self.padding = self.padding_logical * self.scale_factor;
     }
 
     pub fn set_scale_factor(&mut self, sf: f32) {
@@ -500,7 +509,7 @@ impl Renderer {
         self.scale_factor = sf;
         self.font_size = self.logical_font_size * sf;
         self.line_height = self.logical_line_height * sf;
-        self.padding = PADDING_LOGICAL * sf;
+        self.padding = self.padding_logical * sf;
         self.cell_width = estimate_cell_width(
             &mut self.font_system,
             self.font_size,

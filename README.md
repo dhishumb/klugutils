@@ -368,9 +368,19 @@ bg_opacity  = 0.92
 decorations = true
 maximized   = false
 blur        = 20               # macOS background blur radius (needs bg_opacity < 1)
+padding     = 4                # logical px between window edge and grid
 
 [cursor]
 blink_ms = 500
+shape    = "block"             # block | bar | underline (apps may override via DECSCUSR)
+blink    = true
+
+[scrollback]
+lines = 10000
+
+[bell]
+visual  = true                 # flash the focus border
+audible = false                # system alert sound
 
 [mouse]
 enabled = true                 # drag-select, click-to-focus, divider drag

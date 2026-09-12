@@ -80,6 +80,18 @@ pub struct DecodedImage {
 /// scrollback + the wgpu atlas.
 const IMAGE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
+fn cursor_style_from_config(c: &pyre_config::Cursor) -> pyre_term::CursorStyle {
+    use pyre_term::CursorShape as S;
+    pyre_term::CursorStyle {
+        shape: match c.shape {
+            pyre_config::CursorShape::Block => S::Block,
+            pyre_config::CursorShape::Bar => S::Bar,
+            pyre_config::CursorShape::Underline => S::Underline,
+        },
+        blink: c.blink,
+    }
+}
+
 /// `PYRE_LATENCY=1` — per-frame / per-keystroke timing lines. Read once;
 /// `std::env::var_os` takes the process env lock and this sits on the
 /// output and frame hot paths.
@@ -548,6 +560,11 @@ struct State {
     last_blink_on: bool,
     blink_half_period_ms: u128,
     bell_flash_until: Option<Instant>,
+    bell_visual: bool,
+    bell_audible: bool,
+    /// Applied to every new parser; see `new_term`.
+    scrollback_lines: usize,
+    default_cursor: pyre_term::CursorStyle,
 
     mode: Mode,
     finder_matcher: Finder,
@@ -730,7 +747,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         let theme: crate::palette::ThemeColors = (&self.config.theme).into();
-        let renderer = match pollster::block_on(Renderer::new(
+        let mut renderer = match pollster::block_on(Renderer::new(
             window.clone(),
             font_size,
             line_height,
@@ -744,6 +761,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         };
+        renderer.set_padding(self.config.window.padding);
 
         let clipboard = Clipboard::new()
             .map_err(|e| tracing::warn!(error = %e, "clipboard unavailable"))
@@ -816,6 +834,10 @@ impl ApplicationHandler<UserEvent> for App {
             last_blink_on: true,
             blink_half_period_ms: self.config.cursor.blink_ms as u128,
             bell_flash_until: None,
+            bell_visual: self.config.bell.visual,
+            bell_audible: self.config.bell.audible,
+            scrollback_lines: self.config.scrollback.lines,
+            default_cursor: cursor_style_from_config(&self.config.cursor),
             mode: Mode::Terminal,
             finder_matcher: Finder::new(),
             walk_cache: None,
@@ -922,8 +944,11 @@ impl ApplicationHandler<UserEvent> for App {
                     .map(|t| t.size())
                     .unwrap_or((state.layout_rows, state.layout_cols));
                 let (fg, bg, cur) = (state.fg_rgb, state.bg_rgb, state.cursor_rgb);
+                let (sb_lines, default_cursor) = (state.scrollback_lines, state.default_cursor);
                 let mut t = Term::new(rows, cols);
                 t.set_palette_colors(fg, bg, cur);
+                t.set_max_history(sb_lines);
+                t.set_default_cursor_style(default_cursor);
                 t.feed(&bytes);
                 state.panes.insert(pane, t);
                 state.decoded_images.retain(|(p, _), _| *p != pane);
@@ -936,9 +961,12 @@ impl ApplicationHandler<UserEvent> for App {
                 let rows = state.layout_rows;
                 let cols = state.layout_cols;
                 let (fg, bg, cur) = (state.fg_rgb, state.bg_rgb, state.cursor_rgb);
+                let (sb_lines, default_cursor) = (state.scrollback_lines, state.default_cursor);
                 let parser = state.panes.entry(pane).or_insert_with(|| {
                     let mut t = Term::new(rows, cols);
                     t.set_palette_colors(fg, bg, cur);
+                    t.set_max_history(sb_lines);
+                    t.set_default_cursor_style(default_cursor);
                     t
                 });
                 if dump_pty() {
@@ -1045,8 +1073,13 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 if parser.take_bells() > 0 {
-                    state.bell_flash_until =
-                        Some(Instant::now() + std::time::Duration::from_millis(120));
+                    if state.bell_visual {
+                        state.bell_flash_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(120));
+                    }
+                    if state.bell_audible {
+                        crate::macos::beep();
+                    }
                 }
                 // Echo any DA / DSR / OSC color responses back to the PTY so
                 // programs that issued queries (bat, less, neovim) get answers.
@@ -1658,9 +1691,12 @@ impl State {
             let fg = self.fg_rgb;
             let bg = self.bg_rgb;
             let cur = self.cursor_rgb;
+            let (sb_lines, default_cursor) = (self.scrollback_lines, self.default_cursor);
             let parser = self.panes.entry(*id).or_insert_with(|| {
                 let mut t = Term::new(rows, cols);
                 t.set_palette_colors(fg, bg, cur);
+                t.set_max_history(sb_lines);
+                t.set_default_cursor_style(default_cursor);
                 t
             });
             parser.resize(rows, cols);
@@ -3604,6 +3640,15 @@ impl State {
         let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
 
         self.blink_half_period_ms = cfg.cursor.blink_ms as u128;
+        self.bell_visual = cfg.bell.visual;
+        self.bell_audible = cfg.bell.audible;
+        self.scrollback_lines = cfg.scrollback.lines;
+        self.default_cursor = cursor_style_from_config(&cfg.cursor);
+        for t in self.panes.values_mut() {
+            t.set_max_history(cfg.scrollback.lines);
+            t.set_default_cursor_style(self.default_cursor);
+        }
+        self.renderer.set_padding(cfg.window.padding);
 
         self.mouse_enabled = cfg.mouse.enabled;
         if !cfg.mouse.enabled {

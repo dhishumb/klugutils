@@ -51,3 +51,19 @@ unsafe extern "C" {
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_background_blur(_window: &winit::window::Window, _radius: u32) {}
+
+/// System alert sound for BEL when `[bell] audible = true`.
+#[cfg(target_os = "macos")]
+pub fn beep() {
+    // SAFETY: AppKit's NSBeep takes no arguments and has no preconditions.
+    unsafe { NSBeep() }
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    fn NSBeep();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn beep() {}

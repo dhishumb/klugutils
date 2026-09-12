@@ -96,6 +96,7 @@ struct State {
     scrollback_offset: u16,
 
     cursor_style: CursorStyle,
+    default_cursor_style: CursorStyle,
     title: String,
     /// Bell strikes since the GUI last consumed them — used to drive visual bell.
     bell_pending: u32,
@@ -519,6 +520,7 @@ impl Term {
                 max_history: DEFAULT_SCROLLBACK_ROWS,
                 scrollback_offset: 0,
                 cursor_style: CursorStyle::default(),
+                default_cursor_style: CursorStyle::default(),
                 title: String::new(),
                 bell_pending: 0,
                 revision: 0,
@@ -684,6 +686,24 @@ impl Term {
     /// the program that issued the query receives its answer.
     pub fn take_responses(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.state.pending_response)
+    }
+
+    /// Cap on history rows kept for the primary screen.
+    pub fn set_max_history(&mut self, rows: usize) {
+        self.state.max_history = rows.max(1);
+        while self.state.history.len() > self.state.max_history {
+            self.state.history.pop_front();
+        }
+    }
+
+    /// The cursor look used until an application sets its own (and what
+    /// `DECSCUSR 0` / RIS return to).
+    pub fn set_default_cursor_style(&mut self, style: CursorStyle) {
+        let was_default = self.state.cursor_style == self.state.default_cursor_style;
+        self.state.default_cursor_style = style;
+        if was_default {
+            self.state.cursor_style = style;
+        }
     }
 
     /// Inform the parser of the active theme's fg/bg/cursor RGB so it can
@@ -1966,7 +1986,11 @@ impl Perform for State {
                 .next()
                 .and_then(|s| s.first().copied())
                 .unwrap_or(0);
-            self.cursor_style = CursorStyle::from_decscusr(p);
+            self.cursor_style = if p == 0 {
+                self.default_cursor_style
+            } else {
+                CursorStyle::from_decscusr(p)
+            };
             return;
         }
         // XTVERSION: CSI > q. Ask the terminal to identify itself.
@@ -2183,6 +2207,7 @@ impl Perform for State {
                 self.g0_charset = Charset::Ascii;
                 self.kitty_kbd_main.clear();
                 self.kitty_kbd_alt.clear();
+                self.cursor_style = self.default_cursor_style;
             }
             _ => {}
         }
