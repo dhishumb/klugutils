@@ -114,3 +114,71 @@ async fn session_runs_at_the_smallest_client_size() {
     let _ = std::fs::remove_dir_all(&tmp);
     res.expect("timed out");
 }
+
+#[tokio::test]
+async fn clients_keep_their_own_window_and_focus() {
+    let tmp = std::path::PathBuf::from(format!("/tmp/p{:x}f", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(20), async {
+        let (mut r1, mut w1, l1) = attach(&sock, "m", 80, 24).await;
+        let a = l1.focused;
+        let (mut r2, mut w2, _l2) = attach(&sock, "m", 80, 24).await;
+
+        // Client 2 opens a window: it moves there, client 1 stays put.
+        write_frame(&mut w2, &ClientMsg::NewWindow).await.unwrap();
+        let l2 = wait_layout(&mut r2, |l| l.windows.len() == 2).await;
+        assert_eq!(l2.active, 1);
+        let l1 = wait_layout(&mut r1, |l| l.windows.len() == 2).await;
+        assert_eq!(l1.active, 0);
+        assert_eq!(l1.focused, a);
+        let b = l2.focused;
+        assert_ne!(a, b);
+
+        // Client 1 splits its pane; client 2 keeps looking at window 2.
+        write_frame(
+            &mut w1,
+            &ClientMsg::SplitPane {
+                from: a,
+                dir: pyre_protocol::SplitDir::Vertical,
+                cmd: None,
+                env: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let l1 = wait_layout(&mut r1, |l| {
+            pyre_mux::leaves(&pyre_mux::from_wire(&l.windows[0].tree)).len() == 2
+        })
+        .await;
+        assert_eq!(l1.active, 0);
+        let c = l1.focused;
+        assert_ne!(c, a);
+        let l2 = wait_layout(&mut r2, |l| {
+            pyre_mux::leaves(&pyre_mux::from_wire(&l.windows[0].tree)).len() == 2
+        })
+        .await;
+        assert_eq!(l2.active, 1);
+        assert_eq!(l2.focused, b);
+
+        // Both on window 1 now: each keeps its own focused pane there.
+        write_frame(&mut w2, &ClientMsg::FocusPane { pane: a })
+            .await
+            .unwrap();
+        let l2 = wait_layout(&mut r2, |l| l.active == 0).await;
+        assert_eq!(l2.focused, a);
+        assert_eq!(l2.windows[0].focused, a);
+        let l1 = wait_layout(&mut r1, |l| l.windows.len() == 2).await;
+        assert_eq!(l1.focused, c);
+        assert_eq!(l1.windows[0].focused, c);
+
+        // A newcomer lands on the session default: the last activity.
+        let (_r3, _w3, l3) = attach(&sock, "m", 80, 24).await;
+        assert_eq!(l3.focused, a);
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("timed out");
+}

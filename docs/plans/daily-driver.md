@@ -5,8 +5,9 @@ Status: proposed 2026-09-12; **Phases 0–5 implemented the same day**
 (zellij move mode), scrollback search, keymap-generated help, live
 `theme` command, finder preview, min-size across attached clients,
 `[font] ligatures`, floating panes (per-window layer, persisted;
-protocol v6). Still open: per-client focus (two windows on one
-session share focus) and 5.4 scrollback recall (waits on aalpaca). The AI sidecar defaults to Ollama until aalpaca is
+protocol v6), per-client focus (each attached client has its own
+active window + focused pane). Still open: 5.4 scrollback recall
+(waits on aalpaca). The AI sidecar defaults to Ollama until aalpaca is
 ready. The Phase 1 manual checklist (`vt-checklist.md`) has not been
 run by a human yet — that is the next step, in daily use. Supersedes the post-1.0 backlog in
 `project_backlog` / the v1.0.0 milestone notes. Everything below came
@@ -300,8 +301,10 @@ stacked panes are out of scope.
 - Hint bar renders the active mode's bindings from the table.
 
 ### 3.6 Multi-client correctness
-Per-client focus and viewport; window size is the min over attached
-clients (tmux semantics) rather than last-writer-wins.
+Per-client focus and viewport (shipped: `Session::client_focus`, keyed
+by connection; every layout is sent as `snapshot_for(conn)`); window
+size is the min over attached clients (tmux semantics) rather than
+last-writer-wins.
 
 ### 3.7 Socket hardening
 Runtime dir 0700, socket 0600, `getpeereid` check on accept. Any local

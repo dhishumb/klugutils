@@ -111,12 +111,15 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 let (snapshot, replays, rx) = {
                     let mut s = sess.lock().await;
                     let size_changed = s.set_client_size(conn_id, cols, rows);
+                    // A fresh client starts where the session last was.
+                    let default = s.focused();
+                    s.client_focus.entry(conn_id).or_insert(default);
                     s.apply_layout().await;
                     let rx = s.events_tx.subscribe();
-                    let snap = s.snapshot();
+                    let snap = s.snapshot_for(conn_id);
                     if size_changed {
                         // Other clients on this session must re-lay out too.
-                        let _ = s.events_tx.send(SessionEvent::Layout(snap.clone()));
+                        let _ = s.events_tx.send(SessionEvent::Layout);
                     }
                     let replays = s.screen_dumps();
                     (snap, replays, rx)
@@ -138,7 +141,12 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     t.abort();
                 }
                 let writer_clone = writer.clone();
-                output_task = Some(tokio::spawn(pump_events(rx, writer_clone, sess.clone())));
+                output_task = Some(tokio::spawn(pump_events(
+                    rx,
+                    writer_clone,
+                    sess.clone(),
+                    conn_id,
+                )));
 
                 session = Some(sess);
             }
@@ -171,7 +179,8 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 env,
             } => {
                 if let Some(s) = &session
-                    && let Err(e) = crate::mux::split_pane(&mux, s, from, dir, cmd, env).await
+                    && let Err(e) =
+                        crate::mux::split_pane(&mux, s, from, dir, cmd, env, conn_id).await
                 {
                     send(&writer, &ServerMsg::Error(format!("split failed: {e}"))).await?;
                 }
@@ -208,7 +217,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
 
             ClientMsg::NewWindow => {
                 if let Some(s) = &session
-                    && let Err(e) = crate::mux::new_window(&mux, s).await
+                    && let Err(e) = crate::mux::new_window(&mux, s, conn_id).await
                 {
                     send(
                         &writer,
@@ -219,7 +228,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             }
             ClientMsg::CloseWindow { index } => {
                 if let Some(s) = &session
-                    && let Err(e) = crate::mux::close_window(&mux, s, index).await
+                    && let Err(e) = crate::mux::close_window(&mux, s, index, conn_id).await
                 {
                     send(
                         &writer,
@@ -231,7 +240,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             ClientMsg::FocusWindow { index } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
-                    if let Err(e) = crate::mux::focus_window(s, &storage, index).await {
+                    if let Err(e) = crate::mux::focus_window(s, &storage, index, conn_id).await {
                         send(&writer, &ServerMsg::Error(e.to_string())).await?;
                     }
                 }
@@ -239,13 +248,15 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             ClientMsg::CycleWindow { delta } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
-                    crate::mux::cycle_window(s, &storage, delta).await?;
+                    crate::mux::cycle_window(s, &storage, delta, conn_id).await?;
                 }
             }
             ClientMsg::RenameWindow { index, name } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
-                    if let Err(e) = crate::mux::rename_window(s, &storage, index, name).await {
+                    if let Err(e) =
+                        crate::mux::rename_window(s, &storage, index, name, conn_id).await
+                    {
                         send(&writer, &ServerMsg::Error(e.to_string())).await?;
                     }
                 }
@@ -253,13 +264,13 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             ClientMsg::MoveWindow { index, delta } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
-                    crate::mux::move_window(s, &storage, index, delta).await?;
+                    crate::mux::move_window(s, &storage, index, delta, conn_id).await?;
                 }
             }
             ClientMsg::ToggleZoom { pane } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
-                    if let Err(e) = crate::mux::toggle_zoom(s, &storage, pane).await {
+                    if let Err(e) = crate::mux::toggle_zoom(s, &storage, pane, conn_id).await {
                         send(&writer, &ServerMsg::Error(e.to_string())).await?;
                     }
                 }
@@ -267,13 +278,13 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             ClientMsg::ToggleSync => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
-                    crate::mux::toggle_sync(s, &storage).await?;
+                    crate::mux::toggle_sync(s, &storage, conn_id).await?;
                 }
             }
             ClientMsg::BreakPane { pane } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
-                    if let Err(e) = crate::mux::break_pane(s, &storage, pane).await {
+                    if let Err(e) = crate::mux::break_pane(s, &storage, pane, conn_id).await {
                         send(&writer, &ServerMsg::Error(e.to_string())).await?;
                     }
                 }
@@ -282,7 +293,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             ClientMsg::SwapPane { pane, dir } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
-                    if let Err(e) = crate::mux::swap_pane(s, &storage, pane, dir).await {
+                    if let Err(e) = crate::mux::swap_pane(s, &storage, pane, dir, conn_id).await {
                         send(&writer, &ServerMsg::Error(e.to_string())).await?;
                     }
                 }
@@ -291,20 +302,20 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             ClientMsg::ToggleFloating => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
-                    crate::mux::toggle_floating(s, &storage).await?;
+                    crate::mux::toggle_floating(s, &storage, conn_id).await?;
                 }
             }
             ClientMsg::FloatPane { pane } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
-                    if let Err(e) = crate::mux::float_pane(s, &storage, pane).await {
+                    if let Err(e) = crate::mux::float_pane(s, &storage, pane, conn_id).await {
                         send(&writer, &ServerMsg::Error(e.to_string())).await?;
                     }
                 }
             }
             ClientMsg::NewFloatingPane => {
                 if let Some(s) = &session
-                    && let Err(e) = crate::mux::new_floating_pane(&mux, s).await
+                    && let Err(e) = crate::mux::new_floating_pane(&mux, s, conn_id).await
                 {
                     send(
                         &writer,
@@ -339,13 +350,13 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
 
             ClientMsg::FocusPane { pane } => {
                 if let Some(s) = &session {
-                    crate::mux::focus_pane(s, pane).await?;
+                    crate::mux::focus_pane(s, pane, conn_id).await?;
                 }
             }
 
             ClientMsg::FocusMove(dir) => {
                 if let Some(s) = &session {
-                    crate::mux::focus_move(s, dir).await?;
+                    crate::mux::focus_move(s, dir, conn_id).await?;
                 }
             }
 
@@ -443,7 +454,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     if let Err(e) = storage.save_layout(&sess_name, &snap) {
                         tracing::warn!(error = ?e, "save pane rename");
                     }
-                    let _ = s.lock().await.events_tx.send(SessionEvent::Layout(snap));
+                    let _ = s.lock().await.events_tx.send(SessionEvent::Layout);
                 }
             }
 
@@ -530,8 +541,12 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                             t.abort();
                         }
                         let writer_clone = writer.clone();
-                        output_task =
-                            Some(tokio::spawn(pump_events(rx, writer_clone, sess.clone())));
+                        output_task = Some(tokio::spawn(pump_events(
+                            rx,
+                            writer_clone,
+                            sess.clone(),
+                            conn_id,
+                        )));
                         session = Some(sess);
                     }
                     Err(e) => {
@@ -562,6 +577,7 @@ async fn pump_events(
     mut rx: broadcast::Receiver<SessionEvent>,
     writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
     session: Arc<Mutex<Session>>,
+    conn_id: u64,
 ) {
     loop {
         match rx.recv().await {
@@ -573,7 +589,10 @@ async fn pump_events(
                     break;
                 }
             }
-            Ok(SessionEvent::Layout(snap)) => {
+            Ok(SessionEvent::Layout) => {
+                // The broadcast carries the session default; each client
+                // gets the layout from its own point of view instead.
+                let snap = session.lock().await.snapshot_for(conn_id);
                 if send(&writer, &ServerMsg::Layout(snap)).await.is_err() {
                     break;
                 }

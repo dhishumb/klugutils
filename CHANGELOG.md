@@ -69,6 +69,10 @@ in pyre all day.
 - Two windows on one session run at the smaller window's size and
   grow back when it detaches (tmux semantics); before, the last
   resize won and the other window was cut off.
+- Each attached client keeps its own active window and focused pane,
+  so two pyre windows on one session can sit on different windows /
+  panes. New attaches land on the session's last activity, which is
+  also what gets persisted.
 - `theme <name>` in the palette switches the colour preset live.
 - Scrollback search (`⌘⇧f`, palette `search`, zellij scroll-mode `s`):
   incremental, case-insensitive, matches highlighted, Enter / ⇧Enter
