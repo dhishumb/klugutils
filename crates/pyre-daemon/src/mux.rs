@@ -767,8 +767,10 @@ async fn supervisor(session_arc: Arc<Mutex<Session>>, storage: Arc<Storage>) {
                 }
                 s.apply_layout().await;
                 let snap = s.snapshot();
-                let _ = s.events_tx.send(SessionEvent::Layout(snap));
+                // Disk first: a client may act on the Layout (or the daemon may
+                // die) before the commit otherwise.
                 persist(&storage, &s);
+                let _ = s.events_tx.send(SessionEvent::Layout(snap));
             }
             Ok(_) => {}
             Err(broadcast::error::RecvError::Closed) => break,
@@ -796,8 +798,10 @@ async fn supervisor(session_arc: Arc<Mutex<Session>>, storage: Arc<Storage>) {
                 if changed {
                     s.apply_layout().await;
                     let snap = s.snapshot();
-                    let _ = s.events_tx.send(SessionEvent::Layout(snap));
+                    // Disk first: a client may act on the Layout (or the daemon may
+                    // die) before the commit otherwise.
                     persist(&storage, &s);
+                    let _ = s.events_tx.send(SessionEvent::Layout(snap));
                 }
             }
         }
@@ -834,8 +838,10 @@ pub async fn split_pane(
     s.focused = new_id;
     s.apply_layout().await;
     let snap = s.snapshot();
-    let _ = s.events_tx.send(SessionEvent::Layout(snap));
+    // Disk first: a client may act on the Layout (or the daemon may
+    // die) before the commit otherwise.
     persist(&storage, &s);
+    let _ = s.events_tx.send(SessionEvent::Layout(snap));
     Ok(new_id)
 }
 

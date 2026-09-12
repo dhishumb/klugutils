@@ -1492,7 +1492,19 @@ impl ApplicationHandler<UserEvent> for App {
             ));
             return;
         }
-        if state.focused {
+        // Only run the blink timer when something on screen actually
+        // blinks: the focused pane's cursor (DECSCUSR steady cursors — nvim,
+        // most TUIs — don't), or an overlay's own caret. Otherwise an idle
+        // window used to redraw twice a second for nothing.
+        let wants_blink = match &state.mode {
+            Mode::Terminal | Mode::Copy(_) => state
+                .focused_pane
+                .and_then(|p| state.panes.get(&p))
+                .map(|t| t.cursor_style().blink && t.cursor_visible())
+                .unwrap_or(false),
+            _ => true,
+        };
+        if state.focused && wants_blink {
             let now_blink = blink_state(state.blink_anchor, state.blink_half_period_ms);
             if now_blink != state.last_blink_on {
                 state.window.request_redraw();

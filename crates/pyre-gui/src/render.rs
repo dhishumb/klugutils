@@ -67,6 +67,18 @@ pub struct Renderer {
     text_renderer: TextRenderer,
 
     quads: QuadPipeline,
+    /// Rects drawn *above* the text: the cursor block / bar / underline /
+    /// hollow outline and the copy-mode outline. Keeping the cursor out of
+    /// the per-row text means a blink or a cursor move never reshapes a
+    /// row; only this small overlay changes.
+    overlay_quads: QuadPipeline,
+    overlay_rects: Vec<Rect>,
+    /// The glyph under a block cursor, re-rendered in the cell's bg colour
+    /// on top of the block (reverse video). One cell, shaped on the fly.
+    cursor_text: TextRenderer,
+    cursor_buffer: Buffer,
+    /// Pixel origin of `cursor_buffer` this frame, if a glyph is drawn.
+    cursor_glyph: Option<(f32, f32)>,
     image_pipeline: ImagePipeline,
     /// GPU textures for decoded Kitty graphics-protocol images. Keyed by
     /// `(pane, image_id)` so re-transmits of the same id replace the
@@ -105,6 +117,10 @@ pub struct Renderer {
     apply_srgb: bool,
     /// A resize arrived since the last `surface.configure`.
     surface_dirty: bool,
+    /// Diagnostics (`PYRE_LATENCY=1`): rows walked / replayed this frame.
+    stat_rows_walked: u32,
+    stat_rows_cached: u32,
+    stat_rows_walked_why: u32,
 }
 
 const PADDING_LOGICAL: f32 = 4.0;
@@ -366,12 +382,15 @@ impl Renderer {
 
         let cell_width = estimate_cell_width(&mut font_system, font_size, line_height);
         let quads = QuadPipeline::new(&device, surface_format);
+        let overlay_quads = QuadPipeline::new(&device, surface_format);
+        let cursor_text = TextRenderer::new(&mut atlas, &device, MultisampleState::default(), None);
         let image_pipeline = ImagePipeline::new(&device, surface_format);
         let palette_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let finder_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let hint_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let help_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let title_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let cursor_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
 
         Ok(Self {
             surface,
@@ -384,6 +403,11 @@ impl Renderer {
             atlas,
             text_renderer,
             quads,
+            overlay_quads,
+            overlay_rects: Vec::new(),
+            cursor_text,
+            cursor_buffer,
+            cursor_glyph: None,
             image_pipeline,
             image_textures: HashMap::new(),
             pane_state: HashMap::new(),
@@ -395,6 +419,9 @@ impl Renderer {
             title_last: String::new(),
             hint_last: String::new(),
             surface_dirty: false,
+            stat_rows_walked: 0,
+            stat_rows_cached: 0,
+            stat_rows_walked_why: 0,
             scale_factor,
             logical_font_size,
             logical_line_height,
@@ -441,6 +468,10 @@ impl Renderer {
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
+        self.cursor_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
         self.title_last.clear();
         self.hint_last.clear();
     }
@@ -473,6 +504,15 @@ impl Renderer {
     /// the next frame will read.
     pub fn set_theme(&mut self, theme: ThemeColors) {
         self.theme = theme;
+        // Cached rects and shaped spans bake in resolved colours.
+        for st in self.pane_state.values_mut() {
+            for r in st.rows.iter_mut() {
+                r.content_hash = u64::MAX;
+                r.key = u64::MAX;
+            }
+        }
+        self.title_last.clear();
+        self.hint_last.clear();
     }
 
     /// Swap in new font metrics (used by config hot-reload). Re-creates
@@ -504,6 +544,10 @@ impl Renderer {
             Metrics::new(self.font_size, self.line_height),
         );
         self.title_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.cursor_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
@@ -603,8 +647,13 @@ impl Renderer {
         bell_flash: bool,
     ) -> Result<()> {
         self.rects.clear();
+        self.overlay_rects.clear();
+        self.cursor_glyph = None;
         let trace = latency_trace();
         let t0 = std::time::Instant::now();
+        self.stat_rows_walked = 0;
+        self.stat_rows_cached = 0;
+        self.stat_rows_walked_why = 0;
         let mut t_panes_us = 0u64;
         let mut t_overlays_us = 0u64;
 
@@ -658,6 +707,9 @@ impl Renderer {
                 pane_total,
                 pane_coverage,
             );
+        }
+        for pr in panes {
+            self.push_cursor_overlay(pr, window_focused, blink_on);
         }
         if trace {
             t_panes_us = t_panes.elapsed().as_micros() as u64;
@@ -1649,6 +1701,14 @@ impl Renderer {
             &self.rects,
             self.apply_srgb,
         );
+        self.overlay_quads.update(
+            &self.device,
+            &self.queue,
+            self.config.width as f32,
+            self.config.height as f32,
+            &self.overlay_rects,
+            self.apply_srgb,
+        );
 
         // ---- Image pipeline: upload any new decoded images, drop entries
         // for images that vanished (re-transmits show up as the same key
@@ -1732,6 +1792,34 @@ impl Renderer {
                 &mut self.swash_cache,
             )
             .context("text_renderer.prepare")?;
+        let cursor_area: Vec<TextArea> = match self.cursor_glyph {
+            Some((x, y)) => vec![TextArea {
+                buffer: &self.cursor_buffer,
+                left: x,
+                top: y,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: 0,
+                    right: bounds_w,
+                    bottom: bounds_h,
+                },
+                default_color,
+                custom_glyphs: &[],
+            }],
+            None => Vec::new(),
+        };
+        self.cursor_text
+            .prepare(
+                &self.device,
+                &self.queue,
+                &mut self.font_system,
+                &mut self.atlas,
+                &self.viewport,
+                cursor_area,
+                &mut self.swash_cache,
+            )
+            .context("cursor_text.prepare")?;
 
         if self.surface_dirty {
             self.surface.configure(&self.device, &self.config);
@@ -1814,6 +1902,11 @@ impl Renderer {
             self.text_renderer
                 .render(&self.atlas, &self.viewport, &mut pass)
                 .context("text_renderer.render")?;
+            // Cursor layer: above the glyphs.
+            self.overlay_quads.render(&mut pass);
+            self.cursor_text
+                .render(&self.atlas, &self.viewport, &mut pass)
+                .context("cursor_text.render")?;
         }
         let t_submit = std::time::Instant::now();
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -1828,10 +1921,132 @@ impl Renderer {
                 submit_us = t_submit.elapsed().as_micros() as u64,
                 text_areas = text_areas_len,
                 rects = self.rects.len(),
+                rows_walked = self.stat_rows_walked,
+                rows_cached = self.stat_rows_cached,
+                walk_why = self.stat_rows_walked_why,
                 "frame stages"
             );
         }
         Ok(())
+    }
+
+    /// Cursor and copy-mode cursor for one pane, drawn above the text.
+    /// Block cursors are reverse video: a block in the cell's fg with the
+    /// glyph re-rendered in the cell's bg on top.
+    fn push_cursor_overlay(&mut self, pr: &PaneRender, window_focused: bool, blink_on: bool) {
+        if !pr.is_focused {
+            return;
+        }
+        let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
+        let pane_top =
+            pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+        let lh = self.line_height;
+        let t1 = self.scale_factor.max(1.0).round();
+        let t2 = (self.scale_factor * 2.0).max(2.0).round();
+        fn outline(rects: &mut Vec<Rect>, x: f32, y: f32, w: f32, h: f32, t: f32, color: [u8; 3]) {
+            let r = |x, y, w, h| Rect {
+                x,
+                y,
+                w,
+                h,
+                color,
+                ..Default::default()
+            };
+            rects.push(r(x, y, w, t));
+            rects.push(r(x, y + h - t, w, t));
+            rects.push(r(x, y, t, h));
+            rects.push(r(x + w - t, y, t, h));
+        }
+        let span = |cell: Option<&pyre_term::Cell>| -> f32 {
+            if cell.is_some_and(|c| c.is_wide()) {
+                2.0
+            } else {
+                1.0
+            }
+        };
+
+        if let Some((cc, cr)) = pr.copy_cursor
+            && !dial_back()
+        {
+            let x = pane_left + cc as f32 * self.cell_width;
+            let y = pane_top + cr as f32 * lh;
+            let w = self.cell_width * span(pr.term.cell(cr, cc));
+            outline(
+                &mut self.overlay_rects,
+                x,
+                y,
+                w,
+                lh,
+                t2,
+                self.theme.border_active,
+            );
+        }
+
+        if !pr.term.cursor_visible() {
+            return;
+        }
+        let (cur_row, cur_col) = pr.term.cursor();
+        let style = pr.term.cursor_style();
+        let cell = pr.term.cell(cur_row, cur_col);
+        let x = pane_left + cur_col as f32 * self.cell_width;
+        let y = pane_top + cur_row as f32 * lh;
+        let w = self.cell_width * span(cell);
+        if !window_focused {
+            outline(&mut self.overlay_rects, x, y, w, lh, t1, self.theme.cursor);
+            return;
+        }
+        if style.blink && !blink_on {
+            return;
+        }
+        let rect = |x, y, w, h, color| Rect {
+            x,
+            y,
+            w,
+            h,
+            color,
+            ..Default::default()
+        };
+        match style.shape {
+            pyre_term::CursorShape::Bar => {
+                self.overlay_rects
+                    .push(rect(x, y, t2, lh, self.theme.cursor));
+            }
+            pyre_term::CursorShape::Underline => {
+                self.overlay_rects
+                    .push(rect(x, y + lh - t2, w, t2, self.theme.cursor));
+            }
+            pyre_term::CursorShape::Block => {
+                let (fg, bg) = cell
+                    .map(|c| palette::resolve_fg_bg(c, &self.theme))
+                    .unwrap_or((self.theme.fg, self.theme.bg));
+                self.overlay_rects.push(rect(x, y, w, lh, fg));
+                if let Some(c) = cell {
+                    let raw = c.contents();
+                    if !raw.is_empty() && raw != " " && !c.hidden() {
+                        self.cursor_buffer
+                            .set_size(&mut self.font_system, Some(w * 2.0), Some(lh));
+                        let mut attrs = Attrs::new()
+                            .family(Family::Monospace)
+                            .color(Color::rgb(bg[0], bg[1], bg[2]));
+                        if c.bold() {
+                            attrs = attrs.weight(Weight::BOLD);
+                        }
+                        if c.italic() {
+                            attrs = attrs.style(Style::Italic);
+                        }
+                        self.cursor_buffer.set_text(
+                            &mut self.font_system,
+                            raw,
+                            attrs,
+                            Shaping::Advanced,
+                        );
+                        self.cursor_buffer
+                            .shape_until_scroll(&mut self.font_system, false);
+                        self.cursor_glyph = Some((x, y));
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1840,7 +2055,7 @@ impl Renderer {
         pr: &PaneRender,
         win: &WindowRender,
         window_focused: bool,
-        blink_on: bool,
+        _blink_on: bool,
         multi: bool,
         pane_total: usize,
         coverage: Option<&std::collections::HashSet<(u16, u16)>>,
@@ -1852,9 +2067,6 @@ impl Renderer {
             pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
 
         let (rows, cols) = pr.term.size();
-        let (cur_row, cur_col) = pr.term.cursor();
-        let cursor_style = pr.term.cursor_style();
-        let cursor_visible = pr.term.cursor_visible();
         let current_revision = pr.term.revision();
 
         // --- Get-or-create per-pane state. One Buffer per row, with a
@@ -1870,7 +2082,6 @@ impl Renderer {
             .or_insert_with(|| PaneRenderState {
                 rows: Vec::new(),
                 overall_revision: 0,
-                last_cursor_row: 0,
                 last_pane_w_px: 0.0,
             });
 
@@ -1891,6 +2102,8 @@ impl Renderer {
                     state.rows.push(RowRender {
                         buffer: buf,
                         content_hash: u64::MAX,
+                        key: u64::MAX,
+                        rects: Vec::new(),
                         has_content: false,
                     });
                 }
@@ -1906,10 +2119,10 @@ impl Renderer {
                 r.buffer
                     .set_size(&mut self.font_system, Some(oversize_w), Some(row_height));
                 r.content_hash = u64::MAX;
+                r.key = u64::MAX;
             }
         }
         state.last_pane_w_px = pane_w_px;
-        state.last_cursor_row = cur_row;
         let _ = pane_h_px;
 
         // ---- Border + label strip. We draw the border for every pane (a
@@ -1976,7 +2189,45 @@ impl Renderer {
         // bottleneck on heavy bursts (doom-emacs splash, kludge load) and
         // it scales nearly linearly with cores.
         let mut reshape_tasks: Vec<ReshapeTask> = Vec::new();
+        // Interactive states that paint per-cell decorations we don't fold
+        // into the row key: fall back to walking every row while they're
+        // active (they're transient).
+        let force_walk = pr.selection.is_some() || coverage.is_some();
         for row in 0..rows {
+            let row_top = pane_top + row as f32 * self.line_height;
+            // ---- Fast path: nothing about this row changed since we last
+            // walked it. Replay the cached rects and move on.
+            let row_key = if force_walk {
+                u64::MAX
+            } else {
+                match pr.term.row_revision(row) {
+                    None => u64::MAX,
+                    Some(rev) => {
+                        let mut k = fnv_mix(0xcbf29ce484222325, rev);
+                        k = fnv_mix(k, pane_w_px.to_bits() as u64);
+                        k
+                    }
+                }
+            };
+            if row_key != u64::MAX && state.rows[row as usize].key == row_key {
+                self.stat_rows_cached += 1;
+                let cached = &state.rows[row as usize].rects;
+                self.rects.extend(cached.iter().map(|r| Rect {
+                    x: r.x + pane_left,
+                    y: r.y + row_top,
+                    ..*r
+                }));
+                continue;
+            }
+            self.stat_rows_walked += 1;
+            if row_key == u64::MAX {
+                self.stat_rows_walked_why |= 1;
+            } else if state.rows[row as usize].key == u64::MAX {
+                self.stat_rows_walked_why |= 2;
+            } else {
+                self.stat_rows_walked_why |= 4;
+            }
+            let rects_start = self.rects.len();
             // Compute a content hash for the row. Includes cell content +
             // colors + flags, plus cursor state for the cursor's row and
             // selection markers for any selected cells — that way any visual
@@ -1996,13 +2247,6 @@ impl Renderer {
                 if coverage.map(|s| s.contains(&(col, row))).unwrap_or(false) {
                     row_hash = fnv_mix(row_hash, 0xa1b2_c3d4_e5f6_0789);
                 }
-            }
-            if cursor_visible && row == cur_row && pr.is_focused {
-                let active = window_focused && (!cursor_style.blink || blink_on);
-                let cur_key = (cur_col as u64)
-                    | ((active as u64) << 16)
-                    | ((cursor_style.shape as u64) << 17);
-                row_hash = fnv_mix(row_hash, cur_key);
             }
 
             let needs_reshape = state.rows[row as usize].content_hash != row_hash;
@@ -2059,27 +2303,6 @@ impl Renderer {
                 let contents: &str = if covered { " " } else { contents };
                 let bg = if covered { self.theme.bg } else { bg };
 
-                let is_cursor_cell =
-                    pr.is_focused && cursor_visible && row == cur_row && col == cur_col;
-                // Copy-mode cursor: a high-contrast outline at the user's
-                // vim cursor position (when this pane is focused and the app
-                // is in `Mode::Copy`).
-                let is_copy_cursor = pr.is_focused
-                    && pr
-                        .copy_cursor
-                        .map(|(cc, cr)| cr == row && cc == col)
-                        .unwrap_or(false);
-                // If the cursor style says steady (no blink), always show it
-                // when focused. Otherwise honor the GUI's blink driver.
-                let cursor_visible_now =
-                    is_cursor_cell && window_focused && (!cursor_style.blink || blink_on);
-                let cursor_block_fill =
-                    cursor_visible_now && cursor_style.shape == pyre_term::CursorShape::Block;
-                let cursor_bar =
-                    cursor_visible_now && cursor_style.shape == pyre_term::CursorShape::Bar;
-                let cursor_underline =
-                    cursor_visible_now && cursor_style.shape == pyre_term::CursorShape::Underline;
-                let cursor_hollow = is_cursor_cell && !window_focused;
                 let is_selected = pr
                     .selection
                     .map(|s| {
@@ -2105,15 +2328,7 @@ impl Renderer {
                     })
                     .unwrap_or(false);
 
-                let (effective_fg, effective_bg) = if cursor_block_fill {
-                    // Reverse-video for the block cursor: the cell's own fg
-                    // becomes the cursor block colour, the cell's bg becomes
-                    // the glyph colour. Always readable (we're using the
-                    // same colours the cell already chose, just swapped) and
-                    // doesn't let pyre's bright orange invade colored text
-                    // — the orange ember stays as the focus border accent.
-                    (bg, fg)
-                } else if is_selected {
+                let (effective_fg, effective_bg) = if is_selected {
                     (fg, self.theme.selection)
                 } else {
                     (fg, bg)
@@ -2131,74 +2346,6 @@ impl Renderer {
                         w: cell_w_px + bleed,
                         h: self.line_height + bleed,
                         color: effective_bg,
-                        ..Default::default()
-                    });
-                }
-
-                if cursor_hollow || (is_copy_cursor && !dial_back()) {
-                    let t = if is_copy_cursor {
-                        (self.scale_factor * 2.0).max(2.0).round()
-                    } else {
-                        self.scale_factor.max(1.0).round()
-                    };
-                    let c = if is_copy_cursor {
-                        self.theme.border_active
-                    } else {
-                        self.theme.cursor
-                    };
-                    self.rects.push(Rect {
-                        x: cell_x,
-                        y: cell_y,
-                        w: cell_w_px,
-                        h: t,
-                        color: c,
-                        ..Default::default()
-                    });
-                    self.rects.push(Rect {
-                        x: cell_x,
-                        y: cell_y + self.line_height - t,
-                        w: cell_w_px,
-                        h: t,
-                        color: c,
-                        ..Default::default()
-                    });
-                    self.rects.push(Rect {
-                        x: cell_x,
-                        y: cell_y,
-                        w: t,
-                        h: self.line_height,
-                        color: c,
-                        ..Default::default()
-                    });
-                    self.rects.push(Rect {
-                        x: cell_x + cell_w_px - t,
-                        y: cell_y,
-                        w: t,
-                        h: self.line_height,
-                        color: c,
-                        ..Default::default()
-                    });
-                }
-
-                if cursor_bar {
-                    let t = (self.scale_factor * 2.0).max(2.0).round();
-                    self.rects.push(Rect {
-                        x: cell_x,
-                        y: cell_y,
-                        w: t,
-                        h: self.line_height,
-                        color: self.theme.cursor,
-                        ..Default::default()
-                    });
-                }
-                if cursor_underline {
-                    let t = (self.scale_factor * 2.0).max(2.0).round();
-                    self.rects.push(Rect {
-                        x: cell_x,
-                        y: cell_y + self.line_height - t,
-                        w: cell_w_px,
-                        h: t,
-                        color: self.theme.cursor,
                         ..Default::default()
                     });
                 }
@@ -2262,11 +2409,7 @@ impl Renderer {
                         && effective_bg == self.theme.bg
                         && effective_fg == self.theme.fg
                         && !bold
-                        && !italic
-                        && !cursor_block_fill
-                        && !cursor_bar
-                        && !cursor_underline
-                        && !cursor_hollow;
+                        && !italic;
                     if !is_default {
                         row_has_content = true;
                     }
@@ -2318,7 +2461,16 @@ impl Renderer {
                     new_hash: row_hash,
                 });
             }
-            state.rows[row as usize].has_content = row_has_content;
+            let rr = &mut state.rows[row as usize];
+            rr.has_content = row_has_content;
+            rr.key = row_key;
+            rr.rects.clear();
+            rr.rects
+                .extend(self.rects[rects_start..].iter().map(|r| Rect {
+                    x: r.x - pane_left,
+                    y: r.y - row_top,
+                    ..*r
+                }));
         }
 
         // ---- Parallel pass: shape rows that need reshape using a
@@ -2640,7 +2792,6 @@ fn color_key(c: pyre_term::Color) -> u64 {
 struct PaneRenderState {
     rows: Vec<RowRender>,
     overall_revision: u64,
-    last_cursor_row: u16,
     /// Track the pane width we last shaped at; if it changes we need to
     /// reshape every row to pick up the new buffer width.
     last_pane_w_px: f32,
@@ -2649,6 +2800,14 @@ struct PaneRenderState {
 struct RowRender {
     buffer: Buffer,
     content_hash: u64,
+    /// Everything that influenced this row's rects + text last time it
+    /// was walked: the parser's row revision, cursor state on this row,
+    /// pane width. When it matches, the row is not walked at all and
+    /// `rects` is replayed — this is what makes an idle blink frame cost
+    /// O(rows) instead of O(rows × cols).
+    key: u64,
+    /// Rects produced by the last walk, relative to (pane_left, row_top).
+    rects: Vec<Rect>,
     /// `true` once this row contained any non-blank glyph or non-default
     /// attribute since last reset. Rows that are still blank skip TextArea
     /// submission entirely — empty rows aren't worth the prepare-time cost.

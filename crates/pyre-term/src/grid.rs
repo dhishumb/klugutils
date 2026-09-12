@@ -1,4 +1,15 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::cell::Cell;
+
+/// Process-wide revision counter. Every row mutation stamps the row with a
+/// fresh value, so two rows (in any grid, main or alt) never share a
+/// revision by accident and a renderer can cache per-row work keyed on it.
+static NEXT_REV: AtomicU64 = AtomicU64::new(1);
+
+fn next_rev() -> u64 {
+    NEXT_REV.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Row-major 2D grid of cells.
 #[derive(Debug, Clone)]
@@ -6,13 +17,38 @@ pub struct Grid {
     rows: u16,
     cols: u16,
     cells: Vec<Cell>,
+    /// Per-row revision; bumped whenever anything in the row changes.
+    revs: Vec<u64>,
 }
 
 impl Grid {
     pub fn new(rows: u16, cols: u16) -> Self {
         let size = rows as usize * cols as usize;
         let cells = vec![Cell::blank(); size.max(1)];
-        Self { rows, cols, cells }
+        let revs = (0..rows.max(1)).map(|_| next_rev()).collect();
+        Self {
+            rows,
+            cols,
+            cells,
+            revs,
+        }
+    }
+
+    /// Revision of `row`: changes every time the row's content changes.
+    pub fn row_rev(&self, row: u16) -> u64 {
+        self.revs.get(row as usize).copied().unwrap_or(0)
+    }
+
+    fn touch(&mut self, row: usize) {
+        if let Some(r) = self.revs.get_mut(row) {
+            *r = next_rev();
+        }
+    }
+
+    fn touch_range(&mut self, rows: std::ops::Range<usize>) {
+        for r in rows {
+            self.touch(r);
+        }
     }
 
     pub fn rows(&self) -> u16 {
@@ -36,6 +72,7 @@ impl Grid {
             return None;
         }
         let idx = (row as usize) * (self.cols as usize) + (col as usize);
+        self.touch(row as usize);
         self.cells.get_mut(idx)
     }
 
@@ -43,6 +80,7 @@ impl Grid {
         for c in &mut self.cells {
             c.reset();
         }
+        self.touch_range(0..self.rows as usize);
     }
 
     pub fn clear_row(&mut self, row: u16) {
@@ -54,6 +92,7 @@ impl Grid {
         for c in &mut self.cells[start..end] {
             c.reset();
         }
+        self.touch(row as usize);
     }
 
     pub fn clear_range(&mut self, row: u16, col_start: u16, col_end_exclusive: u16) {
@@ -69,6 +108,7 @@ impl Grid {
         for c in &mut self.cells[base + lo..base + hi] {
             c.reset();
         }
+        self.touch(row as usize);
     }
 
     /// Move every row up by `n` (oldest rows are discarded, blank rows fill the bottom).
@@ -96,6 +136,7 @@ impl Grid {
                 c.reset();
             }
         }
+        self.touch_range(0..total_rows);
     }
 
     /// Move every row down by `n` (newest rows are discarded, blank rows fill the top).
@@ -123,6 +164,7 @@ impl Grid {
                 c.reset();
             }
         }
+        self.touch_range(0..total_rows);
     }
 
     /// Resize the grid in place, preserving content where possible (top-left
@@ -167,6 +209,7 @@ impl Grid {
                 c.reset();
             }
         }
+        self.touch_range(top as usize..bottom as usize + 1);
     }
 
     /// Scroll only the rows in `[top, bottom]` (inclusive) down by `n`.
@@ -190,6 +233,7 @@ impl Grid {
                 c.reset();
             }
         }
+        self.touch_range(top as usize..bottom as usize + 1);
     }
 
     /// Insert `n` blank lines at `row`, pushing rows below down (off-screen rows lost).
@@ -213,6 +257,7 @@ impl Grid {
                 c.reset();
             }
         }
+        self.touch_range(row as usize..total);
     }
 
     /// Delete `n` lines starting at `row`, pulling subsequent rows up.
@@ -236,6 +281,7 @@ impl Grid {
                 c.reset();
             }
         }
+        self.touch_range(row as usize..total);
     }
 }
 
@@ -246,6 +292,26 @@ mod tests {
 
     fn put(g: &mut Grid, row: u16, col: u16, ch: &str) {
         g.cell_mut(row, col).unwrap().ch = ch.to_string();
+    }
+
+    #[test]
+    fn row_revisions_change_only_for_touched_rows() {
+        let mut g = Grid::new(3, 3);
+        let r0 = g.row_rev(0);
+        let r1 = g.row_rev(1);
+        let r2 = g.row_rev(2);
+        assert!(r0 != r1 && r1 != r2);
+        put(&mut g, 1, 1, "x");
+        assert_eq!(g.row_rev(0), r0);
+        assert_ne!(g.row_rev(1), r1);
+        assert_eq!(g.row_rev(2), r2);
+        let r1b = g.row_rev(1);
+        g.scroll_up(1);
+        assert_ne!(g.row_rev(0), r0);
+        assert_ne!(g.row_rev(1), r1b);
+        // Two grids never share a revision.
+        let h = Grid::new(1, 1);
+        assert_ne!(h.row_rev(0), g.row_rev(0));
     }
 
     #[test]

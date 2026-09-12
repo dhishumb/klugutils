@@ -870,6 +870,17 @@ impl Term {
         (self.state.cursor.row, self.state.cursor.col)
     }
 
+    /// Revision stamp of a visible row: identical between two calls only
+    /// if nothing in that row changed. `None` while the view is scrolled
+    /// into history (rows then come from the history ring, which isn't
+    /// stamped), in which case callers should treat every row as dirty.
+    pub fn row_revision(&self, row: u16) -> Option<u64> {
+        if self.state.scrollback_offset != 0 && !self.state.mode.contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        Some(self.state.grid.row_rev(row))
+    }
+
     pub fn cursor_visible(&self) -> bool {
         !self.state.mode.contains(TermMode::CURSOR_HIDDEN)
     }
