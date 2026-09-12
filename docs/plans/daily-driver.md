@@ -1,6 +1,11 @@
 # Daily driver — the plan to replace Ghostty + zellij with pyre
 
-Status: proposed 2026-09-12. Supersedes the post-1.0 backlog in
+Status: proposed 2026-09-12; **Phases 0–5 implemented the same day**
+(commits `8a88504`…`0a3fd9a` on `main`). Still open: 3.6 multi-client
+focus/size, pane swap ("move" mode), the finder preview pane, and 5.4
+scrollback recall via embeddings. The Phase 1 manual checklist
+(`vt-checklist.md`) has not been run by a human yet — that is the next
+step, in daily use. Supersedes the post-1.0 backlog in
 `project_backlog` / the v1.0.0 milestone notes. Everything below came
 out of a full code audit of v1.0.0 (every finding was verified against
 the source before it made this list).
