@@ -229,6 +229,9 @@ pub struct PaneRender<'a> {
     pub index: usize,
     /// Optional name. None falls back to "pane <index>".
     pub name: Option<&'a str>,
+    /// Search matches to paint, viewport-relative `(row, col, len,
+    /// is_current)`.
+    pub highlights: &'a [(u16, u16, u16, bool)],
     /// Vim copy-mode cursor position (col, row) when the app is in
     /// `Mode::Copy` and this pane has focus. The renderer draws a high-
     /// contrast outline at that cell so the user sees their motion keys
@@ -2337,7 +2340,7 @@ impl Renderer {
         // Interactive states that paint per-cell decorations we don't fold
         // into the row key: fall back to walking every row while they're
         // active (they're transient).
-        let force_walk = pr.selection.is_some() || coverage.is_some();
+        let force_walk = pr.selection.is_some() || coverage.is_some() || !pr.highlights.is_empty();
         for row in 0..rows {
             let row_top = pane_top + row as f32 * self.line_height;
             // ---- Fast path: nothing about this row changed since we last
@@ -2473,10 +2476,17 @@ impl Renderer {
                     })
                     .unwrap_or(false);
 
-                let (effective_fg, effective_bg) = if is_selected {
-                    (fg, self.theme.selection)
-                } else {
-                    (fg, bg)
+                let highlight = pr
+                    .highlights
+                    .iter()
+                    .find(|(r, c, len, _)| *r == row && col >= *c && col < c + len)
+                    .map(|(_, _, _, current)| *current);
+                let (effective_fg, effective_bg) = match highlight {
+                    // Current match: accent block, glyph in bg colour.
+                    Some(true) => (self.theme.bg, self.theme.border_active),
+                    Some(false) => (fg, self.theme.selection),
+                    None if is_selected => (fg, self.theme.selection),
+                    None => (fg, bg),
                 };
 
                 let cell_x = pane_left + col as f32 * self.cell_width;

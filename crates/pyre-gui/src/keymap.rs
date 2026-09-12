@@ -334,6 +334,29 @@ impl Keymap {
         map.binds.get(chord).map(|v| v.as_slice())
     }
 
+    /// Sections for the help overlay: every direct chord, then each key
+    /// mode's bindings.
+    pub fn help_sections(&self) -> Vec<(String, Vec<(String, String)>)> {
+        let mut out = vec![("Key bindings".to_string(), self.hints(None))];
+        for m in &self.mode_order {
+            let entry = self
+                .direct
+                .order
+                .iter()
+                .find(|c| {
+                    self.direct
+                        .binds
+                        .get(c)
+                        .map(|a| a.iter().any(|x| matches!(x, Action::Mode(n) if n == m)))
+                        .unwrap_or(false)
+                })
+                .map(|c| format!(" (enter with {})", c.display()))
+                .unwrap_or_default();
+            out.push((format!("{m} mode{entry}"), self.hints(Some(m))));
+        }
+        out
+    }
+
     /// `(chord, label)` pairs for the hint bar: the active mode's binds,
     /// or the direct chords in normal mode.
     pub fn hints(&self, mode: Option<&str>) -> Vec<(String, String)> {
@@ -406,6 +429,7 @@ fn pyre_preset() -> Keymap {
         ("cmd+shift+right", vec![Resize(Direction::Right)]),
         ("cmd+shift+up", vec![Resize(Direction::Up)]),
         ("cmd+shift+down", vec![Resize(Direction::Down)]),
+        ("cmd+shift+f", vec![Search]),
         ("cmd+up", vec![PromptPrev]),
         ("cmd+down", vec![PromptNext]),
     ];
@@ -569,6 +593,8 @@ fn zellij_preset() -> Keymap {
         km.bind(Some("scroll"), c(chord), vec![ScrollPageUp]);
     }
     km.bind(Some("scroll"), c("ctrl+c"), vec![ScrollBottom, normal()]);
+    km.bind(Some("scroll"), c("s"), vec![Search, normal()]);
+    km.bind(Some("scroll"), c("/"), vec![Search, normal()]);
     km.bind(Some("scroll"), c("["), vec![PromptPrev]);
     km.bind(Some("scroll"), c("]"), vec![PromptNext]);
 

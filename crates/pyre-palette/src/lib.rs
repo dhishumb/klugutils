@@ -170,6 +170,8 @@ pub enum Action {
     PromptNext,
     /// Copy the last command's output to the clipboard (OSC 133).
     CopyLastOutput,
+    /// Incremental search through scrollback.
+    Search,
     Nop,
 }
 
@@ -230,6 +232,7 @@ impl Action {
             PromptPrev => "previous prompt".into(),
             PromptNext => "next prompt".into(),
             CopyLastOutput => "copy last output".into(),
+            Search => "search scrollback".into(),
             Nop => "nothing".into(),
         }
     }
@@ -360,6 +363,7 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["prompt", "prev"] | ["prompt", "previous"] | ["prev", "prompt"] => PromptPrev,
         ["prompt", "next"] | ["next", "prompt"] => PromptNext,
         ["copy", "output"] | ["copy", "last", "output"] => CopyLastOutput,
+        ["search"] | ["find"] => Search,
         ["nop"] | ["none"] | ["nothing"] => Nop,
         [name, ..] => return Err(ParseError::Unknown((*name).to_string())),
         [] => return Err(ParseError::Empty),

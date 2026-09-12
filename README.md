@@ -218,6 +218,13 @@ in the top strip to switch.
 | `⌘f`   | Ripgrep — `pat` for raw rg, ` filter` to fuzzy-refine: `rg pat \| fzf`  |
 | `⌘⇧p`  | Command palette — `sp · vsp · close · focus h\|j\|k\|l · new <name>`   |
 
+### Search
+
+`⌘⇧f` searches scrollback in the focused pane (`search` in the
+palette; `s` or `/` in the zellij preset's scroll mode). Type to search
+incrementally, `Enter`/`↓` for an older match, `⇧Enter`/`↑` for a newer
+one, `Esc` closes and leaves the viewport where it is.
+
 ### Selection & clipboard
 
 | Chord     | Action                                          |

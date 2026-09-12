@@ -211,6 +211,8 @@ enum Mode {
     /// system clipboard, Esc bails out. Browsing scrollback / picking
     /// text for later AI prompts without touching the mouse.
     Copy(CopyState),
+    /// Incremental scrollback search in the focused pane.
+    Search(SearchState),
     /// Confirmation prompt before destructive server-wide actions
     /// (currently only "clear all sessions"). The `message` is the
     /// human-readable warning shown in the modal; Enter / `y` confirms,
@@ -224,6 +226,69 @@ enum Mode {
 /// Which destructive server-wide command a `Mode::Confirm` modal
 /// commits when the user accepts. Each variant maps 1:1 to a
 /// `ClientMsg` we'll send on confirmation.
+#[derive(Debug, Clone)]
+struct SearchState {
+    pane: PaneId,
+    query: String,
+    /// `(abs_row, col, len)` oldest first.
+    matches: Vec<(u64, u16, u16)>,
+    current: Option<usize>,
+}
+
+impl SearchState {
+    /// Recompute matches and pick the nearest one at or above the viewport
+    /// bottom, then scroll to it.
+    fn refresh(&mut self, t: &mut Term) {
+        self.matches = t.find(&self.query);
+        let bottom = t.viewport_top_abs() + t.size().0 as u64;
+        self.current = self
+            .matches
+            .iter()
+            .rposition(|(abs, _, _)| *abs < bottom)
+            .or(if self.matches.is_empty() {
+                None
+            } else {
+                Some(0)
+            });
+        self.show(t);
+    }
+
+    fn step(&mut self, t: &mut Term, delta: i32) {
+        if self.matches.is_empty() {
+            return;
+        }
+        let n = self.matches.len() as i32;
+        let cur = self.current.map(|c| c as i32).unwrap_or(n - 1);
+        self.current = Some(((cur + delta).rem_euclid(n)) as usize);
+        self.show(t);
+    }
+
+    /// Scroll so the current match is visible (a few rows from the top).
+    fn show(&self, t: &mut Term) {
+        let Some(i) = self.current else {
+            return;
+        };
+        let (abs, _, _) = self.matches[i];
+        let top = t.viewport_top_abs();
+        let rows = t.size().0 as u64;
+        if abs < top || abs >= top + rows {
+            t.scroll_to_abs_row(abs.saturating_sub(2).max(t.oldest_abs_row()));
+        }
+    }
+
+    /// Viewport-relative highlights for the renderer.
+    fn highlights(&self, t: &Term) -> Vec<(u16, u16, u16, bool)> {
+        let top = t.viewport_top_abs();
+        let rows = t.size().0 as u64;
+        self.matches
+            .iter()
+            .enumerate()
+            .filter(|(_, (abs, _, _))| *abs >= top && *abs < top + rows)
+            .map(|(i, (abs, col, len))| ((abs - top) as u16, *col, *len, Some(i) == self.current))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ConfirmAction {
     ClearAllSessions,
@@ -1827,6 +1892,18 @@ impl State {
         } else {
             None
         };
+        let search_hl: Vec<(u16, u16, u16, bool)> = match &self.mode {
+            Mode::Search(st) => self
+                .panes
+                .get(&st.pane)
+                .map(|t| st.highlights(t))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let search_pane = match &self.mode {
+            Mode::Search(st) => Some(st.pane),
+            _ => None,
+        };
         let mut panes: Vec<PaneRender> = Vec::with_capacity(layout.len());
         for (i, (id, r)) in layout.iter().enumerate() {
             let Some(parser) = self.panes.get(id) else {
@@ -1846,6 +1923,11 @@ impl State {
                 index: i + 1,
                 name: self.pane_names.get(id).map(|s| s.as_str()),
                 copy_cursor: if is_focused { copy_cursor } else { None },
+                highlights: if search_pane == Some(*id) {
+                    &search_hl
+                } else {
+                    &[]
+                },
             });
         }
 
@@ -1961,8 +2043,17 @@ impl State {
             .map(|(k, d)| HintChip { key: k, desc: d })
             .collect();
         let mode_label = self.key_mode.as_deref().map(|m| format!("{m} mode"));
+        let search_label = match &self.mode {
+            Mode::Search(st) => Some(match st.current {
+                Some(i) => format!("search: {}  ({}/{})", st.query, i + 1, st.matches.len()),
+                None if st.query.is_empty() => "search:".to_string(),
+                None => format!("search: {}  (no matches)", st.query),
+            }),
+            _ => None,
+        };
         let hint_label = match &self.mode {
             Mode::Terminal => mode_label.as_deref(),
+            Mode::Search(_) => search_label.as_deref(),
             Mode::Help { .. } => Some("help"),
             // Confirmation modal — show the warning message right in
             // the hint bar so the user can read what they're about to
@@ -1978,9 +2069,30 @@ impl State {
         } else {
             None
         };
-        let help_sections;
+        let help_owned: Vec<(String, Vec<(String, String)>)>;
+        let help_chips: Vec<Vec<HintChip>>;
+        let mut help_sections: Vec<HelpSection>;
         let help_overlay = if let Mode::Help { query } = &self.mode {
-            help_sections = help_overlay_sections();
+            // Live bindings first (they reflect the preset + overrides),
+            // then the static recipes.
+            help_owned = self.keymap.help_sections();
+            help_chips = help_owned
+                .iter()
+                .map(|(_, cs)| {
+                    cs.iter()
+                        .map(|(k, d)| HintChip { key: k, desc: d })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            help_sections = help_owned
+                .iter()
+                .zip(help_chips.iter())
+                .map(|((t, _), cs)| HelpSection {
+                    title: t.as_str(),
+                    chips: cs.as_slice(),
+                })
+                .collect();
+            help_sections.extend(help_overlay_sections());
             Some(HelpOverlay {
                 sections: &help_sections,
                 query: query.as_str(),
@@ -2447,6 +2559,18 @@ impl State {
                 let _ = self.commands.send(ClientMsg::SwapPane {
                     pane: p,
                     dir: dir.map(Into::into),
+                });
+            }
+            Action::Search => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                self.mode = Mode::Search(SearchState {
+                    pane: p,
+                    query: String::new(),
+                    matches: Vec::new(),
+                    current: None,
                 });
             }
             Action::PromptPrev | Action::PromptNext => {
@@ -3399,6 +3523,48 @@ impl State {
                     self.blink_anchor = Instant::now();
                     self.window.request_redraw();
                 }
+            }
+            Mode::Search(mut st) => {
+                let shift = self.mods.shift_key();
+                let mut close = false;
+                let mut changed = false;
+                match &event.logical_key {
+                    WKey::Named(NamedKey::Escape) => close = true,
+                    WKey::Named(NamedKey::Enter) | WKey::Named(NamedKey::ArrowDown) if !shift => {
+                        // Older match (toward history).
+                        if let Some(t) = self.panes.get_mut(&st.pane) {
+                            st.step(t, -1);
+                        }
+                    }
+                    WKey::Named(NamedKey::Enter) | WKey::Named(NamedKey::ArrowUp) => {
+                        if let Some(t) = self.panes.get_mut(&st.pane) {
+                            st.step(t, 1);
+                        }
+                    }
+                    WKey::Named(NamedKey::Backspace) => {
+                        st.query.pop();
+                        changed = true;
+                    }
+                    WKey::Named(NamedKey::Space) => {
+                        st.query.push(' ');
+                        changed = true;
+                    }
+                    WKey::Character(c) if !self.mods.super_key() && !self.mods.control_key() => {
+                        st.query.push_str(c);
+                        changed = true;
+                    }
+                    _ => {}
+                }
+                if changed && let Some(t) = self.panes.get_mut(&st.pane) {
+                    st.refresh(t);
+                }
+                self.mode = if close {
+                    Mode::Terminal
+                } else {
+                    Mode::Search(st)
+                };
+                self.blink_anchor = Instant::now();
+                self.window.request_redraw();
             }
             Mode::Confirm {
                 message,
@@ -4497,6 +4663,12 @@ fn hint_chips_for_mode(mode: &Mode) -> Vec<(String, String)> {
             ("↑↓".to_string(), "navigate".to_string()),
             ("Enter".to_string(), "open".to_string()),
             ("Esc".to_string(), "cancel".to_string()),
+        ],
+        Mode::Search(_) => vec![
+            ("type".to_string(), "search scrollback".to_string()),
+            ("Enter / ↓".to_string(), "older match".to_string()),
+            ("⇧Enter / ↑".to_string(), "newer match".to_string()),
+            ("Esc".to_string(), "close (viewport stays)".to_string()),
         ],
         Mode::Confirm { .. } => vec![
             ("y / Enter".to_string(), "confirm — destructive".to_string()),

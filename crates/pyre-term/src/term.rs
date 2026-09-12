@@ -1250,6 +1250,82 @@ impl Term {
         true
     }
 
+    /// Absolute row index of the top of the current viewport.
+    pub fn viewport_top_abs(&self) -> u64 {
+        self.state
+            .abs_base
+            .saturating_sub(self.state.scrollback_offset as u64)
+    }
+
+    /// Oldest absolute row still available (history start).
+    pub fn oldest_abs_row(&self) -> u64 {
+        self.state
+            .abs_base
+            .saturating_sub(self.state.history.len() as u64)
+    }
+
+    /// Scroll so absolute row `abs` is the top of the viewport (clamped to
+    /// what exists). Returns true if the viewport moved.
+    pub fn scroll_to_abs_row(&mut self, abs: u64) -> bool {
+        let st = &self.state;
+        if st.mode.contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        let offset = st.abs_base.saturating_sub(abs).min(st.history.len() as u64) as u16;
+        if offset == self.state.scrollback_offset {
+            return false;
+        }
+        self.state.scrollback_offset = offset;
+        self.state.revision = self.state.revision.wrapping_add(1);
+        true
+    }
+
+    /// Case-insensitive substring search over scrollback + screen. Returns
+    /// `(absolute row, col, len)` per match, oldest first; capped.
+    pub fn find(&self, needle: &str) -> Vec<(u64, u16, u16)> {
+        const MAX: usize = 5000;
+        let needle: Vec<char> = needle.chars().flat_map(|c| c.to_lowercase()).collect();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let st = &self.state;
+        let oldest = self.oldest_abs_row();
+        let last = st.abs_base + st.rows as u64;
+        for abs in oldest..last {
+            let Some(cells) = self.abs_row_cells(abs) else {
+                continue;
+            };
+            // One entry per cell (continuation cells map to the same char
+            // as their wide half so columns stay aligned).
+            let chars: Vec<char> = cells
+                .iter()
+                .map(|c| {
+                    c.ch.chars()
+                        .next()
+                        .map(|ch| ch.to_lowercase().next().unwrap_or(ch))
+                        .unwrap_or(' ')
+                })
+                .collect();
+            if chars.len() < needle.len() {
+                continue;
+            }
+            let mut col = 0usize;
+            while col + needle.len() <= chars.len() {
+                if chars[col..col + needle.len()] == needle[..] {
+                    out.push((abs, col as u16, needle.len() as u16));
+                    if out.len() >= MAX {
+                        return out;
+                    }
+                    col += needle.len();
+                } else {
+                    col += 1;
+                }
+            }
+        }
+        out
+    }
+
     /// Text of the last command's output: the rows between the most recent
     /// `OSC 133 C` and the `D` (or the current cursor row) after it.
     pub fn last_command_output(&self) -> Option<String> {
@@ -2822,6 +2898,20 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_string()
+    }
+
+    #[test]
+    fn find_and_scroll_to_matches() {
+        let mut t = Term::new(2, 8);
+        t.feed(b"Alpha\r\nbeta\r\nalpha2\r\n");
+        let m = t.find("alpha");
+        assert_eq!(m.len(), 2);
+        assert_eq!((m[0].1, m[0].2), (0, 5));
+        assert!(m[0].0 < m[1].0);
+        assert!(t.scroll_to_abs_row(m[0].0));
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "A");
+        assert!(t.find("").is_empty());
+        assert!(t.find("zzz").is_empty());
     }
 
     #[test]

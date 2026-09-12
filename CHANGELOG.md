@@ -61,6 +61,13 @@ in pyre all day.
   pane into its own tab). The tab bar shows the attached session's
   windows; the strip meta shows `ZOOM` / `SYNC`. Persisted across
   daemon restarts. Protocol version 4.
+- Scrollback search (`⌘⇧f`, palette `search`, zellij scroll-mode `s`):
+  incremental, case-insensitive, matches highlighted, Enter / ⇧Enter
+  step older / newer.
+- The `⌘?` help overlay now lists the live key bindings (preset +
+  overrides, per key mode) ahead of the static recipes.
+- Pane swap (`move pane <dir>`, zellij Ctrl+h move mode).
+- `[font] ligatures`.
 - AI sidecar: `kind = "aalpaca"` provider (auto-starts `aalpaca serve`,
   identity header, readable policy denials); terminal context (cwd,
   last command exit + output, screen) from the origin pane sent with
