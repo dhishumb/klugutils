@@ -19,6 +19,10 @@ pub struct Grid {
     cells: Vec<Cell>,
     /// Per-row revision; bumped whenever anything in the row changes.
     revs: Vec<u64>,
+    /// `wrapped[r]` = row r continues onto row r+1 because autowrap broke
+    /// a long line there (as opposed to a hard newline). Reflow on resize
+    /// joins such rows back into one logical line.
+    wrapped: Vec<bool>,
 }
 
 impl Grid {
@@ -31,7 +35,38 @@ impl Grid {
             cols,
             cells,
             revs,
+            wrapped: vec![false; rows.max(1) as usize],
         }
+    }
+
+    /// Build a grid of `rows`×`cols` from physical rows (cells + wrapped
+    /// flag). Short rows are padded with blanks, extra rows dropped.
+    pub fn from_rows(rows: u16, cols: u16, src: &[(Vec<Cell>, bool)]) -> Self {
+        let mut g = Grid::new(rows, cols);
+        for (r, (cells, wrapped)) in src.iter().enumerate().take(rows as usize) {
+            for (c, cell) in cells.iter().enumerate().take(cols as usize) {
+                g.cells[r * cols as usize + c] = cell.clone();
+            }
+            g.wrapped[r] = *wrapped;
+        }
+        g
+    }
+
+    pub fn wrapped(&self, row: u16) -> bool {
+        self.wrapped.get(row as usize).copied().unwrap_or(false)
+    }
+
+    pub fn set_wrapped(&mut self, row: u16, wrapped: bool) {
+        if let Some(w) = self.wrapped.get_mut(row as usize) {
+            *w = wrapped;
+        }
+    }
+
+    /// One row's cells.
+    pub fn row_cells(&self, row: u16) -> &[Cell] {
+        let start = (row as usize) * (self.cols as usize);
+        let end = (start + self.cols as usize).min(self.cells.len());
+        &self.cells[start.min(end)..end]
     }
 
     /// Revision of `row`: changes every time the row's content changes.
@@ -80,6 +115,9 @@ impl Grid {
         for c in &mut self.cells {
             c.reset();
         }
+        for w in &mut self.wrapped {
+            *w = false;
+        }
         self.touch_range(0..self.rows as usize);
     }
 
@@ -92,6 +130,7 @@ impl Grid {
         for c in &mut self.cells[start..end] {
             c.reset();
         }
+        self.set_wrapped(row, false);
         self.touch(row as usize);
     }
 
@@ -136,6 +175,10 @@ impl Grid {
                 c.reset();
             }
         }
+        self.wrapped.rotate_left(n);
+        for w in &mut self.wrapped[total_rows - n..] {
+            *w = false;
+        }
         self.touch_range(0..total_rows);
     }
 
@@ -163,6 +206,10 @@ impl Grid {
             for c in &mut self.cells[base..base + cols] {
                 c.reset();
             }
+        }
+        self.wrapped.rotate_right(n);
+        for w in &mut self.wrapped[..n] {
+            *w = false;
         }
         self.touch_range(0..total_rows);
     }
@@ -209,6 +256,11 @@ impl Grid {
                 c.reset();
             }
         }
+        let (t, b) = (top as usize, bottom as usize + 1);
+        self.wrapped[t..b].rotate_left(n);
+        for w in &mut self.wrapped[b - n..b] {
+            *w = false;
+        }
         self.touch_range(top as usize..bottom as usize + 1);
     }
 
@@ -232,6 +284,11 @@ impl Grid {
             for c in &mut self.cells[base..base + cols] {
                 c.reset();
             }
+        }
+        let (t, b) = (top as usize, bottom as usize + 1);
+        self.wrapped[t..b].rotate_right(n);
+        for w in &mut self.wrapped[t..t + n] {
+            *w = false;
         }
         self.touch_range(top as usize..bottom as usize + 1);
     }
@@ -257,6 +314,11 @@ impl Grid {
                 c.reset();
             }
         }
+        let t = row as usize;
+        self.wrapped[t..total].rotate_right(n);
+        for w in &mut self.wrapped[t..(t + n).min(total)] {
+            *w = false;
+        }
         self.touch_range(row as usize..total);
     }
 
@@ -281,6 +343,11 @@ impl Grid {
                 c.reset();
             }
         }
+        let t = row as usize;
+        self.wrapped[t..total].rotate_left(n);
+        for w in &mut self.wrapped[total - n..total] {
+            *w = false;
+        }
         self.touch_range(row as usize..total);
     }
 }
@@ -292,6 +359,26 @@ mod tests {
 
     fn put(g: &mut Grid, row: u16, col: u16, ch: &str) {
         g.cell_mut(row, col).unwrap().ch = ch.to_string();
+    }
+
+    #[test]
+    fn wrapped_flags_follow_rows() {
+        let mut g = Grid::new(4, 2);
+        g.set_wrapped(1, true);
+        g.scroll_up(1);
+        assert!(g.wrapped(0));
+        assert!(!g.wrapped(1));
+        g.scroll_down(2);
+        assert!(g.wrapped(2));
+        assert!(!g.wrapped(0));
+        g.clear_row(2);
+        assert!(!g.wrapped(2));
+        let rows = vec![
+            (vec![Cell::blank(); 2], true),
+            (vec![Cell::blank(); 2], false),
+        ];
+        let h = Grid::from_rows(3, 2, &rows);
+        assert!(h.wrapped(0) && !h.wrapped(1) && !h.wrapped(2));
     }
 
     #[test]

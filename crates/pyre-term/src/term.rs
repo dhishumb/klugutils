@@ -89,7 +89,7 @@ struct State {
     sync: Option<SyncBuffer>,
 
     /// Rows that scrolled off the top, oldest at the front.
-    history: VecDeque<Vec<Cell>>,
+    history: VecDeque<HistRow>,
     max_history: usize,
     /// How many rows above the active screen the caller is currently viewing.
     /// 0 = bottom (live).
@@ -139,6 +139,14 @@ struct State {
     /// `m=1` chunks here; on `m=0` we move the assembled bytes into
     /// `pending_kitty_images` and drop the entry.
     kitty_pending: std::collections::HashMap<u32, PendingTransmission>,
+}
+
+/// A row that scrolled off the top: its cells and whether it was soft-
+/// wrapped onto the following row (so reflow can rejoin the line).
+#[derive(Clone)]
+struct HistRow {
+    cells: Vec<Cell>,
+    wrapped: bool,
 }
 
 /// How much scrollback `dump_state` carries across an attach.
@@ -226,6 +234,164 @@ impl SgrState {
     }
 }
 
+/// A cell with nothing worth keeping at the end of a logical line.
+fn reflow_blank(c: &Cell) -> bool {
+    (c.ch.is_empty() || c.ch == " ")
+        && c.bg == Color::Default
+        && !c
+            .flags
+            .intersects(Flags::INVERSE | Flags::WIDE_CONTINUATION)
+}
+
+/// Re-wrap `history` + `grid` (the primary screen) at `new_cols`, then cut
+/// the last `new_rows` physical rows as the new screen (keeping the cursor
+/// on it) and the rest as history. Returns the new grid, cursor and history.
+fn reflow(
+    grid: &Grid,
+    cursor: CursorState,
+    history: &VecDeque<HistRow>,
+    new_rows: u16,
+    new_cols: u16,
+    max_history: usize,
+) -> (Grid, CursorState, VecDeque<HistRow>) {
+    let old_cols = grid.cols() as usize;
+    let ncols = new_cols as usize;
+
+    // 1. Physical rows: history, then the used part of the screen (through
+    //    the last non-blank row or the cursor row, whichever is lower).
+    let mut phys: Vec<(Vec<Cell>, bool)> = history
+        .iter()
+        .map(|h| (h.cells.clone(), h.wrapped))
+        .collect();
+    let hist_n = phys.len();
+    let mut last_used = cursor.row.min(grid.rows().saturating_sub(1)) as usize;
+    for r in (0..grid.rows()).rev() {
+        if grid.row_cells(r).iter().any(|c| !reflow_blank(c)) {
+            last_used = last_used.max(r as usize);
+            break;
+        }
+    }
+    for r in 0..=last_used {
+        phys.push((grid.row_cells(r as u16).to_vec(), grid.wrapped(r as u16)));
+    }
+    let cur_phys = hist_n + cursor.row as usize;
+
+    // 2. Logical lines: join soft-wrapped rows. Wrapped rows are full
+    //    width by construction; only a line's last row is trimmed.
+    let mut lines: Vec<Vec<Cell>> = Vec::new();
+    let mut cur_line = 0usize;
+    let mut cur_off = 0usize;
+    let mut i = 0usize;
+    while i < phys.len() {
+        let mut line: Vec<Cell> = Vec::new();
+        loop {
+            let (cells, wrapped) = &phys[i];
+            if i == cur_phys {
+                cur_line = lines.len();
+                cur_off = line.len() + cursor.col as usize;
+            }
+            if *wrapped && i + 1 < phys.len() {
+                let mut c = cells.clone();
+                c.resize(old_cols.max(cells.len()), Cell::blank());
+                line.extend(c);
+                i += 1;
+            } else {
+                let end = cells
+                    .iter()
+                    .rposition(|c| !reflow_blank(c))
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+                line.extend(cells[..end].iter().cloned());
+                i += 1;
+                break;
+            }
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(Vec::new());
+    }
+
+    // 3. Re-wrap at the new width, never splitting a wide char from its
+    //    continuation cell.
+    let mut out: Vec<(Vec<Cell>, bool)> = Vec::new();
+    let mut new_cur_phys = 0usize;
+    let mut new_cur_col: u16 = 0;
+    for (li, line) in lines.iter().enumerate() {
+        let line_start = out.len();
+        let mut chunks: Vec<Vec<Cell>> = Vec::new();
+        let mut idx = 0usize;
+        while idx < line.len() {
+            let mut end = (idx + ncols).min(line.len());
+            if end < line.len()
+                && end > idx
+                && line[end - 1].flags.contains(Flags::WIDE)
+                && line[end].flags.contains(Flags::WIDE_CONTINUATION)
+            {
+                end -= 1;
+            }
+            let mut chunk: Vec<Cell> = line[idx..end].to_vec();
+            if end < line.len() {
+                chunk.resize(ncols, Cell::blank());
+            }
+            chunks.push(chunk);
+            idx = end;
+        }
+        if chunks.is_empty() {
+            chunks.push(Vec::new());
+        }
+        if li == cur_line {
+            let off = cur_off;
+            // Cursor exactly past a full last row keeps the pending-wrap
+            // position (col == cols) rather than moving to a fresh row.
+            let (r_in, c) = if off > 0 && off == line.len() && off.is_multiple_of(ncols) {
+                (off / ncols - 1, new_cols)
+            } else {
+                (off / ncols, (off % ncols) as u16)
+            };
+            while chunks.len() <= r_in {
+                chunks.push(Vec::new());
+            }
+            new_cur_phys = line_start + r_in;
+            new_cur_col = c;
+        }
+        let n = chunks.len();
+        for (ci, chunk) in chunks.into_iter().enumerate() {
+            out.push((chunk, ci + 1 < n));
+        }
+    }
+
+    // 4. Cut the screen from the bottom, but never above the cursor.
+    let total = out.len();
+    let screen_rows = new_rows as usize;
+    let mut start = total.saturating_sub(screen_rows);
+    if new_cur_phys < start {
+        start = new_cur_phys;
+    }
+    let end = (start + screen_rows).min(total);
+    let new_grid = Grid::from_rows(new_rows, new_cols, &out[start..end]);
+    let cursor_row = (new_cur_phys - start).min(screen_rows - 1) as u16;
+    let mut hist: VecDeque<HistRow> = out[..start]
+        .iter()
+        .map(|(c, w)| HistRow {
+            cells: c.clone(),
+            wrapped: *w,
+        })
+        .collect();
+    while hist.len() > max_history {
+        hist.pop_front();
+    }
+    (
+        new_grid,
+        CursorState {
+            row: cursor_row,
+            col: new_cur_col.min(new_cols),
+            ..cursor
+        },
+        hist,
+    )
+}
+
 fn push_color(params: &mut Vec<String>, c: Color, base: u8, bright_base: u8, ext: u8) {
     match c {
         Color::Default => {}
@@ -251,14 +417,24 @@ fn plain_blank(c: &Cell) -> bool {
             .intersects(Flags::INVERSE | Flags::UNDERLINE | Flags::STRIKETHROUGH)
 }
 
-/// Serialise one row, trimming trailing plain blanks.
-fn dump_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a Cell>, sgr: &mut SgrState) {
+/// Serialise one row, trimming trailing plain blanks unless `trim` is
+/// off (soft-wrapped rows must stay full width).
+fn dump_row<'a>(
+    out: &mut Vec<u8>,
+    cells: impl Iterator<Item = &'a Cell>,
+    sgr: &mut SgrState,
+    trim: bool,
+) {
     let cells: Vec<&Cell> = cells.collect();
-    let end = cells
-        .iter()
-        .rposition(|c| !plain_blank(c))
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let end = if trim {
+        cells
+            .iter()
+            .rposition(|c| !plain_blank(c))
+            .map(|i| i + 1)
+            .unwrap_or(0)
+    } else {
+        cells.len()
+    };
     for c in &cells[..end] {
         if c.flags.contains(Flags::WIDE_CONTINUATION) {
             continue;
@@ -560,16 +736,22 @@ impl Term {
         // Primary screen: the tail of history, then the grid. Each history
         // row ends in CR LF so the receiving parser scrolls it into its own
         // history exactly as it happened here.
+        // Soft-wrapped rows are emitted in full with no newline: the
+        // receiving parser (same width) wraps at the same place and marks
+        // the row wrapped, so reflow works after an attach too.
         let skip = st.history.len().saturating_sub(DUMP_MAX_HISTORY_ROWS);
         for row in st.history.iter().skip(skip) {
-            dump_row(&mut out, row.iter(), &mut sgr);
-            out.extend_from_slice(b"\r\n");
+            dump_row(&mut out, row.cells.iter(), &mut sgr, !row.wrapped);
+            if !row.wrapped {
+                out.extend_from_slice(b"\r\n");
+            }
         }
         let (rows, cols) = (main_grid.rows(), main_grid.cols());
         for r in 0..rows {
             let cells = (0..cols).filter_map(|c| main_grid.cell(r, c));
-            dump_row(&mut out, cells, &mut sgr);
-            if r + 1 < rows {
+            let wrapped = main_grid.wrapped(r);
+            dump_row(&mut out, cells, &mut sgr, !wrapped);
+            if r + 1 < rows && !wrapped {
                 out.extend_from_slice(b"\r\n");
             }
         }
@@ -603,7 +785,7 @@ impl Term {
             let (rows, cols) = (st.grid.rows(), st.grid.cols());
             for r in 0..rows {
                 let cells = (0..cols).filter_map(|c| st.grid.cell(r, c));
-                dump_row(&mut out, cells, &mut sgr);
+                dump_row(&mut out, cells, &mut sgr, true);
                 if r + 1 < rows {
                     out.extend_from_slice(b"\r\n");
                 }
@@ -837,26 +1019,47 @@ impl Term {
         self.state.revision
     }
 
+    /// Resize the terminal. The primary screen and its scrollback are
+    /// reflowed: soft-wrapped rows are rejoined into logical lines and
+    /// re-wrapped at the new width, so narrowing the window never
+    /// truncates text and widening un-wraps it (the tmux / kitty
+    /// behaviour). The alternate screen is truncated top-left — full-screen
+    /// apps redraw on SIGWINCH anyway.
     pub fn resize(&mut self, rows: u16, cols: u16) {
         let rows = rows.max(1);
         let cols = cols.max(1);
         if rows == self.state.rows && cols == self.state.cols {
             return;
         }
-        self.state.rows = rows;
-        self.state.cols = cols;
-        self.state.grid.resize(rows, cols);
-        if let Some(g) = &mut self.state.saved_primary {
-            g.resize(rows, cols);
+        let st = &mut self.state;
+        if st.mode.contains(TermMode::ALT_SCREEN) {
+            st.grid.resize(rows, cols);
+            if let Some(primary) = st.saved_primary.take() {
+                let cur = st.saved_primary_cursor.unwrap_or_default();
+                let (g, c, h) = reflow(&primary, cur, &st.history, rows, cols, st.max_history);
+                st.saved_primary = Some(g);
+                st.saved_primary_cursor = Some(c);
+                st.history = h;
+            }
+            st.cursor.row = st.cursor.row.min(rows.saturating_sub(1));
+            st.cursor.col = st.cursor.col.min(cols.saturating_sub(1));
+        } else {
+            let (g, c, h) = reflow(&st.grid, st.cursor, &st.history, rows, cols, st.max_history);
+            st.grid = g;
+            st.cursor = c;
+            st.history = h;
         }
-        self.state.cursor.row = self.state.cursor.row.min(rows.saturating_sub(1));
-        self.state.cursor.col = self.state.cursor.col.min(cols.saturating_sub(1));
+        st.rows = rows;
+        st.cols = cols;
+        st.saved_cursor.row = st.saved_cursor.row.min(rows.saturating_sub(1));
+        st.saved_cursor.col = st.saved_cursor.col.min(cols.saturating_sub(1));
+        st.scrollback_offset = 0;
         // Reset DECSTBM to the new full-screen extents — TUI apps reissue
         // the region on a SIGWINCH-driven repaint, so clamping/resetting
         // here is the same thing real xterms do.
-        self.state.scroll_top = 0;
-        self.state.scroll_bottom = rows.saturating_sub(1);
-        self.state.revision = self.state.revision.wrapping_add(1);
+        st.scroll_top = 0;
+        st.scroll_bottom = rows.saturating_sub(1);
+        st.revision = st.revision.wrapping_add(1);
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -880,7 +1083,7 @@ impl Term {
             self.state
                 .history
                 .get(idx)
-                .and_then(|row_cells| row_cells.get(col as usize))
+                .and_then(|row| row.cells.get(col as usize))
         } else {
             self.state.grid.cell((r - offset) as u16, col)
         }
@@ -1244,7 +1447,10 @@ impl State {
                 let row_cells: Vec<Cell> = (0..cols)
                     .map(|c| self.grid.cell(r, c as u16).cloned().unwrap_or_default())
                     .collect();
-                self.history.push_back(row_cells);
+                self.history.push_back(HistRow {
+                    cells: row_cells,
+                    wrapped: self.grid.wrapped(r),
+                });
                 if self.history.len() > self.max_history {
                     self.history.pop_front();
                 }
@@ -1349,6 +1555,8 @@ impl State {
 
         if self.cursor.col >= self.cols {
             if self.mode.contains(TermMode::AUTOWRAP) {
+                // The row we're leaving continues on the next one.
+                self.grid.set_wrapped(self.cursor.row, true);
                 self.cursor.col = 0;
                 self.newline();
             } else {
@@ -1361,6 +1569,7 @@ impl State {
             if self.cols < 2 {
                 width = 1;
             } else if self.mode.contains(TermMode::AUTOWRAP) {
+                self.grid.set_wrapped(self.cursor.row, true);
                 self.cursor.col = 0;
                 self.newline();
             } else {
@@ -1972,7 +2181,11 @@ impl Perform for State {
             0x07 => self.bell_pending = self.bell_pending.saturating_add(1),
             0x08 => self.backspace(),
             0x09 => self.horizontal_tab(),
-            0x0a..=0x0c => self.newline(),
+            0x0a..=0x0c => {
+                // A hard line feed: whatever follows is a new logical line.
+                self.grid.set_wrapped(self.cursor.row, false);
+                self.newline();
+            }
             0x0d => self.carriage_return(),
             _ => {}
         }
@@ -2358,6 +2571,95 @@ mod tests {
         let d = t.dump_state();
         let s = String::from_utf8_lossy(&d);
         assert!(s.contains("ab\x1b[0;42m  "), "{s:?}");
+    }
+
+    fn row_text(t: &Term, r: u16) -> String {
+        let (_, cols) = t.size();
+        (0..cols)
+            .filter_map(|c| t.cell(r, c))
+            .map(|c| {
+                if c.ch.is_empty() {
+                    " ".to_string()
+                } else {
+                    c.ch.clone()
+                }
+            })
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn reflow_narrowing_rewraps_and_keeps_cursor() {
+        let mut t = Term::new(3, 10);
+        t.feed(b"abcdefghijkl");
+        assert_eq!(t.cursor(), (1, 2));
+        t.resize(3, 6);
+        assert_eq!(row_text(&t, 0), "abcdef");
+        assert_eq!(row_text(&t, 1), "ghijkl");
+        // Exactly past a full row: pending-wrap on that row, like xterm.
+        assert_eq!(t.cursor(), (1, 6));
+        t.feed(b"m");
+        assert_eq!(row_text(&t, 2), "m");
+    }
+
+    #[test]
+    fn reflow_widening_unwraps() {
+        let mut t = Term::new(3, 4);
+        t.feed(b"abcdefgh");
+        assert_eq!(row_text(&t, 0), "abcd");
+        assert_eq!(row_text(&t, 1), "efgh");
+        t.resize(3, 8);
+        assert_eq!(row_text(&t, 0), "abcdefgh");
+        assert_eq!(row_text(&t, 1), "");
+        t.feed(b"i");
+        assert_eq!(row_text(&t, 1), "i", "cursor was in pending-wrap on row 0");
+    }
+
+    #[test]
+    fn reflow_keeps_hard_newlines_and_pushes_history() {
+        let mut t = Term::new(3, 4);
+        t.feed(b"ab\r\ncd");
+        t.resize(3, 1);
+        // Logical lines "ab" and "cd" → 4 rows; screen shows the last 3.
+        assert_eq!(t.scrollback_len(), 1);
+        assert_eq!(row_text(&t, 0), "b");
+        assert_eq!(row_text(&t, 1), "c");
+        assert_eq!(row_text(&t, 2), "d");
+        t.scroll_history_up(1);
+        assert_eq!(row_text(&t, 0), "a");
+    }
+
+    #[test]
+    fn reflow_does_not_split_wide_chars() {
+        let mut t = Term::new(2, 5);
+        t.feed("ab漢".as_bytes());
+        t.resize(2, 3);
+        assert_eq!(row_text(&t, 0), "ab");
+        assert_eq!(t.cell(1, 0).unwrap().contents(), "漢");
+        assert!(t.cell(1, 1).unwrap().is_wide_continuation());
+    }
+
+    #[test]
+    fn reflow_survives_a_dump_roundtrip() {
+        let mut a = Term::new(3, 6);
+        a.feed(b"0123456789");
+        let mut b = Term::new(3, 6);
+        b.feed(&a.dump_state());
+        b.resize(3, 10);
+        assert_eq!(row_text(&b, 0), "0123456789", "soft wrap survived the dump");
+    }
+
+    #[test]
+    fn alt_screen_resize_truncates_but_primary_reflows() {
+        let mut t = Term::new(3, 4);
+        t.feed(b"abcdef\x1b[?1049h\x1b[HXY");
+        t.resize(3, 2);
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "X");
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(row_text(&t, 0), "ab");
+        assert_eq!(row_text(&t, 1), "cd");
+        assert_eq!(row_text(&t, 2), "ef");
     }
 
     #[test]

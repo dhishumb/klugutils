@@ -61,6 +61,10 @@ in pyre all day.
   pane into its own tab). The tab bar shows the attached session's
   windows; the strip meta shows `ZOOM` / `SYNC`. Persisted across
   daemon restarts. Protocol version 4.
+- Reflow on resize: soft-wrapped rows are rejoined and re-wrapped at
+  the new width, in the screen and the scrollback, so narrowing the
+  window no longer truncates text and widening un-wraps it. Soft
+  wraps survive an attach (the daemon's screen dump preserves them).
 - Configurable keybindings: `[keys] preset = "pyre" | "zellij"` plus
   per-chord overrides and zellij-style key modes (`[keys.modes.<name>]`).
   Every binding maps to a palette action, so the `⌘⇧p` palette now
