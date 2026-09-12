@@ -1,4 +1,4 @@
-use pyre_protocol::{PaneId, SplitDir};
+use pyre_protocol::{LayoutPreset, PaneId, SplitDir};
 
 use crate::{Rect, split_rect};
 
@@ -131,6 +131,27 @@ impl PaneTree {
         rec(self, pane, dir, delta).1
     }
 
+    /// Arrange `leaves` (non-empty, in order) in a preset shape.
+    pub fn from_preset(leaves: &[PaneId], preset: LayoutPreset) -> Self {
+        assert!(!leaves.is_empty(), "from_preset needs at least one pane");
+        let lf = |ids: &[PaneId]| ids.iter().map(|id| PaneTree::Leaf(*id)).collect::<Vec<_>>();
+        match preset {
+            LayoutPreset::EvenHorizontal => even(lf(leaves), SplitDir::Vertical),
+            LayoutPreset::EvenVertical => even(lf(leaves), SplitDir::Horizontal),
+            LayoutPreset::MainVertical => main(leaves, SplitDir::Vertical, SplitDir::Horizontal),
+            LayoutPreset::MainHorizontal => main(leaves, SplitDir::Horizontal, SplitDir::Vertical),
+            LayoutPreset::Tiled => {
+                let n = leaves.len();
+                let cols = (n as f64).sqrt().ceil() as usize;
+                let rows = leaves
+                    .chunks(cols.max(1))
+                    .map(|row| even(lf(row), SplitDir::Vertical))
+                    .collect();
+                even(rows, SplitDir::Horizontal)
+            }
+        }
+    }
+
     pub fn layout(&self, rect: Rect) -> Vec<(PaneId, Rect)> {
         let mut out = Vec::new();
         self.layout_into(rect, &mut out);
@@ -149,9 +170,77 @@ impl PaneTree {
     }
 }
 
+/// Chain `parts` in `dir` with equal shares: the first gets 1/n, the
+/// remainder recurses, so every part ends up the same size.
+fn even(mut parts: Vec<PaneTree>, dir: SplitDir) -> PaneTree {
+    let n = parts.len();
+    if n <= 1 {
+        return parts.pop().expect("even() needs at least one part");
+    }
+    let first = parts.remove(0);
+    PaneTree::Split {
+        dir,
+        ratio: 1.0 / n as f32,
+        a: Box::new(first),
+        b: Box::new(even(parts, dir)),
+    }
+}
+
+/// First pane gets 60% along `main_dir`; the rest share the remainder
+/// evenly along `rest_dir`.
+fn main(leaves: &[PaneId], main_dir: SplitDir, rest_dir: SplitDir) -> PaneTree {
+    if leaves.len() == 1 {
+        return PaneTree::Leaf(leaves[0]);
+    }
+    let rest = leaves[1..].iter().map(|id| PaneTree::Leaf(*id)).collect();
+    PaneTree::Split {
+        dir: main_dir,
+        ratio: 0.6,
+        a: Box::new(PaneTree::Leaf(leaves[0])),
+        b: Box::new(even(rest, rest_dir)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rects(t: &PaneTree) -> Vec<(PaneId, Rect)> {
+        t.layout(Rect::new(0, 0, 90, 30))
+    }
+
+    #[test]
+    fn even_presets_share_space_equally() {
+        let ids = [PaneId(1), PaneId(2), PaneId(3)];
+        let t = PaneTree::from_preset(&ids, LayoutPreset::EvenHorizontal);
+        let r = rects(&t);
+        assert_eq!(r.len(), 3);
+        assert!(r.iter().all(|(_, r)| r.y == 0 && r.h == 30));
+        let ws: Vec<u16> = r.iter().map(|(_, r)| r.w).collect();
+        assert!(ws.iter().all(|w| (*w as i32 - 30).abs() <= 1), "{ws:?}");
+        let t = PaneTree::from_preset(&ids, LayoutPreset::EvenVertical);
+        assert!(rects(&t).iter().all(|(_, r)| r.x == 0 && r.w == 90));
+    }
+
+    #[test]
+    fn main_and_tiled_shapes() {
+        let ids: Vec<PaneId> = (1..=4).map(PaneId).collect();
+        let t = PaneTree::from_preset(&ids, LayoutPreset::MainVertical);
+        let r = rects(&t);
+        assert_eq!(r[0].0, PaneId(1));
+        assert_eq!(r[0].1.h, 30);
+        assert!(r[0].1.w >= 50, "main pane wide: {:?}", r[0].1);
+        assert!(r[1..].iter().all(|(_, x)| x.x == r[1].1.x));
+        let t = PaneTree::from_preset(&ids, LayoutPreset::Tiled);
+        let r = rects(&t);
+        // 2×2 grid: two distinct x and two distinct y origins.
+        let xs: std::collections::BTreeSet<u16> = r.iter().map(|(_, r)| r.x).collect();
+        let ys: std::collections::BTreeSet<u16> = r.iter().map(|(_, r)| r.y).collect();
+        assert_eq!((xs.len(), ys.len()), (2, 2));
+        assert_eq!(crate::leaves(&t), ids);
+        let one = PaneTree::from_preset(&ids[..1], LayoutPreset::Tiled);
+        assert!(matches!(one, PaneTree::Leaf(PaneId(1))));
+    }
 
     #[test]
     fn swap_exchanges_leaves() {

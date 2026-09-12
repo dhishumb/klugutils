@@ -210,6 +210,11 @@ zellij preset: `Ctrl+p w` toggle, `Ctrl+p e` float / embed, `Alt+f`
 toggle, `Alt+n` in the layer opens another float, `Ctrl+h H/J/K/L`
 nudges, `Ctrl+n f` / `F` grows / shrinks.
 
+**Layouts**: `layout even-horizontal | even-vertical | main-vertical |
+main-horizontal | tiled` rearranges the window's tiles (the focused
+pane becomes the main pane); `layout next` cycles through them, which
+is `Ctrl+p Space` in the zellij preset (tmux's prefix-Space).
+
 ### Sessions
 
 | Chord    | Action                                                  |
@@ -444,7 +449,8 @@ family      = "Iosevka"        # any installed face; default = system monospace
 ligatures   = true             # HarfBuzz shaping for every row
 
 [theme]
-preset      = "dracula"        # or "one_dark"
+preset      = "dracula"        # "pyre", "one_dark", any Ghostty theme name
+                               # ("Catppuccin Mocha"), or a Ghostty theme file path
 bg_opacity  = 0.92
 
 [window]
@@ -452,6 +458,8 @@ decorations = true
 maximized   = false
 blur        = 20               # macOS background blur radius (needs bg_opacity < 1)
 padding     = 4                # logical px between window edge and grid
+cols        = 100              # initial grid size when not maximized
+rows        = 32
 
 [cursor]
 blink_ms = 500
@@ -467,6 +475,10 @@ audible = false                # system alert sound
 
 [mouse]
 enabled = true                 # drag-select, click-to-focus, divider drag
+
+[clipboard]
+osc52_read = true              # answer OSC 52 clipboard queries (nvim paste over
+                               # ssh); off = reply with an empty clipboard
 
 [shell]
 # program = "/opt/homebrew/bin/fish"   # default: $SHELL

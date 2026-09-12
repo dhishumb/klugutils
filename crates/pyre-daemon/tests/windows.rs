@@ -396,6 +396,88 @@ async fn floating_panes_lifecycle() {
 }
 
 #[tokio::test]
+async fn layout_presets_rearrange_tiles() {
+    use pyre_protocol::LayoutPreset;
+    let tmp = short_tempdir("wl");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(30), async {
+        let (mut r, mut w, l0) = attach(&sock, "l").await;
+        let a = l0.focused;
+        for _ in 0..2 {
+            write_frame(
+                &mut w,
+                &ClientMsg::SplitPane {
+                    from: a,
+                    dir: SplitDir::Horizontal,
+                    cmd: None,
+                    env: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        }
+        wait_layout(&mut r, |l| {
+            pyre_mux::leaves(&pyre_mux::from_wire(&l.tree)).len() == 3
+        })
+        .await;
+        let rects = |l: &LayoutSnapshot| {
+            pyre_mux::from_wire(&l.tree).layout(pyre_mux::Rect::new(0, 0, l.cols, l.rows))
+        };
+
+        write_frame(
+            &mut w,
+            &ClientMsg::ApplyLayout {
+                preset: Some(LayoutPreset::EvenHorizontal),
+            },
+        )
+        .await
+        .unwrap();
+        let l = wait_layout(&mut r, |l| {
+            rects(l).iter().all(|(_, r)| r.y == 0 && r.h == l.rows)
+        })
+        .await;
+        let ws: Vec<u16> = rects(&l).iter().map(|(_, r)| r.w).collect();
+        assert!(
+            ws.iter().all(|w| (*w as i32 - ws[0] as i32).abs() <= 1),
+            "{ws:?}"
+        );
+
+        // `next` from even-horizontal is even-vertical: everything stacked.
+        write_frame(&mut w, &ClientMsg::ApplyLayout { preset: None })
+            .await
+            .unwrap();
+        wait_layout(&mut r, |l| {
+            rects(l).iter().all(|(_, r)| r.x == 0 && r.w == l.cols)
+        })
+        .await;
+
+        // main-vertical puts the focused pane on the left, full height.
+        let focused = l.focused;
+        write_frame(
+            &mut w,
+            &ClientMsg::ApplyLayout {
+                preset: Some(LayoutPreset::MainVertical),
+            },
+        )
+        .await
+        .unwrap();
+        let l = wait_layout(&mut r, |l| {
+            rects(l)
+                .iter()
+                .any(|(id, r)| *id == focused && r.x == 0 && r.h == l.rows && r.w > l.cols / 2)
+        })
+        .await;
+        assert_eq!(rects(&l).len(), 3);
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("timed out");
+}
+
+#[tokio::test]
 async fn windows_survive_daemon_restart() {
     let tmp = short_tempdir("wc");
     let _ = std::fs::remove_dir_all(&tmp);

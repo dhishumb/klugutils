@@ -341,6 +341,13 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 }
             }
 
+            ClientMsg::ApplyLayout { preset } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::apply_layout_preset(s, &storage, preset, conn_id).await?;
+                }
+            }
+
             ClientMsg::ClosePane { pane } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();

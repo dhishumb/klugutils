@@ -19,6 +19,22 @@ pub struct Config {
     pub scrollback: Scrollback,
     pub bell: Bell,
     pub keys: Keys,
+    pub clipboard: Clipboard,
+}
+
+#[derive(Debug, Clone)]
+pub struct Clipboard {
+    /// Answer OSC 52 clipboard *queries* (`ESC ] 52 ; c ; ?`) with the
+    /// clipboard contents. neovim's OSC 52 provider uses this for paste
+    /// over ssh. Any program in a pane can read your clipboard while this
+    /// is on; turn it off if that worries you.
+    pub osc52_read: bool,
+}
+
+impl Default for Clipboard {
+    fn default() -> Self {
+        Self { osc52_read: true }
+    }
 }
 
 /// `[keys]`: a preset plus overrides. Chords and action names are kept as
@@ -125,6 +141,9 @@ pub struct Window {
     pub blur: u32,
     /// Logical pixels between the window edge and the grid.
     pub padding: f32,
+    /// Initial grid size when not maximized.
+    pub cols: u16,
+    pub rows: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -196,8 +215,11 @@ impl Default for Config {
                 maximized: false,
                 blur: 0,
                 padding: 4.0,
+                cols: 100,
+                rows: 32,
             },
             mouse: Mouse::default(),
+            clipboard: Clipboard::default(),
             shell: Shell::default(),
             scrollback: Scrollback::default(),
             bell: Bell::default(),
@@ -230,6 +252,13 @@ struct RawConfig {
     bell: RawBell,
     #[serde(default)]
     keys: Option<toml::Value>,
+    #[serde(default)]
+    clipboard: RawClipboard,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawClipboard {
+    osc52_read: Option<bool>,
 }
 
 /// `"action"` or `["action", "action"]` → list.
@@ -315,6 +344,8 @@ struct RawWindow {
     maximized: Option<bool>,
     blur: Option<u32>,
     padding: Option<f32>,
+    cols: Option<u16>,
+    rows: Option<u16>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -437,6 +468,15 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     if let Some(p) = raw.window.padding {
         cfg.window.padding = p.clamp(0.0, 64.0);
     }
+    if let Some(c) = raw.window.cols {
+        cfg.window.cols = c.clamp(20, 500);
+    }
+    if let Some(r) = raw.window.rows {
+        cfg.window.rows = r.clamp(5, 200);
+    }
+    if let Some(b) = raw.clipboard.osc52_read {
+        cfg.clipboard.osc52_read = b;
+    }
     if let Some(n) = raw.scrollback.lines {
         cfg.scrollback.lines = n.clamp(100, 200_000);
     }
@@ -471,7 +511,15 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
             "pyre" => apply_preset(&mut cfg.theme, &PYRE_PRESET),
             "dracula" => apply_preset(&mut cfg.theme, &DRACULA_PRESET),
             "one_dark" | "onedark" | "one-dark" => apply_preset(&mut cfg.theme, &ONE_DARK_PRESET),
-            other => tracing::warn!(preset = other, "unknown theme.preset; keeping defaults"),
+            other => match import_theme(other) {
+                // A Ghostty theme name or file. Opacity stays the user's.
+                Some(t) => {
+                    let opacity = cfg.theme.bg_opacity;
+                    cfg.theme = t;
+                    cfg.theme.bg_opacity = opacity;
+                }
+                None => tracing::warn!(preset = other, "unknown theme.preset; keeping defaults"),
+            },
         }
     }
     if let Some(s) = raw.theme.bg {
@@ -601,6 +649,115 @@ pub fn preset_theme(name: &str) -> Option<Theme> {
         _ => return None,
     }
     Some(theme)
+}
+
+/// A theme by name: a built-in preset, a Ghostty theme name (looked up
+/// in `~/.config/ghostty/themes` and the Ghostty.app bundle), or a path
+/// to a Ghostty-format theme file.
+pub fn resolve_theme(name: &str) -> Option<Theme> {
+    preset_theme(name).or_else(|| import_theme(name))
+}
+
+/// Ghostty theme by file path or by name in the known theme dirs.
+fn import_theme(name: &str) -> Option<Theme> {
+    let p = std::path::Path::new(name);
+    if p.is_file() {
+        return load_ghostty_theme(p).ok();
+    }
+    let want = name.trim();
+    for dir in ghostty_theme_dirs() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().eq_ignore_ascii_case(want) {
+                return load_ghostty_theme(&e.path()).ok();
+            }
+        }
+    }
+    None
+}
+
+/// Where Ghostty keeps themes on this machine.
+pub fn ghostty_theme_dirs() -> Vec<std::path::PathBuf> {
+    let mut v = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        v.push(home.join(".config/ghostty/themes"));
+        v.push(home.join("Applications/Ghostty.app/Contents/Resources/ghostty/themes"));
+    }
+    v.push("/Applications/Ghostty.app/Contents/Resources/ghostty/themes".into());
+    v
+}
+
+/// Names of every theme `resolve_theme` would accept.
+pub fn theme_names() -> Vec<String> {
+    let mut v: Vec<String> = THEME_PRESETS.iter().map(|s| s.to_string()).collect();
+    for dir in ghostty_theme_dirs() {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            v.extend(
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned()),
+            );
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Parse a Ghostty theme file (`palette = N=#rrggbb`, `background`,
+/// `foreground`, `cursor-color`, `selection-background`). Everything
+/// else keeps pyre's defaults; opacity is left to the user's config.
+pub fn load_ghostty_theme(path: &std::path::Path) -> Result<Theme, ConfigError> {
+    let text = std::fs::read_to_string(path)?;
+    parse_ghostty_theme(&text)
+}
+
+pub fn parse_ghostty_theme(text: &str) -> Result<Theme, ConfigError> {
+    let mut theme = Config::default().theme;
+    let mut any = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim().trim_matches('"'));
+        match k {
+            "palette" => {
+                let Some((i, c)) = v.split_once('=') else {
+                    continue;
+                };
+                if let Ok(i) = i.trim().parse::<usize>()
+                    && i < 16
+                {
+                    theme.ansi[i] = parse_hex(c.trim())?;
+                    any = true;
+                }
+            }
+            "background" => {
+                theme.bg = parse_hex(v)?;
+                any = true;
+            }
+            "foreground" => {
+                theme.fg = parse_hex(v)?;
+                any = true;
+            }
+            "cursor-color" => theme.cursor = parse_hex(v)?,
+            "selection-background" => theme.selection = parse_hex(v)?,
+            _ => {}
+        }
+    }
+    if !any {
+        return Err(ConfigError::BadColor("not a Ghostty theme file".into()));
+    }
+    // Borders: blue for the focused pane, bright black for the rest.
+    theme.border_active = theme.ansi[4];
+    theme.border_inactive = theme.ansi[8];
+    Ok(theme)
 }
 
 fn apply_preset(theme: &mut Theme, p: &ThemePreset) {
@@ -769,5 +926,23 @@ preset = "zellij"
     #[test]
     fn rejects_short_hex() {
         assert!(parse_hex("#abc").is_err());
+    }
+
+    #[test]
+    fn ghostty_theme_parses_palette_and_colors() {
+        let t = parse_ghostty_theme(
+            "palette = 0=#21222c\npalette = 4=#bd93f9\npalette = 15=#ffffff\n\
+             background = #282a36\nforeground = f8f8f2\ncursor-color = #f8f8f2\n\
+             selection-background = #44475a\nbackground-opacity = 0.75\n",
+        )
+        .unwrap();
+        assert_eq!(t.bg, [0x28, 0x2a, 0x36]);
+        assert_eq!(t.fg, [0xf8, 0xf8, 0xf2]);
+        assert_eq!(t.ansi[4], [0xbd, 0x93, 0xf9]);
+        assert_eq!(t.ansi[15], [0xff, 0xff, 0xff]);
+        assert_eq!(t.selection, [0x44, 0x47, 0x5a]);
+        assert_eq!(t.border_active, t.ansi[4]);
+        assert_eq!(t.bg_opacity, Config::default().theme.bg_opacity);
+        assert!(parse_ghostty_theme("term = xterm\n").is_err());
     }
 }

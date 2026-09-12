@@ -6,8 +6,9 @@ Status: proposed 2026-09-12; **Phases 0–5 implemented the same day**
 `theme` command, finder preview, min-size across attached clients,
 `[font] ligatures`, floating panes (per-window layer, persisted;
 protocol v6), per-client focus (each attached client has its own
-active window + focused pane). Still open: 5.4 scrollback recall
-(waits on aalpaca). The AI sidecar defaults to Ollama until aalpaca is
+active window + focused pane), layout presets (protocol v7), Ghostty
+theme import, `[window] cols/rows`, OSC 52 read side. Still open: 5.4
+scrollback recall (waits on aalpaca). The AI sidecar defaults to Ollama until aalpaca is
 ready. The Phase 1 manual checklist (`vt-checklist.md`) has not been
 run by a human yet — that is the next step, in daily use. Supersedes the post-1.0 backlog in
 `project_backlog` / the v1.0.0 milestone notes. Everything below came
@@ -283,8 +284,9 @@ Per-window `sync: bool`; `SendInput` fans out to every pane in the
 window. Hint bar shows a `SYNC` chip.
 
 ### 3.4 Pane movement
-Break pane to a new window, swap with neighbour, and three layout
-presets (even-horizontal, even-vertical, main-vertical). Floating
+Break pane to a new window, swap with neighbour, and layout presets
+(even-horizontal, even-vertical, main-vertical, main-horizontal, tiled;
+`layout next` cycles — shipped). Floating
 panes shipped after the rest of the phase (`float` / `embed` /
 `floating` / `new floating pane` / `move float` / `grow float`);
 stacked panes are out of scope.
@@ -314,7 +316,8 @@ user can drive your shells today.
 Font family + fallback chain, scrollback size (10k is hardcoded),
 window padding, cursor shape, bell (visual / audible / off), initial
 window size, theme file import (Ghostty format first, since you have
-one).
+one). All shipped: `[window] cols/rows`, `[theme] preset` takes a
+Ghostty theme name or file, `theme <name>` in the palette too.
 
 ### 3.9 Reflow on resize
 Rewrap the visible grid and history on width change instead of
@@ -340,7 +343,8 @@ bound under `Ctrl-g`; two pyre windows on one session behave; the
 - **OSC 8 hyperlinks** with `⌘`-click; file:line patterns in output
   open in `$EDITOR` the same way the finders do.
 - **Finder preview pane** (bat-style, first 40 lines) for `⌘p` / `⌘f`.
-- OSC 52 read side, since nvim's clipboard provider probes it.
+- OSC 52 read side, since nvim's clipboard provider probes it
+  (shipped; `[clipboard] osc52_read`).
 
 ---
 

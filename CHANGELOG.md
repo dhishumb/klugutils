@@ -61,6 +61,16 @@ in pyre all day.
   pane into its own tab). The tab bar shows the attached session's
   windows; the strip meta shows `ZOOM` / `SYNC`. Persisted across
   daemon restarts. Protocol version 4.
+- Layout presets: `layout even-horizontal | even-vertical |
+  main-vertical | main-horizontal | tiled | next` (zellij preset:
+  `Ctrl+p Space` cycles). Protocol version 7.
+- Themes: `theme <name>` and `[theme] preset` accept any Ghostty theme
+  name (the 400+ in the Ghostty.app bundle and `~/.config/ghostty/themes`)
+  or a path to a Ghostty-format theme file. Opacity stays yours.
+- `[window] cols` / `rows` set the initial grid size.
+- OSC 52 read side: clipboard queries are answered (neovim's OSC 52
+  provider pastes over ssh this way); `[clipboard] osc52_read = false`
+  answers with an empty clipboard instead.
 - Floating panes: a per-window layer drawn above the tiles (float /
   embed / toggle / new / move / resize), persisted across restarts.
   Protocol version 6.

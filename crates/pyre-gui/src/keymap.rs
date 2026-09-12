@@ -531,6 +531,8 @@ fn zellij_preset() -> Keymap {
     km.bind(Some("pane"), c("c"), vec![RenamePane, normal()]);
     km.bind(Some("pane"), c("w"), vec![ToggleFloating, normal()]);
     km.bind(Some("pane"), c("e"), vec![FloatPane, normal()]);
+    // tmux prefix-space: cycle the preset layouts (stays in the mode).
+    km.bind(Some("pane"), c("space"), vec![Layout("next".into())]);
     km.bind(None, c("alt+f"), vec![ToggleFloating]);
 
     // tab

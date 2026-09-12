@@ -12,8 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// a variant decodes garbage rather than failing cleanly — the handshake
 /// is the only thing standing between an upgrade and a silently dead
 /// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds;
-/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes; 7 = layout presets.
+pub const PROTOCOL_VERSION: u32 = 7;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -68,6 +68,52 @@ pub struct WindowSnapshot {
     /// Whether the floating layer is shown.
     #[serde(default)]
     pub floating_visible: bool,
+}
+
+/// tmux-style preset arrangements for a window's tiled panes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LayoutPreset {
+    /// Side by side, equal widths.
+    EvenHorizontal,
+    /// Stacked, equal heights.
+    EvenVertical,
+    /// One big pane on the left, the rest stacked on the right.
+    MainVertical,
+    /// One big pane on top, the rest side by side below.
+    MainHorizontal,
+    /// A near-square grid.
+    Tiled,
+}
+
+impl LayoutPreset {
+    pub const ALL: [LayoutPreset; 5] = [
+        LayoutPreset::EvenHorizontal,
+        LayoutPreset::EvenVertical,
+        LayoutPreset::MainVertical,
+        LayoutPreset::MainHorizontal,
+        LayoutPreset::Tiled,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LayoutPreset::EvenHorizontal => "even-horizontal",
+            LayoutPreset::EvenVertical => "even-vertical",
+            LayoutPreset::MainVertical => "main-vertical",
+            LayoutPreset::MainHorizontal => "main-horizontal",
+            LayoutPreset::Tiled => "tiled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.to_ascii_lowercase().replace('_', "-");
+        Self::ALL.iter().copied().find(|p| p.name() == s)
+    }
+
+    /// The preset after this one, wrapping.
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -264,6 +310,11 @@ pub enum ClientMsg {
         pane: PaneId,
         dx: i16,
         dy: i16,
+    },
+    /// Rebuild the active window's tiled tree in a preset arrangement;
+    /// `None` cycles to the next preset.
+    ApplyLayout {
+        preset: Option<LayoutPreset>,
     },
     ResizeFloat {
         pane: PaneId,

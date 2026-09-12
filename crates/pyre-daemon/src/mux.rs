@@ -378,6 +378,8 @@ pub struct Window {
     /// Panes shown above the tree at their own rects (not in `tree`).
     pub floating: Vec<FloatPane>,
     pub floating_visible: bool,
+    /// Last preset applied via `layout`, so `layout next` can cycle.
+    pub preset: Option<pyre_protocol::LayoutPreset>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -396,6 +398,7 @@ impl Window {
             sync: false,
             floating: Vec::new(),
             floating_visible: false,
+            preset: None,
         }
     }
 
@@ -900,6 +903,7 @@ impl Mux {
                     sync: w.sync,
                     floating,
                     floating_visible: w.floating_visible,
+                    preset: None,
                 }
             })
             .collect();
@@ -1742,6 +1746,37 @@ pub async fn move_float(
     let nw = (r.w as i32 + dw as i32).max(4) as u16;
     let nh = (r.h as i32 + dh as i32).max(2) as u16;
     f.rect = Window::clamp_float(Rect::new(nx, ny, nw, nh), rect);
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+/// Rearrange the client's window in a preset shape. `None` cycles to the
+/// preset after the last one applied. For the main-* shapes the focused
+/// pane becomes the main pane.
+pub async fn apply_layout_preset(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    preset: Option<pyre_protocol::LayoutPreset>,
+    conn: u64,
+) -> Result<()> {
+    use pyre_protocol::LayoutPreset as LP;
+    let mut s = session.lock().await;
+    let wi = s.active_for(conn);
+    let focused = s.focused_for(conn);
+    let w = &mut s.windows[wi];
+    let preset = preset.unwrap_or_else(|| w.preset.map(LP::next).unwrap_or(LP::ALL[0]));
+    w.preset = Some(preset);
+    let mut ls = w.leaves();
+    if ls.len() < 2 {
+        return Ok(());
+    }
+    if matches!(preset, LP::MainVertical | LP::MainHorizontal)
+        && let Some(i) = ls.iter().position(|p| *p == focused)
+    {
+        ls.swap(0, i);
+    }
+    w.tree = PaneTree::from_preset(&ls, preset);
+    w.zoomed = None;
     layout_changed(&s, storage).await;
     Ok(())
 }

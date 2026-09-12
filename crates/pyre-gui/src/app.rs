@@ -746,6 +746,8 @@ struct State {
     rg_due: Option<Instant>,
     rg_gen: Arc<std::sync::atomic::AtomicU64>,
     osc_sniffer: crate::osc52::Sniffer,
+    /// `[clipboard] osc52_read`: answer clipboard queries from panes.
+    osc52_read: bool,
     decorations_on: bool,
     last_input_at: Option<Instant>,
     /// Whether the bottom keybind hint bar is drawn. Toggled via
@@ -901,8 +903,8 @@ impl ApplicationHandler<UserEvent> for App {
         // neovim/emacs into a narrow corner band of the screen.
         if !self.config.window.maximized {
             attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(
-                INITIAL_COLS as f32 * (font_size * 0.6),
-                INITIAL_ROWS as f32 * line_height,
+                self.config.window.cols as f32 * (font_size * 0.6),
+                self.config.window.rows as f32 * line_height,
             ));
         }
         let window = match event_loop.create_window(attrs) {
@@ -1028,6 +1030,7 @@ impl ApplicationHandler<UserEvent> for App {
             rg_due: None,
             rg_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             osc_sniffer: crate::osc52::Sniffer::new(),
+            osc52_read: self.config.clipboard.osc52_read,
             decorations_on: self.config.window.decorations,
             last_input_at: None,
             hint_visible: true,
@@ -1283,11 +1286,33 @@ impl ApplicationHandler<UserEvent> for App {
                 // surface it in the window chrome — the window is always titled
                 // "pyre". Hiding the shell-emitted PWD path was an explicit
                 // preference.
-                for text in state.osc_sniffer.feed(&bytes) {
-                    if let Some(cb) = state.clipboard.as_mut()
-                        && let Err(e) = cb.set_text(text)
-                    {
-                        tracing::warn!(error = %e, "OSC 52 clipboard set failed");
+                for ev in state.osc_sniffer.feed(&bytes) {
+                    match ev {
+                        crate::osc52::Event::Set(text) => {
+                            if let Some(cb) = state.clipboard.as_mut()
+                                && let Err(e) = cb.set_text(text)
+                            {
+                                tracing::warn!(error = %e, "OSC 52 clipboard set failed");
+                            }
+                        }
+                        crate::osc52::Event::Query(sel) => {
+                            // Read side (nvim's provider pastes this way).
+                            // Always answer so the asker doesn't hang; an
+                            // empty payload when reads are off.
+                            let text = if state.osc52_read {
+                                state
+                                    .clipboard
+                                    .as_mut()
+                                    .and_then(|cb| cb.get_text().ok())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            let _ = state.commands.send(ClientMsg::SendInput {
+                                pane,
+                                bytes: crate::osc52::query_reply(&sel, &text),
+                            });
+                        }
                     }
                 }
                 // Sidecar context follows the origin pane's prompts.
@@ -2656,13 +2681,26 @@ impl State {
                 });
             }
             Action::Theme(name) => {
-                let Some(theme) = pyre_config::preset_theme(&name) else {
+                let Some(mut theme) = pyre_config::resolve_theme(&name) else {
                     return Some(format!(
-                        "unknown theme {name}; presets: {}",
+                        "unknown theme {name}; presets: {}; or a Ghostty theme name / file",
                         pyre_config::THEME_PRESETS.join(", ")
                     ));
                 };
+                // Imported themes don't carry opacity; keep the current one.
+                theme.bg_opacity = self.startup_bg_opacity;
                 self.apply_theme(&theme);
+            }
+            Action::Layout(name) => {
+                let preset = if name == "next" {
+                    None
+                } else {
+                    match pyre_protocol::LayoutPreset::parse(&name) {
+                        Some(p) => Some(p),
+                        None => return Some(format!("unknown layout {name}")),
+                    }
+                };
+                let _ = self.commands.send(ClientMsg::ApplyLayout { preset });
             }
             Action::Search => {
                 let p = match need_pane(pane) {

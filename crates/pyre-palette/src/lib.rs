@@ -180,8 +180,11 @@ pub enum Action {
     CopyLastOutput,
     /// Incremental search through scrollback.
     Search,
-    /// Switch the colour theme live (`theme dracula`).
+    /// Switch the colour theme live (`theme dracula`, a Ghostty theme
+    /// name, or a path to a Ghostty theme file).
     Theme(String),
+    /// Rearrange the window's tiles: a preset name or `next`.
+    Layout(String),
     Nop,
 }
 
@@ -250,6 +253,7 @@ impl Action {
             CopyLastOutput => "copy last output".into(),
             Search => "search scrollback".into(),
             Theme(_) => "theme".into(),
+            Layout(n) => format!("layout {n}"),
             Nop => "nothing".into(),
         }
     }
@@ -274,6 +278,8 @@ pub enum ParseError {
     BadFocus,
     #[error("usage: resize left|right|up|down|grow|shrink")]
     BadResize,
+    #[error("usage: layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next")]
+    BadLayout,
     #[error("usage: rename <new-session-name> | rename pane | rename tab")]
     BadRename,
     #[error("usage: new <session-name> | new pane | new tab")]
@@ -387,8 +393,17 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["prompt", "next"] | ["next", "prompt"] => PromptNext,
         ["copy", "output"] | ["copy", "last", "output"] => CopyLastOutput,
         ["search"] | ["find"] => Search,
-        ["theme", name] => Theme((*name).to_string()),
+        ["theme", rest @ ..] if !rest.is_empty() => Theme(rest.join(" ")),
         ["theme"] => return Err(ParseError::Unknown("theme (needs a name)".into())),
+        ["layout", name] => {
+            let n = name.to_ascii_lowercase().replace('_', "-");
+            if n == "next" || pyre_protocol::LayoutPreset::parse(&n).is_some() {
+                Layout(n)
+            } else {
+                return Err(ParseError::BadLayout);
+            }
+        }
+        ["layout"] => Layout("next".into()),
         ["nop"] | ["none"] | ["nothing"] => Nop,
         [name, ..] => return Err(ParseError::Unknown((*name).to_string())),
         [] => return Err(ParseError::Empty),

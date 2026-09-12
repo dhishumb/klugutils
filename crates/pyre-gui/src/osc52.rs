@@ -12,9 +12,18 @@
 use base64::Engine;
 use vte::{Parser, Perform};
 
+/// What a pane asked of the clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Write this text to the clipboard.
+    Set(String),
+    /// Send the clipboard back as `OSC 52 ; <selection> ; <base64>`.
+    Query(String),
+}
+
 #[derive(Default)]
 struct Sink {
-    pending: Vec<String>,
+    pending: Vec<Event>,
 }
 
 impl Perform for Sink {
@@ -25,7 +34,13 @@ impl Perform for Sink {
             return;
         }
         let payload = params[2];
-        if payload == b"?" || payload.is_empty() {
+        if payload == b"?" {
+            let sel = String::from_utf8_lossy(params[1]).into_owned();
+            self.pending
+                .push(Event::Query(if sel.is_empty() { "c".into() } else { sel }));
+            return;
+        }
+        if payload.is_empty() {
             return;
         }
         let decoded = match base64::engine::general_purpose::STANDARD.decode(payload) {
@@ -33,7 +48,7 @@ impl Perform for Sink {
             Err(_) => return,
         };
         if let Ok(text) = String::from_utf8(decoded) {
-            self.pending.push(text);
+            self.pending.push(Event::Set(text));
         }
     }
 
@@ -51,6 +66,12 @@ pub struct Sniffer {
     sink: Sink,
 }
 
+/// The reply to a query: `OSC 52 ; sel ; base64(text) ST`.
+pub fn query_reply(selection: &str, text: &str) -> Vec<u8> {
+    let payload = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    format!("\x1b]52;{selection};{payload}\x1b\\").into_bytes()
+}
+
 impl Default for Sniffer {
     fn default() -> Self {
         Self::new()
@@ -65,9 +86,9 @@ impl Sniffer {
         }
     }
 
-    /// Feed PTY output through the OSC sniffer. Returns any clipboard strings
-    /// the data contained (could be zero or many).
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
+    /// Feed PTY output through the OSC sniffer. Returns the clipboard
+    /// sets and queries the data contained (could be zero or many).
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Event> {
         for &b in bytes {
             self.parser.advance(&mut self.sink, b);
         }
@@ -90,7 +111,7 @@ mod tests {
         let payload = format!("\x1b]52;c;{}\x07", encode(text));
         let mut s = Sniffer::new();
         let hits = s.feed(payload.as_bytes());
-        assert_eq!(hits, vec![text.to_string()]);
+        assert_eq!(hits, vec![Event::Set(text.to_string())]);
     }
 
     #[test]
@@ -99,15 +120,16 @@ mod tests {
         let payload = format!("\x1b]52;c;{}\x1b\\", encode(text));
         let mut s = Sniffer::new();
         let hits = s.feed(payload.as_bytes());
-        assert_eq!(hits, vec![text.to_string()]);
+        assert_eq!(hits, vec![Event::Set(text.to_string())]);
     }
 
     #[test]
-    fn ignores_osc52_query() {
+    fn reports_osc52_query() {
         // `?` payload is a query asking the terminal to *send* its clipboard.
         let mut s = Sniffer::new();
         let hits = s.feed(b"\x1b]52;c;?\x07");
-        assert!(hits.is_empty());
+        assert_eq!(hits, vec![Event::Query("c".into())]);
+        assert_eq!(query_reply("c", "hi"), b"\x1b]52;c;aGk=\x1b\\".to_vec());
     }
 
     #[test]
@@ -127,6 +149,6 @@ mod tests {
         let first = s.feed(&bytes[..mid]);
         let second = s.feed(&bytes[mid..]);
         assert!(first.is_empty());
-        assert_eq!(second, vec![text.to_string()]);
+        assert_eq!(second, vec![Event::Set(text.to_string())]);
     }
 }
