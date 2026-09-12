@@ -426,6 +426,7 @@ fall back to baked-in defaults that match the in-app look.
 size        = 14.0
 line_height = 18.0
 family      = "Iosevka"        # any installed face; default = system monospace
+ligatures   = true             # HarfBuzz shaping for every row
 
 [theme]
 preset      = "dracula"        # or "one_dark"

@@ -149,13 +149,32 @@ enum ShapingPolicy {
     Advanced,
 }
 
+static SHAPING_POLICY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// `[font] ligatures` → Advanced everywhere; off → Auto. `PYRE_SHAPING`
+/// overrides both for measurements.
+pub fn set_ligatures(on: bool) {
+    let v = match std::env::var("PYRE_SHAPING").ok().as_deref() {
+        Some("basic") => 1,
+        Some("advanced") => 2,
+        Some("auto") => 0,
+        _ => {
+            if on {
+                2
+            } else {
+                0
+            }
+        }
+    };
+    SHAPING_POLICY.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn shaping_policy() -> ShapingPolicy {
-    static V: std::sync::OnceLock<ShapingPolicy> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("PYRE_SHAPING").ok().as_deref() {
-        Some("basic") => ShapingPolicy::Basic,
-        Some("advanced") => ShapingPolicy::Advanced,
+    match SHAPING_POLICY.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => ShapingPolicy::Basic,
+        2 => ShapingPolicy::Advanced,
         _ => ShapingPolicy::Auto,
-    })
+    }
 }
 
 fn shaping_for(text: &str) -> Shaping {

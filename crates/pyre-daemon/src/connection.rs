@@ -267,6 +267,15 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 }
             }
 
+            ClientMsg::SwapPane { pane, dir } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::swap_pane(s, &storage, pane, dir).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+
             ClientMsg::ClosePane { pane } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();

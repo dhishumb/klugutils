@@ -1305,3 +1305,42 @@ pub async fn break_pane(
     layout_changed(&s, storage).await;
     Ok(())
 }
+
+/// Swap a pane with its neighbour (tmux swap-pane / zellij MovePane).
+pub async fn swap_pane(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+    dir: Option<pyre_protocol::FocusMove>,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(pane) else {
+        anyhow::bail!("no such pane: {pane}");
+    };
+    let rect = s.rect();
+    let other = match dir {
+        Some(d) => {
+            let mux_dir = match d {
+                pyre_protocol::FocusMove::Left => pyre_mux::FocusDir::Left,
+                pyre_protocol::FocusMove::Right => pyre_mux::FocusDir::Right,
+                pyre_protocol::FocusMove::Up => pyre_mux::FocusDir::Up,
+                pyre_protocol::FocusMove::Down => pyre_mux::FocusDir::Down,
+            };
+            pyre_mux::neighbor(&s.windows[wi].tree, pane, mux_dir, rect)
+        }
+        None => {
+            let ls = s.windows[wi].leaves();
+            let i = ls.iter().position(|p| *p == pane).unwrap_or(0);
+            ls.get((i + 1) % ls.len()).copied()
+        }
+    };
+    let Some(other) = other else {
+        return Ok(());
+    };
+    if s.windows[wi].tree.swap(pane, other) {
+        s.active = wi;
+        s.windows[wi].focused = pane;
+        layout_changed(&s, storage).await;
+    }
+    Ok(())
+}

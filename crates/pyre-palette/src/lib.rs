@@ -163,6 +163,8 @@ pub enum Action {
     Zoom,
     BreakPane,
     MoveTab(Direction),
+    /// Swap the focused pane with its neighbour (`None` = next in order).
+    MovePane(Option<Direction>),
     /// Scroll so the previous / next shell prompt is at the top (OSC 133).
     PromptPrev,
     PromptNext,
@@ -223,6 +225,8 @@ impl Action {
             Zoom => "zoom".into(),
             BreakPane => "break pane to tab".into(),
             MoveTab(d) => format!("move tab {}", dir_word(*d)),
+            MovePane(Some(d)) => format!("move pane {}", dir_word(*d)),
+            MovePane(None) => "move pane".into(),
             PromptPrev => "previous prompt".into(),
             PromptNext => "next prompt".into(),
             CopyLastOutput => "copy last output".into(),
@@ -349,6 +353,10 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["zoom"] | ["fullscreen"] | ["toggle", "zoom"] => Zoom,
         ["break", "pane"] => BreakPane,
         ["move", "tab", arg] => MoveTab(dir_arg(arg).ok_or(ParseError::BadTab)?),
+        ["move", "pane"] | ["swap", "pane"] | ["swap"] => MovePane(None),
+        ["move", "pane", arg] | ["swap", "pane", arg] => {
+            MovePane(Some(dir_arg(arg).ok_or(ParseError::BadFocus)?))
+        }
         ["prompt", "prev"] | ["prompt", "previous"] | ["prev", "prompt"] => PromptPrev,
         ["prompt", "next"] | ["next", "prompt"] => PromptNext,
         ["copy", "output"] | ["copy", "last", "output"] => CopyLastOutput,

@@ -65,6 +65,35 @@ impl PaneTree {
         false
     }
 
+    /// Exchange the positions of two leaves. Returns false if either is
+    /// missing or they are the same pane.
+    pub fn swap(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b {
+            return false;
+        }
+        let ls = crate::leaves(self);
+        if !ls.contains(&a) || !ls.contains(&b) {
+            return false;
+        }
+        fn walk(t: &mut PaneTree, a: PaneId, b: PaneId) {
+            match t {
+                PaneTree::Leaf(id) => {
+                    if *id == a {
+                        *id = b;
+                    } else if *id == b {
+                        *id = a;
+                    }
+                }
+                PaneTree::Split { a: l, b: r, .. } => {
+                    walk(l, a, b);
+                    walk(r, a, b);
+                }
+            }
+        }
+        walk(self, a, b);
+        true
+    }
+
     /// Find an ancestor split in the given direction containing `pane`, and
     /// adjust its ratio by `delta`. Returns true if a resize happened.
     pub fn resize(&mut self, pane: PaneId, dir: SplitDir, delta: f32) -> bool {
@@ -123,6 +152,18 @@ impl PaneTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swap_exchanges_leaves() {
+        let mut t = PaneTree::single(PaneId(1));
+        assert!(t.split(PaneId(1), PaneId(2), SplitDir::Vertical));
+        assert!(t.split(PaneId(2), PaneId(3), SplitDir::Horizontal));
+        assert_eq!(crate::leaves(&t), vec![PaneId(1), PaneId(2), PaneId(3)]);
+        assert!(t.swap(PaneId(1), PaneId(3)));
+        assert_eq!(crate::leaves(&t), vec![PaneId(3), PaneId(2), PaneId(1)]);
+        assert!(!t.swap(PaneId(1), PaneId(9)));
+        assert!(!t.swap(PaneId(2), PaneId(2)));
+    }
     use pyre_protocol::PaneId;
 
     fn p(n: u64) -> PaneId {

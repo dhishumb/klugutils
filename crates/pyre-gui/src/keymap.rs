@@ -539,9 +539,21 @@ fn zellij_preset() -> Keymap {
     km.bind(Some("resize"), c("="), vec![ResizeGrow]);
     km.bind(Some("resize"), c("-"), vec![ResizeShrink]);
 
-    // move: swap/move panes land with the tab work; keep the mode so the
-    // muscle memory has somewhere to go.
-    km.bind(Some("move"), c("h"), vec![Nop]);
+    // move: swap the focused pane with a neighbour.
+    for (chord, dir) in [
+        ("h", Direction::Left),
+        ("j", Direction::Down),
+        ("k", Direction::Up),
+        ("l", Direction::Right),
+        ("left", Direction::Left),
+        ("down", Direction::Down),
+        ("up", Direction::Up),
+        ("right", Direction::Right),
+    ] {
+        km.bind(Some("move"), c(chord), vec![MovePane(Some(dir))]);
+    }
+    km.bind(Some("move"), c("n"), vec![MovePane(None)]);
+    km.bind(Some("move"), c("tab"), vec![MovePane(None)]);
 
     // scroll
     km.bind(Some("scroll"), c("j"), vec![ScrollDown]);

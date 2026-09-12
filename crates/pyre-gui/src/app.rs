@@ -798,6 +798,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
         renderer.set_padding(self.config.window.padding);
+        crate::render::set_ligatures(self.config.font.ligatures);
 
         let clipboard = Clipboard::new()
             .map_err(|e| tracing::warn!(error = %e, "clipboard unavailable"))
@@ -2438,6 +2439,16 @@ impl State {
                     .commands
                     .send(ClientMsg::MoveWindow { index: None, delta });
             }
+            Action::MovePane(dir) => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::SwapPane {
+                    pane: p,
+                    dir: dir.map(Into::into),
+                });
+            }
             Action::PromptPrev | Action::PromptNext => {
                 let p = match need_pane(pane) {
                     Ok(p) => p,
@@ -4071,6 +4082,7 @@ impl State {
             t.set_default_cursor_style(self.default_cursor);
         }
         self.renderer.set_padding(cfg.window.padding);
+        crate::render::set_ligatures(cfg.font.ligatures);
         self.keymap = Keymap::from_config(&cfg.keys);
         if let Some(m) = &self.key_mode
             && !self.keymap.has_mode(m)

@@ -12,8 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// a variant decodes garbage rather than failing cleanly — the handshake
 /// is the only thing standing between an upgrade and a silently dead
 /// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds;
-/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane.
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -229,6 +229,12 @@ pub enum ClientMsg {
     /// Move a pane out of its window into a new window of its own.
     BreakPane {
         pane: PaneId,
+    },
+    /// Swap `pane` with its neighbour in `dir` (or the next pane in layout
+    /// order when `None`); focus follows the pane.
+    SwapPane {
+        pane: PaneId,
+        dir: Option<FocusMove>,
     },
 }
 

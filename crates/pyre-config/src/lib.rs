@@ -137,6 +137,9 @@ pub struct Font {
     /// (Nerd Font icons, powerline) send cosmic-text through a system-wide
     /// fallback scan on every reshape.
     pub family: Option<String>,
+    /// Shape every row with HarfBuzz so ligatures (`=>`, `!=`) and other
+    /// font features apply. Off = only rows with non-ASCII text.
+    pub ligatures: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +173,7 @@ impl Default for Config {
                 size: 14.0,
                 line_height: 18.0,
                 family: None,
+                ligatures: true,
             },
             theme: Theme {
                 // Pyre signature: keep in sync with PYRE_PRESET below.
@@ -318,6 +322,7 @@ struct RawFont {
     size: Option<f32>,
     line_height: Option<f32>,
     family: Option<String>,
+    ligatures: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -413,6 +418,9 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(f) = raw.font.family.filter(|f| !f.trim().is_empty()) {
         cfg.font.family = Some(f);
+    }
+    if let Some(l) = raw.font.ligatures {
+        cfg.font.ligatures = l;
     }
     if let Some(p) = raw.shell.program.filter(|p| !p.trim().is_empty()) {
         cfg.shell.program = Some(p);

@@ -249,6 +249,60 @@ async fn zoom_sync_and_break_pane() {
 }
 
 #[tokio::test]
+async fn swap_pane_exchanges_positions() {
+    let tmp = short_tempdir("wd");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(20), async {
+        let (mut r, mut w, l0) = attach(&sock, "s").await;
+        let a = l0.focused;
+        write_frame(
+            &mut w,
+            &ClientMsg::SplitPane {
+                from: a,
+                dir: SplitDir::Vertical,
+                cmd: None,
+                env: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let l = wait_layout(&mut r, |l| {
+            pyre_mux::leaves(&pyre_mux::from_wire(&l.tree)).len() == 2
+        })
+        .await;
+        let b = l.focused;
+        assert_eq!(pyre_mux::leaves(&pyre_mux::from_wire(&l.tree)), vec![a, b]);
+        write_frame(
+            &mut w,
+            &ClientMsg::SwapPane {
+                pane: b,
+                dir: Some(pyre_protocol::FocusMove::Left),
+            },
+        )
+        .await
+        .unwrap();
+        let l = wait_layout(&mut r, |l| {
+            pyre_mux::leaves(&pyre_mux::from_wire(&l.tree)) == vec![b, a]
+        })
+        .await;
+        assert_eq!(l.focused, b, "focus follows the moved pane");
+        write_frame(&mut w, &ClientMsg::SwapPane { pane: b, dir: None })
+            .await
+            .unwrap();
+        wait_layout(&mut r, |l| {
+            pyre_mux::leaves(&pyre_mux::from_wire(&l.tree)) == vec![a, b]
+        })
+        .await;
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("timed out");
+}
+
+#[tokio::test]
 async fn windows_survive_daemon_restart() {
     let tmp = short_tempdir("wc");
     let _ = std::fs::remove_dir_all(&tmp);
