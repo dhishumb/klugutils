@@ -1,9 +1,9 @@
-use pyre_core::input::{Key, Mods, key_to_bytes};
+use pyre_core::input::{Key, KeyEncoding, Mods, key_to_bytes};
 use winit::event::KeyEvent;
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
-pub fn translate_key(event: &KeyEvent, mods: ModifiersState) -> Option<Vec<u8>> {
+pub fn translate_key(event: &KeyEvent, mods: ModifiersState, enc: KeyEncoding) -> Option<Vec<u8>> {
     // When Alt (macOS Option) is held, winit's `logical_key` reflects the
     // OS-translated character — Option+1 becomes "¡", Option+a becomes "å",
     // etc. Apps expecting Alt+N keybinds (kludge's tab-switch, shell word-
@@ -35,7 +35,7 @@ pub fn translate_key(event: &KeyEvent, mods: ModifiersState) -> Option<Vec<u8>> 
         shift: mods.shift_key(),
     };
 
-    let bytes = key_to_bytes(&key, m);
+    let bytes = key_to_bytes(&key, m, enc);
     if bytes.is_empty() { None } else { Some(bytes) }
 }
 
@@ -68,6 +68,14 @@ fn named_to_key(named: NamedKey) -> Option<Key> {
         NamedKey::F10 => Key::F(10),
         NamedKey::F11 => Key::F(11),
         NamedKey::F12 => Key::F(12),
+        NamedKey::F13 => Key::F(13),
+        NamedKey::F14 => Key::F(14),
+        NamedKey::F15 => Key::F(15),
+        NamedKey::F16 => Key::F(16),
+        NamedKey::F17 => Key::F(17),
+        NamedKey::F18 => Key::F(18),
+        NamedKey::F19 => Key::F(19),
+        NamedKey::F20 => Key::F(20),
         _ => return None,
     })
 }

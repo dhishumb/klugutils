@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer, notify::RecursiveMode};
 
 use arboard::Clipboard;
-use pyre_core::input::{Key, Mods, MouseButton, MouseEventKind, key_to_bytes, mouse_to_bytes_sgr};
+use pyre_core::input::{
+    Key, KeyEncoding, Mods, MouseButton, MouseEventKind, key_to_bytes, mouse_to_bytes_sgr,
+};
 use pyre_mux::PaneTree;
 use pyre_protocol::{ClientMsg, FocusMove, LayoutSnapshot, PaneId, ServerMsg, SplitDir};
 use pyre_term::Term;
@@ -1225,6 +1227,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if f {
                     state.blink_anchor = Instant::now();
                 }
+                if let Some(pane) = state.focused_pane {
+                    state.send_focus_report(pane, f);
+                }
                 state.window.request_redraw();
             }
 
@@ -1547,6 +1552,12 @@ impl State {
         let new_focus = snapshot.focused;
         if Some(new_focus) != self.focused_pane {
             self.selection = None;
+            if self.focused {
+                if let Some(old) = self.focused_pane {
+                    self.send_focus_report(old, false);
+                }
+                self.send_focus_report(new_focus, true);
+            }
         }
         self.focused_pane = Some(new_focus);
         self.layout_cols = snapshot.cols;
@@ -2155,7 +2166,8 @@ impl State {
                     self.window.request_redraw();
                     return;
                 }
-                if let Some(bytes) = translate_key(&event, self.mods) {
+                let enc = self.focused_key_encoding();
+                if let Some(bytes) = translate_key(&event, self.mods, enc) {
                     if let Some(pane) = self.focused_pane {
                         if std::env::var_os("PYRE_LATENCY").is_some() {
                             tracing::info!(
@@ -2905,6 +2917,35 @@ impl State {
     /// Read the system clipboard and send to the focused pane, wrapping in
     /// bracketed paste (\x1b[200~ … \x1b[201~) when the focused parser has
     /// DEC mode 2004 enabled.
+    /// How keys should be encoded for the focused pane right now: DECCKM
+    /// and the Kitty keyboard protocol flags its parser has recorded.
+    fn focused_key_encoding(&self) -> KeyEncoding {
+        self.focused_pane
+            .and_then(|p| self.panes.get(&p))
+            .map(|t| KeyEncoding {
+                app_cursor: t.app_cursor(),
+                kitty_flags: t.kitty_keyboard_flags(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// DEC 1004 focus reporting: `CSI I` on focus in, `CSI O` on focus
+    /// out, only if the pane's application asked for it. nvim's autoread
+    /// and lazygit's refresh-on-focus depend on this.
+    fn send_focus_report(&self, pane: PaneId, focused: bool) {
+        let Some(t) = self.panes.get(&pane) else {
+            return;
+        };
+        if !t.focus_reporting() {
+            return;
+        }
+        let bytes = if focused { b"\x1b[I" } else { b"\x1b[O" };
+        let _ = self.commands.send(ClientMsg::SendInput {
+            pane,
+            bytes: bytes.to_vec(),
+        });
+    }
+
     fn paste_from_clipboard(&mut self) {
         let Some(pane) = self.focused_pane else {
             return;
@@ -2924,6 +2965,9 @@ impl State {
             }
         };
         let bytes = if bracketed {
+            // A pasted `ESC [ 2 0 1 ~` would end the paste early and let
+            // the rest run as keystrokes; strip it like other terminals.
+            let text = text.replace("\x1b[201~", "");
             let mut out = Vec::with_capacity(text.len() + 12);
             out.extend_from_slice(b"\x1b[200~");
             out.extend_from_slice(text.as_bytes());
@@ -3335,7 +3379,7 @@ impl State {
             mouse_to_bytes_sgr(button, MouseEventKind::Press, col, row, mods)
         } else {
             let key = if up { Key::Up } else { Key::Down };
-            key_to_bytes(&key, Mods::default())
+            key_to_bytes(&key, Mods::default(), self.focused_key_encoding())
         };
         let mut payload = Vec::with_capacity(bytes_per_tick.len() * count as usize);
         for _ in 0..count {

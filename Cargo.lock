@@ -2505,6 +2505,7 @@ name = "pyre-term"
 version = "1.0.0"
 dependencies = [
  "bitflags 2.11.1",
+ "tracing",
  "unicode-width 0.2.2",
  "vte",
 ]

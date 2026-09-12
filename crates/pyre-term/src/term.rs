@@ -58,6 +58,13 @@ struct State {
     cursor: CursorState,
     saved_cursor: CursorState,
     mode: TermMode,
+    /// Kitty keyboard protocol flag stacks (`CSI > flags u` pushes,
+    /// `CSI < n u` pops). The spec keeps one stack per screen so an app
+    /// that enables the protocol on the alt screen and crashes doesn't
+    /// leave the shell's main screen in that mode. Top of the active
+    /// stack is the flag set in effect; empty stack = legacy encoding.
+    kitty_kbd_main: Vec<u8>,
+    kitty_kbd_alt: Vec<u8>,
 
     /// Rows that scrolled off the top, oldest at the front.
     history: VecDeque<Vec<Cell>>,
@@ -334,6 +341,8 @@ impl Term {
                 cursor: CursorState::default(),
                 saved_cursor: CursorState::default(),
                 mode: TermMode::defaults(),
+                kitty_kbd_main: Vec::new(),
+                kitty_kbd_alt: Vec::new(),
                 history: VecDeque::new(),
                 max_history: DEFAULT_SCROLLBACK_ROWS,
                 scrollback_offset: 0,
@@ -480,6 +489,22 @@ impl Term {
 
     pub fn mouse_sgr(&self) -> bool {
         self.state.mode.contains(TermMode::MOUSE_SGR)
+    }
+
+    /// DECCKM application cursor keys mode (`CSI ? 1 h`).
+    pub fn app_cursor(&self) -> bool {
+        self.state.mode.contains(TermMode::APPLICATION_CURSOR)
+    }
+
+    /// DEC 1004: the application wants `CSI I` / `CSI O` on focus change.
+    pub fn focus_reporting(&self) -> bool {
+        self.state.mode.contains(TermMode::FOCUS_REPORT)
+    }
+
+    /// Kitty keyboard protocol flags in effect for the active screen
+    /// (0 = legacy encoding).
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        self.state.kitty_flags()
     }
 
     pub fn title(&self) -> &str {
@@ -1119,6 +1144,135 @@ impl State {
         self.saved_cursor = self.cursor;
     }
 
+    /// Kitty keyboard protocol flag bits we implement. Anything else an
+    /// app asks for is masked off, and the query reply reflects that so
+    /// the app knows exactly what it got.
+    const KITTY_KBD_SUPPORTED: u8 = 0b1;
+    /// Spec-suggested cap; the oldest entry is dropped beyond it.
+    const KITTY_KBD_MAX_DEPTH: usize = 32;
+
+    fn kitty_stack(&self) -> &Vec<u8> {
+        if self.mode.contains(TermMode::ALT_SCREEN) {
+            &self.kitty_kbd_alt
+        } else {
+            &self.kitty_kbd_main
+        }
+    }
+
+    fn kitty_stack_mut(&mut self) -> &mut Vec<u8> {
+        if self.mode.contains(TermMode::ALT_SCREEN) {
+            &mut self.kitty_kbd_alt
+        } else {
+            &mut self.kitty_kbd_main
+        }
+    }
+
+    fn kitty_flags(&self) -> u8 {
+        self.kitty_stack().last().copied().unwrap_or(0)
+    }
+
+    /// CSI sequences with a private-marker intermediate (`>`, `<`, `=`,
+    /// or `?` for the keyboard-protocol query). These used to fall
+    /// through to the plain-final-byte arms, so `CSI > 1 u` ran DECRC
+    /// and `CSI > 4 ; 2 m` was applied as SGR — every nvim / fish
+    /// startup jumped the cursor or underlined the screen.
+    fn csi_private(&mut self, lead: u8, params: &Params, action: char) {
+        let arg =
+            |idx: usize| -> Option<u16> { params.iter().nth(idx).and_then(|s| s.first().copied()) };
+        match (lead, action) {
+            // Kitty keyboard protocol.
+            (b'>', 'u') => {
+                let flags = (arg(0).unwrap_or(0) as u8) & Self::KITTY_KBD_SUPPORTED;
+                let stack = self.kitty_stack_mut();
+                if stack.len() >= Self::KITTY_KBD_MAX_DEPTH {
+                    stack.remove(0);
+                }
+                stack.push(flags);
+            }
+            (b'<', 'u') => {
+                let n = arg(0).filter(|v| *v > 0).unwrap_or(1) as usize;
+                let stack = self.kitty_stack_mut();
+                let keep = stack.len().saturating_sub(n);
+                stack.truncate(keep);
+            }
+            (b'=', 'u') => {
+                let flags = (arg(0).unwrap_or(0) as u8) & Self::KITTY_KBD_SUPPORTED;
+                let mode = arg(1).unwrap_or(1);
+                let stack = self.kitty_stack_mut();
+                if stack.is_empty() {
+                    stack.push(0);
+                }
+                let top = stack.last_mut().expect("non-empty");
+                match mode {
+                    2 => *top |= flags,
+                    3 => *top &= !flags,
+                    _ => *top = flags,
+                }
+            }
+            (b'?', 'u') => {
+                let flags = self.kitty_flags();
+                self.pending_response
+                    .extend_from_slice(format!("\x1b[?{flags}u").as_bytes());
+            }
+            // XTMODKEYS (`CSI > 4 ; n m` modifyOtherKeys and friends) and
+            // its reset form `CSI > n m`. We don't implement the xterm
+            // `CSI 27 ; m ; cp ~` encoding — apps that want modifier
+            // disambiguation get it via the Kitty protocol above — so
+            // just don't treat these as SGR.
+            (b'>', 'm') => {}
+            // XTSMPOINTER / other `CSI > … s` / `CSI = … s`.
+            (_, 's') => {}
+            _ => {
+                tracing::debug!(
+                    lead = %(lead as char),
+                    action = %action,
+                    "unhandled private CSI"
+                );
+            }
+        }
+    }
+
+    /// DECRQM — `CSI ? Ps $ p` (DEC private) or `CSI Ps $ p` (ANSI).
+    /// Reply `CSI ? Ps ; Pm $ y` with Pm: 0 unrecognised, 1 set, 2 reset.
+    fn report_mode(&mut self, params: &Params, private: bool) {
+        let ps = params
+            .iter()
+            .next()
+            .and_then(|s| s.first().copied())
+            .unwrap_or(0);
+        let pm: u8 = if private {
+            let flag = match ps {
+                1 => Some(TermMode::APPLICATION_CURSOR),
+                7 => Some(TermMode::AUTOWRAP),
+                9 => Some(TermMode::MOUSE_X10),
+                25 => Some(TermMode::CURSOR_HIDDEN), // inverted below
+                1000 => Some(TermMode::MOUSE_CLICK),
+                1002 => Some(TermMode::MOUSE_BUTTON),
+                1003 => Some(TermMode::MOUSE_MOTION),
+                1004 => Some(TermMode::FOCUS_REPORT),
+                1006 => Some(TermMode::MOUSE_SGR),
+                47 | 1047 | 1049 => Some(TermMode::ALT_SCREEN),
+                2004 => Some(TermMode::BRACKETED_PASTE),
+                _ => None,
+            };
+            match flag {
+                Some(f) => {
+                    let mut set = self.mode.contains(f);
+                    if ps == 25 {
+                        set = !set;
+                    }
+                    if set { 1 } else { 2 }
+                }
+                None => 0,
+            }
+        } else {
+            0
+        };
+        let q = if private { "?" } else { "" };
+        self.pending_response
+            .extend_from_slice(format!("\x1b[{q}{ps};{pm}$y").as_bytes());
+    }
+
     fn restore_cursor(&mut self) {
         self.cursor = self.saved_cursor;
         self.clamp_cursor();
@@ -1294,6 +1448,21 @@ impl Perform for State {
             self.pending_response.extend_from_slice(resp.as_bytes());
             return;
         }
+        // DECRQM: the `$` intermediate with final `p`.
+        if action == 'p' && intermediates.contains(&b'$') {
+            self.report_mode(params, intermediates.first() == Some(&b'?'));
+            return;
+        }
+        // Private-marker sequences (`>` `<` `=`, and `?` + `u`). DA2
+        // (`CSI > c`) and the `?`-prefixed h/l/n arms stay in the main
+        // match below because they predate this router.
+        if let Some(&lead) = intermediates.first() {
+            let private = matches!(lead, b'>' | b'<' | b'=') && !matches!(action, 'c' | 'q');
+            if private || (lead == b'?' && action == 'u') {
+                self.csi_private(lead, params, action);
+                return;
+            }
+        }
         // Helper to pull the Nth numeric arg, defaulting if missing.
         let arg = |idx: usize, default: u16| -> u16 {
             params
@@ -1422,7 +1591,13 @@ impl Perform for State {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                tracing::debug!(
+                    action = %action,
+                    intermediates = ?intermediates,
+                    "unhandled CSI"
+                );
+            }
         }
         self.clamp_cursor();
     }
@@ -1471,6 +1646,8 @@ impl Perform for State {
                 self.saved_primary = None;
                 self.saved_primary_cursor = None;
                 self.g0_charset = Charset::Ascii;
+                self.kitty_kbd_main.clear();
+                self.kitty_kbd_alt.clear();
             }
             _ => {}
         }
@@ -1519,6 +1696,88 @@ impl Perform for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kitty_keyboard_push_query_pop() {
+        let mut t = Term::new(2, 10);
+        assert_eq!(t.kitty_keyboard_flags(), 0);
+        t.feed(b"\x1b[?u");
+        assert_eq!(t.take_responses(), b"\x1b[?0u");
+        t.feed(b"\x1b[>1u");
+        assert_eq!(t.kitty_keyboard_flags(), 1);
+        t.feed(b"\x1b[?u");
+        assert_eq!(t.take_responses(), b"\x1b[?1u");
+        // Unsupported bits are masked off.
+        t.feed(b"\x1b[>31u");
+        assert_eq!(t.kitty_keyboard_flags(), 1);
+        t.feed(b"\x1b[<2u");
+        assert_eq!(t.kitty_keyboard_flags(), 0);
+        // Popping an empty stack is harmless.
+        t.feed(b"\x1b[<u");
+        assert_eq!(t.kitty_keyboard_flags(), 0);
+    }
+
+    #[test]
+    fn kitty_keyboard_set_modes() {
+        let mut t = Term::new(2, 10);
+        t.feed(b"\x1b[=1;1u");
+        assert_eq!(t.kitty_keyboard_flags(), 1);
+        t.feed(b"\x1b[=1;3u"); // reset bit
+        assert_eq!(t.kitty_keyboard_flags(), 0);
+        t.feed(b"\x1b[=1;2u"); // set bit
+        assert_eq!(t.kitty_keyboard_flags(), 1);
+    }
+
+    #[test]
+    fn kitty_keyboard_stack_is_per_screen() {
+        let mut t = Term::new(2, 10);
+        t.feed(b"\x1b[?1049h\x1b[>1u");
+        assert_eq!(t.kitty_keyboard_flags(), 1);
+        t.feed(b"\x1b[?1049l");
+        assert_eq!(t.kitty_keyboard_flags(), 0, "main screen untouched");
+        t.feed(b"\x1b[?1049h");
+        assert_eq!(t.kitty_keyboard_flags(), 1, "alt stack survives");
+        t.feed(b"\x1bc");
+        assert_eq!(t.kitty_keyboard_flags(), 0, "RIS clears");
+    }
+
+    #[test]
+    fn private_csi_u_does_not_restore_cursor() {
+        // nvim's startup probe used to run DECRC and teleport the cursor.
+        let mut t = Term::new(5, 10);
+        t.feed(b"\x1b[s"); // save at (0,0)
+        t.feed(b"\x1b[3;4H");
+        t.feed(b"\x1b[>1u\x1b[<u\x1b[?u");
+        assert_eq!(t.cursor(), (2, 3));
+        t.feed(b"\x1b[u");
+        assert_eq!(t.cursor(), (0, 0), "plain CSI u still restores");
+    }
+
+    #[test]
+    fn modify_other_keys_is_not_sgr() {
+        let mut t = Term::new(1, 5);
+        t.feed(b"\x1b[>4;2mX\x1b[>4mY");
+        let x = t.cell(0, 0).unwrap();
+        assert!(!x.flags.contains(Flags::UNDERLINE));
+        assert!(!x.flags.contains(Flags::FAINT));
+        assert_eq!(t.cell(0, 1).unwrap().contents(), "Y");
+    }
+
+    #[test]
+    fn decrqm_reports_tracked_modes() {
+        let mut t = Term::new(2, 10);
+        t.feed(b"\x1b[?2004$p");
+        assert_eq!(t.take_responses(), b"\x1b[?2004;2$y");
+        t.feed(b"\x1b[?2004h\x1b[?2004$p");
+        assert_eq!(t.take_responses(), b"\x1b[?2004;1$y");
+        // ?25 is inverted storage: cursor visible by default → "set".
+        t.feed(b"\x1b[?25$p");
+        assert_eq!(t.take_responses(), b"\x1b[?25;1$y");
+        t.feed(b"\x1b[?9999$p");
+        assert_eq!(t.take_responses(), b"\x1b[?9999;0$y");
+        t.feed(b"\x1b[4$p");
+        assert_eq!(t.take_responses(), b"\x1b[4;0$y");
+    }
 
     #[test]
     fn prints_simple_text() {
