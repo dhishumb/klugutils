@@ -61,6 +61,8 @@ in pyre all day.
   pane into its own tab). The tab bar shows the attached session's
   windows; the strip meta shows `ZOOM` / `SYNC`. Persisted across
   daemon restarts. Protocol version 4.
+- File picker and ripgrep show a preview column: the first lines of the
+  highlighted file, or the lines around the hit.
 - Two windows on one session run at the smaller window's size and
   grow back when it detaches (tmux semantics); before, the last
   resize won and the other window was cut off.

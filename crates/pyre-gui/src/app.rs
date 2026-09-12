@@ -383,6 +383,9 @@ struct FinderState {
     selected: usize,
     /// Whether we're awaiting an asynchronous data fetch (e.g. ListSessions).
     pending: bool,
+    /// Preview text for the highlighted item, keyed by its item index so
+    /// it is only re-read when the highlight moves.
+    preview: Option<(usize, String)>,
 }
 
 const FINDER_VISIBLE_ROWS: usize = 10;
@@ -407,6 +410,7 @@ impl FinderState {
             matches,
             selected: 0,
             pending: false,
+            preview: None,
         }
     }
 
@@ -425,6 +429,7 @@ impl FinderState {
             matches: Vec::new(),
             selected: 0,
             pending: false,
+            preview: None,
         }
     }
 
@@ -443,6 +448,7 @@ impl FinderState {
             matches: Vec::new(),
             selected: 0,
             pending: true,
+            preview: None,
         }
     }
 
@@ -473,6 +479,58 @@ impl FinderState {
             }
         }
         self.selected = 0;
+    }
+
+    /// Make sure `preview` describes the highlighted item (files: the
+    /// first lines; ripgrep: lines around the hit). Cheap and synchronous:
+    /// at most 64 KiB of one file per highlight move.
+    fn ensure_preview(&mut self) {
+        let Some(idx) = self.matches.get(self.selected).map(|m| m.index) else {
+            self.preview = None;
+            return;
+        };
+        if self.preview.as_ref().map(|(i, _)| *i) == Some(idx) {
+            return;
+        }
+        const MAX_BYTES: u64 = 64 * 1024;
+        let read = |path: &std::path::Path| -> Option<String> {
+            let f = std::fs::File::open(path).ok()?;
+            let mut take = std::io::Read::take(f, MAX_BYTES);
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut take, &mut buf).ok()?;
+            if buf.contains(&0) {
+                return Some("(binary file)".into());
+            }
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        };
+        let clip = |l: &str| -> String { l.chars().take(160).collect() };
+        let text = match self.kind {
+            FinderKind::Files => {
+                let path = self.cwd.join(&self.items[idx]);
+                read(&path).map(|t| t.lines().take(24).map(clip).collect::<Vec<_>>().join("\n"))
+            }
+            FinderKind::Ripgrep => self.hits.get(idx).and_then(|hit| {
+                let path = self.cwd.join(&hit.path);
+                let text = read(&path)?;
+                let line = hit.line.max(1) as usize;
+                let start = line.saturating_sub(11).max(1);
+                Some(
+                    text.lines()
+                        .enumerate()
+                        .skip(start - 1)
+                        .take(22)
+                        .map(|(i, l)| {
+                            let n = i + 1;
+                            let mark = if n == line { "▶" } else { " " };
+                            format!("{mark}{n:>5}  {}", clip(l))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            }),
+            FinderKind::Sessions => None,
+        };
+        self.preview = text.map(|t| (idx, t));
     }
 
     fn move_up(&mut self) {
@@ -1884,6 +1942,9 @@ impl State {
         if self.tree.is_none() {
             return;
         }
+        if let Mode::Finder(fs) = &mut self.mode {
+            fs.ensure_preview();
+        }
         let layout = self.current_layout();
         let focused_pane = self.focused_pane;
 
@@ -1986,6 +2047,7 @@ impl State {
                 footer: Some("Enter save · Esc cancel · empty value clears the label"),
                 pending: false,
                 location: None,
+                preview: None,
             }),
             Mode::Finder(fs) => {
                 let (visible, selected_visible) = fs.visible_window();
@@ -2021,6 +2083,7 @@ impl State {
                     footer,
                     pending: fs.pending,
                     location: finder_location.as_deref(),
+                    preview: fs.preview.as_ref().map(|(_, t)| t.as_str()),
                 })
             }
             _ => None,

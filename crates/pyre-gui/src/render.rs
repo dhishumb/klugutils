@@ -90,6 +90,7 @@ pub struct Renderer {
     pane_state: HashMap<PaneId, PaneRenderState>,
     palette_buffer: Buffer,
     finder_buffer: Buffer,
+    preview_buffer: Buffer,
     hint_buffer: Buffer,
     help_buffer: Buffer,
     title_buffer: Buffer,
@@ -337,6 +338,9 @@ pub struct FinderOverlay<'a> {
     /// the cwd for files/rg. Shown above the prompt so the user knows what
     /// they're searching against. `None` skips the line entirely (sessions).
     pub location: Option<&'a str>,
+    /// Preview of the highlighted item (file head / rg context), shown in
+    /// a column to the right of the list.
+    pub preview: Option<&'a str>,
 }
 
 impl Renderer {
@@ -476,6 +480,7 @@ impl Renderer {
         let image_pipeline = ImagePipeline::new(&device, surface_format);
         let palette_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let finder_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let preview_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let hint_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let help_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let title_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
@@ -503,6 +508,7 @@ impl Renderer {
             pane_state: HashMap::new(),
             palette_buffer,
             finder_buffer,
+            preview_buffer,
             hint_buffer,
             help_buffer,
             title_buffer,
@@ -572,6 +578,10 @@ impl Renderer {
             Metrics::new(self.font_size, self.line_height),
         );
         self.cursor_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.preview_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
@@ -670,6 +680,10 @@ impl Renderer {
             Metrics::new(self.font_size, self.line_height),
         );
         self.cursor_buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(self.font_size, self.line_height),
+        );
+        self.preview_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
@@ -1232,9 +1246,21 @@ impl Renderer {
             let footer_rows = if fv.footer.is_some() { 2.0 } else { 0.0 };
             let location_rows = if fv.location.is_some() { 1.0 } else { 0.0 };
             // location? + input + spacer + results + spacer + footer
-            let content_rows = location_rows + result_rows as f32 + 3.0 + footer_rows;
+            let preview_lines = fv.preview.map(|p| p.lines().count().min(24)).unwrap_or(0);
+            let content_rows = (location_rows + result_rows as f32 + 3.0 + footer_rows)
+                .max(preview_lines as f32 + 3.0);
             let card_h = content_rows * self.line_height + self.padding * 4.0;
-            let card_w = (self.config.width as f32 * 0.7).min(self.cell_width * 90.0);
+            let card_w = if fv.preview.is_some() {
+                (self.config.width as f32 * 0.9).min(self.cell_width * 170.0)
+            } else {
+                (self.config.width as f32 * 0.7).min(self.cell_width * 90.0)
+            };
+            // With a preview, the list takes the left half.
+            let list_w = if fv.preview.is_some() {
+                (card_w * 0.5).round()
+            } else {
+                card_w
+            };
             let card_x = (self.config.width as f32 - card_w) / 2.0;
             let card_y = (self.config.height as f32 - card_h) / 2.0;
             let inner_left = card_x + self.padding * 2.0;
@@ -1283,7 +1309,7 @@ impl Renderer {
                 self.rects.push(Rect {
                     x: card_x,
                     y: row_y,
-                    w: card_w,
+                    w: list_w,
                     h: self.line_height,
                     color: self.theme.finder_select_bg,
                     ..Default::default()
@@ -1412,7 +1438,7 @@ impl Renderer {
             ));
             self.finder_buffer.set_size(
                 &mut self.font_system,
-                Some(card_w - self.padding * 4.0),
+                Some(list_w - self.padding * 4.0),
                 Some(card_h - self.padding * 4.0),
             );
             let spans_iter = ranges.iter().map(|(r, kind)| {
@@ -1443,7 +1469,7 @@ impl Renderer {
                 bounds: TextBounds {
                     left: card_x as i32,
                     top: card_y as i32,
-                    right: (card_x + card_w) as i32,
+                    right: (card_x + list_w) as i32,
                     bottom: (card_y + card_h) as i32,
                 },
                 default_color: Color::rgb(
@@ -1453,6 +1479,50 @@ impl Renderer {
                 ),
                 custom_glyphs: &[],
             });
+
+            if let Some(preview) = fv.preview {
+                let split_x = card_x + list_w;
+                self.rects.push(Rect {
+                    x: split_x,
+                    y: card_y + accent,
+                    w: accent,
+                    h: card_h - accent,
+                    color: self.theme.border_inactive,
+                    ..Default::default()
+                });
+                let preview_left = split_x + self.padding * 2.0;
+                self.preview_buffer.set_size(
+                    &mut self.font_system,
+                    Some(card_w - list_w - self.padding * 4.0),
+                    Some(card_h - self.padding * 4.0),
+                );
+                self.preview_buffer.set_text(
+                    &mut self.font_system,
+                    preview,
+                    default_attrs,
+                    Shaping::Basic,
+                );
+                self.preview_buffer
+                    .shape_until_scroll(&mut self.font_system, false);
+                text_areas.push(TextArea {
+                    buffer: &self.preview_buffer,
+                    left: preview_left,
+                    top: inner_top,
+                    scale: 1.0,
+                    bounds: TextBounds {
+                        left: split_x as i32,
+                        top: card_y as i32,
+                        right: (card_x + card_w) as i32,
+                        bottom: (card_y + card_h) as i32,
+                    },
+                    default_color: Color::rgb(
+                        self.theme.finder_fg[0],
+                        self.theme.finder_fg[1],
+                        self.theme.finder_fg[2],
+                    ),
+                    custom_glyphs: &[],
+                });
+            }
         }
 
         // ---- Hint bar (always at the very bottom, present when toggled on).

@@ -110,10 +110,14 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 // and the first forwarded event.
                 let (snapshot, replays, rx) = {
                     let mut s = sess.lock().await;
-                    s.set_client_size(conn_id, cols, rows);
+                    let size_changed = s.set_client_size(conn_id, cols, rows);
                     s.apply_layout().await;
                     let rx = s.events_tx.subscribe();
                     let snap = s.snapshot();
+                    if size_changed {
+                        // Other clients on this session must re-lay out too.
+                        let _ = s.events_tx.send(SessionEvent::Layout(snap.clone()));
+                    }
                     let replays = s.screen_dumps();
                     (snap, replays, rx)
                 };
