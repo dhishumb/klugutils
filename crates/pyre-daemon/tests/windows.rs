@@ -303,6 +303,99 @@ async fn swap_pane_exchanges_positions() {
 }
 
 #[tokio::test]
+async fn floating_panes_lifecycle() {
+    let tmp = short_tempdir("wf");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(30), async {
+        let (mut r, mut w, l0) = attach(&sock, "f").await;
+        let a = l0.focused;
+        write_frame(
+            &mut w,
+            &ClientMsg::SplitPane {
+                from: a,
+                dir: SplitDir::Vertical,
+                cmd: None,
+                env: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let l = wait_layout(&mut r, |l| {
+            pyre_mux::leaves(&pyre_mux::from_wire(&l.tree)).len() == 2
+        })
+        .await;
+        let b = l.focused;
+
+        // Float b: leaves the tree, appears in the floating layer, focused.
+        write_frame(&mut w, &ClientMsg::FloatPane { pane: b })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.windows[0].floating.len() == 1).await;
+        assert!(l.windows[0].floating_visible);
+        assert_eq!(l.windows[0].floating[0].pane, b);
+        assert_eq!(pyre_mux::leaves(&pyre_mux::from_wire(&l.tree)), vec![a]);
+        assert_eq!(l.focused, b);
+        let fr = l.windows[0].floating[0];
+        assert!(fr.w >= 4 && fr.h >= 2 && fr.x + fr.w <= 80 && fr.y + fr.h <= 24);
+
+        // Hide the layer: focus goes back to the tile.
+        write_frame(&mut w, &ClientMsg::ToggleFloating)
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| !l.windows[0].floating_visible).await;
+        assert_eq!(l.focused, a);
+        write_frame(&mut w, &ClientMsg::ToggleFloating)
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.windows[0].floating_visible).await;
+        assert_eq!(l.focused, b);
+
+        // Nudge and grow it.
+        write_frame(
+            &mut w,
+            &ClientMsg::MoveFloat {
+                pane: b,
+                dx: 4,
+                dy: 0,
+            },
+        )
+        .await
+        .unwrap();
+        wait_layout(&mut r, |l| l.windows[0].floating[0].x == fr.x + 4).await;
+
+        // A second float via NewFloatingPane, then embed b back.
+        write_frame(&mut w, &ClientMsg::NewFloatingPane)
+            .await
+            .unwrap();
+        wait_layout(&mut r, |l| l.windows[0].floating.len() == 2).await;
+        write_frame(&mut w, &ClientMsg::FloatPane { pane: b })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.windows[0].floating.len() == 1).await;
+        assert!(pyre_mux::leaves(&pyre_mux::from_wire(&l.tree)).contains(&b));
+        assert_eq!(l.focused, b);
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    res.expect("timed out");
+
+    // Floats survive a daemon restart.
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(10), async {
+        let (_r, _w, l) = attach(&sock, "f").await;
+        assert_eq!(l.windows[0].floating.len(), 1, "float restored");
+        assert!(l.windows[0].floating_visible);
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("restart phase timed out");
+}
+
+#[tokio::test]
 async fn windows_survive_daemon_restart() {
     let tmp = short_tempdir("wc");
     let _ = std::fs::remove_dir_all(&tmp);

@@ -288,6 +288,48 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 }
             }
 
+            ClientMsg::ToggleFloating => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::toggle_floating(s, &storage).await?;
+                }
+            }
+            ClientMsg::FloatPane { pane } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::float_pane(s, &storage, pane).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+            ClientMsg::NewFloatingPane => {
+                if let Some(s) = &session
+                    && let Err(e) = crate::mux::new_floating_pane(&mux, s).await
+                {
+                    send(
+                        &writer,
+                        &ServerMsg::Error(format!("new floating pane failed: {e}")),
+                    )
+                    .await?;
+                }
+            }
+            ClientMsg::MoveFloat { pane, dx, dy } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::move_float(s, &storage, pane, dx, dy, 0, 0).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+            ClientMsg::ResizeFloat { pane, dw, dh } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::move_float(s, &storage, pane, 0, 0, dw, dh).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+
             ClientMsg::ClosePane { pane } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
@@ -327,11 +369,8 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     std::collections::BTreeMap::new();
                 for (name, sess) in &live {
                     let s = sess.lock().await;
-                    let mut leaves: Vec<PaneId> = s
-                        .windows
-                        .iter()
-                        .flat_map(|w| pyre_mux::leaves(&w.tree))
-                        .collect();
+                    let mut leaves: Vec<PaneId> =
+                        s.windows.iter().flat_map(|w| w.all_panes()).collect();
                     leaves.sort_by_key(|id| id.0);
                     let panes: Vec<pyre_protocol::PaneSummary> = leaves
                         .iter()

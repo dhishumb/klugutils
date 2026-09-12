@@ -165,6 +165,14 @@ pub enum Action {
     MoveTab(Direction),
     /// Swap the focused pane with its neighbour (`None` = next in order).
     MovePane(Option<Direction>),
+    /// Show / hide the floating layer.
+    ToggleFloating,
+    /// Float the focused tiled pane, or embed a floating one.
+    FloatPane,
+    NewFloatingPane,
+    MoveFloat(Direction),
+    ResizeFloatGrow,
+    ResizeFloatShrink,
     /// Scroll so the previous / next shell prompt is at the top (OSC 133).
     PromptPrev,
     PromptNext,
@@ -231,6 +239,12 @@ impl Action {
             MoveTab(d) => format!("move tab {}", dir_word(*d)),
             MovePane(Some(d)) => format!("move pane {}", dir_word(*d)),
             MovePane(None) => "move pane".into(),
+            ToggleFloating => "floating panes".into(),
+            FloatPane => "float / embed".into(),
+            NewFloatingPane => "new floating pane".into(),
+            MoveFloat(d) => format!("move float {}", dir_word(*d)),
+            ResizeFloatGrow => "grow float".into(),
+            ResizeFloatShrink => "shrink float".into(),
             PromptPrev => "previous prompt".into(),
             PromptNext => "next prompt".into(),
             CopyLastOutput => "copy last output".into(),
@@ -316,6 +330,12 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["sessions"] | ["session", "picker"] => Sessions,
         ["new"] | ["session"] => return Err(ParseError::BadNew),
         ["new", "tab"] | ["tab", "new"] => NewTab,
+        ["floating"] | ["toggle", "floating"] | ["floats"] => ToggleFloating,
+        ["float"] | ["embed"] | ["toggle", "float"] | ["float", "pane"] => FloatPane,
+        ["new", "floating", "pane"] | ["new", "float"] | ["float", "new"] => NewFloatingPane,
+        ["move", "float", arg] => MoveFloat(dir_arg(arg).ok_or(ParseError::BadFocus)?),
+        ["resize", "float", "grow"] | ["grow", "float"] => ResizeFloatGrow,
+        ["resize", "float", "shrink"] | ["shrink", "float"] => ResizeFloatShrink,
         ["new", name] | ["session", name] | ["new", "session", name] => {
             NewSession((*name).to_string())
         }

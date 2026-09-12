@@ -529,6 +529,9 @@ fn zellij_preset() -> Keymap {
     km.bind(Some("pane"), c("x"), vec![ClosePane, normal()]);
     km.bind(Some("pane"), c("f"), vec![Zoom, normal()]);
     km.bind(Some("pane"), c("c"), vec![RenamePane, normal()]);
+    km.bind(Some("pane"), c("w"), vec![ToggleFloating, normal()]);
+    km.bind(Some("pane"), c("e"), vec![FloatPane, normal()]);
+    km.bind(None, c("alt+f"), vec![ToggleFloating]);
 
     // tab
     for chord in ["h", "k", "left", "up"] {
@@ -577,6 +580,17 @@ fn zellij_preset() -> Keymap {
         km.bind(Some("move"), c(chord), vec![MovePane(Some(dir))]);
     }
     km.bind(Some("move"), c("n"), vec![MovePane(None)]);
+    // Floats: Shift+direction nudges the float instead of swapping.
+    for (chord, dir) in [
+        ("H", Direction::Left),
+        ("J", Direction::Down),
+        ("K", Direction::Up),
+        ("L", Direction::Right),
+    ] {
+        km.bind(Some("move"), c(chord), vec![MoveFloat(dir)]);
+    }
+    km.bind(Some("resize"), c("f"), vec![ResizeFloatGrow]);
+    km.bind(Some("resize"), c("F"), vec![ResizeFloatShrink]);
     km.bind(Some("move"), c("tab"), vec![MovePane(None)]);
 
     // scroll

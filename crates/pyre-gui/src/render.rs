@@ -233,6 +233,8 @@ pub struct PaneRender<'a> {
     /// Search matches to paint, viewport-relative `(row, col, len,
     /// is_current)`.
     pub highlights: &'a [(u16, u16, u16, bool)],
+    /// Drawn above the tiled panes with an opaque background and a border.
+    pub floating: bool,
     /// Vim copy-mode cursor position (col, row) when the app is in
     /// `Mode::Copy` and this pane has focus. The renderer draws a high-
     /// contrast outline at that cell so the user sees their motion keys
@@ -827,6 +829,27 @@ impl Renderer {
                 for dy in 0..cells_h_eff {
                     for dx in 0..cells_w_eff {
                         set.insert((dec.place_col + dx, dec.place_row + dy));
+                    }
+                }
+            }
+        }
+
+        // Tiled cells under a visible float draw nothing; the float paints
+        // its own opaque background later in the same quad list.
+        for f in panes.iter().filter(|p| p.floating) {
+            for t in panes.iter().filter(|p| !p.floating) {
+                let (fr, tr) = (f.cell_rect, t.cell_rect);
+                let x0 = fr.x.max(tr.x);
+                let x1 = (fr.x + fr.w).min(tr.x + tr.w);
+                let y0 = fr.y.max(tr.y);
+                let y1 = (fr.y + fr.h).min(tr.y + tr.h);
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
+                let set = coverage.entry(t.id).or_default();
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        set.insert((x - tr.x, y - tr.y));
                     }
                 }
             }
@@ -2349,7 +2372,18 @@ impl Renderer {
         // 1-cell-tall label strip showing the session + pane index so the
         // user always knows what they're looking at.
         let draw_focus_label = pr.is_focused && window_focused;
-        if multi || draw_focus_label {
+        if pr.floating {
+            // Opaque canvas so whatever is underneath doesn't show through.
+            self.rects.push(Rect {
+                x: pane_left,
+                y: pane_top,
+                w: pane_w_px,
+                h: pane_h_px,
+                color: self.theme.bg,
+                alpha: 1.0,
+            });
+        }
+        if multi || draw_focus_label || pr.floating {
             let color = if draw_focus_label {
                 self.theme.border_active
             } else {

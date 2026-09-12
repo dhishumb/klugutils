@@ -98,6 +98,15 @@ fn open_url(url: &str) {
     }
 }
 
+/// Keep a float's rect inside the window (mirrors the daemon's rule).
+fn clamp_float(r: pyre_mux::Rect, win: pyre_mux::Rect) -> pyre_mux::Rect {
+    let w = r.w.clamp(4, win.w.max(4));
+    let h = r.h.clamp(2, win.h.max(2));
+    let x = r.x.min(win.w.saturating_sub(w));
+    let y = r.y.min(win.h.saturating_sub(h));
+    pyre_mux::Rect::new(win.x + x, win.y + y, w, h)
+}
+
 fn cursor_style_from_config(c: &pyre_config::Cursor) -> pyre_term::CursorStyle {
     use pyre_term::CursorShape as S;
     pyre_term::CursorStyle {
@@ -722,6 +731,9 @@ struct State {
     /// Active window's zoomed pane and sync flag.
     zoomed: Option<PaneId>,
     sync_on: bool,
+    /// Active window's floating panes (window-cell rects) and layer state.
+    floats: Vec<(PaneId, pyre_mux::Rect)>,
+    floating_visible: bool,
     /// Chord → action table (preset + config overrides).
     keymap: Keymap,
     /// Active zellij-style key mode; `None` = normal.
@@ -1007,6 +1019,8 @@ impl ApplicationHandler<UserEvent> for App {
             active_window: 0,
             zoomed: None,
             sync_on: false,
+            floats: Vec::new(),
+            floating_visible: false,
             keymap: Keymap::from_config(&self.config.keys),
             key_mode: None,
             quit_requested: false,
@@ -1847,7 +1861,11 @@ impl State {
             snapshot
                 .windows
                 .iter()
-                .flat_map(|w| pyre_mux::leaves(&pyre_mux::from_wire(&w.tree)))
+                .flat_map(|w| {
+                    let mut v = pyre_mux::leaves(&pyre_mux::from_wire(&w.tree));
+                    v.extend(w.floating.iter().map(|f| f.pane));
+                    v
+                })
                 .collect()
         };
         all_leaves.sort();
@@ -1855,6 +1873,15 @@ impl State {
         let active = snapshot.windows.get(snapshot.active);
         self.zoomed = active.and_then(|w| w.zoomed);
         self.sync_on = active.map(|w| w.sync).unwrap_or(false);
+        self.floats = active
+            .map(|w| {
+                w.floating
+                    .iter()
+                    .map(|f| (f.pane, pyre_mux::Rect::new(f.x, f.y, f.w, f.h)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.floating_visible = active.map(|w| w.floating_visible).unwrap_or(false);
         self.windows = snapshot.windows.clone();
         self.active_window = snapshot.active;
         let leaves = pyre_mux::leaves(&tree);
@@ -1886,10 +1913,13 @@ impl State {
         self.ai_origin
             .retain(|ai, origin| all_leaves.contains(ai) && all_leaves.contains(origin));
         let rect = pyre_mux::Rect::new(0, 0, snapshot.cols, snapshot.rows);
-        let layout = match self.zoomed {
+        let mut layout = match self.zoomed {
             Some(z) if leaves.contains(&z) => vec![(z, rect)],
             _ => tree.layout(rect),
         };
+        if self.floating_visible {
+            layout.extend(self.floats.iter().map(|(p, r)| (*p, clamp_float(*r, rect))));
+        }
 
         // Resize each pane's parser to its computed rect.
         for (id, r) in &layout {
@@ -1989,6 +2019,7 @@ impl State {
                 } else {
                     &[]
                 },
+                floating: self.is_float(*id),
             });
         }
 
@@ -2645,6 +2676,48 @@ impl State {
                     current: None,
                 });
             }
+            Action::ToggleFloating => {
+                let _ = self.commands.send(ClientMsg::ToggleFloating);
+            }
+            Action::FloatPane => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::FloatPane { pane: p });
+            }
+            Action::NewFloatingPane => {
+                let _ = self.commands.send(ClientMsg::NewFloatingPane);
+            }
+            Action::MoveFloat(dir) => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let (dx, dy) = match dir {
+                    PDir::Left => (-4, 0),
+                    PDir::Right => (4, 0),
+                    PDir::Up => (0, -2),
+                    PDir::Down => (0, 2),
+                };
+                let _ = self.commands.send(ClientMsg::MoveFloat { pane: p, dx, dy });
+            }
+            Action::ResizeFloatGrow | Action::ResizeFloatShrink => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let s: i16 = if action == Action::ResizeFloatGrow {
+                    1
+                } else {
+                    -1
+                };
+                let _ = self.commands.send(ClientMsg::ResizeFloat {
+                    pane: p,
+                    dw: 4 * s,
+                    dh: 2 * s,
+                });
+            }
             Action::PromptPrev | Action::PromptNext => {
                 let p = match need_pane(pane) {
                     Ok(p) => p,
@@ -2911,10 +2984,18 @@ impl State {
             return Vec::new();
         };
         let rect = pyre_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
-        match self.zoomed {
+        let mut v = match self.zoomed {
             Some(z) if pyre_mux::leaves(tree).contains(&z) => vec![(z, rect)],
             _ => tree.layout(rect),
+        };
+        if self.floating_visible {
+            v.extend(self.floats.iter().map(|(p, r)| (*p, clamp_float(*r, rect))));
         }
+        v
+    }
+
+    fn is_float(&self, id: PaneId) -> bool {
+        self.floating_visible && self.floats.iter().any(|(p, _)| *p == id)
     }
 
     /// Cell rect of a pane in the current layout.
@@ -3699,7 +3780,8 @@ impl State {
     fn pane_relative_cell(&self, px: f32, py: f32) -> Option<(PaneId, u16, u16)> {
         let (gcol, grow) = self.renderer.cell_at(px, py);
         let layout = self.current_layout();
-        for (id, r) in &layout {
+        // Floats come last in the layout and sit on top: test them first.
+        for (id, r) in layout.iter().rev() {
             if gcol >= r.x && gcol < r.x + r.w && grow >= r.y && grow < r.y + r.h {
                 return Some((*id, gcol - r.x, grow - r.y));
             }

@@ -41,6 +41,28 @@ struct LayoutSnapshotV3 {
     cwds: std::collections::HashMap<PaneId, String>,
 }
 
+/// Window shape before floating panes.
+#[derive(serde::Deserialize)]
+struct WindowSnapshotV5 {
+    name: String,
+    tree: pyre_protocol::TreeNode,
+    focused: PaneId,
+    zoomed: Option<PaneId>,
+    sync: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct LayoutSnapshotV5 {
+    tree: pyre_protocol::TreeNode,
+    focused: PaneId,
+    cols: u16,
+    rows: u16,
+    pane_names: std::collections::HashMap<PaneId, String>,
+    cwds: std::collections::HashMap<PaneId, String>,
+    windows: Vec<WindowSnapshotV5>,
+    active: usize,
+}
+
 fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
     // postcard's `from_bytes` ignores trailing bytes, so an older blob can
     // decode "successfully" as a newer shape with garbage in the added
@@ -50,6 +72,32 @@ fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
         && rest.is_empty()
     {
         return Ok(with_windows(snap));
+    }
+    if let Ok((v5, rest)) = postcard::take_from_bytes::<LayoutSnapshotV5>(bytes)
+        && rest.is_empty()
+    {
+        return Ok(with_windows(LayoutSnapshot {
+            tree: v5.tree,
+            focused: v5.focused,
+            cols: v5.cols,
+            rows: v5.rows,
+            pane_names: v5.pane_names,
+            cwds: v5.cwds,
+            windows: v5
+                .windows
+                .into_iter()
+                .map(|w| pyre_protocol::WindowSnapshot {
+                    name: w.name,
+                    tree: w.tree,
+                    focused: w.focused,
+                    zoomed: w.zoomed,
+                    sync: w.sync,
+                    floating: Vec::new(),
+                    floating_visible: false,
+                })
+                .collect(),
+            active: v5.active,
+        }));
     }
     if let Ok((v3, rest)) = postcard::take_from_bytes::<LayoutSnapshotV3>(bytes)
         && rest.is_empty()
@@ -88,6 +136,8 @@ fn with_windows(mut snap: LayoutSnapshot) -> LayoutSnapshot {
             focused: snap.focused,
             zoomed: None,
             sync: false,
+            floating: Vec::new(),
+            floating_visible: false,
         });
         snap.active = 0;
     }

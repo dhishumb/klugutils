@@ -12,8 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// a variant decodes garbage rather than failing cleanly — the handshake
 /// is the only thing standing between an upgrade and a silently dead
 /// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds;
-/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes.
+pub const PROTOCOL_VERSION: u32 = 6;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -62,6 +62,21 @@ pub struct WindowSnapshot {
     pub zoomed: Option<PaneId>,
     /// Keyboard input to any pane of this window is sent to all of them.
     pub sync: bool,
+    /// Panes drawn above the tiled tree at their own cell rects.
+    #[serde(default)]
+    pub floating: Vec<FloatSnapshot>,
+    /// Whether the floating layer is shown.
+    #[serde(default)]
+    pub floating_visible: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FloatSnapshot {
+    pub pane: PaneId,
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +250,25 @@ pub enum ClientMsg {
     SwapPane {
         pane: PaneId,
         dir: Option<FocusMove>,
+    },
+    /// Show / hide the active window's floating layer.
+    ToggleFloating,
+    /// Move a tiled pane into the floating layer, or a floating pane back
+    /// into the tree.
+    FloatPane {
+        pane: PaneId,
+    },
+    /// Spawn a shell as a new floating pane.
+    NewFloatingPane,
+    MoveFloat {
+        pane: PaneId,
+        dx: i16,
+        dy: i16,
+    },
+    ResizeFloat {
+        pane: PaneId,
+        dw: i16,
+        dh: i16,
     },
 }
 

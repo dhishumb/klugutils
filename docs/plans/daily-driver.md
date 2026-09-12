@@ -4,9 +4,9 @@ Status: proposed 2026-09-12; **Phases 0–5 implemented the same day**
 (commits `8a88504`…`5ca54fb` on `main`), plus follow-ups: pane swap
 (zellij move mode), scrollback search, keymap-generated help, live
 `theme` command, finder preview, min-size across attached clients,
-`[font] ligatures`. Still open: per-client focus (two windows on one
-session share focus), floating panes, and 5.4 scrollback recall
-(waits on aalpaca). The AI sidecar defaults to Ollama until aalpaca is
+`[font] ligatures`, floating panes (per-window layer, persisted;
+protocol v6). Still open: per-client focus (two windows on one
+session share focus) and 5.4 scrollback recall (waits on aalpaca). The AI sidecar defaults to Ollama until aalpaca is
 ready. The Phase 1 manual checklist (`vt-checklist.md`) has not been
 run by a human yet — that is the next step, in daily use. Supersedes the post-1.0 backlog in
 `project_backlog` / the v1.0.0 milestone notes. Everything below came
@@ -284,7 +284,8 @@ window. Hint bar shows a `SYNC` chip.
 ### 3.4 Pane movement
 Break pane to a new window, swap with neighbour, and three layout
 presets (even-horizontal, even-vertical, main-vertical). Floating
-panes are a stretch goal after everything else in this phase;
+panes shipped after the rest of the phase (`float` / `embed` /
+`floating` / `new floating pane` / `move float` / `grow float`);
 stacked panes are out of scope.
 
 ### 3.5 Keymap from config, with a prefix mode

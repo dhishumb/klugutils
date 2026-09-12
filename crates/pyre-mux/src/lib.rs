@@ -10,7 +10,7 @@ mod tree;
 pub use tree::PaneTree;
 
 mod navigation;
-pub use navigation::{FocusDir, neighbor};
+pub use navigation::{FocusDir, neighbor, neighbor_in};
 
 /// Rect in cell coordinates (cols, rows). Origin top-left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

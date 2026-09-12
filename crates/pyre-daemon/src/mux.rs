@@ -373,6 +373,15 @@ pub struct Window {
     pub focused: PaneId,
     pub zoomed: Option<PaneId>,
     pub sync: bool,
+    /// Panes shown above the tree at their own rects (not in `tree`).
+    pub floating: Vec<FloatPane>,
+    pub floating_visible: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FloatPane {
+    pub pane: PaneId,
+    pub rect: Rect,
 }
 
 impl Window {
@@ -383,23 +392,69 @@ impl Window {
             focused: pane,
             zoomed: None,
             sync: false,
+            floating: Vec::new(),
+            floating_visible: false,
         }
     }
 
+    /// Tiled panes only.
     fn leaves(&self) -> Vec<PaneId> {
         leaves(&self.tree)
     }
 
-    fn contains(&self, pane: PaneId) -> bool {
-        self.leaves().contains(&pane)
+    /// Tiled and floating panes.
+    pub fn all_panes(&self) -> Vec<PaneId> {
+        let mut v = self.leaves();
+        v.extend(self.floating.iter().map(|f| f.pane));
+        v
     }
 
-    /// The rects actually shown: the zoomed pane alone, or the tree.
-    fn effective_layout(&self, rect: Rect) -> Vec<(PaneId, Rect)> {
+    fn contains(&self, pane: PaneId) -> bool {
+        self.all_panes().contains(&pane)
+    }
+
+    fn is_floating(&self, pane: PaneId) -> bool {
+        self.floating.iter().any(|f| f.pane == pane)
+    }
+
+    /// Keep a float inside the window and at least a few cells big.
+    fn clamp_float(rect: Rect, win: Rect) -> Rect {
+        let w = rect.w.clamp(4, win.w.max(4));
+        let h = rect.h.clamp(2, win.h.max(2));
+        let x = rect.x.min(win.w.saturating_sub(w));
+        let y = rect.y.min(win.h.saturating_sub(h));
+        Rect::new(x, y, w, h)
+    }
+
+    /// Where a new float goes: 60% of the window, centred, cascaded a
+    /// little per existing float.
+    fn next_float_rect(&self, win: Rect) -> Rect {
+        let w = (win.w as u32 * 3 / 5).max(20).min(win.w as u32) as u16;
+        let h = (win.h as u32 * 3 / 5).max(6).min(win.h as u32) as u16;
+        let n = (self.floating.len() as u16 % 6) * 2;
+        let x = (win.w.saturating_sub(w)) / 2 + n;
+        let y = (win.h.saturating_sub(h)) / 2 + n;
+        Self::clamp_float(Rect::new(x, y, w, h), win)
+    }
+
+    /// Tiled layout (zoom-aware).
+    fn tiled_layout(&self, rect: Rect) -> Vec<(PaneId, Rect)> {
         match self.zoomed {
-            Some(z) if self.contains(z) => vec![(z, rect)],
+            Some(z) if self.leaves().contains(&z) => vec![(z, rect)],
             _ => self.tree.layout(rect),
         }
+    }
+
+    /// The rects actually shown: tiled, then visible floats (drawn on top).
+    fn effective_layout(&self, rect: Rect) -> Vec<(PaneId, Rect)> {
+        let mut v = self.tiled_layout(rect);
+        if self.floating_visible {
+            for f in &self.floating {
+                let r = Self::clamp_float(f.rect, rect);
+                v.push((f.pane, Rect::new(rect.x + r.x, rect.y + r.y, r.w, r.h)));
+            }
+        }
+        v
     }
 
     fn snapshot(&self) -> pyre_protocol::WindowSnapshot {
@@ -407,8 +462,20 @@ impl Window {
             name: self.name.clone(),
             tree: to_wire(&self.tree),
             focused: self.focused,
-            zoomed: self.zoomed.filter(|z| self.contains(*z)),
+            zoomed: self.zoomed.filter(|z| self.leaves().contains(z)),
             sync: self.sync,
+            floating: self
+                .floating
+                .iter()
+                .map(|f| pyre_protocol::FloatSnapshot {
+                    pane: f.pane,
+                    x: f.rect.x,
+                    y: f.rect.y,
+                    w: f.rect.w,
+                    h: f.rect.h,
+                })
+                .collect(),
+            floating_visible: self.floating_visible,
         }
     }
 }
@@ -504,6 +571,21 @@ impl Session {
             self.panes.remove(&id);
             return false;
         };
+        if let Some(fi) = self.windows[wi].floating.iter().position(|f| f.pane == id) {
+            self.windows[wi].floating.remove(fi);
+            self.panes.remove(&id);
+            let w = &mut self.windows[wi];
+            if w.focused == id {
+                w.focused = w
+                    .floating
+                    .first()
+                    .filter(|_| w.floating_visible)
+                    .map(|f| f.pane)
+                    .or_else(|| leaves(&w.tree).first().copied())
+                    .unwrap_or(id);
+            }
+            return true;
+        }
         let closed_in_tree = self.windows[wi].tree.close(id);
         if !closed_in_tree {
             if self.windows.len() == 1 {
@@ -691,17 +773,20 @@ impl Mux {
             .iter()
             .map(|w| pyre_mux::from_wire(&w.tree))
             .collect();
-        for tree in &saved_trees {
-            for old_id in leaves(tree) {
-                if mapping.contains_key(&old_id) {
-                    continue;
-                }
-                let new_id = self.alloc_pane_id();
-                mapping.insert(old_id, new_id);
-                let cwd = saved.cwds.get(&old_id).map(std::path::PathBuf::from);
-                let pane = Pane::spawn_in(new_id, rows, cols, events_tx.clone(), cwd)?;
-                panes.insert(new_id, Arc::new(pane));
+        let float_ids: Vec<PaneId> = saved
+            .windows
+            .iter()
+            .flat_map(|w| w.floating.iter().map(|f| f.pane))
+            .collect();
+        for old_id in saved_trees.iter().flat_map(leaves).chain(float_ids) {
+            if mapping.contains_key(&old_id) {
+                continue;
             }
+            let new_id = self.alloc_pane_id();
+            mapping.insert(old_id, new_id);
+            let cwd = saved.cwds.get(&old_id).map(std::path::PathBuf::from);
+            let pane = Pane::spawn_in(new_id, rows, cols, events_tx.clone(), cwd)?;
+            panes.insert(new_id, Arc::new(pane));
         }
         let mut windows: Vec<Window> = saved
             .windows
@@ -716,12 +801,29 @@ impl Mux {
                     .filter(|f| ls.contains(f))
                     .or_else(|| ls.first().copied())
                     .expect("window has at least one pane");
+                let floating: Vec<FloatPane> = w
+                    .floating
+                    .iter()
+                    .filter_map(|f| {
+                        mapping.get(&f.pane).map(|id| FloatPane {
+                            pane: *id,
+                            rect: Rect::new(f.x, f.y, f.w, f.h),
+                        })
+                    })
+                    .collect();
+                let focused = mapping
+                    .get(&w.focused)
+                    .copied()
+                    .filter(|f| floating.iter().any(|fl| fl.pane == *f))
+                    .unwrap_or(focused);
                 Window {
                     name: w.name.clone(),
                     tree: new_tree,
                     focused,
                     zoomed: None,
                     sync: w.sync,
+                    floating,
+                    floating_visible: w.floating_visible,
                 }
             })
             .collect();
@@ -1025,7 +1127,14 @@ pub async fn split_pane(
     let Some(wi) = s.window_of(from) else {
         anyhow::bail!("split: pane {from} not found");
     };
-    if !s.windows[wi].tree.split(from, new_id, dir) {
+    if s.windows[wi].is_floating(from) {
+        // Splitting from a float cascades another float instead.
+        let rect = s.windows[wi].next_float_rect(s.rect());
+        s.windows[wi]
+            .floating
+            .push(FloatPane { pane: new_id, rect });
+        s.windows[wi].floating_visible = true;
+    } else if !s.windows[wi].tree.split(from, new_id, dir) {
         anyhow::bail!("split: pane {from} not found");
     }
     s.panes.insert(new_id, Arc::new(pane));
@@ -1089,8 +1198,18 @@ pub async fn focus_move(
         pyre_protocol::FocusMove::Down => pyre_mux::FocusDir::Down,
     };
     let rect = s.rect();
-    let (tree, focused) = (&s.win().tree, s.focused());
-    if let Some(next) = pyre_mux::neighbor(tree, focused, mux_dir, rect) {
+    let focused = s.focused();
+    // In the floating layer, move among floats; otherwise among tiles.
+    let w = s.win();
+    let candidates: Vec<(PaneId, Rect)> = if w.floating_visible && w.is_floating(focused) {
+        w.effective_layout(rect)
+            .into_iter()
+            .filter(|(id, _)| w.is_floating(*id))
+            .collect()
+    } else {
+        w.tiled_layout(rect)
+    };
+    if let Some(next) = pyre_mux::neighbor_in(&candidates, focused, mux_dir) {
         s.win_mut().focused = next;
         let snap = s.snapshot();
         let _ = s.events_tx.send(SessionEvent::Layout(snap));
@@ -1192,7 +1311,7 @@ pub async fn close_window(
     if wi >= s.windows.len() {
         anyhow::bail!("no window {wi}");
     }
-    let doomed = s.windows[wi].leaves();
+    let doomed = s.windows[wi].all_panes();
     if s.windows.len() == 1 {
         // Replace rather than remove: a session always has a window.
         let (new_id, cwd) = {
@@ -1342,7 +1461,9 @@ pub async fn break_pane(
     let Some(wi) = s.window_of(pane) else {
         anyhow::bail!("no such pane: {pane}");
     };
-    if !s.windows[wi].tree.close(pane) {
+    if let Some(fi) = s.windows[wi].floating.iter().position(|f| f.pane == pane) {
+        s.windows[wi].floating.remove(fi);
+    } else if !s.windows[wi].tree.close(pane) {
         anyhow::bail!("pane is already alone in its window");
     }
     {
@@ -1395,5 +1516,135 @@ pub async fn swap_pane(
         s.windows[wi].focused = pane;
         layout_changed(&s, storage).await;
     }
+    Ok(())
+}
+
+pub async fn toggle_floating(session: &Arc<Mutex<Session>>, storage: &Arc<Storage>) -> Result<()> {
+    let mut s = session.lock().await;
+    let w = s.win_mut();
+    w.floating_visible = !w.floating_visible && !w.floating.is_empty();
+    // Focus follows the layer: first float when shown, first tile when hidden.
+    if w.floating_visible {
+        if !w.is_floating(w.focused)
+            && let Some(f) = w.floating.first()
+        {
+            w.focused = f.pane;
+        }
+    } else if w.is_floating(w.focused)
+        && let Some(t) = leaves(&w.tree).first()
+    {
+        w.focused = *t;
+    }
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+/// Tiled → floating, or floating → back into the tree next to the
+/// focused tile.
+pub async fn float_pane(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(pane) else {
+        anyhow::bail!("no such pane: {pane}");
+    };
+    let rect = s.rect();
+    let w = &mut s.windows[wi];
+    if let Some(fi) = w.floating.iter().position(|f| f.pane == pane) {
+        // Embed: split it off the first tile (or become the tree if empty).
+        w.floating.remove(fi);
+        let anchor = leaves(&w.tree).first().copied();
+        match anchor {
+            Some(a) => {
+                let layout = w.tree.layout(rect);
+                let dir = layout
+                    .iter()
+                    .find(|(id, _)| *id == a)
+                    .map(|(_, r)| {
+                        if r.w >= r.h * 2 {
+                            SplitDir::Vertical
+                        } else {
+                            SplitDir::Horizontal
+                        }
+                    })
+                    .unwrap_or(SplitDir::Vertical);
+                w.tree.split(a, pane, dir);
+            }
+            None => w.tree = PaneTree::single(pane),
+        }
+        if w.floating.is_empty() {
+            w.floating_visible = false;
+        }
+    } else {
+        if leaves(&w.tree).len() < 2 {
+            anyhow::bail!("can't float the only tiled pane");
+        }
+        if !w.tree.close(pane) {
+            anyhow::bail!("pane is not in the tree");
+        }
+        let r = w.next_float_rect(rect);
+        w.floating.push(FloatPane { pane, rect: r });
+        w.floating_visible = true;
+        w.zoomed = None;
+    }
+    w.focused = pane;
+    s.active = wi;
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+pub async fn new_floating_pane(mux: &Arc<Mutex<Mux>>, session: &Arc<Mutex<Session>>) -> Result<()> {
+    let (new_id, storage) = {
+        let m = mux.lock().await;
+        (m.alloc_pane_id(), m.storage())
+    };
+    let (rows, cols, cwd, events_tx) = {
+        let s = session.lock().await;
+        let cwd = s.panes.get(&s.focused()).and_then(|p| p.cwd());
+        (s.rows, s.cols, cwd, s.events_tx.clone())
+    };
+    let pane = Pane::spawn_in(new_id, rows, cols, events_tx, cwd)?;
+    let mut s = session.lock().await;
+    s.panes.insert(new_id, Arc::new(pane));
+    let rect = s.rect();
+    let w = s.win_mut();
+    let r = w.next_float_rect(rect);
+    w.floating.push(FloatPane {
+        pane: new_id,
+        rect: r,
+    });
+    w.floating_visible = true;
+    w.focused = new_id;
+    layout_changed(&s, &storage).await;
+    Ok(())
+}
+
+pub async fn move_float(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+    dx: i16,
+    dy: i16,
+    dw: i16,
+    dh: i16,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(pane) else {
+        anyhow::bail!("no such pane: {pane}");
+    };
+    let rect = s.rect();
+    let w = &mut s.windows[wi];
+    let Some(f) = w.floating.iter_mut().find(|f| f.pane == pane) else {
+        anyhow::bail!("pane is not floating");
+    };
+    let r = f.rect;
+    let nx = (r.x as i32 + dx as i32).max(0) as u16;
+    let ny = (r.y as i32 + dy as i32).max(0) as u16;
+    let nw = (r.w as i32 + dw as i32).max(4) as u16;
+    let nh = (r.h as i32 + dh as i32).max(2) as u16;
+    f.rect = Window::clamp_float(Rect::new(nx, ny, nw, nh), rect);
+    layout_changed(&s, storage).await;
     Ok(())
 }

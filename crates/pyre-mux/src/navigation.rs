@@ -13,12 +13,16 @@ pub enum FocusDir {
 /// Find the geometric neighbor of `from` in direction `dir` given the layout
 /// computed for `rect`. None if there's no pane in that direction.
 pub fn neighbor(tree: &PaneTree, from: PaneId, dir: FocusDir, rect: Rect) -> Option<PaneId> {
-    let layout = tree.layout(rect);
+    neighbor_in(&tree.layout(rect), from, dir)
+}
+
+/// Same, over an explicit list of pane rects (tiled + floating).
+pub fn neighbor_in(layout: &[(PaneId, Rect)], from: PaneId, dir: FocusDir) -> Option<PaneId> {
     let cur = layout.iter().find(|(id, _)| *id == from)?.1;
     let (cx, cy) = cur.center();
 
     let mut best: Option<(PaneId, i64)> = None;
-    for (id, r) in &layout {
+    for (id, r) in layout {
         if *id == from {
             continue;
         }

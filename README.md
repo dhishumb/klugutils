@@ -202,6 +202,14 @@ pane into a new tab). With `preset = "zellij"` these live under
 `r` rename, `s` sync, `b` break) and `Ctrl+p f` (zoom). Click a tab
 in the top strip to switch.
 
+**Floating panes**: `float` moves the focused pane into a layer drawn
+above the tiles (centred, 60% of the window), `embed` puts it back,
+`floating` shows / hides the layer, `new floating pane` spawns a shell
+there, `move float <dir>` and `grow float` / `shrink float` adjust it.
+zellij preset: `Ctrl+p w` toggle, `Ctrl+p e` float / embed, `Alt+f`
+toggle, `Alt+n` in the layer opens another float, `Ctrl+h H/J/K/L`
+nudges, `Ctrl+n f` / `F` grows / shrinks.
+
 ### Sessions
 
 | Chord    | Action                                                  |
