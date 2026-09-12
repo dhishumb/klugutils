@@ -113,6 +113,18 @@ pub enum Provider {
         url: String,
         model: String,
     },
+    /// aalpaca: local, policy-gated runner speaking the Ollama wire on
+    /// 127.0.0.1:11435. Identity rides in `x-aalpaca-user` so its audit
+    /// chain attributes every request; the server is auto-started when
+    /// it isn't up.
+    Aalpaca {
+        url: String,
+        model: String,
+        user: String,
+        tier: Option<String>,
+        bin: String,
+        config: Option<String>,
+    },
     Anthropic {
         url: String,
         api_key: String,
@@ -156,6 +168,7 @@ impl Provider {
     pub fn label(&self) -> String {
         match self {
             Self::Ollama { model, .. } => format!("ollama/{model}"),
+            Self::Aalpaca { model, .. } => format!("aalpaca/{model}"),
             Self::Anthropic { model, .. } => format!("claude/{model}"),
             Self::Openai { model, .. } => format!("openai/{model}"),
             Self::Copilot { model, .. } => format!("copilot/{model}"),
@@ -167,20 +180,106 @@ impl Provider {
     /// Currently only meaningful for Ollama — Anthropic / OpenAI
     /// require explicit model names since they bill per name.
     pub fn needs_model_resolve(&self) -> bool {
-        matches!(self, Self::Ollama { model, .. } if model.is_empty())
+        matches!(self, Self::Ollama { model, .. } | Self::Aalpaca { model, .. } if model.is_empty())
     }
 
     /// Ask Ollama which models the user has actually pulled. Returns
     /// names in the order the server lists them (which Ollama keeps
     /// most-recently-modified first). Bails on a network error so the
     /// caller can surface "is ollama running?" to the user.
+    /// Request headers a provider wants on every call (aalpaca identity).
+    pub fn headers(&self) -> Vec<(String, String)> {
+        match self {
+            Self::Aalpaca { user, tier, .. } => {
+                let mut h = vec![("x-aalpaca-user".to_string(), user.clone())];
+                if let Some(t) = tier {
+                    h.push(("x-aalpaca-workload-tier".to_string(), t.clone()));
+                }
+                h
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The model name, for `--model` and `/models`.
+    pub fn model_mut(&mut self) -> &mut String {
+        match self {
+            Self::Ollama { model, .. }
+            | Self::Aalpaca { model, .. }
+            | Self::Anthropic { model, .. }
+            | Self::Openai { model, .. }
+            | Self::Copilot { model, .. } => model,
+        }
+    }
+
+    /// Ollama-wire base URL, for providers that speak it.
+    pub fn ollama_wire_url(&self) -> Option<&str> {
+        match self {
+            Self::Ollama { url, .. } | Self::Aalpaca { url, .. } => Some(url),
+            _ => None,
+        }
+    }
+
+    /// Make sure an aalpaca server is answering: probe `/healthz`, and if
+    /// nothing is there start `aalpaca serve` detached and wait for it.
+    pub async fn ensure_aalpaca(&self, client: &reqwest::Client) -> Result<()> {
+        let Self::Aalpaca {
+            url, bin, config, ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let health = format!("{}/healthz", url.trim_end_matches('/'));
+        async fn probe(client: &reqwest::Client, health: &str) -> bool {
+            client
+                .get(health)
+                .timeout(std::time::Duration::from_millis(800))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+        }
+        if probe(client, &health).await {
+            return Ok(());
+        }
+        let mut cmd = std::process::Command::new(bin);
+        cmd.arg("serve");
+        if let Some(c) = config {
+            cmd.arg("--config").arg(c);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn()
+            .with_context(|| format!("start `{bin} serve` (set [ai.providers.<name>].bin)"))?;
+        eprintln!("pyre-ai: starting `{bin} serve` at {url} …");
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if probe(client, &health).await {
+                return Ok(());
+            }
+        }
+        bail!("aalpaca did not become healthy at {health} within 20 s")
+    }
+
     pub async fn list_ollama_models(client: &reqwest::Client, url: &str) -> Result<Vec<String>> {
+        Self::list_ollama_models_with(client, url, &[]).await
+    }
+
+    pub async fn list_ollama_models_with(
+        client: &reqwest::Client,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<Vec<String>> {
         let endpoint = format!("{}/api/tags", url.trim_end_matches('/'));
-        let resp = client
-            .get(&endpoint)
+        let mut req = client.get(&endpoint);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let resp = req
             .send()
             .await
-            .with_context(|| format!("GET {endpoint} (is `ollama serve` running?)"))?;
+            .with_context(|| format!("GET {endpoint} (is the server running?)"))?;
         if !resp.status().is_success() {
             let s = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -203,11 +302,21 @@ impl Provider {
     /// full list (so the caller can show "available models" in the
     /// banner). No-op for providers that already know their model.
     pub async fn resolve_model(&mut self, client: &reqwest::Client) -> Result<Option<Vec<String>>> {
+        self.ensure_aalpaca(client).await?;
+        let headers = self.headers();
         match self {
             Self::Ollama { url, model } if model.is_empty() => {
                 let models = Self::list_ollama_models(client, url).await?;
                 if models.is_empty() {
                     bail!("ollama at {url}: no models installed — try `ollama pull llama3.2`");
+                }
+                *model = models[0].clone();
+                Ok(Some(models))
+            }
+            Self::Aalpaca { url, model, .. } if model.is_empty() => {
+                let models = Self::list_ollama_models_with(client, url, &headers).await?;
+                if models.is_empty() {
+                    bail!("aalpaca at {url}: no models in its registry (~/.aalpaca/aalpaca.toml)");
                 }
                 *model = models[0].clone();
                 Ok(Some(models))
@@ -222,8 +331,14 @@ impl Provider {
         messages: &[Message],
         out: &mut dyn TokenSink,
     ) -> Result<()> {
+        let headers = self.headers();
         match self {
-            Self::Ollama { url, model } => stream_ollama(client, url, model, messages, out).await,
+            Self::Ollama { url, model } => {
+                stream_ollama(client, url, model, messages, out, &[]).await
+            }
+            Self::Aalpaca { url, model, .. } => {
+                stream_ollama(client, url, model, messages, out, &headers).await
+            }
             Self::Anthropic {
                 url,
                 api_key,
@@ -293,6 +408,7 @@ async fn stream_ollama(
     model: &str,
     messages: &[Message],
     out: &mut dyn TokenSink,
+    headers: &[(String, String)],
 ) -> Result<()> {
     let url = format!("{}/api/chat", base_url.trim_end_matches('/'));
     let req = OllamaReq {
@@ -300,16 +416,31 @@ async fn stream_ollama(
         messages,
         stream: true,
     };
-    let resp = client
-        .post(&url)
-        .json(&req)
+    let mut builder = client.post(&url).json(&req);
+    for (k, v) in headers {
+        builder = builder.header(k, v);
+    }
+    let resp = builder
         .send()
         .await
         .with_context(|| format!("POST {url}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        bail!("ollama {status}: {body}");
+        // aalpaca's policy engine answers 401/403 with a JSON reason;
+        // surface it as a sentence, not a stack of braces.
+        if status.as_u16() == 403 || status.as_u16() == 401 {
+            let reason = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .or_else(|| v.get("message"))
+                        .and_then(|e| e.as_str().map(|s| s.to_string()))
+                })
+                .unwrap_or(body);
+            bail!("request denied by policy ({status}): {reason}");
+        }
+        bail!("server {status}: {body}");
     }
     let mut stream = resp.bytes_stream();
     // Ollama emits newline-delimited JSON. Buffer partial lines until a

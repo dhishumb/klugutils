@@ -91,6 +91,16 @@ pub struct ProviderConfig {
     /// works for normal chat completions.
     #[serde(default)]
     pub integration_id: Option<String>,
+    /// aalpaca: path to the `aalpaca` binary to auto-start when the server
+    /// isn't up (default: `aalpaca` on PATH).
+    #[serde(default)]
+    pub bin: Option<String>,
+    /// aalpaca: `--config` for the auto-started server.
+    #[serde(default)]
+    pub config: Option<String>,
+    /// aalpaca: `x-aalpaca-workload-tier` header, if the policy uses tiers.
+    #[serde(default)]
+    pub tier: Option<String>,
 }
 
 impl ProviderConfig {
@@ -110,6 +120,14 @@ impl ProviderConfig {
                 // actually pulled is friendlier than a "model not
                 // found" on first launch.
                 model: model.unwrap_or_default(),
+            }),
+            "aalpaca" => Ok(Provider::Aalpaca {
+                url: url.unwrap_or_else(|| "http://127.0.0.1:11435".into()),
+                model: model.unwrap_or_default(),
+                user: std::env::var("USER").unwrap_or_else(|_| "pyre".into()),
+                tier: self.tier.clone(),
+                bin: self.bin.clone().unwrap_or_else(|| "aalpaca".into()),
+                config: self.config.clone(),
             }),
             "anthropic" | "claude" => {
                 let api_key = self.resolve_key("ANTHROPIC_API_KEY")?;
@@ -230,6 +248,9 @@ impl AiConfig {
                 token_exchange_url: None,
                 editor_version: None,
                 integration_id: None,
+                bin: None,
+                config: None,
+                tier: None,
             },
         );
         Self {
@@ -337,6 +358,9 @@ mod tests {
             token_exchange_url: None,
             editor_version: None,
             integration_id: None,
+            bin: None,
+            config: None,
+            tier: None,
         }
     }
 

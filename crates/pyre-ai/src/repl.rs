@@ -181,6 +181,22 @@ pub async fn run(
 
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
 
+    // Terminal context: the GUI keeps `PYRE_AI_CONTEXT` fresh with the
+    // origin pane's cwd, last command result and screen. Sent with every
+    // turn (not stored in history) unless the user turns it off.
+    let context_path = std::env::var_os("PYRE_AI_CONTEXT").map(std::path::PathBuf::from);
+    let mut context_on = context_path.is_some();
+    if context_path.is_some() {
+        let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
+            "{dim}terminal context on — `/ctx` shows it, `/ctx off` stops sending it · `/paste` types the last code block into the pane, `/run` runs it{reset}",
+            dim = ansi::DIM,
+            reset = ansi::RESET,
+        )?;
+        out.flush()?;
+    }
+
     // A seed (selection passed in by the GUI's ⌘i chord) is NOT a
     // question — it's context the user wants to ask ABOUT. Stash it
     // and echo a visible "selection captured" block; we'll prepend
@@ -258,6 +274,91 @@ pub async fn run(
                     }
                     continue;
                 }
+                "ctx" | "context" => {
+                    let mut out = std::io::stdout().lock();
+                    match rest {
+                        "off" => {
+                            context_on = false;
+                            writeln!(
+                                out,
+                                "{dim}terminal context off{reset}",
+                                dim = ansi::DIM,
+                                reset = ansi::RESET
+                            )?;
+                        }
+                        "on" => {
+                            context_on = context_path.is_some();
+                            writeln!(
+                                out,
+                                "{dim}terminal context {}{reset}",
+                                if context_on {
+                                    "on"
+                                } else {
+                                    "unavailable (not launched from a pane)"
+                                },
+                                dim = ansi::DIM,
+                                reset = ansi::RESET
+                            )?;
+                        }
+                        _ => match read_context(context_path.as_deref(), context_on) {
+                            Some(c) => writeln!(
+                                out,
+                                "{dim}{c}{reset}",
+                                dim = ansi::DIM,
+                                reset = ansi::RESET
+                            )?,
+                            None => writeln!(
+                                out,
+                                "{dim}no terminal context{reset}",
+                                dim = ansi::DIM,
+                                reset = ansi::RESET
+                            )?,
+                        },
+                    }
+                    out.flush()?;
+                    continue;
+                }
+                "paste" | "run" => {
+                    let block = messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == "assistant")
+                        .and_then(|m| last_code_block(&m.content));
+                    let mut out = std::io::stdout().lock();
+                    match block {
+                        None => {
+                            writeln!(
+                                out,
+                                "{dim}no code block in the last answer{reset}",
+                                dim = ansi::DIM,
+                                reset = ansi::RESET
+                            )?;
+                        }
+                        Some(code) => {
+                            let mut bytes = code.trim_end().to_string();
+                            if head == "run" {
+                                bytes.push('\n');
+                            }
+                            match send_to_origin_pane(bytes.into_bytes()).await {
+                                Ok(()) => writeln!(
+                                    out,
+                                    "{dim}{} into the pane{reset}",
+                                    if head == "run" { "ran" } else { "typed" },
+                                    dim = ansi::DIM,
+                                    reset = ansi::RESET
+                                )?,
+                                Err(e) => writeln!(
+                                    out,
+                                    "{bold}error:{reset} {e:#}",
+                                    bold = ansi::BOLD,
+                                    reset = ansi::RESET
+                                )?,
+                            }
+                        }
+                    }
+                    out.flush()?;
+                    continue;
+                }
                 "help" | "?" => {
                     print_help_block()?;
                     continue;
@@ -289,7 +390,16 @@ pub async fn run(
         let msg = Message::user(content);
         persist.append(&msg);
         messages.push(msg);
-        if let Err(e) = run_turn(&client, &provider, &mut messages, &persist).await {
+        let terminal_context = read_context(context_path.as_deref(), context_on);
+        if let Err(e) = run_turn(
+            &client,
+            &provider,
+            &mut messages,
+            &persist,
+            terminal_context,
+        )
+        .await
+        {
             // Pop the failed user turn so the next attempt isn't built
             // on a half-complete exchange. (We persisted it already —
             // strip the trailing one off disk too via a no-op approach:
@@ -329,6 +439,15 @@ fn print_help_block() -> Result<()> {
             "/reset",
             "clear chat history (also wipes the on-disk session log)",
         ),
+        (
+            "/ctx [on|off]",
+            "show / toggle the terminal context sent with each turn",
+        ),
+        (
+            "/paste",
+            "type the last answer's code block into the pane (no Enter)",
+        ),
+        ("/run", "same, and press Enter"),
         ("/q · /quit", "exit the AI pane"),
         ("/help", "this list"),
     ] {
@@ -355,8 +474,11 @@ async fn select_model(
     stdin: &mut tokio::io::Lines<tokio::io::BufReader<tokio::io::Stdin>>,
     arg: &str,
 ) -> Result<()> {
+    let headers = provider.headers();
     let (url, current) = match provider {
-        Provider::Ollama { url, model } => (url.clone(), model.clone()),
+        Provider::Ollama { url, model } | Provider::Aalpaca { url, model, .. } => {
+            (url.clone(), model.clone())
+        }
         Provider::Anthropic { model, .. }
         | Provider::Openai { model, .. }
         | Provider::Copilot { model, .. } => {
@@ -371,7 +493,7 @@ async fn select_model(
             return Ok(());
         }
     };
-    let names = Provider::list_ollama_models(client, &url).await?;
+    let names = Provider::list_ollama_models_with(client, &url, &headers).await?;
     if names.is_empty() {
         let mut out = std::io::stdout().lock();
         writeln!(
@@ -480,8 +602,8 @@ fn match_model(names: &[String], query: &str) -> Option<String> {
 }
 
 fn set_ollama_model(provider: &mut Provider, name: String) {
-    if let Provider::Ollama { model, .. } = provider {
-        *model = name;
+    if matches!(provider, Provider::Ollama { .. } | Provider::Aalpaca { .. }) {
+        *provider.model_mut() = name;
     }
 }
 
@@ -489,7 +611,7 @@ fn print_switched(name: &str) -> Result<()> {
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
-        "{bold}{orange}→ switched to ollama/{name}{reset}",
+        "{bold}{orange}→ switched to {name}{reset}",
         bold = ansi::BOLD,
         orange = ansi::ORANGE,
         reset = ansi::RESET,
@@ -562,11 +684,104 @@ fn print_captured_selection(s: &str) -> Result<()> {
     Ok(())
 }
 
+/// Read the GUI-maintained context file, if we're sending it.
+fn read_context(path: Option<&std::path::Path>, on: bool) -> Option<String> {
+    if !on {
+        return None;
+    }
+    let text = std::fs::read_to_string(path?).ok()?;
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// Last fenced code block (```lang … ```) in an assistant reply.
+fn last_code_block(text: &str) -> Option<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut cur: Option<String> = None;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            match cur.take() {
+                Some(b) => blocks.push(b),
+                None => cur = Some(String::new()),
+            }
+            continue;
+        }
+        if let Some(b) = cur.as_mut() {
+            b.push_str(line);
+            b.push('\n');
+        }
+    }
+    blocks.pop()
+}
+
+/// Type bytes into the pane this sidecar was opened from, via the daemon
+/// (`SendInputTo` doesn't attach, so nothing about the session changes).
+async fn send_to_origin_pane(bytes: Vec<u8>) -> Result<()> {
+    use pyre_protocol::{
+        ClientMsg, Hello, PROTOCOL_VERSION, PaneId, ServerMsg, read_frame, write_frame,
+    };
+    let session = std::env::var("PYRE_AI_SESSION").context("PYRE_AI_SESSION not set")?;
+    let pane = std::env::var("PYRE_AI_ORIGIN_PANE")
+        .ok()
+        .and_then(|p| p.parse::<u64>().ok())
+        .map(PaneId);
+    let path = daemon_socket_path();
+    let stream = tokio::net::UnixStream::connect(&path)
+        .await
+        .with_context(|| format!("connect {path:?}"))?;
+    let (mut r, mut w) = stream.into_split();
+    write_frame(
+        &mut w,
+        &ClientMsg::Hello(Hello {
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol_version: PROTOCOL_VERSION,
+        }),
+    )
+    .await?;
+    match read_frame::<_, ServerMsg>(&mut r).await? {
+        ServerMsg::Hello(_) => {}
+        other => anyhow::bail!("daemon handshake: {other:?}"),
+    }
+    write_frame(
+        &mut w,
+        &ClientMsg::SendInputTo {
+            session,
+            pane,
+            bytes,
+        },
+    )
+    .await?;
+    match read_frame::<_, ServerMsg>(&mut r).await? {
+        ServerMsg::Ack => Ok(()),
+        ServerMsg::Error(e) => anyhow::bail!("{e}"),
+        other => anyhow::bail!("unexpected reply: {other:?}"),
+    }
+}
+
+/// Same resolution as the GUI client.
+fn daemon_socket_path() -> std::path::PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        std::path::PathBuf::from(xdg).join("pyre/sock")
+    } else if let Some(home) = std::env::var_os("HOME") {
+        std::path::PathBuf::from(home).join(".pyre/run/sock")
+    } else {
+        std::path::PathBuf::from("/tmp").join(format!(
+            "pyre-{}/sock",
+            std::env::var("USER").unwrap_or_else(|_| "anon".into())
+        ))
+    }
+}
+
 async fn run_turn(
     client: &reqwest::Client,
     provider: &Provider,
     history: &mut Vec<Message>,
     persist: &Persist,
+    terminal_context: Option<String>,
 ) -> Result<()> {
     // Print the header for the assistant's turn, then stream tokens
     // straight into stdout via a capturing sink so we can append the
@@ -584,7 +799,22 @@ async fn run_turn(
         out.flush()?;
     }
     let mut sink = CapturingSink::default();
-    provider.stream(client, history, &mut sink).await?;
+    // Attach the terminal context to the outgoing copy of the last user
+    // message only — history on disk stays the user's own words.
+    let to_send: Vec<Message> = match terminal_context {
+        Some(ctx) => {
+            let mut v = history.clone();
+            if let Some(last) = v.iter_mut().rev().find(|m| m.role == "user") {
+                last.content = format!(
+                    "{}\n\n[terminal context — the pane this chat was opened from]\n{}",
+                    last.content, ctx
+                );
+            }
+            v
+        }
+        None => history.clone(),
+    };
+    provider.stream(client, &to_send, &mut sink).await?;
     let assistant = Message::assistant(sink.captured);
     persist.append(&assistant);
     history.push(assistant);
@@ -634,6 +864,13 @@ impl TokenSink for StdoutSinkLite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_code_block_picks_the_final_fence() {
+        let text = "Try:\n```sh\nls -la\n```\nor\n```bash\ncargo test\n```\n";
+        assert_eq!(last_code_block(text).as_deref(), Some("cargo test\n"));
+        assert!(last_code_block("no code here").is_none());
+    }
 
     #[test]
     fn strip_ansi_removes_csi() {

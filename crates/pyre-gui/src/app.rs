@@ -586,6 +586,13 @@ struct State {
 
     mode: Mode,
     finder_matcher: Finder,
+    /// AI sidecar pane → the pane it was opened from; the origin's
+    /// terminal context is written for the sidecar to read.
+    ai_origin: HashMap<PaneId, PaneId>,
+    /// Origin recorded at ⌘i time, attributed to the newcomer pane.
+    pending_ai_origin: Option<PaneId>,
+    /// Last time a context file was written per origin pane.
+    ctx_written_at: HashMap<PaneId, Instant>,
     /// Windows (tabs) of the attached session, from the last layout.
     windows: Vec<pyre_protocol::WindowSnapshot>,
     active_window: usize,
@@ -869,6 +876,9 @@ impl ApplicationHandler<UserEvent> for App {
             default_cursor: cursor_style_from_config(&self.config.cursor),
             mode: Mode::Terminal,
             finder_matcher: Finder::new(),
+            ai_origin: HashMap::new(),
+            pending_ai_origin: None,
+            ctx_written_at: HashMap::new(),
             windows: Vec::new(),
             active_window: 0,
             zoomed: None,
@@ -1142,6 +1152,8 @@ impl ApplicationHandler<UserEvent> for App {
                         tracing::warn!(error = %e, "OSC 52 clipboard set failed");
                     }
                 }
+                // Sidecar context follows the origin pane's prompts.
+                state.maybe_refresh_context(pane);
                 state.window.request_redraw();
             }
             UserEvent::Server(ServerMsg::PaneExit { pane, .. }) => {
@@ -1740,9 +1752,15 @@ impl State {
         while self.pending_ai_splits > 0 {
             let Some(id) = newcomers.pop() else { break };
             self.ai_panes.insert(id);
+            if let Some(origin) = self.pending_ai_origin {
+                self.ai_origin.insert(id, origin);
+            }
             self.pending_ai_splits -= 1;
         }
+        self.pending_ai_origin = None;
         self.ai_panes.retain(|id| all_leaves.contains(id));
+        self.ai_origin
+            .retain(|ai, origin| all_leaves.contains(ai) && all_leaves.contains(origin));
         let rect = pyre_mux::Rect::new(0, 0, snapshot.cols, snapshot.rows);
         let layout = match self.zoomed {
             Some(z) if leaves.contains(&z) => vec![(z, rect)],
@@ -2467,6 +2485,109 @@ impl State {
             pane,
             bytes: cmd.into_bytes(),
         });
+    }
+
+    /// Where the sidecar reads a pane's terminal context from.
+    fn context_path(pane: PaneId) -> Option<std::path::PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            std::path::Path::new(&home)
+                .join(".pyre")
+                .join("run")
+                .join(format!("ctx-{}.txt", pane.0)),
+        )
+    }
+
+    /// Write `pane`'s cwd, last command result and recent screen text for
+    /// its AI sidecar. Plain text, sections marked; it only leaves the
+    /// machine if the sidecar's provider is remote.
+    fn write_context_file(&mut self, pane: PaneId) -> Option<std::path::PathBuf> {
+        let path = Self::context_path(pane)?;
+        let t = self.panes.get(&pane)?;
+        let mut out = String::new();
+        if let Some(cwd) = t.cwd() {
+            out.push_str(&format!("cwd: {cwd}\n"));
+        }
+        if let Some(code) = t.last_exit_status() {
+            out.push_str(&format!("last command exit status: {code}\n"));
+        }
+        if let Some(output) = t.last_command_output() {
+            let trimmed = output.trim_end();
+            if !trimmed.is_empty() {
+                let tail: String = if trimmed.len() > 6000 {
+                    let cut = trimmed.len() - 6000;
+                    let start = trimmed
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .find(|i| *i >= cut)
+                        .unwrap_or(0);
+                    format!("…{}", &trimmed[start..])
+                } else {
+                    trimmed.to_string()
+                };
+                out.push_str("--- last command output ---\n");
+                out.push_str(&tail);
+                out.push('\n');
+            }
+        }
+        let (rows, cols) = t.size();
+        let mut lines: Vec<String> = Vec::new();
+        for r in 0..rows {
+            let line: String = (0..cols)
+                .filter_map(|c| t.cell(r, c))
+                .filter(|c| !c.is_wide_continuation())
+                .map(|c| {
+                    if c.ch.is_empty() {
+                        " ".to_string()
+                    } else {
+                        c.ch.clone()
+                    }
+                })
+                .collect();
+            lines.push(line.trim_end().to_string());
+        }
+        while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+            lines.pop();
+        }
+        let keep = lines.len().saturating_sub(40);
+        out.push_str("--- screen (last lines) ---\n");
+        for l in &lines[keep..] {
+            out.push_str(l);
+            out.push('\n');
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(&path, out) {
+            tracing::warn!(error = %e, ?path, "write ai context");
+            return None;
+        }
+        self.ctx_written_at.insert(pane, Instant::now());
+        Some(path)
+    }
+
+    /// Refresh the context file for `pane` if a sidecar depends on it and
+    /// the shell is at a prompt (so the last command has finished).
+    fn maybe_refresh_context(&mut self, pane: PaneId) {
+        if !self.ai_origin.values().any(|o| *o == pane) {
+            return;
+        }
+        let at_prompt = self
+            .panes
+            .get(&pane)
+            .map(|t| t.at_prompt())
+            .unwrap_or(false);
+        if !at_prompt {
+            return;
+        }
+        let recent = self
+            .ctx_written_at
+            .get(&pane)
+            .map(|t| t.elapsed() < std::time::Duration::from_millis(500))
+            .unwrap_or(false);
+        if !recent {
+            self.write_context_file(pane);
+        }
     }
 
     fn set_clipboard_text(&mut self, text: String) {
@@ -3676,6 +3797,16 @@ impl State {
             .clone()
             .unwrap_or_else(|| "default".into());
         env.push(("PYRE_AI_SESSION".into(), session_tag));
+        // Terminal context for the sidecar: written now and refreshed at
+        // each prompt of the origin pane.
+        env.push(("PYRE_AI_ORIGIN_PANE".into(), from.0.to_string()));
+        if let Some(path) = self.write_context_file(from) {
+            env.push((
+                "PYRE_AI_CONTEXT".into(),
+                path.to_string_lossy().into_owned(),
+            ));
+        }
+        self.pending_ai_origin = Some(from);
         let _ = self.commands.send(ClientMsg::SplitPane {
             from,
             dir,

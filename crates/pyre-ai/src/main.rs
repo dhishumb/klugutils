@@ -145,12 +145,7 @@ fn main() -> Result<()> {
     // Useful for one-shot tests against a specific model without
     // editing config.
     if let Some(m) = args.model.as_deref() {
-        match &mut provider {
-            pyre_ai::Provider::Ollama { model, .. }
-            | pyre_ai::Provider::Anthropic { model, .. }
-            | pyre_ai::Provider::Openai { model, .. }
-            | pyre_ai::Provider::Copilot { model, .. } => *model = m.to_string(),
-        }
+        *provider.model_mut() = m.to_string();
     }
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -199,9 +194,12 @@ async fn list_models(provider: pyre_ai::Provider) -> Result<()> {
         .user_agent(concat!("pyre-ai/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("build http client")?;
+    provider.ensure_aalpaca(&client).await?;
     match &provider {
-        pyre_ai::Provider::Ollama { url, .. } => {
-            let names = pyre_ai::Provider::list_ollama_models(&client, url).await?;
+        pyre_ai::Provider::Ollama { url, .. } | pyre_ai::Provider::Aalpaca { url, .. } => {
+            let names =
+                pyre_ai::Provider::list_ollama_models_with(&client, url, &provider.headers())
+                    .await?;
             if names.is_empty() {
                 println!("(no models installed; try `ollama pull llama3.2`)");
             } else {

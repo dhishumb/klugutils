@@ -61,6 +61,10 @@ in pyre all day.
   pane into its own tab). The tab bar shows the attached session's
   windows; the strip meta shows `ZOOM` / `SYNC`. Persisted across
   daemon restarts. Protocol version 4.
+- AI sidecar: `kind = "aalpaca"` provider (auto-starts `aalpaca serve`,
+  identity header, readable policy denials); terminal context (cwd,
+  last command exit + output, screen) from the origin pane sent with
+  every turn; `/ctx`, `/paste`, `/run`.
 - Shell integration for zsh via a ZDOTDIR shim (no dotfile edits):
   OSC 7 cwd and OSC 133 prompt marks. Jump to previous / next prompt
   (`⌘↑` / `⌘↓`), copy last command output, pickers open in the pane's

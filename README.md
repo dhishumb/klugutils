@@ -290,12 +290,30 @@ Resolution order: `--provider <name>` → active profile's `default` →
 `[ai].default` → first provider. Active profile picked by
 `--profile <name>` → `PYRE_AI_PROFILE` env → `[ai].default_profile`.
 
+`kind = "aalpaca"` talks to [aalpaca](https://github.com/dhishumb/aalpaca)
+(local, policy-gated, Ollama-compatible on 127.0.0.1:11435): it starts
+`aalpaca serve` when nothing is listening, sends `x-aalpaca-user` so the
+audit chain attributes every request, and reports policy denials as a
+sentence. Set `bin` if `aalpaca` isn't on `PATH`, `config` for its
+`--config`, and `tier` for a workload tier.
+
+Every sidecar opened with `⌘i` also gets **terminal context**: the
+origin pane's directory, the last command's exit status and output, and
+the visible screen, refreshed whenever that pane returns to a prompt
+(needs shell integration). It is sent with each turn and kept out of the
+on-disk history. `/ctx` shows what would be sent, `/ctx off` stops it.
+`/paste` types the last answer's code block into the origin pane (no
+Enter); `/run` runs it. Nothing runs without one of those.
+
 Slash commands inside the pane:
 
 - `/models [name]` — list installed Ollama models (or print the
   current one for paid providers). With a name, switch immediately.
 - `/reset` — clear chat history (in-memory **and** the on-disk log).
 - `/q` · `/quit` · `/exit` — close the pane.
+- `/ctx [on|off]` — show / toggle the terminal context.
+- `/paste` · `/run` — type / run the last answer's code block in the
+  pane the sidecar was opened from.
 - `/help` — list these.
 
 Chat history is per-pyre-session at
