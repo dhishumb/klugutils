@@ -55,6 +55,8 @@ pub struct Cell {
     pub flags: Flags,
     /// SGR 58 underline colour. `Default` means "same as the foreground".
     pub ul: Color,
+    /// OSC 8 hyperlink: index into the terminal's link table.
+    pub link: Option<u32>,
 }
 
 impl Default for Cell {
@@ -65,6 +67,7 @@ impl Default for Cell {
             bg: Color::Default,
             flags: Flags::empty(),
             ul: Color::Default,
+            link: None,
         }
     }
 }
@@ -149,5 +152,6 @@ impl Cell {
         self.bg = Color::Default;
         self.flags = Flags::empty();
         self.ul = Color::Default;
+        self.link = None;
     }
 }

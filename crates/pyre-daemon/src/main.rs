@@ -8,6 +8,7 @@ use tracing_subscriber::EnvFilter;
 
 mod connection;
 mod mux;
+mod shell_integration;
 mod sock;
 mod storage;
 
@@ -89,6 +90,9 @@ async fn main() -> Result<()> {
     }
     tracing::info!(?path, "pyred listening");
 
+    if let Some(dir) = shell_integration::ensure_files() {
+        tracing::info!(?dir, "shell integration files ready");
+    }
     let state_path = storage::default_path();
     let storage = Arc::new(Storage::open(&state_path)?);
     tracing::info!(?state_path, "state at");

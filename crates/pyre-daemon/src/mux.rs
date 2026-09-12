@@ -187,6 +187,13 @@ impl Pane {
         if term_program == "ghostty" || std::env::var("PYRE_KITTY_HINT").is_ok() {
             cmd.env("KITTY_WINDOW_ID", "pyre");
         }
+        // Shell integration (OSC 7 cwd + OSC 133 prompt marks) via a ZDOTDIR
+        // shim; `[shell] integration = false` turns it off.
+        if !use_override && cfg.shell.integration {
+            for (k, v) in crate::shell_integration::env_for(shell_name) {
+                cmd.env(k, v);
+            }
+        }
         // Strip a few env vars that bleed in from whichever terminal launched
         // pyre, so the child shell starts close to a clean macOS Terminal.app
         // / iTerm baseline. These specifically trigger node-version prompt

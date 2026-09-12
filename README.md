@@ -310,6 +310,27 @@ pyre-ai --provider claude --once "explain this stack trace" < trace.txt
 pyre-ai --list-models
 ```
 
+## Shell integration
+
+New zsh panes get pyre's hooks automatically through a `ZDOTDIR` shim
+(your own `.zshrc` runs first; nothing in your dotfiles changes). The
+hooks emit OSC 7 (working directory) and OSC 133 (prompt marks), which
+give you:
+
+- `⌘↑` / `⌘↓` — jump to the previous / next prompt in scrollback
+  (`prompt prev` / `prompt next` in the palette; `[` / `]` in the
+  zellij preset's scroll mode).
+- `copy output` in the palette — the last command's output to the
+  clipboard.
+- `⌘p` / `⌘f` open in the pane's directory, not pyre's.
+- Copy-mode `d` (delta) and `t` (gtrash) only type into a pane that is
+  sitting at a prompt, and only if the program is installed.
+- `⌘`-click a URL, an OSC 8 hyperlink, or a `path:line` token to open
+  it (files open in `$EDITOR` at that line).
+
+Turn it off with `[shell] integration = false`, or source
+`~/.pyre/shell/pyre.zsh` yourself from another shell setup.
+
 ## Image previews
 
 Pyre implements the Kitty graphics protocol end-to-end: APC pre-filter

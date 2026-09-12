@@ -82,6 +82,22 @@ pub struct DecodedImage {
 /// scrollback + the wgpu atlas.
 const IMAGE_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
+/// Hand a URL to the OS.
+fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    let prog = "open";
+    #[cfg(not(target_os = "macos"))]
+    let prog = "xdg-open";
+    if let Err(e) = std::process::Command::new(prog)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        tracing::warn!(error = %e, url, "open url failed");
+    }
+}
+
 fn cursor_style_from_config(c: &pyre_config::Cursor) -> pyre_term::CursorStyle {
     use pyre_term::CursorShape as S;
     pyre_term::CursorStyle {
@@ -1443,6 +1459,11 @@ impl ApplicationHandler<UserEvent> for App {
                     // the click instead of pyre's selection — unless Shift
                     // is held, which is the universal "let me select
                     // anyway" override.
+                    // ⌘-click opens links and file:line references.
+                    if state.mods.super_key() && state.open_target_at(px, py) {
+                        state.left_pressed = false;
+                        return;
+                    }
                     if state.report_mouse_press(MouseButton::Left, px, py) {
                         return;
                     }
@@ -2239,7 +2260,7 @@ impl State {
             }
             Action::Files => self.open_file_picker(),
             Action::Ripgrep => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+                let cwd = self.pane_cwd();
                 self.mode = Mode::Finder(FinderState::new_ripgrep(cwd));
                 self.blink_anchor = Instant::now();
             }
@@ -2399,9 +2420,146 @@ impl State {
                     .commands
                     .send(ClientMsg::MoveWindow { index: None, delta });
             }
+            Action::PromptPrev | Action::PromptNext => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let dir: i8 = if action == Action::PromptPrev { -1 } else { 1 };
+                if let Some(t) = self.panes.get_mut(&p) {
+                    if !t.has_prompt_marks() {
+                        return Some("no prompt marks (shell integration not active)".into());
+                    }
+                    t.jump_prompt(dir);
+                }
+            }
+            Action::CopyLastOutput => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let text = self.panes.get(&p).and_then(|t| t.last_command_output());
+                match text {
+                    Some(t) if !t.trim().is_empty() => self.set_clipboard_text(t),
+                    _ => return Some("no command output to copy".into()),
+                }
+            }
             Action::Nop => {}
         }
         None
+    }
+
+    /// Type a shell command into a pane — only if the pane's shell is at a
+    /// prompt (OSC 133) and the program exists, so we never feed a command
+    /// line into whatever TUI happens to be running there.
+    fn type_command(&mut self, pane: PaneId, program: &str, cmd: String) {
+        if !pyre_finder::which_on_path(program) {
+            tracing::warn!(program, "not on PATH; not typing command");
+            return;
+        }
+        if let Some(t) = self.panes.get(&pane)
+            && !t.at_prompt()
+        {
+            tracing::warn!(program, "pane is not at a shell prompt; not typing command");
+            return;
+        }
+        let _ = self.commands.send(ClientMsg::SendInput {
+            pane,
+            bytes: cmd.into_bytes(),
+        });
+    }
+
+    fn set_clipboard_text(&mut self, text: String) {
+        if let Some(cb) = self.clipboard.as_mut()
+            && let Err(e) = cb.set_text(text)
+        {
+            tracing::warn!(error = %e, "clipboard set failed");
+        }
+    }
+
+    /// Working directory to use for pickers: what the focused shell
+    /// reported via OSC 7, else the GUI process's own cwd.
+    fn pane_cwd(&self) -> std::path::PathBuf {
+        self.focused_pane
+            .and_then(|p| self.panes.get(&p))
+            .and_then(|t| t.cwd().map(std::path::PathBuf::from))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()))
+    }
+
+    /// ⌘-click: open an OSC 8 hyperlink, or a `path[:line]` token, under
+    /// the cursor. Returns true if something was opened.
+    fn open_target_at(&mut self, px: f32, py: f32) -> bool {
+        let Some((pane, col, row)) = self.pane_relative_cell(px, py) else {
+            return false;
+        };
+        let Some(t) = self.panes.get(&pane) else {
+            return false;
+        };
+        if let Some(url) = t.link_at(row, col).map(|s| s.to_string()) {
+            open_url(&url);
+            return true;
+        }
+        // Whitespace-delimited token around the click.
+        let (_, cols) = t.size();
+        let line: Vec<String> = (0..cols)
+            .map(|c| {
+                t.cell(row, c)
+                    .map(|c| {
+                        if c.ch.is_empty() {
+                            " ".to_string()
+                        } else {
+                            c.ch.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| " ".to_string())
+            })
+            .collect();
+        let is_ws = |s: &str| s.trim().is_empty();
+        let col = col as usize;
+        if col >= line.len() || is_ws(&line[col]) {
+            return false;
+        }
+        let mut a = col;
+        while a > 0 && !is_ws(&line[a - 1]) {
+            a -= 1;
+        }
+        let mut b = col;
+        while b + 1 < line.len() && !is_ws(&line[b + 1]) {
+            b += 1;
+        }
+        let token: String = line[a..=b].concat();
+        let token = token
+            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\''));
+        if token.starts_with("http://") || token.starts_with("https://") {
+            open_url(token);
+            return true;
+        }
+        // path[:line[:col]]
+        let mut parts = token.splitn(3, ':');
+        let path = parts.next().unwrap_or("").to_string();
+        let line_no = parts.next().and_then(|l| l.parse::<u64>().ok());
+        if path.is_empty() {
+            return false;
+        }
+        let cwd = t.cwd().map(std::path::PathBuf::from);
+        let resolved = if path.starts_with('/') {
+            std::path::PathBuf::from(&path)
+        } else if let Some(c) = cwd {
+            c.join(&path)
+        } else {
+            std::path::PathBuf::from(&path)
+        };
+        if !resolved.exists() {
+            return false;
+        }
+        if !t.at_prompt() {
+            tracing::info!(%path, "not at a prompt; not opening in $EDITOR");
+            return false;
+        }
+        let shown = resolved.to_string_lossy().into_owned();
+        self.open_via_editor_at(&shown, line_no.unwrap_or(1));
+        true
     }
 
     /// What is on screen right now: the zoomed pane alone, or the active
@@ -2435,7 +2593,7 @@ impl State {
 
     /// ⌘p: open the file picker, reusing a walk from the last minute.
     fn open_file_picker(&mut self) {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        let cwd = self.pane_cwd();
         if let Some((ccwd, at, items)) = &self.walk_cache
             && *ccwd == cwd
             && at.elapsed() < std::time::Duration::from_secs(60)
@@ -2693,10 +2851,7 @@ impl State {
                     && let Some(text) = staged_text(&cs, parser)
                 {
                     let cmd = format!("gtrash put {}\r", shell_quote(&text));
-                    let _ = self.commands.send(ClientMsg::SendInput {
-                        pane: pane_id,
-                        bytes: cmd.into_bytes(),
-                    });
+                    self.type_command(pane_id, "gtrash", cmd);
                     self.selection = None;
                     exit = true;
                 }

@@ -179,7 +179,8 @@ fn fd_or_fdfind() -> Option<&'static str> {
     None
 }
 
-fn which_on_path(name: &str) -> bool {
+/// Is `name` an executable somewhere on `$PATH`?
+pub fn which_on_path(name: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };

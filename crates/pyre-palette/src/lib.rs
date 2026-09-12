@@ -163,6 +163,11 @@ pub enum Action {
     Zoom,
     BreakPane,
     MoveTab(Direction),
+    /// Scroll so the previous / next shell prompt is at the top (OSC 133).
+    PromptPrev,
+    PromptNext,
+    /// Copy the last command's output to the clipboard (OSC 133).
+    CopyLastOutput,
     Nop,
 }
 
@@ -218,6 +223,9 @@ impl Action {
             Zoom => "zoom".into(),
             BreakPane => "break pane to tab".into(),
             MoveTab(d) => format!("move tab {}", dir_word(*d)),
+            PromptPrev => "previous prompt".into(),
+            PromptNext => "next prompt".into(),
+            CopyLastOutput => "copy last output".into(),
             Nop => "nothing".into(),
         }
     }
@@ -341,6 +349,9 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["zoom"] | ["fullscreen"] | ["toggle", "zoom"] => Zoom,
         ["break", "pane"] => BreakPane,
         ["move", "tab", arg] => MoveTab(dir_arg(arg).ok_or(ParseError::BadTab)?),
+        ["prompt", "prev"] | ["prompt", "previous"] | ["prev", "prompt"] => PromptPrev,
+        ["prompt", "next"] | ["next", "prompt"] => PromptNext,
+        ["copy", "output"] | ["copy", "last", "output"] => CopyLastOutput,
         ["nop"] | ["none"] | ["nothing"] => Nop,
         [name, ..] => return Err(ParseError::Unknown((*name).to_string())),
         [] => return Err(ParseError::Empty),

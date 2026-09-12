@@ -81,6 +81,9 @@ pub struct Shell {
     /// Start it as a login shell (`-l`). Defaults on for macOS, where
     /// `/etc/zprofile` is what puts Homebrew and friends on PATH.
     pub login: bool,
+    /// Load pyre's shell hooks (OSC 7 cwd, OSC 133 prompt marks) through a
+    /// ZDOTDIR shim. zsh only for now.
+    pub integration: bool,
 }
 
 impl Default for Shell {
@@ -88,6 +91,7 @@ impl Default for Shell {
         Self {
             program: None,
             login: cfg!(target_os = "macos"),
+            integration: true,
         }
     }
 }
@@ -293,6 +297,7 @@ struct RawBell {
 struct RawShell {
     program: Option<String>,
     login: Option<bool>,
+    integration: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -414,6 +419,9 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(l) = raw.shell.login {
         cfg.shell.login = l;
+    }
+    if let Some(i) = raw.shell.integration {
+        cfg.shell.integration = i;
     }
     if let Some(b) = raw.window.blur {
         cfg.window.blur = b.min(64);

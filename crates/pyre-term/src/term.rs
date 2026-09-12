@@ -27,6 +27,8 @@ struct CursorState {
     bg: Color,
     flags: Flags,
     ul: Color,
+    /// Active OSC 8 hyperlink for printed cells.
+    link: Option<u32>,
 }
 
 impl Default for CursorState {
@@ -38,6 +40,7 @@ impl Default for CursorState {
             bg: Color::Default,
             flags: Flags::empty(),
             ul: Color::Default,
+            link: None,
         }
     }
 }
@@ -98,6 +101,22 @@ struct State {
     cursor_style: CursorStyle,
     default_cursor_style: CursorStyle,
     title: String,
+    /// OSC 7: the shell's working directory, when shell integration is on.
+    cwd: Option<String>,
+    /// OSC 8 hyperlink targets; cells reference them by index.
+    links: Vec<String>,
+    /// Absolute index of primary-screen row 0 (rows that ever scrolled into
+    /// history count up from 0). Lets prompt marks survive scrolling.
+    abs_base: u64,
+    /// OSC 133 semantic prompt marks: (absolute row, kind) with kind one of
+    /// b'A' (prompt start), b'B' (input start), b'C' (output start),
+    /// b'D' (command end).
+    marks: Vec<(u64, u8)>,
+    /// Exit status carried by the last `OSC 133 ; D`.
+    last_exit: Option<i32>,
+    /// True between prompt start (A) and command start (C): the shell is
+    /// waiting for input, so typing a command into it is safe.
+    at_prompt: bool,
     /// Bell strikes since the GUI last consumed them — used to drive visual bell.
     bell_pending: u32,
 
@@ -232,6 +251,26 @@ impl SgrState {
         out.extend_from_slice(params.join(";").as_bytes());
         out.push(b'm');
     }
+}
+
+/// `%20` → ` ` etc. for OSC 7 paths.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = s.get(i + 1..i + 3)
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A cell with nothing worth keeping at the end of a logical line.
@@ -698,6 +737,12 @@ impl Term {
                 cursor_style: CursorStyle::default(),
                 default_cursor_style: CursorStyle::default(),
                 title: String::new(),
+                cwd: None,
+                links: Vec::new(),
+                abs_base: 0,
+                marks: Vec::new(),
+                last_exit: None,
+                at_prompt: false,
                 bell_pending: 0,
                 revision: 0,
                 pending_response: Vec::new(),
@@ -1051,6 +1096,9 @@ impl Term {
         }
         st.rows = rows;
         st.cols = cols;
+        // Reflow renumbers rows; prompt marks would point at the wrong
+        // places. They come back with the next prompt.
+        st.marks.clear();
         st.saved_cursor.row = st.saved_cursor.row.min(rows.saturating_sub(1));
         st.saved_cursor.col = st.saved_cursor.col.min(cols.saturating_sub(1));
         st.scrollback_offset = 0;
@@ -1137,6 +1185,128 @@ impl Term {
             MouseMode::X10
         } else {
             MouseMode::Off
+        }
+    }
+
+    /// Shell working directory from OSC 7, if the shell reports it.
+    pub fn cwd(&self) -> Option<&str> {
+        self.state.cwd.as_deref()
+    }
+
+    /// True when the shell is sitting at a prompt (OSC 133 A seen, no C
+    /// since). Also true if the shell never reported marks at all, so
+    /// features that type into the pane still work without integration.
+    pub fn at_prompt(&self) -> bool {
+        self.state.marks.is_empty() || self.state.at_prompt
+    }
+
+    /// Whether any OSC 133 marks have been seen.
+    pub fn has_prompt_marks(&self) -> bool {
+        !self.state.marks.is_empty()
+    }
+
+    /// Exit status of the last completed command (OSC 133 D).
+    pub fn last_exit_status(&self) -> Option<i32> {
+        self.state.last_exit
+    }
+
+    /// Hyperlink under a viewport cell (OSC 8).
+    pub fn link_at(&self, row: u16, col: u16) -> Option<&str> {
+        let idx = self.cell(row, col)?.link?;
+        self.state.links.get(idx as usize).map(|s| s.as_str())
+    }
+
+    /// Scroll the viewport so the previous (`dir < 0`) or next (`dir > 0`)
+    /// prompt start is at the top. Returns false if there is none.
+    pub fn jump_prompt(&mut self, dir: i8) -> bool {
+        let st = &self.state;
+        if st.mode.contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        let top = st.abs_base.saturating_sub(st.scrollback_offset as u64);
+        let target = if dir < 0 {
+            st.marks
+                .iter()
+                .filter(|(r, k)| *k == b'A' && *r < top)
+                .map(|(r, _)| *r)
+                .max()
+        } else {
+            st.marks
+                .iter()
+                .filter(|(r, k)| *k == b'A' && *r > top)
+                .map(|(r, _)| *r)
+                .min()
+        };
+        let Some(t) = target else {
+            return false;
+        };
+        let offset = st.abs_base.saturating_sub(t).min(st.history.len() as u64) as u16;
+        if offset != self.state.scrollback_offset {
+            self.state.scrollback_offset = offset;
+            self.state.revision = self.state.revision.wrapping_add(1);
+        }
+        true
+    }
+
+    /// Text of the last command's output: the rows between the most recent
+    /// `OSC 133 C` and the `D` (or the current cursor row) after it.
+    pub fn last_command_output(&self) -> Option<String> {
+        let st = &self.state;
+        let (c_row, c_idx) = st
+            .marks
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (_, k))| *k == b'C')
+            .map(|(i, (r, _))| (*r, i))?;
+        let end_row = st.marks[c_idx + 1..]
+            .iter()
+            .find(|(_, k)| *k == b'D')
+            .map(|(r, _)| *r)
+            .unwrap_or(st.abs_base + st.cursor.row as u64);
+        let mut out = String::new();
+        // Output starts on the row after C (C is emitted on the command's
+        // line) and ends before the D row (the next prompt's line).
+        let mut r = c_row + 1;
+        while r < end_row {
+            let Some(cells) = self.abs_row_cells(r) else {
+                break;
+            };
+            let line: String = cells
+                .iter()
+                .filter(|c| !c.is_wide_continuation())
+                .map(|c| {
+                    if c.ch.is_empty() {
+                        " ".to_string()
+                    } else {
+                        c.ch.clone()
+                    }
+                })
+                .collect();
+            out.push_str(line.trim_end());
+            out.push('\n');
+            r += 1;
+        }
+        Some(out)
+    }
+
+    /// Cells of an absolute row, from history or the screen.
+    fn abs_row_cells(&self, abs: u64) -> Option<&[Cell]> {
+        let st = &self.state;
+        if abs >= st.abs_base {
+            let r = (abs - st.abs_base) as u16;
+            if r >= st.rows {
+                return None;
+            }
+            Some(st.grid.row_cells(r))
+        } else {
+            let oldest = st.abs_base.saturating_sub(st.history.len() as u64);
+            if abs < oldest {
+                return None;
+            }
+            st.history
+                .get((abs - oldest) as usize)
+                .map(|h| h.cells.as_slice())
         }
     }
 
@@ -1455,6 +1625,10 @@ impl State {
                     self.history.pop_front();
                 }
             }
+            self.abs_base += n as u64;
+            // Marks that fell out of history are useless.
+            let oldest = self.abs_base.saturating_sub(self.history.len() as u64);
+            self.marks.retain(|(row, _)| *row >= oldest);
             // Keep the scrollback viewport stable: if the user is currently
             // looking at history, bump their offset by `n` so the same absolute
             // rows stay on screen as new content arrives at the bottom.
@@ -1581,6 +1755,7 @@ impl State {
         let fg = self.cursor.fg;
         let bg = self.cursor.bg;
         let ul = self.cursor.ul;
+        let link = self.cursor.link;
         let mut flags = self.cursor.flags;
         if width == 2 {
             flags.insert(Flags::WIDE);
@@ -1591,6 +1766,7 @@ impl State {
             cell.fg = fg;
             cell.bg = bg;
             cell.ul = ul;
+            cell.link = link;
             cell.flags = flags;
         }
         if width == 2 {
@@ -2442,6 +2618,63 @@ impl Perform for State {
             }
             return;
         }
+        // OSC 7: `file://host/path` — the shell's cwd (shell integration).
+        if code == b"7" {
+            if let Ok(s) = std::str::from_utf8(params[1]) {
+                let path = s
+                    .strip_prefix("file://")
+                    .map(|rest| rest.find('/').map(|i| &rest[i..]).unwrap_or("/"))
+                    .unwrap_or(s);
+                self.cwd = Some(percent_decode(path));
+            }
+            return;
+        }
+        // OSC 8: `params ; uri` starts a hyperlink; an empty uri ends it.
+        if code == b"8" {
+            let uri = params.get(2).copied().unwrap_or(b"");
+            self.cursor.link = if uri.is_empty() {
+                None
+            } else {
+                let uri = String::from_utf8_lossy(uri).into_owned();
+                let idx = match self.links.iter().position(|u| *u == uri) {
+                    Some(i) => i,
+                    None => {
+                        self.links.push(uri);
+                        self.links.len() - 1
+                    }
+                };
+                Some(idx as u32)
+            };
+            return;
+        }
+        // OSC 133: semantic prompt marks (A / B / C / D;exit).
+        if code == b"133" {
+            let kind = params[1].first().copied().unwrap_or(0);
+            let abs = self.abs_base + self.cursor.row as u64;
+            match kind {
+                b'A' => {
+                    self.at_prompt = true;
+                    self.marks.push((abs, b'A'));
+                }
+                b'B' => self.marks.push((abs, b'B')),
+                b'C' => {
+                    self.at_prompt = false;
+                    self.marks.push((abs, b'C'));
+                }
+                b'D' => {
+                    self.marks.push((abs, b'D'));
+                    self.last_exit = params
+                        .get(2)
+                        .and_then(|e| std::str::from_utf8(e).ok())
+                        .and_then(|e| e.trim().parse::<i32>().ok());
+                }
+                _ => {}
+            }
+            if self.marks.len() > 4096 {
+                self.marks.drain(..self.marks.len() - 4096);
+            }
+            return;
+        }
         // OSC 10/11/12 with `?` ask the terminal to report its fg/bg/cursor
         // color. Bat, less, neovim use these to pick a syntax theme; not
         // answering causes them to fall back to mangled output.
@@ -2587,6 +2820,51 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_string()
+    }
+
+    #[test]
+    fn osc7_reports_cwd() {
+        let mut t = Term::new(2, 10);
+        t.feed(b"\x1b]7;file://mac.local/Users/v/src%20code\x1b\\");
+        assert_eq!(t.cwd(), Some("/Users/v/src code"));
+    }
+
+    #[test]
+    fn osc8_hyperlinks_attach_to_cells() {
+        let mut t = Term::new(1, 12);
+        t.feed(b"\x1b]8;;https://x.test/a\x1b\\link\x1b]8;;\x1b\\ no");
+        assert_eq!(t.link_at(0, 0), Some("https://x.test/a"));
+        assert_eq!(t.link_at(0, 3), Some("https://x.test/a"));
+        assert_eq!(t.link_at(0, 5), None);
+    }
+
+    #[test]
+    fn osc133_marks_prompt_state_and_last_output() {
+        let mut t = Term::new(6, 20);
+        assert!(t.at_prompt(), "no marks yet: permissive");
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\ls\x1b]133;C\x1b\\\r\none\r\ntwo\r\n\x1b]133;D;3\x1b\\\x1b]133;A\x1b\\$ ");
+        assert!(t.has_prompt_marks());
+        assert!(t.at_prompt());
+        assert_eq!(t.last_exit_status(), Some(3));
+        assert_eq!(t.last_command_output().as_deref(), Some("one\ntwo\n"));
+        t.feed(b"\x1b]133;C\x1b\\");
+        assert!(!t.at_prompt());
+    }
+
+    #[test]
+    fn jump_prompt_walks_history() {
+        let mut t = Term::new(3, 10);
+        // Two prompts; the first scrolls into history, the second is on screen.
+        t.feed(b"\x1b]133;A\x1b\\$ a\r\nx1\r\nx2\r\nx3\r\n\x1b]133;A\x1b\\$ b\r\n");
+        assert_eq!(t.scrollback_len(), 3);
+        assert!(t.jump_prompt(-1), "jump to the prompt above the viewport");
+        assert_eq!(t.cell(0, 0).unwrap().contents(), "$");
+        assert_eq!(t.cell(0, 2).unwrap().contents(), "a");
+        assert!(!t.jump_prompt(-1), "nothing above the first prompt");
+        assert!(t.jump_prompt(1), "back down to the second prompt");
+        assert_eq!(t.scrollback_offset(), 0);
+        assert_eq!(t.cell(1, 2).unwrap().contents(), "b");
+        assert!(!t.jump_prompt(1), "no prompt below the viewport");
     }
 
     #[test]

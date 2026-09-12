@@ -61,6 +61,12 @@ in pyre all day.
   pane into its own tab). The tab bar shows the attached session's
   windows; the strip meta shows `ZOOM` / `SYNC`. Persisted across
   daemon restarts. Protocol version 4.
+- Shell integration for zsh via a ZDOTDIR shim (no dotfile edits):
+  OSC 7 cwd and OSC 133 prompt marks. Jump to previous / next prompt
+  (`⌘↑` / `⌘↓`), copy last command output, pickers open in the pane's
+  directory, copy-mode command injection refuses to type into a pane
+  that isn't at a prompt. `⌘`-click opens URLs, OSC 8 hyperlinks and
+  `path:line` references.
 - Reflow on resize: soft-wrapped rows are rejoined and re-wrapped at
   the new width, in the screen and the scrollback, so narrowing the
   window no longer truncates text and widening un-wraps it. Soft

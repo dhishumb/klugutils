@@ -406,6 +406,8 @@ fn pyre_preset() -> Keymap {
         ("cmd+shift+right", vec![Resize(Direction::Right)]),
         ("cmd+shift+up", vec![Resize(Direction::Up)]),
         ("cmd+shift+down", vec![Resize(Direction::Down)]),
+        ("cmd+up", vec![PromptPrev]),
+        ("cmd+down", vec![PromptNext]),
     ];
     for (chord, actions) in binds {
         let ch = c(chord);
@@ -555,6 +557,8 @@ fn zellij_preset() -> Keymap {
         km.bind(Some("scroll"), c(chord), vec![ScrollPageUp]);
     }
     km.bind(Some("scroll"), c("ctrl+c"), vec![ScrollBottom, normal()]);
+    km.bind(Some("scroll"), c("["), vec![PromptPrev]);
+    km.bind(Some("scroll"), c("]"), vec![PromptNext]);
 
     // session
     km.bind(Some("session"), c("w"), vec![Sessions, normal()]);
