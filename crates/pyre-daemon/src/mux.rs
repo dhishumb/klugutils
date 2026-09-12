@@ -357,12 +357,62 @@ impl Pane {
     }
 }
 
+/// One window (tab): its own pane tree, focus, zoom and sync state. Panes
+/// themselves live in `Session::panes`; a pane belongs to exactly one
+/// window's tree.
+pub struct Window {
+    pub name: String,
+    pub tree: PaneTree,
+    pub focused: PaneId,
+    pub zoomed: Option<PaneId>,
+    pub sync: bool,
+}
+
+impl Window {
+    fn new(name: String, pane: PaneId) -> Self {
+        Self {
+            name,
+            tree: PaneTree::single(pane),
+            focused: pane,
+            zoomed: None,
+            sync: false,
+        }
+    }
+
+    fn leaves(&self) -> Vec<PaneId> {
+        leaves(&self.tree)
+    }
+
+    fn contains(&self, pane: PaneId) -> bool {
+        self.leaves().contains(&pane)
+    }
+
+    /// The rects actually shown: the zoomed pane alone, or the tree.
+    fn effective_layout(&self, rect: Rect) -> Vec<(PaneId, Rect)> {
+        match self.zoomed {
+            Some(z) if self.contains(z) => vec![(z, rect)],
+            _ => self.tree.layout(rect),
+        }
+    }
+
+    fn snapshot(&self) -> pyre_protocol::WindowSnapshot {
+        pyre_protocol::WindowSnapshot {
+            name: self.name.clone(),
+            tree: to_wire(&self.tree),
+            focused: self.focused,
+            zoomed: self.zoomed.filter(|z| self.contains(*z)),
+            sync: self.sync,
+        }
+    }
+}
+
 pub struct Session {
     #[allow(dead_code)]
     pub name: String,
-    pub tree: PaneTree,
+    /// Tab order. Never empty.
+    pub windows: Vec<Window>,
+    pub active: usize,
     pub panes: HashMap<PaneId, Arc<Pane>>,
-    pub focused: PaneId,
     pub cols: u16,
     pub rows: u16,
     pub events_tx: broadcast::Sender<SessionEvent>,
@@ -373,6 +423,81 @@ pub struct Session {
 impl Session {
     pub fn rect(&self) -> Rect {
         Rect::new(0, 0, self.cols, self.rows)
+    }
+
+    pub fn win(&self) -> &Window {
+        &self.windows[self.active.min(self.windows.len().saturating_sub(1))]
+    }
+
+    pub fn win_mut(&mut self) -> &mut Window {
+        let i = self.active.min(self.windows.len().saturating_sub(1));
+        &mut self.windows[i]
+    }
+
+    pub fn focused(&self) -> PaneId {
+        self.win().focused
+    }
+
+    /// Index of the window holding `pane`.
+    pub fn window_of(&self, pane: PaneId) -> Option<usize> {
+        self.windows.iter().position(|w| w.contains(pane))
+    }
+
+    /// Panes of the active window that keyboard input should reach: all
+    /// of them when sync is on, else just `pane`.
+    pub fn input_targets(&self, pane: PaneId) -> Vec<PaneId> {
+        let w = self.win();
+        if w.sync && w.contains(pane) {
+            w.leaves()
+        } else {
+            vec![pane]
+        }
+    }
+
+    /// Take a dead pane out of whichever window holds it. A window whose
+    /// last pane dies is removed (unless it is the only window — then the
+    /// session keeps its empty shell slot, as before). Returns whether
+    /// the layout changed.
+    pub fn remove_pane(&mut self, id: PaneId) -> bool {
+        let Some(wi) = self.window_of(id) else {
+            self.panes.remove(&id);
+            return false;
+        };
+        let closed_in_tree = self.windows[wi].tree.close(id);
+        if !closed_in_tree {
+            if self.windows.len() == 1 {
+                return false;
+            }
+            self.windows.remove(wi);
+            self.panes.remove(&id);
+            if self.active >= self.windows.len() {
+                self.active = self.windows.len() - 1;
+            } else if self.active > wi {
+                self.active -= 1;
+            }
+            return true;
+        }
+        self.panes.remove(&id);
+        let w = &mut self.windows[wi];
+        if w.focused == id {
+            w.focused = leaves(&w.tree).first().copied().unwrap_or(id);
+        }
+        if w.zoomed == Some(id) {
+            w.zoomed = None;
+        }
+        true
+    }
+
+    /// Name for a new window: the lowest unused number.
+    fn next_window_name(&self) -> String {
+        let mut n = self.windows.len() + 1;
+        loop {
+            let name = n.to_string();
+            if !self.windows.iter().any(|w| w.name == name) {
+                return name;
+            }
+            n += 1;
+        }
     }
 
     pub fn snapshot(&self) -> LayoutSnapshot {
@@ -388,18 +513,22 @@ impl Session {
             .iter()
             .filter_map(|(id, p)| p.cwd().map(|c| (*id, c.to_string_lossy().into_owned())))
             .collect();
+        let active = self.active.min(self.windows.len().saturating_sub(1));
         LayoutSnapshot {
-            tree: to_wire(&self.tree),
-            focused: self.focused,
+            tree: to_wire(&self.win().tree),
+            focused: self.focused(),
             cols: self.cols,
             rows: self.rows,
             pane_names,
             cwds,
+            windows: self.windows.iter().map(Window::snapshot).collect(),
+            active,
         }
     }
 
+    /// Resize the active window's visible panes to the session rect.
     pub async fn apply_layout(&self) {
-        let layout = self.tree.layout(self.rect());
+        let layout = self.win().effective_layout(self.rect());
         for (pane_id, r) in layout {
             if let Some(p) = self.panes.get(&pane_id) {
                 p.resize(r.h.max(1), r.w.max(1)).await;
@@ -492,9 +621,9 @@ impl Mux {
         panes.insert(pane_id, Arc::new(pane));
         Ok(Session {
             name: name.to_string(),
-            tree: PaneTree::single(pane_id),
+            windows: vec![Window::new("1".into(), pane_id)],
+            active: 0,
             panes,
-            focused: pane_id,
             cols,
             rows,
             events_tx,
@@ -510,26 +639,57 @@ impl Mux {
         cols: u16,
         events_tx: broadcast::Sender<SessionEvent>,
     ) -> Result<Session> {
-        let saved_tree = pyre_mux::from_wire(&saved.tree);
-        let saved_leaves = leaves(&saved_tree);
-        // Restored panes get a fresh shell in their saved directory — no
-        // replay of old output. Clean prompt, right place, nothing stale.
+        // Storage always hands us at least one window (older shapes are
+        // wrapped on decode). Respawn every pane of every window in its
+        // saved cwd and rebuild each tree with the new ids.
         let mut mapping: HashMap<PaneId, PaneId> = HashMap::new();
         let mut panes: HashMap<PaneId, Arc<Pane>> = HashMap::new();
-        for old_id in &saved_leaves {
-            let new_id = self.alloc_pane_id();
-            mapping.insert(*old_id, new_id);
-            let cwd = saved.cwds.get(old_id).map(std::path::PathBuf::from);
-            let pane = Pane::spawn_in(new_id, rows, cols, events_tx.clone(), cwd)?;
-            panes.insert(new_id, Arc::new(pane));
+        let saved_trees: Vec<PaneTree> = saved
+            .windows
+            .iter()
+            .map(|w| pyre_mux::from_wire(&w.tree))
+            .collect();
+        for tree in &saved_trees {
+            for old_id in leaves(tree) {
+                if mapping.contains_key(&old_id) {
+                    continue;
+                }
+                let new_id = self.alloc_pane_id();
+                mapping.insert(old_id, new_id);
+                let cwd = saved.cwds.get(&old_id).map(std::path::PathBuf::from);
+                let pane = Pane::spawn_in(new_id, rows, cols, events_tx.clone(), cwd)?;
+                panes.insert(new_id, Arc::new(pane));
+            }
         }
-        let new_tree = remap_tree(&saved_tree, &mapping);
-        let focused = mapping
-            .get(&saved.focused)
-            .copied()
-            .unwrap_or_else(|| *panes.keys().next().unwrap());
-        // Carry forward any pane labels saved with the layout (remapped to
-        // the freshly-spawned pane IDs).
+        let mut windows: Vec<Window> = saved
+            .windows
+            .iter()
+            .zip(saved_trees.iter())
+            .map(|(w, tree)| {
+                let new_tree = remap_tree(tree, &mapping);
+                let ls = leaves(&new_tree);
+                let focused = mapping
+                    .get(&w.focused)
+                    .copied()
+                    .filter(|f| ls.contains(f))
+                    .or_else(|| ls.first().copied())
+                    .expect("window has at least one pane");
+                Window {
+                    name: w.name.clone(),
+                    tree: new_tree,
+                    focused,
+                    zoomed: None,
+                    sync: w.sync,
+                }
+            })
+            .collect();
+        if windows.is_empty() {
+            let pane_id = self.alloc_pane_id();
+            let pane = Pane::spawn(pane_id, rows, cols, events_tx.clone())?;
+            panes.insert(pane_id, Arc::new(pane));
+            windows.push(Window::new("1".into(), pane_id));
+        }
+        let active = saved.active.min(windows.len() - 1);
         let pane_names = saved
             .pane_names
             .iter()
@@ -537,9 +697,9 @@ impl Mux {
             .collect();
         Ok(Session {
             name: name.to_string(),
-            tree: new_tree,
+            windows,
+            active,
             panes,
-            focused,
             cols,
             rows,
             events_tx,
@@ -756,14 +916,8 @@ async fn supervisor(session_arc: Arc<Mutex<Session>>, storage: Arc<Storage>) {
         match rx.recv().await {
             Ok(SessionEvent::PaneExit(id, _)) => {
                 let mut s = session_arc.lock().await;
-                if !s.tree.close(id) {
-                    // Last pane exited; session is empty. Leave in storage so
-                    // the user can re-attach and get a fresh shell.
+                if !s.remove_pane(id) {
                     continue;
-                }
-                s.panes.remove(&id);
-                if s.focused == id {
-                    s.focused = leaves(&s.tree).first().copied().unwrap_or(id);
                 }
                 s.apply_layout().await;
                 let snap = s.snapshot();
@@ -787,13 +941,7 @@ async fn supervisor(session_arc: Arc<Mutex<Session>>, storage: Arc<Storage>) {
                     .collect();
                 let mut changed = false;
                 for id in dead {
-                    if s.tree.close(id) {
-                        s.panes.remove(&id);
-                        if s.focused == id {
-                            s.focused = leaves(&s.tree).first().copied().unwrap_or(id);
-                        }
-                        changed = true;
-                    }
+                    changed |= s.remove_pane(id);
                 }
                 if changed {
                     s.apply_layout().await;
@@ -831,11 +979,16 @@ pub async fn split_pane(
     };
     let pane = Pane::spawn_with(new_id, rows, cols, events_tx, cmd, &env, cwd)?;
     let mut s = session.lock().await;
-    if !s.tree.split(from, new_id, dir) {
+    let Some(wi) = s.window_of(from) else {
+        anyhow::bail!("split: pane {from} not found");
+    };
+    if !s.windows[wi].tree.split(from, new_id, dir) {
         anyhow::bail!("split: pane {from} not found");
     }
     s.panes.insert(new_id, Arc::new(pane));
-    s.focused = new_id;
+    s.active = wi;
+    s.windows[wi].focused = new_id;
+    s.windows[wi].zoomed = None;
     s.apply_layout().await;
     let snap = s.snapshot();
     // Disk first: a client may act on the Layout (or the daemon may
@@ -868,8 +1021,13 @@ pub async fn close_pane(
 
 pub async fn focus_pane(session: &Arc<Mutex<Session>>, pane: PaneId) -> Result<()> {
     let mut s = session.lock().await;
-    if s.panes.contains_key(&pane) {
-        s.focused = pane;
+    if let Some(wi) = s.window_of(pane) {
+        let switched = wi != s.active;
+        s.active = wi;
+        s.windows[wi].focused = pane;
+        if switched {
+            s.apply_layout().await;
+        }
         let snap = s.snapshot();
         let _ = s.events_tx.send(SessionEvent::Layout(snap));
     }
@@ -887,8 +1045,10 @@ pub async fn focus_move(
         pyre_protocol::FocusMove::Up => pyre_mux::FocusDir::Up,
         pyre_protocol::FocusMove::Down => pyre_mux::FocusDir::Down,
     };
-    if let Some(next) = pyre_mux::neighbor(&s.tree, s.focused, mux_dir, s.rect()) {
-        s.focused = next;
+    let rect = s.rect();
+    let (tree, focused) = (&s.win().tree, s.focused());
+    if let Some(next) = pyre_mux::neighbor(tree, focused, mux_dir, rect) {
+        s.win_mut().focused = next;
         let snap = s.snapshot();
         let _ = s.events_tx.send(SessionEvent::Layout(snap));
     }
@@ -903,7 +1063,7 @@ pub async fn resize_split(
     delta: f32,
 ) -> Result<()> {
     let mut s = session.lock().await;
-    if s.tree.resize(pane, dir, delta) {
+    if s.win_mut().tree.resize(pane, dir, delta) {
         s.apply_layout().await;
         let snap = s.snapshot();
         let _ = s.events_tx.send(SessionEvent::Layout(snap));
@@ -925,5 +1085,216 @@ pub async fn resize_window(
     let snap = s.snapshot();
     let _ = s.events_tx.send(SessionEvent::Layout(snap));
     persist(storage, &s);
+    Ok(())
+}
+
+/// Broadcast the layout after a window-level change and persist it.
+async fn layout_changed(s: &Session, storage: &Storage) {
+    s.apply_layout().await;
+    let snap = s.snapshot();
+    persist(storage, s);
+    let _ = s.events_tx.send(SessionEvent::Layout(snap));
+}
+
+/// New window with one shell, started in the focused pane's cwd.
+pub async fn new_window(mux: &Arc<Mutex<Mux>>, session: &Arc<Mutex<Session>>) -> Result<()> {
+    let (new_id, storage) = {
+        let m = mux.lock().await;
+        (m.alloc_pane_id(), m.storage())
+    };
+    let (rows, cols, cwd, events_tx) = {
+        let s = session.lock().await;
+        let cwd = s.panes.get(&s.focused()).and_then(|p| p.cwd());
+        (s.rows, s.cols, cwd, s.events_tx.clone())
+    };
+    let pane = Pane::spawn_in(new_id, rows, cols, events_tx, cwd)?;
+    let mut s = session.lock().await;
+    s.panes.insert(new_id, Arc::new(pane));
+    let name = s.next_window_name();
+    s.windows.push(Window::new(name, new_id));
+    s.active = s.windows.len() - 1;
+    layout_changed(&s, &storage).await;
+    Ok(())
+}
+
+/// Close a window: kills its shells. The supervisor's PaneExit handling
+/// removes the panes; the window itself goes now so the client sees the
+/// tab disappear immediately. Closing the only window closes its panes
+/// and leaves a fresh one, like `pyre delete` would but in place.
+pub async fn close_window(
+    mux: &Arc<Mutex<Mux>>,
+    session: &Arc<Mutex<Session>>,
+    index: Option<usize>,
+) -> Result<()> {
+    let storage = mux.lock().await.storage();
+    let mut s = session.lock().await;
+    let wi = index.unwrap_or(s.active);
+    if wi >= s.windows.len() {
+        anyhow::bail!("no window {wi}");
+    }
+    let doomed = s.windows[wi].leaves();
+    if s.windows.len() == 1 {
+        // Replace rather than remove: a session always has a window.
+        let (new_id, cwd) = {
+            let m = mux.lock().await;
+            (
+                m.alloc_pane_id(),
+                s.panes.get(&s.focused()).and_then(|p| p.cwd()),
+            )
+        };
+        let pane = Pane::spawn_in(new_id, s.rows, s.cols, s.events_tx.clone(), cwd)?;
+        s.panes.insert(new_id, Arc::new(pane));
+        s.windows[0] = Window::new("1".into(), new_id);
+        s.active = 0;
+    } else {
+        s.windows.remove(wi);
+        if s.active >= s.windows.len() {
+            s.active = s.windows.len() - 1;
+        } else if s.active > wi {
+            s.active -= 1;
+        }
+    }
+    for id in doomed {
+        if let Some(p) = s.panes.remove(&id) {
+            p.kill();
+        }
+        s.pane_names.remove(&id);
+    }
+    layout_changed(&s, &storage).await;
+    Ok(())
+}
+
+pub async fn focus_window(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    index: usize,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    if index >= s.windows.len() {
+        anyhow::bail!("no window {index}");
+    }
+    s.active = index;
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+pub async fn cycle_window(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    delta: i32,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let n = s.windows.len() as i32;
+    s.active = ((s.active as i32 + delta).rem_euclid(n)) as usize;
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+pub async fn rename_window(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    index: Option<usize>,
+    name: String,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let wi = index.unwrap_or(s.active);
+    if wi >= s.windows.len() {
+        anyhow::bail!("no window {wi}");
+    }
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        anyhow::bail!("window name cannot be empty");
+    }
+    s.windows[wi].name = name;
+    let snap = s.snapshot();
+    persist(storage, &s);
+    let _ = s.events_tx.send(SessionEvent::Layout(snap));
+    Ok(())
+}
+
+pub async fn move_window(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    index: Option<usize>,
+    delta: i32,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let wi = index.unwrap_or(s.active);
+    let n = s.windows.len();
+    if wi >= n || n < 2 {
+        return Ok(());
+    }
+    let to = ((wi as i32 + delta).rem_euclid(n as i32)) as usize;
+    let w = s.windows.remove(wi);
+    s.windows.insert(to, w);
+    if s.active == wi {
+        s.active = to;
+    } else if wi < s.active && to >= s.active {
+        s.active -= 1;
+    } else if wi > s.active && to <= s.active {
+        s.active += 1;
+    }
+    let snap = s.snapshot();
+    persist(storage, &s);
+    let _ = s.events_tx.send(SessionEvent::Layout(snap));
+    Ok(())
+}
+
+pub async fn toggle_zoom(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: Option<PaneId>,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let target = pane.unwrap_or(s.focused());
+    let Some(wi) = s.window_of(target) else {
+        anyhow::bail!("no such pane: {target}");
+    };
+    s.active = wi;
+    let w = &mut s.windows[wi];
+    w.zoomed = if w.zoomed == Some(target) {
+        None
+    } else {
+        w.focused = target;
+        Some(target)
+    };
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+pub async fn toggle_sync(session: &Arc<Mutex<Session>>, storage: &Arc<Storage>) -> Result<()> {
+    let mut s = session.lock().await;
+    let w = s.win_mut();
+    w.sync = !w.sync;
+    let snap = s.snapshot();
+    persist(storage, &s);
+    let _ = s.events_tx.send(SessionEvent::Layout(snap));
+    Ok(())
+}
+
+/// Move `pane` into a new window of its own (tmux break-pane).
+pub async fn break_pane(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(pane) else {
+        anyhow::bail!("no such pane: {pane}");
+    };
+    if !s.windows[wi].tree.close(pane) {
+        anyhow::bail!("pane is already alone in its window");
+    }
+    {
+        let w = &mut s.windows[wi];
+        if w.focused == pane {
+            w.focused = leaves(&w.tree).first().copied().unwrap_or(pane);
+        }
+        w.zoomed = None;
+    }
+    let name = s.next_window_name();
+    s.windows.push(Window::new(name, pane));
+    s.active = s.windows.len() - 1;
+    layout_changed(&s, storage).await;
     Ok(())
 }

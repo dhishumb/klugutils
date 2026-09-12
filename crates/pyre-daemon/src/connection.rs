@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use pyre_protocol::{
-    ClientMsg, Hello, PROTOCOL_VERSION, ProtocolError, ServerMsg, SessionInfo, read_frame,
+    ClientMsg, Hello, PROTOCOL_VERSION, PaneId, ProtocolError, ServerMsg, SessionInfo, read_frame,
     write_frame,
 };
 use tokio::io::AsyncWriteExt;
@@ -134,10 +134,13 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
             ClientMsg::SendInput { pane, bytes } => {
                 if let Some(s) = &session {
                     let s = s.lock().await;
-                    if let Some(p) = s.panes.get(&pane)
-                        && let Err(e) = p.write_input(&bytes).await
-                    {
-                        tracing::warn!(error = %e, "pty write failed");
+                    // Synchronized input fans out to every pane of the window.
+                    for target in s.input_targets(pane) {
+                        if let Some(p) = s.panes.get(&target)
+                            && let Err(e) = p.write_input(&bytes).await
+                        {
+                            tracing::warn!(error = %e, "pty write failed");
+                        }
                     }
                 }
             }
@@ -178,7 +181,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     None => ServerMsg::Error(format!("no such session: {name}")),
                     Some(s) => {
                         let s = s.lock().await;
-                        let pid = pane.unwrap_or(s.focused);
+                        let pid = pane.unwrap_or(s.focused());
                         match s.panes.get(&pid) {
                             None => ServerMsg::Error(format!("no such pane: {pid}")),
                             Some(p) => match p.write_input(&bytes).await {
@@ -189,6 +192,79 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     }
                 };
                 send(&writer, &reply).await?;
+            }
+
+            ClientMsg::NewWindow => {
+                if let Some(s) = &session
+                    && let Err(e) = crate::mux::new_window(&mux, s).await
+                {
+                    send(
+                        &writer,
+                        &ServerMsg::Error(format!("new window failed: {e}")),
+                    )
+                    .await?;
+                }
+            }
+            ClientMsg::CloseWindow { index } => {
+                if let Some(s) = &session
+                    && let Err(e) = crate::mux::close_window(&mux, s, index).await
+                {
+                    send(
+                        &writer,
+                        &ServerMsg::Error(format!("close window failed: {e}")),
+                    )
+                    .await?;
+                }
+            }
+            ClientMsg::FocusWindow { index } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::focus_window(s, &storage, index).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+            ClientMsg::CycleWindow { delta } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::cycle_window(s, &storage, delta).await?;
+                }
+            }
+            ClientMsg::RenameWindow { index, name } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::rename_window(s, &storage, index, name).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+            ClientMsg::MoveWindow { index, delta } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::move_window(s, &storage, index, delta).await?;
+                }
+            }
+            ClientMsg::ToggleZoom { pane } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::toggle_zoom(s, &storage, pane).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+            ClientMsg::ToggleSync => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::toggle_sync(s, &storage).await?;
+                }
+            }
+            ClientMsg::BreakPane { pane } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::break_pane(s, &storage, pane).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
             }
 
             ClientMsg::ClosePane { pane } => {
@@ -230,7 +306,11 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     std::collections::BTreeMap::new();
                 for (name, sess) in &live {
                     let s = sess.lock().await;
-                    let mut leaves = pyre_mux::leaves(&s.tree);
+                    let mut leaves: Vec<PaneId> = s
+                        .windows
+                        .iter()
+                        .flat_map(|w| pyre_mux::leaves(&w.tree))
+                        .collect();
                     leaves.sort_by_key(|id| id.0);
                     let panes: Vec<pyre_protocol::PaneSummary> = leaves
                         .iter()

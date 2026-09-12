@@ -30,25 +30,68 @@ struct LayoutSnapshotV1 {
     pane_names: std::collections::HashMap<PaneId, String>,
 }
 
+/// Shape written between the cwd change and the window layer.
+#[derive(serde::Deserialize)]
+struct LayoutSnapshotV3 {
+    tree: pyre_protocol::TreeNode,
+    focused: PaneId,
+    cols: u16,
+    rows: u16,
+    pane_names: std::collections::HashMap<PaneId, String>,
+    cwds: std::collections::HashMap<PaneId, String>,
+}
+
 fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
-    // postcard's `from_bytes` ignores trailing bytes, so a v1 blob can
-    // decode "successfully" as v2 with a garbage `cwds` map — use
-    // `take_from_bytes` and insist the whole buffer was consumed.
+    // postcard's `from_bytes` ignores trailing bytes, so an older blob can
+    // decode "successfully" as a newer shape with garbage in the added
+    // fields — use `take_from_bytes` and insist the whole buffer was
+    // consumed, falling back one shape at a time.
     if let Ok((snap, rest)) = postcard::take_from_bytes::<LayoutSnapshot>(bytes)
         && rest.is_empty()
     {
-        return Ok(snap);
+        return Ok(with_windows(snap));
+    }
+    if let Ok((v3, rest)) = postcard::take_from_bytes::<LayoutSnapshotV3>(bytes)
+        && rest.is_empty()
+    {
+        return Ok(with_windows(LayoutSnapshot {
+            tree: v3.tree,
+            focused: v3.focused,
+            cols: v3.cols,
+            rows: v3.rows,
+            pane_names: v3.pane_names,
+            cwds: v3.cwds,
+            windows: Vec::new(),
+            active: 0,
+        }));
     }
     let (v1, _) = postcard::take_from_bytes::<LayoutSnapshotV1>(bytes)
         .context("decode layout snapshot (v1 fallback)")?;
-    Ok(LayoutSnapshot {
+    Ok(with_windows(LayoutSnapshot {
         tree: v1.tree,
         focused: v1.focused,
         cols: v1.cols,
         rows: v1.rows,
         pane_names: v1.pane_names,
         cwds: Default::default(),
-    })
+        windows: Vec::new(),
+        active: 0,
+    }))
+}
+
+/// A snapshot without a window list is a single-window session.
+fn with_windows(mut snap: LayoutSnapshot) -> LayoutSnapshot {
+    if snap.windows.is_empty() {
+        snap.windows.push(pyre_protocol::WindowSnapshot {
+            name: "1".into(),
+            tree: snap.tree.clone(),
+            focused: snap.focused,
+            zoomed: None,
+            sync: false,
+        });
+        snap.active = 0;
+    }
+    snap
 }
 
 impl Storage {
@@ -196,6 +239,7 @@ mod tests {
         assert_eq!(snap.focused, PaneId(7));
         assert_eq!(snap.cols, 80);
         assert!(snap.cwds.is_empty());
+        assert_eq!(snap.windows.len(), 1, "v1 decodes as one window");
     }
 
     #[derive(serde::Serialize)]
@@ -218,6 +262,8 @@ mod tests {
             rows: 24,
             pane_names: Default::default(),
             cwds: Default::default(),
+            windows: Vec::new(),
+            active: 0,
         };
         s.save_layout("alpha", &snap).unwrap();
         assert!(s.rename_session("alpha", "beta").unwrap());

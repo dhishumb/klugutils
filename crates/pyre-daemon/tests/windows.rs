@@ -1,0 +1,289 @@
+// Windows (tabs) inside a session: create / focus / close, zoom, sync
+// input fan-out, break-pane, and persistence across a daemon restart.
+
+use std::collections::HashMap;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use pyre_protocol::{
+    ClientMsg, Hello, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, SplitDir, read_frame,
+    write_frame,
+};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::time::timeout;
+
+fn bin_path() -> std::path::PathBuf {
+    let mut p = std::env::current_exe().unwrap();
+    p.pop();
+    p.pop();
+    p.push("pyred");
+    p
+}
+
+fn short_tempdir(tag: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/tmp/p{:x}{tag}", std::process::id()))
+}
+
+async fn spawn_daemon(tmp: &std::path::Path) -> (Child, std::path::PathBuf) {
+    std::fs::create_dir_all(tmp).unwrap();
+    let child = Command::new(bin_path())
+        .env("XDG_RUNTIME_DIR", tmp)
+        .env("PYRE_STATE_DIR", tmp)
+        .env("PYRE_NO_RC", "1")
+        .env_remove("HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn pyred");
+    let sock = tmp.join("pyre/sock");
+    for _ in 0..100 {
+        if sock.exists() && UnixStream::connect(&sock).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    (child, sock)
+}
+
+async fn attach(
+    sock: &std::path::Path,
+    name: &str,
+) -> (OwnedReadHalf, OwnedWriteHalf, LayoutSnapshot) {
+    let stream = UnixStream::connect(sock).await.unwrap();
+    let (mut r, mut w) = stream.into_split();
+    write_frame(
+        &mut w,
+        &ClientMsg::Hello(Hello {
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol_version: PROTOCOL_VERSION,
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap();
+    write_frame(
+        &mut w,
+        &ClientMsg::Attach {
+            session: name.into(),
+            cols: 80,
+            rows: 24,
+        },
+    )
+    .await
+    .unwrap();
+    let layout = match read_frame::<_, ServerMsg>(&mut r).await.unwrap() {
+        ServerMsg::Attached { layout, .. } => layout,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    (r, w, layout)
+}
+
+/// Read frames until a Layout satisfies `pred` (or 5 s pass).
+async fn wait_layout(
+    r: &mut OwnedReadHalf,
+    pred: impl Fn(&LayoutSnapshot) -> bool,
+) -> LayoutSnapshot {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(Ok(ServerMsg::Layout(l))) =
+            timeout(Duration::from_millis(300), read_frame::<_, ServerMsg>(r)).await
+            && pred(&l)
+        {
+            return l;
+        }
+    }
+    panic!("no matching Layout within 5 s");
+}
+
+#[tokio::test]
+async fn new_focus_close_windows() {
+    let tmp = short_tempdir("wa");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(20), async {
+        let (mut r, mut w, l0) = attach(&sock, "w").await;
+        assert_eq!(l0.windows.len(), 1);
+        assert_eq!(l0.active, 0);
+        let first_pane = l0.focused;
+
+        write_frame(&mut w, &ClientMsg::NewWindow).await.unwrap();
+        let l = wait_layout(&mut r, |l| l.windows.len() == 2).await;
+        assert_eq!(l.active, 1);
+        assert_ne!(l.focused, first_pane, "new window has its own pane");
+        assert_eq!(l.windows[1].name, "2");
+
+        write_frame(&mut w, &ClientMsg::FocusWindow { index: 0 })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.active == 0).await;
+        assert_eq!(l.focused, first_pane);
+
+        write_frame(&mut w, &ClientMsg::CycleWindow { delta: 1 })
+            .await
+            .unwrap();
+        wait_layout(&mut r, |l| l.active == 1).await;
+
+        write_frame(
+            &mut w,
+            &ClientMsg::RenameWindow {
+                index: None,
+                name: "logs".into(),
+            },
+        )
+        .await
+        .unwrap();
+        wait_layout(&mut r, |l| l.windows[1].name == "logs").await;
+
+        write_frame(&mut w, &ClientMsg::CloseWindow { index: Some(1) })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.windows.len() == 1).await;
+        assert_eq!(l.active, 0);
+        assert_eq!(l.focused, first_pane);
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("timed out");
+}
+
+#[tokio::test]
+async fn zoom_sync_and_break_pane() {
+    let tmp = short_tempdir("wb");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(30), async {
+        let (mut r, mut w, l0) = attach(&sock, "z").await;
+        let a = l0.focused;
+        write_frame(
+            &mut w,
+            &ClientMsg::SplitPane {
+                from: a,
+                dir: SplitDir::Vertical,
+                cmd: None,
+                env: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let l = wait_layout(&mut r, |l| {
+            pyre_mux::leaves(&pyre_mux::from_wire(&l.tree)).len() == 2
+        })
+        .await;
+        let b = l.focused;
+        assert_ne!(a, b);
+
+        // Zoom the focused pane, then unzoom.
+        write_frame(&mut w, &ClientMsg::ToggleZoom { pane: None })
+            .await
+            .unwrap();
+        wait_layout(&mut r, |l| l.windows[0].zoomed == Some(b)).await;
+        write_frame(&mut w, &ClientMsg::ToggleZoom { pane: None })
+            .await
+            .unwrap();
+        wait_layout(&mut r, |l| l.windows[0].zoomed.is_none()).await;
+
+        // Sync: one keystroke stream reaches both shells.
+        write_frame(&mut w, &ClientMsg::ToggleSync).await.unwrap();
+        wait_layout(&mut r, |l| l.windows[0].sync).await;
+        // Let both shells settle before typing.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        write_frame(
+            &mut w,
+            &ClientMsg::SendInput {
+                pane: b,
+                bytes: b"echo SYNC_MARK_7\n".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+        let mut seen: HashMap<PaneId, Vec<u8>> = HashMap::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Ok(ServerMsg::PaneOutput { pane, bytes })) = timeout(
+                Duration::from_millis(200),
+                read_frame::<_, ServerMsg>(&mut r),
+            )
+            .await
+            {
+                seen.entry(pane).or_default().extend_from_slice(&bytes);
+            }
+            let hit = |p: PaneId| {
+                seen.get(&p)
+                    .map(|v| v.windows(11).filter(|w| w == b"SYNC_MARK_7").count() >= 2)
+                    .unwrap_or(false)
+            };
+            if hit(a) && hit(b) {
+                break;
+            }
+        }
+        let hit = |p: PaneId| {
+            seen.get(&p)
+                .map(|v| v.windows(11).filter(|w| w == b"SYNC_MARK_7").count() >= 2)
+                .unwrap_or(false)
+        };
+        assert!(hit(a) && hit(b), "sync input did not reach both panes");
+        write_frame(&mut w, &ClientMsg::ToggleSync).await.unwrap();
+        wait_layout(&mut r, |l| !l.windows[0].sync).await;
+
+        // Break pane b into its own window.
+        write_frame(&mut w, &ClientMsg::BreakPane { pane: b })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.windows.len() == 2).await;
+        assert_eq!(l.active, 1);
+        assert_eq!(l.focused, b);
+        assert_eq!(
+            pyre_mux::leaves(&pyre_mux::from_wire(&l.windows[0].tree)),
+            vec![a]
+        );
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("timed out");
+}
+
+#[tokio::test]
+async fn windows_survive_daemon_restart() {
+    let tmp = short_tempdir("wc");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(20), async {
+        let (mut r, mut w, _) = attach(&sock, "p").await;
+        write_frame(&mut w, &ClientMsg::NewWindow).await.unwrap();
+        wait_layout(&mut r, |l| l.windows.len() == 2).await;
+        write_frame(
+            &mut w,
+            &ClientMsg::RenameWindow {
+                index: Some(0),
+                name: "main".into(),
+            },
+        )
+        .await
+        .unwrap();
+        wait_layout(&mut r, |l| l.windows[0].name == "main").await;
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    res.expect("round 1 timed out");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(10), async {
+        let (_r, _w, l) = attach(&sock, "p").await;
+        assert_eq!(l.windows.len(), 2, "both windows restored");
+        assert_eq!(l.windows[0].name, "main");
+        assert_eq!(l.active, 1, "active window restored");
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("round 2 timed out");
+}

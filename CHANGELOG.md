@@ -55,6 +55,12 @@ in pyre all day.
   coalesces PTY reads, and resyncs a lagging client from screen state.
   ⌘f ripgrep is debounced and cancelled when superseded; ⌘p reuses a
   walk from the last minute.
+- Windows (tabs) inside a session, zellij/tmux style: new / close /
+  next / prev / go-to-N / rename / move, zoom (one pane at full size),
+  synchronized input across a window's panes, and break-pane (move a
+  pane into its own tab). The tab bar shows the attached session's
+  windows; the strip meta shows `ZOOM` / `SYNC`. Persisted across
+  daemon restarts. Protocol version 4.
 - Configurable keybindings: `[keys] preset = "pyre" | "zellij"` plus
   per-chord overrides and zellij-style key modes (`[keys.modes.<name>]`).
   Every binding maps to a palette action, so the `⌘⇧p` palette now

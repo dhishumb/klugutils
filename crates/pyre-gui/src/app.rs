@@ -570,6 +570,12 @@ struct State {
 
     mode: Mode,
     finder_matcher: Finder,
+    /// Windows (tabs) of the attached session, from the last layout.
+    windows: Vec<pyre_protocol::WindowSnapshot>,
+    active_window: usize,
+    /// Active window's zoomed pane and sync flag.
+    zoomed: Option<PaneId>,
+    sync_on: bool,
     /// Chord → action table (preset + config overrides).
     keymap: Keymap,
     /// Active zellij-style key mode; `None` = normal.
@@ -847,6 +853,10 @@ impl ApplicationHandler<UserEvent> for App {
             default_cursor: cursor_style_from_config(&self.config.cursor),
             mode: Mode::Terminal,
             finder_matcher: Finder::new(),
+            windows: Vec::new(),
+            active_window: 0,
+            zoomed: None,
+            sync_on: false,
             keymap: Keymap::from_config(&self.config.keys),
             key_mode: None,
             quit_requested: false,
@@ -1411,13 +1421,12 @@ impl ApplicationHandler<UserEvent> for App {
                     // for the currently-attached session is harmless
                     // (the daemon just replies with the same layout),
                     // so we don't bother filtering that case.
-                    if let Some(name) = state.renderer.tab_at(px, py).map(|n| n.to_string()) {
-                        let (cols, rows) = state.renderer.grid_size_with_hint(state.hint_visible);
-                        let _ = state.commands.send(ClientMsg::Attach {
-                            session: name,
-                            cols,
-                            rows,
-                        });
+                    if let Some(index) = state
+                        .renderer
+                        .tab_at(px, py)
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        let _ = state.commands.send(ClientMsg::FocusWindow { index });
                         state.left_pressed = false;
                         return;
                     }
@@ -1673,6 +1682,24 @@ impl State {
         // Authoritative pane-name map from the daemon.
         self.pane_names = snapshot.pane_names.clone();
         let tree = pyre_mux::from_wire(&snapshot.tree);
+        // Parsers for every pane in every window stay alive (output keeps
+        // flowing to hidden tabs), but only the active window is laid out.
+        let mut all_leaves: Vec<PaneId> = if snapshot.windows.is_empty() {
+            pyre_mux::leaves(&tree)
+        } else {
+            snapshot
+                .windows
+                .iter()
+                .flat_map(|w| pyre_mux::leaves(&pyre_mux::from_wire(&w.tree)))
+                .collect()
+        };
+        all_leaves.sort();
+        all_leaves.dedup();
+        let active = snapshot.windows.get(snapshot.active);
+        self.zoomed = active.and_then(|w| w.zoomed);
+        self.sync_on = active.map(|w| w.sync).unwrap_or(false);
+        self.windows = snapshot.windows.clone();
+        self.active_window = snapshot.active;
         let leaves = pyre_mux::leaves(&tree);
 
         // Identify pane ids new to us in this layout BEFORE we update
@@ -1694,9 +1721,12 @@ impl State {
             self.ai_panes.insert(id);
             self.pending_ai_splits -= 1;
         }
-        self.ai_panes.retain(|id| leaves.contains(id));
+        self.ai_panes.retain(|id| all_leaves.contains(id));
         let rect = pyre_mux::Rect::new(0, 0, snapshot.cols, snapshot.rows);
-        let layout = tree.layout(rect);
+        let layout = match self.zoomed {
+            Some(z) if leaves.contains(&z) => vec![(z, rect)],
+            _ => tree.layout(rect),
+        };
 
         // Resize each pane's parser to its computed rect.
         for (id, r) in &layout {
@@ -1716,17 +1746,18 @@ impl State {
             parser.resize(rows, cols);
         }
         // Drop parsers + renderer buffers for panes no longer in the tree.
-        self.panes.retain(|id, _| leaves.contains(id));
         let stale: Vec<PaneId> = self
             .panes
             .keys()
             .copied()
-            .filter(|id| !leaves.contains(id))
+            .filter(|id| !all_leaves.contains(id))
             .collect();
-        for id in stale {
-            self.renderer.drop_pane(id);
+        for id in &stale {
+            self.renderer.drop_pane(*id);
         }
-        self.decoded_images.retain(|(p, _), _| leaves.contains(p));
+        self.panes.retain(|id, _| all_leaves.contains(id));
+        self.decoded_images
+            .retain(|(p, _), _| all_leaves.contains(p));
 
         self.tree = Some(tree);
         let new_focus = snapshot.focused;
@@ -1745,11 +1776,10 @@ impl State {
     }
 
     fn draw_frame(&mut self) {
-        let Some(tree) = self.tree.as_ref() else {
+        if self.tree.is_none() {
             return;
-        };
-        let rect = pyre_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
-        let layout = tree.layout(rect);
+        }
+        let layout = self.current_layout();
         let focused_pane = self.focused_pane;
 
         let copy_cursor = if let Mode::Copy(cs) = &self.mode {
@@ -1919,9 +1949,20 @@ impl State {
             None
         };
         let render_start = Instant::now();
+        let tabs: Vec<crate::render::TabLabel> = self
+            .windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| crate::render::TabLabel {
+                name: w.name.clone(),
+                active: i == self.active_window,
+            })
+            .collect();
         let window_render = WindowRender {
             session: self.current_session.as_deref(),
-            sessions: &self.sessions,
+            tabs: &tabs,
+            sync: self.sync_on,
+            zoomed: self.zoomed.is_some(),
             diff_staged: self.pending_diff_files.first().map(|s| s.as_str()),
             key_mode: self.key_mode.as_deref(),
         };
@@ -2298,28 +2339,87 @@ impl State {
                     return Some(format!("no key mode named {m}"));
                 }
             }
-            Action::NewTab
-            | Action::CloseTab
-            | Action::NextTab
-            | Action::PrevTab
-            | Action::GoToTab(_)
-            | Action::RenameTab
-            | Action::ToggleSync
-            | Action::Zoom
-            | Action::BreakPane
-            | Action::MoveTab(_) => {
-                return Some(format!("{} is not available yet", action.label()));
+            Action::NewTab => {
+                let _ = self.commands.send(ClientMsg::NewWindow);
+            }
+            Action::CloseTab => {
+                let _ = self.commands.send(ClientMsg::CloseWindow { index: None });
+            }
+            Action::NextTab => {
+                let _ = self.commands.send(ClientMsg::CycleWindow { delta: 1 });
+            }
+            Action::PrevTab => {
+                let _ = self.commands.send(ClientMsg::CycleWindow { delta: -1 });
+            }
+            Action::GoToTab(n) => {
+                let index = n.saturating_sub(1) as usize;
+                if index >= self.windows.len() {
+                    return Some(format!("no tab {n}"));
+                }
+                let _ = self.commands.send(ClientMsg::FocusWindow { index });
+            }
+            Action::RenameTab => {
+                // Prefill the palette so the user just types the name.
+                let mut buffer = Palette::new();
+                for ch in "rename tab ".chars() {
+                    buffer.insert_char(ch);
+                }
+                self.mode = Mode::Palette {
+                    buffer,
+                    error: None,
+                };
+            }
+            Action::SetTabName(name) => {
+                if name.trim().is_empty() {
+                    return Some("tab name cannot be empty".into());
+                }
+                let _ = self
+                    .commands
+                    .send(ClientMsg::RenameWindow { index: None, name });
+            }
+            Action::ToggleSync => {
+                let _ = self.commands.send(ClientMsg::ToggleSync);
+            }
+            Action::Zoom => {
+                let _ = self.commands.send(ClientMsg::ToggleZoom { pane: None });
+            }
+            Action::BreakPane => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::BreakPane { pane: p });
+            }
+            Action::MoveTab(dir) => {
+                let delta = match dir {
+                    PDir::Left | PDir::Up => -1,
+                    PDir::Right | PDir::Down => 1,
+                };
+                let _ = self
+                    .commands
+                    .send(ClientMsg::MoveWindow { index: None, delta });
             }
             Action::Nop => {}
         }
         None
     }
 
+    /// What is on screen right now: the zoomed pane alone, or the active
+    /// window's tree laid out over the grid.
+    fn current_layout(&self) -> Vec<(PaneId, pyre_mux::Rect)> {
+        let Some(tree) = self.tree.as_ref() else {
+            return Vec::new();
+        };
+        let rect = pyre_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
+        match self.zoomed {
+            Some(z) if pyre_mux::leaves(tree).contains(&z) => vec![(z, rect)],
+            _ => tree.layout(rect),
+        }
+    }
+
     /// Cell rect of a pane in the current layout.
     fn pane_rect(&self, id: PaneId) -> Option<pyre_mux::Rect> {
-        let tree = self.tree.as_ref()?;
-        let rect = pyre_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
-        tree.layout(rect)
+        self.current_layout()
             .into_iter()
             .find(|(p, _)| *p == id)
             .map(|(_, r)| r)
@@ -2327,9 +2427,7 @@ impl State {
 
     /// The pane after the focused one in layout order (wrapping).
     fn next_pane_in_layout(&self) -> Option<PaneId> {
-        let tree = self.tree.as_ref()?;
-        let rect = pyre_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
-        let ids: Vec<PaneId> = tree.layout(rect).into_iter().map(|(p, _)| p).collect();
+        let ids: Vec<PaneId> = self.current_layout().into_iter().map(|(p, _)| p).collect();
         let cur = self.focused_pane?;
         let idx = ids.iter().position(|p| *p == cur)?;
         ids.get((idx + 1) % ids.len()).copied()
@@ -3061,9 +3159,7 @@ impl State {
     /// Given a physical pixel position, find (pane_id, pane-relative col, row).
     fn pane_relative_cell(&self, px: f32, py: f32) -> Option<(PaneId, u16, u16)> {
         let (gcol, grow) = self.renderer.cell_at(px, py);
-        let tree = self.tree.as_ref()?;
-        let rect = pyre_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
-        let layout = tree.layout(rect);
+        let layout = self.current_layout();
         for (id, r) in &layout {
             if gcol >= r.x && gcol < r.x + r.w && grow >= r.y && grow < r.y + r.h {
                 return Some((*id, gcol - r.x, grow - r.y));
@@ -3296,11 +3392,7 @@ impl State {
     /// its edge cell, like xterm).
     fn cell_in_pane(&self, pane: PaneId, px: f32, py: f32) -> (u16, u16) {
         let (gcol, grow) = self.renderer.cell_at(px, py);
-        let Some(tree) = self.tree.as_ref() else {
-            return (0, 0);
-        };
-        let rect = pyre_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
-        for (id, r) in tree.layout(rect) {
+        for (id, r) in self.current_layout() {
             if id == pane {
                 let c = gcol.clamp(r.x, r.x + r.w.saturating_sub(1)) - r.x;
                 let rr = grow.clamp(r.y, r.y + r.h.saturating_sub(1)) - r.y;

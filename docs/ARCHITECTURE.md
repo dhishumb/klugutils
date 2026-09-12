@@ -178,8 +178,11 @@ matching `dir` and bumps its ratio.
 
 The daemon's `Session` holds:
 
-- `panes: HashMap<PaneId, Arc<Pane>>` — actual PTY-owning struct.
-- `tree: PaneTree` — the layout.
+- `windows: Vec<Window>` + `active` — tabs. Each `Window` has its own
+  `tree: PaneTree`, `focused`, `zoomed: Option<PaneId>` and `sync`
+  flag. A pane belongs to exactly one window's tree.
+- `panes: HashMap<PaneId, Arc<Pane>>` — actual PTY-owning struct,
+  shared across windows.
 - `pane_names: HashMap<PaneId, String>` — user-visible labels.
 - `events_tx: broadcast::Sender<SessionEvent>` — what the GUI
   subscribes to.

@@ -190,6 +190,18 @@ focus, and the ⌘ chords still work.
 | `⌘⇧← → ↑ ↓`    | Resize the active split                               |
 | `⌘r`           | Rename focused pane                                   |
 
+### Tabs (windows)
+
+A session holds one or more windows (tabs), each with its own pane
+tree. From the palette or any binding: `new tab`, `close tab`,
+`next tab`, `prev tab`, `tab <n>`, `rename tab <name>`, `move tab
+left|right`, `zoom` (focused pane alone at full size), `sync` (type
+into every pane of the tab at once), `break pane` (move the focused
+pane into a new tab). With `preset = "zellij"` these live under
+`Ctrl+t` (tab mode: `n` new, `x` close, `1-9` jump, `h/l` prev/next,
+`r` rename, `s` sync, `b` break) and `Ctrl+p f` (zoom). Click a tab
+in the top strip to switch.
+
 ### Sessions
 
 | Chord    | Action                                                  |

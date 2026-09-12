@@ -12,8 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// a variant decodes garbage rather than failing cleanly — the handshake
 /// is the only thing standing between an upgrade and a silently dead
 /// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds;
-/// 3 = SendInputTo / Ack.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane.
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -52,8 +52,21 @@ pub enum TreeNode {
     },
 }
 
+/// One window (tab) of a session: its own pane tree and focus.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowSnapshot {
+    pub name: String,
+    pub tree: TreeNode,
+    pub focused: PaneId,
+    /// A pane shown alone at full size (tmux `z`); the tree is intact.
+    pub zoomed: Option<PaneId>,
+    /// Keyboard input to any pane of this window is sent to all of them.
+    pub sync: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutSnapshot {
+    /// The active window's tree (kept for clients that don't do tabs).
     pub tree: TreeNode,
     pub focused: PaneId,
     /// Window rect the daemon laid panes out against (cell-space).
@@ -66,6 +79,12 @@ pub struct LayoutSnapshot {
     /// time, so a daemon restart respawns shells where they were.
     #[serde(default)]
     pub cwds: std::collections::HashMap<PaneId, String>,
+    /// Every window of the session, in tab order. `tree` / `focused`
+    /// above mirror `windows[active]`.
+    #[serde(default)]
+    pub windows: Vec<WindowSnapshot>,
+    #[serde(default)]
+    pub active: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +198,37 @@ pub enum ClientMsg {
         session: String,
         pane: Option<PaneId>,
         bytes: Vec<u8>,
+    },
+    /// Windows (tabs). Indices are 0-based positions in tab order; `None`
+    /// means the active window.
+    NewWindow,
+    CloseWindow {
+        index: Option<usize>,
+    },
+    FocusWindow {
+        index: usize,
+    },
+    /// +1 / -1 with wraparound.
+    CycleWindow {
+        delta: i32,
+    },
+    RenameWindow {
+        index: Option<usize>,
+        name: String,
+    },
+    MoveWindow {
+        index: Option<usize>,
+        delta: i32,
+    },
+    /// Toggle showing one pane alone at full size. `None` = focused pane.
+    ToggleZoom {
+        pane: Option<PaneId>,
+    },
+    /// Toggle synchronized input for the active window.
+    ToggleSync,
+    /// Move a pane out of its window into a new window of its own.
+    BreakPane {
+        pane: PaneId,
     },
 }
 

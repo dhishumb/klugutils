@@ -39,7 +39,7 @@ struct ReshapeTask {
     spans: Vec<SpanEntry>,
     new_hash: u64,
 }
-use pyre_protocol::{PaneId, SessionInfo};
+use pyre_protocol::PaneId;
 use wgpu::{
     Backends, CompositeAlphaMode, Device, DeviceDescriptor, Instance, InstanceDescriptor, LoadOp,
     MultisampleState, Operations, PresentMode, Queue, RenderPassColorAttachment,
@@ -217,14 +217,22 @@ pub struct PaneRender<'a> {
     pub copy_cursor: Option<(u16, u16)>,
 }
 
+/// One entry of the tab bar.
+pub struct TabLabel {
+    pub name: String,
+    pub active: bool,
+}
+
 pub struct WindowRender<'a> {
     /// Attached session name. None when not yet attached (early-attach gap).
     pub session: Option<&'a str>,
-    /// All sessions the daemon knows about. Drives the top-strip tab
-    /// bar; the entry whose `name` matches `session` is rendered with
-    /// the focused-tab accent. Pass an empty slice to fall back to the
-    /// single-tab rendering used pre-tab-bar.
-    pub sessions: &'a [SessionInfo],
+    /// Windows (tabs) of the attached session, in order. The active one
+    /// gets the accent. Empty falls back to a single tab named after the
+    /// session.
+    pub tabs: &'a [TabLabel],
+    /// Active window state shown in the strip meta.
+    pub sync: bool,
+    pub zoomed: bool,
     /// Path of the first file staged via copy-mode `d` for the two-file
     /// diff. Shown in the title strip so the user has a visible marker
     /// that they've selected one and what it was.
@@ -892,7 +900,17 @@ impl Renderer {
             let mut spans: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
             let mut tab_label_ranges: Vec<(std::ops::Range<usize>, bool, String)> = Vec::new();
 
-            for (i, s) in win.sessions.iter().enumerate() {
+            // Session name leads the strip, dim, then the window tabs.
+            if let Some(session) = win.session
+                && !win.tabs.is_empty()
+            {
+                let s_start = text.len();
+                text.push(' ');
+                text.push_str(session);
+                text.push_str("  ");
+                spans.push((s_start..text.len(), 3));
+            }
+            for (i, s) in win.tabs.iter().enumerate() {
                 if i > 0 {
                     let g_start = text.len();
                     for _ in 0..TAB_GAP {
@@ -907,22 +925,21 @@ impl Renderer {
                 }
                 spans.push((p_start..text.len(), 2));
                 // Label (truncated)
-                let display: String = if s.name.chars().count() > TAB_NAME_MAX {
-                    let mut t: String = s.name.chars().take(TAB_NAME_MAX - 1).collect();
+                let label = format!("{}:{}", i + 1, s.name);
+                let display: String = if label.chars().count() > TAB_NAME_MAX {
+                    let mut t: String = label.chars().take(TAB_NAME_MAX - 1).collect();
                     t.push('…');
                     t
                 } else {
-                    s.name.clone()
+                    label
                 };
-                let is_active = win
-                    .session
-                    .map(|cur| cur == s.name.as_str())
-                    .unwrap_or(false);
+                let is_active = s.active;
                 let l_start = text.len();
                 text.push_str(&display);
                 let l_end = text.len();
                 spans.push((l_start..l_end, if is_active { 1 } else { 0 }));
-                tab_label_ranges.push((l_start..l_end, is_active, s.name.clone()));
+                // Hit-box key is the tab index.
+                tab_label_ranges.push((l_start..l_end, is_active, i.to_string()));
                 // Right pad
                 let pr_start = text.len();
                 for _ in 0..TAB_PAD {
@@ -933,7 +950,7 @@ impl Renderer {
 
             // Fallback when daemon hasn't replied yet: show the current
             // session as a single label so the strip isn't empty.
-            if win.sessions.is_empty()
+            if win.tabs.is_empty()
                 && let Some(s) = win.session
             {
                 let p_start = text.len();
@@ -967,10 +984,16 @@ impl Renderer {
                 }
                 None => "    ·  detached".to_string(),
             };
-            let meta_text = match win.key_mode {
+            let mut meta_text = match win.key_mode {
                 Some(m) => format!("{meta_text}  ·  [{}]", m.to_uppercase()),
                 None => meta_text,
             };
+            if win.zoomed {
+                meta_text.push_str("  ·  ZOOM");
+            }
+            if win.sync {
+                meta_text.push_str("  ·  SYNC");
+            }
             let m_start = text.len();
             text.push_str(&meta_text);
             spans.push((m_start..text.len(), 3));
