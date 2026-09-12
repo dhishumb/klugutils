@@ -11,7 +11,6 @@ use tokio::sync::{Mutex, broadcast};
 
 use crate::storage::Storage;
 
-const REPLAY_RING_BYTES: usize = 64 * 1024;
 const SESSION_EVENT_CAPACITY: usize = 1024;
 
 #[derive(Debug, Clone)]
@@ -27,7 +26,11 @@ pub struct Pane {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     child: Arc<std::sync::Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>>,
-    pub replay: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// The daemon's own view of the pane's screen, fed from the PTY
+    /// reader. On attach (or when a client falls behind) we send
+    /// `term.dump_state()` — a clean re-render — instead of raw output
+    /// bytes, so a client never starts mid-escape-sequence.
+    pub term: Arc<std::sync::Mutex<pyre_term::Term>>,
 }
 
 impl Pane {
@@ -221,15 +224,15 @@ impl Pane {
         let writer = pair.master.take_writer().context("take writer")?;
         let mut reader = pair.master.try_clone_reader().context("clone reader")?;
 
-        let replay = Arc::new(std::sync::Mutex::new(Vec::with_capacity(REPLAY_RING_BYTES)));
+        let term = Arc::new(std::sync::Mutex::new(pyre_term::Term::new(rows, cols)));
         let child_slot = Arc::new(std::sync::Mutex::new(Some(child)));
 
-        // PTY reader: blocking thread (portable-pty is sync). Writes to the
-        // replay ring buffer and publishes Output. When the reader EOFs, it
-        // waits on the child and publishes PaneExit.
+        // PTY reader: blocking thread (portable-pty is sync). Feeds the
+        // daemon-side terminal and publishes Output. When the reader EOFs,
+        // it waits on the child and publishes PaneExit.
         {
             let events_tx = events_tx.clone();
-            let replay = replay.clone();
+            let term = term.clone();
             let child_slot = child_slot.clone();
             std::thread::Builder::new()
                 .name(format!("pyred-pty-reader-{}", id.0))
@@ -240,12 +243,13 @@ impl Pane {
                             Ok(0) => break,
                             Ok(n) => {
                                 let chunk = buf[..n].to_vec();
-                                if let Ok(mut r) = replay.lock() {
-                                    r.extend_from_slice(&chunk);
-                                    if r.len() > REPLAY_RING_BYTES {
-                                        let drop_n = r.len() - REPLAY_RING_BYTES;
-                                        r.drain(..drop_n);
-                                    }
+                                if let Ok(mut t) = term.lock() {
+                                    t.feed(&chunk);
+                                    // The client's parser answers queries
+                                    // and renders images; ours just keeps
+                                    // state, so drop those side channels.
+                                    let _ = t.take_responses();
+                                    let _ = t.drain_kitty_images();
                                 }
                                 let _ = events_tx.send(SessionEvent::Output(id, chunk));
                             }
@@ -271,7 +275,7 @@ impl Pane {
             writer: Arc::new(Mutex::new(writer)),
             master: Arc::new(Mutex::new(pair.master)),
             child: child_slot,
-            replay,
+            term,
         })
     }
 
@@ -300,6 +304,9 @@ impl Pane {
     }
 
     pub async fn resize(&self, rows: u16, cols: u16) {
+        if let Ok(mut t) = self.term.lock() {
+            t.resize(rows, cols);
+        }
         let m = self.master.lock().await;
         let _ = m.resize(PtySize {
             rows,
@@ -368,16 +375,13 @@ impl Session {
         }
     }
 
-    pub fn snapshot_replays(&self) -> Vec<(PaneId, Vec<u8>)> {
-        let mut out = Vec::with_capacity(self.panes.len());
-        for id in leaves(&self.tree) {
-            if let Some(p) = self.panes.get(&id)
-                && let Ok(r) = p.replay.lock()
-            {
-                out.push((id, r.clone()));
-            }
-        }
-        out
+    /// A clean re-render of every pane's screen, for a client that is
+    /// attaching or resyncing.
+    pub fn screen_dumps(&self) -> Vec<(PaneId, Vec<u8>)> {
+        self.panes
+            .iter()
+            .filter_map(|(id, p)| p.term.lock().ok().map(|t| (*id, t.dump_state())))
+            .collect()
     }
 }
 
@@ -476,12 +480,8 @@ impl Mux {
     ) -> Result<Session> {
         let saved_tree = pyre_mux::from_wire(&saved.tree);
         let saved_leaves = leaves(&saved_tree);
-        // Load the previously-saved replay bytes once up front so we can
-        // hand each new pane its predecessor's scrollback. Replay gets
-        // a small reset-prelude appended so a daemon kill while the
-        // user was inside nvim/less/etc doesn't restore them to a stale
-        // alt-screen with no live process inside it.
-        let saved_replays = self.storage.load_replays(name).unwrap_or_default();
+        // Restored panes get a fresh shell in their saved directory — no
+        // replay of old output. Clean prompt, right place, nothing stale.
         let mut mapping: HashMap<PaneId, PaneId> = HashMap::new();
         let mut panes: HashMap<PaneId, Arc<Pane>> = HashMap::new();
         for old_id in &saved_leaves {
@@ -489,30 +489,8 @@ impl Mux {
             mapping.insert(*old_id, new_id);
             let cwd = saved.cwds.get(old_id).map(std::path::PathBuf::from);
             let pane = Pane::spawn_in(new_id, rows, cols, events_tx.clone(), cwd)?;
-            // Seed `pane.replay` from the saved bytes (if any) so the
-            // GUI's first PaneReplay on attach reconstructs the
-            // previous screen state. We deliberately suffix:
-            //   * `\e[?1049l` — exit alt-screen, so if the user was
-            //     in nvim/less when the daemon died, the new shell's
-            //     prompt lands on the primary screen and the editor's
-            //     last frame falls into scrollback instead.
-            //   * `\r\n[restored from previous session]\r\n` — a
-            //     visible separator so the user knows where the old
-            //     content ends and the new shell starts.
-            if let Some(prev_bytes) = saved_replays.get(old_id)
-                && let Ok(mut r) = pane.replay.lock()
-            {
-                r.extend_from_slice(prev_bytes);
-                r.extend_from_slice(
-                    b"\x1b[?1049l\r\n\x1b[2m[restored from previous session]\x1b[0m\r\n",
-                );
-            }
             panes.insert(new_id, Arc::new(pane));
         }
-        // Disk side: keep the saved replay around. `periodic_flush`
-        // will overwrite it with the new shells' output as they run,
-        // so we don't accumulate stale entries — but until then it
-        // remains a recovery point if pyred dies again before flush.
         let new_tree = remap_tree(&saved_tree, &mapping);
         let focused = mapping
             .get(&saved.focused)
@@ -707,23 +685,32 @@ fn persist(storage: &Storage, session: &Session) {
     if let Err(e) = storage.save_layout(&session.name, &session.snapshot()) {
         tracing::warn!(error = ?e, name = %session.name, "save layout failed");
     }
-    let replays = session.snapshot_replays();
-    if let Err(e) = storage.save_replays(&session.name, &replays) {
-        tracing::warn!(error = ?e, name = %session.name, "save replays failed");
-    }
 }
 
+/// Re-save the layout every few seconds if anything in it moved — the
+/// pane cwds change as the user `cd`s around and there's no event for
+/// that. Skipped when the snapshot is byte-identical so idle sessions
+/// cost nothing on disk.
 async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last: Vec<u8> = Vec::new();
     loop {
         tick.tick().await;
-        let (name, replays) = {
+        let (name, snap) = {
             let s = session.lock().await;
-            (s.name.clone(), s.snapshot_replays())
+            (s.name.clone(), s.snapshot())
         };
-        if let Err(e) = storage.save_replays(&name, &replays) {
-            tracing::warn!(error = ?e, %name, "periodic save_replays failed");
+        let Ok(bytes) = postcard::to_allocvec(&snap) else {
+            continue;
+        };
+        if bytes == last {
+            continue;
+        }
+        if let Err(e) = storage.save_layout(&name, &snap) {
+            tracing::warn!(error = ?e, %name, "periodic save_layout failed");
+        } else {
+            last = bytes;
         }
     }
 }

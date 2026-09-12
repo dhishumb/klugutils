@@ -59,6 +59,10 @@ pub struct Window {
     pub decorations: bool,
     /// Open the window maximized (fills the available screen rect).
     pub maximized: bool,
+    /// macOS background blur radius behind a translucent window
+    /// (`bg_opacity < 1`). 0 = off. Ghostty's `background-blur = 20`
+    /// is the look most people mean by "transparent terminal".
+    pub blur: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +114,7 @@ impl Default for Config {
             window: Window {
                 decorations: true,
                 maximized: false,
+                blur: 0,
             },
             mouse: Mouse::default(),
             shell: Shell::default(),
@@ -148,6 +153,7 @@ struct RawMouse {
 struct RawWindow {
     decorations: Option<bool>,
     maximized: Option<bool>,
+    blur: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -250,6 +256,9 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     }
     if let Some(l) = raw.shell.login {
         cfg.shell.login = l;
+    }
+    if let Some(b) = raw.window.blur {
+        cfg.window.blur = b.min(64);
     }
     // Preset first: it's the starting point. Apply BEFORE per-color overrides
     // so explicit `bg = "..."` in user config still wins. A preset swaps the

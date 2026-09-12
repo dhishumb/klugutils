@@ -12,6 +12,13 @@ in pyre all day.
 
 ### Added
 
+- tmux-style attach: the daemon keeps a terminal state machine per
+  pane and sends a clean re-render on attach (and to resync a client
+  that fell behind) instead of replaying raw output. A daemon
+  restart gives a fresh shell in each pane's saved directory with
+  no stale text.
+- `[window] blur` — macOS background blur behind a translucent
+  window, matching Ghostty's `background-blur`.
 - Kitty keyboard protocol, level 1 (disambiguate escape codes):
   push / pop / set / query with one flag stack per screen. Esc and
   every Ctrl / Alt modified key become `CSI codepoint ; mods u` when
@@ -52,6 +59,8 @@ in pyre all day.
   character at the hint bar's truncation point.
 - Bracketed paste strips an embedded end marker.
 - `pane_exit` integration test was flaky under parallel load.
+- Reattaching showed garbled "random" text: the replay ring was cut
+  at an arbitrary byte and could start inside an escape sequence.
 - Docs: probe script that nothing generates, `⌘⇧m` / `⌘t`,
   `[mouse]`, palette `rename` semantics, AI prompt's wipe chord.
 

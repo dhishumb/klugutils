@@ -307,10 +307,12 @@ after launch. See [Troubleshooting](#troubleshooting) below.
 
 ## Sessions
 
-Sessions persist in `~/.pyre/state.redb`. A session keeps its pane
-tree + scrollback so re-attaching gives you yesterday's layout. The
-shells themselves live for as long as `pyred` does — a daemon kill
-loses the live process state but redb still remembers the layout.
+Sessions persist in `~/.pyre/state.redb`. While `pyred` runs, every
+pane's screen and scrollback live in the daemon; reopening pyre
+re-renders them cleanly (tmux-style). If the daemon itself restarts
+(upgrade, reboot), each session comes back with the same layout and
+pane names and a fresh shell in each pane's last working directory —
+no stale output.
 
 `⌘o` opens the picker; type a new name + Enter to spawn one. CLI:
 
@@ -363,6 +365,7 @@ bg_opacity  = 0.92
 [window]
 decorations = true
 maximized   = false
+blur        = 20               # macOS background blur radius (needs bg_opacity < 1)
 
 [cursor]
 blink_ms = 500

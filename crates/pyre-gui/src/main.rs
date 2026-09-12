@@ -8,6 +8,7 @@ mod app;
 mod client;
 mod image_pipeline;
 mod input_map;
+mod macos;
 mod osc52;
 mod palette;
 mod quad;

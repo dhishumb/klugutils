@@ -19,6 +19,7 @@ portable-pty = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
 pyre-config = { workspace = true }
+pyre-term = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

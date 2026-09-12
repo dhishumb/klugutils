@@ -703,6 +703,9 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         };
+        if want_transparent && self.config.window.blur > 0 {
+            crate::macos::set_background_blur(&window, self.config.window.blur);
+        }
 
         let theme: crate::palette::ThemeColors = (&self.config.theme).into();
         let renderer = match pollster::block_on(Renderer::new(
@@ -883,15 +886,21 @@ impl ApplicationHandler<UserEvent> for App {
                 state.window.request_redraw();
             }
             UserEvent::Server(ServerMsg::PaneReplay { pane, bytes }) => {
-                let rows = state.layout_rows;
-                let cols = state.layout_cols;
+                // A replay is a complete re-render from the daemon's own
+                // terminal state (attach, or a resync after we fell
+                // behind), so start from a blank parser rather than
+                // layering it onto whatever we had.
+                let (rows, cols) = state
+                    .panes
+                    .get(&pane)
+                    .map(|t| t.size())
+                    .unwrap_or((state.layout_rows, state.layout_cols));
                 let (fg, bg, cur) = (state.fg_rgb, state.bg_rgb, state.cursor_rgb);
-                let parser = state.panes.entry(pane).or_insert_with(|| {
-                    let mut t = Term::new(rows, cols);
-                    t.set_palette_colors(fg, bg, cur);
-                    t
-                });
-                parser.feed(&bytes);
+                let mut t = Term::new(rows, cols);
+                t.set_palette_colors(fg, bg, cur);
+                t.feed(&bytes);
+                state.panes.insert(pane, t);
+                state.decoded_images.retain(|(p, _), _| *p != pane);
                 // Don't sniff replays for OSC 52 — those were already handled
                 // when the daemon first received them, and re-firing them on
                 // reattach would unexpectedly clobber the clipboard.
@@ -3510,6 +3519,9 @@ impl State {
         if cfg.window.decorations != self.decorations_on {
             self.window.set_decorations(cfg.window.decorations);
             self.decorations_on = cfg.window.decorations;
+        }
+        if is_transparent {
+            crate::macos::set_background_blur(&self.window, cfg.window.blur);
         }
 
         self.window.request_redraw();

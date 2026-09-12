@@ -106,7 +106,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     s.apply_layout().await;
                     let rx = s.events_tx.subscribe();
                     let snap = s.snapshot();
-                    let replays = s.snapshot_replays();
+                    let replays = s.screen_dumps();
                     (snap, replays, rx)
                 };
 
@@ -126,7 +126,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     t.abort();
                 }
                 let writer_clone = writer.clone();
-                output_task = Some(tokio::spawn(pump_events(rx, writer_clone)));
+                output_task = Some(tokio::spawn(pump_events(rx, writer_clone, sess.clone())));
 
                 session = Some(sess);
             }
@@ -336,7 +336,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                             s.apply_layout().await;
                             let rx = s.events_tx.subscribe();
                             let snap = s.snapshot();
-                            let replays = s.snapshot_replays();
+                            let replays = s.screen_dumps();
                             (snap, replays, rx)
                         };
                         send(
@@ -361,7 +361,8 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                             t.abort();
                         }
                         let writer_clone = writer.clone();
-                        output_task = Some(tokio::spawn(pump_events(rx, writer_clone)));
+                        output_task =
+                            Some(tokio::spawn(pump_events(rx, writer_clone, sess.clone())));
                         session = Some(sess);
                     }
                     Err(e) => {
@@ -387,6 +388,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
 async fn pump_events(
     mut rx: broadcast::Receiver<SessionEvent>,
     writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    session: Arc<Mutex<Session>>,
 ) {
     loop {
         match rx.recv().await {
@@ -412,7 +414,19 @@ async fn pump_events(
                 }
             }
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(skipped, "client lagged behind broadcast");
+                // We dropped output on the floor; the client's parser is
+                // now out of sync (possibly mid-escape). Resend a clean
+                // render of every pane rather than let it stay garbled.
+                tracing::warn!(skipped, "client lagged; resyncing from screen state");
+                let dumps = session.lock().await.screen_dumps();
+                for (pane, bytes) in dumps {
+                    if send(&writer, &ServerMsg::PaneReplay { pane, bytes })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
                 continue;
             }
             Err(broadcast::error::RecvError::Closed) => break,

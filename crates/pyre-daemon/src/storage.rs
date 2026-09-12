@@ -158,46 +158,6 @@ impl Storage {
         txn.commit()?;
         Ok(())
     }
-
-    /// Persist a session's pane replay buffers in one shot — `(pane_id, bytes)`
-    /// tuples encoded as postcard.
-    pub fn save_replays(&self, name: &str, replays: &[(PaneId, Vec<u8>)]) -> Result<()> {
-        let bytes = postcard::to_allocvec(replays)?;
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(REPLAYS)?;
-            table.insert(name, bytes.as_slice())?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
-    /// Drop the persisted replay buffers for a session without touching its
-    /// layout. Currently unused — kept for a manual "wipe replay
-    /// only" surface (e.g., a future palette command). The daemon's
-    /// `recreate_from_saved` now preserves saved replays to restore
-    /// scrollback on restart instead of dropping them.
-    #[allow(dead_code)]
-    pub fn clear_replays(&self, name: &str) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut table = txn.open_table(REPLAYS)?;
-            table.remove(name)?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
-    #[allow(dead_code)] // retained for parity with save_replays; will return when daemon-restart replays are wired back in
-    pub fn load_replays(&self, name: &str) -> Result<std::collections::HashMap<PaneId, Vec<u8>>> {
-        let txn = self.db.begin_read()?;
-        let table = txn.open_table(REPLAYS)?;
-        let Some(v) = table.get(name)? else {
-            return Ok(std::collections::HashMap::new());
-        };
-        let list: Vec<(PaneId, Vec<u8>)> = postcard::from_bytes(v.value())?;
-        Ok(list.into_iter().collect())
-    }
 }
 
 pub fn default_path() -> PathBuf {
@@ -246,36 +206,24 @@ mod tests {
         rows: u16,
         pane_names: std::collections::HashMap<PaneId, String>,
     }
-    use pyre_protocol::TreeNode;
-
-    fn snapshot(rows: u16, cols: u16) -> LayoutSnapshot {
-        LayoutSnapshot {
-            tree: TreeNode::Leaf(PaneId(0)),
-            focused: PaneId(0),
-            rows,
-            cols,
-            pane_names: std::collections::HashMap::new(),
-            cwds: Default::default(),
-        }
-    }
 
     #[test]
-    fn rename_moves_layout_and_replays() {
+    fn rename_moves_layout() {
         let dir = tempfile::tempdir().unwrap();
         let s = Storage::open(dir.path().join("t.redb")).unwrap();
-        s.save_layout("alpha", &snapshot(10, 80)).unwrap();
-        s.save_replays("alpha", &[(PaneId(0), b"hello".to_vec())])
-            .unwrap();
-
+        let snap = LayoutSnapshot {
+            tree: pyre_protocol::TreeNode::Leaf(PaneId(1)),
+            focused: PaneId(1),
+            cols: 80,
+            rows: 24,
+            pane_names: Default::default(),
+            cwds: Default::default(),
+        };
+        s.save_layout("alpha", &snap).unwrap();
         assert!(s.rename_session("alpha", "beta").unwrap());
-
-        assert!(s.load_layout("alpha").unwrap().is_none());
         assert!(s.load_layout("beta").unwrap().is_some());
-        assert_eq!(
-            s.load_replays("beta").unwrap().get(&PaneId(0)),
-            Some(&b"hello".to_vec())
-        );
-        assert!(s.load_replays("alpha").unwrap().is_empty());
+        assert!(s.load_layout("alpha").unwrap().is_none());
+        assert!(!s.rename_session("nope", "x").unwrap());
     }
 
     #[test]

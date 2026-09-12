@@ -31,9 +31,13 @@ Two long-running processes plus on-demand workers:
 - **GUI** owns the wgpu surface, glyph atlas, input dispatch, and
   the ANSI parser. It's stateless across runs: the next launch
   re-attaches to the daemon's view of the world.
-- **Daemon** owns the PTYs. It persists session layouts + replay
-  ring buffers to redb so the GUI can re-attach after a crash and
-  immediately resync the visible state.
+- **Daemon** owns the PTYs and keeps a `pyre-term` state machine per
+  pane. On attach it sends a clean re-render of each screen
+  (`Term::dump_state`) rather than raw output bytes, the way tmux
+  does — so a client never starts mid-escape-sequence. Layouts (tree,
+  names, each pane's cwd) persist to redb; output does not. A daemon
+  restart respawns every shell in its saved directory with a fresh
+  prompt.
 - **pyre-ai** is just another process the daemon spawns into a pane.
   No special integration — the GUI uses the existing `SplitPane`
   protocol with a `cmd` override.
@@ -61,9 +65,10 @@ Dependency rules:
   `pyre-config` knows about rendering or PTYs. They are leaf libs
   consumed by everyone.
 - `pyre-term` is the parser; it has zero networking / PTY code.
-- `pyre-daemon` does **not** depend on `pyre-term`. Parsing lives
-  in the GUI, which lets us iterate on ANSI handling without
-  bouncing the daemon process every time.
+- Both `pyre-daemon` and `pyre-gui` depend on `pyre-term`. The daemon
+  parses to keep screen state for attach / resync; the GUI parses to
+  render. (Version-mismatch restart in the handshake means a parser
+  change bounces the daemon automatically on next launch.)
 - `pyre-ai` depends on no other pyre crate — it can be tested
   standalone with no GUI / daemon running.
 
@@ -185,8 +190,9 @@ A pane's PTY reader thread loops on `read` and broadcasts
 the appropriate `Term` parser.
 
 Persistence: `Storage` (redb) saves layouts (`postcard::to_allocvec`
-of `LayoutSnapshot`) and replay ring buffers (~`2 MiB` per pane,
-trimmed on the fly).
+of `LayoutSnapshot`, including per-pane cwd) on every mutation and
+every 5 s when the snapshot changed. Screen content is never written
+to disk.
 
 ## AI sidecar (`pyre-ai`)
 

@@ -12,7 +12,7 @@ use vte::{Params, Parser, Perform};
 
 use crate::cell::{Cell, Flags};
 use crate::color::{Color, NamedColor};
-use crate::cursor::CursorStyle;
+use crate::cursor::{CursorShape, CursorStyle};
 use crate::grid::Grid;
 use crate::mode::TermMode;
 
@@ -138,6 +138,142 @@ struct State {
     /// `m=1` chunks here; on `m=0` we move the assembled bytes into
     /// `pending_kitty_images` and drop the entry.
     kitty_pending: std::collections::HashMap<u32, PendingTransmission>,
+}
+
+/// How much scrollback `dump_state` carries across an attach.
+const DUMP_MAX_HISTORY_ROWS: usize = 2000;
+
+/// The SGR attributes currently "on the wire" while serialising, so we
+/// only emit a new SGR when a cell differs from the previous one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SgrState {
+    fg: Color,
+    bg: Color,
+    ul: Color,
+    flags: Flags,
+}
+
+impl Default for SgrState {
+    fn default() -> Self {
+        Self {
+            fg: Color::Default,
+            bg: Color::Default,
+            ul: Color::Default,
+            flags: Flags::empty(),
+        }
+    }
+}
+
+impl SgrState {
+    fn set(&mut self, fg: Color, bg: Color, ul: Color, flags: Flags) {
+        self.fg = fg;
+        self.bg = bg;
+        self.ul = ul;
+        self.flags = flags.difference(Flags::WIDE | Flags::WIDE_CONTINUATION);
+    }
+
+    /// Emit a full `ESC [ 0 ; … m` for this state.
+    fn emit(&self, out: &mut Vec<u8>) {
+        let mut params: Vec<String> = vec!["0".into()];
+        let f = self.flags;
+        if f.contains(Flags::BOLD) {
+            params.push("1".into());
+        }
+        if f.contains(Flags::FAINT) {
+            params.push("2".into());
+        }
+        if f.contains(Flags::ITALIC) {
+            params.push("3".into());
+        }
+        if f.contains(Flags::UNDERLINE) {
+            let style = if f.contains(Flags::UNDERLINE_DOUBLE) {
+                2
+            } else if f.contains(Flags::UNDERLINE_CURLY) {
+                3
+            } else if f.contains(Flags::UNDERLINE_DOTTED) {
+                4
+            } else if f.contains(Flags::UNDERLINE_DASHED) {
+                5
+            } else {
+                1
+            };
+            params.push(format!("4:{style}"));
+        }
+        if f.contains(Flags::BLINK) {
+            params.push("5".into());
+        }
+        if f.contains(Flags::INVERSE) {
+            params.push("7".into());
+        }
+        if f.contains(Flags::HIDDEN) {
+            params.push("8".into());
+        }
+        if f.contains(Flags::STRIKETHROUGH) {
+            params.push("9".into());
+        }
+        push_color(&mut params, self.fg, 30, 90, 38);
+        push_color(&mut params, self.bg, 40, 100, 48);
+        match self.ul {
+            Color::Default => {}
+            Color::Named(n) => params.push(format!("58:5:{}", n.ansi_idx())),
+            Color::Indexed(i) => params.push(format!("58:5:{i}")),
+            Color::Rgb(r, g, b) => params.push(format!("58:2:{r}:{g}:{b}")),
+        }
+        out.extend_from_slice(b"\x1b[");
+        out.extend_from_slice(params.join(";").as_bytes());
+        out.push(b'm');
+    }
+}
+
+fn push_color(params: &mut Vec<String>, c: Color, base: u8, bright_base: u8, ext: u8) {
+    match c {
+        Color::Default => {}
+        Color::Named(n) => {
+            let i = n.ansi_idx();
+            if i < 8 {
+                params.push((base + i).to_string());
+            } else {
+                params.push((bright_base + i - 8).to_string());
+            }
+        }
+        Color::Indexed(i) => params.push(format!("{ext};5;{i}")),
+        Color::Rgb(r, g, b) => params.push(format!("{ext};2;{r};{g};{b}")),
+    }
+}
+
+/// A cell that carries nothing worth re-sending at the end of a row.
+fn plain_blank(c: &Cell) -> bool {
+    (c.ch.is_empty() || c.ch == " ")
+        && c.bg == Color::Default
+        && !c
+            .flags
+            .intersects(Flags::INVERSE | Flags::UNDERLINE | Flags::STRIKETHROUGH)
+}
+
+/// Serialise one row, trimming trailing plain blanks.
+fn dump_row<'a>(out: &mut Vec<u8>, cells: impl Iterator<Item = &'a Cell>, sgr: &mut SgrState) {
+    let cells: Vec<&Cell> = cells.collect();
+    let end = cells
+        .iter()
+        .rposition(|c| !plain_blank(c))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    for c in &cells[..end] {
+        if c.flags.contains(Flags::WIDE_CONTINUATION) {
+            continue;
+        }
+        let mut want = *sgr;
+        want.set(c.fg, c.bg, c.ul, c.flags);
+        if want != *sgr {
+            want.emit(out);
+            *sgr = want;
+        }
+        if c.ch.is_empty() {
+            out.push(b' ');
+        } else {
+            out.extend_from_slice(c.ch.as_bytes());
+        }
+    }
 }
 
 /// Bytes held back during a DEC 2026 synchronized update.
@@ -398,6 +534,149 @@ impl Term {
                 kitty_pending: std::collections::HashMap::new(),
             },
         }
+    }
+
+    /// Re-render the terminal's entire state as a byte stream that, fed to
+    /// a fresh `Term` of the same size, reproduces it: scrollback, both
+    /// screens, attributes, cursor, and every mode an application may have
+    /// set. The daemon sends this on attach (and to resync a client that
+    /// fell behind) instead of replaying raw PTY output, so a client never
+    /// starts mid-escape-sequence — the tmux approach.
+    pub fn dump_state(&self) -> Vec<u8> {
+        let st = &self.state;
+        let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
+        // Reset everything, hide the cursor while we paint.
+        out.extend_from_slice(b"\x1bc\x1b[?25l");
+        let on_alt = st.mode.contains(TermMode::ALT_SCREEN);
+        let main_grid = if on_alt {
+            st.saved_primary.as_ref().unwrap_or(&st.grid)
+        } else {
+            &st.grid
+        };
+        let mut sgr = SgrState::default();
+
+        // Primary screen: the tail of history, then the grid. Each history
+        // row ends in CR LF so the receiving parser scrolls it into its own
+        // history exactly as it happened here.
+        let skip = st.history.len().saturating_sub(DUMP_MAX_HISTORY_ROWS);
+        for row in st.history.iter().skip(skip) {
+            dump_row(&mut out, row.iter(), &mut sgr);
+            out.extend_from_slice(b"\r\n");
+        }
+        let (rows, cols) = (main_grid.rows(), main_grid.cols());
+        for r in 0..rows {
+            let cells = (0..cols).filter_map(|c| main_grid.cell(r, c));
+            dump_row(&mut out, cells, &mut sgr);
+            if r + 1 < rows {
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        out.extend_from_slice(b"\x1b[0m");
+        sgr = SgrState::default();
+
+        // Scroll region (homes the cursor, so it precedes the CUP).
+        if !on_alt && (st.scroll_top != 0 || st.scroll_bottom + 1 != st.rows) {
+            out.extend_from_slice(
+                format!("\x1b[{};{}r", st.scroll_top + 1, st.scroll_bottom + 1).as_bytes(),
+            );
+        }
+        // Primary cursor. When the alt screen is live this is the position
+        // DEC 1049 will restore on exit.
+        let primary_cursor = if on_alt {
+            st.saved_primary_cursor.unwrap_or(st.cursor)
+        } else {
+            st.cursor
+        };
+        out.extend_from_slice(
+            format!(
+                "\x1b[{};{}H",
+                primary_cursor.row + 1,
+                primary_cursor.col + 1
+            )
+            .as_bytes(),
+        );
+
+        if on_alt {
+            out.extend_from_slice(b"\x1b[?1049h");
+            let (rows, cols) = (st.grid.rows(), st.grid.cols());
+            for r in 0..rows {
+                let cells = (0..cols).filter_map(|c| st.grid.cell(r, c));
+                dump_row(&mut out, cells, &mut sgr);
+                if r + 1 < rows {
+                    out.extend_from_slice(b"\r\n");
+                }
+            }
+            out.extend_from_slice(b"\x1b[0m");
+            if st.scroll_top != 0 || st.scroll_bottom + 1 != st.rows {
+                out.extend_from_slice(
+                    format!("\x1b[{};{}r", st.scroll_top + 1, st.scroll_bottom + 1).as_bytes(),
+                );
+            }
+            out.extend_from_slice(
+                format!("\x1b[{};{}H", st.cursor.row + 1, st.cursor.col + 1).as_bytes(),
+            );
+        }
+
+        // Modes.
+        let m = st.mode;
+        if m.contains(TermMode::APPLICATION_CURSOR) {
+            out.extend_from_slice(b"\x1b[?1h");
+        }
+        if !m.contains(TermMode::AUTOWRAP) {
+            out.extend_from_slice(b"\x1b[?7l");
+        }
+        if m.contains(TermMode::MOUSE_X10) {
+            out.extend_from_slice(b"\x1b[?9h");
+        }
+        if m.contains(TermMode::MOUSE_CLICK) {
+            out.extend_from_slice(b"\x1b[?1000h");
+        }
+        if m.contains(TermMode::MOUSE_BUTTON) {
+            out.extend_from_slice(b"\x1b[?1002h");
+        }
+        if m.contains(TermMode::MOUSE_MOTION) {
+            out.extend_from_slice(b"\x1b[?1003h");
+        }
+        if m.contains(TermMode::MOUSE_SGR) {
+            out.extend_from_slice(b"\x1b[?1006h");
+        }
+        if m.contains(TermMode::FOCUS_REPORT) {
+            out.extend_from_slice(b"\x1b[?1004h");
+        }
+        if m.contains(TermMode::BRACKETED_PASTE) {
+            out.extend_from_slice(b"\x1b[?2004h");
+        }
+        let flags = st.kitty_flags();
+        if flags != 0 {
+            out.extend_from_slice(format!("\x1b[={flags};1u").as_bytes());
+        }
+        if st.g0_charset == Charset::DecSpecialGraphics {
+            out.extend_from_slice(b"\x1b(0");
+        }
+        let decscusr = match (st.cursor_style.shape, st.cursor_style.blink) {
+            (CursorShape::Block, true) => 1,
+            (CursorShape::Block, false) => 2,
+            (CursorShape::Underline, true) => 3,
+            (CursorShape::Underline, false) => 4,
+            (CursorShape::Bar, true) => 5,
+            (CursorShape::Bar, false) => 6,
+        };
+        out.extend_from_slice(format!("\x1b[{decscusr} q").as_bytes());
+        if !st.title.is_empty() {
+            out.extend_from_slice(b"\x1b]2;");
+            out.extend_from_slice(st.title.as_bytes());
+            out.extend_from_slice(b"\x1b\\");
+        }
+        // Pending attributes for whatever the program prints next.
+        let mut want = SgrState::default();
+        want.set(st.cursor.fg, st.cursor.bg, st.cursor.ul, st.cursor.flags);
+        want.emit(&mut out);
+        if m.contains(TermMode::CURSOR_HIDDEN) {
+            out.extend_from_slice(b"\x1b[?25l");
+        } else {
+            out.extend_from_slice(b"\x1b[?25h");
+        }
+        out
     }
 
     /// Drain accumulated terminal-side responses (DA / DSR / OSC color
@@ -1942,6 +2221,108 @@ impl Perform for State {
 mod tests {
     use super::*;
     use crate::cell::UnderlineStyle;
+
+    fn roundtrip(rows: u16, cols: u16, input: &[u8]) -> (Term, Term) {
+        let mut a = Term::new(rows, cols);
+        a.feed(input);
+        let dump = a.dump_state();
+        let mut b = Term::new(rows, cols);
+        b.feed(&dump);
+        (a, b)
+    }
+
+    fn same_visible(a: &Term, b: &Term) {
+        let (rows, cols) = a.size();
+        for r in 0..rows {
+            for c in 0..cols {
+                let ca = a.cell(r, c).unwrap();
+                let cb = b.cell(r, c).unwrap();
+                let norm = |s: &str| {
+                    if s == " " {
+                        String::new()
+                    } else {
+                        s.to_string()
+                    }
+                };
+                assert_eq!(
+                    norm(ca.contents()),
+                    norm(cb.contents()),
+                    "text at ({r},{c})"
+                );
+                assert_eq!(ca.fg(), cb.fg(), "fg at ({r},{c})");
+                assert_eq!(ca.bg(), cb.bg(), "bg at ({r},{c})");
+                assert_eq!(ca.flags, cb.flags, "flags at ({r},{c})");
+            }
+        }
+        assert_eq!(a.cursor(), b.cursor(), "cursor");
+    }
+
+    #[test]
+    fn dump_roundtrips_text_colors_and_cursor() {
+        let (a, b) = roundtrip(
+            3,
+            12,
+            b"\x1b[31mred\x1b[0m plain\r\n\x1b[1;44mB\x1b[0m\x1b[4:3mcurly\x1b[0m\r\nx\x1b[2;4H",
+        );
+        same_visible(&a, &b);
+        assert_eq!(b.cursor(), (1, 3));
+    }
+
+    #[test]
+    fn dump_roundtrips_alt_screen_and_restores_primary() {
+        let (a, mut b) = roundtrip(4, 10, b"main\x1b[?1049h\x1b[2;3Halt\x1b[?1000h\x1b[?1006h");
+        assert!(a.state.mode.contains(TermMode::ALT_SCREEN));
+        assert!(b.state.mode.contains(TermMode::ALT_SCREEN));
+        same_visible(&a, &b);
+        assert_eq!(b.mouse_mode(), MouseMode::Click);
+        assert!(b.mouse_sgr());
+        b.feed(b"\x1b[?1049l");
+        assert_eq!(b.cell(0, 0).unwrap().contents(), "m");
+        assert_eq!(b.cell(0, 3).unwrap().contents(), "n");
+        assert_eq!(b.cursor(), (0, 4), "primary cursor restored");
+    }
+
+    #[test]
+    fn dump_roundtrips_scrollback() {
+        let (a, b) = roundtrip(2, 8, b"one\r\ntwo\r\nthree\r\nfour");
+        assert_eq!(a.scrollback_len(), 2);
+        assert_eq!(b.scrollback_len(), 2);
+        same_visible(&a, &b);
+        let mut b = b;
+        b.scroll_history_up(2);
+        assert_eq!(b.cell(0, 0).unwrap().contents(), "o");
+        assert_eq!(b.cell(1, 0).unwrap().contents(), "t");
+    }
+
+    #[test]
+    fn dump_roundtrips_modes_and_cursor_style() {
+        let (a, b) = roundtrip(
+            2,
+            8,
+            b"\x1b[?1h\x1b[?2004h\x1b[?1004h\x1b[?25l\x1b[5 q\x1b]2;hi\x1b\\\x1b[>1u\x1b[1mQ",
+        );
+        assert_eq!(a.state.mode, b.state.mode);
+        assert!(b.app_cursor());
+        assert!(b.bracketed_paste());
+        assert!(b.focus_reporting());
+        assert!(!b.cursor_visible());
+        assert_eq!(b.cursor_style().shape, CursorShape::Bar);
+        assert_eq!(b.title(), "hi");
+        assert_eq!(b.kitty_keyboard_flags(), 1);
+        // Pending SGR carries over: the next char is bold.
+        let mut b = b;
+        b.feed(b"Z");
+        assert!(b.cell(0, 1).unwrap().bold());
+    }
+
+    #[test]
+    fn dump_trims_trailing_blanks_but_keeps_colored_ones() {
+        let mut t = Term::new(1, 10);
+        t.feed(b"ab\x1b[42m  \x1b[0m");
+        let d = t.dump_state();
+        let s = String::from_utf8_lossy(&d);
+        assert!(s.contains("ab\x1b[0;42m  "), "{s:?}");
+    }
 
     #[test]
     fn underline_styles_and_color() {
