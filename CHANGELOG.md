@@ -4,6 +4,57 @@ All notable changes to pyre will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); pyre follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Phase 0 + 1 of [docs/plans/daily-driver.md](docs/plans/daily-driver.md):
+the terminal-correctness work needed to run nvim, emacs and lazygit
+in pyre all day.
+
+### Added
+
+- Kitty keyboard protocol, level 1 (disambiguate escape codes):
+  push / pop / set / query with one flag stack per screen. Esc and
+  every Ctrl / Alt modified key become `CSI codepoint ; mods u` when
+  an app opts in.
+- Modifier parameters on arrows / Home / End / F-keys / tilde keys
+  (`CSI 1 ; m A`), so Ctrl+Arrow word-jump, Shift+Arrow and
+  Alt+Arrow reach the application. DECCKM `ESC O` forms honoured.
+  Ctrl+Backspace, F13–F20.
+- Mouse forwarding: press / release / drag / motion go to any app
+  that asked for DEC 1000 / 1002 / 1003 (SGR or X10 encoding), with
+  Shift as the "select anyway" override. Middle / right buttons too.
+- DEC 1004 focus reporting (`CSI I` / `CSI O`) on window focus and
+  when focus moves between panes.
+- DEC 2026 synchronized output: a TUI's repaint is held until ESU
+  and drawn in one frame. 1 s / 4 MiB safety release.
+- DECRQM replies for every tracked DEC mode.
+- Underline styles (double, curly, dotted, dashed) and colour
+  (SGR 58 / 59); strikethrough and hidden are now drawn.
+- `[shell] program` and `[shell] login` in `config.toml`. Login
+  shell defaults on for macOS so `path_helper` runs.
+- New panes open in the source pane's cwd; restored sessions respawn
+  each shell in its saved cwd; fresh sessions start in `$HOME`.
+- Release-version handshake: a daemon from another release replies
+  `VersionMismatch`, persists and exits, and the client spawns the
+  matching `pyred` next to its own binary. Upgrading no longer kills
+  the window silently. Protocol version is now 2.
+- CI runs `cargo fmt --check` and `cargo clippy -D warnings`.
+
+### Fixed
+
+- `CSI > 1 u` (nvim / fish / helix startup) ran DECRC and jumped the
+  cursor; `CSI > 4 ; 2 m` (modifyOtherKeys) was applied as SGR
+  underline + faint.
+- A wide character printed in the last column overwrote it instead
+  of wrapping; U+FE0F emoji presentation stayed one cell wide; ZWJ
+  emoji sequences split across cells.
+- Reachable panic when a staged diff path contained a multi-byte
+  character at the hint bar's truncation point.
+- Bracketed paste strips an embedded end marker.
+- `pane_exit` integration test was flaky under parallel load.
+- Docs: probe script that nothing generates, `⌘⇧m` / `⌘t`,
+  `[mouse]`, palette `rename` semantics, AI prompt's wipe chord.
+
 ## [1.0.0] — 2026-05-25
 
 The daily-driver milestone. No functional changes from 0.1.4 — the

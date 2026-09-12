@@ -10,6 +10,14 @@ platforms build from source. No CI runner minutes spent.
   internal refactors with no user-facing surface change.
 - **Minor** (`0.x.0 → 0.y.0`) — new chords, new slash commands,
   new providers, new config keys (with defaults). Backward-compatible.
+- **Any change to `ClientMsg` / `ServerMsg` / `LayoutSnapshot`** —
+  bump `PROTOCOL_VERSION` in `crates/pyre-protocol/src/lib.rs` in the
+  same commit. postcard encodes enum variants by index, so a daemon
+  that doesn't know a variant decodes garbage instead of failing; the
+  handshake number is the only guard. Append new variants at the end
+  of the enum. (The release-version check in the handshake catches
+  the common "upgraded pyre, old pyred still running" case, but it
+  can't help two builds that share a version string.)
 - **Major** (`x.0.0 → y.0.0`) — protocol breakage, config schema
   rewrites, removed / renamed chords. Bumped rarely.
 

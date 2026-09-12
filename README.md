@@ -370,6 +370,10 @@ blink_ms = 500
 [mouse]
 enabled = true                 # drag-select, click-to-focus, divider drag
 
+[shell]
+# program = "/opt/homebrew/bin/fish"   # default: $SHELL
+login = true                   # `-l`; default true on macOS, false elsewhere
+
 [ai]
 default = "ollama"
 # [ai.providers.<name>] — see AI sidecar section.
