@@ -148,8 +148,7 @@ enum ApcState {
 /// (still need to be png-decoded by the renderer); `Rgb` / `Rgba` are raw
 /// pixel data already laid out as width × height. We only emit a
 /// `KittyImage` once all chunks of a transmission have arrived.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KittyFormat {
     #[default]
     Png,
@@ -231,7 +230,6 @@ struct PendingTransmission {
     placement_id: u32,
     image_number: u32,
 }
-
 
 impl ApcScanner {
     /// Feed one byte through the APC filter, releasing zero, one, or two
@@ -451,7 +449,10 @@ impl Term {
             // scrolled-off row.
             let hist_len = self.state.history.len();
             let idx = hist_len.checked_sub(offset)? + r;
-            self.state.history.get(idx).and_then(|row_cells| row_cells.get(col as usize))
+            self.state
+                .history
+                .get(idx)
+                .and_then(|row_cells| row_cells.get(col as usize))
         } else {
             self.state.grid.cell((r - offset) as u16, col)
         }
@@ -646,10 +647,7 @@ impl State {
             });
             return;
         }
-        let entry = self
-            .kitty_pending
-            .entry(id)
-            .or_default();
+        let entry = self.kitty_pending.entry(id).or_default();
         entry.payload.extend_from_slice(&chunk);
         // Header fields can repeat across chunks; the *first* chunk is
         // authoritative (the spec recommends only setting them there).
@@ -688,32 +686,33 @@ impl State {
             entry.image_number = image_number;
         }
         if more == 0
-            && let Some(done) = self.kitty_pending.remove(&id) {
-                self.pending_kitty_images.push(KittyImage {
-                    id,
-                    payload: done.payload,
-                    format: done.format,
-                    action: done.action,
-                    raw_width: done.raw_width,
-                    raw_height: done.raw_height,
-                    place_row: self.cursor.row,
-                    place_col: self.cursor.col,
-                    cells_w: done.cells_w,
-                    cells_h: done.cells_h,
-                    z_index: done.z_index,
-                    delete_spec: done.delete_spec,
-                    offset_x: done.offset_x,
-                    offset_y: done.offset_y,
-                    placement_id: done.placement_id,
-                    image_number: done.image_number,
-                });
-                // Quiet level 0 = "respond on success", 1 = "no OK,
-                // errors only", 2 = "silence". We honour 2 by skipping
-                // here; everything else gets an OK on the PTY.
-                if quiet < 2 {
-                    self.send_kitty_ok(id, image_number);
-                }
+            && let Some(done) = self.kitty_pending.remove(&id)
+        {
+            self.pending_kitty_images.push(KittyImage {
+                id,
+                payload: done.payload,
+                format: done.format,
+                action: done.action,
+                raw_width: done.raw_width,
+                raw_height: done.raw_height,
+                place_row: self.cursor.row,
+                place_col: self.cursor.col,
+                cells_w: done.cells_w,
+                cells_h: done.cells_h,
+                z_index: done.z_index,
+                delete_spec: done.delete_spec,
+                offset_x: done.offset_x,
+                offset_y: done.offset_y,
+                placement_id: done.placement_id,
+                image_number: done.image_number,
+            });
+            // Quiet level 0 = "respond on success", 1 = "no OK,
+            // errors only", 2 = "silence". We honour 2 by skipping
+            // here; everything else gets an OK on the PTY.
+            if quiet < 2 {
+                self.send_kitty_ok(id, image_number);
             }
+        }
     }
 
     /// Append a Kitty graphics protocol OK response to `pending_response`.
@@ -772,12 +771,7 @@ impl State {
             let cols = self.cols as usize;
             for r in 0..n {
                 let row_cells: Vec<Cell> = (0..cols)
-                    .map(|c| {
-                        self.grid
-                            .cell(r, c as u16)
-                            .cloned()
-                            .unwrap_or_default()
-                    })
+                    .map(|c| self.grid.cell(r, c as u16).cloned().unwrap_or_default())
                     .collect();
                 self.history.push_back(row_cells);
                 if self.history.len() > self.max_history {
@@ -1056,7 +1050,7 @@ impl State {
         let col = self.cursor.col;
         let cols = self.cols;
         match n {
-            0 => self.grid.clear_range(row, col, cols),  // cursor → end
+            0 => self.grid.clear_range(row, col, cols), // cursor → end
             1 => self.grid.clear_range(row, 0, col + 1), // start → cursor (inclusive)
             2 => self.grid.clear_row(row),
             _ => {}
@@ -1096,11 +1090,7 @@ impl State {
         let n = n.max(1).min(cols - col);
         // Shift cells from `col..cols-n` to `col+n..cols`, blank `col..col+n`.
         for c in (col + n..cols).rev() {
-            let src = self
-                .grid
-                .cell(row, c - n)
-                .cloned()
-                .unwrap_or_default();
+            let src = self.grid.cell(row, c - n).cloned().unwrap_or_default();
             if let Some(dst) = self.grid.cell_mut(row, c) {
                 *dst = src;
             }
@@ -1117,11 +1107,7 @@ impl State {
         }
         let n = n.max(1).min(cols - col);
         for c in col..cols - n {
-            let src = self
-                .grid
-                .cell(row, c + n)
-                .cloned()
-                .unwrap_or_default();
+            let src = self.grid.cell(row, c + n).cloned().unwrap_or_default();
             if let Some(dst) = self.grid.cell_mut(row, c) {
                 *dst = src;
             }
@@ -1283,13 +1269,7 @@ impl Perform for State {
         }
     }
 
-    fn csi_dispatch(
-        &mut self,
-        params: &Params,
-        intermediates: &[u8],
-        _ignore: bool,
-        action: char,
-    ) {
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
         // DECSCUSR: CSI Ps SP q  (the space is in `intermediates`).
         if action == 'q' && intermediates.first() == Some(&b' ') {
             let p = params
@@ -1310,11 +1290,7 @@ impl Perform for State {
         // same reason `TERM_PROGRAM` does — feature-parity with their
         // Kitty graphics implementation, no kitten-specific extras.
         if action == 'q' && intermediates.first() == Some(&b'>') {
-            let resp = concat!(
-                "\x1bP>|ghostty ",
-                env!("CARGO_PKG_VERSION"),
-                "\x1b\\",
-            );
+            let resp = concat!("\x1bP>|ghostty ", env!("CARGO_PKG_VERSION"), "\x1b\\",);
             self.pending_response.extend_from_slice(resp.as_bytes());
             return;
         }
@@ -1684,7 +1660,10 @@ mod tests {
         assert_eq!(t.cell(0, 1).unwrap().fg(), Color::Named(NamedColor::Green));
         assert_eq!(t.cell(0, 2).unwrap().fg(), Color::Named(NamedColor::Yellow));
         assert_eq!(t.cell(0, 3).unwrap().fg(), Color::Named(NamedColor::Blue));
-        assert_eq!(t.cell(0, 4).unwrap().fg(), Color::Named(NamedColor::Magenta));
+        assert_eq!(
+            t.cell(0, 4).unwrap().fg(),
+            Color::Named(NamedColor::Magenta)
+        );
         assert_eq!(t.cell(0, 5).unwrap().fg(), Color::Named(NamedColor::Cyan));
     }
 
@@ -1805,7 +1784,11 @@ mod tests {
         t.feed(b"\x1b]11;?\x1b\\");
         let resp = t.take_responses();
         let s = String::from_utf8_lossy(&resp);
-        assert!(s.contains("11;rgb:1111/2222/3333"), "unexpected resp: {}", s);
+        assert!(
+            s.contains("11;rgb:1111/2222/3333"),
+            "unexpected resp: {}",
+            s
+        );
     }
 
     #[test]
@@ -2025,7 +2008,10 @@ mod tests {
             "no kitty OK in response: {s:?}"
         );
         assert!(s.contains("\x1b[?62;4"), "no DA1 sixel cap: {s:?}");
-        assert!(s.ends_with("\x1b[0n") || s.contains("\x1b[0n"), "no DSR 5 reply: {s:?}");
+        assert!(
+            s.ends_with("\x1b[0n") || s.contains("\x1b[0n"),
+            "no DSR 5 reply: {s:?}"
+        );
     }
 
     #[test]

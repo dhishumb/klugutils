@@ -49,10 +49,9 @@ async fn split_pane_emits_layout_with_two_leaves() {
 
     let sock = tmp.join("pyre/sock");
     for _ in 0..100 {
-        if sock.exists()
-            && UnixStream::connect(&sock).await.is_ok() {
-                break;
-            }
+        if sock.exists() && UnixStream::connect(&sock).await.is_ok() {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     assert!(sock.exists(), "socket missing at {sock:?}");
@@ -109,15 +108,18 @@ async fn split_pane_emits_layout_with_two_leaves() {
         // the split itself) and possibly a flurry of PaneOutput as the new
         // shell prints its prompt. Find the first Layout.
         for _ in 0..40 {
-            if let Ok(Ok(msg)) =
-                timeout(Duration::from_millis(250), read_frame::<_, ServerMsg>(&mut r))
-                    .await
-                && let ServerMsg::Layout(snap) = msg {
-                    assert_eq!(count_leaves(&snap.tree), 2);
-                    // The new pane should be focused.
-                    assert_ne!(snap.focused, pane0);
-                    return;
-                }
+            if let Ok(Ok(msg)) = timeout(
+                Duration::from_millis(250),
+                read_frame::<_, ServerMsg>(&mut r),
+            )
+            .await
+                && let ServerMsg::Layout(snap) = msg
+            {
+                assert_eq!(count_leaves(&snap.tree), 2);
+                // The new pane should be focused.
+                assert_ne!(snap.focused, pane0);
+                return;
+            }
         }
         panic!("never received a Layout with two leaves");
     })

@@ -19,9 +19,7 @@
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use pyre_protocol::{
-    ClientMsg, Hello, PROTOCOL_VERSION, ServerMsg, read_frame, write_frame,
-};
+use pyre_protocol::{ClientMsg, Hello, PROTOCOL_VERSION, ServerMsg, read_frame, write_frame};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
@@ -51,10 +49,9 @@ fn spawn_daemon(tmp: &std::path::Path) -> Child {
 
 async fn wait_for_socket(sock: &std::path::Path) {
     for _ in 0..100 {
-        if sock.exists()
-            && UnixStream::connect(sock).await.is_ok() {
-                return;
-            }
+        if sock.exists() && UnixStream::connect(sock).await.is_ok() {
+            return;
+        }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     panic!("socket never became reachable at {sock:?}");
@@ -128,17 +125,25 @@ async fn scrollback_restored_after_daemon_restart() {
         let mut accum: Vec<u8> = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
-            if let Ok(Ok(ServerMsg::PaneOutput { bytes, .. })) =
-                timeout(Duration::from_millis(200), read_frame::<_, ServerMsg>(&mut r)).await
+            if let Ok(Ok(ServerMsg::PaneOutput { bytes, .. })) = timeout(
+                Duration::from_millis(200),
+                read_frame::<_, ServerMsg>(&mut r),
+            )
+            .await
             {
                 accum.extend_from_slice(&bytes);
-                if accum.windows(b"PYRE_MARKER_42".len()).any(|w| w == b"PYRE_MARKER_42") {
+                if accum
+                    .windows(b"PYRE_MARKER_42".len())
+                    .any(|w| w == b"PYRE_MARKER_42")
+                {
                     break;
                 }
             }
         }
         assert!(
-            accum.windows(b"PYRE_MARKER_42".len()).any(|w| w == b"PYRE_MARKER_42"),
+            accum
+                .windows(b"PYRE_MARKER_42".len())
+                .any(|w| w == b"PYRE_MARKER_42"),
             "marker not observed live before kill"
         );
     })
@@ -164,8 +169,13 @@ async fn scrollback_restored_after_daemon_restart() {
         let (mut r, _w, _pane) = hello_and_attach(&sock, "sb").await;
         let mut accum: Vec<u8> = Vec::new();
         for _ in 0..20 {
-            if let Ok(Ok(ServerMsg::PaneReplay { bytes, .. } | ServerMsg::PaneOutput { bytes, .. })) =
-                timeout(Duration::from_millis(150), read_frame::<_, ServerMsg>(&mut r)).await
+            if let Ok(Ok(
+                ServerMsg::PaneReplay { bytes, .. } | ServerMsg::PaneOutput { bytes, .. },
+            )) = timeout(
+                Duration::from_millis(150),
+                read_frame::<_, ServerMsg>(&mut r),
+            )
+            .await
             {
                 accum.extend_from_slice(&bytes);
             }

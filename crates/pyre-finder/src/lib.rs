@@ -138,9 +138,10 @@ pub fn search(root: &Path, pattern: &str, max_results: usize) -> Vec<SearchHit> 
 /// shell integration, so users get the same semantics as `fd | fzf`.
 pub fn walk_files(root: &Path) -> Vec<String> {
     if let Some(bin) = fd_or_fdfind()
-        && let Some(items) = walk_with_fd(bin, root) {
-            return items;
-        }
+        && let Some(items) = walk_with_fd(bin, root)
+    {
+        return items;
+    }
     walk_with_ignore(root)
 }
 

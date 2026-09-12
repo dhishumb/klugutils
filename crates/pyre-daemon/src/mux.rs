@@ -151,8 +151,7 @@ impl Pane {
         // integration block that conflicts with pyre — drop back to
         // `pyre` to keep the env clean at the cost of image-preview
         // tools needing manual configuration.
-        let term_program =
-            std::env::var("PYRE_TERM_PROGRAM").unwrap_or_else(|_| "ghostty".into());
+        let term_program = std::env::var("PYRE_TERM_PROGRAM").unwrap_or_else(|_| "ghostty".into());
         cmd.env("TERM_PROGRAM", &term_program);
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
         if term_program == "ghostty" || std::env::var("PYRE_KITTY_HINT").is_ok() {
@@ -267,9 +266,10 @@ impl Pane {
 
     pub fn kill(&self) {
         if let Ok(mut guard) = self.child.lock()
-            && let Some(c) = guard.as_mut() {
-                let _ = c.kill();
-            }
+            && let Some(c) = guard.as_mut()
+        {
+            let _ = c.kill();
+        }
     }
 }
 
@@ -321,9 +321,10 @@ impl Session {
         let mut out = Vec::with_capacity(self.panes.len());
         for id in leaves(&self.tree) {
             if let Some(p) = self.panes.get(&id)
-                && let Ok(r) = p.replay.lock() {
-                    out.push((id, r.clone()));
-                }
+                && let Ok(r) = p.replay.lock()
+            {
+                out.push((id, r.clone()));
+            }
         }
         out
     }
@@ -429,10 +430,7 @@ impl Mux {
         // a small reset-prelude appended so a daemon kill while the
         // user was inside nvim/less/etc doesn't restore them to a stale
         // alt-screen with no live process inside it.
-        let saved_replays = self
-            .storage
-            .load_replays(name)
-            .unwrap_or_default();
+        let saved_replays = self.storage.load_replays(name).unwrap_or_default();
         let mut mapping: HashMap<PaneId, PaneId> = HashMap::new();
         let mut panes: HashMap<PaneId, Arc<Pane>> = HashMap::new();
         for old_id in &saved_leaves {
@@ -450,12 +448,13 @@ impl Mux {
             //     visible separator so the user knows where the old
             //     content ends and the new shell starts.
             if let Some(prev_bytes) = saved_replays.get(old_id)
-                && let Ok(mut r) = pane.replay.lock() {
-                    r.extend_from_slice(prev_bytes);
-                    r.extend_from_slice(
-                        b"\x1b[?1049l\r\n\x1b[2m[restored from previous session]\x1b[0m\r\n",
-                    );
-                }
+                && let Ok(mut r) = pane.replay.lock()
+            {
+                r.extend_from_slice(prev_bytes);
+                r.extend_from_slice(
+                    b"\x1b[?1049l\r\n\x1b[2m[restored from previous session]\x1b[0m\r\n",
+                );
+            }
             panes.insert(new_id, Arc::new(pane));
         }
         // Disk side: keep the saved replay around. `periodic_flush`
@@ -472,9 +471,7 @@ impl Mux {
         let pane_names = saved
             .pane_names
             .iter()
-            .filter_map(|(old, name)| {
-                mapping.get(old).map(|new| (*new, name.clone()))
-            })
+            .filter_map(|(old, name)| mapping.get(old).map(|new| (*new, name.clone())))
             .collect();
         Ok(Session {
             name: name.to_string(),

@@ -4,9 +4,7 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use pyre_protocol::{
-    ClientMsg, Hello, PROTOCOL_VERSION, ServerMsg, read_frame, write_frame,
-};
+use pyre_protocol::{ClientMsg, Hello, PROTOCOL_VERSION, ServerMsg, read_frame, write_frame};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
@@ -43,10 +41,9 @@ async fn shell_exit_emits_pane_exit() {
 
     let sock = tmp.join("pyre/sock");
     for _ in 0..100 {
-        if sock.exists()
-            && UnixStream::connect(&sock).await.is_ok() {
-                break;
-            }
+        if sock.exists() && UnixStream::connect(&sock).await.is_ok() {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     assert!(sock.exists(), "socket missing");
@@ -100,12 +97,16 @@ async fn shell_exit_emits_pane_exit() {
         // with an unrelated frame.
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
-            if let Ok(Ok(msg)) =
-                timeout(Duration::from_millis(100), read_frame::<_, ServerMsg>(&mut r)).await
-                && let ServerMsg::PaneExit { pane: p, .. } = msg {
-                    assert_eq!(p, pane);
-                    return;
-                }
+            if let Ok(Ok(msg)) = timeout(
+                Duration::from_millis(100),
+                read_frame::<_, ServerMsg>(&mut r),
+            )
+            .await
+                && let ServerMsg::PaneExit { pane: p, .. } = msg
+            {
+                assert_eq!(p, pane);
+                return;
+            }
         }
         panic!("never saw PaneExit");
     })

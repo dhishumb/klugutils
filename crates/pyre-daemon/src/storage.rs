@@ -22,8 +22,8 @@ impl Storage {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create_dir_all {parent:?}"))?;
         }
-        let db = Database::create(&path)
-            .with_context(|| format!("open redb at {:?}", path.as_ref()))?;
+        let db =
+            Database::create(&path).with_context(|| format!("open redb at {:?}", path.as_ref()))?;
         // Eagerly create tables so reads never see "table not found".
         {
             let txn = db.begin_write()?;

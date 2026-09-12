@@ -207,7 +207,11 @@ impl ImagePipeline {
         height: u32,
         rgba: &[u8],
     ) -> GpuImage {
-        let size = Extent3d { width, height, depth_or_array_layers: 1 };
+        let size = Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
         let texture = device.create_texture(&TextureDescriptor {
             label: Some("pyre-image-tex"),
             size,
@@ -238,11 +242,22 @@ impl ImagePipeline {
             label: Some("pyre-image-tex-bg"),
             layout: &self.texture_bind_layout,
             entries: &[
-                BindGroupEntry { binding: 0, resource: BindingResource::TextureView(&view) },
-                BindGroupEntry { binding: 1, resource: BindingResource::Sampler(&self.sampler) },
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&self.sampler),
+                },
             ],
         });
-        GpuImage { texture, bind_group, width, height }
+        GpuImage {
+            texture,
+            bind_group,
+            width,
+            height,
+        }
     }
 
     /// Push uniforms + vertex data for this frame's draw list. The pipeline
@@ -267,12 +282,30 @@ impl ImagePipeline {
         let mut verts: Vec<Vertex> = Vec::with_capacity(draws.len() * 6);
         for d in draws {
             let (x0, y0, x1, y1) = (d.x, d.y, d.x + d.w, d.y + d.h);
-            verts.push(Vertex { pos: [x0, y0], uv: [0.0, 0.0] });
-            verts.push(Vertex { pos: [x1, y0], uv: [1.0, 0.0] });
-            verts.push(Vertex { pos: [x0, y1], uv: [0.0, 1.0] });
-            verts.push(Vertex { pos: [x1, y0], uv: [1.0, 0.0] });
-            verts.push(Vertex { pos: [x1, y1], uv: [1.0, 1.0] });
-            verts.push(Vertex { pos: [x0, y1], uv: [0.0, 1.0] });
+            verts.push(Vertex {
+                pos: [x0, y0],
+                uv: [0.0, 0.0],
+            });
+            verts.push(Vertex {
+                pos: [x1, y0],
+                uv: [1.0, 0.0],
+            });
+            verts.push(Vertex {
+                pos: [x0, y1],
+                uv: [0.0, 1.0],
+            });
+            verts.push(Vertex {
+                pos: [x1, y0],
+                uv: [1.0, 0.0],
+            });
+            verts.push(Vertex {
+                pos: [x1, y1],
+                uv: [1.0, 1.0],
+            });
+            verts.push(Vertex {
+                pos: [x0, y1],
+                uv: [0.0, 1.0],
+            });
         }
         let bytes: &[u8] = bytemuck::cast_slice(&verts);
         if bytes.len() as u64 > self.capacity {

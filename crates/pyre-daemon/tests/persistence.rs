@@ -50,10 +50,11 @@ async fn wait_for_socket(sock: &std::path::Path) {
     // entry from a previous daemon while the replacement is still binding.
     for _ in 0..100 {
         if sock.exists()
-            && let Ok(s) = UnixStream::connect(sock).await {
-                drop(s);
-                return;
-            }
+            && let Ok(s) = UnixStream::connect(sock).await
+        {
+            drop(s);
+            return;
+        }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     panic!("socket never became reachable at {sock:?}");
@@ -62,7 +63,11 @@ async fn wait_for_socket(sock: &std::path::Path) {
 async fn handshake_and_attach(
     sock: &std::path::Path,
     session: &str,
-) -> (tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf, ServerMsg) {
+) -> (
+    tokio::net::unix::OwnedReadHalf,
+    tokio::net::unix::OwnedWriteHalf,
+    ServerMsg,
+) {
     let stream = UnixStream::connect(sock).await.expect("connect");
     let (mut r, mut w) = stream.into_split();
     write_frame(
@@ -124,12 +129,16 @@ async fn split_layout_survives_daemon_restart() {
         .await
         .unwrap();
         for _ in 0..50 {
-            if let Ok(Ok(msg)) =
-                timeout(Duration::from_millis(250), read_frame::<_, ServerMsg>(&mut r)).await
-                && let ServerMsg::Layout(snap) = msg {
-                    assert_eq!(count_leaves(&snap.tree), 2);
-                    return;
-                }
+            if let Ok(Ok(msg)) = timeout(
+                Duration::from_millis(250),
+                read_frame::<_, ServerMsg>(&mut r),
+            )
+            .await
+                && let ServerMsg::Layout(snap) = msg
+            {
+                assert_eq!(count_leaves(&snap.tree), 2);
+                return;
+            }
         }
         panic!("no Layout with 2 leaves seen");
     })

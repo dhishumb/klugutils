@@ -38,9 +38,9 @@ async fn main() -> Result<()> {
     }
 
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            EnvFilter::new("info,tokio=warn")
-        }))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,tokio=warn")),
+        )
         .init();
 
     let path = sock::socket_path()?;
@@ -56,8 +56,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    let listener = UnixListener::bind(&path)
-        .with_context(|| format!("bind {path:?}"))?;
+    let listener = UnixListener::bind(&path).with_context(|| format!("bind {path:?}"))?;
     tracing::info!(?path, "pyred listening");
 
     let state_path = storage::default_path();

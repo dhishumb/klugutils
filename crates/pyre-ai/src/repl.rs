@@ -23,7 +23,9 @@ pub struct StdoutSink {
 
 impl StdoutSink {
     pub fn new() -> Self {
-        Self { buf: std::io::stdout() }
+        Self {
+            buf: std::io::stdout(),
+        }
     }
 }
 
@@ -147,15 +149,16 @@ pub async fn run(
             label = provider.label(),
         )?;
         if let Some(models) = available_models.as_ref()
-            && models.len() > 1 {
-                writeln!(
-                    out,
-                    "{dim}available: {list}  ·  override with [ai.providers.<name>].model or `/models`{reset}",
-                    dim = ansi::DIM,
-                    reset = ansi::RESET,
-                    list = models.join(", "),
-                )?;
-            }
+            && models.len() > 1
+        {
+            writeln!(
+                out,
+                "{dim}available: {list}  ·  override with [ai.providers.<name>].model or `/models`{reset}",
+                dim = ansi::DIM,
+                reset = ansi::RESET,
+                list = models.join(", "),
+            )?;
+        }
         if loaded_turns > 0 {
             writeln!(
                 out,
@@ -243,9 +246,7 @@ pub async fn run(
                     continue;
                 }
                 "models" => {
-                    if let Err(e) =
-                        select_model(&client, &mut provider, &mut stdin, rest).await
-                    {
+                    if let Err(e) = select_model(&client, &mut provider, &mut stdin, rest).await {
                         let mut out = std::io::stdout().lock();
                         writeln!(
                             out,
@@ -320,8 +321,14 @@ fn print_help_block() -> Result<()> {
         reset = ansi::RESET
     )?;
     for (k, v) in [
-        ("/models", "list installed models, then pick one by number or name"),
-        ("/reset", "clear chat history (also wipes the on-disk session log)"),
+        (
+            "/models",
+            "list installed models, then pick one by number or name",
+        ),
+        (
+            "/reset",
+            "clear chat history (also wipes the on-disk session log)",
+        ),
         ("/q · /quit", "exit the AI pane"),
         ("/help", "this list"),
     ] {
@@ -380,13 +387,14 @@ async fn select_model(
     // `/models <name>` shortcut: skip the picker UI and switch
     // immediately if the argument matches.
     if !arg.is_empty()
-        && let Some(matched) = match_model(&names, arg) {
-            set_ollama_model(provider, matched.clone());
-            print_switched(&matched)?;
-            return Ok(());
-        }
-        // Fall through and show the picker — the typed arg wasn't a
-        // valid match, but the user clearly wants the picker open.
+        && let Some(matched) = match_model(&names, arg)
+    {
+        set_ollama_model(provider, matched.clone());
+        print_switched(&matched)?;
+        return Ok(());
+    }
+    // Fall through and show the picker — the typed arg wasn't a
+    // valid match, but the user clearly wants the picker open.
 
     {
         let mut out = std::io::stdout().lock();
@@ -462,9 +470,7 @@ fn match_model(names: &[String], query: &str) -> Option<String> {
         return Some(exact.clone());
     }
     let q = query.to_ascii_lowercase();
-    let mut hits = names
-        .iter()
-        .filter(|n| n.to_ascii_lowercase().contains(&q));
+    let mut hits = names.iter().filter(|n| n.to_ascii_lowercase().contains(&q));
     let first = hits.next()?.clone();
     if hits.next().is_some() {
         // Ambiguous — refuse rather than guess wrong.
@@ -529,7 +535,13 @@ fn print_captured_selection(s: &str) -> Result<()> {
     let lines: Vec<&str> = s.lines().collect();
     let head = lines.iter().take(MAX_LINES_ECHO);
     for line in head {
-        writeln!(out, "{dim}  │ {line}{reset}", dim = ansi::DIM, reset = ansi::RESET, line = line)?;
+        writeln!(
+            out,
+            "{dim}  │ {line}{reset}",
+            dim = ansi::DIM,
+            reset = ansi::RESET,
+            line = line
+        )?;
     }
     if lines.len() > MAX_LINES_ECHO {
         writeln!(
@@ -538,14 +550,17 @@ fn print_captured_selection(s: &str) -> Result<()> {
             dim = ansi::DIM,
             reset = ansi::RESET,
             n = lines.len() - MAX_LINES_ECHO,
-            plural = if lines.len() - MAX_LINES_ECHO == 1 { "" } else { "s" },
+            plural = if lines.len() - MAX_LINES_ECHO == 1 {
+                ""
+            } else {
+                "s"
+            },
         )?;
     }
     writeln!(out)?;
     out.flush()?;
     Ok(())
 }
-
 
 async fn run_turn(
     client: &reqwest::Client,

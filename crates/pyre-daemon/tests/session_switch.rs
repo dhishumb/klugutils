@@ -5,9 +5,7 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use pyre_protocol::{
-    ClientMsg, Hello, PROTOCOL_VERSION, ServerMsg, read_frame, write_frame,
-};
+use pyre_protocol::{ClientMsg, Hello, PROTOCOL_VERSION, ServerMsg, read_frame, write_frame};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
@@ -94,15 +92,19 @@ async fn attach_switches_session_on_existing_connection() {
 
         // Skip any straggler frames from session alpha and find the new Attached.
         for _ in 0..40 {
-            if let Ok(Ok(msg)) =
-                timeout(Duration::from_millis(250), read_frame::<_, ServerMsg>(&mut r)).await
-                && let ServerMsg::Attached { layout, .. } = msg {
-                    assert_ne!(
-                        layout.focused, alpha_pane,
-                        "beta should have a different pane id from alpha"
-                    );
-                    return;
-                }
+            if let Ok(Ok(msg)) = timeout(
+                Duration::from_millis(250),
+                read_frame::<_, ServerMsg>(&mut r),
+            )
+            .await
+                && let ServerMsg::Attached { layout, .. } = msg
+            {
+                assert_ne!(
+                    layout.focused, alpha_pane,
+                    "beta should have a different pane id from alpha"
+                );
+                return;
+            }
         }
         panic!("never saw Attached for beta");
     })

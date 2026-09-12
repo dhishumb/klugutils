@@ -77,8 +77,7 @@ pub fn load(path: &Path) -> Vec<Message> {
 /// shouldn't kill the chat. Creates the parent directory lazily.
 pub fn append(path: &Path, msg: &Message) -> Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let mut f = OpenOptions::new()
         .create(true)
@@ -112,10 +111,16 @@ pub struct Persist {
 
 impl Persist {
     pub fn enabled(session: &str) -> Self {
-        Self { path: path_for(session), enabled: true }
+        Self {
+            path: path_for(session),
+            enabled: true,
+        }
     }
     pub fn disabled() -> Self {
-        Self { path: PathBuf::new(), enabled: false }
+        Self {
+            path: PathBuf::new(),
+            enabled: false,
+        }
     }
     pub fn append(&self, msg: &Message) {
         if !self.enabled {
@@ -165,10 +170,7 @@ mod tests {
     }
 
     fn tempdir() -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "pyre-ai-test-{}",
-            std::process::id()
-        ));
+        let p = std::env::temp_dir().join(format!("pyre-ai-test-{}", std::process::id()));
         std::fs::create_dir_all(&p).unwrap();
         p
     }

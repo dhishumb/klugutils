@@ -49,8 +49,9 @@ fn parse_args() -> Result<Args> {
                 a.once = Some(it.next().context("--once needs a value")?);
             }
             "--config" => {
-                a.config_path =
-                    Some(std::path::PathBuf::from(it.next().context("--config needs a path")?));
+                a.config_path = Some(std::path::PathBuf::from(
+                    it.next().context("--config needs a path")?,
+                ));
             }
             "--model" | "-m" => {
                 a.model = Some(it.next().context("--model needs a value")?);
@@ -68,14 +69,16 @@ fn parse_args() -> Result<Args> {
     // argv quoting).
     if a.provider.is_none()
         && let Ok(v) = std::env::var("PYRE_AI_PROVIDER")
-            && !v.is_empty() {
-                a.provider = Some(v);
-            }
+        && !v.is_empty()
+    {
+        a.provider = Some(v);
+    }
     if a.seed.is_none()
         && let Ok(v) = std::env::var("PYRE_AI_SEED")
-            && !v.is_empty() {
-                a.seed = Some(v);
-            }
+        && !v.is_empty()
+    {
+        a.seed = Some(v);
+    }
     Ok(a)
 }
 
@@ -106,9 +109,13 @@ fn print_help() {
     println!("  default = \"copilot\"");
     println!();
     println!("  [ai.providers.ollama]   kind = \"ollama\"");
-    println!("  [ai.providers.claude]   kind = \"anthropic\"   api_key_env = \"ANTHROPIC_API_KEY\"");
+    println!(
+        "  [ai.providers.claude]   kind = \"anthropic\"   api_key_env = \"ANTHROPIC_API_KEY\""
+    );
     println!("  [ai.providers.copilot]  kind = \"copilot\"     model = \"gpt-4o-mini\"");
-    println!("  [ai.providers.gateway]  kind = \"openai\"      url = \"https://gateway.example.com/v1\"");
+    println!(
+        "  [ai.providers.gateway]  kind = \"openai\"      url = \"https://gateway.example.com/v1\""
+    );
 }
 
 fn main() -> Result<()> {
@@ -161,7 +168,11 @@ fn main() -> Result<()> {
     // pyre-aware default.
     let system = args
         .system
-        .or_else(|| std::env::var("PYRE_AI_SYSTEM_PROMPT").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("PYRE_AI_SYSTEM_PROMPT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .or_else(|| Some(pyre_ai::DEFAULT_SYSTEM_PROMPT.to_string()));
 
     if let Some(once) = args.once {

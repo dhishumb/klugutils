@@ -135,14 +135,10 @@ impl ProviderConfig {
                 // doesn't burn paid-tier credits.
                 Ok(Provider::Copilot {
                     gh_bin: self.gh_bin.clone().unwrap_or_else(|| "gh".into()),
-                    api_url: url
-                        .unwrap_or_else(|| "https://api.githubcopilot.com".into()),
-                    token_exchange_url: self
-                        .token_exchange_url
-                        .clone()
-                        .unwrap_or_else(|| {
-                            "https://api.github.com/copilot_internal/v2/token".into()
-                        }),
+                    api_url: url.unwrap_or_else(|| "https://api.githubcopilot.com".into()),
+                    token_exchange_url: self.token_exchange_url.clone().unwrap_or_else(|| {
+                        "https://api.github.com/copilot_internal/v2/token".into()
+                    }),
                     editor_version: self
                         .editor_version
                         .clone()
@@ -152,9 +148,7 @@ impl ProviderConfig {
                         .clone()
                         .unwrap_or_else(|| "vscode-chat".into()),
                     model: model.unwrap_or_else(|| "gpt-4o-mini".into()),
-                    token_cache: std::sync::Arc::new(
-                        tokio::sync::Mutex::new(None),
-                    ),
+                    token_cache: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
                 })
             }
             other => bail!("unknown ai provider kind: {other:?}"),
@@ -209,8 +203,8 @@ impl AiConfig {
             #[serde(default)]
             ai: AiConfig,
         }
-        let parsed: Wrapper = toml::from_str(&text)
-            .with_context(|| format!("parse {}", path.display()))?;
+        let parsed: Wrapper =
+            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
         let mut ai = parsed.ai;
         if ai.providers.is_empty() {
             ai = Self::with_default_ollama();
@@ -251,9 +245,7 @@ impl AiConfig {
     /// tests can override fields without touching the production
     /// default.
     #[cfg(test)]
-    pub fn with_providers(
-        providers: HashMap<String, ProviderConfig>,
-    ) -> Self {
+    pub fn with_providers(providers: HashMap<String, ProviderConfig>) -> Self {
         Self {
             default: None,
             default_profile: None,
@@ -268,13 +260,15 @@ impl AiConfig {
     /// `[ai].default` resolution.
     pub fn active_profile(&self, override_profile: Option<&str>) -> Option<String> {
         if let Some(p) = override_profile
-            && !p.is_empty() {
-                return Some(p.to_string());
-            }
+            && !p.is_empty()
+        {
+            return Some(p.to_string());
+        }
         if let Ok(p) = std::env::var("PYRE_AI_PROFILE")
-            && !p.trim().is_empty() {
-                return Some(p.trim().to_string());
-            }
+            && !p.trim().is_empty()
+        {
+            return Some(p.trim().to_string());
+        }
         self.default_profile.clone()
     }
 
@@ -300,14 +294,14 @@ impl AiConfig {
         // a `[ai].default` that might not be the right machine.
         if let Some(name) = profile_name.as_ref()
             && !self.profiles.contains_key(name)
-                && override_profile.map(|s| !s.is_empty()).unwrap_or(false)
-            {
-                bail!(
-                    "profile {name:?} not found under [ai.profiles]; \
+            && override_profile.map(|s| !s.is_empty()).unwrap_or(false)
+        {
+            bail!(
+                "profile {name:?} not found under [ai.profiles]; \
                      known: {:?}",
-                    self.profiles.keys().collect::<Vec<_>>()
-                );
-            }
+                self.profiles.keys().collect::<Vec<_>>()
+            );
+        }
 
         let provider_name = override_provider
             .map(|s| s.to_string())
@@ -354,7 +348,9 @@ mod tests {
         let mut cfg = AiConfig::with_providers(providers);
         cfg.profiles.insert(
             "home".into(),
-            ProfileConfig { default: Some("claude".into()) },
+            ProfileConfig {
+                default: Some("claude".into()),
+            },
         );
         cfg.default_profile = Some("home".into());
         let (name, profile, _provider) = cfg.pick(None, None).unwrap();
@@ -370,7 +366,9 @@ mod tests {
         let mut cfg = AiConfig::with_providers(providers);
         cfg.profiles.insert(
             "home".into(),
-            ProfileConfig { default: Some("claude".into()) },
+            ProfileConfig {
+                default: Some("claude".into()),
+            },
         );
         cfg.default_profile = Some("home".into());
         let (name, _, _) = cfg.pick(Some("ollama"), None).unwrap();
@@ -397,4 +395,3 @@ mod tests {
         assert!(profile.is_none());
     }
 }
-

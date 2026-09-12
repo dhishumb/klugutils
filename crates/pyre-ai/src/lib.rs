@@ -77,13 +77,22 @@ pub struct Message {
 
 impl Message {
     pub fn user(s: impl Into<String>) -> Self {
-        Self { role: "user".into(), content: s.into() }
+        Self {
+            role: "user".into(),
+            content: s.into(),
+        }
     }
     pub fn assistant(s: impl Into<String>) -> Self {
-        Self { role: "assistant".into(), content: s.into() }
+        Self {
+            role: "assistant".into(),
+            content: s.into(),
+        }
     }
     pub fn system(s: impl Into<String>) -> Self {
-        Self { role: "system".into(), content: s.into() }
+        Self {
+            role: "system".into(),
+            content: s.into(),
+        }
     }
 }
 
@@ -100,9 +109,21 @@ pub trait TokenSink: Send {
 /// streaming loop per back-end.
 #[derive(Debug, Clone)]
 pub enum Provider {
-    Ollama { url: String, model: String },
-    Anthropic { url: String, api_key: String, model: String, max_tokens: u32 },
-    Openai { url: String, api_key: String, model: String },
+    Ollama {
+        url: String,
+        model: String,
+    },
+    Anthropic {
+        url: String,
+        api_key: String,
+        model: String,
+        max_tokens: u32,
+    },
+    Openai {
+        url: String,
+        api_key: String,
+        model: String,
+    },
     /// GitHub Copilot Chat. Uses the `gh` CLI to fetch a GitHub
     /// token, exchanges it for a short-lived Copilot session token,
     /// and streams via the (OpenAI-compatible) Copilot chat endpoint.
@@ -153,10 +174,7 @@ impl Provider {
     /// names in the order the server lists them (which Ollama keeps
     /// most-recently-modified first). Bails on a network error so the
     /// caller can surface "is ollama running?" to the user.
-    pub async fn list_ollama_models(
-        client: &reqwest::Client,
-        url: &str,
-    ) -> Result<Vec<String>> {
+    pub async fn list_ollama_models(client: &reqwest::Client, url: &str) -> Result<Vec<String>> {
         let endpoint = format!("{}/api/tags", url.trim_end_matches('/'));
         let resp = client
             .get(&endpoint)
@@ -184,17 +202,12 @@ impl Provider {
     /// model the server reports. Returns the resolved model name + the
     /// full list (so the caller can show "available models" in the
     /// banner). No-op for providers that already know their model.
-    pub async fn resolve_model(
-        &mut self,
-        client: &reqwest::Client,
-    ) -> Result<Option<Vec<String>>> {
+    pub async fn resolve_model(&mut self, client: &reqwest::Client) -> Result<Option<Vec<String>>> {
         match self {
             Self::Ollama { url, model } if model.is_empty() => {
                 let models = Self::list_ollama_models(client, url).await?;
                 if models.is_empty() {
-                    bail!(
-                        "ollama at {url}: no models installed — try `ollama pull llama3.2`"
-                    );
+                    bail!("ollama at {url}: no models installed — try `ollama pull llama3.2`");
                 }
                 *model = models[0].clone();
                 Ok(Some(models))
@@ -210,15 +223,18 @@ impl Provider {
         out: &mut dyn TokenSink,
     ) -> Result<()> {
         match self {
-            Self::Ollama { url, model } => {
-                stream_ollama(client, url, model, messages, out).await
-            }
-            Self::Anthropic { url, api_key, model, max_tokens } => {
-                stream_anthropic(client, url, api_key, model, *max_tokens, messages, out).await
-            }
-            Self::Openai { url, api_key, model } => {
-                stream_openai(client, url, api_key, model, messages, out).await
-            }
+            Self::Ollama { url, model } => stream_ollama(client, url, model, messages, out).await,
+            Self::Anthropic {
+                url,
+                api_key,
+                model,
+                max_tokens,
+            } => stream_anthropic(client, url, api_key, model, *max_tokens, messages, out).await,
+            Self::Openai {
+                url,
+                api_key,
+                model,
+            } => stream_openai(client, url, api_key, model, messages, out).await,
             Self::Copilot {
                 gh_bin,
                 api_url,
@@ -279,7 +295,11 @@ async fn stream_ollama(
     out: &mut dyn TokenSink,
 ) -> Result<()> {
     let url = format!("{}/api/chat", base_url.trim_end_matches('/'));
-    let req = OllamaReq { model, messages, stream: true };
+    let req = OllamaReq {
+        model,
+        messages,
+        stream: true,
+    };
     let resp = client
         .post(&url)
         .json(&req)
@@ -315,9 +335,10 @@ async fn stream_ollama(
                 bail!("ollama error: {err}");
             }
             if let Some(msg) = parsed.message
-                && !msg.content.is_empty() {
-                    out.token(&msg.content)?;
-                }
+                && !msg.content.is_empty()
+            {
+                out.token(&msg.content)?;
+            }
             if parsed.done {
                 break;
             }
@@ -355,7 +376,9 @@ async fn stream_anthropic(
     out: &mut dyn TokenSink,
 ) -> Result<()> {
     if api_key.is_empty() {
-        bail!("anthropic: api_key is empty (set ANTHROPIC_API_KEY or [ai.providers.<name>] api_key_env)");
+        bail!(
+            "anthropic: api_key is empty (set ANTHROPIC_API_KEY or [ai.providers.<name>] api_key_env)"
+        );
     }
     // Anthropic's Messages API takes `system` as a top-level field, not
     // as a role inside `messages`. Split it out.
@@ -364,7 +387,10 @@ async fn stream_anthropic(
     for m in messages {
         match m.role.as_str() {
             "system" => system = Some(m.content.as_str()),
-            r => turns.push(AnthropicMsg { role: r, content: m.content.as_str() }),
+            r => turns.push(AnthropicMsg {
+                role: r,
+                content: m.content.as_str(),
+            }),
         }
     }
     let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
@@ -423,7 +449,11 @@ async fn stream_openai(
     out: &mut dyn TokenSink,
 ) -> Result<()> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let req = OpenAiReq { model, stream: true, messages };
+    let req = OpenAiReq {
+        model,
+        stream: true,
+        messages,
+    };
     let mut builder = client.post(&url).json(&req);
     if !api_key.is_empty() {
         builder = builder.bearer_auth(api_key);
@@ -479,9 +509,10 @@ async fn fetch_copilot_token(
     use std::time::{Duration, SystemTime};
     let mut guard = cache.lock().await;
     if let Some(c) = &*guard
-        && c.expires_at > SystemTime::now() + Duration::from_secs(60) {
-            return Ok(c.token.clone());
-        }
+        && c.expires_at > SystemTime::now() + Duration::from_secs(60)
+    {
+        return Ok(c.token.clone());
+    }
     // Step 1: grab the underlying GitHub token via `gh auth token`.
     // This is the user's PAT/OAuth token, *not* the Copilot session
     // token — we exchange it in step 2.
@@ -560,7 +591,11 @@ async fn stream_copilot(
     )
     .await?;
     let url = format!("{}/chat/completions", api_url.trim_end_matches('/'));
-    let req = OpenAiReq { model, stream: true, messages };
+    let req = OpenAiReq {
+        model,
+        stream: true,
+        messages,
+    };
     // Copilot's API is OpenAI-shaped but strict about the surrounding
     // headers. Without `Editor-Version` + `Copilot-Integration-Id`
     // you get a 400/403 even with a valid Bearer token; tools that
@@ -616,9 +651,10 @@ async fn drive_sse(
                         continue;
                     }
                     if let Some(piece) = parse(data)
-                        && !piece.is_empty() {
-                            out.token(&piece)?;
-                        }
+                        && !piece.is_empty()
+                    {
+                        out.token(&piece)?;
+                    }
                 }
                 // Other field types (`event:`, `id:`, comments starting
                 // with `:`) are intentionally ignored — none of the

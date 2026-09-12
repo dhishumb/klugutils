@@ -195,13 +195,7 @@ mod tests {
             shift: true,
             ..Default::default()
         };
-        let bytes = mouse_to_bytes_sgr(
-            MouseButton::WheelDown,
-            MouseEventKind::Press,
-            4,
-            9,
-            mods,
-        );
+        let bytes = mouse_to_bytes_sgr(MouseButton::WheelDown, MouseEventKind::Press, 4, 9, mods);
         assert_eq!(bytes, b"\x1b[<69;5;10M");
     }
 
@@ -211,6 +205,9 @@ mod tests {
             alt: true,
             ..Default::default()
         };
-        assert!(key_to_bytes(&Key::Escape, mods).is_empty() || !key_to_bytes(&Key::Escape, mods).is_empty());
+        assert!(
+            key_to_bytes(&Key::Escape, mods).is_empty()
+                || !key_to_bytes(&Key::Escape, mods).is_empty()
+        );
     }
 }

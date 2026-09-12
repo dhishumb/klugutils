@@ -42,12 +42,12 @@ impl Default for ThemeColors {
             selection: [0xff, 0x9e, 0x64],
             border_active: [0xff, 0x9e, 0x64],
             border_inactive: [0x29, 0x2e, 0x42],
-            palette_bg: [0x2a, 0x2c, 0x38],         // elevated card bg
+            palette_bg: [0x2a, 0x2c, 0x38], // elevated card bg
             palette_fg: [0xf8, 0xf8, 0xf2],
-            palette_error_fg: [0xf7, 0x76, 0x8e],   // coral red (PYRE_ANSI[1])
+            palette_error_fg: [0xf7, 0x76, 0x8e], // coral red (PYRE_ANSI[1])
             finder_bg: [0x2a, 0x2c, 0x38],
             finder_fg: [0xf8, 0xf8, 0xf2],
-            finder_select_bg: [0xff, 0x9e, 0x64],   // orange ember highlight
+            finder_select_bg: [0xff, 0x9e, 0x64], // orange ember highlight
             bg_opacity: 0.92,
             ansi: pyre_config::PYRE_ANSI,
         }
@@ -121,11 +121,7 @@ pub fn resolve_fg_bg(cell: &pyre_term::Cell, theme: &ThemeColors) -> ([u8; 3], [
     if cell.faint() && !dial {
         fg = blend(fg, bg, 0.55);
     }
-    if cell.inverse() {
-        (bg, fg)
-    } else {
-        (fg, bg)
-    }
+    if cell.inverse() { (bg, fg) } else { (fg, bg) }
 }
 
 /// Linear interpolation between two RGB triples. `t=0` → `a`, `t=1` → `b`.

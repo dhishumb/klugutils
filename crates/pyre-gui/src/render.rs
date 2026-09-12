@@ -41,8 +41,8 @@ struct ReshapeTask {
 }
 use pyre_protocol::{PaneId, SessionInfo};
 use wgpu::{
-    Backends, CompositeAlphaMode, Device, DeviceDescriptor, Instance, InstanceDescriptor,
-    LoadOp, MultisampleState, Operations, PresentMode, Queue, RenderPassColorAttachment,
+    Backends, CompositeAlphaMode, Device, DeviceDescriptor, Instance, InstanceDescriptor, LoadOp,
+    MultisampleState, Operations, PresentMode, Queue, RenderPassColorAttachment,
     RenderPassDescriptor, RequestAdapterOptions, StoreOp, Surface, SurfaceConfiguration,
     TextureFormat, TextureUsages,
 };
@@ -295,12 +295,14 @@ impl Renderer {
         let caps = surface.get_capabilities(&adapter);
         let alpha_mode = if theme.bg_opacity < 1.0
             && caps
-                .alpha_modes.contains(&CompositeAlphaMode::PreMultiplied)
+                .alpha_modes
+                .contains(&CompositeAlphaMode::PreMultiplied)
         {
             CompositeAlphaMode::PreMultiplied
         } else if theme.bg_opacity < 1.0
             && caps
-                .alpha_modes.contains(&CompositeAlphaMode::PostMultiplied)
+                .alpha_modes
+                .contains(&CompositeAlphaMode::PostMultiplied)
         {
             CompositeAlphaMode::PostMultiplied
         } else {
@@ -335,14 +337,10 @@ impl Renderer {
         } else {
             glyphon::ColorMode::Accurate
         };
-        let mut atlas = TextAtlas::with_color_mode(
-            &device,
-            &queue,
-            &cache,
-            surface_format,
-            color_mode,
-        );
-        let text_renderer = TextRenderer::new(&mut atlas, &device, MultisampleState::default(), None);
+        let mut atlas =
+            TextAtlas::with_color_mode(&device, &queue, &cache, surface_format, color_mode);
+        let text_renderer =
+            TextRenderer::new(&mut atlas, &device, MultisampleState::default(), None);
 
         let cell_width = estimate_cell_width(&mut font_system, font_size, line_height);
         let quads = QuadPipeline::new(&device, surface_format);
@@ -395,7 +393,8 @@ impl Renderer {
         self.font_size = self.logical_font_size * sf;
         self.line_height = self.logical_line_height * sf;
         self.padding = PADDING_LOGICAL * sf;
-        self.cell_width = estimate_cell_width(&mut self.font_system, self.font_size, self.line_height);
+        self.cell_width =
+            estimate_cell_width(&mut self.font_system, self.font_size, self.line_height);
         // Drop per-pane buffers — they'll be recreated with new metrics next frame.
         self.pane_state.clear();
         self.palette_buffer = Buffer::new(
@@ -454,11 +453,8 @@ impl Renderer {
         self.logical_line_height = logical_line_height;
         self.font_size = logical_size * self.scale_factor;
         self.line_height = logical_line_height * self.scale_factor;
-        self.cell_width = estimate_cell_width(
-            &mut self.font_system,
-            self.font_size,
-            self.line_height,
-        );
+        self.cell_width =
+            estimate_cell_width(&mut self.font_system, self.font_size, self.line_height);
         self.palette_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
@@ -530,14 +526,16 @@ impl Renderer {
     }
 
     pub fn grid_size_with_hint(&self, hint_visible: bool) -> (u16, u16) {
-        let reserved_bottom = if hint_visible { self.hint_strip_height() } else { 0.0 };
+        let reserved_bottom = if hint_visible {
+            self.hint_strip_height()
+        } else {
+            0.0
+        };
         let reserved_top = self.title_strip_height();
         let usable_w = (self.config.width as f32 - self.padding * 2.0).max(self.cell_width);
-        let usable_h = (self.config.height as f32
-            - self.padding * 2.0
-            - reserved_top
-            - reserved_bottom)
-            .max(self.line_height);
+        let usable_h =
+            (self.config.height as f32 - self.padding * 2.0 - reserved_top - reserved_bottom)
+                .max(self.line_height);
         let cols = (usable_w / self.cell_width).floor().max(1.0) as u16;
         let rows = (usable_h / self.line_height).floor().max(1.0) as u16;
         (cols, rows)
@@ -585,8 +583,7 @@ impl Renderer {
         // peek through anti-aliased edges).
         let cell_w = self.cell_width;
         let line_h = self.line_height;
-        let mut per_pane_images: HashMap<PaneId, Vec<(u32, &DecodedImage)>> =
-            HashMap::new();
+        let mut per_pane_images: HashMap<PaneId, Vec<(u32, &DecodedImage)>> = HashMap::new();
         for ((p, id), dec) in decoded_images.iter() {
             // Hidden entries are `a=t`-style transmissions waiting for a
             // later `a=p` to surface them; skip them in both coverage
@@ -599,13 +596,11 @@ impl Renderer {
         for v in per_pane_images.values_mut() {
             v.sort_by_key(|(_, d)| d.z_index);
         }
-        let mut coverage: HashMap<PaneId, std::collections::HashSet<(u16, u16)>> =
-            HashMap::new();
+        let mut coverage: HashMap<PaneId, std::collections::HashSet<(u16, u16)>> = HashMap::new();
         for (pane_id, imgs) in per_pane_images.iter() {
             let set = coverage.entry(*pane_id).or_default();
             for (_, dec) in imgs {
-                let (cells_w_eff, cells_h_eff) =
-                    effective_image_cells(dec, cell_w, line_h);
+                let (cells_w_eff, cells_h_eff) = effective_image_cells(dec, cell_w, line_h);
                 for dy in 0..cells_h_eff {
                     for dx in 0..cells_w_eff {
                         set.insert((dec.place_col + dx, dec.place_row + dy));
@@ -638,7 +633,8 @@ impl Renderer {
                 continue;
             };
             let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
-            let pane_top = pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+            let pane_top =
+                pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
             for (row_idx, row) in state.rows.iter().enumerate() {
                 if !row.has_content {
                     continue;
@@ -676,7 +672,7 @@ impl Renderer {
                 w: self.config.width as f32,
                 h: strip_h,
                 color: self.theme.palette_bg,
-            ..Default::default()
+                ..Default::default()
             });
             self.rects.push(Rect {
                 x: 0.0,
@@ -684,7 +680,7 @@ impl Renderer {
                 w: self.config.width as f32,
                 h: accent,
                 color: self.theme.border_inactive,
-            ..Default::default()
+                ..Default::default()
             });
 
             let focused = panes.iter().find(|p| p.is_focused);
@@ -712,12 +708,16 @@ impl Renderer {
             for (i, s) in win.sessions.iter().enumerate() {
                 if i > 0 {
                     let g_start = text.len();
-                    for _ in 0..TAB_GAP { text.push(' '); }
+                    for _ in 0..TAB_GAP {
+                        text.push(' ');
+                    }
                     spans.push((g_start..text.len(), 2));
                 }
                 // Left pad
                 let p_start = text.len();
-                for _ in 0..TAB_PAD { text.push(' '); }
+                for _ in 0..TAB_PAD {
+                    text.push(' ');
+                }
                 spans.push((p_start..text.len(), 2));
                 // Label (truncated)
                 let display: String = if s.name.chars().count() > TAB_NAME_MAX {
@@ -727,7 +727,10 @@ impl Renderer {
                 } else {
                     s.name.clone()
                 };
-                let is_active = win.session.map(|cur| cur == s.name.as_str()).unwrap_or(false);
+                let is_active = win
+                    .session
+                    .map(|cur| cur == s.name.as_str())
+                    .unwrap_or(false);
                 let l_start = text.len();
                 text.push_str(&display);
                 let l_end = text.len();
@@ -735,25 +738,32 @@ impl Renderer {
                 tab_label_ranges.push((l_start..l_end, is_active, s.name.clone()));
                 // Right pad
                 let pr_start = text.len();
-                for _ in 0..TAB_PAD { text.push(' '); }
+                for _ in 0..TAB_PAD {
+                    text.push(' ');
+                }
                 spans.push((pr_start..text.len(), 2));
             }
 
             // Fallback when daemon hasn't replied yet: show the current
             // session as a single label so the strip isn't empty.
             if win.sessions.is_empty()
-                && let Some(s) = win.session {
-                    let p_start = text.len();
-                    for _ in 0..TAB_PAD { text.push(' '); }
-                    spans.push((p_start..text.len(), 2));
-                    let l_start = text.len();
-                    text.push_str(s);
-                    spans.push((l_start..text.len(), 1));
-                    tab_label_ranges.push((l_start..text.len(), true, s.to_string()));
-                    let pr_start = text.len();
-                    for _ in 0..TAB_PAD { text.push(' '); }
-                    spans.push((pr_start..text.len(), 2));
+                && let Some(s) = win.session
+            {
+                let p_start = text.len();
+                for _ in 0..TAB_PAD {
+                    text.push(' ');
                 }
+                spans.push((p_start..text.len(), 2));
+                let l_start = text.len();
+                text.push_str(s);
+                spans.push((l_start..text.len(), 1));
+                tab_label_ranges.push((l_start..text.len(), true, s.to_string()));
+                let pr_start = text.len();
+                for _ in 0..TAB_PAD {
+                    text.push(' ');
+                }
+                spans.push((pr_start..text.len(), 2));
+            }
 
             // Pane meta on the right. We just append to the same text;
             // it'll naturally land to the right of the tabs. If there's
@@ -797,8 +807,7 @@ impl Renderer {
             let tab_top = 0.0;
             let tab_h = strip_h - accent;
             for (range, is_active, name) in &tab_label_ranges {
-                let label_x =
-                    self.padding + (range.start as f32) * self.cell_width;
+                let label_x = self.padding + (range.start as f32) * self.cell_width;
                 let label_w = (range.len() as f32) * self.cell_width;
                 let pad_px = TAB_PAD as f32 * self.cell_width;
                 let rect_x = label_x - pad_px;
@@ -911,7 +920,7 @@ impl Renderer {
                 w: self.config.width as f32,
                 h: accent_thickness,
                 color: self.theme.border_active,
-            ..Default::default()
+                ..Default::default()
             });
 
             // Cursor bar within the palette text.
@@ -925,7 +934,7 @@ impl Renderer {
                     w: cursor_w,
                     h: self.line_height,
                     color: self.theme.cursor,
-                ..Default::default()
+                    ..Default::default()
                 });
             }
 
@@ -939,9 +948,11 @@ impl Renderer {
             } else {
                 self.theme.palette_fg
             };
-            let attrs = Attrs::new()
-                .family(Family::Monospace)
-                .color(Color::rgb(attrs_color[0], attrs_color[1], attrs_color[2]));
+            let attrs = Attrs::new().family(Family::Monospace).color(Color::rgb(
+                attrs_color[0],
+                attrs_color[1],
+                attrs_color[2],
+            ));
             self.palette_buffer.set_size(
                 &mut self.font_system,
                 Some(self.config.width as f32 - self.padding * 2.0),
@@ -963,7 +974,11 @@ impl Renderer {
                     right: bounds_w,
                     bottom: bounds_h,
                 },
-                default_color: Color::rgb(self.theme.palette_fg[0], self.theme.palette_fg[1], self.theme.palette_fg[2]),
+                default_color: Color::rgb(
+                    self.theme.palette_fg[0],
+                    self.theme.palette_fg[1],
+                    self.theme.palette_fg[2],
+                ),
                 custom_glyphs: &[],
             });
         }
@@ -1017,7 +1032,7 @@ impl Renderer {
                 w: card_w,
                 h: accent,
                 color: self.theme.border_active,
-            ..Default::default()
+                ..Default::default()
             });
 
             // Highlight bar behind the selected result row. With expanded
@@ -1027,17 +1042,15 @@ impl Renderer {
             let location_lines = if fv.location.is_some() { 1 } else { 0 };
             let header_rows = location_lines + 2; // location? + input + spacer
             if !fv.visible.is_empty() && fv.selected_visible < fv.visible.len() {
-                let preceding_lines: usize =
-                    lines_per_item.iter().take(fv.selected_visible).sum();
-                let row_y = inner_top
-                    + (preceding_lines + header_rows) as f32 * self.line_height;
+                let preceding_lines: usize = lines_per_item.iter().take(fv.selected_visible).sum();
+                let row_y = inner_top + (preceding_lines + header_rows) as f32 * self.line_height;
                 self.rects.push(Rect {
                     x: card_x,
                     y: row_y,
                     w: card_w,
                     h: self.line_height,
                     color: self.theme.finder_select_bg,
-                ..Default::default()
+                    ..Default::default()
                 });
             }
 
@@ -1087,7 +1100,11 @@ impl Renderer {
                     if i > 0 {
                         push_span("\n", 0, &mut content, &mut ranges);
                     }
-                    let mark = if i == fv.selected_visible { "▶ " } else { "  " };
+                    let mark = if i == fv.selected_visible {
+                        "▶ "
+                    } else {
+                        "  "
+                    };
                     push_span(
                         mark,
                         if i == fv.selected_visible { 2 } else { 1 },
@@ -1100,9 +1117,7 @@ impl Renderer {
                         FinderKindHint::Sessions => {
                             style_session_line(line, &mut content, &mut ranges)
                         }
-                        FinderKindHint::PaneRename => {
-                            push_span(line, 0, &mut content, &mut ranges)
-                        }
+                        FinderKindHint::PaneRename => push_span(line, 0, &mut content, &mut ranges),
                     }
                 }
             }
@@ -1124,7 +1139,7 @@ impl Renderer {
                     w: cursor_w,
                     h: self.line_height,
                     color: self.theme.cursor,
-                ..Default::default()
+                    ..Default::default()
                 });
             }
 
@@ -1207,7 +1222,10 @@ impl Renderer {
         // ---- Hint bar (always at the very bottom, present when toggled on).
         // Suppressed when palette or finder is open — those overlays own the
         // bottom strip and the hint chips would duplicate them.
-        if let Some(h) = hint.as_ref().filter(|_| overlay.is_none() && finder.is_none()) {
+        if let Some(h) = hint
+            .as_ref()
+            .filter(|_| overlay.is_none() && finder.is_none())
+        {
             let strip_h = self.hint_strip_height();
             let strip_y = self.config.height as f32 - strip_h;
             self.rects.push(Rect {
@@ -1216,7 +1234,7 @@ impl Renderer {
                 w: self.config.width as f32,
                 h: strip_h,
                 color: self.theme.palette_bg,
-            ..Default::default()
+                ..Default::default()
             });
             let accent = self.scale_factor.max(1.0).round();
             self.rects.push(Rect {
@@ -1225,7 +1243,7 @@ impl Renderer {
                 w: self.config.width as f32,
                 h: accent,
                 color: self.theme.border_inactive,
-            ..Default::default()
+                ..Default::default()
             });
 
             // Build spans: [label?] [key1][: desc1][ · ][key2][: desc2]...
@@ -1326,8 +1344,7 @@ impl Renderer {
                 if q.is_empty() {
                     return true;
                 }
-                c.key.to_ascii_lowercase().contains(&q)
-                    || c.desc.to_ascii_lowercase().contains(&q)
+                c.key.to_ascii_lowercase().contains(&q) || c.desc.to_ascii_lowercase().contains(&q)
             };
             let visible_per_section: Vec<usize> = h
                 .sections
@@ -1337,8 +1354,7 @@ impl Renderer {
             let total_chip_rows: usize = visible_per_section.iter().sum();
             // logo (3 rows) + tagline + blank + filter + blank +
             // (title + blank) per non-empty section + chips + trailing blank
-            let non_empty_sections =
-                visible_per_section.iter().filter(|n| **n > 0).count();
+            let non_empty_sections = visible_per_section.iter().filter(|n| **n > 0).count();
             let header_rows = 6;
             let total_rows = header_rows + non_empty_sections * 2 + total_chip_rows + 1;
             let card_h = total_rows as f32 * self.line_height + self.padding * 4.0;
@@ -1535,10 +1551,38 @@ impl Renderer {
             let w = self.config.width as f32;
             let h = self.config.height as f32;
             let c = self.theme.border_active;
-            self.rects.push(Rect { x: 0.0, y: 0.0, w, h: t, color: c, ..Default::default() });
-            self.rects.push(Rect { x: 0.0, y: h - t, w, h: t, color: c, ..Default::default() });
-            self.rects.push(Rect { x: 0.0, y: 0.0, w: t, h, color: c, ..Default::default() });
-            self.rects.push(Rect { x: w - t, y: 0.0, w: t, h, color: c, ..Default::default() });
+            self.rects.push(Rect {
+                x: 0.0,
+                y: 0.0,
+                w,
+                h: t,
+                color: c,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: 0.0,
+                y: h - t,
+                w,
+                h: t,
+                color: c,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: t,
+                h,
+                color: c,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: w - t,
+                y: 0.0,
+                w: t,
+                h,
+                color: c,
+                ..Default::default()
+            });
         }
 
         self.viewport.update(
@@ -1593,30 +1637,19 @@ impl Renderer {
         }
         let mut image_draws: Vec<ImageDraw<'_>> = Vec::new();
         for pr in panes {
-            let pane_left =
-                pr.cell_rect.x as f32 * self.cell_width + self.padding;
-            let pane_top = pr.cell_rect.y as f32 * self.line_height
-                + self.padding
-                + self.title_strip_height();
+            let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
+            let pane_top =
+                pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
             let Some(imgs) = per_pane_images.get(&pr.id) else {
                 continue;
             };
             for (id, dec) in imgs {
-                let Some(gpu) = self.image_textures.get(&(pr.id, *id))
-                else {
+                let Some(gpu) = self.image_textures.get(&(pr.id, *id)) else {
                     continue;
                 };
-                let (w_px, h_px) = effective_image_size(
-                    dec,
-                    self.cell_width,
-                    self.line_height,
-                );
-                let x = pane_left
-                    + dec.place_col as f32 * self.cell_width
-                    + dec.offset_x as f32;
-                let y = pane_top
-                    + dec.place_row as f32 * self.line_height
-                    + dec.offset_y as f32;
+                let (w_px, h_px) = effective_image_size(dec, self.cell_width, self.line_height);
+                let x = pane_left + dec.place_col as f32 * self.cell_width + dec.offset_x as f32;
+                let y = pane_top + dec.place_row as f32 * self.line_height + dec.offset_y as f32;
                 image_draws.push(ImageDraw {
                     gpu,
                     x,
@@ -1647,7 +1680,10 @@ impl Renderer {
             )
             .context("text_renderer.prepare")?;
 
-        let frame = self.surface.get_current_texture().context("acquire frame")?;
+        let frame = self
+            .surface
+            .get_current_texture()
+            .context("acquire frame")?;
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self
             .device
@@ -1679,7 +1715,11 @@ impl Renderer {
                                 }
                             };
                             let chan = |c: u8| -> f64 {
-                                if self.apply_srgb { to_linear(c) } else { c as f64 / 255.0 }
+                                if self.apply_srgb {
+                                    to_linear(c)
+                                } else {
+                                    c as f64 / 255.0
+                                }
                             };
                             wgpu::Color {
                                 r: chan(self.theme.bg[0]) * a,
@@ -1726,7 +1766,8 @@ impl Renderer {
         let pane_w_px = pr.cell_rect.w as f32 * self.cell_width;
         let pane_h_px = pr.cell_rect.h as f32 * self.line_height;
         let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
-        let pane_top = pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+        let pane_top =
+            pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
 
         let (rows, cols) = pr.term.size();
         let (cur_row, cur_col) = pr.term.cursor();
@@ -1741,12 +1782,15 @@ impl Renderer {
         // took 600ms+ in release.
         let row_height = self.line_height;
         let oversize_w = pane_w_px * 4.0;
-        let state = self.pane_state.entry(pr.id).or_insert_with(|| PaneRenderState {
-            rows: Vec::new(),
-            overall_revision: 0,
-            last_cursor_row: 0,
-            last_pane_w_px: 0.0,
-        });
+        let state = self
+            .pane_state
+            .entry(pr.id)
+            .or_insert_with(|| PaneRenderState {
+                rows: Vec::new(),
+                overall_revision: 0,
+                last_cursor_row: 0,
+                last_pane_w_px: 0.0,
+            });
 
         // Resize the row Vec to match the grid's row count. When growing,
         // ONLY allocate the new tail buffers — existing rows keep their
@@ -1804,10 +1848,38 @@ impl Renderer {
             let w = pane_w_px + 2.0 * t;
             let h = pane_h_px + 2.0 * t;
             // top / bottom / left / right
-            self.rects.push(Rect { x: x0, y: y0, w, h: t, color, ..Default::default() });
-            self.rects.push(Rect { x: x0, y: y0 + h - t, w, h: t, color, ..Default::default() });
-            self.rects.push(Rect { x: x0, y: y0, w: t, h, color, ..Default::default() });
-            self.rects.push(Rect { x: x0 + w - t, y: y0, w: t, h, color, ..Default::default() });
+            self.rects.push(Rect {
+                x: x0,
+                y: y0,
+                w,
+                h: t,
+                color,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: x0,
+                y: y0 + h - t,
+                w,
+                h: t,
+                color,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: x0,
+                y: y0,
+                w: t,
+                h,
+                color,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: x0 + w - t,
+                y: y0,
+                w: t,
+                h,
+                color,
+                ..Default::default()
+            });
         }
         // Per-pane labels live in the global title strip; nothing to draw on
         // the pane itself beyond the border. (See `draw_title_strip` below.)
@@ -1839,10 +1911,7 @@ impl Renderer {
                 // an image arriving / leaving forces the affected rows to
                 // reshape — otherwise the glyphs that were behind the
                 // image would stay cached as "blanks" after eviction.
-                if coverage
-                    .map(|s| s.contains(&(col, row)))
-                    .unwrap_or(false)
-                {
+                if coverage.map(|s| s.contains(&(col, row))).unwrap_or(false) {
                     row_hash = fnv_mix(row_hash, 0xa1b2_c3d4_e5f6_0789);
                 }
             }
@@ -1899,16 +1968,12 @@ impl Renderer {
                 // cell bg layer sits on top of the picture. Cursor/
                 // selection/underline rects still emit so the user can
                 // move the cursor across an image.
-                let covered = coverage
-                    .map(|s| s.contains(&(col, row)))
-                    .unwrap_or(false);
+                let covered = coverage.map(|s| s.contains(&(col, row))).unwrap_or(false);
                 let contents: &str = if covered { " " } else { contents };
                 let bg = if covered { self.theme.bg } else { bg };
 
-                let is_cursor_cell = pr.is_focused
-                    && cursor_visible
-                    && row == cur_row
-                    && col == cur_col;
+                let is_cursor_cell =
+                    pr.is_focused && cursor_visible && row == cur_row && col == cur_col;
                 // Copy-mode cursor: a high-contrast outline at the user's
                 // vim cursor position (when this pane is focused and the app
                 // is in `Mode::Copy`).
@@ -1919,9 +1984,8 @@ impl Renderer {
                         .unwrap_or(false);
                 // If the cursor style says steady (no blink), always show it
                 // when focused. Otherwise honor the GUI's blink driver.
-                let cursor_visible_now = is_cursor_cell
-                    && window_focused
-                    && (!cursor_style.blink || blink_on);
+                let cursor_visible_now =
+                    is_cursor_cell && window_focused && (!cursor_style.blink || blink_on);
                 let cursor_block_fill =
                     cursor_visible_now && cursor_style.shape == pyre_term::CursorShape::Block;
                 let cursor_bar =
@@ -1980,7 +2044,7 @@ impl Renderer {
                         w: cell_w_px + bleed,
                         h: self.line_height + bleed,
                         color: effective_bg,
-                    ..Default::default()
+                        ..Default::default()
                     });
                 }
 
@@ -2001,7 +2065,7 @@ impl Renderer {
                         w: cell_w_px,
                         h: t,
                         color: c,
-                    ..Default::default()
+                        ..Default::default()
                     });
                     self.rects.push(Rect {
                         x: cell_x,
@@ -2009,7 +2073,7 @@ impl Renderer {
                         w: cell_w_px,
                         h: t,
                         color: c,
-                    ..Default::default()
+                        ..Default::default()
                     });
                     self.rects.push(Rect {
                         x: cell_x,
@@ -2017,7 +2081,7 @@ impl Renderer {
                         w: t,
                         h: self.line_height,
                         color: c,
-                    ..Default::default()
+                        ..Default::default()
                     });
                     self.rects.push(Rect {
                         x: cell_x + cell_w_px - t,
@@ -2025,7 +2089,7 @@ impl Renderer {
                         w: t,
                         h: self.line_height,
                         color: c,
-                    ..Default::default()
+                        ..Default::default()
                     });
                 }
 
@@ -2037,7 +2101,7 @@ impl Renderer {
                         w: t,
                         h: self.line_height,
                         color: self.theme.cursor,
-                    ..Default::default()
+                        ..Default::default()
                     });
                 }
                 if cursor_underline {
@@ -2048,7 +2112,7 @@ impl Renderer {
                         w: cell_w_px,
                         h: t,
                         color: self.theme.cursor,
-                    ..Default::default()
+                        ..Default::default()
                     });
                 }
 
@@ -2060,21 +2124,23 @@ impl Renderer {
                 // empty cells. Ghostty and most modern terminals only paint
                 // the underline beneath an actual glyph.
                 if let Some(c) = cell
-                    && c.underline() && !covered {
-                        let raw = c.contents();
-                        let has_glyph = !raw.is_empty() && raw != " ";
-                        if has_glyph {
-                            let t = self.scale_factor.max(1.0).round();
-                            self.rects.push(Rect {
-                                x: cell_x,
-                                y: cell_y + self.line_height - t,
-                                w: cell_w_px,
-                                h: t,
-                                color: effective_fg,
+                    && c.underline()
+                    && !covered
+                {
+                    let raw = c.contents();
+                    let has_glyph = !raw.is_empty() && raw != " ";
+                    if has_glyph {
+                        let t = self.scale_factor.max(1.0).round();
+                        self.rects.push(Rect {
+                            x: cell_x,
+                            y: cell_y + self.line_height - t,
+                            w: cell_w_px,
+                            h: t,
+                            color: effective_fg,
                             ..Default::default()
-                            });
-                        }
+                        });
                     }
+                }
 
                 // Track whether the row has any visible content. Blank rows
                 // (all default fg/bg, no glyph, no styling) skip TextArea
@@ -2126,14 +2192,15 @@ impl Renderer {
             if needs_reshape {
                 // Finalize the last run of this row.
                 if let Some(c) = run_color
-                    && text.len() > run_start {
-                        spans.push(SpanEntry {
-                            range: run_start..text.len(),
-                            color: c,
-                            bold: run_bold,
-                            italic: run_italic,
-                        });
-                    }
+                    && text.len() > run_start
+                {
+                    spans.push(SpanEntry {
+                        range: run_start..text.len(),
+                        color: c,
+                        bold: run_bold,
+                        italic: run_italic,
+                    });
+                }
                 reshape_tasks.push(ReshapeTask {
                     row_idx: row,
                     text,
@@ -2153,39 +2220,48 @@ impl Renderer {
             let default_color = self.theme.fg;
             let tasks_by_row: HashMap<u16, &ReshapeTask> =
                 reshape_tasks.iter().map(|t| (t.row_idx, t)).collect();
-            state.rows.par_iter_mut().enumerate().for_each(|(idx, row_render)| {
-                let row_idx = idx as u16;
-                let Some(task) = tasks_by_row.get(&row_idx) else {
-                    return;
-                };
-                THREAD_FONT_SYSTEM.with(|fs_cell| {
-                    let mut fs = fs_cell.borrow_mut();
-                    let default_attrs = Attrs::new()
-                        .family(Family::Monospace)
-                        .color(Color::rgb(default_color[0], default_color[1], default_color[2]));
-                    if task.spans.is_empty() {
-                        row_render.buffer.set_text(&mut fs, "", default_attrs, Shaping::Basic);
-                    } else {
-                        let rich = task.spans.iter().map(|s| {
-                            let mut a = Attrs::new()
-                                .family(Family::Monospace)
-                                .color(Color::rgb(s.color[0], s.color[1], s.color[2]));
-                            if s.bold {
-                                a = a.weight(Weight::BOLD);
-                            }
-                            if s.italic {
-                                a = a.style(Style::Italic);
-                            }
-                            (&task.text[s.range.clone()], a)
-                        });
-                        row_render
-                            .buffer
-                            .set_rich_text(&mut fs, rich, default_attrs, Shaping::Advanced);
-                    }
-                    row_render.buffer.shape_until_scroll(&mut fs, false);
+            state
+                .rows
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(idx, row_render)| {
+                    let row_idx = idx as u16;
+                    let Some(task) = tasks_by_row.get(&row_idx) else {
+                        return;
+                    };
+                    THREAD_FONT_SYSTEM.with(|fs_cell| {
+                        let mut fs = fs_cell.borrow_mut();
+                        let default_attrs = Attrs::new().family(Family::Monospace).color(
+                            Color::rgb(default_color[0], default_color[1], default_color[2]),
+                        );
+                        if task.spans.is_empty() {
+                            row_render
+                                .buffer
+                                .set_text(&mut fs, "", default_attrs, Shaping::Basic);
+                        } else {
+                            let rich = task.spans.iter().map(|s| {
+                                let mut a = Attrs::new()
+                                    .family(Family::Monospace)
+                                    .color(Color::rgb(s.color[0], s.color[1], s.color[2]));
+                                if s.bold {
+                                    a = a.weight(Weight::BOLD);
+                                }
+                                if s.italic {
+                                    a = a.style(Style::Italic);
+                                }
+                                (&task.text[s.range.clone()], a)
+                            });
+                            row_render.buffer.set_rich_text(
+                                &mut fs,
+                                rich,
+                                default_attrs,
+                                Shaping::Advanced,
+                            );
+                        }
+                        row_render.buffer.shape_until_scroll(&mut fs, false);
+                    });
+                    row_render.content_hash = task.new_hash;
                 });
-                row_render.content_hash = task.new_hash;
-            });
         }
 
         state.overall_revision = current_revision;
@@ -2240,7 +2316,11 @@ fn effective_image_cells(dec: &DecodedImage, cell_w: f32, line_h: f32) -> (u16, 
 /// the run list (used by `set_rich_text`). Pure — does no rendering — so the
 /// span-building can be unit-tested without spinning up glyphon/wgpu.
 #[cfg(test)]
-fn build_row_spans(term: &pyre_term::Term, row: u16, theme: &ThemeColors) -> (String, Vec<SpanEntry>) {
+fn build_row_spans(
+    term: &pyre_term::Term,
+    row: u16,
+    theme: &ThemeColors,
+) -> (String, Vec<SpanEntry>) {
     let (_rows, cols) = term.size();
     let mut text = String::new();
     let mut spans: Vec<SpanEntry> = Vec::new();
@@ -2264,10 +2344,8 @@ fn build_row_spans(term: &pyre_term::Term, row: u16, theme: &ThemeColors) -> (St
             None => (theme.fg, false, false, " "),
         };
         let is_ws = glyph.is_empty() || glyph == " ";
-        let same_run = run_color == Some(fg)
-            && run_bold == bold
-            && run_italic == italic
-            && run_is_ws == is_ws;
+        let same_run =
+            run_color == Some(fg) && run_bold == bold && run_italic == italic && run_is_ws == is_ws;
         if !same_run {
             if let Some(color) = run_color
                 && text.len() > run_start
@@ -2288,14 +2366,15 @@ fn build_row_spans(term: &pyre_term::Term, row: u16, theme: &ThemeColors) -> (St
         text.push_str(glyph);
     }
     if let Some(c) = run_color
-        && text.len() > run_start {
-            spans.push(SpanEntry {
-                range: run_start..text.len(),
-                color: c,
-                bold: run_bold,
-                italic: run_italic,
-            });
-        }
+        && text.len() > run_start
+    {
+        spans.push(SpanEntry {
+            range: run_start..text.len(),
+            color: c,
+            bold: run_bold,
+            italic: run_italic,
+        });
+    }
     (text, spans)
 }
 
@@ -2315,7 +2394,11 @@ fn push_span(
 }
 
 /// File-picker line: dim the directory portion so the filename pops.
-fn style_file_line(line: &str, content: &mut String, ranges: &mut Vec<(std::ops::Range<usize>, u8)>) {
+fn style_file_line(
+    line: &str,
+    content: &mut String,
+    ranges: &mut Vec<(std::ops::Range<usize>, u8)>,
+) {
     if let Some(idx) = line.rfind('/') {
         let (dir, file) = line.split_at(idx + 1);
         push_span(dir, 1, content, ranges);

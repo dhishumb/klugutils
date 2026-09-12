@@ -63,7 +63,11 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
         };
 
         match msg {
-            ClientMsg::Attach { session: name, cols, rows } => {
+            ClientMsg::Attach {
+                session: name,
+                cols,
+                rows,
+            } => {
                 let sess = {
                     let mut mux = mux.lock().await;
                     mux.get_or_create(&name, rows, cols)?
@@ -108,9 +112,10 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 if let Some(s) = &session {
                     let s = s.lock().await;
                     if let Some(p) = s.panes.get(&pane)
-                        && let Err(e) = p.write_input(&bytes).await {
-                            tracing::warn!(error = %e, "pty write failed");
-                        }
+                        && let Err(e) = p.write_input(&bytes).await
+                    {
+                        tracing::warn!(error = %e, "pty write failed");
+                    }
                 }
             }
 
@@ -121,11 +126,17 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 }
             }
 
-            ClientMsg::SplitPane { from, dir, cmd, env } => {
+            ClientMsg::SplitPane {
+                from,
+                dir,
+                cmd,
+                env,
+            } => {
                 if let Some(s) = &session
-                    && let Err(e) = crate::mux::split_pane(&mux, s, from, dir, cmd, env).await {
-                        send(&writer, &ServerMsg::Error(format!("split failed: {e}"))).await?;
-                    }
+                    && let Err(e) = crate::mux::split_pane(&mux, s, from, dir, cmd, env).await
+                {
+                    send(&writer, &ServerMsg::Error(format!("split failed: {e}"))).await?;
+                }
             }
 
             ClientMsg::ClosePane { pane } => {
@@ -214,11 +225,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                         send(&writer, &ServerMsg::SessionRenamed { old, new }).await?;
                     }
                     Ok(false) => {
-                        send(
-                            &writer,
-                            &ServerMsg::Error("rename: nothing to do".into()),
-                        )
-                        .await?;
+                        send(&writer, &ServerMsg::Error("rename: nothing to do".into())).await?;
                     }
                     Err(e) => {
                         send(&writer, &ServerMsg::Error(format!("rename: {e}"))).await?;
@@ -294,9 +301,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     Ok(_names) => {
                         // Build a fresh session for the still-attached
                         // client so it has somewhere to land.
-                        let keep_name = attached_name
-                            .clone()
-                            .unwrap_or_else(|| "default".into());
+                        let keep_name = attached_name.clone().unwrap_or_else(|| "default".into());
                         let sess = {
                             let mut m = mux.lock().await;
                             m.get_or_create(&keep_name, rows, cols)?
@@ -313,7 +318,9 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                         };
                         send(
                             &writer,
-                            &ServerMsg::SessionsCleared { kept: keep_name.clone() },
+                            &ServerMsg::SessionsCleared {
+                                kept: keep_name.clone(),
+                            },
                         )
                         .await?;
                         send(

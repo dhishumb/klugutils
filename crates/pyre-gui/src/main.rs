@@ -116,11 +116,7 @@ fn run_delete(name: String) -> Result<()> {
             ServerMsg::Error(e) => bail!("daemon refused handshake: {e}"),
             other => bail!("unexpected first frame: {other:?}"),
         }
-        write_frame(
-            &mut w,
-            &ClientMsg::DeleteSession { name: name.clone() },
-        )
-        .await?;
+        write_frame(&mut w, &ClientMsg::DeleteSession { name: name.clone() }).await?;
         match read_frame::<_, ServerMsg>(&mut r).await? {
             ServerMsg::SessionDeleted { name: n } => {
                 println!("deleted {n}");

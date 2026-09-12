@@ -147,7 +147,9 @@ pub fn parse(input: &str) -> Result<Command, ParseError> {
         ["vsp"] | ["vsplit"] => Ok(Command::Split(SplitDir::Vertical)),
         ["close"] | ["q"] | ["quit"] | ["x"] => Ok(Command::Close),
         ["focus"] => Err(ParseError::BadFocus),
-        ["focus", arg] => focus_arg(arg).map(Command::Focus).ok_or(ParseError::BadFocus),
+        ["focus", arg] => focus_arg(arg)
+            .map(Command::Focus)
+            .ok_or(ParseError::BadFocus),
         ["rename"] => Err(ParseError::BadRename),
         ["rename", name] => Ok(Command::RenameSession((*name).to_string())),
         ["new"] | ["session"] => Err(ParseError::BadNew),

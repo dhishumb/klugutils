@@ -177,12 +177,30 @@ impl QuadPipeline {
             ];
             let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h);
             // two triangles
-            verts.push(Vertex { pos: [x0, y0], color: c });
-            verts.push(Vertex { pos: [x1, y0], color: c });
-            verts.push(Vertex { pos: [x0, y1], color: c });
-            verts.push(Vertex { pos: [x1, y0], color: c });
-            verts.push(Vertex { pos: [x1, y1], color: c });
-            verts.push(Vertex { pos: [x0, y1], color: c });
+            verts.push(Vertex {
+                pos: [x0, y0],
+                color: c,
+            });
+            verts.push(Vertex {
+                pos: [x1, y0],
+                color: c,
+            });
+            verts.push(Vertex {
+                pos: [x0, y1],
+                color: c,
+            });
+            verts.push(Vertex {
+                pos: [x1, y0],
+                color: c,
+            });
+            verts.push(Vertex {
+                pos: [x1, y1],
+                color: c,
+            });
+            verts.push(Vertex {
+                pos: [x0, y1],
+                color: c,
+            });
         }
 
         let bytes: &[u8] = bytemuck::cast_slice(&verts);

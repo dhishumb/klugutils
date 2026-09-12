@@ -27,7 +27,10 @@ impl Rect {
     }
 
     pub fn center(&self) -> (i32, i32) {
-        ((self.x as i32 + self.w as i32 / 2), (self.y as i32 + self.h as i32 / 2))
+        (
+            (self.x as i32 + self.w as i32 / 2),
+            (self.y as i32 + self.h as i32 / 2),
+        )
     }
 }
 
@@ -36,7 +39,9 @@ pub fn split_rect(rect: Rect, dir: SplitDir, ratio: f32) -> (Rect, Rect) {
     match dir {
         // Horizontal split = horizontal split line ⇒ stacked vertically.
         SplitDir::Horizontal => {
-            let a_h = ((rect.h as f32 * ratio).round() as u16).max(1).min(rect.h.saturating_sub(1).max(1));
+            let a_h = ((rect.h as f32 * ratio).round() as u16)
+                .max(1)
+                .min(rect.h.saturating_sub(1).max(1));
             let b_h = rect.h.saturating_sub(a_h);
             (
                 Rect::new(rect.x, rect.y, rect.w, a_h),
@@ -45,7 +50,9 @@ pub fn split_rect(rect: Rect, dir: SplitDir, ratio: f32) -> (Rect, Rect) {
         }
         // Vertical split = vertical split line ⇒ side-by-side.
         SplitDir::Vertical => {
-            let a_w = ((rect.w as f32 * ratio).round() as u16).max(1).min(rect.w.saturating_sub(1).max(1));
+            let a_w = ((rect.w as f32 * ratio).round() as u16)
+                .max(1)
+                .min(rect.w.saturating_sub(1).max(1));
             let b_w = rect.w.saturating_sub(a_w);
             (
                 Rect::new(rect.x, rect.y, a_w, rect.h),
