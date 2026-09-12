@@ -45,6 +45,16 @@ in pyre all day.
   `VersionMismatch`, persists and exits, and the client spawns the
   matching `pyred` next to its own binary. Upgrading no longer kills
   the window silently. Protocol version is now 2.
+- `pyre send [-n] <session> <text>` types into a session's focused pane
+  without attaching (new `SendInputTo` message; protocol version 3).
+- Snappiness: idle blink frames went from ~14 ms to ~0.4 ms (per-row
+  revision cache, cursor drawn as an overlay above the text, hint bar
+  reshaped only on change, blink timer gated on cursor style). Surface
+  loss is recovered instead of wedging the window; window drags
+  reconfigure once per frame. The daemon runs multi-threaded,
+  coalesces PTY reads, and resyncs a lagging client from screen state.
+  ⌘f ripgrep is debounced and cancelled when superseded; ⌘p reuses a
+  walk from the last minute.
 - CI runs `cargo fmt --check` and `cargo clippy -D warnings`.
 
 ### Fixed

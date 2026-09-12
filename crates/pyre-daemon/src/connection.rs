@@ -162,6 +162,35 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 }
             }
 
+            ClientMsg::SendInputTo {
+                session: name,
+                pane,
+                bytes,
+            } => {
+                let target = mux
+                    .lock()
+                    .await
+                    .snapshot_handles()
+                    .into_iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, s)| s);
+                let reply = match target {
+                    None => ServerMsg::Error(format!("no such session: {name}")),
+                    Some(s) => {
+                        let s = s.lock().await;
+                        let pid = pane.unwrap_or(s.focused);
+                        match s.panes.get(&pid) {
+                            None => ServerMsg::Error(format!("no such pane: {pid}")),
+                            Some(p) => match p.write_input(&bytes).await {
+                                Ok(()) => ServerMsg::Ack,
+                                Err(e) => ServerMsg::Error(format!("pty write failed: {e}")),
+                            },
+                        }
+                    }
+                };
+                send(&writer, &reply).await?;
+            }
+
             ClientMsg::ClosePane { pane } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();

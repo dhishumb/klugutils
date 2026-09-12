@@ -321,6 +321,7 @@ pyre attach <name>
 pyre ls
 pyre rename <old> <new>
 pyre delete <name>
+pyre send <name> 'make test'    # type into a session's focused pane (-n: no newline)
 ```
 
 To wipe **everything** on the daemon at once: **`⌘⇧X`**, confirm with

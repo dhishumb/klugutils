@@ -75,8 +75,15 @@ impl SearchHit {
 }
 
 /// Recursively grep `root` for `pattern` (a regex), honouring gitignore and
-/// skipping binary files. Capped at `max_results` total hits.
-pub fn search(root: &Path, pattern: &str, max_results: usize) -> Vec<SearchHit> {
+/// skipping binary files. Capped at `max_results` total hits. `cancelled`
+/// is polled between files so a search the user has typed past can stop
+/// early instead of burning a core to produce a result nobody wants.
+pub fn search(
+    root: &Path,
+    pattern: &str,
+    max_results: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<SearchHit> {
     use grep::regex::RegexMatcher;
     use grep::searcher::sinks::UTF8;
     use grep::searcher::{BinaryDetection, SearcherBuilder};
@@ -95,7 +102,7 @@ pub fn search(root: &Path, pattern: &str, max_results: usize) -> Vec<SearchHit> 
     let mut hits = Vec::new();
     let walker = ignore::WalkBuilder::new(root).hidden(false).build();
     for entry in walker.filter_map(|e| e.ok()) {
-        if hits.len() >= max_results {
+        if hits.len() >= max_results || cancelled() {
             break;
         }
         if !entry.file_type().is_some_and(|t| t.is_file()) {
@@ -254,7 +261,7 @@ mod tests {
         let file = tmp.join("notes.txt");
         std::fs::write(&file, "alpha\nbeta SEARCH_MARKER here\nclosing\n").unwrap();
 
-        let hits = search(&tmp, "SEARCH_MARKER", 10);
+        let hits = search(&tmp, "SEARCH_MARKER", 10, &|| false);
         assert!(!hits.is_empty(), "expected at least one hit");
         assert_eq!(hits[0].line, 2);
         assert!(hits[0].content.contains("SEARCH_MARKER"));
@@ -274,7 +281,7 @@ mod tests {
         }
         std::fs::write(tmp.join("dense.txt"), &body).unwrap();
 
-        let hits = search(&tmp, "HIT", 10);
+        let hits = search(&tmp, "HIT", 10, &|| false);
         assert_eq!(hits.len(), 10);
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -32,7 +32,7 @@ pub fn daemon_socket_path() -> PathBuf {
 /// release replies `VersionMismatch` and exits; a daemon too old to know
 /// that variant refuses with `Error`. Either way we replace it with the
 /// `pyred` that ships next to this binary and try once more.
-async fn connect_and_handshake() -> Result<UnixStream> {
+pub async fn connect_and_handshake() -> Result<UnixStream> {
     for attempt in 0..2 {
         let stream = ensure_connection().await?;
         let (mut reader, mut writer) = stream.into_split();

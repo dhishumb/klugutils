@@ -121,6 +121,8 @@ pub struct Renderer {
     stat_rows_walked: u32,
     stat_rows_cached: u32,
     stat_rows_walked_why: u32,
+    stat_reshape_us: u64,
+    stat_rows_reshaped: u32,
 }
 
 const PADDING_LOGICAL: f32 = 4.0;
@@ -131,6 +133,41 @@ const PADDING_LOGICAL: f32 = 4.0;
 /// `+1px` cell bg bleed, faint-blend, copy-mode cursor outline. Lets us
 /// A/B against another terminal to figure out which layer is masking a bug
 /// in the cell pipeline.
+/// Shaping policy for pane rows. `PYRE_SHAPING=advanced` forces HarfBuzz
+/// everywhere; `basic` forces the cheap shaper; the default (`auto`) uses
+/// Basic for pure-ASCII rows — no ligatures, no complex scripts, nothing
+/// HarfBuzz would change — and Advanced for anything else (emoji, CJK,
+/// combining marks, box drawing mixes).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShapingPolicy {
+    Auto,
+    Basic,
+    Advanced,
+}
+
+fn shaping_policy() -> ShapingPolicy {
+    static V: std::sync::OnceLock<ShapingPolicy> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("PYRE_SHAPING").ok().as_deref() {
+        Some("basic") => ShapingPolicy::Basic,
+        Some("advanced") => ShapingPolicy::Advanced,
+        _ => ShapingPolicy::Auto,
+    })
+}
+
+fn shaping_for(text: &str) -> Shaping {
+    match shaping_policy() {
+        ShapingPolicy::Basic => Shaping::Basic,
+        ShapingPolicy::Advanced => Shaping::Advanced,
+        ShapingPolicy::Auto => {
+            if text.is_ascii() {
+                Shaping::Basic
+            } else {
+                Shaping::Advanced
+            }
+        }
+    }
+}
+
 /// `PYRE_LATENCY=1`: per-stage frame timing. Read once.
 fn latency_trace() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -422,6 +459,8 @@ impl Renderer {
             stat_rows_walked: 0,
             stat_rows_cached: 0,
             stat_rows_walked_why: 0,
+            stat_reshape_us: 0,
+            stat_rows_reshaped: 0,
             scale_factor,
             logical_font_size,
             logical_line_height,
@@ -654,6 +693,8 @@ impl Renderer {
         self.stat_rows_walked = 0;
         self.stat_rows_cached = 0;
         self.stat_rows_walked_why = 0;
+        self.stat_reshape_us = 0;
+        self.stat_rows_reshaped = 0;
         let mut t_panes_us = 0u64;
         let mut t_overlays_us = 0u64;
 
@@ -1924,6 +1965,8 @@ impl Renderer {
                 rows_walked = self.stat_rows_walked,
                 rows_cached = self.stat_rows_cached,
                 walk_why = self.stat_rows_walked_why,
+                reshape_us = self.stat_reshape_us,
+                rows_reshaped = self.stat_rows_reshaped,
                 "frame stages"
             );
         }
@@ -2478,6 +2521,8 @@ impl Renderer {
         // `set_rich_text` + `shape_until_scroll` are the bulk of per-frame
         // cost on a wide grid; doing them concurrently turns a 250 ms tail
         // frame on doom-emacs's splash into ~30 ms on an 8-core machine.
+        let t_reshape = std::time::Instant::now();
+        let n_reshape = reshape_tasks.len() as u32;
         if !reshape_tasks.is_empty() {
             let default_color = self.theme.fg;
             let tasks_by_row: HashMap<u16, &ReshapeTask> =
@@ -2517,7 +2562,7 @@ impl Renderer {
                                 &mut fs,
                                 rich,
                                 default_attrs,
-                                Shaping::Advanced,
+                                shaping_for(&task.text),
                             );
                         }
                         row_render.buffer.shape_until_scroll(&mut fs, false);
@@ -2526,6 +2571,10 @@ impl Renderer {
                 });
         }
 
+        if n_reshape > 0 {
+            self.stat_reshape_us += t_reshape.elapsed().as_micros() as u64;
+            self.stat_rows_reshaped += n_reshape;
+        }
         state.overall_revision = current_revision;
         let _ = current_revision;
     }

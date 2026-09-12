@@ -267,7 +267,9 @@ struct FinderState {
     cwd: std::path::PathBuf,
     input: String,
     cursor: usize,
-    items: Vec<String>,
+    /// Shared so a cached file walk can be handed to a new picker without
+    /// copying 50k strings.
+    items: Arc<Vec<String>>,
     /// Parallel to `items` when in Ripgrep mode (used to recover line numbers).
     hits: Vec<SearchHit>,
     /// Parallel to `items` when in Sessions mode (so we can show pane counts
@@ -292,7 +294,7 @@ const FINDER_VISIBLE_ROWS: usize = 10;
 const RIPGREP_MAX_RESULTS: usize = 200;
 
 impl FinderState {
-    fn new_files(cwd: std::path::PathBuf, items: Vec<String>) -> Self {
+    fn new_files(cwd: std::path::PathBuf, items: Arc<Vec<String>>) -> Self {
         let matches = (0..items.len())
             .map(|index| RankedMatch { index, score: 0 })
             .collect();
@@ -319,7 +321,7 @@ impl FinderState {
             cwd,
             input: String::new(),
             cursor: 0,
-            items: Vec::new(),
+            items: Arc::new(Vec::new()),
             hits: Vec::new(),
             sessions: Vec::new(),
             rows: Vec::new(),
@@ -337,7 +339,7 @@ impl FinderState {
             cwd: std::path::PathBuf::new(),
             input: String::new(),
             cursor: 0,
-            items: Vec::new(),
+            items: Arc::new(Vec::new()),
             hits: Vec::new(),
             sessions: Vec::new(),
             rows: Vec::new(),
@@ -369,7 +371,7 @@ impl FinderState {
                     self.matches = finder.rank(&self.items, filter);
                 }
                 if self.input.trim().is_empty() {
-                    self.items.clear();
+                    self.items = Arc::new(Vec::new());
                     self.hits.clear();
                     self.matches.clear();
                 }
@@ -428,15 +430,14 @@ impl FinderState {
             return;
         }
         self.rows.clear();
-        self.items.clear();
+        let mut items: Vec<String> = Vec::new();
         for (si, s) in self.sessions.iter().enumerate() {
             self.rows.push(SessionRowKind::Session(si));
-            self.items.push(format_session_row(s, current_session));
+            items.push(format_session_row(s, current_session));
             if self.expanded.contains(&s.name) {
                 if s.panes.is_empty() {
                     self.rows.push(SessionRowKind::Session(si));
-                    self.items
-                        .push("    └ (no live panes — on-disk session)".to_string());
+                    items.push("    └ (no live panes — on-disk session)".to_string());
                 } else {
                     for (pi, p) in s.panes.iter().enumerate() {
                         self.rows.push(SessionRowKind::Pane(si, pi));
@@ -455,11 +456,12 @@ impl FinderState {
                             Some(lbl) => format!("    └ pane {}: {}", p.index, lbl),
                             None => format!("    └ pane {}", p.index),
                         };
-                        self.items.push(text);
+                        items.push(text);
                     }
                 }
             }
         }
+        self.items = Arc::new(items);
     }
 
     /// Build the (visible slice, position within slice) pair shown in the overlay.
@@ -549,6 +551,12 @@ struct State {
 
     mode: Mode,
     finder_matcher: Finder,
+    /// Last ⌘p file walk: (cwd, when, items). See the ⌘p chord.
+    walk_cache: Option<(std::path::PathBuf, Instant, Arc<Vec<String>>)>,
+    /// Ripgrep runs are debounced (typing `foobar` used to launch six full
+    /// recursive greps) and cancelled when a newer query supersedes them.
+    rg_due: Option<Instant>,
+    rg_gen: Arc<std::sync::atomic::AtomicU64>,
     osc_sniffer: crate::osc52::Sniffer,
     decorations_on: bool,
     last_input_at: Option<Instant>,
@@ -809,6 +817,9 @@ impl ApplicationHandler<UserEvent> for App {
             bell_flash_until: None,
             mode: Mode::Terminal,
             finder_matcher: Finder::new(),
+            walk_cache: None,
+            rg_due: None,
+            rg_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             osc_sniffer: crate::osc52::Sniffer::new(),
             decorations_on: self.config.window.decorations,
             last_input_at: None,
@@ -1157,6 +1168,8 @@ impl ApplicationHandler<UserEvent> for App {
                     // Make sure this result is for the picker the user is
                     // still looking at — otherwise discard.
                     if fs.kind == FinderKind::Files && fs.cwd == cwd && fs.pending {
+                        let items = Arc::new(items);
+                        state.walk_cache = Some((cwd.clone(), Instant::now(), items.clone()));
                         fs.items = items;
                         fs.pending = false;
                         if truncated {
@@ -1181,7 +1194,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if current_pattern != query {
                         return;
                     }
-                    fs.items = hits.iter().map(|h| h.display()).collect();
+                    fs.items = Arc::new(hits.iter().map(|h| h.display()).collect());
                     fs.hits = hits;
                     fs.pending = false;
                     fs.rerank(&mut state.finder_matcher);
@@ -1474,11 +1487,18 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+        let now = Instant::now();
+        // Earliest of every timer we run; `None` = sleep until an event.
+        let mut wake: Option<Instant> = None;
+        let want = |t: Instant, wake: &mut Option<Instant>| {
+            *wake = Some(wake.map_or(t, |w| w.min(t)));
+        };
+
         // A program that sent BSU (DEC 2026) and then stalled must not
         // leave its pane frozen: release anything held past the timeout,
         // and make sure we wake up to check even with no other events.
-        let mut sync_pending = false;
         let mut released = false;
+        let mut sync_pending = false;
         for t in state.panes.values_mut() {
             released |= t.flush_expired_sync();
             sync_pending |= t.synchronized();
@@ -1486,12 +1506,21 @@ impl ApplicationHandler<UserEvent> for App {
         if released {
             state.window.request_redraw();
         }
-        if sync_pending && !state.focused {
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
-                Instant::now() + std::time::Duration::from_millis(1100),
-            ));
-            return;
+        if sync_pending {
+            want(now + std::time::Duration::from_millis(1100), &mut wake);
         }
+
+        // Debounced ripgrep: start the search once the input has been
+        // still for the debounce window.
+        if let Some(due) = state.rg_due {
+            if now >= due {
+                state.rg_due = None;
+                state.spawn_rg_search_if_needed();
+            } else {
+                want(due, &mut wake);
+            }
+        }
+
         // Only run the blink timer when something on screen actually
         // blinks: the focused pane's cursor (DECSCUSR steady cursors — nvim,
         // most TUIs — don't), or an overlay's own caret. Otherwise an idle
@@ -1509,20 +1538,19 @@ impl ApplicationHandler<UserEvent> for App {
             if now_blink != state.last_blink_on {
                 state.window.request_redraw();
             }
-            // Schedule the next wake-up exactly at the next blink toggle so we
-            // sleep between events instead of spinning.
-            let half = std::time::Duration::from_millis(state.blink_half_period_ms as u64);
-            let elapsed = state.blink_anchor.elapsed();
-            let elapsed_ms = elapsed.as_millis();
+            // Next wake-up exactly at the next blink toggle.
+            let elapsed_ms = state.blink_anchor.elapsed().as_millis();
             let half_ms = state.blink_half_period_ms.max(1);
             let next_count = (elapsed_ms / half_ms) + 1;
             let next = state.blink_anchor
                 + std::time::Duration::from_millis((next_count * half_ms) as u64);
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(next));
-            let _ = half;
-        } else {
-            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            want(next, &mut wake);
         }
+
+        event_loop.set_control_flow(match wake {
+            Some(t) => winit::event_loop::ControlFlow::WaitUntil(t),
+            None => winit::event_loop::ControlFlow::Wait,
+        });
     }
 }
 
@@ -1902,6 +1930,25 @@ impl State {
     /// as pending so the popup shows "scanning…" until results arrive. Stale
     /// results are dropped by `UserEvent::RgScanned` based on the query
     /// string match.
+    /// Debounced entry point from the key handler: the search itself
+    /// starts from `about_to_wait` once the input has been still for a
+    /// moment. Marks the picker pending right away so the UI says so.
+    fn schedule_rg_search(&mut self) {
+        let Mode::Finder(fs) = &mut self.mode else {
+            return;
+        };
+        if fs.kind != FinderKind::Ripgrep {
+            return;
+        }
+        let has_pattern = !fs.input.split(' ').next().unwrap_or("").trim().is_empty();
+        fs.pending = has_pattern;
+        self.rg_due = if has_pattern {
+            Some(Instant::now() + std::time::Duration::from_millis(80))
+        } else {
+            None
+        };
+    }
+
     fn spawn_rg_search_if_needed(&mut self) {
         let Mode::Finder(fs) = &mut self.mode else {
             return;
@@ -1920,10 +1967,16 @@ impl State {
         let cwd = fs.cwd.clone();
         let proxy = self.proxy.clone();
         let query = pattern.clone();
+        let generation = self.rg_gen.clone();
+        let mine = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         std::thread::Builder::new()
             .name("pyre-rg".into())
             .spawn(move || {
-                let hits = pyre_finder::search(&cwd, &query, RIPGREP_MAX_RESULTS);
+                let cancelled = || generation.load(std::sync::atomic::Ordering::SeqCst) != mine;
+                let hits = pyre_finder::search(&cwd, &query, RIPGREP_MAX_RESULTS, &cancelled);
+                if cancelled() {
+                    return;
+                }
                 let _ = proxy.send_event(UserEvent::RgScanned { cwd, query, hits });
             })
             .ok();
@@ -2104,7 +2157,17 @@ impl State {
                 // so a large repo (kludge-style monorepo, node_modules…)
                 // doesn't freeze the UI.
                 let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-                let mut fs = FinderState::new_files(cwd.clone(), Vec::new());
+                // A walk from the last minute for the same directory is
+                // reused instantly; the picker used to re-walk on every ⌘p.
+                if let Some((ccwd, at, items)) = &self.walk_cache
+                    && *ccwd == cwd
+                    && at.elapsed() < std::time::Duration::from_secs(60)
+                {
+                    self.mode = Mode::Finder(FinderState::new_files(cwd, items.clone()));
+                    self.blink_anchor = Instant::now();
+                    return true;
+                }
+                let mut fs = FinderState::new_files(cwd.clone(), Arc::new(Vec::new()));
                 fs.pending = true;
                 self.mode = Mode::Finder(fs);
                 self.blink_anchor = Instant::now();
@@ -2745,7 +2808,7 @@ impl State {
                             }
                         }
                         self.mode = Mode::Finder(fs);
-                        self.spawn_rg_search_if_needed();
+                        self.schedule_rg_search();
                     }
                     WKey::Character(s) => {
                         let mut buf = [0u8; 4];
@@ -2758,7 +2821,7 @@ impl State {
                             fs.rerank(&mut self.finder_matcher);
                         }
                         self.mode = Mode::Finder(fs);
-                        self.spawn_rg_search_if_needed();
+                        self.schedule_rg_search();
                     }
                     WKey::Named(NamedKey::Space) => {
                         fs.input.insert(fs.cursor, ' ');
@@ -2767,7 +2830,7 @@ impl State {
                             fs.rerank(&mut self.finder_matcher);
                         }
                         self.mode = Mode::Finder(fs);
-                        self.spawn_rg_search_if_needed();
+                        self.schedule_rg_search();
                     }
                     _ => {
                         self.mode = Mode::Finder(fs);

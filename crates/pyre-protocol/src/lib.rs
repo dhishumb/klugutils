@@ -11,8 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// postcard encodes enum variants by index, so a daemon that doesn't know
 /// a variant decodes garbage rather than failing cleanly — the handshake
 /// is the only thing standing between an upgrade and a silently dead
-/// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds;
+/// 3 = SendInputTo / Ack.
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -169,6 +170,16 @@ pub enum ClientMsg {
     /// stranded on a dangling session name.
     ClearAllSessions,
     Detach,
+    /// Type into a pane of a named session *without* attaching (so the
+    /// session's size and focus are untouched). `pane` defaults to the
+    /// session's focused pane. Used by `pyre send` for scripting and by
+    /// the AI sidecar to paste a proposed command. Daemon replies `Ack`
+    /// or `Error`.
+    SendInputTo {
+        session: String,
+        pane: Option<PaneId>,
+        bytes: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +230,8 @@ pub enum ServerMsg {
         daemon: String,
         client: String,
     },
+    /// Generic success reply for request/response style messages.
+    Ack,
 }
 
 #[derive(Debug, thiserror::Error)]

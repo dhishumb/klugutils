@@ -48,6 +48,25 @@ fn main() -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("usage: pyre rename <old> <new>"))?;
             run_rename(old, new)
         }
+        Some("send") => {
+            // pyre send [-n] <session> <text…>
+            let mut rest: Vec<String> = args[2..].to_vec();
+            let newline = if rest.first().map(|s| s.as_str()) == Some("-n") {
+                rest.remove(0);
+                false
+            } else {
+                true
+            };
+            if rest.len() < 2 {
+                bail!("usage: pyre send [-n] <session> <text…>");
+            }
+            let session = rest.remove(0);
+            let mut text = rest.join(" ");
+            if newline {
+                text.push('\n');
+            }
+            run_send(session, text.into_bytes())
+        }
         Some("delete") | Some("rm") => {
             let name = args
                 .get(2)
@@ -93,7 +112,35 @@ fn print_help() {
     println!("    pyre ls                    list sessions on the daemon");
     println!("    pyre rename <old> <new>    rename a session (in-memory + on-disk state)");
     println!("    pyre delete <name>         remove a session (kills shells, drops on-disk state)");
+    println!(
+        "    pyre send [-n] <name> <text> type text into a session's focused pane (-n: no newline)"
+    );
     println!("    pyre help                  show this help");
+}
+
+fn run_send(session: String, bytes: Vec<u8>) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build runtime")?;
+    rt.block_on(async {
+        let stream = client::connect_and_handshake().await?;
+        let (mut r, mut w) = stream.into_split();
+        write_frame(
+            &mut w,
+            &ClientMsg::SendInputTo {
+                session,
+                pane: None,
+                bytes,
+            },
+        )
+        .await?;
+        match read_frame::<_, ServerMsg>(&mut r).await? {
+            ServerMsg::Ack => Ok(()),
+            ServerMsg::Error(e) => bail!("send failed: {e}"),
+            other => bail!("unexpected response: {other:?}"),
+        }
+    })
 }
 
 fn run_delete(name: String) -> Result<()> {
