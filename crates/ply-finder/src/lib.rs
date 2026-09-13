@@ -52,6 +52,41 @@ impl Finder {
         scored.sort_unstable_by_key(|s| std::cmp::Reverse(s.score));
         scored
     }
+
+    /// Like [`rank`](Self::rank) but also returns, per match, the sorted
+    /// char indices in the item that the pattern matched — for highlighting.
+    /// An empty pattern matches everything with no highlights.
+    pub fn rank_with_indices(
+        &mut self,
+        items: &[String],
+        pattern: &str,
+    ) -> Vec<(RankedMatch, Vec<usize>)> {
+        if pattern.is_empty() {
+            return items
+                .iter()
+                .enumerate()
+                .map(|(i, _)| (RankedMatch { index: i, score: 0 }, Vec::new()))
+                .collect();
+        }
+        let pat = Pattern::parse(pattern, CaseMatching::Smart, Normalization::Smart);
+        let mut idx: Vec<u32> = Vec::new();
+        let mut scored: Vec<(RankedMatch, Vec<usize>)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                self.buf.clear();
+                idx.clear();
+                let haystack = Utf32Str::new(item, &mut self.buf);
+                let score = pat.indices(haystack, &mut self.matcher, &mut idx)?;
+                idx.sort_unstable();
+                idx.dedup();
+                let hl = idx.iter().map(|&i| i as usize).collect();
+                Some((RankedMatch { index: i, score }, hl))
+            })
+            .collect();
+        scored.sort_by_key(|(s, _)| std::cmp::Reverse(s.score));
+        scored
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

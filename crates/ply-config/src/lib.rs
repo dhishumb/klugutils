@@ -53,6 +53,121 @@ pub struct Keys {
     pub modes: Vec<(String, ModeBinds)>,
 }
 
+/// A keymap preset file (`~/.ply/keymaps/<name>.toml` or one of the
+/// built-ins). Same shape as `[keys]` minus `preset`, plus a header:
+/// `extends`, `ctrl_shift_alias`, `passthrough`, and a `[modes."*"]`
+/// table applied to every non-passthrough mode.
+#[derive(Debug, Clone, Default)]
+pub struct KeymapFile {
+    /// Preset to load first; this file's bindings go on top.
+    pub extends: Option<String>,
+    /// Bind `ctrl+shift+<key>` beside every unshifted `cmd+<key>` chord.
+    pub ctrl_shift_alias: bool,
+    /// Modes whose unbound keys reach the terminal (zellij's "locked").
+    pub passthrough: Vec<String>,
+    /// `[modes."*"]`: bound into every non-passthrough mode, before the
+    /// mode's own table so specific entries win.
+    pub every_mode: ModeBinds,
+    pub direct: Vec<(String, Vec<String>)>,
+    pub modes: Vec<(String, ModeBinds)>,
+}
+
+/// Built-in presets, embedded so a bare binary still has them. Names are
+/// case-insensitive; `plyterm` and `pyre` are aliases of `ply`.
+pub fn builtin_keymap(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "ply" | "plyterm" | "pyre" => Some(include_str!("../keymaps/ply.toml")),
+        "zellij" => Some(include_str!("../keymaps/zellij.toml")),
+        _ => None,
+    }
+}
+
+/// Names of the built-in presets, for `ply keymaps`.
+pub const BUILTIN_KEYMAPS: &[&str] = &["ply", "zellij"];
+
+/// `~/.ply/keymaps/` (beside `config.toml`, wherever that resolved to).
+pub fn keymaps_dir() -> PathBuf {
+    default_path()
+        .parent()
+        .map(|p| p.join("keymaps"))
+        .unwrap_or_else(|| PathBuf::from("keymaps"))
+}
+
+/// Find the text of a keymap preset: a user file in [`keymaps_dir`]
+/// shadows a built-in of the same name; otherwise `name` may be a path
+/// (`~` expands). Returns `(where it came from, text)`.
+pub fn resolve_keymap(name: &str) -> Option<(String, String)> {
+    let user = keymaps_dir().join(format!("{name}.toml"));
+    if let Ok(text) = std::fs::read_to_string(&user) {
+        return Some((user.display().to_string(), text));
+    }
+    if let Some(text) = builtin_keymap(name) {
+        return Some((format!("built-in {name}"), text.to_string()));
+    }
+    let path = if let Some(rest) = name.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest))?
+    } else {
+        PathBuf::from(name)
+    };
+    if (path.extension().is_some() || path.is_absolute() || name.contains('/'))
+        && let Ok(text) = std::fs::read_to_string(&path)
+    {
+        return Some((path.display().to_string(), text));
+    }
+    None
+}
+
+/// Parse a keymap preset file. Chords and actions stay as strings; the
+/// GUI validates them and logs anything it can't understand.
+pub fn parse_keymap_file(text: &str) -> Result<KeymapFile, ConfigError> {
+    let v: toml::Value = toml::from_str(text)?;
+    let mut f = KeymapFile::default();
+    let Some(table) = v.as_table() else {
+        return Ok(f);
+    };
+    for (k, val) in table {
+        match k.as_str() {
+            "extends" => f.extends = val.as_str().map(|s| s.to_string()),
+            "ctrl_shift_alias" => f.ctrl_shift_alias = val.as_bool().unwrap_or(false),
+            "passthrough" => {
+                f.passthrough = val
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+            "modes" => {
+                let Some(modes) = val.as_table() else {
+                    tracing::warn!("keymap: [modes] must be a table; ignoring");
+                    continue;
+                };
+                for (mode, binds) in modes {
+                    let Some(bt) = binds.as_table() else {
+                        continue;
+                    };
+                    let list: ModeBinds = bt
+                        .iter()
+                        .filter_map(|(chord, a)| action_list(a).map(|l| (chord.clone(), l)))
+                        .collect();
+                    if mode == "*" {
+                        f.every_mode = list;
+                    } else {
+                        f.modes.push((mode.clone(), list));
+                    }
+                }
+            }
+            chord => match action_list(val) {
+                Some(l) => f.direct.push((chord.to_string(), l)),
+                None => tracing::warn!(chord, "keymap: value must be a string or list"),
+            },
+        }
+    }
+    Ok(f)
+}
+
 #[derive(Debug, Clone)]
 pub struct Scrollback {
     /// Rows of history kept per pane (in the GUI parser).

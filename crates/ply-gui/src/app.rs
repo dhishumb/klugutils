@@ -24,8 +24,8 @@ use winit::window::{Window, WindowId};
 
 use crate::input_map::translate_key;
 use crate::render::{
-    FinderKindHint, FinderOverlay, HelpOverlay, HelpSection, HintChip, HintOverlay, PaletteOverlay,
-    PaneRender, Renderer, WindowRender,
+    FinderKindHint, FinderOverlay, HelpCategory, HelpOverlay, HelpRow, HelpSection, HintChip,
+    HintOverlay, PaletteOverlay, PaneRender, Renderer, WindowRender,
 };
 use crate::selection::{CellPos, Selection, SelectionMode};
 
@@ -201,6 +201,12 @@ enum Mode {
     /// filters the visible entries; type to search, Esc closes.
     Help {
         query: String,
+        /// First visible body row; clamped by the renderer each frame.
+        scroll: usize,
+        /// Sidebar category shown while `query` is empty.
+        category: usize,
+        /// Selected search hit while `query` is non-empty.
+        cursor: usize,
     },
     Palette {
         buffer: Palette,
@@ -2238,7 +2244,16 @@ impl State {
         let help_owned: Vec<(String, Vec<(String, String)>)>;
         let help_chips: Vec<Vec<HintChip>>;
         let mut help_sections: Vec<HelpSection>;
-        let help_overlay = if let Mode::Help { query } = &self.mode {
+        let help_categories: Vec<HelpCategory>;
+        let help_hl: Vec<(usize, Vec<usize>, Vec<usize>)>;
+        let help_rows: Vec<HelpRow>;
+        let help_overlay = if let Mode::Help {
+            query,
+            scroll,
+            category,
+            cursor,
+        } = &self.mode
+        {
             // Live bindings first (they reflect the preset + overrides),
             // then the static recipes.
             help_owned = self.keymap.help_sections();
@@ -2259,9 +2274,87 @@ impl State {
                 })
                 .collect();
             help_sections.extend(help_overlay_sections());
+            let total: usize = help_sections.iter().map(|s| s.chips.len()).sum();
+            let category = (*category).min(help_sections.len().saturating_sub(1));
+            if query.is_empty() {
+                // Browse: the sidebar category's chips, in definition order.
+                help_categories = help_sections
+                    .iter()
+                    .map(|s| HelpCategory {
+                        title: s.title,
+                        count: s.chips.len(),
+                    })
+                    .collect();
+                help_rows = help_sections
+                    .get(category)
+                    .map(|s| s.chips.iter())
+                    .into_iter()
+                    .flatten()
+                    .map(|c| HelpRow {
+                        key: c.key,
+                        desc: c.desc,
+                        category: None,
+                        key_hl: &[],
+                        desc_hl: &[],
+                    })
+                    .collect();
+            } else {
+                // Search: fuzzy-rank every chip across every category
+                // (nucleo, fzf-style), keeping the matched char positions
+                // so the renderer can highlight them.
+                let flat: Vec<(usize, &HintChip)> = help_sections
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(si, s)| s.chips.iter().map(move |c| (si, c)))
+                    .collect();
+                let hay: Vec<String> = flat
+                    .iter()
+                    .map(|(_, c)| format!("{}  {}", c.key, c.desc))
+                    .collect();
+                let ranked = self.finder_matcher.rank_with_indices(&hay, query);
+                let mut counts = vec![0usize; help_sections.len()];
+                help_hl = ranked
+                    .iter()
+                    .map(|(m, hl)| {
+                        let (si, c) = flat[m.index];
+                        counts[si] += 1;
+                        let klen = c.key.chars().count();
+                        let key_hl: Vec<usize> = hl.iter().copied().filter(|&i| i < klen).collect();
+                        let desc_hl: Vec<usize> =
+                            hl.iter().filter_map(|&i| i.checked_sub(klen + 2)).collect();
+                        (m.index, key_hl, desc_hl)
+                    })
+                    .collect();
+                help_categories = help_sections
+                    .iter()
+                    .zip(counts.iter())
+                    .map(|(s, &n)| HelpCategory {
+                        title: s.title,
+                        count: n,
+                    })
+                    .collect();
+                help_rows = help_hl
+                    .iter()
+                    .map(|(idx, key_hl, desc_hl)| {
+                        let (si, c) = flat[*idx];
+                        HelpRow {
+                            key: c.key,
+                            desc: c.desc,
+                            category: Some(help_sections[si].title),
+                            key_hl,
+                            desc_hl,
+                        }
+                    })
+                    .collect();
+            }
             Some(HelpOverlay {
-                sections: &help_sections,
                 query: query.as_str(),
+                categories: &help_categories,
+                selected: category,
+                rows: &help_rows,
+                total,
+                scroll: *scroll,
+                cursor: *cursor,
             })
         } else {
             None
@@ -2651,6 +2744,9 @@ impl State {
             Action::Help => {
                 self.mode = Mode::Help {
                     query: String::new(),
+                    scroll: 0,
+                    category: 0,
+                    cursor: 0,
                 };
             }
             Action::Copy => self.copy_selection_to_clipboard(),
@@ -2693,7 +2789,8 @@ impl State {
                 }
             }
             Action::Mode(m) => {
-                if m == "normal" {
+                if m == "normal" || self.key_mode.as_deref() == Some(m.as_str()) {
+                    // The chord that entered a mode leaves it again.
                     self.key_mode = None;
                 } else if self.keymap.has_mode(&m) {
                     self.key_mode = Some(m);
@@ -2941,7 +3038,7 @@ impl State {
                 out.push_str(&format!("{chord:<16} {label}\n"));
             }
         }
-        out.push_str("\n## Palette commands (⌘⇧p / `palette`)\n");
+        out.push_str("\n## Palette commands (⌘; : / `palette`)\n");
         out.push_str(ply_palette::COMMAND_REFERENCE);
         std::fs::write(&path, out).ok()?;
         Some(path)
@@ -3594,32 +3691,128 @@ impl State {
                 self.window.request_redraw();
             }
 
-            Mode::Help { mut query } => {
-                // Type to filter, Esc to close, Backspace to delete a char.
-                match &event.logical_key {
-                    WKey::Named(NamedKey::Escape) => {
-                        self.mode = Mode::Terminal;
+            Mode::Help {
+                mut query,
+                mut scroll,
+                mut category,
+                mut cursor,
+            } => {
+                // Type to fuzzy-search, Esc closes. Browsing: ↑↓/←→/Tab walk
+                // the sidebar, PgUp/PgDn scroll the category. Searching:
+                // ↑↓ move the result cursor, PgUp/PgDn jump a page of hits.
+                // Ctrl/⌘ + j k d u mirror the arrows/pages. Bounds come from
+                // the renderer's last layout pass.
+                let max = self.renderer.help_scroll_max;
+                let page = self.renderer.help_page_rows.max(1);
+                let hits = self.renderer.help_hit_count;
+                let ncat = self.help_category_count().max(1);
+                let ctrl_or_cmd = self.mods.control_key() || self.mods.super_key();
+                let shift = self.mods.shift_key();
+                let searching = !query.is_empty();
+                let mut close = false;
+                // One "down"/"up" step, in whichever list is active.
+                let step = |down: bool,
+                            n: usize,
+                            category: &mut usize,
+                            scroll: &mut usize,
+                            cursor: &mut usize| {
+                    if searching {
+                        *cursor = if down {
+                            (*cursor + n).min(hits.saturating_sub(1))
+                        } else {
+                            cursor.saturating_sub(n)
+                        };
+                    } else if n == 1 {
+                        *category = if down {
+                            (*category + 1) % ncat
+                        } else {
+                            (*category + ncat - 1) % ncat
+                        };
+                        *scroll = 0;
+                    } else {
+                        *scroll = if down {
+                            (*scroll + n).min(max)
+                        } else {
+                            scroll.saturating_sub(n)
+                        };
                     }
+                };
+                match &event.logical_key {
+                    WKey::Named(NamedKey::Escape) => close = true,
                     WKey::Named(NamedKey::Backspace) => {
                         query.pop();
-                        self.mode = Mode::Help { query };
+                        scroll = 0;
+                        cursor = 0;
                     }
-                    WKey::Named(NamedKey::Space) => {
-                        query.push(' ');
-                        self.mode = Mode::Help { query };
+                    WKey::Named(NamedKey::Space) => query.push(' '),
+                    WKey::Named(NamedKey::ArrowRight) => {
+                        category = (category + 1) % ncat;
+                        scroll = 0;
                     }
+                    WKey::Named(NamedKey::ArrowLeft) => {
+                        category = (category + ncat - 1) % ncat;
+                        scroll = 0;
+                    }
+                    WKey::Named(NamedKey::Tab) => {
+                        category = if shift {
+                            (category + ncat - 1) % ncat
+                        } else {
+                            (category + 1) % ncat
+                        };
+                        scroll = 0;
+                    }
+                    WKey::Named(NamedKey::ArrowDown) => {
+                        step(true, 1, &mut category, &mut scroll, &mut cursor)
+                    }
+                    WKey::Named(NamedKey::ArrowUp) => {
+                        step(false, 1, &mut category, &mut scroll, &mut cursor)
+                    }
+                    WKey::Named(NamedKey::PageDown) => {
+                        step(true, page, &mut category, &mut scroll, &mut cursor)
+                    }
+                    WKey::Named(NamedKey::PageUp) => {
+                        step(false, page, &mut category, &mut scroll, &mut cursor)
+                    }
+                    WKey::Named(NamedKey::Home) => {
+                        scroll = 0;
+                        cursor = 0;
+                    }
+                    WKey::Named(NamedKey::End) => {
+                        scroll = max;
+                        cursor = hits.saturating_sub(1);
+                    }
+                    WKey::Character(s) if ctrl_or_cmd => match s.as_str() {
+                        "j" => step(true, 1, &mut category, &mut scroll, &mut cursor),
+                        "k" => step(false, 1, &mut category, &mut scroll, &mut cursor),
+                        "d" => step(true, page, &mut category, &mut scroll, &mut cursor),
+                        "u" => step(false, page, &mut category, &mut scroll, &mut cursor),
+                        _ => {}
+                    },
                     WKey::Character(s) => {
+                        let mut typed = false;
                         for c in s.chars() {
                             if !c.is_control() {
                                 query.push(c);
+                                typed = true;
                             }
                         }
-                        self.mode = Mode::Help { query };
+                        if typed {
+                            scroll = 0;
+                            cursor = 0;
+                        }
                     }
-                    _ => {
-                        self.mode = Mode::Help { query };
-                    }
+                    _ => {}
                 }
+                self.mode = if close {
+                    Mode::Terminal
+                } else {
+                    Mode::Help {
+                        query,
+                        scroll,
+                        category,
+                        cursor,
+                    }
+                };
                 self.window.request_redraw();
             }
 
@@ -4716,7 +4909,42 @@ impl State {
 
     /// Either scroll local history or forward to the PTY, depending on the
     /// focused pane's mouse mode.
+    /// Number of sidebar categories in the help modal: one per keymap
+    /// section (direct chords + each key mode) plus the static recipes.
+    fn help_category_count(&self) -> usize {
+        self.keymap.help_sections().len() + help_overlay_sections().len()
+    }
+
     fn handle_wheel(&mut self, up: bool, count: u32) {
+        // The help modal eats the wheel while it's open.
+        if let Mode::Help {
+            query,
+            scroll,
+            cursor,
+            ..
+        } = &mut self.mode
+        {
+            // Searching: the wheel moves the result cursor (the list
+            // follows it). Browsing: it scrolls the category body.
+            let n = count as usize;
+            if !query.is_empty() {
+                let hits = self.renderer.help_hit_count;
+                *cursor = if up {
+                    cursor.saturating_sub(n)
+                } else {
+                    (*cursor + n).min(hits.saturating_sub(1))
+                };
+            } else {
+                let max = self.renderer.help_scroll_max;
+                *scroll = if up {
+                    scroll.saturating_sub(n)
+                } else {
+                    (*scroll + n).min(max)
+                };
+            }
+            self.window.request_redraw();
+            return;
+        }
         let Some(pane_id) = self.focused_pane else {
             return;
         };
@@ -5040,8 +5268,9 @@ fn hint_chips_for_mode(mode: &Mode) -> Vec<(String, String)> {
     match mode {
         Mode::Terminal => Vec::new(),
         Mode::Help { .. } => vec![
-            ("type".to_string(), "filter help".to_string()),
-            ("Backspace".to_string(), "delete char".to_string()),
+            ("type".to_string(), "fuzzy search".to_string()),
+            ("↑↓ ←→ Tab".to_string(), "category".to_string()),
+            ("PgUp PgDn".to_string(), "scroll".to_string()),
             ("Esc".to_string(), "close help".to_string()),
         ],
         Mode::Copy(_) => vec![
@@ -5098,44 +5327,112 @@ fn hint_chips_for_mode(mode: &Mode) -> Vec<(String, String)> {
 /// X" — first the answer in plain English, then the chord. Cmd is the
 /// macOS-native leader; Ctrl+Shift works everywhere as a fallback.
 fn help_overlay_sections() -> Vec<HelpSection<'static>> {
+    static LEADER: &[HintChip] = &[
+        HintChip {
+            key: "The leader",
+            desc: "⌘; then one key — the hint bar shows every key while it's waiting; Esc or ⌘; again cancels",
+        },
+        HintChip {
+            key: "Fast paths",
+            desc: "the unshifted ⌘ chords (⌘d ⌘w ⌘hjkl ⌘t ⌘1-9 ⌘p ⌘f ⌘o ⌘i …) skip the leader",
+        },
+        HintChip {
+            key: "Sticky modes",
+            desc: "⌘; r resize · ⌘; m move — hjkl repeats until Esc / Enter",
+        },
+        HintChip {
+            key: "Change any of it",
+            desc: "`ply keymap ply > ~/.ply/keymaps/mine.toml`, edit, then [keys] preset = \"mine\" — or override single chords under [keys]",
+        },
+        HintChip {
+            key: "zellij muscle memory",
+            desc: "[keys] preset = \"zellij\" adds Ctrl+p/t/n/h/s/o/b modes on top (uses Alt for focus)",
+        },
+    ];
     static SPLITS: &[HintChip] = &[
         HintChip {
             key: "Make a new split to the right",
-            desc: "⌘d  (or Ctrl+Shift+D)",
+            desc: "⌘d  · ⌘; d  (or Ctrl+Shift+D)",
         },
         HintChip {
             key: "Make a new split below",
-            desc: "⌘⇧d  (or Ctrl+Shift+D)",
+            desc: "⌘; s",
         },
         HintChip {
             key: "Close the focused pane",
-            desc: "⌘w  (or Ctrl+Shift+W)",
+            desc: "⌘w  · ⌘; x  (or Ctrl+Shift+W)",
         },
         HintChip {
             key: "Move focus left / down / up / right",
-            desc: "⌘h  ⌘j  ⌘k  ⌘l",
+            desc: "⌘h  ⌘j  ⌘k  ⌘l  · ⌘; hjkl",
         },
         HintChip {
             key: "Resize the active split",
-            desc: "⌘⇧↑ ⌘⇧↓ ⌘⇧← ⌘⇧→",
+            desc: "⌘; r then hjkl / arrows, + - grow / shrink; Esc when done",
         },
         HintChip {
-            key: "Rename the focused pane (Terminal mode)",
-            desc: "⌘r  → popup; Enter saves; empty value clears",
+            key: "Swap the pane with a neighbour",
+            desc: "⌘; m then hjkl; Esc when done",
+        },
+        HintChip {
+            key: "Zoom the pane to the full window",
+            desc: "⌘; z  (again to unzoom)",
+        },
+        HintChip {
+            key: "Float / embed · stack / unstack",
+            desc: "⌘; f  ·  ⌘; v",
+        },
+        HintChip {
+            key: "Rename the focused pane",
+            desc: "⌘r  · ⌘; c  → popup; Enter saves; empty value clears",
         },
         HintChip {
             key: "Rename any pane from the session popup",
             desc: "⌘o → Tab to expand → ↑↓ to the pane row → ⌘r",
         },
         HintChip {
-            key: "Splits themselves don't have names",
-            desc: "the parent is just glue; rename the panes inside it",
+            key: "Cycle the tiling layout",
+            desc: "⌘; Space  — or `layout tiled|main-vertical|…` in the palette",
+        },
+    ];
+    static TABS: &[HintChip] = &[
+        HintChip {
+            key: "New tab",
+            desc: "⌘t  · ⌘; t  — each tab has its own pane tree; click a tab in the top strip to switch",
+        },
+        HintChip {
+            key: "Next / previous tab",
+            desc: "⌘]  ⌘[  · ⌘; n  ⌘; p",
+        },
+        HintChip {
+            key: "Jump to tab 1-9",
+            desc: "⌘1 … ⌘9  · ⌘; 1-9",
+        },
+        HintChip {
+            key: "Close the tab",
+            desc: "⌘; w",
+        },
+        HintChip {
+            key: "Rename the tab",
+            desc: "⌘; ,  — or `rename tab <name>` in the palette",
+        },
+        HintChip {
+            key: "Break the pane out into its own tab",
+            desc: "⌘; b",
+        },
+        HintChip {
+            key: "Type into every pane of the tab at once",
+            desc: "⌘; y  toggles sync — a SYNC chip shows in the hint bar",
+        },
+        HintChip {
+            key: "Move the tab left / right",
+            desc: "`move tab left|right` in the palette",
         },
     ];
     static SESSIONS: &[HintChip] = &[
         HintChip {
             key: "Open the session manager",
-            desc: "⌘o — popup lists every session and its panes",
+            desc: "⌘o  · ⌘; o  — popup lists every session and its panes",
         },
         HintChip {
             key: "Navigate the popup",
@@ -5159,37 +5456,33 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Make a brand-new session",
-            desc: "type a name not in the list → Enter (or ⌘⇧p → `:new <name>`)",
+            desc: "type a name not in the list → Enter (or ⌘; : then `new <name>`)",
         },
         HintChip {
             key: "Make a session from the shell",
             desc: "`ply attach <name>` in any pane — opens a second window",
         },
         HintChip {
-            key: "List sessions on the CLI",
-            desc: "`ply ls`",
-        },
-        HintChip {
-            key: "Rename a session on the CLI",
-            desc: "`ply rename <old> <new>`",
+            key: "List / rename sessions on the CLI",
+            desc: "`ply ls`  ·  `ply rename <old> <new>`",
         },
         HintChip {
             key: "Detach the current session",
             desc: "close the window — the daemon keeps it running",
         },
         HintChip {
-            key: "Plyterm doesn't have tabs",
-            desc: "use splits inside one session, or separate named sessions for parallel work",
+            key: "Sessions vs tabs",
+            desc: "a session is a workspace that survives the window; tabs live inside it",
         },
     ];
     static FIND: &[HintChip] = &[
         HintChip {
             key: "Open a file in cwd (fzf-style picker)",
-            desc: "⌘p  (or ⌘t)  — uses `fd` if installed, else built-in walker; nucleo fuzzy ranks",
+            desc: "⌘p  · ⌘; e  — uses `fd` if installed, else built-in walker; nucleo fuzzy ranks",
         },
         HintChip {
             key: "Grep across cwd",
-            desc: "⌘f  → type `pat` for ripgrep, add ` filter` to fuzzy-refine like `rg pat | fzf filter`",
+            desc: "⌘f  · ⌘; g  → type `pat` for ripgrep, add ` filter` to fuzzy-refine like `rg pat | fzf filter`",
         },
         HintChip {
             key: "See what the picker is searching",
@@ -5197,7 +5490,15 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Open the command palette",
-            desc: "⌘⇧p  — try: sp · vsp · close · focus h|j|k|l · rename <name> · new <name>",
+            desc: "⌘; :  — try: sp · vsp · close · focus h|j|k|l · rename <name> · new <name>",
+        },
+        HintChip {
+            key: "Search the scrollback",
+            desc: "⌘; /  — Enter/↓ older match, ⇧Enter/↑ newer, Esc leaves the viewport there",
+        },
+        HintChip {
+            key: "Jump between shell prompts",
+            desc: "⌘↑  ⌘↓",
         },
     ];
     static CLIPBOARD: &[HintChip] = &[
@@ -5219,7 +5520,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Vim-style copy mode",
-            desc: "⌘⇧k → hjkl or arrows · v linear · Ctrl+v block · y yank · Esc exit",
+            desc: "⌘; [ → hjkl or arrows · v linear · Ctrl+v block · y yank · Esc exit",
         },
     ];
     static MISC: &[HintChip] = &[
@@ -5229,7 +5530,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Toggle maximize",
-            desc: "⌘⇧m  — ⌘m stays as macOS minimize-to-Dock",
+            desc: "⌘; u  — ⌘m stays as macOS minimize-to-Dock",
         },
         HintChip {
             key: "Hide / show this bottom hint bar",
@@ -5237,7 +5538,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Show / hide this help",
-            desc: "⌘?",
+            desc: "⌘?  · ⌘; ?",
         },
         HintChip {
             key: "Close any overlay (help, palette, finder)",
@@ -5249,29 +5550,29 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Wipe every session on the server",
-            desc: "⌘⇧x  — kills all shells across all sessions; confirmation required (⌘⇧q would clash with macOS Log Out)",
+            desc: "⌘; !  — kills all shells across all sessions; confirmation required",
         },
     ];
     static AI: &[HintChip] = &[
         HintChip {
             key: "Toggle AI sidecar (right split)",
-            desc: "⌘i  — opens if none; closes the focused (or most-recent) AI pane otherwise",
+            desc: "⌘i  · ⌘; a  — opens if none; closes the focused (or most-recent) AI pane otherwise",
         },
         HintChip {
             key: "Toggle AI sidecar (split below)",
-            desc: "⌘⇧i",
+            desc: "⌘; i",
         },
         HintChip {
             key: "Read a diff in a pane",
-            desc: "`diff` (working tree), `diff staged`, `diff HEAD~1`, `diff a b` in the ⌘⇧p palette",
+            desc: "`diff` (working tree), `diff staged`, `diff HEAD~1`, `diff a b` in the palette",
         },
         HintChip {
             key: "Try a theme (live preview, Esc reverts)",
-            desc: "`themes` in the ⌘⇧p palette — presets + every Ghostty theme",
+            desc: "`themes` in the palette — presets + every Ghostty theme",
         },
         HintChip {
             key: "Seed prompt with the current selection",
-            desc: "select text in copy-mode (⌘⇧k → v) then ⌘i — text rides in via PLY_AI_SEED",
+            desc: "select text in copy-mode (⌘; [ then v) then ⌘i — text rides in via PLY_AI_SEED",
         },
         HintChip {
             key: "List available models",
@@ -5292,11 +5593,19 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     ];
     vec![
         HelpSection {
+            title: "How the keys work",
+            chips: LEADER,
+        },
+        HelpSection {
             title: "Splits & panes",
             chips: SPLITS,
         },
         HelpSection {
-            title: "Sessions  (Plyterm's version of tabs)",
+            title: "Tabs",
+            chips: TABS,
+        },
+        HelpSection {
+            title: "Sessions",
             chips: SESSIONS,
         },
         HelpSection {

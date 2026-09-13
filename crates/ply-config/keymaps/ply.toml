@@ -1,0 +1,157 @@
+# plyterm's default keymap — the "ply" preset.
+#
+# Copy this file to ~/.ply/keymaps/<name>.toml, edit it, and set
+# `[keys] preset = "<name>"` in ~/.ply/config.toml. Or keep the preset
+# and just override a few chords in the `[keys]` table of config.toml.
+#
+# Shape:
+#   "chord" = "action"                # a direct chord (works from the shell)
+#   "chord" = ["action", "normal"]    # a list runs in order; "normal" leaves a mode
+#   [modes.<name>]                    # single keys that work inside a mode
+#   [modes."*"]                       # keys bound into every mode
+#
+# Chords: cmd / ctrl / alt / shift + a key ("cmd+d", "ctrl+shift+p",
+# "space", "left", "f5", "?"). Actions are the palette's words: run
+# `ply keymap ply` to print this file, `⌘?` inside plyterm for the live
+# list, or see docs/USER_GUIDE.md.
+#
+# Header options:
+#   extends = "<preset>"        start from another preset, then apply this file
+#   ctrl_shift_alias = true     every unshifted cmd+<key> direct chord also
+#                               binds ctrl+shift+<key> (for non-mac keyboards)
+#   passthrough = ["locked"]    modes whose unbound keys go to the terminal
+
+ctrl_shift_alias = true
+
+# ---- Direct ⌘ chords: fast paths for what you hit constantly. No ⌘⇧
+# chords; everything else lives behind the leader (⌘;). Alt is left
+# alone for window managers like AeroSpace.
+
+"cmd+;" = "mode leader"
+"cmd+?" = "help"
+"cmd+/" = "help"
+"cmd+." = "hints"
+"cmd+d" = "split right"
+"cmd+w" = "close pane"
+"cmd+h" = "focus left"
+"cmd+j" = "focus down"
+"cmd+k" = "focus up"
+"cmd+l" = "focus right"
+"cmd+r" = "rename pane"
+"cmd+t" = "new tab"
+"cmd+[" = "prev tab"
+"cmd+]" = "next tab"
+"cmd+1" = "tab 1"
+"cmd+2" = "tab 2"
+"cmd+3" = "tab 3"
+"cmd+4" = "tab 4"
+"cmd+5" = "tab 5"
+"cmd+6" = "tab 6"
+"cmd+7" = "tab 7"
+"cmd+8" = "tab 8"
+"cmd+9" = "tab 9"
+"cmd+p" = "files"
+"cmd+f" = "ripgrep"
+"cmd+o" = "sessions"
+"cmd+i" = "ai"
+"cmd+b" = "borders"
+"cmd+up" = "prompt prev"
+"cmd+down" = "prompt next"
+
+# ---- Leader (⌘; then one key). One action, then back to the shell —
+# except `r` / `m`, which enter the resize / move modes below.
+
+[modes.leader]
+# panes
+"d" = ["split right", "normal"]
+"s" = ["split down", "normal"]
+"x" = ["close pane", "normal"]
+"z" = ["zoom", "normal"]
+"f" = ["float", "normal"]
+"v" = ["stack", "normal"]
+"c" = ["rename pane", "normal"]
+"h" = ["focus left", "normal"]
+"j" = ["focus down", "normal"]
+"k" = ["focus up", "normal"]
+"l" = ["focus right", "normal"]
+"left" = ["focus left", "normal"]
+"down" = ["focus down", "normal"]
+"up" = ["focus up", "normal"]
+"right" = ["focus right", "normal"]
+"r" = "mode resize"
+"m" = "mode move"
+# tabs
+"t" = ["new tab", "normal"]
+"w" = ["close tab", "normal"]
+"n" = ["next tab", "normal"]
+"p" = ["prev tab", "normal"]
+"," = ["rename tab", "normal"]
+"b" = ["break pane", "normal"]
+"y" = ["sync", "normal"]
+"space" = ["layout next", "normal"]
+"1" = ["tab 1", "normal"]
+"2" = ["tab 2", "normal"]
+"3" = ["tab 3", "normal"]
+"4" = ["tab 4", "normal"]
+"5" = ["tab 5", "normal"]
+"6" = ["tab 6", "normal"]
+"7" = ["tab 7", "normal"]
+"8" = ["tab 8", "normal"]
+"9" = ["tab 9", "normal"]
+# finders & overlays
+"o" = ["sessions", "normal"]
+"e" = ["files", "normal"]
+"g" = ["ripgrep", "normal"]
+"/" = ["search", "normal"]
+"[" = ["copy mode", "normal"]
+":" = ["palette", "normal"]
+"?" = ["help", "normal"]
+"a" = ["ai", "normal"]
+"i" = ["ai down", "normal"]
+# window
+"u" = ["maximize", "normal"]
+"!" = ["clear all sessions", "normal"]
+# leave
+";" = "normal"
+"esc" = "normal"
+"enter" = "normal"
+
+# ---- Resize: hjkl / arrows push the divider; stays until Esc / Enter.
+
+[modes.resize]
+"h" = "resize left"
+"j" = "resize down"
+"k" = "resize up"
+"l" = "resize right"
+"left" = "resize left"
+"down" = "resize down"
+"up" = "resize up"
+"right" = "resize right"
+"+" = "grow"
+"=" = "grow"
+"-" = "shrink"
+"f" = "grow float"
+"F" = "shrink float"
+"esc" = "normal"
+"enter" = "normal"
+
+# ---- Move: hjkl / arrows swap the pane with a neighbour; H J K L nudge
+# a float; stays until Esc / Enter.
+
+[modes.move]
+"h" = "move pane left"
+"j" = "move pane down"
+"k" = "move pane up"
+"l" = "move pane right"
+"left" = "move pane left"
+"down" = "move pane down"
+"up" = "move pane up"
+"right" = "move pane right"
+"n" = "move pane"
+"tab" = "move pane"
+"H" = "move float left"
+"J" = "move float down"
+"K" = "move float up"
+"L" = "move float right"
+"esc" = "normal"
+"enter" = "normal"

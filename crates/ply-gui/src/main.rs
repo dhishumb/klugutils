@@ -82,6 +82,41 @@ fn main() -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("usage: ply delete <name>"))?;
             run_delete(name)
         }
+        Some("keymaps") => {
+            // Built-ins plus whatever the user dropped in ~/.ply/keymaps/.
+            for name in ply_config::BUILTIN_KEYMAPS {
+                println!("{name:<12} built-in");
+            }
+            let dir = ply_config::keymaps_dir();
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                let mut names: Vec<String> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        (p.extension()? == "toml")
+                            .then(|| p.file_stem()?.to_str().map(String::from))?
+                    })
+                    .collect();
+                names.sort();
+                for n in names {
+                    println!("{n:<12} {}", dir.join(format!("{n}.toml")).display());
+                }
+            }
+            Ok(())
+        }
+        Some("keymap") => {
+            // Print a preset's TOML so it can be copied and edited:
+            //   ply keymap ply > ~/.ply/keymaps/mine.toml
+            let name = args.get(2).map(String::as_str).unwrap_or("ply");
+            match ply_config::resolve_keymap(name) {
+                Some((source, text)) => {
+                    eprintln!("# {source}");
+                    print!("{text}");
+                    Ok(())
+                }
+                None => bail!("no keymap named {name}. Try `ply keymaps`."),
+            }
+        }
         Some("help") | Some("--help") | Some("-h") => {
             print_help();
             Ok(())
@@ -122,6 +157,10 @@ fn print_help() {
     println!("    ply delete <name>         remove a session (kills shells, drops on-disk state)");
     println!(
         "    ply send [-n] <name> <text> type text into a session's focused pane (-n: no newline)"
+    );
+    println!("    ply keymaps               list key presets (built-in + ~/.ply/keymaps/)");
+    println!(
+        "    ply keymap [name]         print a preset's TOML (copy it to ~/.ply/keymaps/ to edit)"
     );
     println!("    ply help                  show this help");
 }

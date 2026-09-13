@@ -84,18 +84,35 @@ directly so the Dock icon behaves.
 - Closing the window with the OS chrome does the same.
 - Two plyterm windows can attach to one session; each keeps its own
   active tab and focused pane.
-- `⌘⇧X` then `y` wipes **every** session on the daemon (destructive;
+- `⌘; !` then `y` wipes **every** session on the daemon (destructive;
   confirmation required).
 
 ## Key bindings and presets
 
 Bindings come from a preset plus your overrides in
 `~/.ply/config.toml`. `⌘?` (or `help` in the palette) opens the help
-overlay listing the live bindings, per mode.
+overlay listing the live bindings, per mode, with fuzzy search.
+
+The default `ply` preset has two layers: unshifted ⌘ fast paths (`⌘d`
+`⌘w` `⌘hjkl` `⌘t` `⌘1-9` `⌘p` `⌘f` `⌘o` `⌘i` …) and a tmux-style
+leader — `⌘;` then one key (`s` split down, `x` close, `z` zoom, `t`
+new tab, `:` palette, `[` copy mode, `/` search, …). The hint bar
+lists the keys while the leader waits; `r` / `m` enter sticky resize /
+move modes. There are no ⌘⇧ chords and Alt is untouched.
+
+Presets are TOML files: the built-ins (`ply`, `zellij`) are embedded,
+and any `~/.ply/keymaps/<name>.toml` can be selected by name (a user
+file with a built-in's name replaces it). `ply keymaps` lists them,
+`ply keymap ply` prints one to copy. A keymap file uses the `[keys]`
+shape below plus a header: `extends = "ply"` to start from another
+preset, `ctrl_shift_alias = true` to mirror every `cmd+<key>` as
+`ctrl+shift+<key>`, `passthrough = ["locked"]` for modes whose unbound
+keys reach the terminal, and a `[modes."*"]` table bound into every
+mode.
 
 ```toml
 [keys]
-preset = "zellij"           # "plyterm" (⌘ chords, default) or "zellij"
+preset = "zellij"           # "ply" (default), "zellij", ~/.ply/keymaps/<name>.toml, or a path
 "cmd+d" = "split down"      # any chord → an action (or a list of actions)
 [keys.modes.pane]           # zellij-style modes
 "z" = ["zoom", "normal"]    # plain keys run actions; "normal" leaves the mode
@@ -129,12 +146,12 @@ apply on the next launch; theme, font and cursor changes apply live.
 | Goal                       | plyterm preset       | zellij preset               |
 | -------------------------- | ----------------- | --------------------------- |
 | Split right (side-by-side) | `⌘d`              | `Ctrl+p r` · `Alt+n`         |
-| Split down (stacked)       | `⌘⇧d`             | `Ctrl+p d`                  |
+| Split down (stacked)       | `⌘; s`            | `Ctrl+p d`                  |
 | Close focused pane         | `⌘w`              | `Ctrl+p x`                  |
 | Move focus                 | `⌘h ⌘j ⌘k ⌘l`     | `Alt+h j k l` · `Ctrl+p h j k l` |
-| Resize the divider         | `⌘⇧← → ↑ ↓`       | `Ctrl+n h j k l`            |
-| Zoom the pane to full size | `zoom` (palette)  | `Ctrl+p f`                  |
-| Swap with a neighbour      | `move pane <dir>` | `Ctrl+h h j k l`            |
+| Resize the divider         | `⌘; r` + `h j k l` | `Ctrl+n h j k l`            |
+| Zoom the pane to full size | `⌘; z`            | `Ctrl+p f`                  |
+| Swap with a neighbour      | `⌘; m` + `h j k l` | `Ctrl+h h j k l`            |
 | Rename a pane              | `⌘r`              | `Ctrl+p c`                  |
 
 New panes start in the focused pane's working directory (shell
@@ -225,7 +242,7 @@ The picker header shows `in <cwd>` so you know what's being searched.
 
 ## Searching scrollback
 
-`⌘⇧f` (`search`; zellij scroll mode `s` or `/`) searches the focused
+`⌘; /` (`search`; zellij scroll mode `s` or `/`) searches the focused
 pane incrementally. `Enter` / `↓` for an older match, `⇧Enter` / `↑`
 for a newer one, `Esc` closes and leaves the viewport where it is.
 
@@ -235,7 +252,7 @@ jump between shell prompts. Shift+scroll-wheel browses scrollback;
 
 ## Selecting and yanking
 
-`⌘⇧K` (`copy mode` in the palette) enters vim-style copy mode. The hint bar lists everything; the high-value chords:
+`⌘; [` (`copy mode` in the palette) enters vim-style copy mode. The hint bar lists everything; the high-value chords:
 
 - **`hjkl`** / arrows move; **`0`/`$`** line ends; **`g`/`G`** top/bottom.
 - **`v`** linear visual; **`Ctrl+v`** block visual.
@@ -286,7 +303,7 @@ same OSCs yourself. A change here needs the daemon restarted
 
 ## The command palette
 
-`⌘⇧p` (`palette`) opens it; type a command and Enter. Esc cancels.
+`⌘; :` (`palette`) opens it; type a command and Enter. Esc cancels.
 
 ```
 split | sp            split the focused pane downward
@@ -334,7 +351,7 @@ The same words are what `[keys]` bindings map to.
 
 ## The AI sidecar
 
-**`⌘i`** (`ai`) toggles a `ply-ai` pane to the right; **`⌘⇧i`**
+**`⌘i`** (`ai`) toggles a `ply-ai` pane to the right; **`⌘; i`**
 (`ai down`) one below. A second press closes it.
 
 If you have text selected in copy mode when you press `⌘i`, that

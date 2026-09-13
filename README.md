@@ -67,11 +67,11 @@ Features at a glance:
 - **GPU rendering** — wgpu textured-quad pipeline + glyphon for text,
   parallel row-reshape on a rayon pool. p95 frame time ~60 ms on a
   full 76×302 maximised grid.
-- **Vim-style copy mode** — `⌘⇧K` enters; `hjkl`/arrows move; `v`
+- **Vim-style copy mode** — `⌘; [` enters; `hjkl`/arrows move; `v`
   linear / `Ctrl+v` block visual; `y` yank; selection-aware actions
   for delta diffs (`d`) and trash (`t`).
 - **Fzf/ripgrep overlays** — `⌘p` file picker, `⌘f` ripgrep (both
-  with previews), `⌘⇧p` command palette, `⌘⇧f` scrollback search.
+  with previews), `⌘; :` command palette, `⌘; /` scrollback search.
 - **Shell integration** — automatic for zsh: prompt jumps, copy last
   output, pickers in the pane's directory, `⌘`-click on paths and
   links.
@@ -159,14 +159,16 @@ cargo run --release -p ply-gui
 1. **Launch plyterm.** It re-attaches to the last session you used (or
    creates `default`). Your zsh setup runs as usual; plyterm's hooks load
    after it.
-2. **Pick a keymap.** The default is ⌘ chords. Coming from zellij, put
-   `[keys] preset = "zellij"` in `~/.ply/config.toml` and relaunch:
-   `Ctrl+p` pane, `Ctrl+t` tab, `Ctrl+n` resize, `Ctrl+h` move,
-   `Ctrl+s` scroll, `Ctrl+o` session, `Ctrl+g` lock.
+2. **Pick a keymap.** The default is unshifted ⌘ chords plus a leader:
+   `⌘;` then one key does everything else (the hint bar shows the keys
+   while it waits). Coming from zellij, put `[keys] preset = "zellij"`
+   in `~/.ply/config.toml` and relaunch: `Ctrl+p` pane, `Ctrl+t` tab,
+   `Ctrl+n` resize, `Ctrl+h` move, `Ctrl+s` scroll, `Ctrl+o` session,
+   `Ctrl+g` lock. Presets are TOML files — `ply keymap ply` prints one.
 3. Press **`⌘?`** for the help overlay — the live keymap, per mode.
-4. Press **`⌘d`** to split right, **`⌘⇧d`** to split down, move focus
+4. Press **`⌘d`** to split right, **`⌘; s`** to split down, move focus
    with **`⌘h/j/k/l`**; `new tab`, `float`, `layout tiled` from the
-   **`⌘⇧p`** palette.
+   **`⌘; :`** palette.
 5. Press **`⌘i`** to toggle an AI sidecar — needs Ollama running
    locally (`brew install ollama && ollama serve` once;
    `ollama pull llama3.2` for a starter model). Ask it "what key does
@@ -198,45 +200,94 @@ Full architectural detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Keybinds
 
-The complete list is `⌘?` inside plyterm — what follows is the most
-useful subset. macOS uses ⌘; Linux/Windows muscle memory works via
-`Ctrl+Shift` as a fallback.
+The complete list is `⌘?` inside plyterm (fuzzy-searchable) — what
+follows is the most useful subset. Two kinds of chord:
 
-Bindings come from a preset plus your overrides in `config.toml`:
+- **Fast paths**: unshifted ⌘ chords for the things you hit constantly.
+  No ⌘⇧ chords anywhere. Linux/Windows muscle memory works via
+  `Ctrl+Shift` as a fallback.
+- **The leader**: `⌘;` then one key. tmux-style; the hint bar lists
+  every key while it waits; `Esc` or `⌘;` again cancels. `r` and `m`
+  enter sticky resize / move modes (`hjkl` repeats until `Esc`).
 
-```toml
-[keys]
-preset = "zellij"          # "plyterm" (⌘ chords, default) or "zellij"
-"cmd+d" = "split down"     # any chord → an action (or a list of actions)
-[keys.modes.pane]          # zellij-style modes: ctrl+p enters "pane"
-"z" = ["zoom", "normal"]   # …then plain keys run actions; "normal" leaves
+Alt is never used by the default preset, so window managers like
+AeroSpace keep it.
+
+### Keymap files
+
+Presets are TOML files. The built-ins are embedded; drop your own in
+`~/.ply/keymaps/` and point `[keys] preset` at it. A file can `extends`
+another, so "ply but with two changes" is three lines:
+
+```sh
+ply keymaps                              # list presets (built-in + yours)
+ply keymap ply > ~/.ply/keymaps/mine.toml   # copy one to edit
 ```
 
-Action names are the same words the `⌘⇧p` palette accepts (`split
-right`, `focus left`, `new tab`, `mode scroll`, …). The `zellij` preset
-mirrors zellij's defaults: `Ctrl+p` pane, `Ctrl+t` tab, `Ctrl+n`
-resize, `Ctrl+s` scroll, `Ctrl+o` session, `Ctrl+g` lock, `Alt+hjkl`
-focus, and the ⌘ chords still work.
+```toml
+# ~/.ply/keymaps/mine.toml
+extends = "ply"
+"cmd+s" = "split down"                  # add a fast path
+[modes.leader]
+"x" = ["close tab", "normal"]           # rebind a leader key
+```
+
+```toml
+# ~/.ply/config.toml
+[keys]
+preset = "mine"            # "ply" (default), "zellij", a name in ~/.ply/keymaps/, or a path
+"cmd+d" = "split down"     # …or just override single chords here
+[keys.modes.pane]          # per-mode overrides work the same way
+"z" = ["zoom", "normal"]   # a list runs in order; "normal" leaves the mode
+```
+
+Action names are the same words the palette accepts (`split right`,
+`focus left`, `new tab`, `mode scroll`, …). `[modes."*"]` in a keymap
+file binds into every mode (that's how the `zellij` preset gives each
+mode its `Ctrl+…` switches). The `zellij` preset mirrors zellij's
+defaults: `Ctrl+p` pane, `Ctrl+t` tab, `Ctrl+n` resize, `Ctrl+s`
+scroll, `Ctrl+o` session, `Ctrl+g` lock, `Alt+hjkl` focus, and the ⌘
+chords still work.
+
+### Leader (`⌘;` then…)
+
+| Key            | Action                                   |
+| -------------- | ---------------------------------------- |
+| `d` `s`        | Split right / down                       |
+| `x` `z`        | Close pane / zoom                        |
+| `h j k l`      | Focus                                    |
+| `r` `m`        | Resize mode / move mode (sticky)         |
+| `f` `v` `c`    | Float ⇄ embed / stack ⇄ unstack / rename pane |
+| `t` `w`        | New tab / close tab                      |
+| `n` `p` `1-9`  | Next / prev / jump to tab                |
+| `,` `b` `y`    | Rename tab / break pane to tab / sync    |
+| `Space`        | Next layout                              |
+| `o` `e` `g`    | Sessions / files / ripgrep               |
+| `/` `[` `:` `?`| Search scrollback / copy mode / palette / help |
+| `a` `i`        | AI sidecar right / below                 |
+| `u` `!`        | Toggle maximise / wipe all sessions      |
 
 ### Splits & panes
 
 | Chord          | Action                                                |
 | -------------- | ----------------------------------------------------- |
 | `⌘d`           | New split right (side-by-side)                        |
-| `⌘⇧d`          | New split down (stacked)                              |
+| `⌘; s`         | New split down (stacked)                              |
 | `⌘w`           | Close focused pane                                    |
 | `⌘h ⌘j ⌘k ⌘l`  | Move focus left / down / up / right                   |
-| `⌘⇧← → ↑ ↓`    | Resize the active split                               |
+| `⌘; r` + `hjkl` | Resize the active split (Esc when done)              |
+| `⌘; z`         | Zoom the pane to the full window                      |
 | `⌘r`           | Rename focused pane                                   |
 
 ### Tabs (windows)
 
 A session holds one or more windows (tabs), each with its own pane
-tree. From the palette or any binding: `new tab`, `close tab`,
-`next tab`, `prev tab`, `tab <n>`, `rename tab <name>`, `move tab
-left|right`, `zoom` (focused pane alone at full size), `sync` (type
-into every pane of the tab at once), `break pane` (move the focused
-pane into a new tab). With `preset = "zellij"` these live under
+tree. `⌘t` new tab, `⌘]` / `⌘[` next / prev, `⌘1`-`⌘9` jump; leader
+`w` close, `,` rename, `b` break pane out, `y` sync. From the palette:
+`new tab`, `close tab`, `next tab`, `prev tab`, `tab <n>`, `rename tab
+<name>`, `move tab left|right`, `zoom` (focused pane alone at full
+size), `sync` (type into every pane of the tab at once), `break pane`
+(move the focused pane into a new tab). With `preset = "zellij"` these live under
 `Ctrl+t` (tab mode: `n` new, `x` close, `1-9` jump, `h/l` prev/next,
 `r` rename, `s` sync, `b` break) and `Ctrl+p f` (zoom). Click a tab
 in the top strip to switch.
@@ -273,7 +324,7 @@ is `Ctrl+p Space` in the zellij preset (tmux's prefix-Space).
 | -------- | ------------------------------------------------------- |
 | `⌘o`     | Session picker (Tab on a row expands its panes)         |
 | `⌘r`     | Rename highlighted session/pane in the picker           |
-| `⌘⇧X`    | Wipe **all** sessions on the daemon (with confirmation) |
+| `⌘; !`    | Wipe **all** sessions on the daemon (with confirmation) |
 
 ### Finders & palette
 
@@ -281,12 +332,12 @@ is `Ctrl+p Space` in the zellij preset (tmux's prefix-Space).
 | ------ | ----------------------------------------------------------------------- |
 | `⌘p` `⌘t` | File picker (`fd` if installed, else built-in walker; nucleo ranks)  |
 | `⌘f`   | Ripgrep — `pat` for raw rg, ` filter` to fuzzy-refine: `rg pat \| fzf`  |
-| `⌘⇧p`  | Command palette — every action by name: `split right`, `new tab`, `move pane left`, `theme dracula`, `search`, … |
+| `⌘; :`  | Command palette — every action by name: `split right`, `new tab`, `move pane left`, `theme dracula`, `search`, … |
 | `themes` (palette) | Theme picker: presets + every Ghostty theme, previewed live as you move; Enter keeps, Esc reverts |
 
 ### Search
 
-`⌘⇧f` searches scrollback in the focused pane (`search` in the
+`⌘; /` searches scrollback in the focused pane (`search` in the
 palette; `s` or `/` in the zellij preset's scroll mode). Type to search
 incrementally, `Enter`/`↓` for an older match, `⇧Enter`/`↑` for a newer
 one, `Esc` closes and leaves the viewport where it is.
@@ -297,7 +348,7 @@ one, `Esc` closes and leaves the viewport where it is.
 | --------- | ----------------------------------------------- |
 | `⌘c ⌘v`   | Copy / paste                                    |
 | Drag      | Mouse select                                    |
-| `⌘⇧K`     | Enter vim copy mode (see [Copy mode](#copy-mode--selection)) |
+| `⌘; [`     | Enter vim copy mode (see [Copy mode](#copy-mode--selection)) |
 | `Shift`+scroll | Scrollback                                |
 
 ### AI sidecar
@@ -305,7 +356,7 @@ one, `Esc` closes and leaves the viewport where it is.
 | Chord  | Action                                                                              |
 | ------ | ----------------------------------------------------------------------------------- |
 | `⌘i`   | Toggle AI sidecar (right split); closes on second press                             |
-| `⌘⇧i`  | Toggle AI sidecar (split below)                                                     |
+| `⌘; i`  | Toggle AI sidecar (split below)                                                     |
 
 With a copy-mode selection active, the selected text rides into the
 new sidecar as context — your first prompt asks *about* it.
@@ -314,7 +365,7 @@ new sidecar as context — your first prompt asks *about* it.
 
 | Chord  | Action                                                          |
 | ------ | --------------------------------------------------------------- |
-| `⌘⇧m`  | Toggle maximised window                                         |
+| `⌘; u`  | Toggle maximised window                                         |
 | `⌘b`   | Toggle window decorations                                       |
 | `⌘.`   | Toggle the bottom hint bar                                      |
 | `⌘?`   | Open the full help overlay                                      |
@@ -477,13 +528,13 @@ ply delete <name>
 ply send <name> 'make test'    # type into a session's focused pane (-n: no newline)
 ```
 
-To wipe **everything** on the daemon at once: **`⌘⇧X`**, confirm with
+To wipe **everything** on the daemon at once: **`⌘; !`**, confirm with
 `y` (kills every shell, drops every redb entry, leaves you in a
 fresh session under the name you were on).
 
 ## Copy mode + selection
 
-`⌘⇧K` enters vim-style copy mode. The cursor lives on the grid; the
+`⌘; [` enters vim-style copy mode. The cursor lives on the grid; the
 status hint bar shows the available chords.
 
 | Key             | Action                                            |

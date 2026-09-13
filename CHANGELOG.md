@@ -6,6 +6,31 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **Keymap: leader instead of ⌘⇧.** The default preset keeps the
+  unshifted ⌘ fast paths (`⌘d` `⌘w` `⌘hjkl` `⌘p` `⌘f` `⌘o` `⌘i` `⌘r`
+  …) and adds a tmux-style leader: `⌘;` then one key (`s` split down,
+  `x` close, `z` zoom, `r` / `m` sticky resize / move, `t` `w` `n` `p`
+  `1-9` `,` `b` `y` tabs, `o` `e` `g` finders, `/` search, `[` copy
+  mode, `:` palette, `?` help, `a` `i` AI, `u` maximise, `!` wipe
+  sessions). Every ⌘⇧ chord is gone; `⌘t` is now new tab (was a file
+  picker alias), `⌘1`-`⌘9` jump to tabs, `⌘[` / `⌘]` cycle them. Alt
+  is unused so AeroSpace-style window managers keep it. The chord that
+  entered a mode now leaves it again.
+- **Keymaps are TOML files.** The `ply` and `zellij` presets live in
+  `crates/ply-config/keymaps/*.toml` (embedded in the binary). Drop
+  your own in `~/.ply/keymaps/<name>.toml` and set `[keys] preset =
+  "<name>"` (a user file with a built-in's name replaces it; a path
+  works too). Files may `extends` another preset, set
+  `ctrl_shift_alias` / `passthrough`, and bind `[modes."*"]` into every
+  mode. `ply keymaps` lists presets, `ply keymap <name>` prints one.
+- **Help overlay** is a fixed-size bordered modal with a category
+  sidebar and fzf-style fuzzy search (nucleo) across every binding and
+  recipe; `↑↓` walk categories or hits, the selected hit expands to its
+  full text. Recipes now cover tabs and the leader; the stale "plyterm
+  doesn't have tabs" line is gone.
+
 ## [1.2.0] — 2026-09-13
 
 ### Changed
