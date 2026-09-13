@@ -220,6 +220,8 @@ fn walk_with_fd(bin: &str, root: &Path) -> Option<Vec<String>> {
     Some(items)
 }
 
+pub mod diff;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -215,6 +215,42 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 send(&writer, &reply).await?;
             }
 
+            ClientMsg::SplitPaneIn {
+                session: name,
+                from,
+                dir,
+                cmd,
+                env,
+            } => {
+                let target = mux
+                    .lock()
+                    .await
+                    .snapshot_handles()
+                    .into_iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, s)| s);
+                let reply = match target {
+                    None => ServerMsg::Error(format!("no such session: {name}")),
+                    Some(s) => {
+                        let from = match from {
+                            Some(p) => p,
+                            None => s.lock().await.focused(),
+                        };
+                        let r =
+                            crate::mux::split_pane(&mux, &s, from, dir, Some(cmd), env, conn_id)
+                                .await;
+                        // This connection isn't attached: don't leave a
+                        // focus entry behind for it.
+                        s.lock().await.client_focus.remove(&conn_id);
+                        match r {
+                            Ok(_) => ServerMsg::Ack,
+                            Err(e) => ServerMsg::Error(format!("split failed: {e}")),
+                        }
+                    }
+                };
+                send(&writer, &reply).await?;
+            }
+
             ClientMsg::NewWindow => {
                 if let Some(s) = &session
                     && let Err(e) = crate::mux::new_window(&mux, s, conn_id).await

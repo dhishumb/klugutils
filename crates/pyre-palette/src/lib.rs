@@ -187,6 +187,9 @@ pub enum Action {
     Layout(String),
     /// Theme picker overlay with live preview.
     Themes,
+    /// Open a diff viewer pane: `diff`, `diff staged`, `diff <rev>`,
+    /// `diff a b`, `diff x.patch`.
+    Diff(Vec<String>),
     /// Stack the focused pane with its sibling, or split it back out.
     StackPane,
     NewStackedPane,
@@ -262,6 +265,8 @@ impl Action {
             Theme(_) => "theme".into(),
             Layout(n) => format!("layout {n}"),
             Themes => "theme picker".into(),
+            Diff(a) if a.is_empty() => "diff".into(),
+            Diff(a) => format!("diff {}", a.join(" ")),
             StackPane => "stack / unstack".into(),
             NewStackedPane => "new stacked pane".into(),
             StackNext => "stack next".into(),
@@ -351,6 +356,7 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["floating"] | ["toggle", "floating"] | ["floats"] => ToggleFloating,
         ["float"] | ["embed"] | ["toggle", "float"] | ["float", "pane"] => FloatPane,
         ["new", "floating", "pane"] | ["new", "float"] | ["float", "new"] => NewFloatingPane,
+        ["diff", rest @ ..] => Diff(rest.iter().map(|s| s.to_string()).collect()),
         ["stack"] | ["unstack"] | ["stack", "pane"] | ["toggle", "stack"] => StackPane,
         ["new", "stacked", "pane"] | ["stacked"] | ["stack", "new"] => NewStackedPane,
         ["stack", "next"] | ["stack", "down"] => StackNext,
@@ -468,6 +474,7 @@ search | find         incremental scrollback search
 scroll up|down|page up|page down|half up|half down|bottom
 prompt prev | prompt next   jump between shell prompts
 copy output           copy the last command's output
+diff [staged|<rev>|<a> <b>|<file.patch>]   open a diff viewer pane (delta / bat / less)
 files | open          file picker (opens in $EDITOR)
 rg | grep             ripgrep picker
 ai | ai down          open the AI sidecar right / below

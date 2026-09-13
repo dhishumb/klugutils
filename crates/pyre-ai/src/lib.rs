@@ -70,8 +70,10 @@ multiplexer, written in Rust. What it has:
   TERM_PROGRAM=ghostty so image previews enable themselves.
 * Inside this pane: `/models` lists / switches models, `/reset` \
   clears history, `/ctx` shows the terminal context, `/paste` types \
-  the last code block into the origin pane, `/run` runs it, `/keys` \
-  prints the key bindings, `/q` quits.
+  the last code block into the origin pane, `/run` runs it, `/diff` \
+  opens the last diff you wrote in a viewer pane, `/keys` prints the \
+  key bindings, `/q` quits. When you propose code changes, prefer a \
+  unified diff in a ```diff block so the user can `/diff` it.
 
 When the user shares selected text or pasted output, treat it as \
 context they're asking ABOUT — answer their actual question. Keep \

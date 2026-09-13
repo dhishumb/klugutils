@@ -256,6 +256,12 @@ to one-row title bars you can click; `↑`/`↓` focus walks the stack,
 `stack next` / `stack prev` cycle it. zellij preset: `Ctrl+p s` toggle,
 `Ctrl+p S` new stacked shell, `Alt+s` toggle.
 
+**Diffs**: `diff` opens a viewer pane beside the focused one showing
+`git diff` of its directory; `diff staged`, `diff HEAD~1`, `diff a b`
+(two files), `diff x.patch`. Uses `delta` (side by side when wide),
+else `bat -l diff`, else `less`; `q` closes the pane. Copy-mode `d` on
+two paths opens the same viewer.
+
 **Layouts**: `layout even-horizontal | even-vertical | main-vertical |
 main-horizontal | tiled` rearranges the window's tiles (the focused
 pane becomes the main pane); `layout next` cycles through them, which
@@ -382,6 +388,9 @@ Slash commands inside the pane:
 - `/paste` · `/run` — type / run the last answer's code block in the
   pane the sidecar was opened from.
 - `/keys` — print pyre's current key bindings and palette commands.
+- `/diff` — open the last answer's diff (a ```diff block) in a viewer
+  pane beside the origin pane. The prompt asks the model to propose
+  changes as unified diffs so this always has something to show.
 - `/help` — list these.
 
 The sidecar knows pyre. Its system prompt describes the multiplexer,

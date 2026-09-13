@@ -359,6 +359,38 @@ pub async fn run(
                     out.flush()?;
                     continue;
                 }
+                "diff" => {
+                    let block = messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == "assistant")
+                        .and_then(|m| last_diff_block(&m.content));
+                    let mut out = std::io::stdout().lock();
+                    match block {
+                        None => writeln!(
+                            out,
+                            "{dim}no diff in the last answer{reset}",
+                            dim = ansi::DIM,
+                            reset = ansi::RESET
+                        )?,
+                        Some(diff) => match open_diff_pane(&diff).await {
+                            Ok(viewer) => writeln!(
+                                out,
+                                "{dim}opened in a {viewer} pane{reset}",
+                                dim = ansi::DIM,
+                                reset = ansi::RESET
+                            )?,
+                            Err(e) => writeln!(
+                                out,
+                                "{bold}error:{reset} {e:#}",
+                                bold = ansi::BOLD,
+                                reset = ansi::RESET
+                            )?,
+                        },
+                    }
+                    out.flush()?;
+                    continue;
+                }
                 "help" | "?" => {
                     print_help_block()?;
                     continue;
@@ -465,6 +497,10 @@ fn print_help_block() -> Result<()> {
         (
             "/keys",
             "print pyre's current key bindings and palette commands",
+        ),
+        (
+            "/diff",
+            "open the last answer's diff in a viewer pane (delta / bat / less)",
         ),
         ("/q · /quit", "exit the AI pane"),
         ("/help", "this list"),
@@ -780,6 +816,107 @@ async fn send_to_origin_pane(bytes: Vec<u8>) -> Result<()> {
     }
 }
 
+/// The last fenced block that looks like a unified diff (```diff /
+/// ```patch, or content with `@@` hunks or `diff --git`); else the last
+/// code block at all.
+fn last_diff_block(text: &str) -> Option<String> {
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut cur: Option<(String, String)> = None;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            match cur.take() {
+                Some(b) => blocks.push(b),
+                None => {
+                    cur = Some((
+                        t.trim_start_matches('`').trim().to_lowercase(),
+                        String::new(),
+                    ))
+                }
+            }
+            continue;
+        }
+        if let Some((_, b)) = cur.as_mut() {
+            b.push_str(line);
+            b.push('\n');
+        }
+    }
+    let is_diff = |(lang, body): &(String, String)| {
+        lang == "diff"
+            || lang == "patch"
+            || body.contains("\n@@ ")
+            || body.starts_with("@@ ")
+            || body.starts_with("diff --git")
+            || (body.contains("\n--- ") && body.contains("\n+++ "))
+            || (body.starts_with("--- ") && body.contains("\n+++ "))
+    };
+    blocks
+        .iter()
+        .rev()
+        .find(|b| is_diff(b))
+        .or_else(|| blocks.last())
+        .map(|(_, b)| b.clone())
+}
+
+/// Write `diff` to `~/.pyre/run/` and open it in a viewer pane next to
+/// the origin pane, via the daemon (no attach). Returns the viewer used.
+async fn open_diff_pane(diff: &str) -> Result<&'static str> {
+    use pyre_protocol::{
+        ClientMsg, Hello, PROTOCOL_VERSION, PaneId, ServerMsg, SplitDir, read_frame, write_frame,
+    };
+    let session = std::env::var("PYRE_AI_SESSION").context("PYRE_AI_SESSION not set")?;
+    let from = std::env::var("PYRE_AI_ORIGIN_PANE")
+        .ok()
+        .and_then(|p| p.parse::<u64>().ok())
+        .map(PaneId);
+    let home = std::env::var_os("HOME").context("HOME not set")?;
+    let dir = std::path::Path::new(&home).join(".pyre").join("run");
+    std::fs::create_dir_all(&dir)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("ai-diff-{}-{stamp}.patch", std::process::id()));
+    std::fs::write(&path, diff)?;
+    let src = pyre_finder::diff::DiffSource::Patch(path.to_string_lossy().into_owned());
+    let cmd = pyre_finder::diff::viewer_argv(&src, false);
+    let viewer = pyre_finder::diff::viewer_name();
+
+    let sock = daemon_socket_path();
+    let stream = tokio::net::UnixStream::connect(&sock)
+        .await
+        .with_context(|| format!("connect {sock:?}"))?;
+    let (mut r, mut w) = stream.into_split();
+    write_frame(
+        &mut w,
+        &ClientMsg::Hello(Hello {
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol_version: PROTOCOL_VERSION,
+        }),
+    )
+    .await?;
+    match read_frame::<_, ServerMsg>(&mut r).await? {
+        ServerMsg::Hello(_) => {}
+        other => anyhow::bail!("daemon handshake: {other:?}"),
+    }
+    write_frame(
+        &mut w,
+        &ClientMsg::SplitPaneIn {
+            session,
+            from,
+            dir: SplitDir::Horizontal,
+            cmd,
+            env: vec![],
+        },
+    )
+    .await?;
+    match read_frame::<_, ServerMsg>(&mut r).await? {
+        ServerMsg::Ack => Ok(viewer),
+        ServerMsg::Error(e) => anyhow::bail!("{e}"),
+        other => anyhow::bail!("unexpected reply: {other:?}"),
+    }
+}
+
 /// Same resolution as the GUI client.
 fn daemon_socket_path() -> std::path::PathBuf {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
@@ -882,6 +1019,15 @@ impl TokenSink for StdoutSinkLite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_diff_block_prefers_diff_fences() {
+        let text = "Here:\n```sh\nls\n```\nand\n```diff\n--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n```\nthen\n```sh\necho\n```\n";
+        let d = last_diff_block(text).unwrap();
+        assert!(d.starts_with("--- a"));
+        assert_eq!(last_diff_block("```sh\nls\n```\n").as_deref(), Some("ls\n"));
+        assert!(last_diff_block("no fences").is_none());
+    }
 
     #[test]
     fn last_code_block_picks_the_final_fence() {

@@ -18,6 +18,7 @@ first. Everything here assumes pyre 1.1.0 or newer.
 - [Finding files and text](#finding-files-and-text)
 - [Searching scrollback](#searching-scrollback)
 - [Selecting and yanking](#selecting-and-yanking)
+- [Reading diffs](#reading-diffs)
 - [Shell integration](#shell-integration)
 - [The command palette](#the-command-palette)
 - [The AI sidecar](#the-ai-sidecar)
@@ -239,8 +240,8 @@ jump between shell prompts. Shift+scroll-wheel browses scrollback;
 - **`hjkl`** / arrows move; **`0`/`$`** line ends; **`g`/`G`** top/bottom.
 - **`v`** linear visual; **`Ctrl+v`** block visual.
 - **`y`** copies the selection to the system clipboard.
-- **`d`** stages the word at cursor as a file path for a `delta`
-  two-file diff; `d` on a second path runs it. `c` cancels staging.
+- **`d`** stages the word at cursor as a file path; `d` on a second
+  path opens the two in a diff viewer pane. `c` cancels staging.
 - **`t`** runs `gtrash put` on the file at the cursor.
 - **`Esc`** exits copy mode without yanking.
 
@@ -248,6 +249,23 @@ jump between shell prompts. Shift+scroll-wheel browses scrollback;
 and only if the tool is installed. `copy output` in the palette puts
 the last command's output on the clipboard. Mouse drag selects and
 copies on release; `⌘c` / `⌘v` copy and paste.
+
+## Reading diffs
+
+`diff` in the palette opens a viewer pane beside the focused pane:
+
+```
+diff                 git diff of the pane's directory (working tree)
+diff staged          the index (git diff --cached)
+diff HEAD~1 -- src   anything git diff accepts
+diff a.rs b.rs       two files
+diff fix.patch       a unified-diff file
+```
+
+The viewer is `delta` when installed (side by side when the pane is
+wide), else `bat -l diff`, else `less -R`; `q` closes the pane. An
+empty diff says so instead of flashing a blank pane. Inside the AI
+sidecar, `/diff` shows the last answer's diff the same way.
 
 ## Shell integration
 
@@ -343,6 +361,7 @@ answers with the chord you actually have bound, with any provider.
 | `/paste`         | Type the last answer's code block into the origin pane (no Enter).      |
 | `/run`           | Same, and press Enter. Nothing runs without one of these two.           |
 | `/keys`          | Print pyre's current key bindings and palette commands.                 |
+| `/diff`          | Open the last answer's diff in a viewer pane beside the origin pane.     |
 | `/reset`         | Clear history (in-memory **and** the per-session log file).             |
 | `/q` / `/quit`   | Close the pane.                                                         |
 | `/help`          | Reminder list.                                                          |

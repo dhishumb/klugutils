@@ -8,6 +8,10 @@ All notable changes to pyre will be documented here. Format adapted from
 
 ### Added
 
+- Diff viewer: `diff [staged | <rev> | <a> <b> | <file.patch>]` opens a
+  pane running `delta` (side by side when wide), `bat -l diff`, or
+  `less`; copy-mode `d d` uses it too; `/diff` in the AI sidecar shows
+  the last answer's diff (`SplitPaneIn`, protocol version 9).
 - Stacked panes (zellij-style): `stack` / `unstack`, `new stacked
   pane`, `stack next` / `stack prev`; collapsed members show as
   clickable one-row title bars, up / down focus walks the stack, and

@@ -12,8 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// a variant decodes garbage rather than failing cleanly — the handshake
 /// is the only thing standing between an upgrade and a silently dead
 /// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds;
-/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes; 7 = layout presets; 8 = stacked panes.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes; 7 = layout presets; 8 = stacked panes; 9 = SplitPaneIn.
+pub const PROTOCOL_VERSION: u32 = 9;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -332,6 +332,17 @@ pub enum ClientMsg {
     /// Make another member of the focused pane's stack active.
     StackCycle {
         delta: i32,
+    },
+    /// Split a pane of a named session with a command, without
+    /// attaching (like `SendInputTo`). `from` defaults to the session's
+    /// focused pane. Used by the AI sidecar to open viewer panes.
+    /// Daemon replies `Ack` or `Error`.
+    SplitPaneIn {
+        session: String,
+        from: Option<PaneId>,
+        dir: SplitDir,
+        cmd: Vec<String>,
+        env: Vec<(String, String)>,
     },
     ResizeFloat {
         pane: PaneId,

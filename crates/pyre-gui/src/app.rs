@@ -2579,6 +2579,13 @@ impl State {
                 self.mode = Mode::Finder(FinderState::new_sessions());
                 self.blink_anchor = Instant::now();
             }
+            Action::Diff(args) => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                self.open_diff_pane(p, &args);
+            }
             Action::StackPane => {
                 let p = match need_pane(pane) {
                     Ok(p) => p,
@@ -2886,6 +2893,36 @@ impl State {
         let _ = self.commands.send(ClientMsg::SendInput {
             pane,
             bytes: cmd.into_bytes(),
+        });
+    }
+
+    /// Split `from` with a pane showing a diff (delta / bat / less),
+    /// side by side when there's room. The pane closes with the pager.
+    fn open_diff_pane(&mut self, from: PaneId, args: &[String]) {
+        let cwd = self
+            .panes
+            .get(&from)
+            .and_then(|t| t.cwd())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let src = pyre_finder::diff::source_from_args(args, &cwd);
+        let rect = self.pane_rect(from);
+        // Split the long way: a wide pane gets the viewer to its right.
+        let dir = match rect {
+            Some(r) if r.w >= r.h * 3 => SplitDir::Vertical,
+            _ => SplitDir::Horizontal,
+        };
+        let new_w = match (dir, rect) {
+            (SplitDir::Vertical, Some(r)) => r.w / 2,
+            (_, Some(r)) => r.w,
+            _ => self.layout_cols,
+        };
+        let cmd = pyre_finder::diff::viewer_argv(&src, new_w >= 140);
+        let _ = self.commands.send(ClientMsg::SplitPane {
+            from,
+            dir,
+            cmd: Some(cmd),
+            env: vec![],
         });
     }
 
@@ -3453,21 +3490,10 @@ impl State {
                         let f1 = self.pending_diff_files.remove(0);
                         let f2 = self.pending_diff_files.remove(0);
                         self.pending_diff_files.clear();
-                        // Use `delta --side-by-side` for a coloured, paged
-                        // side-by-side diff (https://github.com/dandavison/delta).
-                        // delta is a prereq — install via `brew install
-                        // git-delta`. If it's not on PATH the shell will
-                        // print its own "command not found" message which
-                        // is clear enough.
-                        let cmd = format!(
-                            "delta --side-by-side {} {}\r",
-                            shell_quote(&f1),
-                            shell_quote(&f2),
-                        );
-                        let _ = self.commands.send(ClientMsg::SendInput {
-                            pane: pane_id,
-                            bytes: cmd.into_bytes(),
-                        });
+                        // A viewer pane beside this one (delta side by side
+                        // when installed, else bat / less) — nothing is
+                        // typed into the shell, so it works mid-TUI too.
+                        self.open_diff_pane(pane_id, &[f1, f2]);
                         // Drop selection + exit copy mode; the user is back
                         // in normal terminal flow with the diff scrolling in.
                         self.selection = None;
@@ -5237,6 +5263,10 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         HintChip {
             key: "Toggle AI sidecar (split below)",
             desc: "⌘⇧i",
+        },
+        HintChip {
+            key: "Read a diff in a pane",
+            desc: "`diff` (working tree), `diff staged`, `diff HEAD~1`, `diff a b` in the ⌘⇧p palette",
         },
         HintChip {
             key: "Try a theme (live preview, Esc reverts)",
