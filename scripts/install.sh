@@ -241,7 +241,14 @@ sign_for_tcc() {
         info "PLY_SKIP_CODESIGN=1 — skipping signing"
         return
     fi
-    local cert="${PLY_CODESIGN_CERT:-ply-codesign}"
+    # Default identity: keep using a `pyre-codesign` cert from a pre-1.2
+    # install when one exists (no new trust prompt, TCC grants carry
+    # over), else `ply-codesign`.
+    local default_cert="ply-codesign"
+    if security find-identity -p codesigning -v 2>/dev/null | grep -q '"pyre-codesign"'; then
+        default_cert="pyre-codesign"
+    fi
+    local cert="${PLY_CODESIGN_CERT:-$default_cert}"
     if ! security find-identity -p codesigning -v 2>/dev/null \
             | grep -q "\"$cert\""; then
         # Only auto-create the default cert. If the user explicitly set
