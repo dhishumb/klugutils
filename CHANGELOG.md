@@ -101,7 +101,12 @@ sessions from disk with clean prompts.
 - AI sidecar: `kind = "aalpaca"` provider (auto-starts `aalpaca serve`,
   identity header, readable policy denials); terminal context (cwd,
   last command exit + output, screen) from the origin pane sent with
-  every turn; `/ctx`, `/paste`, `/run`.
+  every turn; `/ctx`, `/paste`, `/run`. The sidecar also knows pyre
+  itself: a current feature summary in the system prompt plus the
+  live key bindings and palette command list written at launch
+  (`PYRE_AI_KEYMAP`, `/keys`), so "which key does X?" is answered
+  from the user's actual keymap with any provider. Ollama requests
+  use an 8k context.
 - Shell integration for zsh via a ZDOTDIR shim (no dotfile edits):
   OSC 7 cwd and OSC 133 prompt marks. Jump to previous / next prompt
   (`⌘↑` / `⌘↓`), copy last command output, pickers open in the pane's

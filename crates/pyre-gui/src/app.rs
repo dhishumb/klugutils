@@ -736,6 +736,8 @@ struct State {
     floating_visible: bool,
     /// Chord → action table (preset + config overrides).
     keymap: Keymap,
+    /// `[keys] preset` name, reported to the AI sidecar.
+    keymap_preset: String,
     /// Active zellij-style key mode; `None` = normal.
     key_mode: Option<String>,
     quit_requested: bool,
@@ -1024,6 +1026,7 @@ impl ApplicationHandler<UserEvent> for App {
             floats: Vec::new(),
             floating_visible: false,
             keymap: Keymap::from_config(&self.config.keys),
+            keymap_preset: self.config.keys.preset.clone(),
             key_mode: None,
             quit_requested: false,
             walk_cache: None,
@@ -2806,6 +2809,26 @@ impl State {
     }
 
     /// Where the sidecar reads a pane's terminal context from.
+    /// Write the current key bindings and palette command list for the
+    /// AI sidecar to `~/.pyre/run/keymap.txt`.
+    fn write_keymap_file(&self) -> Option<std::path::PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        let dir = std::path::Path::new(&home).join(".pyre").join("run");
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join("keymap.txt");
+        let mut out = format!("Keymap preset: {}\n", self.keymap_preset);
+        for (title, binds) in self.keymap.help_sections() {
+            out.push_str(&format!("\n## {title}\n"));
+            for (chord, label) in binds {
+                out.push_str(&format!("{chord:<16} {label}\n"));
+            }
+        }
+        out.push_str("\n## Palette commands (⌘⇧p / `palette`)\n");
+        out.push_str(pyre_palette::COMMAND_REFERENCE);
+        std::fs::write(&path, out).ok()?;
+        Some(path)
+    }
+
     fn context_path(pane: PaneId) -> Option<std::path::PathBuf> {
         let home = std::env::var_os("HOME")?;
         Some(
@@ -4188,6 +4211,12 @@ impl State {
                 "PYRE_AI_CONTEXT".into(),
                 path.to_string_lossy().into_owned(),
             ));
+        }
+        // Self-knowledge: the live keymap (preset + overrides) and the
+        // palette commands, so the sidecar answers "how do I…" from
+        // this user's actual bindings.
+        if let Some(path) = self.write_keymap_file() {
+            env.push(("PYRE_AI_KEYMAP".into(), path.to_string_lossy().into_owned()));
         }
         self.pending_ai_origin = Some(from);
         let _ = self.commands.send(ClientMsg::SplitPane {

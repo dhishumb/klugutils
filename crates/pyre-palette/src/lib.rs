@@ -420,6 +420,46 @@ pub fn split_dir(a: &Action) -> Option<SplitDir> {
     }
 }
 
+/// Every palette command, one per line, for the help overlay and the AI
+/// sidecar's self-knowledge. Keep in step with `parse`.
+pub const COMMAND_REFERENCE: &str = "\
+split | sp            split the focused pane downward
+vsplit | vsp          split the focused pane to the right
+new pane              new pane (split right)
+close | x             close the focused pane
+focus left|right|up|down|next
+resize left|right|up|down | grow | shrink
+move pane [dir]       swap the pane with its neighbour
+zoom | fullscreen     toggle zoom of the focused pane
+sync                  toggle synchronized input for the tab
+break pane            move the pane to its own tab
+float | embed         move the pane into / out of the floating layer
+floating              show / hide the floating layer
+new floating pane     spawn a shell as a float
+move float <dir>, grow float, shrink float
+layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next
+new tab, close tab, next tab, prev tab, tab <n>, move tab left|right
+rename pane | rename tab <name> | rename session <name>
+sessions              session picker
+new session <name>    create / switch to a session
+copy mode             enter copy mode (vi keys, v / Ctrl+v visual, y yank)
+copy | paste
+search | find         incremental scrollback search
+scroll up|down|page up|page down|half up|half down|bottom
+prompt prev | prompt next   jump between shell prompts
+copy output           copy the last command's output
+files | open          file picker (opens in $EDITOR)
+rg | grep             ripgrep picker
+ai | ai down          open the AI sidecar right / below
+theme <name>          switch theme (preset, Ghostty theme name, or file)
+hints                 toggle the hint bar
+decorations           toggle window decorations
+maximize              toggle maximized
+mode <name> | normal  enter / leave a key mode
+help                  the help overlay
+clear all sessions    wipe every session on the daemon
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;

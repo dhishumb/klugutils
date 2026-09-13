@@ -363,6 +363,20 @@ pub async fn run(
                     print_help_block()?;
                     continue;
                 }
+                "keys" | "keymap" => {
+                    let mut out = std::io::stdout().lock();
+                    match crate::keymap_reference() {
+                        Some(r) => writeln!(out, "{r}")?,
+                        None => writeln!(
+                            out,
+                            "{dim}no key reference (not launched from a pyre pane){reset}",
+                            dim = ansi::DIM,
+                            reset = ansi::RESET
+                        )?,
+                    }
+                    out.flush()?;
+                    continue;
+                }
                 _ => {
                     let mut out = std::io::stdout().lock();
                     writeln!(
@@ -448,6 +462,10 @@ fn print_help_block() -> Result<()> {
             "type the last answer's code block into the pane (no Enter)",
         ),
         ("/run", "same, and press Enter"),
+        (
+            "/keys",
+            "print pyre's current key bindings and palette commands",
+        ),
         ("/q · /quit", "exit the AI pane"),
         ("/help", "this list"),
     ] {

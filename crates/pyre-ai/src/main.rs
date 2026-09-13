@@ -168,7 +168,11 @@ fn main() -> Result<()> {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
-        .or_else(|| Some(pyre_ai::DEFAULT_SYSTEM_PROMPT.to_string()));
+        .or_else(|| Some(pyre_ai::DEFAULT_SYSTEM_PROMPT.to_string()))
+        // The GUI writes the live key bindings + palette commands next
+        // to the terminal context; append them so "what's the key for
+        // X?" is answered from the user's actual keymap.
+        .map(|s| pyre_ai::system_prompt_with_reference(&s));
 
     if let Some(once) = args.once {
         return rt.block_on(run_once(provider, name, once, system));

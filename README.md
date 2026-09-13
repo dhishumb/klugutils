@@ -334,7 +334,17 @@ Slash commands inside the pane:
 - `/ctx [on|off]` — show / toggle the terminal context.
 - `/paste` · `/run` — type / run the last answer's code block in the
   pane the sidecar was opened from.
+- `/keys` — print pyre's current key bindings and palette commands.
 - `/help` — list these.
+
+The sidecar knows pyre. Its system prompt describes the multiplexer,
+the palette, the config file and the providers, and every launch from
+`⌘i` / `ai` also hands it your **live key bindings** (preset plus
+`[keys]` overrides, per mode) and the palette command list, written to
+`~/.pyre/run/keymap.txt`. So "how do I float this pane?" is answered
+with the chord you actually have bound, not a guess. Any provider can
+answer these: the knowledge is in the prompt, not the model. Ollama
+requests ask for an 8k context so the prompt plus terminal context fit.
 
 Chat history is per-pyre-session at
 `~/.pyre/ai_history/<session>.jsonl`. Opening / closing the sidecar

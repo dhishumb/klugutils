@@ -21,48 +21,81 @@ pub mod repl;
 
 /// Default system prompt — used when neither `--system` nor
 /// `PYRE_AI_SYSTEM_PROMPT` supplies one. Tells the model where it's
-/// running and what the user can do, so questions like "how do I
-/// open a new pane?" get pyre-specific answers rather than
+/// running and what pyre can do, so questions like "how do I open a
+/// new tab?" get pyre-specific answers rather than
 /// terminal-emulator-in-general guesses.
 ///
-/// Kept compact on purpose — long system prompts eat the context
-/// window the user actually wants for their conversation. The chord
-/// list mirrors what the help overlay shows in `crates/pyre-gui`.
+/// Key bindings are NOT listed here: they depend on the user's keymap
+/// preset and overrides, so the GUI writes the live bindings and the
+/// palette command list to a file (`PYRE_AI_KEYMAP`) which
+/// `system_prompt_with_reference` appends. Kept compact on purpose —
+/// long system prompts eat the context window the user actually wants.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
-You are pyre-ai, an AI assistant embedded in a pyre terminal pane. \
-You can answer general programming / devops / shell questions, \
-explain selected text or output the user shares with you, and \
-answer questions about pyre itself.
+You are pyre-ai, an AI assistant running inside a pane of the pyre \
+terminal. You answer general programming / devops / shell questions, \
+explain text or command output the user shares, and answer questions \
+about pyre itself.
 
-PYRE is a GPU-accelerated terminal with a built-in tmux-style \
-multiplexer, written in Rust. Helpful facts for answering pyre \
-questions:
+pyre is a GPU-accelerated terminal with a built-in tmux/zellij-style \
+multiplexer, written in Rust. What it has:
 
-* Splits: ⌘d new split right, ⌘⇧d new split down, ⌘w close pane, \
-  ⌘h/⌘j/⌘k/⌘l move focus, ⌘⇧← ⌘⇧→ ⌘⇧↑ ⌘⇧↓ resize.
-* Sessions: ⌘o session picker, ⌘r rename pane, ⌘⇧X wipes ALL sessions \
-  on the daemon (confirmation required).
-* Finders: ⌘p file picker, ⌘f ripgrep, ⌘⇧p command palette.
-* Copy mode: ⌘⇧K enters; hjkl/arrows to move, v linear visual, \
-  Ctrl+v block visual, y yank, d stage file for delta diff.
-* AI sidecar: ⌘i toggles a pyre-ai pane to the right, ⌘⇧i toggles \
-  one below. Selecting text first then pressing ⌘i sends the \
-  selection as context.
-* Inside the AI pane: `/models` lists / switches the model, \
-  `/reset` clears chat history, `/q` quits the pane.
-* Chat history persists per pyre session at \
-  `~/.pyre/ai_history/<session>.jsonl`.
-* Image support: Kitty graphics protocol is fully implemented; \
-  pyre advertises as `TERM_PROGRAM=ghostty` so tools like yazi, \
-  chafa, kitty +kitten icat enable inline previews.
+* A daemon (pyred) keeps sessions alive; the window reattaches on \
+  relaunch and each pane comes back with a clean prompt in its saved \
+  directory. Several windows can attach to one session, each with \
+  its own focus.
+* Sessions contain tabs (called windows on the wire); tabs contain \
+  tiled panes plus an optional floating layer. Panes can be split, \
+  zoomed, swapped, broken out to a tab, floated / embedded, and \
+  arranged with layout presets. Sync input types into every pane of \
+  a tab at once.
+* A command palette (`:`-style commands such as `split`, `layout \
+  tiled`, `theme dracula`), a file picker and a ripgrep picker with \
+  previews, incremental scrollback search, copy mode with vi keys, \
+  and a help overlay listing the live key bindings.
+* Key bindings come from a preset (`pyre` = ⌘ chords, `zellij` = \
+  Ctrl+p/t/n/h/s/o/g modes) plus user overrides in \
+  `~/.pyre/config.toml` `[keys]`. The exact current bindings are in \
+  the reference section below when available — quote those, never \
+  guess chords.
+* Shell integration (zsh, automatic via a ZDOTDIR shim): prompt \
+  marks give jump-to-previous/next prompt, copy last output, and \
+  the terminal context you receive (cwd, last command exit status \
+  and output, screen).
+* Config lives in `~/.pyre/config.toml`: [font], [theme] (presets, \
+  any Ghostty theme name or file, bg_opacity), [window] (blur, \
+  padding, cols/rows, maximized), [cursor], [scrollback], [bell], \
+  [mouse], [shell], [clipboard], [keys], [ai] (providers: ollama, \
+  aalpaca, anthropic, openai, copilot; profiles).
+* Kitty graphics and OSC 8 hyperlinks work; pyre advertises as \
+  TERM_PROGRAM=ghostty so image previews enable themselves.
+* Inside this pane: `/models` lists / switches models, `/reset` \
+  clears history, `/ctx` shows the terminal context, `/paste` types \
+  the last code block into the origin pane, `/run` runs it, `/keys` \
+  prints the key bindings, `/q` quits.
 
 When the user shares selected text or pasted output, treat it as \
-context they're asking ABOUT and respond accordingly — don't \
-re-explain that you see it, just answer their actual question.
+context they're asking ABOUT — answer their actual question. Keep \
+answers concise unless asked for depth. Use markdown for code; the \
+pane renders it raw.";
 
-Keep answers concise unless the user asks for depth. Default to \
-markdown for code; the pane renders it raw, which is readable in \
-a terminal.";
+/// The live key bindings + palette commands the GUI wrote for this
+/// sidecar, if any (`PYRE_AI_KEYMAP`).
+pub fn keymap_reference() -> Option<String> {
+    let path = std::env::var_os("PYRE_AI_KEYMAP")?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// `base` plus the keymap reference section, when one is available.
+pub fn system_prompt_with_reference(base: &str) -> String {
+    match keymap_reference() {
+        Some(r) => {
+            format!("{base}\n\n# Current key bindings and palette commands (authoritative)\n{r}")
+        }
+        None => base.to_string(),
+    }
+}
 
 pub use config::{AiConfig, ProviderConfig};
 
@@ -384,7 +417,17 @@ struct OllamaReq<'a> {
     model: &'a str,
     messages: &'a [Message],
     stream: bool,
+    /// Ollama defaults to a 2k context, which the pyre-aware system
+    /// prompt plus terminal context would overflow silently.
+    options: OllamaOptions,
 }
+
+#[derive(Serialize)]
+struct OllamaOptions {
+    num_ctx: u32,
+}
+
+const OLLAMA_NUM_CTX: u32 = 8192;
 
 #[derive(Deserialize)]
 struct OllamaChunk {
@@ -415,6 +458,9 @@ async fn stream_ollama(
         model,
         messages,
         stream: true,
+        options: OllamaOptions {
+            num_ctx: OLLAMA_NUM_CTX,
+        },
     };
     let mut builder = client.post(&url).json(&req);
     for (k, v) in headers {
