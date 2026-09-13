@@ -269,6 +269,7 @@ is `Ctrl+p Space` in the zellij preset (tmux's prefix-Space).
 | `⌘p` `⌘t` | File picker (`fd` if installed, else built-in walker; nucleo ranks)  |
 | `⌘f`   | Ripgrep — `pat` for raw rg, ` filter` to fuzzy-refine: `rg pat \| fzf`  |
 | `⌘⇧p`  | Command palette — every action by name: `split right`, `new tab`, `move pane left`, `theme dracula`, `search`, … |
+| `themes` (palette) | Theme picker: presets + every Ghostty theme, previewed live as you move; Enter keeps, Esc reverts |
 
 ### Search
 

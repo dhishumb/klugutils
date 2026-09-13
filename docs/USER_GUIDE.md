@@ -282,6 +282,7 @@ files | open          file picker
 rg | grep             ripgrep picker
 ai | ai down          open the AI sidecar right / below
 theme <name>          switch theme (preset, Ghostty theme name, or file)
+themes                theme picker with live preview
 hints                 toggle the hint bar
 decorations           toggle window decorations
 maximize              toggle maximized
@@ -433,7 +434,9 @@ preset = "Catppuccin Mocha"     # any name in the Ghostty.app bundle or
                                 # ~/.config/ghostty/themes, or a file path
 ```
 
-`theme Catppuccin Mocha` in the palette tries one live.
+`theme Catppuccin Mocha` in the palette tries one live, and `themes`
+opens a picker that previews each theme on the whole window as you
+move through the list (Enter keeps it for this run, Esc reverts).
 
 ### Font
 

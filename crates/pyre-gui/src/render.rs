@@ -313,6 +313,7 @@ pub enum FinderKindHint {
     Files,
     Ripgrep,
     Sessions,
+    Themes,
     PaneRename,
 }
 
@@ -1402,7 +1403,9 @@ impl Renderer {
                         FinderKindHint::Sessions => {
                             style_session_line(line, &mut content, &mut ranges)
                         }
-                        FinderKindHint::PaneRename => push_span(line, 0, &mut content, &mut ranges),
+                        FinderKindHint::PaneRename | FinderKindHint::Themes => {
+                            push_span(line, 0, &mut content, &mut ranges)
+                        }
                     }
                 }
             }

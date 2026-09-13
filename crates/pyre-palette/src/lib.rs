@@ -185,6 +185,8 @@ pub enum Action {
     Theme(String),
     /// Rearrange the window's tiles: a preset name or `next`.
     Layout(String),
+    /// Theme picker overlay with live preview.
+    Themes,
     Nop,
 }
 
@@ -254,6 +256,7 @@ impl Action {
             Search => "search scrollback".into(),
             Theme(_) => "theme".into(),
             Layout(n) => format!("layout {n}"),
+            Themes => "theme picker".into(),
             Nop => "nothing".into(),
         }
     }
@@ -393,6 +396,7 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["prompt", "next"] | ["next", "prompt"] => PromptNext,
         ["copy", "output"] | ["copy", "last", "output"] => CopyLastOutput,
         ["search"] | ["find"] => Search,
+        ["themes"] | ["theme", "picker"] | ["theme", "list"] | ["pick", "theme"] => Themes,
         ["theme", rest @ ..] if !rest.is_empty() => Theme(rest.join(" ")),
         ["theme"] => return Err(ParseError::Unknown("theme (needs a name)".into())),
         ["layout", name] => {
@@ -452,6 +456,7 @@ files | open          file picker (opens in $EDITOR)
 rg | grep             ripgrep picker
 ai | ai down          open the AI sidecar right / below
 theme <name>          switch theme (preset, Ghostty theme name, or file)
+themes                theme picker with live preview
 hints                 toggle the hint bar
 decorations           toggle window decorations
 maximize              toggle maximized

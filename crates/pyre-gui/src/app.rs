@@ -335,6 +335,8 @@ enum FinderKind {
     Files,
     Ripgrep,
     Sessions,
+    /// Theme picker: presets + every Ghostty theme, previewed live.
+    Themes,
 }
 
 /// One row in the sessions picker. Each visible line is either the session
@@ -361,6 +363,7 @@ impl FinderKind {
             FinderKind::Files => "files",
             FinderKind::Ripgrep => "rg",
             FinderKind::Sessions => "sess",
+            FinderKind::Themes => "theme",
         }
     }
 }
@@ -442,6 +445,25 @@ impl FinderState {
         }
     }
 
+    fn new_themes(names: Vec<String>) -> Self {
+        Self {
+            kind: FinderKind::Themes,
+            cwd: std::path::PathBuf::new(),
+            input: String::new(),
+            cursor: 0,
+            items: Arc::new(names),
+            hits: Vec::new(),
+            sessions: Vec::new(),
+            rows: Vec::new(),
+            rename_target: None,
+            expanded: std::collections::HashSet::new(),
+            matches: Vec::new(),
+            selected: 0,
+            pending: false,
+            preview: None,
+        }
+    }
+
     fn new_sessions() -> Self {
         Self {
             kind: FinderKind::Sessions,
@@ -463,7 +485,7 @@ impl FinderState {
 
     fn rerank(&mut self, finder: &mut Finder) {
         match self.kind {
-            FinderKind::Files | FinderKind::Sessions => {
+            FinderKind::Files | FinderKind::Sessions | FinderKind::Themes => {
                 self.matches = finder.rank(&self.items, &self.input);
             }
             FinderKind::Ripgrep => {
@@ -537,7 +559,8 @@ impl FinderState {
                         .join("\n"),
                 )
             }),
-            FinderKind::Sessions => None,
+            // The whole window previews the theme; no side column.
+            FinderKind::Sessions | FinderKind::Themes => None,
         };
         self.preview = text.map(|t| (idx, t));
     }
@@ -738,6 +761,13 @@ struct State {
     keymap: Keymap,
     /// `[keys] preset` name, reported to the AI sidecar.
     keymap_preset: String,
+    /// The theme currently applied (config, `theme <name>`, or picker).
+    current_theme: pyre_config::Theme,
+    /// Theme to restore if the picker is cancelled.
+    theme_before_picker: Option<pyre_config::Theme>,
+    /// Name last previewed by the picker, so moving within the same
+    /// highlight doesn't re-read the theme file.
+    theme_previewed: Option<String>,
     /// Active zellij-style key mode; `None` = normal.
     key_mode: Option<String>,
     quit_requested: bool,
@@ -1027,6 +1057,9 @@ impl ApplicationHandler<UserEvent> for App {
             floating_visible: false,
             keymap: Keymap::from_config(&self.config.keys),
             keymap_preset: self.config.keys.preset.clone(),
+            current_theme: self.config.theme.clone(),
+            theme_before_picker: None,
+            theme_previewed: None,
             key_mode: None,
             quit_requested: false,
             walk_cache: None,
@@ -2123,11 +2156,15 @@ impl State {
                     (FinderKind::Files, _) | (FinderKind::Ripgrep, _) => {
                         Some("Enter open · Esc close")
                     }
+                    (FinderKind::Themes, _) => Some(
+                        "↑↓ preview live · Enter keep · Esc revert · [theme] preset = \"<name>\" makes it stick",
+                    ),
                 };
                 let kind_hint = match fs.kind {
                     FinderKind::Files => FinderKindHint::Files,
                     FinderKind::Ripgrep => FinderKindHint::Ripgrep,
                     FinderKind::Sessions => FinderKindHint::Sessions,
+                    FinderKind::Themes => FinderKindHint::Themes,
                 };
                 Some(FinderOverlay {
                     kind: kind_hint,
@@ -2520,6 +2557,14 @@ impl State {
             Action::Sessions => {
                 let _ = self.commands.send(ClientMsg::ListSessions);
                 self.mode = Mode::Finder(FinderState::new_sessions());
+                self.blink_anchor = Instant::now();
+            }
+            Action::Themes => {
+                self.theme_before_picker = Some(self.current_theme.clone());
+                self.theme_previewed = None;
+                let mut fs = FinderState::new_themes(pyre_config::theme_names());
+                fs.rerank(&mut self.finder_matcher);
+                self.mode = Mode::Finder(fs);
                 self.blink_anchor = Instant::now();
             }
             Action::ToggleDecorations => {
@@ -2933,7 +2978,42 @@ impl State {
 
     /// Apply a theme live: renderer colours, and the parsers' idea of the
     /// default fg/bg/cursor (for OSC 10/11/12 replies).
+    /// Apply the theme under the picker's highlight, if it changed.
+    fn preview_highlighted_theme(&mut self) {
+        let name = match &self.mode {
+            Mode::Finder(fs) if fs.kind == FinderKind::Themes => fs
+                .matches
+                .get(fs.selected)
+                .and_then(|m| fs.items.get(m.index))
+                .cloned(),
+            _ => return,
+        };
+        let Some(name) = name else {
+            return;
+        };
+        if self.theme_previewed.as_deref() == Some(name.as_str()) {
+            return;
+        }
+        if let Some(mut t) = pyre_config::resolve_theme(&name) {
+            t.bg_opacity = self.startup_bg_opacity;
+            self.apply_theme(&t);
+            self.theme_previewed = Some(name);
+        }
+    }
+
+    /// Leave the theme picker: keep the previewed theme or put the old
+    /// one back.
+    fn end_theme_picker(&mut self, keep: bool) {
+        self.theme_previewed = None;
+        if let Some(t) = self.theme_before_picker.take()
+            && !keep
+        {
+            self.apply_theme(&t);
+        }
+    }
+
     fn apply_theme(&mut self, theme: &pyre_config::Theme) {
+        self.current_theme = theme.clone();
         let colors: crate::palette::ThemeColors = theme.into();
         self.renderer.set_theme(colors);
         self.fg_rgb = theme.fg;
@@ -3569,6 +3649,9 @@ impl State {
                             fs.rerank(&mut self.finder_matcher);
                             self.mode = Mode::Finder(fs);
                         } else {
+                            if fs.kind == FinderKind::Themes {
+                                self.end_theme_picker(false);
+                            }
                             self.mode = Mode::Terminal;
                         }
                     }
@@ -3597,6 +3680,9 @@ impl State {
                             self.mode = Mode::Finder(fs);
                         } else {
                             self.dispatch_finder_selection(&fs);
+                            if fs.kind == FinderKind::Themes {
+                                self.end_theme_picker(true);
+                            }
                             self.mode = Mode::Terminal;
                         }
                     }
@@ -3654,6 +3740,7 @@ impl State {
                         self.mode = Mode::Finder(fs);
                     }
                 }
+                self.preview_highlighted_theme();
                 self.blink_anchor = Instant::now();
                 self.window.request_redraw();
             }
@@ -3855,6 +3942,8 @@ impl State {
             return;
         };
         match fs.kind {
+            // Already applied live by the preview; Enter just keeps it.
+            FinderKind::Themes => {}
             FinderKind::Files => {
                 if let Some(path) = fs.items.get(idx) {
                     self.open_via_editor(path);
@@ -5078,6 +5167,10 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         HintChip {
             key: "Toggle AI sidecar (split below)",
             desc: "⌘⇧i",
+        },
+        HintChip {
+            key: "Try a theme (live preview, Esc reverts)",
+            desc: "`themes` in the ⌘⇧p palette — presets + every Ghostty theme",
         },
         HintChip {
             key: "Seed prompt with the current selection",

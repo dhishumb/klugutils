@@ -6,6 +6,12 @@ All notable changes to pyre will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- `themes` in the palette: a theme picker listing the presets and
+  every Ghostty theme, applied live to the window as you move through
+  the list. Enter keeps it, Esc puts the previous theme back.
+
 ## [1.1.0] — 2026-09-12
 
 The daily-driver release: everything in
