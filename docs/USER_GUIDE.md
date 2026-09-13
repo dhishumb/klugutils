@@ -1,20 +1,66 @@
 # pyre user guide
 
 This is the day-to-day reference — task recipes, not a tour. If
-you're brand new, read the README first.
+you're brand new, read the README's [Quick start](../README.md#quick-start)
+first. Everything here assumes pyre 1.1.0 or newer.
 
 ## Contents
 
+- [Installing and upgrading](#installing-and-upgrading)
 - [Starting and quitting](#starting-and-quitting)
+- [Key bindings and presets](#key-bindings-and-presets)
 - [Working with splits](#working-with-splits)
+- [Tabs](#tabs)
+- [Floating panes](#floating-panes)
+- [Layouts](#layouts)
 - [Working with sessions](#working-with-sessions)
 - [Finding files and text](#finding-files-and-text)
+- [Searching scrollback](#searching-scrollback)
 - [Selecting and yanking](#selecting-and-yanking)
+- [Shell integration](#shell-integration)
 - [The command palette](#the-command-palette)
 - [The AI sidecar](#the-ai-sidecar)
 - [Configuration recipes](#configuration-recipes)
 - [Diagnostics](#diagnostics)
 - [Uninstalling](#uninstalling)
+
+## Installing and upgrading
+
+The repository is private, so downloads go through the GitHub CLI
+with a logged-in account (`gh auth login` once).
+
+```sh
+# fresh machine
+gh release download v1.1.0 --repo dhishumb/pyre -p '*.tar.gz'
+tar xzf pyre-1.1.0-aarch64-apple-darwin.tar.gz
+cd pyre-1.1.0-aarch64-apple-darwin
+PYRE_BIN=. ./scripts/install.sh            # binaries + ~/.pyre/config.toml + Pyre.app
+
+# upgrading an existing install (config untouched)
+PYRE_BIN=. ./scripts/install.sh --upgrade
+```
+
+From a source checkout, `./scripts/install.sh` builds with cargo
+first (needs Rust 1.85+ from https://rustup.rs) and
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade` reuses an existing
+`target/release/`.
+
+What the installer does:
+
+- copies `pyre`, `pyred`, `pyre-ai` to `~/.local/bin/` (`PREFIX=` to
+  change), and warns if that directory is not on your `PATH`;
+- on macOS, signs the binaries with a local self-signed certificate
+  so Documents / Downloads permission grants survive upgrades (one
+  password prompt the first time; `PYRE_SKIP_CODESIGN=1` skips), and
+  installs `/Applications/Pyre.app` for the Dock (`PYRE_SKIP_MACAPP=1`
+  skips);
+- in full mode, creates `~/.pyre/` with a starter `config.toml`.
+  An existing config is never touched.
+
+After an upgrade, just launch pyre. The daemon from the previous
+version is restarted automatically by the version handshake and your
+sessions come back from disk with a clean prompt in each pane's
+saved directory. Nothing to kill by hand.
 
 ## Starting and quitting
 
@@ -24,119 +70,267 @@ pyre attach <name>         # attach (or create) a named session
 pyre ls                    # list sessions on the daemon
 pyre rename <old> <new>    # rename a session
 pyre delete <name>         # destroy a session (kills shells)
+pyre send <name> 'cmd'     # type into a session's focused pane (-n: no newline)
 PYRE_SESSION=foo pyre      # one-shot override of which session to land in
 ```
 
-- `⌘q` quits the current window. The daemon keeps every session running.
-- Close the window with the OS chrome — same effect; sessions persist.
+On macOS, `open -a Pyre` (or the Dock icon) launches the same
+binary; use that rather than running `Pyre.app/Contents/MacOS/pyre`
+directly so the Dock icon behaves.
+
+- `⌘q` quits the window. The daemon keeps every session running.
+- Closing the window with the OS chrome does the same.
+- Two pyre windows can attach to one session; each keeps its own
+  active tab and focused pane.
 - `⌘⇧X` then `y` wipes **every** session on the daemon (destructive;
   confirmation required).
 
+## Key bindings and presets
+
+Bindings come from a preset plus your overrides in
+`~/.pyre/config.toml`. `⌘?` (or `help` in the palette) opens the help
+overlay listing the live bindings, per mode.
+
+```toml
+[keys]
+preset = "zellij"           # "pyre" (⌘ chords, default) or "zellij"
+"cmd+d" = "split down"      # any chord → an action (or a list of actions)
+[keys.modes.pane]           # zellij-style modes
+"z" = ["zoom", "normal"]    # plain keys run actions; "normal" leaves the mode
+```
+
+The `zellij` preset mirrors zellij's defaults:
+
+| Mode    | Enter    | Keys                                                                                  |
+| ------- | -------- | ------------------------------------------------------------------------------------- |
+| pane    | `Ctrl+p` | `h j k l` focus · `n` new · `d` split down · `r` split right · `x` close · `f` zoom · `c` rename · `w` floats · `e` float/embed · `Space` next layout · `p` next pane |
+| tab     | `Ctrl+t` | `n` new · `x` close · `1-9` jump · `h/l` prev/next · `r` rename · `s` sync · `b` break pane |
+| resize  | `Ctrl+n` | `h j k l` resize · `+`/`-` grow/shrink · `f`/`F` grow/shrink float               |
+| move    | `Ctrl+h` | `h j k l` swap pane · `n` or `Tab` swap with the next · `H J K L` nudge a float      |
+| scroll  | `Ctrl+s` | `j/k` line · `d/u` half page · `Ctrl+f/b` page · `s` or `/` search · `[`/`]` prompt jump · `Ctrl+c` back to bottom |
+| session | `Ctrl+o` | `w` session picker                                                                    |
+| tmux    | `Ctrl+b` | `"` split down · `%` split right · `c` new tab · `x` close · `,` rename tab · `z` zoom · `n`/`p` next/prev tab · `[` scroll |
+| locked  | `Ctrl+g` | everything passes through to the application until `Ctrl+g` again                    |
+
+`Esc` or `Enter` leaves any mode. Direct chords in that preset:
+`Alt+h/j/k/l` focus, `Alt+n` new pane, `Alt+=`/`Alt+-` grow / shrink,
+`Alt+f` toggle floats, `Alt+i`/`Alt+o` move the tab left / right,
+`Ctrl+q` quit. The ⌘ chords from the `pyre` preset still work on top.
+
+Action names are the palette's words (`split right`, `focus left`,
+`new tab`, `layout tiled`, `mode scroll`, …). Changes to `[keys]`
+apply on the next launch; theme, font and cursor changes apply live.
+
 ## Working with splits
 
-| Goal                                  | Chord                |
-| ------------------------------------- | -------------------- |
-| Split right (side-by-side)            | `⌘d`                 |
-| Split down (stacked)                  | `⌘⇧d`                |
-| Close focused pane                    | `⌘w`                 |
-| Move focus                            | `⌘h ⌘j ⌘k ⌘l`        |
-| Resize the divider                    | `⌘⇧← → ↑ ↓`          |
-| Rename a pane                         | `⌘r`                 |
+| Goal                       | pyre preset       | zellij preset               |
+| -------------------------- | ----------------- | --------------------------- |
+| Split right (side-by-side) | `⌘d`              | `Ctrl+p r` · `Alt+n`         |
+| Split down (stacked)       | `⌘⇧d`             | `Ctrl+p d`                  |
+| Close focused pane         | `⌘w`              | `Ctrl+p x`                  |
+| Move focus                 | `⌘h ⌘j ⌘k ⌘l`     | `Alt+h j k l` · `Ctrl+p h j k l` |
+| Resize the divider         | `⌘⇧← → ↑ ↓`       | `Ctrl+n h j k l`            |
+| Zoom the pane to full size | `zoom` (palette)  | `Ctrl+p f`                  |
+| Swap with a neighbour      | `move pane <dir>` | `Ctrl+h h j k l`            |
+| Rename a pane              | `⌘r`              | `Ctrl+p c`                  |
 
-The resize chord targets the **nearest matching split**:
-left/right arrows for side-by-side splits (`|`), up/down for stacked
-splits (`—`).
+New panes start in the focused pane's working directory (shell
+integration keeps it current). Clicking a pane focuses it; dragging a
+divider resizes it.
 
-Splits themselves don't have names — only panes do. Rename a pane
-either inline (`⌘r` in terminal mode) or from the session popup
-(`⌘o` → Tab to expand → highlight the pane → `⌘r`).
+## Tabs
+
+A session holds one or more tabs, each with its own pane tree. The
+strip at the top shows them; click one to switch.
+
+Palette: `new tab`, `close tab`, `next tab`, `prev tab`, `tab <n>`,
+`rename tab <name>`, `move tab left|right`, `sync` (type into every
+pane of the tab at once; a `SYNC` chip shows in the hint bar),
+`break pane` (move the focused pane into a new tab). zellij preset:
+`Ctrl+t` then `n x 1-9 h l r s b`.
+
+## Floating panes
+
+Each tab has a floating layer drawn above the tiles.
+
+| Action                            | Palette              | zellij preset             |
+| --------------------------------- | -------------------- | ------------------------- |
+| Float the focused tile / embed it | `float` / `embed`    | `Ctrl+p e`                |
+| Show / hide the layer             | `floating`           | `Ctrl+p w` · `Alt+f`       |
+| New floating shell                | `new floating pane`  | `Alt+n` while a float is focused |
+| Nudge                             | `move float <dir>`   | `Ctrl+h H J K L`          |
+| Resize                            | `grow float` / `shrink float` | `Ctrl+n f` / `F`  |
+
+Floats open centred at 60% of the window and cascade. Directional
+focus moves among floats while the layer is up and among tiles
+otherwise. Floats survive daemon restarts.
+
+## Layouts
+
+`layout even-horizontal | even-vertical | main-vertical |
+main-horizontal | tiled` rebuilds the tab's tiles in that shape; the
+focused pane becomes the main pane in the main-* shapes. `layout
+next` cycles through them — `Ctrl+p Space` in the zellij preset,
+which stays in pane mode so you can keep tapping.
 
 ## Working with sessions
 
-`⌘o` opens the session manager.
+`⌘o` (zellij: `Ctrl+o w`, palette: `sessions`) opens the session
+picker.
 
 - **↑ ↓** moves through sessions; **Tab** expands a session to show
-  its panes; **↑ ↓** also moves into those panes once expanded.
+  its panes.
 - **Enter** on a session attaches to it; on a pane row jumps focus
   to that pane.
 - **`⌘r`** renames the highlighted row (session or pane).
 - **Type a name not in the list** + Enter creates a new session.
 
-CLI mirrors the popup — `pyre ls`, `pyre rename`, `pyre delete`.
-
-The full nuke option is `⌘⇧X` → `y`.
+Sessions live in `~/.pyre/state.redb`: tabs, pane trees, floats,
+pane names and each pane's directory. Screen content is not written
+to disk, so a daemon restart gives fresh shells in the right places.
 
 ## Finding files and text
 
-- **`⌘p`** — file picker. Uses `fd` if installed, otherwise the
-  built-in walker. Nucleo ranks fuzzy matches.
-- **`⌘f`** — ripgrep over cwd. Type `pat` for raw matches; add
-  ` filter` after a space to refine fuzzy-style, e.g.
-  `rg pat ▏ filter`.
-- **`⌘⇧p`** — the command palette (see below).
+- **`⌘p`** (`files`) — file picker in the pane's directory. Uses `fd`
+  if installed, otherwise the built-in walker; nucleo ranks fuzzy
+  matches; the right column previews the highlighted file. Enter
+  opens it in `$EDITOR` in the pane.
+- **`⌘f`** (`rg`) — ripgrep over the pane's directory. Type `pat`
+  for raw matches; add ` filter` after a space to refine fuzzy-style.
+  The preview shows the lines around the hit; Enter opens
+  `$EDITOR` at that line.
+- **`⌘`-click** a URL, an OSC 8 hyperlink, or a `path:line` token in
+  any pane to open it.
 
-The picker header always shows `in <cwd>` so you know what's being
-searched.
+The picker header shows `in <cwd>` so you know what's being searched.
+
+## Searching scrollback
+
+`⌘⇧f` (`search`; zellij scroll mode `s` or `/`) searches the focused
+pane incrementally. `Enter` / `↓` for an older match, `⇧Enter` / `↑`
+for a newer one, `Esc` closes and leaves the viewport where it is.
+
+`⌘↑` / `⌘↓` (`prompt prev` / `prompt next`; scroll mode `[` / `]`)
+jump between shell prompts. Shift+scroll-wheel browses scrollback;
+`scroll bottom` snaps back.
 
 ## Selecting and yanking
 
-`⌘⇧K` enters vim-style copy mode. The hint bar lists everything;
-the high-value chords:
+`⌘⇧K` (`copy mode` in the palette) enters vim-style copy mode. The hint bar lists everything; the high-value chords:
 
 - **`hjkl`** / arrows move; **`0`/`$`** line ends; **`g`/`G`** top/bottom.
-- **`v`** linear visual; **`Ctrl+v`** block visual (block-mode skips
-  trailing blanks, so you see exactly what `y` will yank).
+- **`v`** linear visual; **`Ctrl+v`** block visual.
 - **`y`** copies the selection to the system clipboard.
-- **`d`** stages the word at cursor as a file path for the
-  delta-based two-file diff. Press `d` on a second path to run
-  `delta $f1 $f2` directly. `c` cancels staging.
-- **`t`** runs `gtrash put` on the file at the cursor (requires
-  `brew install gtrash`).
+- **`d`** stages the word at cursor as a file path for a `delta`
+  two-file diff; `d` on a second path runs it. `c` cancels staging.
+- **`t`** runs `gtrash put` on the file at the cursor.
 - **`Esc`** exits copy mode without yanking.
 
-Mouse drag also selects; **Shift**+scroll-wheel browses scrollback.
+`d` and `t` only type into a pane that is sitting at a shell prompt
+and only if the tool is installed. `copy output` in the palette puts
+the last command's output on the clipboard. Mouse drag selects and
+copies on release; `⌘c` / `⌘v` copy and paste.
+
+## Shell integration
+
+zsh panes get pyre's hooks automatically through a `ZDOTDIR` shim
+in `~/.pyre/shell/`: your own `.zshenv` / `.zshrc` / `.zprofile` /
+`.zlogin` run first, then `pyre.zsh`. Nothing in your dotfiles
+changes. Frameworks like powerlevel10k keep working.
+
+The hooks emit the working directory (OSC 7) and prompt marks
+(OSC 133), which power prompt jumps, `copy output`, pickers opening
+in the right directory, the "only type at a prompt" guard, and the
+terminal context the AI sidecar receives.
+
+Turn it off with `[shell] integration = false`. For other shells,
+source `~/.pyre/shell/pyre.zsh` from an equivalent hook or emit the
+same OSCs yourself. A change here needs the daemon restarted
+(`pkill pyred`, then relaunch; sessions persist).
 
 ## The command palette
 
-`⌘⇧p` opens it. Currently understood commands:
+`⌘⇧p` (`palette`) opens it; type a command and Enter. Esc cancels.
 
 ```
-sp · split            new horizontal split (stacked)
-vsp · vsplit          new vertical split (side-by-side)
-close                 close focused pane
-focus h | j | k | l   move focus
-rename <name>         rename the current session
-new <name>            spawn a new session
+split | sp            split the focused pane downward
+vsplit | vsp          split the focused pane to the right
+new pane              new pane (split right)
+close | x             close the focused pane
+focus left|right|up|down|next
+resize left|right|up|down | grow | shrink
+move pane [dir]       swap the pane with its neighbour
+zoom | fullscreen     toggle zoom of the focused pane
+sync                  toggle synchronized input for the tab
+break pane            move the pane to its own tab
+float | embed         move the pane into / out of the floating layer
+floating              show / hide the floating layer
+new floating pane     spawn a shell as a float
+move float <dir>, grow float, shrink float
+layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next
+new tab, close tab, next tab, prev tab, tab <n>, move tab left|right
+rename pane | rename tab <name> | rename session <name>
+sessions              session picker
+new session <name>    create / switch to a session
+copy mode             enter copy mode
+copy | paste
+search | find         incremental scrollback search
+scroll up|down|page up|page down|half up|half down|bottom
+prompt prev | prompt next
+copy output           copy the last command's output
+files | open          file picker
+rg | grep             ripgrep picker
+ai | ai down          open the AI sidecar right / below
+theme <name>          switch theme (preset, Ghostty theme name, or file)
+hints                 toggle the hint bar
+decorations           toggle window decorations
+maximize              toggle maximized
+mode <name> | normal  enter / leave a key mode
+help                  the help overlay
+clear all sessions    wipe every session on the daemon
 ```
 
-Esc cancels without running anything.
+The same words are what `[keys]` bindings map to.
 
 ## The AI sidecar
 
-**`⌘i`** toggles a pyre-ai pane to the right; **`⌘⇧i`** toggles
-one below. A second press closes the existing sidecar (it picks the
-focused AI pane first, then falls back to the most-recent).
+**`⌘i`** (`ai`) toggles a `pyre-ai` pane to the right; **`⌘⇧i`**
+(`ai down`) one below. A second press closes it.
 
 If you have text selected in copy mode when you press `⌘i`, that
-selection is sent into the new sidecar as context. The REPL prints
-it visibly under a `selection captured` heading and waits for your
-first prompt — your question is then combined with the selection
-automatically.
+selection is sent into the sidecar as context: it prints under a
+`selection captured` heading and is combined with your first prompt.
+
+Every sidecar opened from a pane also gets **terminal context**: that
+pane's directory, the last command's exit status and output, and the
+visible screen, refreshed whenever the pane returns to a prompt. It
+is sent with each turn and kept out of the on-disk history.
+
+The sidecar **knows pyre**: its system prompt describes the
+multiplexer, palette, config and providers, and each launch hands it
+your live key bindings and the palette list
+(`~/.pyre/run/keymap.txt`). Ask "how do I float this pane?" and it
+answers with the chord you actually have bound, with any provider.
 
 ### Slash commands inside the pane
 
 | Command          | Effect                                                                  |
 | ---------------- | ----------------------------------------------------------------------- |
 | `/models [name]` | List installed Ollama models. With a name, switch right away.           |
+| `/ctx [on\|off]` | Show / toggle the terminal context sent with each turn.                 |
+| `/paste`         | Type the last answer's code block into the origin pane (no Enter).      |
+| `/run`           | Same, and press Enter. Nothing runs without one of these two.           |
+| `/keys`          | Print pyre's current key bindings and palette commands.                 |
 | `/reset`         | Clear history (in-memory **and** the per-session log file).             |
 | `/q` / `/quit`   | Close the pane.                                                         |
 | `/help`          | Reminder list.                                                          |
 
-Colon prefixes (`:models`, `:q`, `:reset`) also work.
+Colon prefixes (`:models`, `:q`) also work.
 
 ### Picking a provider
 
-Default is Ollama, no API key needed. Configure others in
+Default is Ollama, no API key needed (`brew install ollama`,
+`ollama serve`, `ollama pull llama3.2`). Configure others in
 `~/.pyre/config.toml`:
 
 ```toml
@@ -148,132 +342,145 @@ kind = "ollama"
 # url   = "http://localhost:11434"
 # model = "llama3.2"   # omit → auto-detect from `ollama list`
 
+[ai.providers.aalpaca]
+kind  = "aalpaca"      # local, policy-gated, Ollama-compatible
+url   = "http://127.0.0.1:11435"
+model = "qwen3-30b-a3b"
+# bin  = "/path/to/aalpaca"   # if not on PATH; `aalpaca serve` is started for you
+# config = "/path/to/aalpaca.toml"
+# tier = "default"
+
 [ai.providers.claude]
 kind        = "anthropic"
 api_key_env = "ANTHROPIC_API_KEY"
 model       = "claude-sonnet-4-6"
 
 [ai.providers.gpt]
-kind        = "openai"
+kind        = "openai"    # also any OpenAI-compatible gateway via `url`
 api_key_env = "OPENAI_API_KEY"
 model       = "gpt-4o"
+
+[ai.providers.copilot]
+kind  = "copilot"         # GitHub Copilot via the gh CLI
+model = "gpt-4o-mini"
 ```
 
-Switch on the fly with `pyre-ai --provider claude` or by editing
-`default`. Custom OpenAI-compatible endpoints (vLLM, DeepSeek,
-local servers, corp gen-AI gateways) — same `kind = "openai"` block
-with a different `url`.
+Switch with `default = "..."`, or per launch with
+`pyre-ai --provider claude`. Resolution order: `--provider` → active
+profile's `default` → `[ai].default` → first provider.
 
-### Profiles — home vs work vs whatever
-
-Profiles let one config serve multiple environments by swapping
-which provider is the default. Typical use case: Ollama at home,
-Copilot or a corporate gateway at work.
+### Profiles — home vs work
 
 ```toml
 [ai]
-default_profile = "home"           # active profile when no --profile flag
+default_profile = "home"
 
 [ai.profiles.home]
-default = "claude"
+default = "ollama"
 
 [ai.profiles.work]
 default = "copilot"
-
-# providers as above ↑
 ```
 
-Active profile picked by (in order):
-1. `pyre-ai --profile work`
-2. `PYRE_AI_PROFILE=work` env var
-3. `[ai].default_profile`
-
-Within a profile, the *provider* is still pickable per-launch via
-`--provider`. So `--profile work --provider gateway` is a perfectly
-valid one-off override. Inside the REPL, `/models` continues to
-switch the model within the active provider.
+Active profile: `pyre-ai --profile work` → `PYRE_AI_PROFILE` →
+`[ai].default_profile`.
 
 ### GitHub Copilot
 
-`kind = "copilot"` is a thin wrapper over the Copilot Chat API.
-Requires:
-- `gh` CLI on `$PATH` and logged in (`gh auth status` shows your account)
-- An active Copilot license on that GitHub account
-
-```toml
-[ai.providers.copilot]
-kind  = "copilot"
-model = "gpt-4o-mini"          # free on every Copilot subscription
-# Optional knobs — only touch these if your corp policy gates by them:
-# gh_bin            = "gh"
-# editor_version    = "pyre/1.0.0"   # default; spoof to "vscode/1.x" if needed
-# integration_id    = "vscode-chat"
-# token_exchange_url = "https://api.github.com/copilot_internal/v2/token"
-```
-
-pyre-ai runs `gh auth token` once per session, exchanges the result
-for a short-lived Copilot session token, caches it in-memory, and
-refreshes 60 s before expiry. No clear-text tokens hit disk.
-
-Free Copilot models worth trying: `gpt-4o-mini`, `gpt-4o`,
-`claude-3.5-sonnet`, `o1-mini`, `gemini-2.0-flash`. The exact set
-depends on your subscription tier.
+`kind = "copilot"` needs the `gh` CLI logged in and a Copilot license
+on that account. Optional knobs for corporate policies: `gh_bin`,
+`editor_version`, `integration_id`, `token_exchange_url`. Tokens are
+exchanged per session and never written to disk.
 
 ### Chat history
 
-Stored at `~/.pyre/ai_history/<session>.jsonl`. One `Message` per
-line; the file grows append-only. `/reset` truncates it.
-
-Session names with `/`, spaces, or `..` get sanitised to underscores
-so the file path can't escape `ai_history/`.
-
-Running `pyre-ai` directly from a shell (no `PYRE_AI_SESSION`
-env) keeps everything in-memory — no surprise files.
+`~/.pyre/ai_history/<session>.jsonl`, append-only; `/reset`
+truncates it. Reopening the sidecar resumes the conversation. Running
+`pyre-ai` from a plain shell keeps everything in memory.
 
 ### Standalone use
 
 ```sh
 pyre-ai --once "explain $(cat err.log)"
-pyre-ai --model llama3.1:8b
+pyre-ai --provider aalpaca --model qwen3-30b-a3b
 pyre-ai --list-models
 pyre-ai --help
 ```
 
 ## Configuration recipes
 
-### Make the window opaque
+`~/.pyre/config.toml`; every section optional. The README's
+[Configuration](../README.md#configuration) block lists every key.
+
+### Look like Ghostty with Dracula at 85% and blur
+
+```toml
+[theme]
+preset     = "dracula"
+bg_opacity = 0.85
+
+[window]
+blur       = 20
+decorations = false
+maximized  = true
+```
+
+### Use any Ghostty theme
+
+```toml
+[theme]
+preset = "Catppuccin Mocha"     # any name in the Ghostty.app bundle or
+                                # ~/.config/ghostty/themes, or a file path
+```
+
+`theme Catppuccin Mocha` in the palette tries one live.
+
+### Font
+
+```toml
+[font]
+size        = 14.0
+line_height = 18.0
+family      = "Iosevka"         # any installed face; setting one avoids
+                                # a fallback scan and keeps typing snappy
+ligatures   = true
+```
+
+### zellij muscle memory
+
+```toml
+[keys]
+preset = "zellij"
+```
+
+### Initial window size
+
+```toml
+[window]
+cols = 120
+rows = 40
+```
+
+### Opaque window
 
 ```toml
 [theme]
 bg_opacity = 1.0
 ```
 
-### Switch to a pre-set palette
+### Clipboard reads by programs in panes
 
 ```toml
-[theme]
-preset = "one_dark"   # or "dracula"
+[clipboard]
+osc52_read = false     # neovim over ssh pastes via OSC 52 when true
 ```
 
-### Bigger font
-
-```toml
-[font]
-size        = 16.0
-line_height = 20.0
-```
-
-### Pin pyre to a different binary directory
-
-```sh
-PREFIX=/usr/local ./scripts/install.sh
-```
-
-### Run with debug logging
+### Debug logging
 
 ```sh
 RUST_LOG=info pyre 2> pyre.log
 RUST_LOG=pyre_ai=debug,pyre_gui=info pyre 2> pyre.log
+PYRE_LATENCY=1 pyre                    # per-frame render timings
 ```
 
 ## Diagnostics
@@ -281,23 +488,24 @@ RUST_LOG=pyre_ai=debug,pyre_gui=info pyre 2> pyre.log
 ```sh
 pyre --version
 pyre ls                     # what sessions does the daemon know about?
-pgrep -laf pyre             # is pyred running? from which binary?
-gh release view v$(pyre --version | awk '{print $2}') --json assets
+pgrep -laf pyred            # is the daemon running? from which binary?
+gh release view v1.1.0 --repo dhishumb/pyre --json assets
 ```
 
-If image previews refuse to render in a third-party tool, first open
-a fresh pane — the detection env vars only reach shells spawned after
-pyre launched. If it still fails, `chafa some.png` is the simplest
-direct check of the Kitty graphics path.
-
-For AI sidecar problems, peek at the per-session history file —
-malformed lines are logged but never crash the REPL.
+- A version or protocol mismatch between `pyre` and a running `pyred`
+  restarts the daemon automatically on launch.
+- Image previews refusing to render in a third-party tool: open a
+  fresh pane first (detection env only reaches shells spawned after
+  launch); `chafa some.png` is the direct check.
+- `⌘i` opens and closes at once: `pyre-ai` is not next to `pyre` and
+  not on `PATH`. `PYRE_AI_BIN=/path/to/pyre-ai pyre` overrides.
+- AI sidecar problems: the per-session history file is the first
+  place to look; malformed lines are logged, never fatal.
 
 ## Uninstalling
 
 ```sh
 rm ~/.local/bin/{pyre,pyred,pyre-ai}
-rm -rf ~/.pyre/               # nuclear: also drops every session + AI history
+rm -rf /Applications/Pyre.app
+rm -rf ~/.pyre/               # also drops every session, config and AI history
 ```
-
-`pyred` will exit on the next attach attempt if the binary is gone.

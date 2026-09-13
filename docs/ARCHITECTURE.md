@@ -69,8 +69,9 @@ Dependency rules:
   parses to keep screen state for attach / resync; the GUI parses to
   render. (Version-mismatch restart in the handshake means a parser
   change bounces the daemon automatically on next launch.)
-- `pyre-ai` depends on no other pyre crate — it can be tested
-  standalone with no GUI / daemon running.
+- `pyre-ai` depends only on `pyre-protocol` (pane ids in the
+  `PYRE_AI_ORIGIN_PANE` handshake) — it runs and tests standalone
+  with no GUI / daemon.
 
 ## Rendering pipeline (`pyre-gui::render`)
 
@@ -179,8 +180,18 @@ matching `dir` and bumps its ratio.
 The daemon's `Session` holds:
 
 - `windows: Vec<Window>` + `active` — tabs. Each `Window` has its own
-  `tree: PaneTree`, `focused`, `zoomed: Option<PaneId>` and `sync`
-  flag. A pane belongs to exactly one window's tree.
+  `tree: PaneTree`, `focused`, `zoomed: Option<PaneId>`, `sync` flag,
+  and a `floating` list of `(PaneId, Rect)` drawn above the tree
+  when `floating_visible`. A pane belongs to exactly one window,
+  either in its tree or its floating list.
+- `client_focus: HashMap<conn, PaneId>` — per attached client. The
+  session's `active` / `Window::focused` are the default (last
+  activity) used for new attaches and persistence; every op takes the
+  connection id and every `Layout` is sent as `snapshot_for(conn)`,
+  so two windows on one session keep independent focus.
+- `client_sizes` — the session runs at the smallest attached window.
+- `PaneTree::from_preset` rebuilds a window's tree for the `layout`
+  command (even / main / tiled shapes).
 - `panes: HashMap<PaneId, Arc<Pane>>` — actual PTY-owning struct,
   shared across windows.
 - `pane_names: HashMap<PaneId, String>` — user-visible labels.
@@ -199,19 +210,30 @@ to disk.
 
 ## AI sidecar (`pyre-ai`)
 
-The whole binary is ~600 LOC across `lib.rs`, `repl.rs`,
-`config.rs`, `history.rs`, `main.rs`.
+`lib.rs` (providers + streaming), `repl.rs`, `config.rs`,
+`history.rs`, `main.rs`.
 
-- **Provider enum** — three variants (`Ollama` / `Anthropic` /
-  `Openai`), runtime-dispatched. No `Box<dyn ...>` or
-  `async-trait`; the hot streaming loop inlines per back-end.
+- **Provider enum** — `Ollama`, `Aalpaca` (Ollama wire plus identity
+  header, auto-start and policy-denial reporting), `Anthropic`,
+  `Openai` (any compatible gateway), `Copilot` (token exchange via
+  `gh`). Runtime-dispatched; no `Box<dyn ...>` or `async-trait`.
+  Profiles in `[ai]` pick the default per environment.
 - **Streaming primitives** — `bytes_stream` from reqwest plus a
   shared `drive_sse` that handles SSE-event framing across partial
   HTTP chunks. NDJSON (Ollama) is a separate parser; ends with
   `done: true` instead of `[DONE]`.
-- **System prompt** — `DEFAULT_SYSTEM_PROMPT` ships pyre context
-  (chord summary, slash commands, image protocol etc.) so the
-  model can answer "how do I X in pyre?" without re-RTFM-ing.
+- **System prompt** — `DEFAULT_SYSTEM_PROMPT` describes pyre's
+  features without hardcoding chords. The GUI writes the live keymap
+  (`Keymap::help_sections`) plus `pyre_palette::COMMAND_REFERENCE`
+  to `~/.pyre/run/keymap.txt` and passes `PYRE_AI_KEYMAP`;
+  `system_prompt_with_reference` appends it, so "how do I X in
+  pyre?" is answered from the user's actual bindings. Ollama
+  requests set `num_ctx = 8192` to fit it.
+- **Terminal context** — the GUI writes `~/.pyre/run/ctx-<pane>.txt`
+  (cwd, last exit status, last command output, screen) at spawn and
+  at every prompt of the origin pane (`PYRE_AI_CONTEXT`); the REPL
+  sends it with each turn, outside the stored history. `/paste` and
+  `/run` go back through the daemon's `SendInputTo`.
 - **History** — JSONL appended per-session under
   `~/.pyre/ai_history/<session>.jsonl`. Sanitised filenames; load
   is forgiving (malformed lines are warn-logged, skipped).

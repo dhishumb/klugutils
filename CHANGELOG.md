@@ -15,7 +15,10 @@ snappiness work, zellij-parity multiplexing (tabs, zoom, sync,
 floating panes, layout presets, prefix-mode keymaps, per-client
 focus), shell integration, and the AI sidecar with terminal context.
 Protocol version 7: the first launch restarts the daemon and restores
-sessions from disk with clean prompts.
+sessions from disk with clean prompts. Docs and installer refreshed
+for the private-repo download flow (`gh release download`), the
+zellij preset, and every feature above; the tarball now ships
+`docs/USER_GUIDE.md`.
 
 ### Added
 

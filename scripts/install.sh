@@ -327,17 +327,28 @@ else
 [font]
 size        = 14.0
 line_height = 18.0
+# family    = "Iosevka"      # an installed monospace face; skips the fallback scan
 
 [theme]
-preset      = "dracula"
+preset      = "dracula"      # "pyre", "one_dark", or any Ghostty theme name
 bg_opacity  = 0.92
 
 [window]
 decorations = true
 maximized   = false
+# blur      = 20             # macOS blur behind a translucent window
+# cols = 100                 # initial grid size when not maximized
+# rows = 32
 
 [cursor]
 blink_ms = 500
+
+[keys]
+preset = "pyre"              # "zellij" for Ctrl+p/t/n/h/s/o/g modes
+# "cmd+d" = "split down"     # any chord → palette action(s)
+
+[shell]
+integration = true           # zsh prompt marks + cwd via a ZDOTDIR shim
 
 [ai]
 default = "ollama"
@@ -358,6 +369,14 @@ url   = "http://localhost:11434"
 # kind        = "openai"
 # api_key_env = "OPENAI_API_KEY"
 # model       = "gpt-4o"
+#
+# [ai.providers.copilot]
+# kind  = "copilot"          # GitHub Copilot via a logged-in gh CLI
+# model = "gpt-4o-mini"
+#
+# [ai.providers.aalpaca]
+# kind = "aalpaca"           # local, policy-gated, Ollama-compatible
+# url  = "http://127.0.0.1:11435"
 EOF
     ok "wrote default config to $CONFIG_FILE"
 fi
@@ -382,20 +401,28 @@ esac
 cat <<EOF
 Next steps:
 
-  - Try it:                 pyre
+  - Try it:                 pyre        (macOS: open -a Pyre)
+  - Help overlay:           ⌘?  inside pyre — the live key bindings
   - Edit your config:       \$EDITOR $CONFIG_FILE
+                            (zellij keys: [keys] preset = "zellij")
   - Optional helpers (auto-detected):
       fd · rg               — \`⌘p\` / \`⌘f\` finder backends
-      ollama                — local AI sidecar (\`⌘i\` inside pyre)
+      ollama                — local AI sidecar (\`⌘i\` inside pyre):
+                              brew install ollama && ollama serve
+                              ollama pull llama3.2
       chafa · ffmpeg        — non-image previews in TUI file managers
                               like yazi
       delta · gtrash        — copy-mode \`d\` / \`t\` actions
 
 Layout under $CONFIG_DIR:
-  config.toml          live config (loaded on every launch)
-  state.redb           session layouts + replay ring buffers
+  config.toml          live config (theme/font reload live; keys on relaunch)
+  state.redb           session layouts (tabs, panes, floats, cwds)
+  shell/               zsh integration shim (written by the daemon)
+  run/                 AI sidecar context + keymap files (transient)
   ai_history/          per-session JSONL chat logs (created on use)
   last_session         name of the most-recently-attached session
+
+Full reference: docs/USER_GUIDE.md
 
 Uninstall: rm $BIN_DIR/{pyre,pyred,pyre-ai}   (and $CONFIG_DIR for a clean slate)
 EOF

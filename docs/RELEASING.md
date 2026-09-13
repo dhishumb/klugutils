@@ -119,7 +119,8 @@ gh release view v${VERSION} --json assets --jq '.assets[].name'
 
 TMP=$(mktemp -d) && cd "$TMP"
 TRIPLE=$(rustc -vV | awk -F': ' '/^host:/ { print $2 }')
-curl -L -O https://github.com/dhishumb/pyre/releases/download/v${VERSION}/pyre-${VERSION}-${TRIPLE}.tar.gz
+# The repo is private: anonymous curl of the download URL 404s.
+gh release download v${VERSION} --repo dhishumb/pyre -p "*${TRIPLE}.tar.gz"
 tar xzf pyre-${VERSION}-${TRIPLE}.tar.gz
 cd pyre-${VERSION}-${TRIPLE}
 ./pyre --version    # → pyre ${VERSION}
@@ -131,7 +132,11 @@ the wrong Cargo.toml — re-bump and rebuild.
 ## Re-tagging
 
 You can move a tag **before anyone else has consumed it** — useful
-when the release commit needs a same-version follow-up.
+when the release commit needs a same-version follow-up. Deleting the
+tag on origin turns the GitHub release into a draft; after pushing
+the new tag, `gh release edit v${VERSION} --draft=false --tag
+v${VERSION}` publishes it again, then re-run `release.sh --upload`
+(it clobbers the assets).
 
 ```sh
 git tag -d v${VERSION}

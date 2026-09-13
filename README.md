@@ -51,62 +51,92 @@ A single workspace producing three binaries:
 - **`pyred`** — the daemon. Owns PTYs, persists session layouts in redb,
   keeps session state across GUI restarts.
 - **`pyre-ai`** — the AI sidecar binary. Streams chat from Ollama
-  (default), Anthropic, or any OpenAI-compatible endpoint. Spawned as
-  a pane command by the GUI via `⌘i`.
+  (default), aalpaca, Anthropic, GitHub Copilot, or any
+  OpenAI-compatible endpoint, with profiles to switch per environment.
+  Spawned as a pane command by the GUI via `⌘i`; it knows pyre's
+  features and your live key bindings.
 
 Features at a glance:
 
-- **Multiplexer** built in — sessions, splits, panes, attach/detach,
-  named sessions persisted across restarts.
+- **Multiplexer** built in — sessions, tabs, splits, floating panes,
+  layout presets, zoom, sync input, attach/detach, several windows on
+  one session with independent focus; layouts persisted across
+  restarts, panes come back with a clean prompt in their directory.
+- **Keymaps** — ⌘ chords by default, or `preset = "zellij"` for
+  zellij's `Ctrl+p/t/n/h/s/o/g` modes; every chord overridable.
 - **GPU rendering** — wgpu textured-quad pipeline + glyphon for text,
   parallel row-reshape on a rayon pool. p95 frame time ~60 ms on a
   full 76×302 maximised grid.
 - **Vim-style copy mode** — `⌘⇧K` enters; `hjkl`/arrows move; `v`
   linear / `Ctrl+v` block visual; `y` yank; selection-aware actions
   for delta diffs (`d`) and trash (`t`).
-- **Fzf/ripgrep overlays** — `⌘p` file picker, `⌘f` ripgrep,
-  `⌘⇧p` command palette.
-- **AI sidecar** — `⌘i` opens a streaming chat pane. Selection in
-  copy mode rides into the prompt as context. Per-pyre-session chat
-  history persisted at `~/.pyre/ai_history/<session>.jsonl`. `/models`,
-  `/reset`, `/help`, `/q` slash commands.
+- **Fzf/ripgrep overlays** — `⌘p` file picker, `⌘f` ripgrep (both
+  with previews), `⌘⇧p` command palette, `⌘⇧f` scrollback search.
+- **Shell integration** — automatic for zsh: prompt jumps, copy last
+  output, pickers in the pane's directory, `⌘`-click on paths and
+  links.
+- **AI sidecar** — `⌘i` opens a streaming chat pane that sees the
+  pane's directory, last command output and screen, and can type or
+  run its answers back into the pane. Selection in copy mode rides
+  into the prompt as context. History per pyre session.
 - **Inline images** — Kitty graphics protocol implementation
   passes [ratatui-image] cap-detection so chafa-free yazi, kludge,
   and direct `kitty +kitten icat`-style emitters all just work.
-- **Theme** — Dracula bg, Tokyo-Night ANSI, orange ember accent.
-  Reverse-video block cursor. Configurable opacity.
+- **Themes** — `dracula` (default), `pyre`, `one_dark`, or any of the
+  400+ Ghostty themes by name. Opacity and macOS blur configurable.
 
 [ratatui-image]: https://github.com/benjajaja/ratatui-image
 
 ## Quick start
 
+### Prerequisites
+
+- **macOS 13+** (Apple Silicon builds are published; Intel builds
+  from source) or **Linux** with a Vulkan-capable GPU driver, from
+  source.
+- **GitHub CLI** logged in (`brew install gh && gh auth login`). The
+  repository is private, so release downloads need it.
+- **zsh** for automatic shell integration (other shells work, without
+  prompt marks).
+- Optional, auto-detected: `ollama` (local AI), `fd` and `rg` (faster
+  pickers), `delta` and `gtrash` (copy-mode `d` / `t`), `chafa` /
+  `yazi` (image previews). A monospace font you like; set
+  `[font] family` to skip the fallback scan.
+- Building from source only: Rust 1.85+ via https://rustup.rs and,
+  on macOS, the Xcode command line tools.
+
 ### Install from a release
 
 ```sh
-# Pick your triple from the release page; example for Apple Silicon:
 VERSION=1.1.0
-TRIPLE=aarch64-apple-darwin
-curl -L -O https://github.com/dhishumb/pyre/releases/download/v${VERSION}/pyre-${VERSION}-${TRIPLE}.tar.gz
-tar xzf pyre-${VERSION}-${TRIPLE}.tar.gz
-cd pyre-${VERSION}-${TRIPLE}
+gh release download v${VERSION} --repo dhishumb/pyre -p '*.tar.gz'
+tar xzf pyre-${VERSION}-aarch64-apple-darwin.tar.gz
+cd pyre-${VERSION}-aarch64-apple-darwin
 PYRE_BIN=. ./scripts/install.sh          # first-time install
 # or
-PYRE_BIN=. ./scripts/install.sh --upgrade # binary-only update
+PYRE_BIN=. ./scripts/install.sh --upgrade # binary-only update, config untouched
 ```
 
 `install.sh` puts the three binaries (`pyre`, `pyred`, `pyre-ai`) in
-`~/.local/bin/` by default. Override with `PREFIX=/usr/local` or
-`PYRE_CONFIG_DIR=<dir>`.
+`~/.local/bin/` (override with `PREFIX=/usr/local`), warns if that is
+not on your `PATH`, and on a first install seeds
+`~/.pyre/config.toml` (`PYRE_CONFIG_DIR=<dir>` to relocate).
 
-On macOS the installer also drops `/Applications/Pyre.app` — a thin
+On macOS the installer also signs the binaries with a local
+certificate so file-access permissions survive upgrades (one password
+prompt the first time) and drops `/Applications/Pyre.app` — a thin
 shim around the binary so the Dock, Launchpad, and ⌘-Tab show the
-real pyre flame instead of the generic Terminal icon. Drag it onto
-the Dock once to pin. Skip with `PYRE_SKIP_MACAPP=1` if you'd rather
-launch from CLI only.
+real pyre flame. Drag it onto the Dock once to pin. Skip either with
+`PYRE_SKIP_CODESIGN=1` / `PYRE_SKIP_MACAPP=1`.
 
 ```sh
 pyre --version   # → pyre 1.1.0
+pyre             # or: open -a Pyre
 ```
+
+**Upgrading**: download the new tarball and run the `--upgrade` line.
+Launch pyre; the running daemon from the old version is restarted by
+the version handshake and your sessions come back with clean prompts.
 
 ### Build from source
 
@@ -114,7 +144,8 @@ pyre --version   # → pyre 1.1.0
 git clone https://github.com/dhishumb/pyre.git
 cd pyre
 git checkout v1.1.0
-./scripts/install.sh
+./scripts/install.sh                          # builds, installs, seeds config
+SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse target/release
 ```
 
 Or skip the install script and run dev builds in place:
@@ -126,17 +157,25 @@ cargo run --release -p pyre-gui
 ## First five minutes
 
 1. **Launch pyre.** It re-attaches to the last session you used (or
-   creates `default`).
-2. Press **`⌘?`** to open the help overlay — the full keymap is in
-   there, searchable.
-3. Press **`⌘d`** to split right, **`⌘⇧d`** to split down. Move
-   focus with **`⌘h/j/k/l`**.
-4. Press **`⌘i`** to toggle an AI sidecar — needs Ollama running
+   creates `default`). Your zsh setup runs as usual; pyre's hooks load
+   after it.
+2. **Pick a keymap.** The default is ⌘ chords. Coming from zellij, put
+   `[keys] preset = "zellij"` in `~/.pyre/config.toml` and relaunch:
+   `Ctrl+p` pane, `Ctrl+t` tab, `Ctrl+n` resize, `Ctrl+h` move,
+   `Ctrl+s` scroll, `Ctrl+o` session, `Ctrl+g` lock.
+3. Press **`⌘?`** for the help overlay — the live keymap, per mode.
+4. Press **`⌘d`** to split right, **`⌘⇧d`** to split down, move focus
+   with **`⌘h/j/k/l`**; `new tab`, `float`, `layout tiled` from the
+   **`⌘⇧p`** palette.
+5. Press **`⌘i`** to toggle an AI sidecar — needs Ollama running
    locally (`brew install ollama && ollama serve` once;
-   `ollama pull llama3.2` for a starter model). See
-   [AI sidecar](#ai-sidecar) for Anthropic / OpenAI providers.
-5. Press **`⌘o`** to open the session picker. Type a new name +
+   `ollama pull llama3.2` for a starter model). Ask it "what key does
+   X?" — it has your bindings. See [AI sidecar](#ai-sidecar) for
+   aalpaca / Anthropic / OpenAI / Copilot.
+6. Press **`⌘o`** to open the session picker. Type a new name +
    `Enter` to spawn a session under it.
+
+The task-by-task reference is [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 ## Architecture
 
@@ -152,7 +191,7 @@ Workspace layout under `crates/`:
 | `pyre-config`   | `~/.pyre/config.toml` schema + defaults                             |
 | `pyre-finder`   | file walker / ripgrep wrapper / nucleo fuzzy matcher                |
 | `pyre-palette`  | `:`-prefix command parser                                           |
-| `pyre-ai`       | Ollama / Anthropic / OpenAI streaming + REPL                        |
+| `pyre-ai`       | Ollama / aalpaca / Anthropic / OpenAI / Copilot streaming + REPL    |
 | `pyre-core`     | shared types (PaneId, color, etc.)                                  |
 
 Full architectural detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -512,11 +551,12 @@ PYRE_LOGIN_SHELL=1 pyre             # force login shells (rare)
 | Symptom                                              | Most likely cause / fix                                                                                            |
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | Empty window for several seconds on launch          | macOS maximize animation. Pyre starts with `with_visible(false)` and shows after 3 stable frames; expected.        |
-| Old keybind / env not picking up                    | The long-lived `pyred` daemon needs to bounce. `kill <pid>` + relaunch — session state persists in redb.           |
+| `[keys]` or `[shell]` change not picking up          | Theme, font and cursor reload live; `[keys]` needs a relaunch of pyre, `[shell]` needs the daemon bounced (`pkill pyred`, relaunch — sessions persist). |
+| Release download returns 404                         | The repo is private: log in (`gh auth login`) and use `gh release download`, or open the release page in a browser while signed in. |
 | AI sidecar says "no models installed"               | `ollama pull llama3.2` (or any model), then `/models` in the AI pane.                                              |
 | Image preview says "no inline graphics"             | Open a *new* pane (env applies to fresh spawns only). If still failing, run `RUST_LOG=pyre_term=debug` and check which query the tool sent. |
 | `⌘i` opens but immediately closes                   | `pyre-ai` binary not on `PATH` and not next to `pyre`. Set `PYRE_AI_BIN=/path/to/pyre-ai` or move it next to the GUI binary. |
-| Garbled output after attaching to an old session    | Stale replay buffer in redb. `⌘⇧X` → `y` wipes it.                                                                 |
+| Typing feels slow (~8 ms a key)                      | Font fallback scanning. Set `[font] family` to an installed monospace face.                                        |
 
 ## Filing a bug
 

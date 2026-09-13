@@ -149,8 +149,17 @@ for f in README.md CHANGELOG.md LICENSE; do
         warn "$f not found at repo root — skipping in tarball"
     fi
 done
+# User-facing docs (guide, code signing) ride along; plans don't.
+mkdir -p "$STAGE/docs"
+for f in docs/USER_GUIDE.md docs/CODE_SIGNING.md docs/ARCHITECTURE.md; do
+    [[ -f "$f" ]] && cp "$f" "$STAGE/$f"
+done
 cat > "$STAGE/INSTALL.txt" <<EOF
 pyre $VERSION ($TRIPLE)
+
+Got this tarball via a logged-in GitHub account (the repo is private):
+
+  gh release download v$VERSION --repo dhishumb/pyre -p '*.tar.gz'
 
 Install (new user — seeds ~/.pyre/):
 
@@ -166,6 +175,10 @@ PREFIX=/usr/local or PYRE_CONFIG_DIR=<dir>.
 Verify:
 
   pyre --version       # → pyre $VERSION
+
+Then: launch pyre, press ⌘? for the key bindings, edit ~/.pyre/config.toml
+(set [keys] preset = "zellij" for zellij-style modes), and see README.md +
+docs/USER_GUIDE.md in this folder for everything else.
 EOF
 ok "staged $STAGE"
 
