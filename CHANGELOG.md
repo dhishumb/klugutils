@@ -6,9 +6,16 @@ All notable changes to pyre will be documented here. Format adapted from
 
 ## [Unreleased]
 
-Phase 0 + 1 of [docs/plans/daily-driver.md](docs/plans/daily-driver.md):
-the terminal-correctness work needed to run nvim, emacs and lazygit
-in pyre all day.
+## [1.1.0] — 2026-09-12
+
+The daily-driver release: everything in
+[docs/plans/daily-driver.md](docs/plans/daily-driver.md) except
+scrollback recall. Terminal correctness for nvim / emacs / lazygit,
+snappiness work, zellij-parity multiplexing (tabs, zoom, sync,
+floating panes, layout presets, prefix-mode keymaps, per-client
+focus), shell integration, and the AI sidecar with terminal context.
+Protocol version 7: the first launch restarts the daemon and restores
+sessions from disk with clean prompts.
 
 ### Added
 
