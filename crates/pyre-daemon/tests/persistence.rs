@@ -30,6 +30,7 @@ fn count_leaves(tree: &TreeNode) -> usize {
     match tree {
         TreeNode::Leaf(_) => 1,
         TreeNode::Split { a, b, .. } => count_leaves(a) + count_leaves(b),
+        TreeNode::Stack { panes, .. } => panes.len(),
     }
 }
 

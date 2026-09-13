@@ -92,6 +92,9 @@ pub struct Renderer {
     finder_buffer: Buffer,
     preview_buffer: Buffer,
     hint_buffer: Buffer,
+    /// One buffer per collapsed stack bar, rebuilt every frame (cheap:
+    /// a few words each, and only when stacks exist).
+    bar_buffers: Vec<Buffer>,
     help_buffer: Buffer,
     title_buffer: Buffer,
     title_last: String,
@@ -248,6 +251,14 @@ pub struct TabLabel {
     pub active: bool,
 }
 
+/// A collapsed stack member's one-row title bar.
+pub struct StackBarRender {
+    pub rect: pyre_mux::Rect,
+    pub label: String,
+    /// "2/3": position within the stack.
+    pub position: String,
+}
+
 pub struct WindowRender<'a> {
     /// Attached session name. None when not yet attached (early-attach gap).
     pub session: Option<&'a str>,
@@ -265,6 +276,8 @@ pub struct WindowRender<'a> {
     /// Active key mode (zellij-style), shown in the strip so the user knows
     /// their keys aren't going to the shell right now.
     pub key_mode: Option<&'a str>,
+    /// Title bars of collapsed stack members.
+    pub stack_bars: &'a [StackBarRender],
 }
 
 /// Optional palette overlay drawn at the bottom of the window.
@@ -513,6 +526,7 @@ impl Renderer {
             finder_buffer,
             preview_buffer,
             hint_buffer,
+            bar_buffers: Vec::new(),
             help_buffer,
             title_buffer,
             title_last: String::new(),
@@ -883,6 +897,67 @@ impl Renderer {
         let bounds_h = self.config.height as i32;
         let default_color = Color::rgb(self.theme.fg[0], self.theme.fg[1], self.theme.fg[2]);
         let mut text_areas: Vec<TextArea> = Vec::new();
+
+        // ---- Stack title bars: a dim strip with the pane's name for each
+        // collapsed member; clicking one (handled in app) brings it up.
+        self.bar_buffers.clear();
+        for bar in win.stack_bars {
+            let mut buf = Buffer::new(
+                &mut self.font_system,
+                Metrics::new(self.font_size, self.line_height),
+            );
+            let w_px = bar.rect.w as f32 * self.cell_width;
+            buf.set_size(&mut self.font_system, Some(w_px), Some(self.line_height));
+            let dim = Color::rgb(
+                self.theme.border_inactive[0],
+                self.theme.border_inactive[1],
+                self.theme.border_inactive[2],
+            );
+            let fg = Color::rgb(self.theme.fg[0], self.theme.fg[1], self.theme.fg[2]);
+            let base = Attrs::new().family(fam(&self.family));
+            let label = format!(" {}", bar.label);
+            let pos = format!("  {}", bar.position);
+            buf.set_rich_text(
+                &mut self.font_system,
+                [
+                    (label.as_str(), base.color(fg)),
+                    (pos.as_str(), base.color(dim)),
+                ],
+                base,
+                Shaping::Advanced,
+            );
+            buf.shape_until_scroll(&mut self.font_system, false);
+            self.bar_buffers.push(buf);
+            let x = bar.rect.x as f32 * self.cell_width + self.padding;
+            let y = bar.rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
+            self.rects.push(Rect {
+                x,
+                y,
+                w: w_px,
+                h: self.line_height,
+                color: self.theme.finder_select_bg,
+                alpha: 0.6,
+            });
+        }
+        for (bar, buf) in win.stack_bars.iter().zip(self.bar_buffers.iter()) {
+            text_areas.push(TextArea {
+                buffer: buf,
+                left: bar.rect.x as f32 * self.cell_width + self.padding,
+                top: bar.rect.y as f32 * self.line_height
+                    + self.padding
+                    + self.title_strip_height(),
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: 0,
+                    right: bounds_w,
+                    bottom: bounds_h,
+                },
+                default_color,
+                custom_glyphs: &[],
+            });
+        }
+
         for pr in panes {
             let Some(state) = self.pane_state.get(&pr.id) else {
                 continue;

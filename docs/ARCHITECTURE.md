@@ -169,7 +169,9 @@ in the auto-memory for phase-by-phase implementation notes.
 
 ## Multiplexer (`pyre-mux` + `pyre-daemon::mux`)
 
-`PaneTree` is a binary tree of leaves and splits. Leaves are
+`PaneTree` is a tree of leaves, splits, and stacks (`Stack { panes,
+active }`: one slot, only the active member gets a content rect from
+`layout`; `stack_bars` yields the one-row title bars of the rest). Leaves are
 `PaneId`s; splits carry a `SplitDir` (vertical line → side-by-side
 panes, horizontal line → stacked) and a ratio.
 

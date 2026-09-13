@@ -11,6 +11,7 @@ pub use tree::PaneTree;
 
 mod navigation;
 pub use navigation::{FocusDir, neighbor, neighbor_in};
+pub use tree::{StackBar, stack_bars};
 
 /// Rect in cell coordinates (cols, rows). Origin top-left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +73,10 @@ pub fn to_wire(tree: &PaneTree) -> pyre_protocol::TreeNode {
             a: Box::new(to_wire(a)),
             b: Box::new(to_wire(b)),
         },
+        PaneTree::Stack { panes, active } => pyre_protocol::TreeNode::Stack {
+            panes: panes.clone(),
+            active: *active,
+        },
     }
 }
 
@@ -84,6 +89,10 @@ pub fn from_wire(node: &pyre_protocol::TreeNode) -> PaneTree {
             ratio: *ratio,
             a: Box::new(from_wire(a)),
             b: Box::new(from_wire(b)),
+        },
+        pyre_protocol::TreeNode::Stack { panes, active } => PaneTree::Stack {
+            panes: panes.clone(),
+            active: (*active).min(panes.len().saturating_sub(1)),
         },
     }
 }
@@ -100,6 +109,11 @@ fn walk<F: FnMut(PaneId)>(tree: &PaneTree, f: &mut F) {
         PaneTree::Split { a, b, .. } => {
             walk(a, f);
             walk(b, f);
+        }
+        PaneTree::Stack { panes, .. } => {
+            for id in panes {
+                f(*id);
+            }
         }
     }
 }

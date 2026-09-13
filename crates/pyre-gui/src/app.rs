@@ -1658,6 +1658,13 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
 
+                    // A click on a collapsed stack member's title bar
+                    // brings that pane to the front.
+                    if let Some(pane) = state.stack_bar_hit(px, py) {
+                        let _ = state.commands.send(ClientMsg::FocusPane { pane });
+                        state.left_pressed = false;
+                        return;
+                    }
                     // Divider drag has priority over selection: if the
                     // cursor is sitting on a split boundary, start a
                     // resize instead of beginning a selection.
@@ -2269,6 +2276,18 @@ impl State {
                 active: i == self.active_window,
             })
             .collect();
+        let stack_bars: Vec<crate::render::StackBarRender> = self
+            .stack_bars()
+            .into_iter()
+            .map(|b| crate::render::StackBarRender {
+                rect: b.rect,
+                label: match self.pane_names.get(&b.pane).filter(|n| !n.is_empty()) {
+                    Some(n) => format!("▸ {n}"),
+                    None => format!("▸ pane {}", b.pane.0),
+                },
+                position: format!("{}/{}", b.index + 1, b.len),
+            })
+            .collect();
         let window_render = WindowRender {
             session: self.current_session.as_deref(),
             tabs: &tabs,
@@ -2276,6 +2295,7 @@ impl State {
             zoomed: self.zoomed.is_some(),
             diff_staged: self.pending_diff_files.first().map(|s| s.as_str()),
             key_mode: self.key_mode.as_deref(),
+            stack_bars: &stack_bars,
         };
         if let Err(e) = self.renderer.render(
             &panes,
@@ -2558,6 +2578,22 @@ impl State {
                 let _ = self.commands.send(ClientMsg::ListSessions);
                 self.mode = Mode::Finder(FinderState::new_sessions());
                 self.blink_anchor = Instant::now();
+            }
+            Action::StackPane => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::StackPane { pane: p });
+            }
+            Action::NewStackedPane => {
+                let _ = self.commands.send(ClientMsg::NewStackedPane);
+            }
+            Action::StackNext => {
+                let _ = self.commands.send(ClientMsg::StackCycle { delta: 1 });
+            }
+            Action::StackPrev => {
+                let _ = self.commands.send(ClientMsg::StackCycle { delta: -1 });
             }
             Action::Themes => {
                 self.theme_before_picker = Some(self.current_theme.clone());
@@ -3133,6 +3169,39 @@ impl State {
             v.extend(self.floats.iter().map(|(p, r)| (*p, clamp_float(*r, rect))));
         }
         v
+    }
+
+    /// Title bars of collapsed stack members (none when zoomed).
+    fn stack_bars(&self) -> Vec<pyre_mux::StackBar> {
+        let Some(tree) = self.tree.as_ref() else {
+            return Vec::new();
+        };
+        if self.zoomed.is_some() {
+            return Vec::new();
+        }
+        let rect = pyre_mux::Rect::new(0, 0, self.layout_cols, self.layout_rows);
+        pyre_mux::stack_bars(tree, rect)
+    }
+
+    /// The collapsed stack member whose title bar is under the cursor.
+    fn stack_bar_hit(&self, px: f32, py: f32) -> Option<PaneId> {
+        let (gcol, grow) = self.renderer.cell_at(px, py);
+        // Floats sit on top of everything: a bar under a float isn't hit.
+        if self.floating_visible
+            && self.current_layout().iter().any(|(id, r)| {
+                self.is_float(*id)
+                    && gcol >= r.x
+                    && gcol < r.x + r.w
+                    && grow >= r.y
+                    && grow < r.y + r.h
+            })
+        {
+            return None;
+        }
+        self.stack_bars()
+            .into_iter()
+            .find(|b| gcol >= b.rect.x && gcol < b.rect.x + b.rect.w && grow == b.rect.y)
+            .map(|b| b.pane)
     }
 
     fn is_float(&self, id: PaneId) -> bool {
@@ -4397,6 +4466,7 @@ impl State {
             match tree {
                 PaneTree::Leaf(id) => *id,
                 PaneTree::Split { a, .. } => first_leaf(a),
+                PaneTree::Stack { panes, active } => panes[*active],
             }
         }
 
@@ -4410,7 +4480,7 @@ impl State {
             line_height: f32,
         ) -> Option<DividerDrag> {
             match tree {
-                PaneTree::Leaf(_) => None,
+                PaneTree::Leaf(_) | PaneTree::Stack { .. } => None,
                 PaneTree::Split { dir, ratio, a, b } => {
                     let (ra, _rb) = pyre_mux::split_rect(rect, *dir, *ratio);
                     let pane_in_a = first_leaf(a);

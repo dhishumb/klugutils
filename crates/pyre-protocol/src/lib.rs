@@ -12,8 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// a variant decodes garbage rather than failing cleanly — the handshake
 /// is the only thing standing between an upgrade and a silently dead
 /// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds;
-/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes; 7 = layout presets.
-pub const PROTOCOL_VERSION: u32 = 7;
+/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes; 7 = layout presets; 8 = stacked panes.
+pub const PROTOCOL_VERSION: u32 = 8;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -49,6 +49,12 @@ pub enum TreeNode {
         ratio: f32,
         a: Box<TreeNode>,
         b: Box<TreeNode>,
+    },
+    /// Panes sharing one slot: only `panes[active]` shows its content,
+    /// the others collapse to one-row title bars (zellij stacked panes).
+    Stack {
+        panes: Vec<PaneId>,
+        active: usize,
     },
 }
 
@@ -315,6 +321,17 @@ pub enum ClientMsg {
     /// `None` cycles to the next preset.
     ApplyLayout {
         preset: Option<LayoutPreset>,
+    },
+    /// Toggle: stack `pane` with its sibling (or join the sibling's
+    /// stack), or, if it is already stacked, split it back out.
+    StackPane {
+        pane: PaneId,
+    },
+    /// Spawn a shell stacked on the focused pane.
+    NewStackedPane,
+    /// Make another member of the focused pane's stack active.
+    StackCycle {
+        delta: i32,
     },
     ResizeFloat {
         pane: PaneId,

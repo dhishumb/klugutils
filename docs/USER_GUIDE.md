@@ -12,6 +12,7 @@ first. Everything here assumes pyre 1.1.0 or newer.
 - [Working with splits](#working-with-splits)
 - [Tabs](#tabs)
 - [Floating panes](#floating-panes)
+- [Stacked panes](#stacked-panes)
 - [Layouts](#layouts)
 - [Working with sessions](#working-with-sessions)
 - [Finding files and text](#finding-files-and-text)
@@ -103,7 +104,7 @@ The `zellij` preset mirrors zellij's defaults:
 
 | Mode    | Enter    | Keys                                                                                  |
 | ------- | -------- | ------------------------------------------------------------------------------------- |
-| pane    | `Ctrl+p` | `h j k l` focus · `n` new · `d` split down · `r` split right · `x` close · `f` zoom · `c` rename · `w` floats · `e` float/embed · `Space` next layout · `p` next pane |
+| pane    | `Ctrl+p` | `h j k l` focus · `n` new · `d` split down · `r` split right · `x` close · `f` zoom · `c` rename · `w` floats · `e` float/embed · `s` stack/unstack · `S` new stacked · `Space` next layout · `p` next pane |
 | tab     | `Ctrl+t` | `n` new · `x` close · `1-9` jump · `h/l` prev/next · `r` rename · `s` sync · `b` break pane |
 | resize  | `Ctrl+n` | `h j k l` resize · `+`/`-` grow/shrink · `f`/`F` grow/shrink float               |
 | move    | `Ctrl+h` | `h j k l` swap pane · `n` or `Tab` swap with the next · `H J K L` nudge a float      |
@@ -114,7 +115,8 @@ The `zellij` preset mirrors zellij's defaults:
 
 `Esc` or `Enter` leaves any mode. Direct chords in that preset:
 `Alt+h/j/k/l` focus, `Alt+n` new pane, `Alt+=`/`Alt+-` grow / shrink,
-`Alt+f` toggle floats, `Alt+i`/`Alt+o` move the tab left / right,
+`Alt+f` toggle floats, `Alt+s` stack / unstack, `Alt+i`/`Alt+o` move
+the tab left / right,
 `Ctrl+q` quit. The ⌘ chords from the `pyre` preset still work on top.
 
 Action names are the palette's words (`split right`, `focus left`,
@@ -164,6 +166,22 @@ Each tab has a floating layer drawn above the tiles.
 Floats open centred at 60% of the window and cascade. Directional
 focus moves among floats while the layer is up and among tiles
 otherwise. Floats survive daemon restarts.
+
+## Stacked panes
+
+Several panes can share one slot: only the active member shows its
+content, the others collapse to a one-row title bar above or below it.
+
+| Action                                   | Palette             | zellij preset          |
+| ---------------------------------------- | ------------------- | ---------------------- |
+| Stack the focused pane with its neighbour / split it back out | `stack` / `unstack` | `Ctrl+p s` · `Alt+s` |
+| New shell in the stack                   | `new stacked pane`  | `Ctrl+p S`             |
+| Show another member                      | `stack next` / `stack prev` | focus up / down, or click its bar |
+
+`stack` needs a plain pane or another stack next to it in the tree
+(split first). Splitting from a stacked pane splits the whole slot;
+closing a member keeps the stack; a stack of one becomes a plain pane.
+Stacks persist across daemon restarts.
 
 ## Layouts
 
@@ -267,6 +285,9 @@ float | embed         move the pane into / out of the floating layer
 floating              show / hide the floating layer
 new floating pane     spawn a shell as a float
 move float <dir>, grow float, shrink float
+stack | unstack       stack the pane with its sibling / split it back out
+new stacked pane      spawn a shell stacked on the focused pane
+stack next | stack prev
 layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next
 new tab, close tab, next tab, prev tab, tab <n>, move tab left|right
 rename pane | rename tab <name> | rename session <name>

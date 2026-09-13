@@ -396,6 +396,114 @@ async fn floating_panes_lifecycle() {
 }
 
 #[tokio::test]
+async fn stacked_panes_share_a_slot() {
+    let tmp = short_tempdir("ws");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(30), async {
+        let (mut r, mut w, l0) = attach(&sock, "s").await;
+        let a = l0.focused;
+        write_frame(
+            &mut w,
+            &ClientMsg::SplitPane {
+                from: a,
+                dir: SplitDir::Horizontal,
+                cmd: None,
+                env: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let l = wait_layout(&mut r, |l| {
+            pyre_mux::leaves(&pyre_mux::from_wire(&l.tree)).len() == 2
+        })
+        .await;
+        let b = l.focused;
+        let rect = |l: &LayoutSnapshot| pyre_mux::Rect::new(0, 0, l.cols, l.rows);
+
+        // Stack b with a: one content rect (b), one bar (a).
+        write_frame(&mut w, &ClientMsg::StackPane { pane: b })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| {
+            pyre_mux::from_wire(&l.tree).layout(rect(l)).len() == 1
+        })
+        .await;
+        let tree = pyre_mux::from_wire(&l.tree);
+        assert_eq!(l.focused, b);
+        assert_eq!(tree.layout(rect(&l))[0].0, b);
+        let bars = pyre_mux::stack_bars(&tree, rect(&l));
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].pane, a);
+        assert_eq!(bars[0].rect.y, 0, "a is above b, so its bar is on top");
+
+        // Cycle: a becomes active and focused; b's bar moves to the bottom.
+        write_frame(&mut w, &ClientMsg::StackCycle { delta: -1 })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.focused == a).await;
+        let tree = pyre_mux::from_wire(&l.tree);
+        let bars = pyre_mux::stack_bars(&tree, rect(&l));
+        assert_eq!(bars[0].pane, b);
+        assert_eq!(bars[0].rect.y, l.rows - 1);
+
+        // Focusing a stacked pane (as a click on its bar does) activates it.
+        write_frame(&mut w, &ClientMsg::FocusPane { pane: b })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.focused == b).await;
+        assert_eq!(pyre_mux::from_wire(&l.tree).layout(rect(&l))[0].0, b);
+
+        // A new stacked shell joins the stack; unstacking splits it out.
+        write_frame(&mut w, &ClientMsg::NewStackedPane)
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| {
+            pyre_mux::leaves(&pyre_mux::from_wire(&l.tree)).len() == 3
+        })
+        .await;
+        let c = l.focused;
+        assert_eq!(
+            pyre_mux::from_wire(&l.tree)
+                .stack_of(c)
+                .map(|(p, _)| p.len()),
+            Some(3)
+        );
+        write_frame(&mut w, &ClientMsg::StackPane { pane: c })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| {
+            pyre_mux::from_wire(&l.tree).layout(rect(l)).len() == 2
+        })
+        .await;
+        assert!(pyre_mux::from_wire(&l.tree).stack_of(c).is_none());
+        assert_eq!(l.focused, c);
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    res.expect("timed out");
+
+    // Stacks survive a daemon restart.
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(10), async {
+        let (_r, _w, l) = attach(&sock, "s").await;
+        let tree = pyre_mux::from_wire(&l.tree);
+        assert_eq!(pyre_mux::leaves(&tree).len(), 3);
+        assert_eq!(
+            pyre_mux::stack_bars(&tree, pyre_mux::Rect::new(0, 0, l.cols, l.rows)).len(),
+            1,
+            "the two-pane stack is restored"
+        );
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("restart phase timed out");
+}
+
+#[tokio::test]
 async fn layout_presets_rearrange_tiles() {
     use pyre_protocol::LayoutPreset;
     let tmp = short_tempdir("wl");

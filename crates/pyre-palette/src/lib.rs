@@ -187,6 +187,11 @@ pub enum Action {
     Layout(String),
     /// Theme picker overlay with live preview.
     Themes,
+    /// Stack the focused pane with its sibling, or split it back out.
+    StackPane,
+    NewStackedPane,
+    StackNext,
+    StackPrev,
     Nop,
 }
 
@@ -257,6 +262,10 @@ impl Action {
             Theme(_) => "theme".into(),
             Layout(n) => format!("layout {n}"),
             Themes => "theme picker".into(),
+            StackPane => "stack / unstack".into(),
+            NewStackedPane => "new stacked pane".into(),
+            StackNext => "stack next".into(),
+            StackPrev => "stack prev".into(),
             Nop => "nothing".into(),
         }
     }
@@ -342,6 +351,10 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["floating"] | ["toggle", "floating"] | ["floats"] => ToggleFloating,
         ["float"] | ["embed"] | ["toggle", "float"] | ["float", "pane"] => FloatPane,
         ["new", "floating", "pane"] | ["new", "float"] | ["float", "new"] => NewFloatingPane,
+        ["stack"] | ["unstack"] | ["stack", "pane"] | ["toggle", "stack"] => StackPane,
+        ["new", "stacked", "pane"] | ["stacked"] | ["stack", "new"] => NewStackedPane,
+        ["stack", "next"] | ["stack", "down"] => StackNext,
+        ["stack", "prev"] | ["stack", "previous"] | ["stack", "up"] => StackPrev,
         ["move", "float", arg] => MoveFloat(dir_arg(arg).ok_or(ParseError::BadFocus)?),
         ["resize", "float", "grow"] | ["grow", "float"] => ResizeFloatGrow,
         ["resize", "float", "shrink"] | ["shrink", "float"] => ResizeFloatShrink,
@@ -441,6 +454,9 @@ float | embed         move the pane into / out of the floating layer
 floating              show / hide the floating layer
 new floating pane     spawn a shell as a float
 move float <dir>, grow float, shrink float
+stack | unstack       stack the pane with its sibling / split it back out
+new stacked pane      spawn a shell stacked on the focused pane
+stack next | stack prev   show another member of the stack
 layout even-horizontal|even-vertical|main-vertical|main-horizontal|tiled|next
 new tab, close tab, next tab, prev tab, tab <n>, move tab left|right
 rename pane | rename tab <name> | rename session <name>

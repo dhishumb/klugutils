@@ -542,6 +542,8 @@ impl Session {
         self.client_focus.insert(conn, pane);
         self.active = wi;
         self.windows[wi].focused = pane;
+        // Focusing a stacked pane brings it to the front of its stack.
+        self.windows[wi].tree.set_stack_active(pane);
         true
     }
 
@@ -1049,6 +1051,13 @@ fn remap_tree(tree: &PaneTree, mapping: &HashMap<PaneId, PaneId>) -> PaneTree {
             a: Box::new(remap_tree(a, mapping)),
             b: Box::new(remap_tree(b, mapping)),
         },
+        PaneTree::Stack { panes, active } => PaneTree::Stack {
+            panes: panes
+                .iter()
+                .map(|id| *mapping.get(id).unwrap_or(id))
+                .collect(),
+            active: *active,
+        },
     }
 }
 
@@ -1271,8 +1280,24 @@ pub async fn focus_move(
     };
     let rect = s.rect();
     let focused = s.focused_for(conn);
-    // In the floating layer, move among floats; otherwise among tiles.
     let w = s.win_for(conn);
+    // Up / down inside a stack walks the stack before leaving it.
+    if !w.is_floating(focused)
+        && let Some((panes, active)) = w.tree.stack_of(focused)
+    {
+        let next = match mux_dir {
+            pyre_mux::FocusDir::Up if active > 0 => Some(panes[active - 1]),
+            pyre_mux::FocusDir::Down if active + 1 < panes.len() => Some(panes[active + 1]),
+            _ => None,
+        };
+        if let Some(next) = next {
+            s.set_focus(conn, next);
+            s.apply_layout().await;
+            let _ = s.events_tx.send(SessionEvent::Layout);
+            return Ok(());
+        }
+    }
+    // In the floating layer, move among floats; otherwise among tiles.
     let candidates: Vec<(PaneId, Rect)> = if w.floating_visible && w.is_floating(focused) {
         w.effective_layout(rect)
             .into_iter()
@@ -1285,6 +1310,103 @@ pub async fn focus_move(
         s.set_focus(conn, next);
         let _ = s.events_tx.send(SessionEvent::Layout);
     }
+    Ok(())
+}
+
+/// Toggle: split a stacked pane back out, or stack a plain pane with
+/// its sibling.
+pub async fn stack_pane(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(pane) else {
+        anyhow::bail!("no such pane: {pane}");
+    };
+    if s.windows[wi].is_floating(pane) {
+        anyhow::bail!("floating panes can't be stacked");
+    }
+    let rect = s.rect();
+    let tree = &mut s.windows[wi].tree;
+    let stacked = tree.stack_of(pane).is_some();
+    let ok = if stacked {
+        // Where the stack sits decides which way it splits out.
+        let slot = tree
+            .layout(rect)
+            .into_iter()
+            .find(|(id, _)| *id == pane)
+            .map(|(_, r)| r)
+            .unwrap_or(rect);
+        tree.unstack(pane, slot)
+    } else {
+        tree.stack_with_sibling(pane)
+    };
+    if !ok {
+        anyhow::bail!(if stacked {
+            "pane is not stacked"
+        } else {
+            "no leaf or stack next to this pane to stack with (split first)"
+        });
+    }
+    s.windows[wi].zoomed = None;
+    s.set_focus(conn, pane);
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+/// Spawn a shell stacked on the focused pane.
+pub async fn new_stacked_pane(
+    mux: &Arc<Mutex<Mux>>,
+    session: &Arc<Mutex<Session>>,
+    conn: u64,
+) -> Result<()> {
+    let (new_id, storage) = {
+        let m = mux.lock().await;
+        (m.alloc_pane_id(), m.storage())
+    };
+    let (rows, cols, cwd, events_tx, from) = {
+        let s = session.lock().await;
+        let from = s.focused_for(conn);
+        let cwd = s.panes.get(&from).and_then(|p| p.cwd());
+        (s.rows, s.cols, cwd, s.events_tx.clone(), from)
+    };
+    let pane = Pane::spawn_in(new_id, rows, cols, events_tx, cwd)?;
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(from) else {
+        anyhow::bail!("focused pane vanished");
+    };
+    if s.windows[wi].is_floating(from) {
+        anyhow::bail!("floating panes can't be stacked");
+    }
+    if !s.windows[wi].tree.push_stacked(from, new_id) {
+        anyhow::bail!("could not stack on pane {from}");
+    }
+    s.panes.insert(new_id, Arc::new(pane));
+    s.windows[wi].zoomed = None;
+    s.set_focus(conn, new_id);
+    layout_changed(&s, &storage).await;
+    Ok(())
+}
+
+/// Move within the focused pane's stack.
+pub async fn stack_cycle(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    delta: i32,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let focused = s.focused_for(conn);
+    let w = s.win_for(conn);
+    let Some((panes, active)) = w.tree.stack_of(focused) else {
+        anyhow::bail!("focused pane is not in a stack");
+    };
+    let n = panes.len() as i32;
+    let next = panes[((active as i32 + delta).rem_euclid(n)) as usize];
+    s.set_focus(conn, next);
+    layout_changed(&s, storage).await;
     Ok(())
 }
 

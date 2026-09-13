@@ -249,6 +249,13 @@ zellij preset: `Ctrl+p w` toggle, `Ctrl+p e` float / embed, `Alt+f`
 toggle, `Alt+n` in the layer opens another float, `Ctrl+h H/J/K/L`
 nudges, `Ctrl+n f` / `F` grows / shrinks.
 
+**Stacked panes**: `stack` puts the focused pane in a stack with its
+neighbour (or splits it back out); `new stacked pane` adds a shell to
+the stack. Only the active member shows its content, the rest collapse
+to one-row title bars you can click; `↑`/`↓` focus walks the stack,
+`stack next` / `stack prev` cycle it. zellij preset: `Ctrl+p s` toggle,
+`Ctrl+p S` new stacked shell, `Alt+s` toggle.
+
 **Layouts**: `layout even-horizontal | even-vertical | main-vertical |
 main-horizontal | tiled` rearranges the window's tiles (the focused
 pane becomes the main pane); `layout next` cycles through them, which

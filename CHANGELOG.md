@@ -8,6 +8,11 @@ All notable changes to pyre will be documented here. Format adapted from
 
 ### Added
 
+- Stacked panes (zellij-style): `stack` / `unstack`, `new stacked
+  pane`, `stack next` / `stack prev`; collapsed members show as
+  clickable one-row title bars, up / down focus walks the stack, and
+  stacks persist across restarts. zellij preset `Ctrl+p s` / `S`,
+  `Alt+s`. Protocol version 8.
 - `themes` in the palette: a theme picker listing the presets and
   every Ghostty theme, applied live to the window as you move through
   the list. Enter keeps it, Esc puts the previous theme back.

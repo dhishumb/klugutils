@@ -348,6 +348,30 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 }
             }
 
+            ClientMsg::StackPane { pane } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::stack_pane(s, &storage, pane, conn_id).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+            ClientMsg::NewStackedPane => {
+                if let Some(s) = &session
+                    && let Err(e) = crate::mux::new_stacked_pane(&mux, s, conn_id).await
+                {
+                    send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                }
+            }
+            ClientMsg::StackCycle { delta } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::stack_cycle(s, &storage, delta, conn_id).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+
             ClientMsg::ClosePane { pane } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
