@@ -366,6 +366,8 @@ impl Keymap {
         };
         let mut out: Vec<(String, String)> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
+        let mut tab_chip: Option<usize> = None;
+        let mut tab_first = String::new();
         for chord in &map.order {
             let Some(actions) = map.binds.get(chord) else {
                 continue;
@@ -381,6 +383,23 @@ impl Keymap {
                 continue;
             }
             let label = label.join(" + ");
+            // `tab 1` … `tab 9` fold into one "⌘1-9 / tab 1-9" chip
+            // instead of nine that say the same thing.
+            if let Some(Action::GoToTab(n)) = actions.first() {
+                match tab_chip {
+                    Some(i) => {
+                        let (key, lbl) = &mut out[i];
+                        *key = format!("{}-{n}", tab_first);
+                        *lbl = format!("tab 1-{n}");
+                    }
+                    None => {
+                        tab_first = chord.display();
+                        tab_chip = Some(out.len());
+                        out.push((tab_first.clone(), label));
+                    }
+                }
+                continue;
+            }
             // Collapse aliases (cmd+p / cmd+t → "open file") to one chip.
             if seen.contains(&label) {
                 continue;
@@ -649,6 +668,11 @@ extends = "ply"
         let km = Keymap::preset("ply");
         let h = km.hints(None);
         assert!(h.iter().filter(|(_, l)| l == "open file").count() == 1);
+        // Nine tab chords fold into one chip.
+        assert!(h.iter().any(|(k, l)| k == "⌘1-9" && l == "tab 1-9"));
+        assert!(!h.iter().any(|(_, l)| l == "tab 2"));
+        let h = km.hints(Some("leader"));
+        assert!(h.iter().any(|(k, l)| k == "1-9" && l == "tab 1-9"));
         let km = Keymap::preset("zellij");
         let h = km.hints(Some("pane"));
         assert!(h.iter().any(|(k, l)| k == "D" && l == "split ↓"));
