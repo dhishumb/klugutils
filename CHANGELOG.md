@@ -1,10 +1,23 @@
 # Changelog
 
-All notable changes to pyre will be documented here. Format adapted from
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); pyre follows
+All notable changes to plyterm will be documented here. Format adapted from
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [1.2.0] — 2026-09-13
+
+### Changed
+
+- **Renamed to plyterm.** The project, repo and app bundle are
+  `plyterm`; the commands are `ply` (GUI + CLI), `plyd` (daemon) and
+  `ply-ai` (sidecar); config and state live in `~/.ply/`; env vars
+  are `PLY_*`; shells see `PLY=1`; the zsh hooks are `ply.zsh`. The
+  first `ply` launch moves an existing `~/.pyre/` to `~/.ply/` and
+  stops the old `pyred` (sessions return from disk with fresh shells,
+  like any upgrade). `preset = "pyre"` in `[theme]` still works as an
+  alias of `ply`. New icon: four tiled panes, one lit.
 
 ### Added
 
@@ -68,9 +81,9 @@ zellij preset, and every feature above; the tarball now ships
   each shell in its saved cwd; fresh sessions start in `$HOME`.
 - Release-version handshake: a daemon from another release replies
   `VersionMismatch`, persists and exits, and the client spawns the
-  matching `pyred` next to its own binary. Upgrading no longer kills
+  matching `plyd` next to its own binary. Upgrading no longer kills
   the window silently. Protocol version is now 2.
-- `pyre send [-n] <session> <text>` types into a session's focused pane
+- `ply send [-n] <session> <text>` types into a session's focused pane
   without attaching (new `SendInputTo` message; protocol version 3).
 - Snappiness: idle blink frames went from ~14 ms to ~0.4 ms (per-row
   revision cache, cursor drawn as an overlay above the text, hint bar
@@ -105,7 +118,7 @@ zellij preset, and every feature above; the tarball now ships
   grow back when it detaches (tmux semantics); before, the last
   resize won and the other window was cut off.
 - Each attached client keeps its own active window and focused pane,
-  so two pyre windows on one session can sit on different windows /
+  so two plyterm windows on one session can sit on different windows /
   panes. New attaches land on the session's last activity, which is
   also what gets persisted.
 - `theme <name>` in the palette switches the colour preset live.
@@ -119,10 +132,10 @@ zellij preset, and every feature above; the tarball now ships
 - AI sidecar: `kind = "aalpaca"` provider (auto-starts `aalpaca serve`,
   identity header, readable policy denials); terminal context (cwd,
   last command exit + output, screen) from the origin pane sent with
-  every turn; `/ctx`, `/paste`, `/run`. The sidecar also knows pyre
+  every turn; `/ctx`, `/paste`, `/run`. The sidecar also knows plyterm
   itself: a current feature summary in the system prompt plus the
   live key bindings and palette command list written at launch
-  (`PYRE_AI_KEYMAP`, `/keys`), so "which key does X?" is answered
+  (`PLY_AI_KEYMAP`, `/keys`), so "which key does X?" is answered
   from the user's actual keymap with any provider. Ollama requests
   use an 8k context.
 - Shell integration for zsh via a ZDOTDIR shim (no dotfile edits):
@@ -135,7 +148,7 @@ zellij preset, and every feature above; the tarball now ships
   the new width, in the screen and the scrollback, so narrowing the
   window no longer truncates text and widening un-wraps it. Soft
   wraps survive an attach (the daemon's screen dump preserves them).
-- Configurable keybindings: `[keys] preset = "pyre" | "zellij"` plus
+- Configurable keybindings: `[keys] preset = "plyterm" | "zellij"` plus
   per-chord overrides and zellij-style key modes (`[keys.modes.<name>]`).
   Every binding maps to a palette action, so the `⌘⇧p` palette now
   reaches everything (it covered 6 of 18 chords before).
@@ -165,7 +178,7 @@ zellij preset, and every feature above; the tarball now ships
 ## [1.0.0] — 2026-05-25
 
 The daily-driver milestone. No functional changes from 0.1.4 — the
-version bump marks pyre as feature-complete for everyday use on
+version bump marks plyterm as feature-complete for everyday use on
 Apple Silicon macOS. Subsequent breaking changes will require a
 major bump per [semver](https://semver.org/spec/v2.0.0.html).
 
@@ -182,9 +195,9 @@ What's considered stable as of 1.0:
   and line, click-to-focus pane, drag pane dividers to resize.
   Configurable via `[mouse] enabled`.
 - Live config hot-reload: theme / font / cursor / mouse /
-  decorations all apply on save of `~/.pyre/config.toml`.
+  decorations all apply on save of `~/.ply/config.toml`.
 - Session tab bar across the top strip; click-to-switch.
-- AI sidecar (`pyre-ai`) with Ollama (default, auto-detected
+- AI sidecar (`ply-ai`) with Ollama (default, auto-detected
   models), Anthropic, OpenAI-compatible gateways, and GitHub
   Copilot providers, plus `[ai.profiles.<name>]` for home/work
   splits.
@@ -193,7 +206,7 @@ What's considered stable as of 1.0:
   `c=`/`r=`/`z=`/`X=`/`Y=` honored, cell masking under images,
   `a=t`/`a=p`/`a=d`/`a=q` actions, 256 MiB byte-budget eviction.
 - Code signing for TCC grant persistence: `install.sh`
-  auto-generates a `pyre-codesign` self-signed cert on first
+  auto-generates a `ply-codesign` self-signed cert on first
   run and signs every binary + bundle thereafter, so macOS
   Documents/Downloads/Desktop access grants survive rebuilds.
 
@@ -208,7 +221,7 @@ Known limits in 1.0:
   visibility/maximize composite issue (see `project_backlog`);
   the in-session picker (`⌘ p t`) is the production path.
 
-[1.0.0]: https://github.com/dhishumb/pyre/releases/tag/v1.0.0
+[1.0.0]: https://github.com/dhishumb/plyterm/releases/tag/v1.0.0
 
 ## [0.1.4] — 2026-05-24
 
@@ -217,9 +230,9 @@ no new in-app features.
 
 ### Fixed
 
-- **Shell inside pyre was running under Rosetta 2 on Apple Silicon.**
+- **Shell inside plyterm was running under Rosetta 2 on Apple Silicon.**
   `/bin/zsh` and `/bin/bash` ship as universal binaries with `arm64e`
-  + `x86_64` slices but no plain `arm64` slice. pyred is built as
+  + `x86_64` slices but no plain `arm64` slice. plyd is built as
   plain `arm64`, and `portable-pty` spawns through Rust's
   fork+exec path without calling `posix_spawnattr_setbinpref_np`.
   dyld then didn't fall through to `arm64e` and picked `x86_64`,
@@ -231,7 +244,7 @@ no new in-app features.
 
 ### Added
 
-- **Auto-create the `pyre-codesign` cert.** `install.sh` now
+- **Auto-create the `ply-codesign` cert.** `install.sh` now
   generates a 2048-bit self-signed code-signing cert, imports it
   into the login keychain, and marks it as trusted on first run.
   The macOS TCC framework keys access grants to the cert's
@@ -241,16 +254,16 @@ no new in-app features.
   non-empty PKCS#12 password sidesteps macOS's
   "MAC verification failed" import bug; non-critical keyUsage
   sidesteps codesign's "Invalid Key Usage for policy" rejection).
-  Set `PYRE_SKIP_CODESIGN=1` to opt out.
+  Set `PLY_SKIP_CODESIGN=1` to opt out.
 - **`scripts/install.sh` and `scripts/macapp.sh` now sign**
-  `~/.local/bin/{pyre,pyred,pyre-ai}` and `/Applications/Pyre.app`
-  with the `pyre-codesign` identity (or whatever
-  `PYRE_CODESIGN_CERT` points at).
+  `~/.local/bin/{ply,plyd,ply-ai}` and `/Applications/Plyterm.app`
+  with the `ply-codesign` identity (or whatever
+  `PLY_CODESIGN_CERT` points at).
 - **`docs/CODE_SIGNING.md`** — what TCC is, what the cert does,
   the env vars, and a Keychain Access fallback for users who'd
   rather create the cert by hand.
 
-[0.1.4]: https://github.com/dhishumb/pyre/releases/tag/v0.1.4
+[0.1.4]: https://github.com/dhishumb/plyterm/releases/tag/v0.1.4
 
 ## [0.1.3] — 2026-05-24
 
@@ -267,7 +280,7 @@ new knob defaults to the v0.1.2 behavior.
   same cell within 400 ms expand to the surrounding non-whitespace
   run; three clicks expand to the full line.
 - **Drag pane dividers to resize.** Drop the cursor on a split
-  boundary and drag — pyre walks the pane tree to find the right
+  boundary and drag — plyterm walks the pane tree to find the right
   ancestor split and streams incremental `ResizeSplit` messages so
   the daemon reflows live.
 - **`[mouse] enabled = true` config knob.** Single toggle (default
@@ -277,7 +290,7 @@ new knob defaults to the v0.1.2 behavior.
 
 ### Added — config hot-reload
 
-- `~/.pyre/config.toml` is now file-watched
+- `~/.ply/config.toml` is now file-watched
   (`notify-debouncer-mini`). Saving the file re-applies theme colors,
   font size + line height, cursor blink interval, mouse toggle, and
   window decorations live — no relaunch.
@@ -306,7 +319,7 @@ new knob defaults to the v0.1.2 behavior.
 
 ### Fixed
 
-- `crates/pyre-daemon/tests/scrollback_persistence.rs` was last
+- `crates/ply-daemon/tests/scrollback_persistence.rs` was last
   touched in v0.1.0 and still asserted the pre-v0.1.2 "scrollback
   is discarded on daemon restart" behavior, which contradicted the
   v0.1.2 changelog. Flipped to assert the actual restore behavior
@@ -314,11 +327,11 @@ new knob defaults to the v0.1.2 behavior.
 
 ### Internal
 
-- `pyre_mux::split_rect` is now `pub` so the divider hit-test in
-  `pyre-gui` can compute child rects without duplicating the
+- `ply_mux::split_rect` is now `pub` so the divider hit-test in
+  `ply-gui` can compute child rects without duplicating the
   layout math.
 
-[0.1.3]: https://github.com/dhishumb/pyre/releases/tag/v0.1.3
+[0.1.3]: https://github.com/dhishumb/plyterm/releases/tag/v0.1.3
 
 ## [0.1.2] — 2026-05-23
 
@@ -335,7 +348,7 @@ etc.).
   primes each new pane's replay from the saved bytes with a
   `\e[?1049l` prelude (so a daemon kill mid-nvim doesn't strand the
   user in a stale alt-screen) and a dim `[restored from previous
-  session]` separator. Reopening pyre brings back the previous
+  session]` separator. Reopening plyterm brings back the previous
   output above the new prompt.
 
 ### Added — chords
@@ -346,7 +359,7 @@ etc.).
 ### Added — AI
 
 - **Profiles** (`[ai.profiles.<name>]` + `default_profile` +
-  `PYRE_AI_PROFILE` env + `--profile <name>` flag). Resolution chain:
+  `PLY_AI_PROFILE` env + `--profile <name>` flag). Resolution chain:
   `--provider` → active profile's `default` → `[ai].default` →
   first provider. Lets one config serve home / work / wherever
   without editing the providers themselves.
@@ -365,14 +378,14 @@ etc.).
 
 - `scripts/macapp.sh` no longer fails inside a release tarball where
   `Cargo.toml` doesn't exist — falls back to parsing
-  `pyre --version` for the bundle version.
+  `ply --version` for the bundle version.
 
 ### Tests
 
-- 4 new profile-resolution cases in `pyre-ai`'s lib tests; all 7
+- 4 new profile-resolution cases in `ply-ai`'s lib tests; all 7
   green.
 
-[0.1.2]: https://github.com/dhishumb/pyre/releases/tag/v0.1.2
+[0.1.2]: https://github.com/dhishumb/plyterm/releases/tag/v0.1.2
 
 ## [0.1.1] — 2026-05-22
 
@@ -383,29 +396,29 @@ Patch release: app icon support in the OS chrome + an opt-out for the
 
 - **Window icon** baked into the GUI binary (`include_bytes!` of the
   256×256 PNG) so the macOS title-bar and Linux/Windows taskbars all
-  show the pyre flame.
+  show the plyterm flame.
 - **macOS `.app` bundle support** — new `scripts/macapp.sh` builds
-  `dist/Pyre.app` (or `--install` drops it in `/Applications`). The
+  `dist/Plyterm.app` (or `--install` drops it in `/Applications`). The
   bundle is a 6 KiB shim around the installed binary so Dock /
   Launchpad / ⌘-Tab pick up the proper icon via
-  `Contents/Resources/pyre.icns` + `Info.plist`.
-- **Generated `assets/pyre.icns`** — multi-size iconset produced from
+  `Contents/Resources/plyterm.icns` + `Info.plist`.
+- **Generated `assets/plyterm.icns`** — multi-size iconset produced from
   the SVG via `rsvg-convert` + `iconutil`. Shipped in release tarballs
   so end users can build the .app without a working svg toolchain.
-- **`PYRE_TERM_PROGRAM` env knob** (read by `pyred` on shell spawn).
+- **`PLY_TERM_PROGRAM` env knob** (read by `plyd` on shell spawn).
   Defaults to `"ghostty"` so image-preview detection keeps working;
-  setting it to `"pyre"` (or anything non-ghostty) drops the
+  setting it to `"plyterm"` (or anything non-ghostty) drops the
   Kitty hint env vars too. Lets users opt out when a shell's
   Ghostty-integration script gets in the way.
-- **`--version` / `-V`** on every binary (`pyre`, `pyred`, `pyre-ai`).
+- **`--version` / `-V`** on every binary (`plyterm`, `plyd`, `ply-ai`).
   Release script smoke-tests them before tarballing.
 
 ### Changed
 
 - `scripts/install.sh` runs `scripts/macapp.sh --install` on macOS by
   default — both fresh installs and `--upgrade` refreshes. Skip with
-  `PYRE_SKIP_MACAPP=1`.
-- `scripts/release.sh` bundles `assets/pyre.icns` + `scripts/macapp.sh`
+  `PLY_SKIP_MACAPP=1`.
+- `scripts/release.sh` bundles `assets/plyterm.icns` + `scripts/macapp.sh`
   into the tarball alongside the existing payload.
 
 ### Fixed
@@ -419,11 +432,11 @@ Patch release: app icon support in the OS chrome + an opt-out for the
 - `⌘⇧Q` chord (clear-all-sessions) moved to `⌘⇧X` to dodge the
   macOS Log-Out global shortcut.
 
-[0.1.1]: https://github.com/dhishumb/pyre/releases/tag/v0.1.1
+[0.1.1]: https://github.com/dhishumb/plyterm/releases/tag/v0.1.1
 
 ## [0.1.0] — 2026-05-19
 
-Initial public release. Everything below is the surface area pyre ships
+Initial public release. Everything below is the surface area plyterm ships
 with — the project has been iterated in private up to this point.
 
 ### Added — runtime
@@ -449,7 +462,7 @@ with — the project has been iterated in private up to this point.
 
 ### Added — Kitty graphics
 
-- **APC pre-filter** (`pyre-term`) that captures `\e_G…\e\\` payloads
+- **APC pre-filter** (`ply-term`) that captures `\e_G…\e\\` payloads
   vte 0.13 would otherwise drop.
 - **Phases 1–5**: decode pipeline (PNG / JPEG / RGB / RGBA + base64
   off-thread on a rayon worker), textured-quad render pipeline with
@@ -460,10 +473,10 @@ with — the project has been iterated in private up to this point.
   LRU eviction.
 - **XTVERSION** (`CSI > q`) response identifying as `ghostty
   <version>` so ratatui-image / yazi / kitten-style probes detect
-  Kitty graphics. `TERM_PROGRAM=ghostty` + `KITTY_WINDOW_ID=pyre`
+  Kitty graphics. `TERM_PROGRAM=ghostty` + `KITTY_WINDOW_ID=plyterm`
   set on every shell spawn.
 
-### Added — AI sidecar (`pyre-ai`)
+### Added — AI sidecar (`ply-ai`)
 
 - New crate / binary that runs as a pane command.
 - **Providers**: Ollama (default; model auto-picked from
@@ -472,18 +485,18 @@ with — the project has been iterated in private up to this point.
 - **`⌘i` toggle** — first press opens a sidecar (right split), second
   press closes it. `⌘⇧i` opens it below.
 - **Selection-as-context** — a copy-mode selection rides into the
-  sidecar via `PYRE_AI_SEED`; the REPL prints it as captured
+  sidecar via `PLY_AI_SEED`; the REPL prints it as captured
   context and combines it with the user's first prompt.
-- **Per-pyre-session history** at
-  `~/.pyre/ai_history/<session>.jsonl`. Resumes on reopen.
+- **Per-ply-session history** at
+  `~/.ply/ai_history/<session>.jsonl`. Resumes on reopen.
 - **Slash commands**: `/models [name]`, `/reset`, `/q` · `/quit`
   · `/exit`, `/help`.
-- **Pyre-aware default system prompt** so questions like "what
-  does ⌘i do?" get pyre-specific answers.
+- **Plyterm-aware default system prompt** so questions like "what
+  does ⌘i do?" get ply-specific answers.
 
 ### Added — daemon
 
-- **Persistent state** under `~/.pyre/state.redb` (layouts + replay
+- **Persistent state** under `~/.ply/state.redb` (layouts + replay
   ring buffers).
 - **Protocol** (`postcard`) covers attach / split (with custom
   `cmd` + `env` for AI panes) / resize / rename / delete / clear-all.
@@ -492,8 +505,8 @@ with — the project has been iterated in private up to this point.
 
 ### Added — tooling
 
-- `scripts/install.sh` — installs `pyre`, `pyred`, `pyre-ai` into
-  `~/.local/bin` (or `$PREFIX/bin`) and seeds `~/.pyre/`.
+- `scripts/install.sh` — installs `plyterm`, `plyd`, `ply-ai` into
+  `~/.local/bin` (or `$PREFIX/bin`) and seeds `~/.ply/`.
 - `scripts/release.sh` — builds the workspace, stages a per-host-triple
   tarball, generates a SHA-256, optional `gh release upload`.
 
@@ -505,4 +518,4 @@ with — the project has been iterated in private up to this point.
 - Multiplexer detection by some image-preview tools may still refuse
   inline graphics inside tmux/zellij when nested.
 
-[0.1.0]: https://github.com/dhishumb/pyre/releases/tag/v0.1.0
+[0.1.0]: https://github.com/dhishumb/plyterm/releases/tag/v0.1.0

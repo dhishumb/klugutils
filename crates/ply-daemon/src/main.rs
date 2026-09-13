@@ -1,0 +1,118 @@
+use std::fs;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use tokio::net::UnixListener;
+use tokio::sync::Mutex;
+use tracing_subscriber::EnvFilter;
+
+mod connection;
+mod mux;
+mod shell_integration;
+mod sock;
+mod storage;
+
+use connection::handle_client;
+use mux::Mux;
+use storage::Storage;
+
+// Multi-threaded so one client's PTY write or redb commit can't stall
+// every other session's output pump. Two workers is plenty: the daemon's
+// work is I/O fan-out, not compute.
+/// Effective uid of the process on the other end of a Unix socket.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn peer_uid(stream: &tokio::net::UnixStream) -> Option<libc::uid_t> {
+    use std::os::unix::io::AsRawFd;
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: plain syscall on a valid fd with out-params we own.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    (rc == 0).then_some(uid)
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &tokio::net::UnixStream) -> Option<libc::uid_t> {
+    stream.peer_cred().ok().map(|c| c.uid())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "linux")))]
+fn peer_uid(_stream: &tokio::net::UnixStream) -> Option<libc::uid_t> {
+    None
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> Result<()> {
+    // Cheap pre-runtime flag handling so `--version` / `--help` can
+    // smoke-test cleanly without spinning up the listener (and so
+    // packaging scripts can sanity-check the binary).
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--version" | "-V" | "version" => {
+                println!("plyd {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--help" | "-h" => {
+                println!("plyd — ply's session daemon");
+                println!();
+                println!("plyd has no user-facing flags. Launch it indirectly via");
+                println!("the `ply` GUI, which auto-spawns the daemon on first attach.");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,tokio=warn")),
+        )
+        .init();
+
+    let path = sock::socket_path()?;
+
+    // Best-effort: probe whether a daemon is already running. If we can
+    // connect, abort; otherwise the socket is stale, clean it up.
+    if path.exists() {
+        match tokio::net::UnixStream::connect(&path).await {
+            Ok(_) => anyhow::bail!("daemon already running at {path:?}"),
+            Err(_) => {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    let listener = UnixListener::bind(&path).with_context(|| format!("bind {path:?}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 600 {path:?}"))?;
+    }
+    tracing::info!(?path, "plyd listening");
+
+    if let Some(dir) = shell_integration::ensure_files() {
+        tracing::info!(?dir, "shell integration files ready");
+    }
+    let state_path = storage::default_path();
+    let storage = Arc::new(Storage::open(&state_path)?);
+    tracing::info!(?state_path, "state at");
+    let mux = Arc::new(Mutex::new(Mux::new(storage)));
+
+    loop {
+        let (stream, _addr) = listener.accept().await?;
+        // Belt and braces on top of the 0600 socket: only our own uid
+        // may drive the daemon.
+        if let Some(uid) = peer_uid(&stream)
+            && uid != unsafe { libc::getuid() }
+        {
+            tracing::warn!(uid, "rejecting connection from another user");
+            continue;
+        }
+        let mux = mux.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle_client(stream, mux).await {
+                tracing::warn!(error = ?e, "client task error");
+            }
+        });
+    }
+}

@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
-# Build a macOS app bundle (Pyre.app) around the installed binaries.
+# Build a macOS app bundle (Plyterm.app) around the installed binaries.
 #
 # Why an .app: macOS Dock icons come from a bundle's `Contents/
-# Resources/<icon>.icns` + `Info.plist`. Running the raw `pyre`
+# Resources/<icon>.icns` + `Info.plist`. Running the raw `ply`
 # binary from $PATH shows the generic Terminal icon in the Dock; an
-# .app gives the user the real pyre flame.
+# .app gives the user the real ply flame.
 #
 # What gets built:
 #
-#   dist/Pyre.app/
+#   dist/Plyterm.app/
 #     Contents/
 #       Info.plist          — bundle metadata + CFBundleIconFile
 #       MacOS/
-#         pyre              — thin shim that execs the real binary so
-#                             config lives in ~/.pyre/ and ~/.local/bin
+#         ply              — thin shim that execs the real binary so
+#                             config lives in ~/.ply/ and ~/.local/bin
 #                             stays the canonical install location.
 #       Resources/
-#         pyre.icns         — copied from assets/
+#         plyterm.icns         — copied from assets/
 #
 # The shim model means the .app stays ~6 KiB; reinstalling the
-# real binary via `./scripts/install.sh` updates Pyre.app
+# real binary via `./scripts/install.sh` updates Plyterm.app
 # automatically (because it just calls the binary on PATH).
 #
 # Usage:
-#   ./scripts/macapp.sh                   # build dist/Pyre.app
+#   ./scripts/macapp.sh                   # build dist/Plyterm.app
 #   ./scripts/macapp.sh --install         # also copy it into /Applications
 #   ./scripts/macapp.sh --target <path>   # write to a custom dir instead
 #
@@ -70,32 +70,32 @@ ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 
 # Requirements: an .icns + a binary on PATH (or in target/release).
-ICNS="$REPO_ROOT/assets/pyre.icns"
+ICNS="$REPO_ROOT/assets/plyterm.icns"
 if [[ ! -f "$ICNS" ]]; then
-    warn "missing $ICNS — run \`iconutil -c icns assets/pyre.iconset -o assets/pyre.icns\`"
-    warn "(the iconset comes from rsvg-convert + assets/pyre.svg; see RELEASING.md)"
+    warn "missing $ICNS — run \`iconutil -c icns assets/plyterm.iconset -o assets/plyterm.icns\`"
+    warn "(the iconset comes from rsvg-convert + assets/plyterm.svg; see RELEASING.md)"
     exit 1
 fi
 
-# Resolve a `pyre` binary so the .app's shim can exec it. Preference:
-#   1. ~/.local/bin/pyre   — what install.sh dropped
-#   2. /usr/local/bin/pyre — PREFIX=/usr/local install
-#   3. target/release/pyre — dev builds
-#   4. `pyre` on PATH       — anything else; fall back to letting the
+# Resolve a `ply` binary so the .app's shim can exec it. Preference:
+#   1. ~/.local/bin/ply   — what install.sh dropped
+#   2. /usr/local/bin/ply — PREFIX=/usr/local install
+#   3. target/release/ply — dev builds
+#   4. `ply` on PATH       — anything else; fall back to letting the
 #                             shim resolve at run-time.
 RESOLVED=""
 for candidate in \
-    "$HOME/.local/bin/pyre" \
-    "/usr/local/bin/pyre" \
-    "$REPO_ROOT/target/release/pyre" \
-    "$(command -v pyre 2>/dev/null || true)"; do
+    "$HOME/.local/bin/ply" \
+    "/usr/local/bin/ply" \
+    "$REPO_ROOT/target/release/ply" \
+    "$(command -v ply 2>/dev/null || true)"; do
     if [[ -n "$candidate" && -x "$candidate" ]]; then
         RESOLVED="$candidate"
         break
     fi
 done
 if [[ -z "$RESOLVED" ]]; then
-    info "no installed pyre found — the .app shim will resolve \`pyre\` from PATH at launch"
+    info "no installed ply found — the .app shim will resolve \`ply\` from PATH at launch"
 else
     info "shim will exec: $RESOLVED"
 fi
@@ -115,34 +115,34 @@ VERSION="${VERSION:-0.0.0}"
 # Stage.
 DEFAULT_TARGET="$REPO_ROOT/dist"
 TARGET_DIR="${TARGET_DIR:-$DEFAULT_TARGET}"
-APP="$TARGET_DIR/Pyre.app"
+APP="$TARGET_DIR/Plyterm.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-# The shim. It does ONE thing: exec the real pyre with the same
-# argv. Using a shim (vs copying the binary in) keeps Pyre.app
+# The shim. It does ONE thing: exec the real ply with the same
+# argv. Using a shim (vs copying the binary in) keeps Plyterm.app
 # tiny and lets a fresh `./scripts/install.sh` update the .app
 # without us having to rebuild the bundle.
-cat > "$APP/Contents/MacOS/pyre" <<EOF
+cat > "$APP/Contents/MacOS/ply" <<EOF
 #!/usr/bin/env bash
-# Pyre.app shim. Find the real binary and exec it.
+# Plyterm.app shim. Find the real binary and exec it.
 set -e
 for cand in \\
     "$RESOLVED" \\
-    "\$HOME/.local/bin/pyre" \\
-    "/usr/local/bin/pyre" \\
-    "\$(command -v pyre 2>/dev/null || true)"; do
+    "\$HOME/.local/bin/ply" \\
+    "/usr/local/bin/ply" \\
+    "\$(command -v ply 2>/dev/null || true)"; do
     if [[ -n "\$cand" && -x "\$cand" ]]; then
         exec "\$cand" "\$@"
     fi
 done
-osascript -e 'display alert "pyre binary not found" message "Install via ./scripts/install.sh in the pyre source tree, then re-launch Pyre.app." as critical'
+osascript -e 'display alert "ply binary not found" message "Install via ./scripts/install.sh in the ply source tree, then re-launch Plyterm.app." as critical'
 exit 1
 EOF
-chmod 755 "$APP/Contents/MacOS/pyre"
+chmod 755 "$APP/Contents/MacOS/ply"
 
 # Icon.
-cp "$ICNS" "$APP/Contents/Resources/pyre.icns"
+cp "$ICNS" "$APP/Contents/Resources/plyterm.icns"
 
 # Info.plist. Minimal but correct — enough for the Dock to pick up
 # the icon, for Spotlight to index, and for macOS to treat it as
@@ -153,19 +153,19 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>pyre</string>
+    <string>Plyterm</string>
     <key>CFBundleDisplayName</key>
-    <string>Pyre</string>
+    <string>Plyterm</string>
     <key>CFBundleIdentifier</key>
-    <string>com.dhishumb.pyre</string>
+    <string>com.dhishumb.plyterm</string>
     <key>CFBundleVersion</key>
     <string>$VERSION</string>
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleExecutable</key>
-    <string>pyre</string>
+    <string>ply</string>
     <key>CFBundleIconFile</key>
-    <string>pyre</string>
+    <string>ply</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -194,7 +194,7 @@ touch "$APP"
 # docs/CODE_SIGNING.md for the one-time setup.
 sign_app_for_tcc() {
     local target="$1"
-    local cert="${PYRE_CODESIGN_CERT:-pyre-codesign}"
+    local cert="${PLY_CODESIGN_CERT:-ply-codesign}"
     if ! security find-identity -p codesigning -v 2>/dev/null \
             | grep -q "\"$cert\""; then
         return
@@ -210,8 +210,8 @@ sign_app_for_tcc "$APP"
 ok "built $APP"
 
 if [[ "$INSTALL" == "1" ]]; then
-    DEST="/Applications/Pyre.app"
-    info "installing to $DEST (will overwrite any existing Pyre.app)"
+    DEST="/Applications/Plyterm.app"
+    info "installing to $DEST (will overwrite any existing Plyterm.app)"
     rm -rf "$DEST"
     cp -R "$APP" "$DEST"
     # Re-sign the installed copy. `cp -R` preserves the extended
@@ -223,11 +223,11 @@ if [[ "$INSTALL" == "1" ]]; then
     cat <<EOF
 
 Launch options:
-  - Spotlight / Launchpad: search for "Pyre"
-  - Finder:                open /Applications/Pyre.app
+  - Spotlight / Launchpad: search for "Plyterm"
+  - Finder:                open /Applications/Plyterm.app
   - Drag $DEST onto the Dock to pin it
 
-The .app is a thin shim — it execs whatever \`pyre\` is on PATH,
+The .app is a thin shim — it execs whatever \`ply\` is on PATH,
 so re-running ./scripts/install.sh updates the bundle for free.
 EOF
 else
@@ -237,7 +237,7 @@ Next:
   - Test by launching:  open $APP
   - Drop it in /Applications:
       cp -R $APP /Applications/
-      open /Applications/Pyre.app
+      open /Applications/Plyterm.app
   - Or pin the dist copy: drag $APP onto the Dock.
 EOF
 fi

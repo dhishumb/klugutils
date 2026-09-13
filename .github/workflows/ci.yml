@@ -1,12 +1,12 @@
-# Pyre CI — sanity checks on every push.
+# Plyterm CI — sanity checks on every push.
 #
 # Free-tier only: macOS runners are free on public repos with no minute
 # cap. We deliberately don't build/upload release artifacts here — the
 # release flow stays "build locally → tag → upload" per scripts/release.sh
 # and docs/RELEASING.md, so this workflow is purely a safety net.
 #
-# Why macOS-14 (M1) and not Linux: pyre is macOS-first today (winit +
-# wgpu against Metal, Pyre.app bundle, code paths that special-case
+# Why macOS-14 (M1) and not Linux: ply is macOS-first today (winit +
+# wgpu against Metal, Plyterm.app bundle, code paths that special-case
 # Darwin). Linux builds would mostly succeed but the daemon integration
 # tests rely on a working PTY / fsevents stack we haven't shaken out.
 # Re-enable a linux job here once cross-platform support actually
@@ -46,7 +46,7 @@ jobs:
           # Bump this key when CI behaviour changes in a way the existing
           # cache might mask (e.g. a toolchain upgrade, a deps bump that
           # invalidates a lot of artifacts).
-          shared-key: pyre-ci-v1
+          shared-key: ply-ci-v1
 
       - name: cargo fmt
         run: cargo fmt --all --check
@@ -58,7 +58,7 @@ jobs:
         run: cargo check --workspace --all-targets --locked
 
       - name: cargo test
-        # Daemon integration tests spin up real `pyred` processes and
+        # Daemon integration tests spin up real `plyd` processes and
         # talk to Unix sockets in /tmp/p<pid>b/ — keep them serial so
         # two concurrent harness runs don't fight over the same socket.
         run: cargo test --workspace --locked -- --test-threads=1

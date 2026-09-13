@@ -6,7 +6,7 @@ iCloud Drive, Library/Containers, removable volumes, etc.) behind a
 per-app consent dialog. The grant is keyed to the **code-signing
 identity** of the app that asked.
 
-Pyre.app and the three pyre binaries are unsigned by default. Every
+Plyterm.app and the three plyterm binaries are unsigned by default. Every
 `./scripts/install.sh` produces fresh binaries with a fresh cdhash,
 which TCC sees as a brand-new app — so the previously-granted access
 no longer applies, and macOS re-prompts. Result: every `ls
@@ -26,7 +26,7 @@ Cost: free. Time: ~1 minute, one time.
 
 ## 1. The cert is auto-created on first install
 
-`./scripts/install.sh` creates the `pyre-codesign` self-signed cert
+`./scripts/install.sh` creates the `ply-codesign` self-signed cert
 on first run if it doesn't already exist:
 
 - Generates a 2048-bit RSA keypair via `openssl req -x509`.
@@ -43,11 +43,11 @@ Nothing leaves your machine.
 ### Skip the auto-create / signing entirely
 
 ```sh
-PYRE_SKIP_CODESIGN=1 ./scripts/install.sh
+PLY_SKIP_CODESIGN=1 ./scripts/install.sh
 ```
 
 You'll get an unsigned install and TCC will re-prompt on every
-rebuild — pyre still works, you just trade a one-time auth prompt
+rebuild — plyterm still works, you just trade a one-time auth prompt
 for a permanent series of TCC dialogs.
 
 ### Manual creation (Keychain Access UI)
@@ -60,7 +60,7 @@ attributes), use Keychain Access:
 2. Menu: **Keychain Access → Certificate Assistant → Create a
    Certificate…**
 3. Fill in:
-   - **Name:** `pyre-codesign`
+   - **Name:** `ply-codesign`
    - **Identity Type:** *Self Signed Root*
    - **Certificate Type:** *Code Signing*
 4. Click **Create**, then **Continue**, then **Done**.
@@ -71,10 +71,10 @@ auto-create step.
 ### Override the cert name (optional)
 
 If you already use a different name for code-signing or want to
-keep multiple identities, set `PYRE_CODESIGN_CERT`:
+keep multiple identities, set `PLY_CODESIGN_CERT`:
 
 ```sh
-export PYRE_CODESIGN_CERT="my-custom-name"
+export PLY_CODESIGN_CERT="my-custom-name"
 ./scripts/install.sh --upgrade
 ```
 
@@ -93,23 +93,23 @@ After the cert exists, re-run the installer:
 Look for these lines in the output:
 
 ```
-▸ signing binaries with 'pyre-codesign' (TCC grants will persist)…
-✓ signed binaries with 'pyre-codesign'
+▸ signing binaries with 'ply-codesign' (TCC grants will persist)…
+✓ signed binaries with 'ply-codesign'
 …
-✓ signed Pyre.app with 'pyre-codesign'
+✓ signed Plyterm.app with 'ply-codesign'
 ```
 
-If you see "no 'pyre-codesign' code-signing identity in your login
+If you see "no 'ply-codesign' code-signing identity in your login
 keychain" instead, the cert wasn't created or has a different name.
 Double-check step 1.
 
 Inspect the signature directly:
 
 ```sh
-codesign -dv ~/.local/bin/pyre 2>&1 | head -5
-# Should show: Authority=pyre-codesign  (along with format/cdhash)
+codesign -dv ~/.local/bin/ply 2>&1 | head -5
+# Should show: Authority=ply-codesign  (along with format/cdhash)
 
-codesign -dv /Applications/Pyre.app 2>&1 | head -5
+codesign -dv /Applications/Plyterm.app 2>&1 | head -5
 # Same Authority line
 ```
 
@@ -117,11 +117,11 @@ codesign -dv /Applications/Pyre.app 2>&1 | head -5
 
 ## 3. Grant TCC once
 
-The first time a signed pyre asks for access to a protected folder,
+The first time a signed plyterm asks for access to a protected folder,
 macOS still prompts. Accept it. The grant now persists.
 
 If you'd rather grant blanket access without the per-folder
-prompts, add Pyre.app to **System Settings → Privacy & Security →
+prompts, add Plyterm.app to **System Settings → Privacy & Security →
 Full Disk Access** once. With a stable signature, the entry survives
 rebuilds — without one, you'd have to re-add it after every install.
 
@@ -138,21 +138,21 @@ rebuilds — without one, you'd have to re-add it after every install.
 - **Trusted by Gatekeeper**: a self-signed cert isn't in Apple's
   trust chain. Other users on other machines would see the
   Gatekeeper dialog. This is local-developer-only signing.
-- **A substitute for sandboxing or hardened runtime**: pyre uses
+- **A substitute for sandboxing or hardened runtime**: plyterm uses
   `--force --sign` (and `--deep` on the bundle) with no entitlements
   file. Adequate for TCC persistence; not adequate if you ever
-  want to ship Pyre.app via the Mac App Store.
+  want to ship Plyterm.app via the Mac App Store.
 
 ## Troubleshooting
 
 - **"codesign failed" warnings during install**: usually means the
   cert was created but isn't marked as trusted for code signing.
-  Open Keychain Access, find the `pyre-codesign` cert, double-click
+  Open Keychain Access, find the `ply-codesign` cert, double-click
   it, expand **Trust**, and set "Code Signing" to "Always Trust".
 - **TCC still re-prompts after signing**: macOS sometimes caches
-  the old (unsigned) identity. Try `tccutil reset All com.dhishumb.pyre`
-  to clear pyre's TCC grants, then re-trigger the prompt.
+  the old (unsigned) identity. Try `tccutil reset All com.dhishumb.plyterm`
+  to clear plyterm's TCC grants, then re-trigger the prompt.
 - **Different cert names**: `security find-identity -p codesigning -v`
   lists every code-signing identity in your login keychain. If you
   used a different name in Keychain Access, set
-  `PYRE_CODESIGN_CERT=<that-name>` before running install.sh.
+  `PLY_CODESIGN_CERT=<that-name>` before running install.sh.

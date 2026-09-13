@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/pyre-256.png" alt="pyre" width="200" />
+  <img src="assets/plyterm-256.png" alt="plyterm" width="200" />
 </p>
 
-<h1 align="center">pyre</h1>
+<h1 align="center">plyterm</h1>
 
 <p align="center">
   A GPU-rendered terminal with a built-in tmux-style multiplexer,
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/dhishumb/pyre/releases"><img alt="release" src="https://img.shields.io/github/v/release/dhishumb/pyre?display_name=tag&style=flat-square"/></a>
+  <a href="https://github.com/dhishumb/plyterm/releases"><img alt="release" src="https://img.shields.io/github/v/release/dhishumb/plyterm?display_name=tag&style=flat-square"/></a>
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square"/></a>
   <img alt="platform" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Linux-lightgrey?style=flat-square"/>
 </p>
@@ -45,15 +45,15 @@
 
 A single workspace producing three binaries:
 
-- **`pyre`** — the GUI client. winit + wgpu + glyphon; cosmic-text glyph
+- **`ply`** — the GUI client. winit + wgpu + glyphon; cosmic-text glyph
   shaping via a rayon pool; full Kitty graphics protocol (transmit,
   place-by-id, deletes, z-ordering, cell coverage, LRU eviction).
-- **`pyred`** — the daemon. Owns PTYs, persists session layouts in redb,
+- **`plyd`** — the daemon. Owns PTYs, persists session layouts in redb,
   keeps session state across GUI restarts.
-- **`pyre-ai`** — the AI sidecar binary. Streams chat from Ollama
+- **`ply-ai`** — the AI sidecar binary. Streams chat from Ollama
   (default), aalpaca, Anthropic, GitHub Copilot, or any
   OpenAI-compatible endpoint, with profiles to switch per environment.
-  Spawned as a pane command by the GUI via `⌘i`; it knows pyre's
+  Spawned as a pane command by the GUI via `⌘i`; it knows plyterm's
   features and your live key bindings.
 
 Features at a glance:
@@ -78,11 +78,11 @@ Features at a glance:
 - **AI sidecar** — `⌘i` opens a streaming chat pane that sees the
   pane's directory, last command output and screen, and can type or
   run its answers back into the pane. Selection in copy mode rides
-  into the prompt as context. History per pyre session.
+  into the prompt as context. History per plyterm session.
 - **Inline images** — Kitty graphics protocol implementation
   passes [ratatui-image] cap-detection so chafa-free yazi, kludge,
   and direct `kitty +kitten icat`-style emitters all just work.
-- **Themes** — `dracula` (default), `pyre`, `one_dark`, or any of the
+- **Themes** — `dracula` (default), `plyterm`, `one_dark`, or any of the
   400+ Ghostty themes by name. Opacity and macOS blur configurable.
 
 [ratatui-image]: https://github.com/benjajaja/ratatui-image
@@ -108,42 +108,42 @@ Features at a glance:
 ### Install from a release
 
 ```sh
-VERSION=1.1.0
-gh release download v${VERSION} --repo dhishumb/pyre -p '*.tar.gz'
-tar xzf pyre-${VERSION}-aarch64-apple-darwin.tar.gz
-cd pyre-${VERSION}-aarch64-apple-darwin
-PYRE_BIN=. ./scripts/install.sh          # first-time install
+VERSION=1.2.0
+gh release download v${VERSION} --repo dhishumb/plyterm -p '*.tar.gz'
+tar xzf ply-${VERSION}-aarch64-apple-darwin.tar.gz
+cd ply-${VERSION}-aarch64-apple-darwin
+PLY_BIN=. ./scripts/install.sh          # first-time install
 # or
-PYRE_BIN=. ./scripts/install.sh --upgrade # binary-only update, config untouched
+PLY_BIN=. ./scripts/install.sh --upgrade # binary-only update, config untouched
 ```
 
-`install.sh` puts the three binaries (`pyre`, `pyred`, `pyre-ai`) in
+`install.sh` puts the three binaries (`plyterm`, `plyd`, `ply-ai`) in
 `~/.local/bin/` (override with `PREFIX=/usr/local`), warns if that is
 not on your `PATH`, and on a first install seeds
-`~/.pyre/config.toml` (`PYRE_CONFIG_DIR=<dir>` to relocate).
+`~/.ply/config.toml` (`PLY_CONFIG_DIR=<dir>` to relocate).
 
 On macOS the installer also signs the binaries with a local
 certificate so file-access permissions survive upgrades (one password
-prompt the first time) and drops `/Applications/Pyre.app` — a thin
+prompt the first time) and drops `/Applications/Plyterm.app` — a thin
 shim around the binary so the Dock, Launchpad, and ⌘-Tab show the
-real pyre flame. Drag it onto the Dock once to pin. Skip either with
-`PYRE_SKIP_CODESIGN=1` / `PYRE_SKIP_MACAPP=1`.
+real plyterm flame. Drag it onto the Dock once to pin. Skip either with
+`PLY_SKIP_CODESIGN=1` / `PLY_SKIP_MACAPP=1`.
 
 ```sh
-pyre --version   # → pyre 1.1.0
-pyre             # or: open -a Pyre
+ply --version   # → ply 1.2.0
+ply             # or: open -a Plyterm
 ```
 
 **Upgrading**: download the new tarball and run the `--upgrade` line.
-Launch pyre; the running daemon from the old version is restarted by
+Launch plyterm; the running daemon from the old version is restarted by
 the version handshake and your sessions come back with clean prompts.
 
 ### Build from source
 
 ```sh
-git clone https://github.com/dhishumb/pyre.git
-cd pyre
-git checkout v1.1.0
+git clone https://github.com/dhishumb/plyterm.git
+cd plyterm
+git checkout v1.2.0
 ./scripts/install.sh                          # builds, installs, seeds config
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse target/release
 ```
@@ -151,16 +151,16 @@ SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse target/release
 Or skip the install script and run dev builds in place:
 
 ```sh
-cargo run --release -p pyre-gui
+cargo run --release -p ply-gui
 ```
 
 ## First five minutes
 
-1. **Launch pyre.** It re-attaches to the last session you used (or
-   creates `default`). Your zsh setup runs as usual; pyre's hooks load
+1. **Launch plyterm.** It re-attaches to the last session you used (or
+   creates `default`). Your zsh setup runs as usual; plyterm's hooks load
    after it.
 2. **Pick a keymap.** The default is ⌘ chords. Coming from zellij, put
-   `[keys] preset = "zellij"` in `~/.pyre/config.toml` and relaunch:
+   `[keys] preset = "zellij"` in `~/.ply/config.toml` and relaunch:
    `Ctrl+p` pane, `Ctrl+t` tab, `Ctrl+n` resize, `Ctrl+h` move,
    `Ctrl+s` scroll, `Ctrl+o` session, `Ctrl+g` lock.
 3. Press **`⌘?`** for the help overlay — the live keymap, per mode.
@@ -183,22 +183,22 @@ Workspace layout under `crates/`:
 
 | Crate           | Owns                                                                |
 | --------------- | ------------------------------------------------------------------- |
-| `pyre-gui`      | winit window, wgpu renderer, glyphon text, input dispatch, palette  |
-| `pyre-daemon`   | PTY ownership, session/window/pane lifecycle, redb persistence      |
-| `pyre-protocol` | postcard wire types between GUI and daemon                          |
-| `pyre-term`     | ANSI parser (vte 0.13) + grid + scrollback + Kitty graphics decoder |
-| `pyre-mux`      | session/pane tree + layout math                                     |
-| `pyre-config`   | `~/.pyre/config.toml` schema + defaults                             |
-| `pyre-finder`   | file walker / ripgrep wrapper / nucleo fuzzy matcher                |
-| `pyre-palette`  | `:`-prefix command parser                                           |
-| `pyre-ai`       | Ollama / aalpaca / Anthropic / OpenAI / Copilot streaming + REPL    |
-| `pyre-core`     | shared types (PaneId, color, etc.)                                  |
+| `ply-gui`      | winit window, wgpu renderer, glyphon text, input dispatch, palette  |
+| `ply-daemon`   | PTY ownership, session/window/pane lifecycle, redb persistence      |
+| `ply-protocol` | postcard wire types between GUI and daemon                          |
+| `ply-term`     | ANSI parser (vte 0.13) + grid + scrollback + Kitty graphics decoder |
+| `ply-mux`      | session/pane tree + layout math                                     |
+| `ply-config`   | `~/.ply/config.toml` schema + defaults                             |
+| `ply-finder`   | file walker / ripgrep wrapper / nucleo fuzzy matcher                |
+| `ply-palette`  | `:`-prefix command parser                                           |
+| `ply-ai`       | Ollama / aalpaca / Anthropic / OpenAI / Copilot streaming + REPL    |
+| `ply-core`     | shared types (PaneId, color, etc.)                                  |
 
 Full architectural detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Keybinds
 
-The complete list is `⌘?` inside pyre — what follows is the most
+The complete list is `⌘?` inside plyterm — what follows is the most
 useful subset. macOS uses ⌘; Linux/Windows muscle memory works via
 `Ctrl+Shift` as a fallback.
 
@@ -206,7 +206,7 @@ Bindings come from a preset plus your overrides in `config.toml`:
 
 ```toml
 [keys]
-preset = "zellij"          # "pyre" (⌘ chords, default) or "zellij"
+preset = "zellij"          # "plyterm" (⌘ chords, default) or "zellij"
 "cmd+d" = "split down"     # any chord → an action (or a list of actions)
 [keys.modes.pane]          # zellij-style modes: ctrl+p enters "pane"
 "z" = ["zoom", "normal"]   # …then plain keys run actions; "normal" leaves
@@ -323,12 +323,12 @@ new sidecar as context — your first prompt asks *about* it.
 
 ## AI sidecar
 
-`⌘i` runs `pyre-ai` in a fresh pane. Providers + profiles:
+`⌘i` runs `ply-ai` in a fresh pane. Providers + profiles:
 
 ```toml
-# ~/.pyre/config.toml
+# ~/.ply/config.toml
 [ai]
-default_profile = "home"   # PYRE_AI_PROFILE env or `--profile <name>` overrides
+default_profile = "home"   # PLY_AI_PROFILE env or `--profile <name>` overrides
 
 [ai.profiles.home]
 default = "claude"
@@ -361,7 +361,7 @@ model       = "gpt-4o-mini"
 
 Resolution order: `--provider <name>` → active profile's `default` →
 `[ai].default` → first provider. Active profile picked by
-`--profile <name>` → `PYRE_AI_PROFILE` env → `[ai].default_profile`.
+`--profile <name>` → `PLY_AI_PROFILE` env → `[ai].default_profile`.
 
 `kind = "aalpaca"` talks to [aalpaca](https://github.com/dhishumb/aalpaca)
 (local, policy-gated, Ollama-compatible on 127.0.0.1:11435): it starts
@@ -387,36 +387,36 @@ Slash commands inside the pane:
 - `/ctx [on|off]` — show / toggle the terminal context.
 - `/paste` · `/run` — type / run the last answer's code block in the
   pane the sidecar was opened from.
-- `/keys` — print pyre's current key bindings and palette commands.
+- `/keys` — print plyterm's current key bindings and palette commands.
 - `/diff` — open the last answer's diff (a ```diff block) in a viewer
   pane beside the origin pane. The prompt asks the model to propose
   changes as unified diffs so this always has something to show.
 - `/help` — list these.
 
-The sidecar knows pyre. Its system prompt describes the multiplexer,
+The sidecar knows plyterm. Its system prompt describes the multiplexer,
 the palette, the config file and the providers, and every launch from
 `⌘i` / `ai` also hands it your **live key bindings** (preset plus
 `[keys]` overrides, per mode) and the palette command list, written to
-`~/.pyre/run/keymap.txt`. So "how do I float this pane?" is answered
+`~/.ply/run/keymap.txt`. So "how do I float this pane?" is answered
 with the chord you actually have bound, not a guess. Any provider can
 answer these: the knowledge is in the prompt, not the model. Ollama
 requests ask for an 8k context so the prompt plus terminal context fit.
 
-Chat history is per-pyre-session at
-`~/.pyre/ai_history/<session>.jsonl`. Opening / closing the sidecar
+Chat history is per-ply-session at
+`~/.ply/ai_history/<session>.jsonl`. Opening / closing the sidecar
 resumes the same conversation; the banner reads
 `resumed — N prior turns loaded`.
 
-Standalone use outside pyre:
+Standalone use outside plyterm:
 
 ```sh
-pyre-ai --provider claude --once "explain this stack trace" < trace.txt
-pyre-ai --list-models
+ply-ai --provider claude --once "explain this stack trace" < trace.txt
+ply-ai --list-models
 ```
 
 ## Shell integration
 
-New zsh panes get pyre's hooks automatically through a `ZDOTDIR` shim
+New zsh panes get plyterm's hooks automatically through a `ZDOTDIR` shim
 (your own `.zshrc` runs first; nothing in your dotfiles changes). The
 hooks emit OSC 7 (working directory) and OSC 133 (prompt marks), which
 give you:
@@ -426,24 +426,24 @@ give you:
   zellij preset's scroll mode).
 - `copy output` in the palette — the last command's output to the
   clipboard.
-- `⌘p` / `⌘f` open in the pane's directory, not pyre's.
+- `⌘p` / `⌘f` open in the pane's directory, not plyterm's.
 - Copy-mode `d` (delta) and `t` (gtrash) only type into a pane that is
   sitting at a prompt, and only if the program is installed.
 - `⌘`-click a URL, an OSC 8 hyperlink, or a `path:line` token to open
   it (files open in `$EDITOR` at that line).
 
 Turn it off with `[shell] integration = false`, or source
-`~/.pyre/shell/pyre.zsh` yourself from another shell setup.
+`~/.ply/shell/ply.zsh` yourself from another shell setup.
 
 ## Image previews
 
-Pyre implements the Kitty graphics protocol end-to-end: APC pre-filter
+Plyterm implements the Kitty graphics protocol end-to-end: APC pre-filter
 (works around vte 0.13 dropping APC payload bytes), full transmit /
 `a=p` place / `a=d` delete / `a=q` query, sub-cell `X` / `Y` offsets,
 `z` ordering, per-cell coverage so glyphs don't overdraw images, and
 LRU eviction on a 256 MiB RGBA budget.
 
-It advertises as `TERM_PROGRAM=ghostty` + `KITTY_WINDOW_ID=pyre` and
+It advertises as `TERM_PROGRAM=ghostty` + `KITTY_WINDOW_ID=plyterm` and
 responds to XTVERSION (`\e[>q`) with `ghostty <version>` so detection
 in yazi, ratatui-image-based tools, kitten-style probes, etc. all
 pick the Kitty adapter.
@@ -460,8 +460,8 @@ after launch. See [Troubleshooting](#troubleshooting) below.
 
 ## Sessions
 
-Sessions persist in `~/.pyre/state.redb`. While `pyred` runs, every
-pane's screen and scrollback live in the daemon; reopening pyre
+Sessions persist in `~/.ply/state.redb`. While `plyd` runs, every
+pane's screen and scrollback live in the daemon; reopening plyterm
 re-renders them cleanly (tmux-style). If the daemon itself restarts
 (upgrade, reboot), each session comes back with the same layout and
 pane names and a fresh shell in each pane's last working directory —
@@ -470,11 +470,11 @@ no stale output.
 `⌘o` opens the picker; type a new name + Enter to spawn one. CLI:
 
 ```sh
-pyre attach <name>
-pyre ls
-pyre rename <old> <new>
-pyre delete <name>
-pyre send <name> 'make test'    # type into a session's focused pane (-n: no newline)
+ply attach <name>
+ply ls
+ply rename <old> <new>
+ply delete <name>
+ply send <name> 'make test'    # type into a session's focused pane (-n: no newline)
 ```
 
 To wipe **everything** on the daemon at once: **`⌘⇧X`**, confirm with
@@ -504,7 +504,7 @@ as context for your next question.
 
 ## Configuration
 
-`~/.pyre/config.toml`. Every section is optional — missing fields
+`~/.ply/config.toml`. Every section is optional — missing fields
 fall back to baked-in defaults that match the in-app look.
 
 ```toml
@@ -515,7 +515,7 @@ family      = "Iosevka"        # any installed face; default = system monospace
 ligatures   = true             # HarfBuzz shaping for every row
 
 [theme]
-preset      = "dracula"        # "pyre", "one_dark", any Ghostty theme name
+preset      = "dracula"        # "plyterm", "one_dark", any Ghostty theme name
                                # ("Catppuccin Mocha"), or a Ghostty theme file path
 bg_opacity  = 0.92
 
@@ -558,31 +558,31 @@ default = "ollama"
 Per-launch override via env:
 
 ```sh
-PYRE_AI_BIN=/path/to/pyre-ai pyre   # for dev builds
-PYRE_NO_RC=1 pyre                   # spawn shells with --noprofile/--norc
-PYRE_LOGIN_SHELL=1 pyre             # force login shells (rare)
+PLY_AI_BIN=/path/to/ply-ai ply   # for dev builds
+PLY_NO_RC=1 ply                   # spawn shells with --noprofile/--norc
+PLY_LOGIN_SHELL=1 ply             # force login shells (rare)
 ```
 
 ## Troubleshooting
 
 | Symptom                                              | Most likely cause / fix                                                                                            |
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Empty window for several seconds on launch          | macOS maximize animation. Pyre starts with `with_visible(false)` and shows after 3 stable frames; expected.        |
-| `[keys]` or `[shell]` change not picking up          | Theme, font and cursor reload live; `[keys]` needs a relaunch of pyre, `[shell]` needs the daemon bounced (`pkill pyred`, relaunch — sessions persist). |
+| Empty window for several seconds on launch          | macOS maximize animation. Plyterm starts with `with_visible(false)` and shows after 3 stable frames; expected.        |
+| `[keys]` or `[shell]` change not picking up          | Theme, font and cursor reload live; `[keys]` needs a relaunch of plyterm, `[shell]` needs the daemon bounced (`pkill plyd`, relaunch — sessions persist). |
 | Release download returns 404                         | The repo is private: log in (`gh auth login`) and use `gh release download`, or open the release page in a browser while signed in. |
 | AI sidecar says "no models installed"               | `ollama pull llama3.2` (or any model), then `/models` in the AI pane.                                              |
-| Image preview says "no inline graphics"             | Open a *new* pane (env applies to fresh spawns only). If still failing, run `RUST_LOG=pyre_term=debug` and check which query the tool sent. |
-| `⌘i` opens but immediately closes                   | `pyre-ai` binary not on `PATH` and not next to `pyre`. Set `PYRE_AI_BIN=/path/to/pyre-ai` or move it next to the GUI binary. |
+| Image preview says "no inline graphics"             | Open a *new* pane (env applies to fresh spawns only). If still failing, run `RUST_LOG=ply_term=debug` and check which query the tool sent. |
+| `⌘i` opens but immediately closes                   | `ply-ai` binary not on `PATH` and not next to `plyterm`. Set `PLY_AI_BIN=/path/to/ply-ai` or move it next to the GUI binary. |
 | Typing feels slow (~8 ms a key)                      | Font fallback scanning. Set `[font] family` to an installed monospace face.                                        |
 
 ## Filing a bug
 
-Open an issue at <https://github.com/dhishumb/pyre/issues> with:
+Open an issue at <https://github.com/dhishumb/plyterm/issues> with:
 
-1. The output of `pyre --version` and `uname -srm`.
+1. The output of `ply --version` and `uname -srm`.
 2. What you were trying to do.
 3. What you observed.
-4. The relevant chunk of `RUST_LOG=info pyre 2> pyre.log` (run that
+4. The relevant chunk of `RUST_LOG=info ply 2> plyterm.log` (run that
    way, repro, then attach the log).
 
 For image-preview bugs, also say which tool (yazi, chafa, …) and

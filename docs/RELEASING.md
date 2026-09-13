@@ -1,6 +1,6 @@
-# Releasing pyre
+# Releasing plyterm
 
-The pyre release pipeline is local-first: the maintainer builds for
+The plyterm release pipeline is local-first: the maintainer builds for
 the platforms they own, uploads via `gh`, and users on other
 platforms build from source. No CI runner minutes spent.
 
@@ -11,17 +11,17 @@ platforms build from source. No CI runner minutes spent.
 - **Minor** (`0.x.0 → 0.y.0`) — new chords, new slash commands,
   new providers, new config keys (with defaults). Backward-compatible.
 - **Any change to `ClientMsg` / `ServerMsg` / `LayoutSnapshot`** —
-  bump `PROTOCOL_VERSION` in `crates/pyre-protocol/src/lib.rs` in the
+  bump `PROTOCOL_VERSION` in `crates/ply-protocol/src/lib.rs` in the
   same commit. postcard encodes enum variants by index, so a daemon
   that doesn't know a variant decodes garbage instead of failing; the
   handshake number is the only guard. Append new variants at the end
   of the enum. (The release-version check in the handshake catches
-  the common "upgraded pyre, old pyred still running" case, but it
+  the common "upgraded plyterm, old plyd still running" case, but it
   can't help two builds that share a version string.)
 - **Major** (`x.0.0 → y.0.0`) — protocol breakage, config schema
   rewrites, removed / renamed chords. Bumped rarely.
 
-While pyre is pre-1.0, breaking changes can land in minors —
+While plyterm is pre-1.0, breaking changes can land in minors —
 keep the CHANGELOG entry honest.
 
 ## Steps (~15 min end-to-end)
@@ -46,7 +46,7 @@ changed for the user."
 ### 3. Update README + docs
 
 - `git checkout v<NEW>` snippet in [Build from source](../README.md#build-from-source).
-- The `pyre --version` example output.
+- The `ply --version` example output.
 - The `VERSION=0.1.0` placeholder in [Install from a release](../README.md#install-from-a-release).
 
 ### 4. Commit + push
@@ -84,7 +84,7 @@ gh release create v${VERSION} \
 
 `scripts/release.sh` builds for the host triple, packages the
 tarball (the three binaries + `scripts/install.sh` + README +
-CHANGELOG + LICENSE + the `assets/pyre.svg` icon), generates a
+CHANGELOG + LICENSE + the `assets/plyterm.svg` icon), generates a
 SHA-256, and uploads to the release.
 
 For package-only (no upload):
@@ -120,10 +120,10 @@ gh release view v${VERSION} --json assets --jq '.assets[].name'
 TMP=$(mktemp -d) && cd "$TMP"
 TRIPLE=$(rustc -vV | awk -F': ' '/^host:/ { print $2 }')
 # The repo is private: anonymous curl of the download URL 404s.
-gh release download v${VERSION} --repo dhishumb/pyre -p "*${TRIPLE}.tar.gz"
-tar xzf pyre-${VERSION}-${TRIPLE}.tar.gz
-cd pyre-${VERSION}-${TRIPLE}
-./pyre --version    # → pyre ${VERSION}
+gh release download v${VERSION} --repo dhishumb/plyterm -p "*${TRIPLE}.tar.gz"
+tar xzf ply-${VERSION}-${TRIPLE}.tar.gz
+cd ply-${VERSION}-${TRIPLE}
+./ply --version    # → plyterm ${VERSION}
 ```
 
 If the binary reports a different version, the release built off

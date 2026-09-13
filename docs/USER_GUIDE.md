@@ -1,8 +1,8 @@
-# pyre user guide
+# plyterm user guide
 
 This is the day-to-day reference — task recipes, not a tour. If
 you're brand new, read the README's [Quick start](../README.md#quick-start)
-first. Everything here assumes pyre 1.1.0 or newer.
+first. Everything here assumes plyterm 1.2.0 or newer.
 
 ## Contents
 
@@ -33,13 +33,13 @@ with a logged-in account (`gh auth login` once).
 
 ```sh
 # fresh machine
-gh release download v1.1.0 --repo dhishumb/pyre -p '*.tar.gz'
-tar xzf pyre-1.1.0-aarch64-apple-darwin.tar.gz
-cd pyre-1.1.0-aarch64-apple-darwin
-PYRE_BIN=. ./scripts/install.sh            # binaries + ~/.pyre/config.toml + Pyre.app
+gh release download v1.2.0 --repo dhishumb/plyterm -p '*.tar.gz'
+tar xzf ply-1.2.0-aarch64-apple-darwin.tar.gz
+cd ply-1.2.0-aarch64-apple-darwin
+PLY_BIN=. ./scripts/install.sh            # binaries + ~/.ply/config.toml + Plyterm.app
 
 # upgrading an existing install (config untouched)
-PYRE_BIN=. ./scripts/install.sh --upgrade
+PLY_BIN=. ./scripts/install.sh --upgrade
 ```
 
 From a source checkout, `./scripts/install.sh` builds with cargo
@@ -49,17 +49,17 @@ first (needs Rust 1.85+ from https://rustup.rs) and
 
 What the installer does:
 
-- copies `pyre`, `pyred`, `pyre-ai` to `~/.local/bin/` (`PREFIX=` to
+- copies `plyterm`, `plyd`, `ply-ai` to `~/.local/bin/` (`PREFIX=` to
   change), and warns if that directory is not on your `PATH`;
 - on macOS, signs the binaries with a local self-signed certificate
   so Documents / Downloads permission grants survive upgrades (one
-  password prompt the first time; `PYRE_SKIP_CODESIGN=1` skips), and
-  installs `/Applications/Pyre.app` for the Dock (`PYRE_SKIP_MACAPP=1`
+  password prompt the first time; `PLY_SKIP_CODESIGN=1` skips), and
+  installs `/Applications/Plyterm.app` for the Dock (`PLY_SKIP_MACAPP=1`
   skips);
-- in full mode, creates `~/.pyre/` with a starter `config.toml`.
+- in full mode, creates `~/.ply/` with a starter `config.toml`.
   An existing config is never touched.
 
-After an upgrade, just launch pyre. The daemon from the previous
+After an upgrade, just launch plyterm. The daemon from the previous
 version is restarted automatically by the version handshake and your
 sessions come back from disk with a clean prompt in each pane's
 saved directory. Nothing to kill by hand.
@@ -67,22 +67,22 @@ saved directory. Nothing to kill by hand.
 ## Starting and quitting
 
 ```sh
-pyre                       # re-attach to the last session you used
-pyre attach <name>         # attach (or create) a named session
-pyre ls                    # list sessions on the daemon
-pyre rename <old> <new>    # rename a session
-pyre delete <name>         # destroy a session (kills shells)
-pyre send <name> 'cmd'     # type into a session's focused pane (-n: no newline)
-PYRE_SESSION=foo pyre      # one-shot override of which session to land in
+ply                       # re-attach to the last session you used
+ply attach <name>         # attach (or create) a named session
+ply ls                    # list sessions on the daemon
+ply rename <old> <new>    # rename a session
+ply delete <name>         # destroy a session (kills shells)
+ply send <name> 'cmd'     # type into a session's focused pane (-n: no newline)
+PLY_SESSION=foo ply      # one-shot override of which session to land in
 ```
 
-On macOS, `open -a Pyre` (or the Dock icon) launches the same
-binary; use that rather than running `Pyre.app/Contents/MacOS/pyre`
+On macOS, `open -a Plyterm` (or the Dock icon) launches the same
+binary; use that rather than running `Plyterm.app/Contents/MacOS/plyterm`
 directly so the Dock icon behaves.
 
 - `⌘q` quits the window. The daemon keeps every session running.
 - Closing the window with the OS chrome does the same.
-- Two pyre windows can attach to one session; each keeps its own
+- Two plyterm windows can attach to one session; each keeps its own
   active tab and focused pane.
 - `⌘⇧X` then `y` wipes **every** session on the daemon (destructive;
   confirmation required).
@@ -90,12 +90,12 @@ directly so the Dock icon behaves.
 ## Key bindings and presets
 
 Bindings come from a preset plus your overrides in
-`~/.pyre/config.toml`. `⌘?` (or `help` in the palette) opens the help
+`~/.ply/config.toml`. `⌘?` (or `help` in the palette) opens the help
 overlay listing the live bindings, per mode.
 
 ```toml
 [keys]
-preset = "zellij"           # "pyre" (⌘ chords, default) or "zellij"
+preset = "zellij"           # "plyterm" (⌘ chords, default) or "zellij"
 "cmd+d" = "split down"      # any chord → an action (or a list of actions)
 [keys.modes.pane]           # zellij-style modes
 "z" = ["zoom", "normal"]    # plain keys run actions; "normal" leaves the mode
@@ -118,7 +118,7 @@ The `zellij` preset mirrors zellij's defaults:
 `Alt+h/j/k/l` focus, `Alt+n` new pane, `Alt+=`/`Alt+-` grow / shrink,
 `Alt+f` toggle floats, `Alt+s` stack / unstack, `Alt+i`/`Alt+o` move
 the tab left / right,
-`Ctrl+q` quit. The ⌘ chords from the `pyre` preset still work on top.
+`Ctrl+q` quit. The ⌘ chords from the `plyterm` preset still work on top.
 
 Action names are the palette's words (`split right`, `focus left`,
 `new tab`, `layout tiled`, `mode scroll`, …). Changes to `[keys]`
@@ -126,7 +126,7 @@ apply on the next launch; theme, font and cursor changes apply live.
 
 ## Working with splits
 
-| Goal                       | pyre preset       | zellij preset               |
+| Goal                       | plyterm preset       | zellij preset               |
 | -------------------------- | ----------------- | --------------------------- |
 | Split right (side-by-side) | `⌘d`              | `Ctrl+p r` · `Alt+n`         |
 | Split down (stacked)       | `⌘⇧d`             | `Ctrl+p d`                  |
@@ -204,7 +204,7 @@ picker.
 - **`⌘r`** renames the highlighted row (session or pane).
 - **Type a name not in the list** + Enter creates a new session.
 
-Sessions live in `~/.pyre/state.redb`: tabs, pane trees, floats,
+Sessions live in `~/.ply/state.redb`: tabs, pane trees, floats,
 pane names and each pane's directory. Screen content is not written
 to disk, so a daemon restart gives fresh shells in the right places.
 
@@ -269,9 +269,9 @@ sidecar, `/diff` shows the last answer's diff the same way.
 
 ## Shell integration
 
-zsh panes get pyre's hooks automatically through a `ZDOTDIR` shim
-in `~/.pyre/shell/`: your own `.zshenv` / `.zshrc` / `.zprofile` /
-`.zlogin` run first, then `pyre.zsh`. Nothing in your dotfiles
+zsh panes get plyterm's hooks automatically through a `ZDOTDIR` shim
+in `~/.ply/shell/`: your own `.zshenv` / `.zshrc` / `.zprofile` /
+`.zlogin` run first, then `ply.zsh`. Nothing in your dotfiles
 changes. Frameworks like powerlevel10k keep working.
 
 The hooks emit the working directory (OSC 7) and prompt marks
@@ -280,9 +280,9 @@ in the right directory, the "only type at a prompt" guard, and the
 terminal context the AI sidecar receives.
 
 Turn it off with `[shell] integration = false`. For other shells,
-source `~/.pyre/shell/pyre.zsh` from an equivalent hook or emit the
+source `~/.ply/shell/ply.zsh` from an equivalent hook or emit the
 same OSCs yourself. A change here needs the daemon restarted
-(`pkill pyred`, then relaunch; sessions persist).
+(`pkill plyd`, then relaunch; sessions persist).
 
 ## The command palette
 
@@ -334,7 +334,7 @@ The same words are what `[keys]` bindings map to.
 
 ## The AI sidecar
 
-**`⌘i`** (`ai`) toggles a `pyre-ai` pane to the right; **`⌘⇧i`**
+**`⌘i`** (`ai`) toggles a `ply-ai` pane to the right; **`⌘⇧i`**
 (`ai down`) one below. A second press closes it.
 
 If you have text selected in copy mode when you press `⌘i`, that
@@ -346,10 +346,10 @@ pane's directory, the last command's exit status and output, and the
 visible screen, refreshed whenever the pane returns to a prompt. It
 is sent with each turn and kept out of the on-disk history.
 
-The sidecar **knows pyre**: its system prompt describes the
+The sidecar **knows plyterm**: its system prompt describes the
 multiplexer, palette, config and providers, and each launch hands it
 your live key bindings and the palette list
-(`~/.pyre/run/keymap.txt`). Ask "how do I float this pane?" and it
+(`~/.ply/run/keymap.txt`). Ask "how do I float this pane?" and it
 answers with the chord you actually have bound, with any provider.
 
 ### Slash commands inside the pane
@@ -360,7 +360,7 @@ answers with the chord you actually have bound, with any provider.
 | `/ctx [on\|off]` | Show / toggle the terminal context sent with each turn.                 |
 | `/paste`         | Type the last answer's code block into the origin pane (no Enter).      |
 | `/run`           | Same, and press Enter. Nothing runs without one of these two.           |
-| `/keys`          | Print pyre's current key bindings and palette commands.                 |
+| `/keys`          | Print plyterm's current key bindings and palette commands.                 |
 | `/diff`          | Open the last answer's diff in a viewer pane beside the origin pane.     |
 | `/reset`         | Clear history (in-memory **and** the per-session log file).             |
 | `/q` / `/quit`   | Close the pane.                                                         |
@@ -372,7 +372,7 @@ Colon prefixes (`:models`, `:q`) also work.
 
 Default is Ollama, no API key needed (`brew install ollama`,
 `ollama serve`, `ollama pull llama3.2`). Configure others in
-`~/.pyre/config.toml`:
+`~/.ply/config.toml`:
 
 ```toml
 [ai]
@@ -407,7 +407,7 @@ model = "gpt-4o-mini"
 ```
 
 Switch with `default = "..."`, or per launch with
-`pyre-ai --provider claude`. Resolution order: `--provider` → active
+`ply-ai --provider claude`. Resolution order: `--provider` → active
 profile's `default` → `[ai].default` → first provider.
 
 ### Profiles — home vs work
@@ -423,7 +423,7 @@ default = "ollama"
 default = "copilot"
 ```
 
-Active profile: `pyre-ai --profile work` → `PYRE_AI_PROFILE` →
+Active profile: `ply-ai --profile work` → `PLY_AI_PROFILE` →
 `[ai].default_profile`.
 
 ### GitHub Copilot
@@ -435,22 +435,22 @@ exchanged per session and never written to disk.
 
 ### Chat history
 
-`~/.pyre/ai_history/<session>.jsonl`, append-only; `/reset`
+`~/.ply/ai_history/<session>.jsonl`, append-only; `/reset`
 truncates it. Reopening the sidecar resumes the conversation. Running
-`pyre-ai` from a plain shell keeps everything in memory.
+`ply-ai` from a plain shell keeps everything in memory.
 
 ### Standalone use
 
 ```sh
-pyre-ai --once "explain $(cat err.log)"
-pyre-ai --provider aalpaca --model qwen3-30b-a3b
-pyre-ai --list-models
-pyre-ai --help
+ply-ai --once "explain $(cat err.log)"
+ply-ai --provider aalpaca --model qwen3-30b-a3b
+ply-ai --list-models
+ply-ai --help
 ```
 
 ## Configuration recipes
 
-`~/.pyre/config.toml`; every section optional. The README's
+`~/.ply/config.toml`; every section optional. The README's
 [Configuration](../README.md#configuration) block lists every key.
 
 ### Look like Ghostty with Dracula at 85% and blur
@@ -521,34 +521,34 @@ osc52_read = false     # neovim over ssh pastes via OSC 52 when true
 ### Debug logging
 
 ```sh
-RUST_LOG=info pyre 2> pyre.log
-RUST_LOG=pyre_ai=debug,pyre_gui=info pyre 2> pyre.log
-PYRE_LATENCY=1 pyre                    # per-frame render timings
+RUST_LOG=info ply 2> plyterm.log
+RUST_LOG=ply_ai=debug,ply_gui=info ply 2> plyterm.log
+PLY_LATENCY=1 ply                    # per-frame render timings
 ```
 
 ## Diagnostics
 
 ```sh
-pyre --version
-pyre ls                     # what sessions does the daemon know about?
-pgrep -laf pyred            # is the daemon running? from which binary?
-gh release view v1.1.0 --repo dhishumb/pyre --json assets
+ply --version
+ply ls                     # what sessions does the daemon know about?
+pgrep -laf plyd            # is the daemon running? from which binary?
+gh release view v1.2.0 --repo dhishumb/plyterm --json assets
 ```
 
-- A version or protocol mismatch between `pyre` and a running `pyred`
+- A version or protocol mismatch between `plyterm` and a running `plyd`
   restarts the daemon automatically on launch.
 - Image previews refusing to render in a third-party tool: open a
   fresh pane first (detection env only reaches shells spawned after
   launch); `chafa some.png` is the direct check.
-- `⌘i` opens and closes at once: `pyre-ai` is not next to `pyre` and
-  not on `PATH`. `PYRE_AI_BIN=/path/to/pyre-ai pyre` overrides.
+- `⌘i` opens and closes at once: `ply-ai` is not next to `plyterm` and
+  not on `PATH`. `PLY_AI_BIN=/path/to/ply-ai ply` overrides.
 - AI sidecar problems: the per-session history file is the first
   place to look; malformed lines are logged, never fatal.
 
 ## Uninstalling
 
 ```sh
-rm ~/.local/bin/{pyre,pyred,pyre-ai}
-rm -rf /Applications/Pyre.app
-rm -rf ~/.pyre/               # also drops every session, config and AI history
+rm ~/.local/bin/{ply,plyd,ply-ai}
+rm -rf /Applications/Plyterm.app
+rm -rf ~/.ply/               # also drops every session, config and AI history
 ```

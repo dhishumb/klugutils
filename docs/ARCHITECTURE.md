@@ -1,8 +1,8 @@
-# pyre architecture
+# plyterm architecture
 
 How the code is organised, what each crate owns, and the reasoning
 behind the non-obvious choices. Read this when you want to change
-something below `pyre-gui::app.rs` — most user-facing changes don't
+something below `ply-gui::app.rs` — most user-facing changes don't
 need it.
 
 ## Process model
@@ -11,19 +11,19 @@ Two long-running processes plus on-demand workers:
 
 ```
                        ┌──────────────┐
-                       │  pyre (GUI)  │   one per OS window
+                       │  plyterm (GUI)  │   one per OS window
                        │  winit/wgpu  │
                        └──────┬───────┘
                               │ postcard frames over Unix socket
-                              │ (~/.pyre/pyred.sock)
+                              │ (~/.ply/plyd.sock)
                        ┌──────▼───────┐
-                       │   pyred      │   one per user account
+                       │   plyd      │   one per user account
                        │  (daemon)    │
                        └──────┬───────┘
                               │ PTY master ↔ slave per pane
                               │
                        ┌──────▼───────┐  ┌──────────────┐
-                       │ user shell   │  │ pyre-ai      │   pane commands
+                       │ user shell   │  │ ply-ai      │   pane commands
                        │   (zsh/…)    │  │ (when ⌘i)    │
                        └──────────────┘  └──────────────┘
 ```
@@ -31,14 +31,14 @@ Two long-running processes plus on-demand workers:
 - **GUI** owns the wgpu surface, glyph atlas, input dispatch, and
   the ANSI parser. It's stateless across runs: the next launch
   re-attaches to the daemon's view of the world.
-- **Daemon** owns the PTYs and keeps a `pyre-term` state machine per
+- **Daemon** owns the PTYs and keeps a `ply-term` state machine per
   pane. On attach it sends a clean re-render of each screen
   (`Term::dump_state`) rather than raw output bytes, the way tmux
   does — so a client never starts mid-escape-sequence. Layouts (tree,
   names, each pane's cwd) persist to redb; output does not. A daemon
   restart respawns every shell in its saved directory with a fresh
   prompt.
-- **pyre-ai** is just another process the daemon spawns into a pane.
+- **ply-ai** is just another process the daemon spawns into a pane.
   No special integration — the GUI uses the existing `SplitPane`
   protocol with a `cmd` override.
 
@@ -46,34 +46,34 @@ Two long-running processes plus on-demand workers:
 
 ```
 crates/
-├── pyre-core/         # PaneId, Color, NamedColor, Cell, Flags
-├── pyre-protocol/     # postcard wire types (ClientMsg, ServerMsg, …)
-├── pyre-mux/          # Session/window/pane tree + layout math
-├── pyre-config/       # ~/.pyre/config.toml schema + defaults
-├── pyre-term/         # vte-based ANSI parser + grid + scrollback
+├── ply-core/         # PaneId, Color, NamedColor, Cell, Flags
+├── ply-protocol/     # postcard wire types (ClientMsg, ServerMsg, …)
+├── ply-mux/          # Session/window/pane tree + layout math
+├── ply-config/       # ~/.ply/config.toml schema + defaults
+├── ply-term/         # vte-based ANSI parser + grid + scrollback
 │                      # + Kitty graphics decoder
-├── pyre-palette/      # `:`-prefix command parser
-├── pyre-finder/       # file walker / ripgrep / nucleo fuzzy
-├── pyre-daemon/       # pyred main + connection handlers + storage
-├── pyre-gui/          # pyre main + renderer + app event loop
-└── pyre-ai/           # pyre-ai REPL + provider clients
+├── ply-palette/      # `:`-prefix command parser
+├── ply-finder/       # file walker / ripgrep / nucleo fuzzy
+├── ply-daemon/       # plyd main + connection handlers + storage
+├── ply-gui/          # plyterm main + renderer + app event loop
+└── ply-ai/           # ply-ai REPL + provider clients
 ```
 
 Dependency rules:
 
-- Nothing in `pyre-protocol`, `pyre-core`, `pyre-mux`, or
-  `pyre-config` knows about rendering or PTYs. They are leaf libs
+- Nothing in `ply-protocol`, `ply-core`, `ply-mux`, or
+  `ply-config` knows about rendering or PTYs. They are leaf libs
   consumed by everyone.
-- `pyre-term` is the parser; it has zero networking / PTY code.
-- Both `pyre-daemon` and `pyre-gui` depend on `pyre-term`. The daemon
+- `ply-term` is the parser; it has zero networking / PTY code.
+- Both `ply-daemon` and `ply-gui` depend on `ply-term`. The daemon
   parses to keep screen state for attach / resync; the GUI parses to
   render. (Version-mismatch restart in the handshake means a parser
   change bounces the daemon automatically on next launch.)
-- `pyre-ai` depends only on `pyre-protocol` (pane ids in the
-  `PYRE_AI_ORIGIN_PANE` handshake) — it runs and tests standalone
+- `ply-ai` depends only on `ply-protocol` (pane ids in the
+  `PLY_AI_ORIGIN_PANE` handshake) — it runs and tests standalone
   with no GUI / daemon.
 
-## Rendering pipeline (`pyre-gui::render`)
+## Rendering pipeline (`ply-gui::render`)
 
 Per frame, in order:
 
@@ -119,9 +119,9 @@ a Mutex would erase the parallelism. Each rayon worker gets its
 own; `prewarm_font_systems()` runs at startup so the first heavy
 frame doesn't pay the initial font-scan cost.
 
-## ANSI parser (`pyre-term::Term`)
+## ANSI parser (`ply-term::Term`)
 
-`vte` 0.13 tokenises the byte stream into events; pyre handles them:
+`vte` 0.13 tokenises the byte stream into events; plyterm handles them:
 
 - `Perform::print` writes a cell.
 - `Perform::execute` handles control characters (BEL, BS, CR, LF,
@@ -162,12 +162,12 @@ Implemented in five layered passes:
    `hidden=false` + updating coords, 256 MiB byte-budgeted LRU
    over `decoded_images`.
 
-Code lives in `pyre-term/src/term.rs` (parsing) and
-`pyre-gui/src/{app.rs,render.rs,image_pipeline.rs}` (rendering).
+Code lives in `ply-term/src/term.rs` (parsing) and
+`ply-gui/src/{app.rs,render.rs,image_pipeline.rs}` (rendering).
 See [`feedback_kitty_apc_filter.md`](../../.claude/projects/-Users-vgupta-source-rust-term/memory/feedback_kitty_apc_filter.md)
 in the auto-memory for phase-by-phase implementation notes.
 
-## Multiplexer (`pyre-mux` + `pyre-daemon::mux`)
+## Multiplexer (`ply-mux` + `ply-daemon::mux`)
 
 `PaneTree` is a tree of leaves, splits, and stacks (`Stack { panes,
 active }`: one slot, only the active member gets a content rect from
@@ -210,7 +210,7 @@ of `LayoutSnapshot`, including per-pane cwd) on every mutation and
 every 5 s when the snapshot changed. Screen content is never written
 to disk.
 
-## AI sidecar (`pyre-ai`)
+## AI sidecar (`ply-ai`)
 
 `lib.rs` (providers + streaming), `repl.rs`, `config.rs`,
 `history.rs`, `main.rs`.
@@ -224,25 +224,25 @@ to disk.
   shared `drive_sse` that handles SSE-event framing across partial
   HTTP chunks. NDJSON (Ollama) is a separate parser; ends with
   `done: true` instead of `[DONE]`.
-- **System prompt** — `DEFAULT_SYSTEM_PROMPT` describes pyre's
+- **System prompt** — `DEFAULT_SYSTEM_PROMPT` describes plyterm's
   features without hardcoding chords. The GUI writes the live keymap
-  (`Keymap::help_sections`) plus `pyre_palette::COMMAND_REFERENCE`
-  to `~/.pyre/run/keymap.txt` and passes `PYRE_AI_KEYMAP`;
+  (`Keymap::help_sections`) plus `ply_palette::COMMAND_REFERENCE`
+  to `~/.ply/run/keymap.txt` and passes `PLY_AI_KEYMAP`;
   `system_prompt_with_reference` appends it, so "how do I X in
-  pyre?" is answered from the user's actual bindings. Ollama
+  plyterm?" is answered from the user's actual bindings. Ollama
   requests set `num_ctx = 8192` to fit it.
-- **Terminal context** — the GUI writes `~/.pyre/run/ctx-<pane>.txt`
+- **Terminal context** — the GUI writes `~/.ply/run/ctx-<pane>.txt`
   (cwd, last exit status, last command output, screen) at spawn and
-  at every prompt of the origin pane (`PYRE_AI_CONTEXT`); the REPL
+  at every prompt of the origin pane (`PLY_AI_CONTEXT`); the REPL
   sends it with each turn, outside the stored history. `/paste` and
   `/run` go back through the daemon's `SendInputTo`.
 - **History** — JSONL appended per-session under
-  `~/.pyre/ai_history/<session>.jsonl`. Sanitised filenames; load
+  `~/.ply/ai_history/<session>.jsonl`. Sanitised filenames; load
   is forgiving (malformed lines are warn-logged, skipped).
 
 ## Performance notes
 
-Key timings on an M-series MacBook, release build, maximised pyre
+Key timings on an M-series MacBook, release build, maximised plyterm
 window:
 
 | Scenario                            | p50    | p95    |
@@ -253,7 +253,7 @@ window:
 | `nvim :%y +` over 5 K-line file     | ~32 ms | ~70 ms |
 | Kitty graphics PNG (256×256)        | ~5 ms  | ~9 ms  |
 
-The instrumentation tag is `PYRE_LATENCY=1 pyre` — that opts in a
+The instrumentation tag is `PLY_LATENCY=1 ply` — that opts in a
 per-frame `tracing::info!(render_us=…, "frame")` line.
 
 ## Conventions

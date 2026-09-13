@@ -1,0 +1,703 @@
+use std::sync::Arc;
+
+use anyhow::Result;
+use ply_protocol::{
+    ClientMsg, Hello, PROTOCOL_VERSION, PaneId, ProtocolError, ServerMsg, SessionInfo, read_frame,
+    write_frame,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
+use tokio::sync::{Mutex, broadcast};
+
+use crate::mux::{Mux, Session, SessionEvent};
+
+pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<()> {
+    let (mut reader, writer) = stream.into_split();
+    let writer = Arc::new(Mutex::new(writer));
+
+    // 1. Handshake.
+    let hello: ClientMsg = read_frame(&mut reader).await?;
+    match hello {
+        ClientMsg::Hello(h)
+            if h.protocol_version == PROTOCOL_VERSION && h.version != env!("CARGO_PKG_VERSION") =>
+        {
+            // Same wire protocol, different release. The client's binary is
+            // what `ply` will spawn next, so step aside: persist, tell the
+            // client, and exit. Sessions come back from redb on the next
+            // attach (shells are respawned in their saved cwd).
+            tracing::info!(
+                daemon = env!("CARGO_PKG_VERSION"),
+                client = %h.version,
+                "version mismatch; exiting so the client can restart plyd"
+            );
+            let _ = send(
+                &writer,
+                &ServerMsg::VersionMismatch {
+                    daemon: env!("CARGO_PKG_VERSION").into(),
+                    client: h.version,
+                },
+            )
+            .await;
+            mux.lock().await.persist_all().await;
+            std::process::exit(0);
+        }
+        ClientMsg::Hello(h) if h.protocol_version == PROTOCOL_VERSION => {
+            send(
+                &writer,
+                &ServerMsg::Hello(Hello {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    protocol_version: PROTOCOL_VERSION,
+                }),
+            )
+            .await?;
+        }
+        ClientMsg::Hello(h) => {
+            send(
+                &writer,
+                &ServerMsg::Error(format!(
+                    "incompatible protocol: server={} client={}",
+                    PROTOCOL_VERSION, h.protocol_version
+                )),
+            )
+            .await?;
+            return Ok(());
+        }
+        _ => {
+            send(
+                &writer,
+                &ServerMsg::Error("expected Hello as first message".into()),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    let mut session: Option<Arc<Mutex<Session>>> = None;
+    let mut output_task: Option<tokio::task::JoinHandle<()>> = None;
+    static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let conn_id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    loop {
+        let msg: ClientMsg = match read_frame(&mut reader).await {
+            Ok(m) => m,
+            Err(ProtocolError::Closed) => break,
+            Err(e) => {
+                tracing::warn!(error = ?e, "read frame failed");
+                break;
+            }
+        };
+
+        match msg {
+            ClientMsg::Attach {
+                session: name,
+                cols,
+                rows,
+            } => {
+                let sess = {
+                    let mut mux = mux.lock().await;
+                    mux.get_or_create(&name, rows, cols)?
+                };
+                // Leaving another session: stop counting our size there.
+                if let Some(prev) = session.take()
+                    && !Arc::ptr_eq(&prev, &sess)
+                {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::detach_client(&prev, &storage, conn_id).await;
+                }
+
+                // Sync window geometry, snapshot replays, subscribe — under
+                // the same lock so we don't miss any events between subscribe
+                // and the first forwarded event.
+                let (snapshot, replays, rx) = {
+                    let mut s = sess.lock().await;
+                    let size_changed = s.set_client_size(conn_id, cols, rows);
+                    // A fresh client starts where the session last was.
+                    let default = s.focused();
+                    s.client_focus.entry(conn_id).or_insert(default);
+                    s.apply_layout().await;
+                    let rx = s.events_tx.subscribe();
+                    let snap = s.snapshot_for(conn_id);
+                    if size_changed {
+                        // Other clients on this session must re-lay out too.
+                        let _ = s.events_tx.send(SessionEvent::Layout);
+                    }
+                    let replays = s.screen_dumps();
+                    (snap, replays, rx)
+                };
+
+                send(
+                    &writer,
+                    &ServerMsg::Attached {
+                        session: name.clone(),
+                        layout: snapshot,
+                    },
+                )
+                .await?;
+                for (pane, bytes) in replays {
+                    send(&writer, &ServerMsg::PaneReplay { pane, bytes }).await?;
+                }
+
+                if let Some(t) = output_task.take() {
+                    t.abort();
+                }
+                let writer_clone = writer.clone();
+                output_task = Some(tokio::spawn(pump_events(
+                    rx,
+                    writer_clone,
+                    sess.clone(),
+                    conn_id,
+                )));
+
+                session = Some(sess);
+            }
+
+            ClientMsg::SendInput { pane, bytes } => {
+                if let Some(s) = &session {
+                    let s = s.lock().await;
+                    // Synchronized input fans out to every pane of the window.
+                    for target in s.input_targets(pane) {
+                        if let Some(p) = s.panes.get(&target)
+                            && let Err(e) = p.write_input(&bytes).await
+                        {
+                            tracing::warn!(error = %e, "pty write failed");
+                        }
+                    }
+                }
+            }
+
+            ClientMsg::ResizeWindow { cols, rows } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::resize_window(s, &storage, conn_id, cols, rows).await?;
+                }
+            }
+
+            ClientMsg::SplitPane {
+                from,
+                dir,
+                cmd,
+                env,
+            } => {
+                if let Some(s) = &session
+                    && let Err(e) =
+                        crate::mux::split_pane(&mux, s, from, dir, cmd, env, conn_id).await
+                {
+                    send(&writer, &ServerMsg::Error(format!("split failed: {e}"))).await?;
+                }
+            }
+
+            ClientMsg::SendInputTo {
+                session: name,
+                pane,
+                bytes,
+            } => {
+                let target = mux
+                    .lock()
+                    .await
+                    .snapshot_handles()
+                    .into_iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, s)| s);
+                let reply = match target {
+                    None => ServerMsg::Error(format!("no such session: {name}")),
+                    Some(s) => {
+                        let s = s.lock().await;
+                        let pid = pane.unwrap_or(s.focused());
+                        match s.panes.get(&pid) {
+                            None => ServerMsg::Error(format!("no such pane: {pid}")),
+                            Some(p) => match p.write_input(&bytes).await {
+                                Ok(()) => ServerMsg::Ack,
+                                Err(e) => ServerMsg::Error(format!("pty write failed: {e}")),
+                            },
+                        }
+                    }
+                };
+                send(&writer, &reply).await?;
+            }
+
+            ClientMsg::SplitPaneIn {
+                session: name,
+                from,
+                dir,
+                cmd,
+                env,
+            } => {
+                let target = mux
+                    .lock()
+                    .await
+                    .snapshot_handles()
+                    .into_iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, s)| s);
+                let reply = match target {
+                    None => ServerMsg::Error(format!("no such session: {name}")),
+                    Some(s) => {
+                        let from = match from {
+                            Some(p) => p,
+                            None => s.lock().await.focused(),
+                        };
+                        let r =
+                            crate::mux::split_pane(&mux, &s, from, dir, Some(cmd), env, conn_id)
+                                .await;
+                        // This connection isn't attached: don't leave a
+                        // focus entry behind for it.
+                        s.lock().await.client_focus.remove(&conn_id);
+                        match r {
+                            Ok(_) => ServerMsg::Ack,
+                            Err(e) => ServerMsg::Error(format!("split failed: {e}")),
+                        }
+                    }
+                };
+                send(&writer, &reply).await?;
+            }
+
+            ClientMsg::NewWindow => {
+                if let Some(s) = &session
+                    && let Err(e) = crate::mux::new_window(&mux, s, conn_id).await
+                {
+                    send(
+                        &writer,
+                        &ServerMsg::Error(format!("new window failed: {e}")),
+                    )
+                    .await?;
+                }
+            }
+            ClientMsg::CloseWindow { index } => {
+                if let Some(s) = &session
+                    && let Err(e) = crate::mux::close_window(&mux, s, index, conn_id).await
+                {
+                    send(
+                        &writer,
+                        &ServerMsg::Error(format!("close window failed: {e}")),
+                    )
+                    .await?;
+                }
+            }
+            ClientMsg::FocusWindow { index } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::focus_window(s, &storage, index, conn_id).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+            ClientMsg::CycleWindow { delta } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::cycle_window(s, &storage, delta, conn_id).await?;
+                }
+            }
+            ClientMsg::RenameWindow { index, name } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) =
+                        crate::mux::rename_window(s, &storage, index, name, conn_id).await
+                    {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+            ClientMsg::MoveWindow { index, delta } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::move_window(s, &storage, index, delta, conn_id).await?;
+                }
+            }
+            ClientMsg::ToggleZoom { pane } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::toggle_zoom(s, &storage, pane, conn_id).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+            ClientMsg::ToggleSync => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::toggle_sync(s, &storage, conn_id).await?;
+                }
+            }
+            ClientMsg::BreakPane { pane } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::break_pane(s, &storage, pane, conn_id).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+
+            ClientMsg::SwapPane { pane, dir } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::swap_pane(s, &storage, pane, dir, conn_id).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+
+            ClientMsg::ToggleFloating => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::toggle_floating(s, &storage, conn_id).await?;
+                }
+            }
+            ClientMsg::FloatPane { pane } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::float_pane(s, &storage, pane, conn_id).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+            ClientMsg::NewFloatingPane => {
+                if let Some(s) = &session
+                    && let Err(e) = crate::mux::new_floating_pane(&mux, s, conn_id).await
+                {
+                    send(
+                        &writer,
+                        &ServerMsg::Error(format!("new floating pane failed: {e}")),
+                    )
+                    .await?;
+                }
+            }
+            ClientMsg::MoveFloat { pane, dx, dy } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::move_float(s, &storage, pane, dx, dy, 0, 0).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+            ClientMsg::ResizeFloat { pane, dw, dh } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::move_float(s, &storage, pane, 0, 0, dw, dh).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+
+            ClientMsg::ApplyLayout { preset } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::apply_layout_preset(s, &storage, preset, conn_id).await?;
+                }
+            }
+
+            ClientMsg::StackPane { pane } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::stack_pane(s, &storage, pane, conn_id).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+            ClientMsg::NewStackedPane => {
+                if let Some(s) = &session
+                    && let Err(e) = crate::mux::new_stacked_pane(&mux, s, conn_id).await
+                {
+                    send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                }
+            }
+            ClientMsg::StackCycle { delta } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    if let Err(e) = crate::mux::stack_cycle(s, &storage, delta, conn_id).await {
+                        send(&writer, &ServerMsg::Error(e.to_string())).await?;
+                    }
+                }
+            }
+
+            ClientMsg::ClosePane { pane } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::close_pane(s, &storage, pane).await?;
+                }
+            }
+
+            ClientMsg::FocusPane { pane } => {
+                if let Some(s) = &session {
+                    crate::mux::focus_pane(s, pane, conn_id).await?;
+                }
+            }
+
+            ClientMsg::FocusMove(dir) => {
+                if let Some(s) = &session {
+                    crate::mux::focus_move(s, dir, conn_id).await?;
+                }
+            }
+
+            ClientMsg::ResizeSplit { pane, dir, delta } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    crate::mux::resize_split(s, &storage, pane, dir, delta).await?;
+                }
+            }
+
+            ClientMsg::ListSessions => {
+                // Snapshot live sessions (we'll pull pane lists below) and
+                // the on-disk set in parallel so we don't hold the mux lock
+                // longer than needed.
+                let (live, storage) = {
+                    let m = mux.lock().await;
+                    (m.snapshot_handles(), m.storage())
+                };
+                let saved = storage.list_session_names().unwrap_or_default();
+                let mut infos: std::collections::BTreeMap<String, SessionInfo> =
+                    std::collections::BTreeMap::new();
+                for (name, sess) in &live {
+                    let s = sess.lock().await;
+                    let mut leaves: Vec<PaneId> =
+                        s.windows.iter().flat_map(|w| w.all_panes()).collect();
+                    leaves.sort_by_key(|id| id.0);
+                    let panes: Vec<ply_protocol::PaneSummary> = leaves
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| ply_protocol::PaneSummary {
+                            id: *id,
+                            // Daemon doesn't parse output yet — titles are
+                            // empty until we route OSC 2 sniffing in. The
+                            // client falls back to "pane <index>" so this
+                            // is invisible to the user for now.
+                            title: String::new(),
+                            index: (i + 1) as u32,
+                        })
+                        .collect();
+                    infos.insert(
+                        name.clone(),
+                        SessionInfo {
+                            name: name.clone(),
+                            pane_count: panes.len() as u32,
+                            attached: true,
+                            panes,
+                        },
+                    );
+                }
+                for name in saved {
+                    infos.entry(name.clone()).or_insert(SessionInfo {
+                        name,
+                        pane_count: 0,
+                        attached: false,
+                        panes: Vec::new(),
+                    });
+                }
+                let list: Vec<SessionInfo> = infos.into_values().collect();
+                send(&writer, &ServerMsg::Sessions(list)).await?;
+            }
+
+            ClientMsg::RenameSession { old, new } => {
+                let result = {
+                    let mut m = mux.lock().await;
+                    m.rename(&old, &new).await
+                };
+                match result {
+                    Ok(true) => {
+                        send(&writer, &ServerMsg::SessionRenamed { old, new }).await?;
+                    }
+                    Ok(false) => {
+                        send(&writer, &ServerMsg::Error("rename: nothing to do".into())).await?;
+                    }
+                    Err(e) => {
+                        send(&writer, &ServerMsg::Error(format!("rename: {e}"))).await?;
+                    }
+                }
+            }
+
+            ClientMsg::RenamePane { pane, name } => {
+                if let Some(s) = &session {
+                    let storage = mux.lock().await.storage();
+                    let (snap, sess_name) = {
+                        let mut sess = s.lock().await;
+                        let trimmed = name.trim();
+                        if trimmed.is_empty() {
+                            sess.pane_names.remove(&pane);
+                        } else {
+                            sess.pane_names.insert(pane, trimmed.to_string());
+                        }
+                        (sess.snapshot(), sess.name.clone())
+                    };
+                    // Persist immediately so a daemon kill within the
+                    // periodic-flush window doesn't drop the user's label.
+                    if let Err(e) = storage.save_layout(&sess_name, &snap) {
+                        tracing::warn!(error = ?e, "save pane rename");
+                    }
+                    let _ = s.lock().await.events_tx.send(SessionEvent::Layout);
+                }
+            }
+
+            ClientMsg::DeleteSession { name } => {
+                let result = {
+                    let mut m = mux.lock().await;
+                    m.delete(&name).await
+                };
+                match result {
+                    Ok(true) => {
+                        send(&writer, &ServerMsg::SessionDeleted { name }).await?;
+                    }
+                    Ok(false) => {
+                        send(
+                            &writer,
+                            &ServerMsg::Error(format!("delete: no session named {name:?}")),
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        send(&writer, &ServerMsg::Error(format!("delete: {e}"))).await?;
+                    }
+                }
+            }
+
+            ClientMsg::ClearAllSessions => {
+                // Snapshot the attached client's session name so we can
+                // hand them a fresh replacement under the same name —
+                // without that, the GUI would be stranded after every
+                // session it knew about disappeared.
+                let attached_name = match &session {
+                    Some(s) => Some(s.lock().await.name.clone()),
+                    None => None,
+                };
+                let (cols, rows) = match &session {
+                    Some(s) => {
+                        let s = s.lock().await;
+                        (s.cols, s.rows)
+                    }
+                    None => (80, 24),
+                };
+                let cleared = {
+                    let mut m = mux.lock().await;
+                    m.clear_all().await
+                };
+                match cleared {
+                    Ok(_names) => {
+                        // Build a fresh session for the still-attached
+                        // client so it has somewhere to land.
+                        let keep_name = attached_name.clone().unwrap_or_else(|| "default".into());
+                        let sess = {
+                            let mut m = mux.lock().await;
+                            m.get_or_create(&keep_name, rows, cols)?
+                        };
+                        let (snap, replays, rx) = {
+                            let mut s = sess.lock().await;
+                            s.cols = cols;
+                            s.rows = rows;
+                            s.apply_layout().await;
+                            let rx = s.events_tx.subscribe();
+                            let snap = s.snapshot();
+                            let replays = s.screen_dumps();
+                            (snap, replays, rx)
+                        };
+                        send(
+                            &writer,
+                            &ServerMsg::SessionsCleared {
+                                kept: keep_name.clone(),
+                            },
+                        )
+                        .await?;
+                        send(
+                            &writer,
+                            &ServerMsg::Attached {
+                                session: keep_name,
+                                layout: snap,
+                            },
+                        )
+                        .await?;
+                        for (pane, bytes) in replays {
+                            send(&writer, &ServerMsg::PaneReplay { pane, bytes }).await?;
+                        }
+                        if let Some(t) = output_task.take() {
+                            t.abort();
+                        }
+                        let writer_clone = writer.clone();
+                        output_task = Some(tokio::spawn(pump_events(
+                            rx,
+                            writer_clone,
+                            sess.clone(),
+                            conn_id,
+                        )));
+                        session = Some(sess);
+                    }
+                    Err(e) => {
+                        send(&writer, &ServerMsg::Error(format!("clear: {e}"))).await?;
+                    }
+                }
+            }
+
+            ClientMsg::Detach => break,
+
+            ClientMsg::Hello(_) => {
+                send(&writer, &ServerMsg::Error("unexpected Hello".into())).await?;
+            }
+        }
+    }
+
+    if let Some(t) = output_task.take() {
+        t.abort();
+    }
+    if let Some(s) = session.take() {
+        let storage = mux.lock().await.storage();
+        crate::mux::detach_client(&s, &storage, conn_id).await;
+    }
+    Ok(())
+}
+
+async fn pump_events(
+    mut rx: broadcast::Receiver<SessionEvent>,
+    writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    session: Arc<Mutex<Session>>,
+    conn_id: u64,
+) {
+    loop {
+        match rx.recv().await {
+            Ok(SessionEvent::Output(pane, bytes)) => {
+                if send(&writer, &ServerMsg::PaneOutput { pane, bytes })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(SessionEvent::Layout) => {
+                // The broadcast carries the session default; each client
+                // gets the layout from its own point of view instead.
+                let snap = session.lock().await.snapshot_for(conn_id);
+                if send(&writer, &ServerMsg::Layout(snap)).await.is_err() {
+                    break;
+                }
+            }
+            Ok(SessionEvent::PaneExit(pane, status)) => {
+                if send(&writer, &ServerMsg::PaneExit { pane, status })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                // We dropped output on the floor; the client's parser is
+                // now out of sync (possibly mid-escape). Resend a clean
+                // render of every pane rather than let it stay garbled.
+                tracing::warn!(skipped, "client lagged; resyncing from screen state");
+                let dumps = session.lock().await.screen_dumps();
+                for (pane, bytes) in dumps {
+                    if send(&writer, &ServerMsg::PaneReplay { pane, bytes })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    let _ = writer.lock().await.shutdown().await;
+}
+
+async fn send(
+    writer: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    msg: &ServerMsg,
+) -> Result<(), ProtocolError> {
+    let mut w = writer.lock().await;
+    write_frame(&mut *w, msg).await
+}

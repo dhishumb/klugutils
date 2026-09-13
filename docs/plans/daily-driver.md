@@ -1,4 +1,4 @@
-# Daily driver — the plan to replace Ghostty + zellij with pyre
+# Daily driver — the plan to replace Ghostty + zellij with plyterm
 
 Status: proposed 2026-09-12; **Phases 0–5 implemented the same day**
 (commits `8a88504`…`5ca54fb` on `main`), plus follow-ups: pane swap
@@ -25,7 +25,7 @@ powerlevel10k. The apps that must work flawlessly: nvim, emacs,
 lazygit, htop, fzf, yazi, bat, delta, git, brew.
 
 **Definition of done for the whole plan:** `.zshrc` no longer starts
-zellij, Ghostty is not in the Dock, and pyre has been the only terminal
+zellij, Ghostty is not in the Dock, and plyterm has been the only terminal
 for two consecutive weeks without a fallback.
 
 Phases are ordered by "what makes the switch survivable soonest". Each
@@ -39,17 +39,17 @@ Clears the deck so every later phase lands on green CI.
 
 - Drop the unused `vt100` workspace dependency (`Cargo.toml`).
 - `cargo clippy --workspace --all-targets -D warnings` clean (~38
-  warnings, all in `pyre-gui`; most are `cargo clippy --fix`-able).
+  warnings, all in `ply-gui`; most are `cargo clippy --fix`-able).
 - Add `cargo fmt --check` and `cargo clippy -D warnings` steps to
   `.github/workflows/ci.yml`. Add `rustfmt.toml` (edition 2024
   defaults) so the check is deterministic.
-- De-flake `crates/pyre-daemon/tests/pane_exit.rs`: raise the total
+- De-flake `crates/ply-daemon/tests/pane_exit.rs`: raise the total
   budget from 20 s and make the frame loop poll on elapsed time, not
   iteration count. It fails under parallel `cargo test` load today.
-- Docs: remove the four references to `/tmp/pyre_kitty_probe.py`
+- Docs: remove the four references to `/tmp/ply_kitty_probe.py`
   (nothing writes it); document `⌘⇧m` and `⌘t`; fix the USER_GUIDE
   claim that `rename` renames the pane (it renames the session); fix
-  the `⌘⇧Q` vs `⌘⇧X` mismatch in `pyre-ai`'s system prompt; rename
+  the `⌘⇧Q` vs `⌘⇧X` mismatch in `ply-ai`'s system prompt; rename
   the `sdiff` vocabulary in `app.rs` comments to `delta`.
 - Fix the reachable panic in `render.rs` where the staged diff path is
   byte-sliced at a fixed offset (use `char_indices`).
@@ -66,7 +66,7 @@ first hour. Order within the phase matters: 1.1 and 1.2 first because
 nvim's startup handshake corrupts the screen without them.
 
 ### 1.1 CSI intermediate gating + keyboard-protocol replies
-`crates/pyre-term/src/term.rs` `csi_dispatch` ignores intermediates
+`crates/ply-term/src/term.rs` `csi_dispatch` ignores intermediates
 for `u`, `m`, `s`. Today `CSI > 1 u` (nvim / fish / helix push Kitty
 keyboard flags) runs restore-cursor and `CSI > 4 ; 2 m` (xterm
 modifyOtherKeys) is applied as SGR underline + faint.
@@ -85,7 +85,7 @@ modifyOtherKeys) is applied as SGR underline + faint.
   probe cleanly.
 
 ### 1.2 Key encoding with modifiers
-`crates/pyre-core/src/input.rs` `key_to_bytes` emits no modifier
+`crates/ply-core/src/input.rs` `key_to_bytes` emits no modifier
 parameters and ignores DECCKM even though the parser tracks
 `TermMode::APPLICATION_CURSOR`.
 
@@ -108,7 +108,7 @@ drags and motion never reach the application.
 - In `WindowEvent::MouseInput` / `CursorMoved`: if the focused pane's
   parser has a mouse mode on **and** Shift is not held, encode
   press / release / drag / motion per the active mode and send
-  `SendInput`. Shift held → pyre's own selection, as every other
+  `SendInput`. Shift held → plyterm's own selection, as every other
   terminal does.
 - ?1006 SGR is the only encoding worth supporting; fall back to
   X10-style only when ?1006 is off (cap at 223 columns).
@@ -120,7 +120,7 @@ drags and motion never reach the application.
 ### 1.4 Focus events (?1004)
 Mode bit exists, never emitted. On `WindowEvent::Focused` send
 `CSI I` / `CSI O` to the focused pane if its parser has the flag. Also
-send `CSI I` to a pane when focus moves to it inside pyre and `CSI O`
+send `CSI I` to a pane when focus moves to it inside plyterm and `CSI O`
 to the one it left — nvim's autoread and lazygit's refresh depend on
 this.
 
@@ -132,7 +132,7 @@ renderer skips the pane. `CSI ? 2026 l` or a 1 s safety timeout
 releases it. This is the single biggest fix for TUI flicker.
 
 ### 1.6 Split in the current pane's cwd, restore in the saved cwd
-`crates/pyre-daemon/src/mux.rs` spawns every pane in the **daemon's**
+`crates/ply-daemon/src/mux.rs` spawns every pane in the **daemon's**
 cwd (`std::env::current_dir()`).
 
 - On `SplitPane`, resolve the source pane's foreground process cwd:
@@ -143,19 +143,19 @@ cwd (`std::env::current_dir()`).
   default so old redb rows still load) and spawn restored shells
   there.
 - The first pane of a fresh session spawns in `$HOME`, never in
-  wherever `pyred` happened to be started.
+  wherever `plyd` happened to be started.
 
 ### 1.7 Protocol version that actually protects you
 `PROTOCOL_VERSION` has been `1` since v0.1.0 while enum variants were
 appended; postcard encodes by index, so a stale daemon decodes garbage
-and the GUI exits with no message. That is the "kill pyred after
+and the GUI exits with no message. That is the "kill plyd after
 upgrade" symptom.
 
 - Bump `PROTOCOL_VERSION` to 2 and make it a release-checklist item in
   `docs/RELEASING.md` (any change to `ClientMsg` / `ServerMsg` bumps).
 - Compare `Hello.version` strings on both sides. If the GUI is newer
   and no other client is attached, the daemon persists and exits; the
-  GUI shows "restarting pyred for v1.1.0" in the hint bar and
+  GUI shows "restarting plyd for v1.1.0" in the hint bar and
   re-spawns it. If another client is attached, the GUI refuses to
   attach with a readable error instead of dying.
 - Test: `handshake.rs` gains a version-mismatch case (nothing exercises
@@ -175,14 +175,14 @@ a zero-width char at column 0 is dropped. Fix all three; add the
 `unicode-segmentation` crate so ZWJ emoji stay in one cell.
 
 ### 1.10 Login shell default on macOS
-`PYRE_LOGIN_SHELL` is opt-in, so `/etc/zprofile` (`path_helper`) never
+`PLY_LOGIN_SHELL` is opt-in, so `/etc/zprofile` (`path_helper`) never
 runs. Default to a login shell on macOS, configurable via
 `[shell] login = false`. Also expose `[shell] program = "/bin/zsh"`.
 
 **Done when:** LazyVim (with its default Ctrl+Arrow / Shift+Arrow /
 mouse maps), Doom emacs, lazygit, htop, fzf `--mouse`, yazi and
 `less` all pass a written checklist in `docs/plans/vt-checklist.md`;
-splitting a pane lands in the same directory; upgrading pyre and
+splitting a pane lands in the same directory; upgrading plyterm and
 relaunching never kills the window.
 
 ---
@@ -229,7 +229,7 @@ measure before moving it.
   frame, not one per `Resized` event).
 
 ### 2.5 Daemon hot path
-- Move `pyred` to a multi-thread tokio runtime; PTY `write_all` on a
+- Move `plyd` to a multi-thread tokio runtime; PTY `write_all` on a
   keystroke is a blocking call on the single runtime thread today.
 - Coalesce PTY reads: keep reading until `WouldBlock` or a 4 ms window
   closes, then emit one `Output` event.
@@ -254,7 +254,7 @@ measure before moving it.
 `std::env::var_os` is called on every `PaneOutput`, every keystroke
 and every frame; hoist to `OnceLock` as `render.rs` already does.
 
-**Done when**, measured with `PYRE_LATENCY=1` on the maximised grid:
+**Done when**, measured with `PLY_LATENCY=1` on the maximised grid:
 idle frames do zero work; a typed character is on screen in p95 under
 4 ms; `yes | head -c 200M` drops no bytes and keystrokes stay
 responsive during it; `nvim` on a 5k-line file scrolls without tearing.
@@ -298,7 +298,7 @@ stacked panes are out of scope.
 - Every keybind maps to a palette command name, so the palette gains
   parity for free (today it covers 6 of ~18 chords). The `:` prefix
   the docs describe should actually be accepted.
-- Ship `keymap = "zellij"` and `keymap = "pyre"` presets; the zellij
+- Ship `keymap = "zellij"` and `keymap = "plyterm"` presets; the zellij
   preset mirrors `~/.config/zellij/config.kdl` mode-for-mode.
 - Hint bar renders the active mode's bindings from the table.
 
@@ -323,8 +323,8 @@ Ghostty theme name or file, `theme <name>` in the palette too.
 Rewrap the visible grid and history on width change instead of
 truncating. Alt screen stays truncate-only.
 
-**Done when:** every action in the zellij config has a pyre equivalent
-bound under `Ctrl-g`; two pyre windows on one session behave; the
+**Done when:** every action in the zellij config has a plyterm equivalent
+bound under `Ctrl-g`; two plyterm windows on one session behave; the
 `.zshrc` zellij auto-start line is deleted.
 
 ---
@@ -332,7 +332,7 @@ bound under `Ctrl-g`; two pyre windows on one session behave; the
 ## Phase 4 — Utilities that earn their keep
 
 - **Shell integration** (OSC 133 A/B/C/D + OSC 7): ship a small zsh
-  hook sourced when `$PYRE` is set. Gives prompt marks (jump to
+  hook sourced when `$PLY` is set. Gives prompt marks (jump to
   previous / next prompt, select last command's output, exit-status
   colouring in the gutter) and a reliable cwd. This is also what
   Phase 5 uses for "last command + output" context.
@@ -354,21 +354,21 @@ bound under `Ctrl-g`; two pyre windows on one session behave; the
 Ollama-compatible API on `127.0.0.1:11435`, with a policy engine,
 hash-chained audit log, and embeddings (`nomic-embed-text`) behind
 `/api/embed`. The integration stays over HTTP so aalpaca's policy and
-audit sit in front of every request and `pyre-ai` keeps zero
+audit sit in front of every request and `ply-ai` keeps zero
 dependency on the aalpaca workspace.
 
 ### 5.1 Zero-code first step (do this today)
 `[ai.providers.aalpaca] kind = "ollama", url = "http://127.0.0.1:11435"`
 already works because aalpaca speaks the same `/api/tags` +
-`/api/chat` NDJSON wire that `pyre-ai` uses. Set it as the home
+`/api/chat` NDJSON wire that `ply-ai` uses. Set it as the home
 profile default and verify streaming end-to-end.
 
 ### 5.2 A first-class `kind = "aalpaca"` provider
 - Sends `x-aalpaca-user = $USER` and an optional
   `x-aalpaca-workload-tier` from config so the audit chain attributes
-  requests to the pyre session (append `pyre:<session>` to the user).
+  requests to the plyterm session (append `plyterm:<session>` to the user).
 - Auto-starts `aalpaca serve` when the port is closed, the same way
-  the GUI auto-spawns `pyred`, and waits on `/healthz`.
+  the GUI auto-spawns `plyd`, and waits on `/healthz`.
 - Reads `/healthz/<model>` for the banner: model, backend (metal /
   cpu), and whether the model is resident.
 - Renders policy denials (403 with a JSON body) as a readable line
@@ -378,10 +378,10 @@ profile default and verify streaming end-to-end.
 ### 5.3 Terminal context for the model
 Today the sidecar receives only a copy-mode selection and the session
 name via env. Add a context file the GUI writes for the pane that
-spawned the sidecar at `~/.pyre/run/ctx-<pane>.json`: cwd, last N
+spawned the sidecar at `~/.ply/run/ctx-<pane>.json`: cwd, last N
 lines of the grid, and (after Phase 4) the last command, its output
 and exit status. The GUI rewrites it on every prompt boundary;
-`pyre-ai` re-reads it before each request and exposes `/ctx` to show
+`ply-ai` re-reads it before each request and exposes `/ctx` to show
 what would be sent. Explicit `/ctx off` for when you don't want
 scrollback leaving the pane. Nothing is sent to a cloud provider by
 default; this is the reason aalpaca is the default backend.
@@ -399,20 +399,20 @@ When the model's reply contains a fenced shell block, the sidecar
 renders it with a `⌘⏎ paste into pane` affordance that types it at
 the prompt of the originating pane (only when that pane is at a
 prompt). Diff blocks open in a `delta` split. The model never executes
-anything itself; aalpaca's audit log plus pyre's explicit paste is the
+anything itself; aalpaca's audit log plus plyterm's explicit paste is the
 whole trust story.
 
 ### 5.6 Later: in-process aalpaca-core
 `aalpaca-core` is an embeddable crate (`Aalpaca`, `ChatContext`,
-`Identity`). A `pyre-ai --embedded` feature could skip HTTP for
+`Identity`). A `ply-ai --embedded` feature could skip HTTP for
 lower first-token latency. Deferred: it pulls the Metal kernels into
-pyre's build and loses the daemon's model residency across pyre
+plyterm's build and loses the daemon's model residency across plyterm
 restarts. Revisit only if 5.2 latency is a problem.
 
 **Done when:** `⌘i` in a pane opens a sidecar on aalpaca with the
 pane's cwd and last command already in context, `/recall` finds a
 command from yesterday, and every request shows up in aalpaca's audit
-chain tagged with the pyre session.
+chain tagged with the plyterm session.
 
 ---
 

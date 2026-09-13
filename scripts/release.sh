@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# pyre release script — package a distributable tarball.
+# ply release script — package a distributable tarball.
 #
-# Produces dist/pyre-<version>-<triple>.tar.gz containing all three
+# Produces dist/ply-<version>-<triple>.tar.gz containing all three
 # stripped release binaries plus everything a new user needs to
-# bring up a working pyre install:
+# bring up a working ply install:
 #
-#   pyre-<version>-<triple>/
-#     pyre                # GUI client
-#     pyred               # daemon
-#     pyre-ai             # AI sidecar
-#     scripts/install.sh  # supports PYRE_BIN to point at the bundled
+#   ply-<version>-<triple>/
+#     ply                # GUI client
+#     plyd               # daemon
+#     ply-ai             # AI sidecar
+#     scripts/install.sh  # supports PLY_BIN to point at the bundled
 #                         # binaries — no cargo needed
-#     assets/pyre.svg     # icon (handy for desktop entries)
+#     assets/plyterm.svg     # icon (handy for desktop entries)
 #     README.md
 #     CHANGELOG.md
 #     LICENSE
@@ -82,7 +82,7 @@ if [[ -z "$TRIPLE" ]]; then
     warn "couldn't get host triple from rustc"
     exit 1
 fi
-PKG="pyre-${VERSION}-${TRIPLE}"
+PKG="ply-${VERSION}-${TRIPLE}"
 DIST="$REPO_ROOT/dist"
 STAGE="$DIST/$PKG"
 TARBALL="$DIST/${PKG}.tar.gz"
@@ -90,7 +90,7 @@ SHA_FILE="$DIST/${PKG}.tar.gz.sha256"
 info "version: $VERSION · triple: $TRIPLE"
 
 # 3. Build all three release binaries (unless --skip-build).
-BINS=(pyre pyred pyre-ai)
+BINS=(ply plyd ply-ai)
 if [[ "$SKIP_BUILD" == "1" ]]; then
     for b in "${BINS[@]}"; do
         if [[ ! -x "target/release/$b" ]]; then
@@ -98,7 +98,7 @@ if [[ "$SKIP_BUILD" == "1" ]]; then
             exit 2
         fi
     done
-    info "--skip-build — reusing target/release/{pyre,pyred,pyre-ai}"
+    info "--skip-build — reusing target/release/{ply,plyd,ply-ai}"
 else
     info "building release binaries (release profile + strip + LTO)…"
     cargo build --release --workspace
@@ -121,7 +121,7 @@ for b in "${BINS[@]}"; do
         exit 2
     fi
 done
-ok "smoke-tested target/release/{pyre,pyred,pyre-ai} — $VERSION"
+ok "smoke-tested target/release/{ply,plyd,ply-ai} — $VERSION"
 
 # 4. Stage the tarball contents.
 rm -rf "$STAGE"
@@ -133,14 +133,14 @@ install -m 755 scripts/install.sh "$STAGE/scripts/install.sh"
 if [[ -f scripts/macapp.sh ]]; then
     install -m 755 scripts/macapp.sh "$STAGE/scripts/macapp.sh"
 fi
-if [[ -f assets/pyre.svg ]]; then
-    cp assets/pyre.svg "$STAGE/assets/pyre.svg"
+if [[ -f assets/plyterm.svg ]]; then
+    cp assets/plyterm.svg "$STAGE/assets/plyterm.svg"
 fi
 # Ship the prebuilt .icns so the macOS .app can be built from the
 # tarball without needing rsvg-convert / iconutil on the user's
 # machine.
-if [[ -f assets/pyre.icns ]]; then
-    cp assets/pyre.icns "$STAGE/assets/pyre.icns"
+if [[ -f assets/plyterm.icns ]]; then
+    cp assets/plyterm.icns "$STAGE/assets/plyterm.icns"
 fi
 for f in README.md CHANGELOG.md LICENSE; do
     if [[ -f "$f" ]]; then
@@ -155,28 +155,28 @@ for f in docs/USER_GUIDE.md docs/CODE_SIGNING.md docs/ARCHITECTURE.md; do
     [[ -f "$f" ]] && cp "$f" "$STAGE/$f"
 done
 cat > "$STAGE/INSTALL.txt" <<EOF
-pyre $VERSION ($TRIPLE)
+ply $VERSION ($TRIPLE)
 
 Got this tarball via a logged-in GitHub account (the repo is private):
 
-  gh release download v$VERSION --repo dhishumb/pyre -p '*.tar.gz'
+  gh release download v$VERSION --repo dhishumb/ply -p '*.tar.gz'
 
-Install (new user — seeds ~/.pyre/):
+Install (new user — seeds ~/.ply/):
 
-  PYRE_BIN=. ./scripts/install.sh
+  PLY_BIN=. ./scripts/install.sh
 
 Install (existing user — binaries only, leaves config alone):
 
-  PYRE_BIN=. ./scripts/install.sh --upgrade
+  PLY_BIN=. ./scripts/install.sh --upgrade
 
 Default install prefix is ~/.local/bin (no sudo). Override with
-PREFIX=/usr/local or PYRE_CONFIG_DIR=<dir>.
+PREFIX=/usr/local or PLY_CONFIG_DIR=<dir>.
 
 Verify:
 
-  pyre --version       # → pyre $VERSION
+  ply --version       # → ply $VERSION
 
-Then: launch pyre, press ⌘? for the key bindings, edit ~/.pyre/config.toml
+Then: launch ply, press ⌘? for the key bindings, edit ~/.ply/config.toml
 (set [keys] preset = "zellij" for zellij-style modes), and see README.md +
 docs/USER_GUIDE.md in this folder for everything else.
 EOF
@@ -213,7 +213,7 @@ if [[ "$UPLOAD" == "1" ]]; then
     UPLOAD_ARGS=( "$TARBALL" )
     [[ -f "$SHA_FILE" ]] && UPLOAD_ARGS+=( "$SHA_FILE" )
     if gh release upload "$TAG" "${UPLOAD_ARGS[@]}" --clobber; then
-        ok "uploaded to https://github.com/dhishumb/pyre/releases/tag/$TAG"
+        ok "uploaded to https://github.com/dhishumb/plyterm/releases/tag/$TAG"
     else
         exit 3
     fi
@@ -230,11 +230,11 @@ cat <<EOF
 
 User-facing install (paste into the GitHub release notes / README):
 
-  curl -L -O https://github.com/dhishumb/pyre/releases/download/v${VERSION}/${PKG}.tar.gz
+  curl -L -O https://github.com/dhishumb/plyterm/releases/download/v${VERSION}/${PKG}.tar.gz
   tar xzf ${PKG}.tar.gz
   cd ${PKG}
-  PYRE_BIN=. ./scripts/install.sh             # first-time install
+  PLY_BIN=. ./scripts/install.sh             # first-time install
   # or
-  PYRE_BIN=. ./scripts/install.sh --upgrade   # binary-only update
+  PLY_BIN=. ./scripts/install.sh --upgrade   # binary-only update
 
 EOF

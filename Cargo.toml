@@ -4,21 +4,21 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-version = "1.1.0"
+version = "1.2.0"
 license = "MIT"
 authors = ["vikram <vikramgupta2@gmail.com>"]
 
 [workspace.dependencies]
 # Internal
-pyre-core = { path = "crates/pyre-core" }
-pyre-protocol = { path = "crates/pyre-protocol" }
-pyre-daemon = { path = "crates/pyre-daemon" }
-pyre-mux = { path = "crates/pyre-mux" }
-pyre-palette = { path = "crates/pyre-palette" }
-pyre-finder = { path = "crates/pyre-finder" }
-pyre-config = { path = "crates/pyre-config" }
-pyre-term = { path = "crates/pyre-term" }
-pyre-ai = { path = "crates/pyre-ai" }
+ply-core = { path = "crates/ply-core" }
+ply-protocol = { path = "crates/ply-protocol" }
+ply-daemon = { path = "crates/ply-daemon" }
+ply-mux = { path = "crates/ply-mux" }
+ply-palette = { path = "crates/ply-palette" }
+ply-finder = { path = "crates/ply-finder" }
+ply-config = { path = "crates/ply-config" }
+ply-term = { path = "crates/ply-term" }
+ply-ai = { path = "crates/ply-ai" }
 
 # Errors
 anyhow = "1"
@@ -45,7 +45,7 @@ glyphon = "0.6"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 arboard = "3"
-# Config hot-reload (~/.pyre/config.toml file watcher). `notify-debouncer-mini`
+# Config hot-reload (~/.ply/config.toml file watcher). `notify-debouncer-mini`
 # collapses the editor-temp-then-rename pattern into one event per save so we
 # don't apply the same config twice.
 notify-debouncer-mini = "0.4"

@@ -1,0 +1,1904 @@
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result};
+use ply_mux::{PaneTree, Rect, leaves, to_wire};
+use ply_protocol::{LayoutSnapshot, PaneId, SplitDir};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use tokio::sync::{Mutex, broadcast};
+
+use crate::storage::Storage;
+
+const SESSION_EVENT_CAPACITY: usize = 1024;
+
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    Output(PaneId, Vec<u8>),
+    /// The layout changed; each client pulls its own view via
+    /// `Session::snapshot_for`.
+    Layout,
+    PaneExit(PaneId, Option<i32>),
+}
+
+pub struct Pane {
+    #[allow(dead_code)]
+    pub id: PaneId,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    child: Arc<std::sync::Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>>,
+    /// The daemon's own view of the pane's screen, fed from the PTY
+    /// reader. On attach (or when a client falls behind) we send
+    /// `term.dump_state()` — a clean re-render — instead of raw output
+    /// bytes, so a client never starts mid-escape-sequence.
+    pub term: Arc<std::sync::Mutex<ply_term::Term>>,
+}
+
+impl Pane {
+    pub fn spawn(
+        id: PaneId,
+        rows: u16,
+        cols: u16,
+        events_tx: broadcast::Sender<SessionEvent>,
+    ) -> Result<Self> {
+        Self::spawn_with(id, rows, cols, events_tx, None, &[], None)
+    }
+
+    /// `Pane::spawn` in a specific directory (falls back to `$HOME` if
+    /// the path no longer exists).
+    pub fn spawn_in(
+        id: PaneId,
+        rows: u16,
+        cols: u16,
+        events_tx: broadcast::Sender<SessionEvent>,
+        cwd: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        Self::spawn_with(id, rows, cols, events_tx, None, &[], cwd)
+    }
+
+    /// `Pane::spawn` variant that takes an optional `argv` override and
+    /// extra env vars. Used by the AI sidecar feature to launch
+    /// `ply-ai` instead of `$SHELL` without forking the entire spawn
+    /// path.
+    pub fn spawn_with(
+        id: PaneId,
+        rows: u16,
+        cols: u16,
+        events_tx: broadcast::Sender<SessionEvent>,
+        argv_override: Option<Vec<String>>,
+        extra_env: &[(String, String)],
+        cwd: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        // `[shell]` from ~/.ply/config.toml. Re-read per spawn so a config
+        // edit applies to the next pane without bouncing the daemon.
+        let cfg = ply_config::load(&ply_config::default_path());
+        let pty = native_pty_system();
+        let pair = pty
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("openpty failed")?;
+
+        let shell = cfg
+            .shell
+            .program
+            .clone()
+            .or_else(|| std::env::var("SHELL").ok())
+            .unwrap_or_else(|| "/bin/sh".into());
+        let shell_name = std::path::Path::new(&shell)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let use_override = argv_override.is_some();
+        // On Apple Silicon, wrap the spawn in `/usr/bin/arch -arm64`. Why:
+        // portable-pty uses Rust's std::process::Command (fork+exec) and
+        // doesn't call `posix_spawnattr_setbinpref_np`, so when it execs
+        // a universal binary that has `arm64e + x86_64` slices but no
+        // plain `arm64` slice (notably `/bin/zsh` and `/bin/bash`),
+        // dyld picks x86_64 → Rosetta — which then breaks `brew install`
+        // (homebrew refuses x86_64 callers from its arm64 prefix) and
+        // any other tool that sniffs the running arch. Prepending
+        // `arch -arm64` forces an arm64-class child explicitly. The
+        // override path (used by ply-ai etc.) doesn't need this — those
+        // are ply binaries already known to be arm64.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let arch_prefix: &[&str] = &["/usr/bin/arch", "-arm64"];
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let arch_prefix: &[&str] = &[];
+
+        let mut cmd = match argv_override {
+            Some(argv) if !argv.is_empty() => {
+                let mut c = CommandBuilder::new(&argv[0]);
+                for a in &argv[1..] {
+                    c.arg(a);
+                }
+                c
+            }
+            _ if !arch_prefix.is_empty() => {
+                let mut c = CommandBuilder::new(arch_prefix[0]);
+                for a in &arch_prefix[1..] {
+                    c.arg(a);
+                }
+                c.arg(&shell);
+                c
+            }
+            _ => CommandBuilder::new(&shell),
+        };
+        // Login shell: on by default on macOS so `/etc/zprofile` runs
+        // `path_helper` and PATH matches Terminal.app / Ghostty. `[shell]
+        // login = false` opts out; `PLY_LOGIN_SHELL=1` forces it on.
+        if !use_override && (cfg.shell.login || std::env::var("PLY_LOGIN_SHELL").is_ok()) {
+            cmd.arg("-l");
+        }
+        // Diagnostic escape hatch: skip every rc file. Useful for isolating
+        // rendering bugs in heavy prompts (powerlevel10k etc.) from the
+        // terminal emulator itself.
+        if !use_override && std::env::var("PLY_NO_RC").is_ok() {
+            match shell_name {
+                "zsh" => {
+                    cmd.arg("--no-rcs");
+                    cmd.arg("--no-globalrcs");
+                }
+                "bash" => {
+                    cmd.arg("--noprofile");
+                    cmd.arg("--norc");
+                }
+                "fish" => {
+                    cmd.arg("--no-config");
+                }
+                _ => {}
+            }
+        }
+        // Start where the user expects: the directory the split came from
+        // or the saved one on restore, never wherever plyd was launched.
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let start_dir = cwd
+            .filter(|p| p.is_dir())
+            .or(home)
+            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+        cmd.cwd(start_dir);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        // Let user shells / prompt frameworks detect that they're running
+        // inside ply — useful for conditionally hiding prompt segments.
+        cmd.env("PLY", "1");
+        // Most image-preview / TUI tools env-sniff `TERM_PROGRAM` to decide
+        // whether to use the Kitty graphics protocol. Plyterm's implementation
+        // is feature-complete (transmit + a=p / a=d / a=q / cell coverage /
+        // X+Y offsets / LRU), so we advertise as a known supporter. Ghostty
+        // is the closest match behaviour-wise — its graphics support is
+        // Kitty-spec, it's not as widely fingerprinted as Kitty itself
+        // (which some tools probe for kitten-specific features we don't
+        // have), and we already share its dracula-ish defaults. Tools that
+        // truly need to know it's ply check `PLY=1` which we still set.
+        // `KITTY_WINDOW_ID` is the other common env-sniff target — present
+        // on any Kitty-spec terminal — so we set it too.
+        //
+        // The masquerade can be turned off via `PLY_TERM_PROGRAM=ply`
+        // (or any other value). Useful when a shell rc has a Ghostty
+        // integration block that conflicts with ply — drop back to
+        // `ply` to keep the env clean at the cost of image-preview
+        // tools needing manual configuration.
+        let term_program = std::env::var("PLY_TERM_PROGRAM").unwrap_or_else(|_| "ghostty".into());
+        cmd.env("TERM_PROGRAM", &term_program);
+        cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+        if term_program == "ghostty" || std::env::var("PLY_KITTY_HINT").is_ok() {
+            cmd.env("KITTY_WINDOW_ID", "ply");
+        }
+        // Shell integration (OSC 7 cwd + OSC 133 prompt marks) via a ZDOTDIR
+        // shim; `[shell] integration = false` turns it off.
+        if !use_override && cfg.shell.integration {
+            for (k, v) in crate::shell_integration::env_for(shell_name) {
+                cmd.env(k, v);
+            }
+        }
+        // Strip a few env vars that bleed in from whichever terminal launched
+        // ply, so the child shell starts close to a clean macOS Terminal.app
+        // / iTerm baseline. These specifically trigger node-version prompt
+        // segments to render unnecessarily.
+        for v in [
+            "NVM_DIR",
+            "NVM_BIN",
+            "NVM_INC",
+            "NVM_CD_FLAGS",
+            "NVM_RC_VERSION",
+            "NODE_VERSION",
+            "NODENV_VERSION",
+            "NODENV_ROOT",
+            "NODENV_SHELL",
+            "NODENV_HOOK_PATH",
+            "PNPM_HOME",
+            "PYENV_VERSION",
+            "PYENV_SHELL",
+            "RBENV_VERSION",
+            "RBENV_SHELL",
+            "GOENV_VERSION",
+        ] {
+            // CommandBuilder inherits the parent env; explicitly unset.
+            cmd.env_remove(v);
+        }
+        // Caller-supplied env (used by the AI sidecar to pass
+        // `PLY_AI_PROVIDER` / `PLY_AI_SEED` to `ply-ai`).
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        let child = pair.slave.spawn_command(cmd).context("spawn shell")?;
+        drop(pair.slave);
+
+        let writer = pair.master.take_writer().context("take writer")?;
+        let mut reader = pair.master.try_clone_reader().context("clone reader")?;
+
+        let term = Arc::new(std::sync::Mutex::new(ply_term::Term::new(rows, cols)));
+        let child_slot = Arc::new(std::sync::Mutex::new(Some(child)));
+
+        // PTY reader: blocking thread (portable-pty is sync). Feeds the
+        // daemon-side terminal and publishes Output. When the reader EOFs,
+        // it waits on the child and publishes PaneExit.
+        {
+            let events_tx = events_tx.clone();
+            let term = term.clone();
+            let child_slot = child_slot.clone();
+            std::thread::Builder::new()
+                .name(format!("plyd-pty-reader-{}", id.0))
+                .spawn(move || {
+                    // 32 KiB reads; when a read comes back full there is
+                    // almost certainly more queued (a `cat`, a build log), so
+                    // keep reading up to the coalesce cap before publishing —
+                    // one frame on the socket instead of dozens. A short read
+                    // (an echoed keystroke, a prompt) publishes immediately,
+                    // so interactive latency is untouched.
+                    const READ_BUF: usize = 32 * 1024;
+                    const COALESCE_CAP: usize = 256 * 1024;
+                    let mut buf = vec![0u8; READ_BUF];
+                    loop {
+                        match std::io::Read::read(&mut reader, &mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let mut chunk = buf[..n].to_vec();
+                                let mut last = n;
+                                while last == READ_BUF && chunk.len() < COALESCE_CAP {
+                                    match std::io::Read::read(&mut reader, &mut buf) {
+                                        Ok(0) => break,
+                                        Ok(m) => {
+                                            chunk.extend_from_slice(&buf[..m]);
+                                            last = m;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                if let Ok(mut t) = term.lock() {
+                                    t.feed(&chunk);
+                                    // The client's parser answers queries
+                                    // and renders images; ours just keeps
+                                    // state, so drop those side channels.
+                                    let _ = t.take_responses();
+                                    let _ = t.drain_kitty_images();
+                                }
+                                let _ = events_tx.send(SessionEvent::Output(id, chunk));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    // Reader closed — reap the child and announce.
+                    let mut taken = None;
+                    if let Ok(mut guard) = child_slot.lock() {
+                        taken = guard.take();
+                    }
+                    let status = match taken {
+                        Some(mut c) => c.wait().ok().map(|s| s.exit_code() as i32),
+                        None => None,
+                    };
+                    let _ = events_tx.send(SessionEvent::PaneExit(id, status));
+                })
+                .context("spawn pty reader thread")?;
+        }
+
+        Ok(Self {
+            id,
+            writer: Arc::new(Mutex::new(writer)),
+            master: Arc::new(Mutex::new(pair.master)),
+            child: child_slot,
+            term,
+        })
+    }
+
+    /// Working directory of the pane's foreground process (the shell, or
+    /// whatever it is running). Best-effort: `None` if the PTY is gone
+    /// or the OS won't tell us.
+    pub fn cwd(&self) -> Option<std::path::PathBuf> {
+        let master = self.master.try_lock().ok()?;
+        let fd = master.as_raw_fd()?;
+        // Foreground process group of the terminal, falling back to the
+        // child we spawned. The group leader's pid is the group id.
+        let fg = unsafe { libc::tcgetpgrp(fd) };
+        let pid = if fg > 0 {
+            fg
+        } else {
+            master.process_group_leader()?
+        };
+        drop(master);
+        proc_cwd(pid)
+    }
+
+    pub async fn write_input(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut w = self.writer.lock().await;
+        // The PTY writer is a plain blocking fd. If the child has stopped
+        // draining its input the write blocks; keep that off the async
+        // worker so other panes keep flowing.
+        tokio::task::block_in_place(|| {
+            w.write_all(bytes)?;
+            w.flush()
+        })
+    }
+
+    /// The reader thread has already reaped the child (EOF on the PTY).
+    pub fn has_exited(&self) -> bool {
+        self.child
+            .lock()
+            .map(|slot| slot.is_none())
+            .unwrap_or(false)
+    }
+
+    pub async fn resize(&self, rows: u16, cols: u16) {
+        if let Ok(mut t) = self.term.lock() {
+            t.resize(rows, cols);
+        }
+        let m = self.master.lock().await;
+        let _ = m.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+    }
+
+    pub fn kill(&self) {
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(c) = guard.as_mut()
+        {
+            let _ = c.kill();
+        }
+    }
+}
+
+/// One window (tab): its own pane tree, focus, zoom and sync state. Panes
+/// themselves live in `Session::panes`; a pane belongs to exactly one
+/// window's tree.
+pub struct Window {
+    pub name: String,
+    pub tree: PaneTree,
+    pub focused: PaneId,
+    pub zoomed: Option<PaneId>,
+    pub sync: bool,
+    /// Panes shown above the tree at their own rects (not in `tree`).
+    pub floating: Vec<FloatPane>,
+    pub floating_visible: bool,
+    /// Last preset applied via `layout`, so `layout next` can cycle.
+    pub preset: Option<ply_protocol::LayoutPreset>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FloatPane {
+    pub pane: PaneId,
+    pub rect: Rect,
+}
+
+impl Window {
+    fn new(name: String, pane: PaneId) -> Self {
+        Self {
+            name,
+            tree: PaneTree::single(pane),
+            focused: pane,
+            zoomed: None,
+            sync: false,
+            floating: Vec::new(),
+            floating_visible: false,
+            preset: None,
+        }
+    }
+
+    /// Tiled panes only.
+    fn leaves(&self) -> Vec<PaneId> {
+        leaves(&self.tree)
+    }
+
+    /// Tiled and floating panes.
+    pub fn all_panes(&self) -> Vec<PaneId> {
+        let mut v = self.leaves();
+        v.extend(self.floating.iter().map(|f| f.pane));
+        v
+    }
+
+    fn contains(&self, pane: PaneId) -> bool {
+        self.all_panes().contains(&pane)
+    }
+
+    fn is_floating(&self, pane: PaneId) -> bool {
+        self.floating.iter().any(|f| f.pane == pane)
+    }
+
+    /// Keep a float inside the window and at least a few cells big.
+    fn clamp_float(rect: Rect, win: Rect) -> Rect {
+        let w = rect.w.clamp(4, win.w.max(4));
+        let h = rect.h.clamp(2, win.h.max(2));
+        let x = rect.x.min(win.w.saturating_sub(w));
+        let y = rect.y.min(win.h.saturating_sub(h));
+        Rect::new(x, y, w, h)
+    }
+
+    /// Where a new float goes: 60% of the window, centred, cascaded a
+    /// little per existing float.
+    fn next_float_rect(&self, win: Rect) -> Rect {
+        let w = (win.w as u32 * 3 / 5).max(20).min(win.w as u32) as u16;
+        let h = (win.h as u32 * 3 / 5).max(6).min(win.h as u32) as u16;
+        let n = (self.floating.len() as u16 % 6) * 2;
+        let x = (win.w.saturating_sub(w)) / 2 + n;
+        let y = (win.h.saturating_sub(h)) / 2 + n;
+        Self::clamp_float(Rect::new(x, y, w, h), win)
+    }
+
+    /// Tiled layout (zoom-aware).
+    fn tiled_layout(&self, rect: Rect) -> Vec<(PaneId, Rect)> {
+        match self.zoomed {
+            Some(z) if self.leaves().contains(&z) => vec![(z, rect)],
+            _ => self.tree.layout(rect),
+        }
+    }
+
+    /// The rects actually shown: tiled, then visible floats (drawn on top).
+    fn effective_layout(&self, rect: Rect) -> Vec<(PaneId, Rect)> {
+        let mut v = self.tiled_layout(rect);
+        if self.floating_visible {
+            for f in &self.floating {
+                let r = Self::clamp_float(f.rect, rect);
+                v.push((f.pane, Rect::new(rect.x + r.x, rect.y + r.y, r.w, r.h)));
+            }
+        }
+        v
+    }
+
+    fn snapshot(&self) -> ply_protocol::WindowSnapshot {
+        ply_protocol::WindowSnapshot {
+            name: self.name.clone(),
+            tree: to_wire(&self.tree),
+            focused: self.focused,
+            zoomed: self.zoomed.filter(|z| self.leaves().contains(z)),
+            sync: self.sync,
+            floating: self
+                .floating
+                .iter()
+                .map(|f| ply_protocol::FloatSnapshot {
+                    pane: f.pane,
+                    x: f.rect.x,
+                    y: f.rect.y,
+                    w: f.rect.w,
+                    h: f.rect.h,
+                })
+                .collect(),
+            floating_visible: self.floating_visible,
+        }
+    }
+}
+
+pub struct Session {
+    #[allow(dead_code)]
+    pub name: String,
+    /// Tab order. Never empty.
+    pub windows: Vec<Window>,
+    pub active: usize,
+    pub panes: HashMap<PaneId, Arc<Pane>>,
+    pub cols: u16,
+    pub rows: u16,
+    pub events_tx: broadcast::Sender<SessionEvent>,
+    /// User-set labels per pane (empty entries means "no override").
+    pub pane_names: HashMap<PaneId, String>,
+    /// Window size of every attached client, by connection id. The
+    /// session runs at the smallest of them (tmux semantics) so a second,
+    /// smaller window doesn't cut off what the first one shows.
+    pub client_sizes: HashMap<u64, (u16, u16)>,
+    /// What each attached client is looking at. Two windows on one
+    /// session can sit on different ply windows / panes; `active` and
+    /// `Window::focused` remain the session default (last activity),
+    /// used for new attaches and persistence.
+    pub client_focus: HashMap<u64, PaneId>,
+}
+
+impl Session {
+    /// The pane this client is looking at: its own focus while that pane
+    /// exists, else the session default.
+    pub fn focused_for(&self, conn: u64) -> PaneId {
+        self.client_focus
+            .get(&conn)
+            .copied()
+            .filter(|p| self.window_of(*p).is_some())
+            .unwrap_or_else(|| self.focused())
+    }
+
+    pub fn active_for(&self, conn: u64) -> usize {
+        self.window_of(self.focused_for(conn))
+            .unwrap_or_else(|| self.active.min(self.windows.len().saturating_sub(1)))
+    }
+
+    pub fn win_for(&self, conn: u64) -> &Window {
+        &self.windows[self.active_for(conn)]
+    }
+
+    pub fn win_for_mut(&mut self, conn: u64) -> &mut Window {
+        let i = self.active_for(conn);
+        &mut self.windows[i]
+    }
+
+    /// Focus `pane` for this client; the session default follows.
+    /// Returns false if the pane doesn't exist.
+    pub fn set_focus(&mut self, conn: u64, pane: PaneId) -> bool {
+        let Some(wi) = self.window_of(pane) else {
+            return false;
+        };
+        self.client_focus.insert(conn, pane);
+        self.active = wi;
+        self.windows[wi].focused = pane;
+        // Focusing a stacked pane brings it to the front of its stack.
+        self.windows[wi].tree.set_stack_active(pane);
+        true
+    }
+
+    pub fn set_active(&mut self, conn: u64, wi: usize) -> bool {
+        if wi >= self.windows.len() {
+            return false;
+        }
+        let pane = self.windows[wi].focused;
+        self.set_focus(conn, pane)
+    }
+
+    /// Clients that were on a pane that just went away move to `to`.
+    fn refocus_clients(&mut self, from: PaneId, to: PaneId) {
+        for f in self.client_focus.values_mut() {
+            if *f == from {
+                *f = to;
+            }
+        }
+    }
+
+    /// The layout as one client sees it: its own window and focus.
+    pub fn snapshot_for(&self, conn: u64) -> LayoutSnapshot {
+        let mut snap = self.snapshot();
+        let focused = self.focused_for(conn);
+        let active = self.active_for(conn);
+        if let Some(w) = snap.windows.get_mut(active) {
+            w.focused = focused;
+            snap.tree = w.tree.clone();
+        }
+        snap.active = active;
+        snap.focused = focused;
+        snap
+    }
+
+    /// Record a client's window size; returns true if the session's
+    /// effective size changed.
+    pub fn set_client_size(&mut self, conn: u64, cols: u16, rows: u16) -> bool {
+        self.client_sizes.insert(conn, (cols.max(1), rows.max(1)));
+        self.recompute_size()
+    }
+
+    /// Forget a client; returns true if the effective size changed.
+    pub fn drop_client(&mut self, conn: u64) -> bool {
+        self.client_focus.remove(&conn);
+        if self.client_sizes.remove(&conn).is_none() {
+            return false;
+        }
+        self.recompute_size()
+    }
+
+    fn recompute_size(&mut self) -> bool {
+        let Some((cols, rows)) = self
+            .client_sizes
+            .values()
+            .copied()
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+        else {
+            return false;
+        };
+        let changed = cols != self.cols || rows != self.rows;
+        self.cols = cols;
+        self.rows = rows;
+        changed
+    }
+
+    pub fn rect(&self) -> Rect {
+        Rect::new(0, 0, self.cols, self.rows)
+    }
+
+    pub fn win(&self) -> &Window {
+        &self.windows[self.active.min(self.windows.len().saturating_sub(1))]
+    }
+
+    pub fn focused(&self) -> PaneId {
+        self.win().focused
+    }
+
+    /// Index of the window holding `pane`.
+    pub fn window_of(&self, pane: PaneId) -> Option<usize> {
+        self.windows.iter().position(|w| w.contains(pane))
+    }
+
+    /// Panes of the active window that keyboard input should reach: all
+    /// of them when sync is on, else just `pane`.
+    pub fn input_targets(&self, pane: PaneId) -> Vec<PaneId> {
+        let Some(w) = self.window_of(pane).map(|i| &self.windows[i]) else {
+            return vec![pane];
+        };
+        if w.sync { w.leaves() } else { vec![pane] }
+    }
+
+    /// Take a dead pane out of whichever window holds it. A window whose
+    /// last pane dies is removed (unless it is the only window — then the
+    /// session keeps its empty shell slot, as before). Returns whether
+    /// the layout changed.
+    pub fn remove_pane(&mut self, id: PaneId) -> bool {
+        let Some(wi) = self.window_of(id) else {
+            self.panes.remove(&id);
+            return false;
+        };
+        if let Some(fi) = self.windows[wi].floating.iter().position(|f| f.pane == id) {
+            self.windows[wi].floating.remove(fi);
+            self.panes.remove(&id);
+            let w = &mut self.windows[wi];
+            let next = w
+                .floating
+                .first()
+                .filter(|_| w.floating_visible)
+                .map(|f| f.pane)
+                .or_else(|| leaves(&w.tree).first().copied())
+                .unwrap_or(id);
+            if w.focused == id {
+                w.focused = next;
+            }
+            self.refocus_clients(id, next);
+            return true;
+        }
+        let closed_in_tree = self.windows[wi].tree.close(id);
+        if !closed_in_tree {
+            if self.windows.len() == 1 {
+                return false;
+            }
+            self.windows.remove(wi);
+            self.panes.remove(&id);
+            if self.active >= self.windows.len() {
+                self.active = self.windows.len() - 1;
+            } else if self.active > wi {
+                self.active -= 1;
+            }
+            return true;
+        }
+        self.panes.remove(&id);
+        let w = &mut self.windows[wi];
+        let next = leaves(&w.tree).first().copied().unwrap_or(id);
+        if w.focused == id {
+            w.focused = next;
+        }
+        if w.zoomed == Some(id) {
+            w.zoomed = None;
+        }
+        self.refocus_clients(id, next);
+        true
+    }
+
+    /// Name for a new window: the lowest unused number.
+    fn next_window_name(&self) -> String {
+        let mut n = self.windows.len() + 1;
+        loop {
+            let name = n.to_string();
+            if !self.windows.iter().any(|w| w.name == name) {
+                return name;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn snapshot(&self) -> LayoutSnapshot {
+        // Strip empty labels so the client doesn't paint blank names.
+        let pane_names = self
+            .pane_names
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        let cwds = self
+            .panes
+            .iter()
+            .filter_map(|(id, p)| p.cwd().map(|c| (*id, c.to_string_lossy().into_owned())))
+            .collect();
+        let active = self.active.min(self.windows.len().saturating_sub(1));
+        LayoutSnapshot {
+            tree: to_wire(&self.win().tree),
+            focused: self.focused(),
+            cols: self.cols,
+            rows: self.rows,
+            pane_names,
+            cwds,
+            windows: self.windows.iter().map(Window::snapshot).collect(),
+            active,
+        }
+    }
+
+    /// Resize every window's visible panes to the session rect. All
+    /// windows, not just the active one: attached clients may be looking
+    /// at different windows of the same session.
+    pub async fn apply_layout(&self) {
+        for w in &self.windows {
+            for (pane_id, r) in w.effective_layout(self.rect()) {
+                if let Some(p) = self.panes.get(&pane_id) {
+                    p.resize(r.h.max(1), r.w.max(1)).await;
+                }
+            }
+        }
+    }
+
+    /// A clean re-render of every pane's screen, for a client that is
+    /// attaching or resyncing.
+    pub fn screen_dumps(&self) -> Vec<(PaneId, Vec<u8>)> {
+        self.panes
+            .iter()
+            .filter_map(|(id, p)| p.term.lock().ok().map(|t| (*id, t.dump_state())))
+            .collect()
+    }
+}
+
+pub struct Mux {
+    sessions: HashMap<String, Arc<Mutex<Session>>>,
+    next_pane: AtomicU64,
+    storage: Arc<Storage>,
+}
+
+impl Mux {
+    pub fn new(storage: Arc<Storage>) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            next_pane: AtomicU64::new(0),
+            storage,
+        }
+    }
+
+    pub fn alloc_pane_id(&self) -> PaneId {
+        PaneId(self.next_pane.fetch_add(1, Ordering::SeqCst))
+    }
+
+    pub fn storage(&self) -> Arc<Storage> {
+        self.storage.clone()
+    }
+
+    pub fn get_or_create(
+        &mut self,
+        name: &str,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Arc<Mutex<Session>>> {
+        if let Some(s) = self.sessions.get(name) {
+            return Ok(s.clone());
+        }
+
+        let (events_tx, _) = broadcast::channel::<SessionEvent>(SESSION_EVENT_CAPACITY);
+        let saved = self.storage.load_layout(name).ok().flatten();
+
+        let session = if let Some(saved) = saved {
+            self.recreate_from_saved(name, &saved, rows, cols, events_tx.clone())?
+        } else {
+            self.create_fresh(name, rows, cols, events_tx.clone())?
+        };
+
+        // Persist the initial layout so a daemon restart can find this session.
+        persist(&self.storage, &session);
+
+        let arc = Arc::new(Mutex::new(session));
+        self.sessions.insert(name.to_string(), arc.clone());
+
+        // Supervisor: listens for PaneExit and closes the pane in the tree.
+        let supervisor_arc = arc.clone();
+        let storage = self.storage.clone();
+        tokio::spawn(supervisor(supervisor_arc, storage));
+
+        // Periodic scrollback flush so reattach after a daemon crash sees recent
+        // output, not just state from the last layout mutation.
+        let flush_arc = arc.clone();
+        let flush_storage = self.storage.clone();
+        tokio::spawn(periodic_flush(flush_arc, flush_storage));
+
+        Ok(arc)
+    }
+
+    fn create_fresh(
+        &self,
+        name: &str,
+        rows: u16,
+        cols: u16,
+        events_tx: broadcast::Sender<SessionEvent>,
+    ) -> Result<Session> {
+        let pane_id = self.alloc_pane_id();
+        let pane = Pane::spawn(pane_id, rows, cols, events_tx.clone())?;
+        let mut panes = HashMap::new();
+        panes.insert(pane_id, Arc::new(pane));
+        Ok(Session {
+            name: name.to_string(),
+            windows: vec![Window::new("1".into(), pane_id)],
+            active: 0,
+            panes,
+            cols,
+            rows,
+            events_tx,
+            pane_names: HashMap::new(),
+            client_sizes: HashMap::new(),
+            client_focus: HashMap::new(),
+        })
+    }
+
+    fn recreate_from_saved(
+        &self,
+        name: &str,
+        saved: &LayoutSnapshot,
+        rows: u16,
+        cols: u16,
+        events_tx: broadcast::Sender<SessionEvent>,
+    ) -> Result<Session> {
+        // Storage always hands us at least one window (older shapes are
+        // wrapped on decode). Respawn every pane of every window in its
+        // saved cwd and rebuild each tree with the new ids.
+        let mut mapping: HashMap<PaneId, PaneId> = HashMap::new();
+        let mut panes: HashMap<PaneId, Arc<Pane>> = HashMap::new();
+        let saved_trees: Vec<PaneTree> = saved
+            .windows
+            .iter()
+            .map(|w| ply_mux::from_wire(&w.tree))
+            .collect();
+        let float_ids: Vec<PaneId> = saved
+            .windows
+            .iter()
+            .flat_map(|w| w.floating.iter().map(|f| f.pane))
+            .collect();
+        for old_id in saved_trees.iter().flat_map(leaves).chain(float_ids) {
+            if mapping.contains_key(&old_id) {
+                continue;
+            }
+            let new_id = self.alloc_pane_id();
+            mapping.insert(old_id, new_id);
+            let cwd = saved.cwds.get(&old_id).map(std::path::PathBuf::from);
+            let pane = Pane::spawn_in(new_id, rows, cols, events_tx.clone(), cwd)?;
+            panes.insert(new_id, Arc::new(pane));
+        }
+        let mut windows: Vec<Window> = saved
+            .windows
+            .iter()
+            .zip(saved_trees.iter())
+            .map(|(w, tree)| {
+                let new_tree = remap_tree(tree, &mapping);
+                let ls = leaves(&new_tree);
+                let focused = mapping
+                    .get(&w.focused)
+                    .copied()
+                    .filter(|f| ls.contains(f))
+                    .or_else(|| ls.first().copied())
+                    .expect("window has at least one pane");
+                let floating: Vec<FloatPane> = w
+                    .floating
+                    .iter()
+                    .filter_map(|f| {
+                        mapping.get(&f.pane).map(|id| FloatPane {
+                            pane: *id,
+                            rect: Rect::new(f.x, f.y, f.w, f.h),
+                        })
+                    })
+                    .collect();
+                let focused = mapping
+                    .get(&w.focused)
+                    .copied()
+                    .filter(|f| floating.iter().any(|fl| fl.pane == *f))
+                    .unwrap_or(focused);
+                Window {
+                    name: w.name.clone(),
+                    tree: new_tree,
+                    focused,
+                    zoomed: None,
+                    sync: w.sync,
+                    floating,
+                    floating_visible: w.floating_visible,
+                    preset: None,
+                }
+            })
+            .collect();
+        if windows.is_empty() {
+            let pane_id = self.alloc_pane_id();
+            let pane = Pane::spawn(pane_id, rows, cols, events_tx.clone())?;
+            panes.insert(pane_id, Arc::new(pane));
+            windows.push(Window::new("1".into(), pane_id));
+        }
+        let active = saved.active.min(windows.len() - 1);
+        let pane_names = saved
+            .pane_names
+            .iter()
+            .filter_map(|(old, name)| mapping.get(old).map(|new| (*new, name.clone())))
+            .collect();
+        Ok(Session {
+            name: name.to_string(),
+            windows,
+            active,
+            panes,
+            cols,
+            rows,
+            events_tx,
+            pane_names,
+            client_sizes: HashMap::new(),
+            client_focus: HashMap::new(),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn list_in_memory(&self) -> Vec<String> {
+        self.sessions.keys().cloned().collect()
+    }
+
+    /// Snapshot of `(name, Arc<Mutex<Session>>)` for every in-memory session.
+    /// Each handle is independently lockable, so the caller can drop the mux
+    /// lock and then walk each session in turn.
+    /// Write every session's layout + replay to disk. Used right before
+    /// the daemon exits on purpose (version mismatch) so the client that
+    /// spawns the replacement finds everything where it was.
+    pub async fn persist_all(&self) {
+        for (_, s) in self.snapshot_handles() {
+            let s = s.lock().await;
+            persist(&self.storage, &s);
+        }
+    }
+
+    pub fn snapshot_handles(&self) -> Vec<(String, Arc<Mutex<Session>>)> {
+        self.sessions
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Rename a session both in-memory and in storage. Returns:
+    ///   - `Ok(true)` if the rename happened
+    ///   - `Err` if `new` already exists OR `old` doesn't exist anywhere
+    pub async fn rename(&mut self, old: &str, new: &str) -> Result<bool> {
+        if new.is_empty() {
+            anyhow::bail!("new name cannot be empty");
+        }
+        if old == new {
+            return Ok(false);
+        }
+        if self.sessions.contains_key(new) {
+            anyhow::bail!("a session named {new:?} is already running");
+        }
+        // Disk side first — preserves layout/replays even if no one is attached.
+        let on_disk = self.storage.rename_session(old, new)?;
+        let in_mem_arc = self.sessions.remove(old);
+        if let Some(arc) = in_mem_arc.as_ref() {
+            {
+                let mut s = arc.lock().await;
+                s.name = new.to_string();
+            }
+            self.sessions.insert(new.to_string(), arc.clone());
+        }
+        let in_mem = in_mem_arc.is_some();
+        if !in_mem && !on_disk {
+            anyhow::bail!("no session named {old:?}");
+        }
+        // Persist the renamed in-memory session immediately. If it was
+        // never flushed before the rename (rename_session would have
+        // returned `false`), this is the first time it lands on disk.
+        // Either way, we don't want to depend on the 2s periodic flush
+        // surviving a kill window.
+        if let Some(arc) = in_mem_arc.as_ref() {
+            let s = arc.lock().await;
+            if let Err(e) = self.storage.save_layout(new, &s.snapshot()) {
+                tracing::warn!(error = ?e, "save session rename");
+            }
+        }
+        Ok(true)
+    }
+
+    /// Delete a session both in-memory and on disk. Kills any live shells
+    /// belonging to its panes. Returns:
+    ///   - `Ok(true)` if the session existed in memory or on disk and was
+    ///     removed
+    ///   - `Ok(false)` if no session by that name existed anywhere
+    ///   - `Err` if the on-disk delete failed (in-memory removal still happens)
+    pub async fn delete(&mut self, name: &str) -> Result<bool> {
+        let in_mem_arc = self.sessions.remove(name);
+        // Kill the shells so PTYs close cleanly. Drop the Session afterwards.
+        if let Some(arc) = in_mem_arc.as_ref() {
+            let sess = arc.lock().await;
+            for pane in sess.panes.values() {
+                pane.kill();
+            }
+        }
+        let in_mem = in_mem_arc.is_some();
+        let on_disk = self.storage.load_layout(name).ok().flatten().is_some();
+        if on_disk {
+            self.storage.delete_session(name)?;
+        }
+        Ok(in_mem || on_disk)
+    }
+
+    /// Drop every in-memory session (killing all shells) and wipe the
+    /// on-disk layouts + replay buffers. Returns the set of names
+    /// we destroyed so the connection layer can decide what to do
+    /// for the still-attached client.
+    pub async fn clear_all(&mut self) -> Result<Vec<String>> {
+        let names: Vec<String> = self.sessions.keys().cloned().collect();
+        for arc in self.sessions.values() {
+            let sess = arc.lock().await;
+            for pane in sess.panes.values() {
+                pane.kill();
+            }
+        }
+        self.sessions.clear();
+        self.storage.clear_all_sessions()?;
+        Ok(names)
+    }
+}
+
+fn remap_tree(tree: &PaneTree, mapping: &HashMap<PaneId, PaneId>) -> PaneTree {
+    match tree {
+        PaneTree::Leaf(id) => PaneTree::Leaf(*mapping.get(id).unwrap_or(id)),
+        PaneTree::Split { dir, ratio, a, b } => PaneTree::Split {
+            dir: *dir,
+            ratio: *ratio,
+            a: Box::new(remap_tree(a, mapping)),
+            b: Box::new(remap_tree(b, mapping)),
+        },
+        PaneTree::Stack { panes, active } => PaneTree::Stack {
+            panes: panes
+                .iter()
+                .map(|id| *mapping.get(id).unwrap_or(id))
+                .collect(),
+            active: *active,
+        },
+    }
+}
+
+/// Save the current snapshot + replay buffers to storage. Logs (doesn't fail)
+/// on errors so the daemon stays up if disk is misbehaving.
+/// Current working directory of `pid`.
+#[cfg(target_os = "macos")]
+fn proc_cwd(pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    // `vip_path` is `[[c_char; 32]; 32]` = one MAXPATHLEN NUL-terminated
+    // buffer split for libc's MSRV; treat it as flat bytes.
+    let raw: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            info.pvi_cdir.vip_path.as_ptr() as *const u8,
+            std::mem::size_of_val(&info.pvi_cdir.vip_path),
+        )
+    };
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    if end == 0 {
+        return None;
+    }
+    Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+        &raw[..end],
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn proc_cwd(pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn proc_cwd(_pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    None
+}
+
+fn persist(storage: &Storage, session: &Session) {
+    if let Err(e) = storage.save_layout(&session.name, &session.snapshot()) {
+        tracing::warn!(error = ?e, name = %session.name, "save layout failed");
+    }
+}
+
+/// Re-save the layout every few seconds if anything in it moved — the
+/// pane cwds change as the user `cd`s around and there's no event for
+/// that. Skipped when the snapshot is byte-identical so idle sessions
+/// cost nothing on disk.
+async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last: Vec<u8> = Vec::new();
+    loop {
+        tick.tick().await;
+        let (name, snap) = {
+            let s = session.lock().await;
+            (s.name.clone(), s.snapshot())
+        };
+        let Ok(bytes) = postcard::to_allocvec(&snap) else {
+            continue;
+        };
+        if bytes == last {
+            continue;
+        }
+        if let Err(e) = storage.save_layout(&name, &snap) {
+            tracing::warn!(error = ?e, %name, "periodic save_layout failed");
+        } else {
+            last = bytes;
+        }
+    }
+}
+
+async fn supervisor(session_arc: Arc<Mutex<Session>>, storage: Arc<Storage>) {
+    let mut rx = {
+        let s = session_arc.lock().await;
+        s.events_tx.subscribe()
+    };
+    loop {
+        match rx.recv().await {
+            Ok(SessionEvent::PaneExit(id, _)) => {
+                let mut s = session_arc.lock().await;
+                if !s.remove_pane(id) {
+                    continue;
+                }
+                s.apply_layout().await;
+                // Disk first: a client may act on the Layout (or the daemon may
+                // die) before the commit otherwise.
+                persist(&storage, &s);
+                let _ = s.events_tx.send(SessionEvent::Layout);
+            }
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Closed) => break,
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                // We may have missed a PaneExit. Anything whose child has
+                // already been reaped but is still in the tree is dead;
+                // close it now rather than leave a zombie pane forever.
+                let mut s = session_arc.lock().await;
+                let dead: Vec<PaneId> = s
+                    .panes
+                    .iter()
+                    .filter(|(_, p)| p.has_exited())
+                    .map(|(id, _)| *id)
+                    .collect();
+                let mut changed = false;
+                for id in dead {
+                    changed |= s.remove_pane(id);
+                }
+                if changed {
+                    s.apply_layout().await;
+                    // Disk first: a client may act on the Layout (or the daemon may
+                    // die) before the commit otherwise.
+                    persist(&storage, &s);
+                    let _ = s.events_tx.send(SessionEvent::Layout);
+                }
+            }
+        }
+    }
+}
+
+pub async fn split_pane(
+    mux: &Arc<Mutex<Mux>>,
+    session: &Arc<Mutex<Session>>,
+    from: PaneId,
+    dir: SplitDir,
+    cmd: Option<Vec<String>>,
+    env: Vec<(String, String)>,
+    conn: u64,
+) -> Result<PaneId> {
+    let (new_id, storage) = {
+        let m = mux.lock().await;
+        (m.alloc_pane_id(), m.storage())
+    };
+    let events_tx = {
+        let s = session.lock().await;
+        s.events_tx.clone()
+    };
+    let (rows, cols, cwd) = {
+        let s = session.lock().await;
+        let cwd = s.panes.get(&from).and_then(|p| p.cwd());
+        (s.rows, s.cols, cwd)
+    };
+    let pane = Pane::spawn_with(new_id, rows, cols, events_tx, cmd, &env, cwd)?;
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(from) else {
+        anyhow::bail!("split: pane {from} not found");
+    };
+    if s.windows[wi].is_floating(from) {
+        // Splitting from a float cascades another float instead.
+        let rect = s.windows[wi].next_float_rect(s.rect());
+        s.windows[wi]
+            .floating
+            .push(FloatPane { pane: new_id, rect });
+        s.windows[wi].floating_visible = true;
+    } else if !s.windows[wi].tree.split(from, new_id, dir) {
+        anyhow::bail!("split: pane {from} not found");
+    }
+    s.panes.insert(new_id, Arc::new(pane));
+    s.windows[wi].zoomed = None;
+    s.set_focus(conn, new_id);
+    s.apply_layout().await;
+    // Disk first: a client may act on the Layout (or the daemon may
+    // die) before the commit otherwise.
+    persist(&storage, &s);
+    let _ = s.events_tx.send(SessionEvent::Layout);
+    Ok(new_id)
+}
+
+pub async fn close_pane(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+) -> Result<()> {
+    let kill_target = {
+        let s = session.lock().await;
+        s.panes.get(&pane).cloned()
+    };
+    // Killing the child triggers the reader to EOF; the supervisor handles
+    // tree-close + layout broadcast on the resulting PaneExit. We don't mutate
+    // the tree here, so requests are idempotent.
+    if let Some(p) = kill_target {
+        p.kill();
+    } else {
+        tracing::debug!(?pane, "close: pane not found");
+    }
+    let _ = storage;
+    Ok(())
+}
+
+pub async fn focus_pane(session: &Arc<Mutex<Session>>, pane: PaneId, conn: u64) -> Result<()> {
+    let mut s = session.lock().await;
+    if s.set_focus(conn, pane) {
+        let _ = s.events_tx.send(SessionEvent::Layout);
+    }
+    Ok(())
+}
+
+pub async fn focus_move(
+    session: &Arc<Mutex<Session>>,
+    dir: ply_protocol::FocusMove,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let mux_dir = match dir {
+        ply_protocol::FocusMove::Left => ply_mux::FocusDir::Left,
+        ply_protocol::FocusMove::Right => ply_mux::FocusDir::Right,
+        ply_protocol::FocusMove::Up => ply_mux::FocusDir::Up,
+        ply_protocol::FocusMove::Down => ply_mux::FocusDir::Down,
+    };
+    let rect = s.rect();
+    let focused = s.focused_for(conn);
+    let w = s.win_for(conn);
+    // Up / down inside a stack walks the stack before leaving it.
+    if !w.is_floating(focused)
+        && let Some((panes, active)) = w.tree.stack_of(focused)
+    {
+        let next = match mux_dir {
+            ply_mux::FocusDir::Up if active > 0 => Some(panes[active - 1]),
+            ply_mux::FocusDir::Down if active + 1 < panes.len() => Some(panes[active + 1]),
+            _ => None,
+        };
+        if let Some(next) = next {
+            s.set_focus(conn, next);
+            s.apply_layout().await;
+            let _ = s.events_tx.send(SessionEvent::Layout);
+            return Ok(());
+        }
+    }
+    // In the floating layer, move among floats; otherwise among tiles.
+    let candidates: Vec<(PaneId, Rect)> = if w.floating_visible && w.is_floating(focused) {
+        w.effective_layout(rect)
+            .into_iter()
+            .filter(|(id, _)| w.is_floating(*id))
+            .collect()
+    } else {
+        w.tiled_layout(rect)
+    };
+    if let Some(next) = ply_mux::neighbor_in(&candidates, focused, mux_dir) {
+        s.set_focus(conn, next);
+        let _ = s.events_tx.send(SessionEvent::Layout);
+    }
+    Ok(())
+}
+
+/// Toggle: split a stacked pane back out, or stack a plain pane with
+/// its sibling.
+pub async fn stack_pane(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(pane) else {
+        anyhow::bail!("no such pane: {pane}");
+    };
+    if s.windows[wi].is_floating(pane) {
+        anyhow::bail!("floating panes can't be stacked");
+    }
+    let rect = s.rect();
+    let tree = &mut s.windows[wi].tree;
+    let stacked = tree.stack_of(pane).is_some();
+    let ok = if stacked {
+        // Where the stack sits decides which way it splits out.
+        let slot = tree
+            .layout(rect)
+            .into_iter()
+            .find(|(id, _)| *id == pane)
+            .map(|(_, r)| r)
+            .unwrap_or(rect);
+        tree.unstack(pane, slot)
+    } else {
+        tree.stack_with_sibling(pane)
+    };
+    if !ok {
+        anyhow::bail!(if stacked {
+            "pane is not stacked"
+        } else {
+            "no leaf or stack next to this pane to stack with (split first)"
+        });
+    }
+    s.windows[wi].zoomed = None;
+    s.set_focus(conn, pane);
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+/// Spawn a shell stacked on the focused pane.
+pub async fn new_stacked_pane(
+    mux: &Arc<Mutex<Mux>>,
+    session: &Arc<Mutex<Session>>,
+    conn: u64,
+) -> Result<()> {
+    let (new_id, storage) = {
+        let m = mux.lock().await;
+        (m.alloc_pane_id(), m.storage())
+    };
+    let (rows, cols, cwd, events_tx, from) = {
+        let s = session.lock().await;
+        let from = s.focused_for(conn);
+        let cwd = s.panes.get(&from).and_then(|p| p.cwd());
+        (s.rows, s.cols, cwd, s.events_tx.clone(), from)
+    };
+    let pane = Pane::spawn_in(new_id, rows, cols, events_tx, cwd)?;
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(from) else {
+        anyhow::bail!("focused pane vanished");
+    };
+    if s.windows[wi].is_floating(from) {
+        anyhow::bail!("floating panes can't be stacked");
+    }
+    if !s.windows[wi].tree.push_stacked(from, new_id) {
+        anyhow::bail!("could not stack on pane {from}");
+    }
+    s.panes.insert(new_id, Arc::new(pane));
+    s.windows[wi].zoomed = None;
+    s.set_focus(conn, new_id);
+    layout_changed(&s, &storage).await;
+    Ok(())
+}
+
+/// Move within the focused pane's stack.
+pub async fn stack_cycle(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    delta: i32,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let focused = s.focused_for(conn);
+    let w = s.win_for(conn);
+    let Some((panes, active)) = w.tree.stack_of(focused) else {
+        anyhow::bail!("focused pane is not in a stack");
+    };
+    let n = panes.len() as i32;
+    let next = panes[((active as i32 + delta).rem_euclid(n)) as usize];
+    s.set_focus(conn, next);
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+pub async fn resize_split(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+    dir: SplitDir,
+    delta: f32,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(pane) else {
+        return Ok(());
+    };
+    if s.windows[wi].tree.resize(pane, dir, delta) {
+        s.apply_layout().await;
+        let _ = s.events_tx.send(SessionEvent::Layout);
+        persist(storage, &s);
+    }
+    Ok(())
+}
+
+pub async fn resize_window(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    conn: u64,
+    cols: u16,
+    rows: u16,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    if !s.set_client_size(conn, cols, rows) {
+        // Another client is smaller; this one just learns the session size.
+        let _ = s.events_tx.send(SessionEvent::Layout);
+        return Ok(());
+    }
+    s.apply_layout().await;
+    let _ = s.events_tx.send(SessionEvent::Layout);
+    persist(storage, &s);
+    Ok(())
+}
+
+/// A client went away (or moved to another session): drop its size and
+/// let the remaining clients grow back if it was the smallest.
+pub async fn detach_client(session: &Arc<Mutex<Session>>, storage: &Arc<Storage>, conn: u64) {
+    let mut s = session.lock().await;
+    if s.drop_client(conn) {
+        s.apply_layout().await;
+        let _ = s.events_tx.send(SessionEvent::Layout);
+        persist(storage, &s);
+    }
+}
+
+/// Broadcast the layout after a window-level change and persist it.
+async fn layout_changed(s: &Session, storage: &Storage) {
+    s.apply_layout().await;
+    persist(storage, s);
+    let _ = s.events_tx.send(SessionEvent::Layout);
+}
+
+/// New window with one shell, started in the focused pane's cwd.
+pub async fn new_window(
+    mux: &Arc<Mutex<Mux>>,
+    session: &Arc<Mutex<Session>>,
+    conn: u64,
+) -> Result<()> {
+    let (new_id, storage) = {
+        let m = mux.lock().await;
+        (m.alloc_pane_id(), m.storage())
+    };
+    let (rows, cols, cwd, events_tx) = {
+        let s = session.lock().await;
+        let cwd = s.panes.get(&s.focused_for(conn)).and_then(|p| p.cwd());
+        (s.rows, s.cols, cwd, s.events_tx.clone())
+    };
+    let pane = Pane::spawn_in(new_id, rows, cols, events_tx, cwd)?;
+    let mut s = session.lock().await;
+    s.panes.insert(new_id, Arc::new(pane));
+    let name = s.next_window_name();
+    s.windows.push(Window::new(name, new_id));
+    let last = s.windows.len() - 1;
+    s.set_active(conn, last);
+    layout_changed(&s, &storage).await;
+    Ok(())
+}
+
+/// Close a window: kills its shells. The supervisor's PaneExit handling
+/// removes the panes; the window itself goes now so the client sees the
+/// tab disappear immediately. Closing the only window closes its panes
+/// and leaves a fresh one, like `ply delete` would but in place.
+pub async fn close_window(
+    mux: &Arc<Mutex<Mux>>,
+    session: &Arc<Mutex<Session>>,
+    index: Option<usize>,
+    conn: u64,
+) -> Result<()> {
+    let storage = mux.lock().await.storage();
+    let mut s = session.lock().await;
+    let wi = index.unwrap_or(s.active_for(conn));
+    if wi >= s.windows.len() {
+        anyhow::bail!("no window {wi}");
+    }
+    let doomed = s.windows[wi].all_panes();
+    let was_viewing = s.active_for(conn) == wi;
+    if s.windows.len() == 1 {
+        // Replace rather than remove: a session always has a window.
+        let (new_id, cwd) = {
+            let m = mux.lock().await;
+            (
+                m.alloc_pane_id(),
+                s.panes.get(&s.focused_for(conn)).and_then(|p| p.cwd()),
+            )
+        };
+        let pane = Pane::spawn_in(new_id, s.rows, s.cols, s.events_tx.clone(), cwd)?;
+        s.panes.insert(new_id, Arc::new(pane));
+        s.windows[0] = Window::new("1".into(), new_id);
+        s.set_active(conn, 0);
+    } else {
+        s.windows.remove(wi);
+        if s.active >= s.windows.len() {
+            s.active = s.windows.len() - 1;
+        } else if s.active > wi {
+            s.active -= 1;
+        }
+        if was_viewing {
+            let ni = wi.min(s.windows.len() - 1);
+            s.set_active(conn, ni);
+        }
+    }
+    for id in doomed {
+        if let Some(p) = s.panes.remove(&id) {
+            p.kill();
+        }
+        s.pane_names.remove(&id);
+    }
+    layout_changed(&s, &storage).await;
+    Ok(())
+}
+
+pub async fn focus_window(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    index: usize,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    if index >= s.windows.len() {
+        anyhow::bail!("no window {index}");
+    }
+    s.set_active(conn, index);
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+pub async fn cycle_window(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    delta: i32,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let n = s.windows.len() as i32;
+    let ni = ((s.active_for(conn) as i32 + delta).rem_euclid(n)) as usize;
+    s.set_active(conn, ni);
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+pub async fn rename_window(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    index: Option<usize>,
+    name: String,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let wi = index.unwrap_or(s.active_for(conn));
+    if wi >= s.windows.len() {
+        anyhow::bail!("no window {wi}");
+    }
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        anyhow::bail!("window name cannot be empty");
+    }
+    s.windows[wi].name = name;
+    persist(storage, &s);
+    let _ = s.events_tx.send(SessionEvent::Layout);
+    Ok(())
+}
+
+pub async fn move_window(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    index: Option<usize>,
+    delta: i32,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let wi = index.unwrap_or(s.active_for(conn));
+    let n = s.windows.len();
+    if wi >= n || n < 2 {
+        return Ok(());
+    }
+    let to = ((wi as i32 + delta).rem_euclid(n as i32)) as usize;
+    let w = s.windows.remove(wi);
+    s.windows.insert(to, w);
+    if s.active == wi {
+        s.active = to;
+    } else if wi < s.active && to >= s.active {
+        s.active -= 1;
+    } else if wi > s.active && to <= s.active {
+        s.active += 1;
+    }
+    persist(storage, &s);
+    let _ = s.events_tx.send(SessionEvent::Layout);
+    Ok(())
+}
+
+pub async fn toggle_zoom(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: Option<PaneId>,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let target = pane.unwrap_or(s.focused_for(conn));
+    let Some(wi) = s.window_of(target) else {
+        anyhow::bail!("no such pane: {target}");
+    };
+    let w = &mut s.windows[wi];
+    w.zoomed = if w.zoomed == Some(target) {
+        None
+    } else {
+        Some(target)
+    };
+    s.set_focus(conn, target);
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+pub async fn toggle_sync(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let w = s.win_for_mut(conn);
+    w.sync = !w.sync;
+    persist(storage, &s);
+    let _ = s.events_tx.send(SessionEvent::Layout);
+    Ok(())
+}
+
+/// Move `pane` into a new window of its own (tmux break-pane).
+pub async fn break_pane(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(pane) else {
+        anyhow::bail!("no such pane: {pane}");
+    };
+    if let Some(fi) = s.windows[wi].floating.iter().position(|f| f.pane == pane) {
+        s.windows[wi].floating.remove(fi);
+    } else if !s.windows[wi].tree.close(pane) {
+        anyhow::bail!("pane is already alone in its window");
+    }
+    {
+        let w = &mut s.windows[wi];
+        if w.focused == pane {
+            w.focused = leaves(&w.tree).first().copied().unwrap_or(pane);
+        }
+        w.zoomed = None;
+    }
+    let name = s.next_window_name();
+    s.windows.push(Window::new(name, pane));
+    let last = s.windows.len() - 1;
+    s.set_active(conn, last);
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+/// Swap a pane with its neighbour (tmux swap-pane / zellij MovePane).
+pub async fn swap_pane(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+    dir: Option<ply_protocol::FocusMove>,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(pane) else {
+        anyhow::bail!("no such pane: {pane}");
+    };
+    let rect = s.rect();
+    let other = match dir {
+        Some(d) => {
+            let mux_dir = match d {
+                ply_protocol::FocusMove::Left => ply_mux::FocusDir::Left,
+                ply_protocol::FocusMove::Right => ply_mux::FocusDir::Right,
+                ply_protocol::FocusMove::Up => ply_mux::FocusDir::Up,
+                ply_protocol::FocusMove::Down => ply_mux::FocusDir::Down,
+            };
+            ply_mux::neighbor(&s.windows[wi].tree, pane, mux_dir, rect)
+        }
+        None => {
+            let ls = s.windows[wi].leaves();
+            let i = ls.iter().position(|p| *p == pane).unwrap_or(0);
+            ls.get((i + 1) % ls.len()).copied()
+        }
+    };
+    let Some(other) = other else {
+        return Ok(());
+    };
+    if s.windows[wi].tree.swap(pane, other) {
+        s.set_focus(conn, pane);
+        layout_changed(&s, storage).await;
+    }
+    Ok(())
+}
+
+pub async fn toggle_floating(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let wi = s.active_for(conn);
+    let focused = s.focused_for(conn);
+    let w = &mut s.windows[wi];
+    w.floating_visible = !w.floating_visible && !w.floating.is_empty();
+    // Focus follows the layer: first float when shown, first tile when hidden.
+    let next = if w.floating_visible {
+        if w.is_floating(focused) {
+            None
+        } else {
+            w.floating.first().map(|f| f.pane)
+        }
+    } else if w.is_floating(focused) {
+        leaves(&w.tree).first().copied()
+    } else {
+        None
+    };
+    if let Some(p) = next {
+        s.set_focus(conn, p);
+    }
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+/// Tiled → floating, or floating → back into the tree next to the
+/// focused tile.
+pub async fn float_pane(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+    conn: u64,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(pane) else {
+        anyhow::bail!("no such pane: {pane}");
+    };
+    let rect = s.rect();
+    let w = &mut s.windows[wi];
+    if let Some(fi) = w.floating.iter().position(|f| f.pane == pane) {
+        // Embed: split it off the first tile (or become the tree if empty).
+        w.floating.remove(fi);
+        let anchor = leaves(&w.tree).first().copied();
+        match anchor {
+            Some(a) => {
+                let layout = w.tree.layout(rect);
+                let dir = layout
+                    .iter()
+                    .find(|(id, _)| *id == a)
+                    .map(|(_, r)| {
+                        if r.w >= r.h * 2 {
+                            SplitDir::Vertical
+                        } else {
+                            SplitDir::Horizontal
+                        }
+                    })
+                    .unwrap_or(SplitDir::Vertical);
+                w.tree.split(a, pane, dir);
+            }
+            None => w.tree = PaneTree::single(pane),
+        }
+        if w.floating.is_empty() {
+            w.floating_visible = false;
+        }
+    } else {
+        if leaves(&w.tree).len() < 2 {
+            anyhow::bail!("can't float the only tiled pane");
+        }
+        if !w.tree.close(pane) {
+            anyhow::bail!("pane is not in the tree");
+        }
+        let r = w.next_float_rect(rect);
+        w.floating.push(FloatPane { pane, rect: r });
+        w.floating_visible = true;
+        w.zoomed = None;
+    }
+    s.set_focus(conn, pane);
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+pub async fn new_floating_pane(
+    mux: &Arc<Mutex<Mux>>,
+    session: &Arc<Mutex<Session>>,
+    conn: u64,
+) -> Result<()> {
+    let (new_id, storage) = {
+        let m = mux.lock().await;
+        (m.alloc_pane_id(), m.storage())
+    };
+    let (rows, cols, cwd, events_tx) = {
+        let s = session.lock().await;
+        let cwd = s.panes.get(&s.focused_for(conn)).and_then(|p| p.cwd());
+        (s.rows, s.cols, cwd, s.events_tx.clone())
+    };
+    let pane = Pane::spawn_in(new_id, rows, cols, events_tx, cwd)?;
+    let mut s = session.lock().await;
+    s.panes.insert(new_id, Arc::new(pane));
+    let rect = s.rect();
+    let w = s.win_for_mut(conn);
+    let r = w.next_float_rect(rect);
+    w.floating.push(FloatPane {
+        pane: new_id,
+        rect: r,
+    });
+    w.floating_visible = true;
+    s.set_focus(conn, new_id);
+    layout_changed(&s, &storage).await;
+    Ok(())
+}
+
+pub async fn move_float(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    pane: PaneId,
+    dx: i16,
+    dy: i16,
+    dw: i16,
+    dh: i16,
+) -> Result<()> {
+    let mut s = session.lock().await;
+    let Some(wi) = s.window_of(pane) else {
+        anyhow::bail!("no such pane: {pane}");
+    };
+    let rect = s.rect();
+    let w = &mut s.windows[wi];
+    let Some(f) = w.floating.iter_mut().find(|f| f.pane == pane) else {
+        anyhow::bail!("pane is not floating");
+    };
+    let r = f.rect;
+    let nx = (r.x as i32 + dx as i32).max(0) as u16;
+    let ny = (r.y as i32 + dy as i32).max(0) as u16;
+    let nw = (r.w as i32 + dw as i32).max(4) as u16;
+    let nh = (r.h as i32 + dh as i32).max(2) as u16;
+    f.rect = Window::clamp_float(Rect::new(nx, ny, nw, nh), rect);
+    layout_changed(&s, storage).await;
+    Ok(())
+}
+
+/// Rearrange the client's window in a preset shape. `None` cycles to the
+/// preset after the last one applied. For the main-* shapes the focused
+/// pane becomes the main pane.
+pub async fn apply_layout_preset(
+    session: &Arc<Mutex<Session>>,
+    storage: &Arc<Storage>,
+    preset: Option<ply_protocol::LayoutPreset>,
+    conn: u64,
+) -> Result<()> {
+    use ply_protocol::LayoutPreset as LP;
+    let mut s = session.lock().await;
+    let wi = s.active_for(conn);
+    let focused = s.focused_for(conn);
+    let w = &mut s.windows[wi];
+    let preset = preset.unwrap_or_else(|| w.preset.map(LP::next).unwrap_or(LP::ALL[0]));
+    w.preset = Some(preset);
+    let mut ls = w.leaves();
+    if ls.len() < 2 {
+        return Ok(());
+    }
+    if matches!(preset, LP::MainVertical | LP::MainHorizontal)
+        && let Some(i) = ls.iter().position(|p| *p == focused)
+    {
+        ls.swap(0, i);
+    }
+    w.tree = PaneTree::from_preset(&ls, preset);
+    w.zoomed = None;
+    layout_changed(&s, storage).await;
+    Ok(())
+}

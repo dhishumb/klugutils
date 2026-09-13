@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# pyre install script.
+# ply install script.
 #
-# Installs three binaries: pyre (GUI), pyred (daemon), pyre-ai (sidecar).
+# Installs three binaries: ply (GUI), plyd (daemon), ply-ai (sidecar).
 #
 # Two install modes:
 #
 #   default   Full install — build (or reuse) release binaries, install
-#             them, and ensure ~/.pyre/ exists. Safe to re-run.
+#             them, and ensure ~/.ply/ exists. Safe to re-run.
 #
 #   --upgrade Binary-only — install the binaries and stop. No config
-#             touched. Use this when ~/.pyre/ is already set up and
+#             touched. Use this when ~/.ply/ is already set up and
 #             you just want fresher binaries on $PATH.
 #
 # Sources for the binaries (checked in order):
 #
-#   1. $PYRE_BIN              # directory containing pyre/pyred/pyre-ai;
+#   1. $PLY_BIN              # directory containing ply/plyd/ply-ai;
 #                             # release tarballs set this to "." so the
 #                             # extracted bundle's binaries get used.
 #   2. target/release/*       # output of `cargo build --release`
@@ -22,15 +22,15 @@
 #
 # Override targets:
 #   PREFIX=/usr/local        ./scripts/install.sh   # install to /usr/local/bin
-#   PYRE_CONFIG_DIR=...      ./scripts/install.sh   # use a different config dir
+#   PLY_CONFIG_DIR=...      ./scripts/install.sh   # use a different config dir
 #   SKIP_BUILD=1             ./scripts/install.sh   # reuse existing target/release/*
-#   PYRE_BIN=./bundle        ./scripts/install.sh --upgrade   # release-tarball flow
+#   PLY_BIN=./bundle        ./scripts/install.sh --upgrade   # release-tarball flow
 #
 # Inside a release tarball:
-#   tar xzf pyre-0.1.0-aarch64-apple-darwin.tar.gz
-#   cd pyre-0.1.0-aarch64-apple-darwin
-#   PYRE_BIN=. ./scripts/install.sh           # full install for a new user
-#   PYRE_BIN=. ./scripts/install.sh --upgrade # binary-only for an existing user
+#   tar xzf ply-0.1.0-aarch64-apple-darwin.tar.gz
+#   cd ply-0.1.0-aarch64-apple-darwin
+#   PLY_BIN=. ./scripts/install.sh           # full install for a new user
+#   PLY_BIN=. ./scripts/install.sh --upgrade # binary-only for an existing user
 
 set -euo pipefail
 
@@ -55,32 +55,32 @@ cd "$REPO_ROOT"
 
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
-CONFIG_DIR="${PYRE_CONFIG_DIR:-$HOME/.pyre}"
+CONFIG_DIR="${PLY_CONFIG_DIR:-$HOME/.ply}"
 
-BINS=(pyre pyred pyre-ai)
+BINS=(ply plyd ply-ai)
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
 ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 
-# 1. Locate or build the binaries. Priority: PYRE_BIN → existing
+# 1. Locate or build the binaries. Priority: PLY_BIN → existing
 # target/release/* → fresh cargo build (unless SKIP_BUILD=1).
 SOURCE_DIR=""
-if [[ -n "${PYRE_BIN:-}" ]]; then
-    # PYRE_BIN can be a directory containing the binaries (release-
+if [[ -n "${PLY_BIN:-}" ]]; then
+    # PLY_BIN can be a directory containing the binaries (release-
     # tarball flow) or a path to the GUI binary itself. Accept both.
-    if [[ -d "$PYRE_BIN" ]]; then
-        SOURCE_DIR="$PYRE_BIN"
-    elif [[ -x "$PYRE_BIN" ]]; then
-        SOURCE_DIR="$(dirname "$PYRE_BIN")"
+    if [[ -d "$PLY_BIN" ]]; then
+        SOURCE_DIR="$PLY_BIN"
+    elif [[ -x "$PLY_BIN" ]]; then
+        SOURCE_DIR="$(dirname "$PLY_BIN")"
     else
-        warn "PYRE_BIN=$PYRE_BIN — not a dir or executable file"
+        warn "PLY_BIN=$PLY_BIN — not a dir or executable file"
         exit 1
     fi
     for b in "${BINS[@]}"; do
         if [[ ! -x "$SOURCE_DIR/$b" ]]; then
-            warn "PYRE_BIN dir is missing $b — was the tarball extracted intact?"
+            warn "PLY_BIN dir is missing $b — was the tarball extracted intact?"
             exit 1
         fi
     done
@@ -93,17 +93,17 @@ elif [[ "${SKIP_BUILD:-0}" == "1" ]]; then
         fi
     done
     SOURCE_DIR="target/release"
-    info "SKIP_BUILD=1 — reusing target/release/{pyre,pyred,pyre-ai}"
+    info "SKIP_BUILD=1 — reusing target/release/{ply,plyd,ply-ai}"
 else
     if ! command -v cargo >/dev/null 2>&1; then
         warn "cargo not found on PATH — install Rust via https://rustup.rs"
-        warn "or pass PYRE_BIN=<dir-with-binaries> to skip the build step"
+        warn "or pass PLY_BIN=<dir-with-binaries> to skip the build step"
         exit 1
     fi
     info "building release binaries (this can take a couple of minutes)…"
     cargo build --release --workspace
     SOURCE_DIR="target/release"
-    ok "built target/release/{pyre,pyred,pyre-ai}"
+    ok "built target/release/{ply,plyd,ply-ai}"
 fi
 for b in "${BINS[@]}"; do
     if [[ ! -x "$SOURCE_DIR/$b" ]]; then
@@ -112,8 +112,18 @@ for b in "${BINS[@]}"; do
     fi
 done
 
-# 2. Install binaries.
+# 2. Install binaries. Retire the pre-1.2 names (pyre / pyred / pyre-ai)
+# so two daemons never fight over the state file; the old daemon itself
+# is stopped by the first `ply` launch, which also moves ~/.pyre to ~/.ply.
 mkdir -p "$BIN_DIR"
+for old in pyre pyred pyre-ai; do
+    if [[ -e "$BIN_DIR/$old" ]]; then
+        rm -f "$BIN_DIR/$old" && info "removed old $BIN_DIR/$old (renamed to plyterm)"
+    fi
+done
+if [[ -d /Applications/Pyre.app ]]; then
+    rm -rf /Applications/Pyre.app && info "removed /Applications/Pyre.app (now Plyterm.app)"
+fi
 for b in "${BINS[@]}"; do
     install -m 755 "$SOURCE_DIR/$b" "$BIN_DIR/$b"
     ok "installed $BIN_DIR/$b"
@@ -127,7 +137,7 @@ done
 # We auto-create the cert on first run via openssl + `security import`.
 # The trust step uses user-domain `add-trusted-cert`, which on modern
 # macOS prompts for Touch ID / password once and then sticks.
-# `PYRE_SKIP_CODESIGN=1` opts out entirely.
+# `PLY_SKIP_CODESIGN=1` opts out entirely.
 
 create_codesign_cert() {
     local cert="$1"
@@ -179,7 +189,7 @@ EOF
     # on macOS — `security import` has a long-standing bug there. We
     # pick a fixed local-only password; the bundle is deleted right
     # after import so the password never escapes this function.
-    local p12_pass="pyre-codesign-installer"
+    local p12_pass="ply-codesign-installer"
     if ! "$ossl" pkcs12 -export \
             -inkey "$tmpdir/key.pem" -in "$tmpdir/cert.pem" \
             -out "$tmpdir/bundle.p12" \
@@ -227,23 +237,23 @@ EOF
 
 sign_for_tcc() {
     if [[ "$(uname -s)" != "Darwin" ]]; then return; fi
-    if [[ "${PYRE_SKIP_CODESIGN:-0}" == "1" ]]; then
-        info "PYRE_SKIP_CODESIGN=1 — skipping signing"
+    if [[ "${PLY_SKIP_CODESIGN:-0}" == "1" ]]; then
+        info "PLY_SKIP_CODESIGN=1 — skipping signing"
         return
     fi
-    local cert="${PYRE_CODESIGN_CERT:-pyre-codesign}"
+    local cert="${PLY_CODESIGN_CERT:-ply-codesign}"
     if ! security find-identity -p codesigning -v 2>/dev/null \
             | grep -q "\"$cert\""; then
         # Only auto-create the default cert. If the user explicitly set
-        # PYRE_CODESIGN_CERT to something else, assume they manage that
+        # PLY_CODESIGN_CERT to something else, assume they manage that
         # cert themselves and don't surprise them with creation.
-        if [[ "$cert" == "pyre-codesign" ]]; then
+        if [[ "$cert" == "ply-codesign" ]]; then
             if ! create_codesign_cert "$cert"; then
                 return
             fi
         else
             info "no '$cert' code-signing identity in your login keychain"
-            info "(skipping signing — set PYRE_CODESIGN_CERT or see docs/CODE_SIGNING.md)"
+            info "(skipping signing — set PLY_CODESIGN_CERT or see docs/CODE_SIGNING.md)"
             return
         fi
     fi
@@ -261,33 +271,33 @@ sign_for_tcc() {
 }
 sign_for_tcc
 
-# 2a. Smoke-test the freshly-installed pyre. `--version` is cheap.
-if version_out="$("$BIN_DIR/pyre" --version 2>&1)"; then
+# 2a. Smoke-test the freshly-installed ply. `--version` is cheap.
+if version_out="$("$BIN_DIR/ply" --version 2>&1)"; then
     ok "smoke test: $version_out"
 else
-    warn "smoke test failed — \`$BIN_DIR/pyre --version\` did not run cleanly"
+    warn "smoke test failed — \`$BIN_DIR/ply --version\` did not run cleanly"
 fi
 
-# 2b. macOS-only: build & install Pyre.app so the Dock / Launchpad /
-# Cmd-Tab show the real pyre icon. The .app is a thin shim around
+# 2b. macOS-only: build & install Plyterm.app so the Dock / Launchpad /
+# Cmd-Tab show the real ply icon. The .app is a thin shim around
 # the binary we just installed, so updates flow through automatically.
 maybe_install_macapp() {
-    if [[ "${PYRE_SKIP_MACAPP:-0}" == "1" ]]; then
-        info "PYRE_SKIP_MACAPP=1 — skipping Pyre.app build"
+    if [[ "${PLY_SKIP_MACAPP:-0}" == "1" ]]; then
+        info "PLY_SKIP_MACAPP=1 — skipping Plyterm.app build"
         return
     fi
     if [[ "$(uname -s)" != "Darwin" ]]; then return; fi
     if [[ ! -x "$REPO_ROOT/scripts/macapp.sh" ]]; then return; fi
-    if [[ ! -f "$REPO_ROOT/assets/pyre.icns" ]]; then
-        info "no assets/pyre.icns in tree — skipping Pyre.app build"
-        info "(rebuild it with \`iconutil -c icns assets/pyre.iconset -o assets/pyre.icns\`)"
+    if [[ ! -f "$REPO_ROOT/assets/plyterm.icns" ]]; then
+        info "no assets/plyterm.icns in tree — skipping Plyterm.app build"
+        info "(rebuild it with \`iconutil -c icns assets/plyterm.iconset -o assets/plyterm.icns\`)"
         return
     fi
-    info "building Pyre.app for the Dock + Launchpad…"
+    info "building Plyterm.app for the Dock + Launchpad…"
     if "$REPO_ROOT/scripts/macapp.sh" --install >/dev/null 2>&1; then
-        ok "installed /Applications/Pyre.app (drag onto Dock to pin)"
+        ok "installed /Applications/Plyterm.app (drag onto Dock to pin)"
     else
-        warn "Pyre.app build/install failed — pyre still works from CLI"
+        warn "Plyterm.app build/install failed — ply still works from CLI"
         warn "(run \`./scripts/macapp.sh\` directly for the error)"
     fi
 }
@@ -305,11 +315,11 @@ if [[ "$MODE" == "upgrade" ]]; then
             ;;
     esac
     echo
-    bold "pyre upgraded."
+    bold "ply upgraded."
     exit 0
 fi
 
-# 4. Seed config dir (empty by default — pyre falls back to baked-in
+# 4. Seed config dir (empty by default — ply falls back to baked-in
 # defaults when config.toml is missing, so we just create the dir
 # and leave a stub the user can edit).
 mkdir -p "$CONFIG_DIR" "$CONFIG_DIR/ai_history"
@@ -320,7 +330,7 @@ if [[ -f "$CONFIG_FILE" ]]; then
     info "$CONFIG_FILE already exists — leaving it alone"
 else
     cat > "$CONFIG_FILE" <<EOF
-# pyre configuration. Every section is optional — missing fields
+# ply configuration. Every section is optional — missing fields
 # fall back to baked-in defaults. See docs/USER_GUIDE.md for the
 # full reference.
 
@@ -330,7 +340,7 @@ line_height = 18.0
 # family    = "Iosevka"      # an installed monospace face; skips the fallback scan
 
 [theme]
-preset      = "dracula"      # "pyre", "one_dark", or any Ghostty theme name
+preset      = "dracula"      # "ply", "one_dark", or any Ghostty theme name
 bg_opacity  = 0.92
 
 [window]
@@ -344,7 +354,7 @@ maximized   = false
 blink_ms = 500
 
 [keys]
-preset = "pyre"              # "zellij" for Ctrl+p/t/n/h/s/o/g modes
+preset = "ply"              # "zellij" for Ctrl+p/t/n/h/s/o/g modes
 # "cmd+d" = "split down"     # any chord → palette action(s)
 
 [shell]
@@ -381,12 +391,12 @@ EOF
     ok "wrote default config to $CONFIG_FILE"
 fi
 
-# 4b. Build & install Pyre.app (macOS only — silently no-ops elsewhere).
+# 4b. Build & install Plyterm.app (macOS only — silently no-ops elsewhere).
 maybe_install_macapp
 
 # 5. Tell the user what to do next.
 echo
-bold "pyre installed."
+bold "ply installed."
 echo
 
 case ":${PATH}:" in
@@ -401,13 +411,13 @@ esac
 cat <<EOF
 Next steps:
 
-  - Try it:                 pyre        (macOS: open -a Pyre)
-  - Help overlay:           ⌘?  inside pyre — the live key bindings
+  - Try it:                 ply        (macOS: open -a Plyterm)
+  - Help overlay:           ⌘?  inside ply — the live key bindings
   - Edit your config:       \$EDITOR $CONFIG_FILE
                             (zellij keys: [keys] preset = "zellij")
   - Optional helpers (auto-detected):
       fd · rg               — \`⌘p\` / \`⌘f\` finder backends
-      ollama                — local AI sidecar (\`⌘i\` inside pyre):
+      ollama                — local AI sidecar (\`⌘i\` inside ply):
                               brew install ollama && ollama serve
                               ollama pull llama3.2
       chafa · ffmpeg        — non-image previews in TUI file managers
@@ -424,5 +434,5 @@ Layout under $CONFIG_DIR:
 
 Full reference: docs/USER_GUIDE.md
 
-Uninstall: rm $BIN_DIR/{pyre,pyred,pyre-ai}   (and $CONFIG_DIR for a clean slate)
+Uninstall: rm $BIN_DIR/{ply,plyd,ply-ai}   (and $CONFIG_DIR for a clean slate)
 EOF
