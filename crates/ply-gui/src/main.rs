@@ -95,6 +95,20 @@ fn main() -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("usage: ply delete <name>"))?;
             run_delete(name)
         }
+        Some("checkpoint") => {
+            let mut rest: Vec<String> = args[2..].to_vec();
+            let stop = rest.iter().any(|a| a == "--stop");
+            rest.retain(|a| a != "--stop");
+            run_checkpoint(stop, rest.first().cloned())
+        }
+        Some("checkpoints") => run_checkpoints(),
+        Some("restore") => {
+            let name = args
+                .get(2)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: ply restore <name>"))?;
+            run_restore(name)
+        }
         Some("keymaps") => {
             // Built-ins plus whatever the user dropped in ~/.ply/keymaps/.
             for name in ply_config::BUILTIN_KEYMAPS {
@@ -234,6 +248,13 @@ fn print_help() {
     println!(
         "    ply send [-n] <name> <text> type text into a session's focused pane (-n: no newline)"
     );
+    println!(
+        "    ply checkpoint [--stop] [name]  save state + config to ~/.ply/checkpoints/<name>/ (before a reboot / OS upgrade)"
+    );
+    println!("    ply checkpoints           list checkpoints");
+    println!(
+        "    ply restore <name>        put a checkpoint back (stops the daemon; keeps a copy of what it replaced)"
+    );
     println!("    ply keymaps               list key presets (built-in + ~/.ply/keymaps/)");
     println!(
         "    ply keymap [name]         print a preset's TOML (copy it to ~/.ply/keymaps/ to edit)"
@@ -339,7 +360,7 @@ fn run_rename(old: String, new: String) -> Result<()> {
     })
 }
 
-fn run_ls() -> Result<()> {
+fn fetch_sessions() -> Result<Vec<ply_protocol::SessionInfo>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -362,20 +383,251 @@ fn run_ls() -> Result<()> {
         }
         write_frame(&mut w, &ClientMsg::ListSessions).await?;
         match read_frame::<_, ServerMsg>(&mut r).await? {
-            ServerMsg::Sessions(list) => {
-                if list.is_empty() {
-                    println!("(no sessions)");
-                } else {
-                    for s in list {
-                        let marker = if s.attached { "* " } else { "  " };
-                        println!("{marker}{}", s.name);
-                    }
-                }
-            }
-            other => bail!("expected Sessions response, got {other:?}"),
+            ServerMsg::Sessions(list) => Ok(list),
+            ServerMsg::Error(e) => bail!("daemon error: {e}"),
+            other => bail!("unexpected reply: {other:?}"),
         }
-        Ok(())
     })
+}
+
+fn run_ls() -> Result<()> {
+    for s in fetch_sessions()? {
+        println!("{}{}", if s.attached { "* " } else { "  " }, s.name);
+    }
+    Ok(())
+}
+
+/// `~/.ply` (beside config.toml), where checkpoints live too.
+fn ply_dir() -> Result<std::path::PathBuf> {
+    ply_config::default_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .context("config path has no parent")
+}
+
+/// Stop plyd and wait for it to go. The daemon saves every session on
+/// SIGTERM, so this is the consistent way to get at state.redb. Every
+/// shell in every session ends; layouts come back on the next launch.
+fn stop_daemon_blocking() -> Result<()> {
+    let _ = std::process::Command::new("pkill")
+        .args(["-x", "plyd"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    for _ in 0..100 {
+        let alive = std::process::Command::new("pgrep")
+            .args(["-x", "plyd"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !alive {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    bail!("plyd is still running after 5s")
+}
+
+/// Copy `src` to `dst` while the daemon may still be writing it: read it
+/// twice with a pause between and only accept two identical reads, so
+/// the copy is never a torn write.
+fn copy_stable(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    let mut last = std::fs::read(src).with_context(|| format!("read {}", src.display()))?;
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let again = std::fs::read(src)?;
+        if again == last {
+            std::fs::write(dst, &again).with_context(|| format!("write {}", dst.display()))?;
+            return Ok(());
+        }
+        last = again;
+    }
+    eprintln!(
+        "warning: {} kept changing; copied the latest read",
+        src.display()
+    );
+    std::fs::write(dst, &last)?;
+    Ok(())
+}
+
+fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for e in std::fs::read_dir(src)? {
+        let e = e?;
+        let to = dst.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &to)?;
+        } else {
+            std::fs::copy(e.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// What a checkpoint carries: everything under ~/.ply that isn't
+/// regenerated at start (the socket dir, the shell shim) or a checkpoint.
+const CHECKPOINT_FILES: &[&str] = &["config.toml", "last_session", "state.redb"];
+const CHECKPOINT_DIRS: &[&str] = &["keymaps", "ai"];
+
+fn timestamp() -> String {
+    std::process::Command::new("date")
+        .arg("+%Y%m%d-%H%M%S")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|_| "now".into())
+}
+
+/// `ply checkpoint [--stop] [name]`: copy the daemon's state and your
+/// config into ~/.ply/checkpoints/<name>/ with a README that says how
+/// to get back — meant for right before an OS upgrade or a reboot.
+fn run_checkpoint(stop: bool, name: Option<String>) -> Result<()> {
+    let name = name.unwrap_or_else(timestamp);
+    if name.is_empty() || name.contains('/') {
+        bail!("checkpoint name must be a plain name, got {name:?}");
+    }
+    let root = ply_dir()?;
+    let dir = root.join("checkpoints").join(&name);
+    if dir.exists() {
+        bail!("checkpoint {name} already exists at {}", dir.display());
+    }
+    // Ask the daemon what it has before (maybe) stopping it.
+    let sessions = fetch_sessions().unwrap_or_default();
+    if stop {
+        println!("stopping plyd (every shell ends; layouts persist)…");
+        stop_daemon_blocking()?;
+    }
+    std::fs::create_dir_all(&dir)?;
+    for f in CHECKPOINT_FILES {
+        let src = root.join(f);
+        if !src.exists() {
+            continue;
+        }
+        if *f == "state.redb" && !stop {
+            copy_stable(&src, &dir.join(f))?;
+        } else {
+            std::fs::copy(&src, dir.join(f))?;
+        }
+    }
+    for d in CHECKPOINT_DIRS {
+        let src = root.join(d);
+        if src.is_dir() {
+            copy_dir(&src, &dir.join(d))?;
+        }
+    }
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "~".into());
+    let mut readme = String::new();
+    readme.push_str(&format!("plyterm checkpoint {name}\n"));
+    readme.push_str(&format!("taken from: {cwd}\n"));
+    readme.push_str(&format!(
+        "daemon: {}\n\n",
+        if stop {
+            "stopped first (consistent copy)"
+        } else {
+            "left running (stable-read copy)"
+        }
+    ));
+    readme.push_str("sessions at the time:\n");
+    if sessions.is_empty() {
+        readme.push_str("  (daemon not reachable)\n");
+    }
+    for s in &sessions {
+        readme.push_str(&format!(
+            "  {}{}  ({} tabs, {} panes)\n",
+            if s.attached { "* " } else { "  " },
+            s.name,
+            s.windows.len().max(1),
+            s.pane_count
+        ));
+    }
+    readme.push_str(&format!(
+        "\nafter the reboot / OS upgrade:\n  \
+         1. launch plyterm (Spotlight, Dock, or `ply`) — sessions, tabs and panes\n     \
+            come back from ~/.ply/state.redb with fresh shells in their directories\n  \
+         2. only if that state is missing or broken:  ply restore {name}\n  \
+         3. resume Claude Code where you were:  cd {cwd} && claude --continue\n"
+    ));
+    std::fs::write(dir.join("README.txt"), &readme)?;
+    println!("checkpoint {name} written to {}\n", dir.display());
+    print!("{readme}");
+    if stop {
+        println!("\nplyd is stopped; the next `ply` starts it again.");
+    }
+    Ok(())
+}
+
+fn run_checkpoints() -> Result<()> {
+    let dir = ply_dir()?.join("checkpoints");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        println!("no checkpoints yet (ply checkpoint [name])");
+        return Ok(());
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(String::from))
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        println!("no checkpoints yet (ply checkpoint [name])");
+    }
+    for n in names {
+        let sessions = std::fs::read_to_string(dir.join(&n).join("README.txt"))
+            .ok()
+            .map(|r| {
+                r.lines()
+                    .filter(|l| l.starts_with("  * ") || l.starts_with("    "))
+                    .count()
+            })
+            .unwrap_or(0);
+        println!("{n:<24} {sessions} session(s)   {}", dir.join(&n).display());
+    }
+    Ok(())
+}
+
+/// `ply restore <name>`: stop the daemon and put a checkpoint's files
+/// back under ~/.ply. The current state is saved to
+/// checkpoints/<name>.replaced-<time> first so this is reversible.
+fn run_restore(name: String) -> Result<()> {
+    let root = ply_dir()?;
+    let dir = root.join("checkpoints").join(&name);
+    if !dir.is_dir() {
+        bail!("no checkpoint named {name}; see `ply checkpoints`");
+    }
+    println!("stopping plyd (every shell ends)…");
+    stop_daemon_blocking()?;
+    let backup = root
+        .join("checkpoints")
+        .join(format!("{name}.replaced-{}", timestamp()));
+    std::fs::create_dir_all(&backup)?;
+    for f in CHECKPOINT_FILES {
+        let cur = root.join(f);
+        if cur.exists() {
+            std::fs::copy(&cur, backup.join(f))?;
+        }
+        let src = dir.join(f);
+        if src.exists() {
+            std::fs::copy(&src, &cur)?;
+        }
+    }
+    for d in CHECKPOINT_DIRS {
+        let cur = root.join(d);
+        if cur.is_dir() {
+            copy_dir(&cur, &backup.join(d))?;
+        }
+        let src = dir.join(d);
+        if src.is_dir() {
+            copy_dir(&src, &cur)?;
+        }
+    }
+    println!(
+        "restored {name}; previous state kept at {}\nlaunch plyterm to reattach",
+        backup.display()
+    );
+    Ok(())
 }
 
 /// File ply writes after a successful Attach so the next launch can pick

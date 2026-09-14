@@ -5,6 +5,31 @@ you — or an AI assistant with a shell (Copilot, Claude, …) — can run
 it top to bottom, compare against the expected output, and apply the
 matching fix. Every command is safe to run on a working install.
 
+## 0. Before a reboot or an OS upgrade
+
+Sessions already survive a reboot: layouts, tabs, pane names and
+directories live in `~/.ply/state.redb`, and the daemon saves every
+session when the OS sends it SIGTERM at shutdown. A checkpoint is the
+belt to those braces — a copy you can put back if the upgrade eats
+`~/.ply`, plus a note of how to pick up where you were.
+
+```sh
+ply checkpoint pre-os-upgrade        # daemon keeps running; state copied with a stable read
+ply checkpoint --stop pre-os-upgrade # stops plyd first for a guaranteed-consistent copy (every shell ends)
+ply checkpoints                      # what you have
+ply restore pre-os-upgrade           # only if the state is gone after the upgrade
+```
+
+The checkpoint directory (`~/.ply/checkpoints/<name>/`) holds
+`config.toml`, `keymaps/`, `state.redb`, `last_session`, `ai/` and a
+`README.txt` that lists the sessions at the time and the three steps
+to get back: launch plyterm, restore only if needed, and
+`cd <where you were> && claude --continue` to resume Claude Code in
+that folder.
+
+Then reboot. On the way down macOS stops the daemon with SIGTERM, which
+persists everything one last time.
+
 ## 1. Upgrade
 
 ```sh

@@ -40,6 +40,13 @@ fn peer_uid(_stream: &tokio::net::UnixStream) -> Option<libc::uid_t> {
     None
 }
 
+/// Persist every session and drop the socket before exiting.
+async fn shutdown(mux: &Arc<Mutex<Mux>>, sock: &std::path::Path) {
+    tracing::info!("plyd: shutting down, saving every session");
+    mux.lock().await.persist_all().await;
+    let _ = fs::remove_file(sock);
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     // Cheap pre-runtime flag handling so `--version` / `--help` can
@@ -98,8 +105,26 @@ async fn main() -> Result<()> {
     tracing::info!(?state_path, "state at");
     let mux = Arc::new(Mutex::new(Mux::new(storage)));
 
+    // A reboot, `ply checkpoint --stop` or a plain `pkill plyd` all
+    // arrive as SIGTERM: save every session's layout first so nothing
+    // from the last few seconds (the periodic flush interval) is lost.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("install SIGTERM handler")?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .context("install SIGINT handler")?;
+
     loop {
-        let (stream, _addr) = listener.accept().await?;
+        let stream = tokio::select! {
+            accepted = listener.accept() => accepted?.0,
+            _ = sigterm.recv() => {
+                shutdown(&mux, &path).await;
+                return Ok(());
+            }
+            _ = sigint.recv() => {
+                shutdown(&mux, &path).await;
+                return Ok(());
+            }
+        };
         // Belt and braces on top of the 0600 socket: only our own uid
         // may drive the daemon.
         if let Some(uid) = peer_uid(&stream)

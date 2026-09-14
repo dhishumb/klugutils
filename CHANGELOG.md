@@ -17,6 +17,18 @@ All notable changes to plyterm will be documented here. Format adapted from
   row on every narrowing, leaving purple `~` blocks strewn around the
   pane. Prompt marks now survive a resize instead of being dropped.
 
+### Added
+
+- **`ply checkpoint [--stop] [name]`**, `ply checkpoints`, `ply restore
+  <name>`: copy state + config under `~/.ply/checkpoints/<name>/` with
+  a README of the sessions and how to resume, for the moment before a
+  reboot or OS upgrade. Without `--stop` the daemon keeps running and
+  `state.redb` is copied via two identical reads; with it plyd is
+  stopped first (every shell ends) for a guaranteed-consistent copy.
+- **plyd saves every session on SIGTERM / SIGINT** before exiting, so
+  a shutdown, `pkill plyd`, or `ply checkpoint --stop` never loses the
+  last few seconds of layout changes (the periodic flush is 5s).
+
 ### Changed
 
 - `⌘⇧p` splits down (beside `⌘p` new pane); leader `s` still works.
