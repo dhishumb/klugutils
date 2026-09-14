@@ -535,12 +535,14 @@ fn run_checkpoint(stop: bool, name: Option<String>) -> Result<()> {
         readme.push_str("  (daemon not reachable)\n");
     }
     for s in &sessions {
+        let tabs = s.windows.len().max(1);
         readme.push_str(&format!(
-            "  {}{}  ({} tabs, {} panes)\n",
+            "  {}{}  ({tabs} tab{}, {} pane{})\n",
             if s.attached { "* " } else { "  " },
             s.name,
-            s.windows.len().max(1),
-            s.pane_count
+            if tabs == 1 { "" } else { "s" },
+            s.pane_count,
+            if s.pane_count == 1 { "" } else { "s" }
         ));
     }
     readme.push_str(&format!(
@@ -575,11 +577,15 @@ fn run_checkpoints() -> Result<()> {
         println!("no checkpoints yet (ply checkpoint [name])");
     }
     for n in names {
+        // Count the lines of the "sessions at the time:" block.
         let sessions = std::fs::read_to_string(dir.join(&n).join("README.txt"))
             .ok()
             .map(|r| {
                 r.lines()
-                    .filter(|l| l.starts_with("  * ") || l.starts_with("    "))
+                    .skip_while(|l| !l.starts_with("sessions at the time:"))
+                    .skip(1)
+                    .take_while(|l| !l.trim().is_empty())
+                    .filter(|l| !l.contains("not reachable"))
                     .count()
             })
             .unwrap_or(0);

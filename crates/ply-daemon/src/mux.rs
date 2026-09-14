@@ -497,6 +497,10 @@ pub struct Session {
     pub events_tx: broadcast::Sender<SessionEvent>,
     /// User-set labels per pane (empty entries means "no override").
     pub pane_names: HashMap<PaneId, String>,
+    /// Set by `delete` / `clear_all`. The supervisor and periodic flush
+    /// still hold this session while its shells die; without the flag
+    /// their final save would resurrect the deleted layout on disk.
+    pub deleted: bool,
     /// Window size of every attached client, by connection id. The
     /// session runs at the smallest of them (tmux semantics) so a second,
     /// smaller window doesn't cut off what the first one shows.
@@ -831,6 +835,7 @@ impl Mux {
             rows,
             events_tx,
             pane_names: HashMap::new(),
+            deleted: false,
             client_sizes: HashMap::new(),
             client_focus: HashMap::new(),
         })
@@ -1011,7 +1016,8 @@ impl Mux {
         let in_mem_arc = self.sessions.remove(name);
         // Kill the shells so PTYs close cleanly. Drop the Session afterwards.
         if let Some(arc) = in_mem_arc.as_ref() {
-            let sess = arc.lock().await;
+            let mut sess = arc.lock().await;
+            sess.deleted = true;
             for pane in sess.panes.values() {
                 pane.kill();
             }
@@ -1031,7 +1037,8 @@ impl Mux {
     pub async fn clear_all(&mut self) -> Result<Vec<String>> {
         let names: Vec<String> = self.sessions.keys().cloned().collect();
         for arc in self.sessions.values() {
-            let sess = arc.lock().await;
+            let mut sess = arc.lock().await;
+            sess.deleted = true;
             for pane in sess.panes.values() {
                 pane.kill();
             }
@@ -1109,6 +1116,9 @@ fn proc_cwd(_pid: libc::pid_t) -> Option<std::path::PathBuf> {
 }
 
 fn persist(storage: &Storage, session: &Session) {
+    if session.deleted {
+        return;
+    }
     if let Err(e) = storage.save_layout(&session.name, &session.snapshot()) {
         tracing::warn!(error = ?e, name = %session.name, "save layout failed");
     }
@@ -1126,6 +1136,9 @@ async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
         tick.tick().await;
         let (name, snap) = {
             let s = session.lock().await;
+            if s.deleted {
+                return;
+            }
             (s.name.clone(), s.snapshot())
         };
         let Ok(bytes) = postcard::to_allocvec(&snap) else {
