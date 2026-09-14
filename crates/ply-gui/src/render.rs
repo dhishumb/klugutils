@@ -1067,8 +1067,11 @@ impl Renderer {
             // rich-text spans keep cosmic-text happy (one buffer per
             // frame); per-tab background rects align with each label
             // via the monospace cell_width.
+            // zellij-style: every label sits in a rounded pill — the
+            // session in green, the active tab on the accent with dark
+            // text, inactive tabs on a soft grey.
             const TAB_PAD: usize = 1; // single-space padding inside each tab
-            const TAB_GAP: usize = 2; // spaces between tabs
+            const TAB_GAP: usize = 1; // spaces between tabs
             const TAB_NAME_MAX: usize = 16;
 
             // Build the tabs section + collect per-tab char ranges.
@@ -1080,16 +1083,22 @@ impl Renderer {
             // 2=separator/padding, 3=meta-right
             let mut spans: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
             let mut tab_label_ranges: Vec<(std::ops::Range<usize>, bool, String)> = Vec::new();
+            let mut session_range: Option<std::ops::Range<usize>> = None;
 
-            // Session name leads the strip, dim, then the window tabs.
+            // Session name leads the strip in its own pill, then the tabs.
             if let Some(session) = win.session
                 && !win.tabs.is_empty()
             {
-                let s_start = text.len();
+                let p_start = text.len();
                 text.push(' ');
+                spans.push((p_start..text.len(), 2));
+                let l_start = text.len();
                 text.push_str(session);
-                text.push_str("  ");
-                spans.push((s_start..text.len(), 3));
+                spans.push((l_start..text.len(), 1));
+                session_range = Some(l_start..text.len());
+                let p_start = text.len();
+                text.push_str("   ");
+                spans.push((p_start..text.len(), 2));
             }
             for (i, s) in win.tabs.iter().enumerate() {
                 if i > 0 {
@@ -1105,8 +1114,13 @@ impl Renderer {
                     text.push(' ');
                 }
                 spans.push((p_start..text.len(), 2));
-                // Label (truncated)
-                let label = format!("{}:{}", i + 1, s.name);
+                // Label (truncated). Unnamed tabs carry their index as
+                // the name, which would print as "1:1" — show "Tab 1".
+                let label = if s.name.is_empty() || s.name == (i + 1).to_string() {
+                    format!("Tab {}", i + 1)
+                } else {
+                    format!("{}:{}", i + 1, s.name)
+                };
                 let display: String = if label.chars().count() > TAB_NAME_MAX {
                     let mut t: String = label.chars().take(TAB_NAME_MAX - 1).collect();
                     t.push('…');
@@ -1195,28 +1209,54 @@ impl Renderer {
                 spans.push((s_start..text.len(), 3));
             }
 
-            // Per-tab background rects. Active gets the orange accent;
-            // inactive stays on the strip canvas so only the label
-            // colour distinguishes them. Active rect extends one cell
-            // on each side of the label to include TAB_PAD padding.
+            // Pills. Each label's rect extends one cell either side
+            // (TAB_PAD) and is inset from the strip edges so it reads
+            // as a chip rather than a column. Inactive tabs get a grey
+            // mixed from fg/bg so they show on any theme; the hit-boxes
+            // stay full-height so clicks near the edge still land.
             let tab_top = 0.0;
             let tab_h = strip_h - accent;
+            let pill_y = accent;
+            let pill_h = (strip_h - accent * 3.0).max(self.line_height * 0.6);
+            let pill_r = (accent * 3.0).min(pill_h * 0.5);
+            let pad_px = TAB_PAD as f32 * self.cell_width;
+            let mix = |a: [u8; 3], b: [u8; 3], t: f32| -> [u8; 3] {
+                let m = |x: u8, y: u8| (x as f32 * t + y as f32 * (1.0 - t)).round() as u8;
+                [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
+            };
+            let inactive_bg = mix(self.theme.palette_fg, self.theme.palette_bg, 0.18);
+            if let Some(range) = &session_range {
+                let x = self.padding + (range.start as f32) * self.cell_width - pad_px;
+                let w = (range.len() as f32) * self.cell_width + pad_px * 2.0;
+                push_pill(
+                    &mut self.rects,
+                    x,
+                    pill_y,
+                    w,
+                    pill_h,
+                    pill_r,
+                    self.theme.ansi[2],
+                );
+            }
             for (range, is_active, name) in &tab_label_ranges {
                 let label_x = self.padding + (range.start as f32) * self.cell_width;
                 let label_w = (range.len() as f32) * self.cell_width;
-                let pad_px = TAB_PAD as f32 * self.cell_width;
                 let rect_x = label_x - pad_px;
                 let rect_w = label_w + pad_px * 2.0;
-                if *is_active {
-                    self.rects.push(Rect {
-                        x: rect_x,
-                        y: tab_top,
-                        w: rect_w,
-                        h: tab_h,
-                        color: self.theme.border_active,
-                        ..Default::default()
-                    });
-                }
+                let color = if *is_active {
+                    self.theme.border_active
+                } else {
+                    inactive_bg
+                };
+                push_pill(
+                    &mut self.rects,
+                    rect_x,
+                    pill_y,
+                    rect_w,
+                    pill_h,
+                    pill_r,
+                    color,
+                );
                 self.tab_bounds
                     .push((name.clone(), [rect_x, tab_top, rect_w, tab_h]));
             }
@@ -3314,6 +3354,25 @@ fn build_row_spans(
 /// Append `text` to `content` and record `[start..end] = kind` in `ranges`.
 /// Kind tags align with the match in the finder render block:
 ///   0 default · 1 dim · 2 accent · 3 number · 4 match · 5 prompt
+/// A rounded-looking pill from three stacked rects (the quad pipeline
+/// has no corner radius): a full-height core inset by `r`, then two
+/// progressively wider, shorter layers that fake the curve.
+fn push_pill(rects: &mut Vec<Rect>, x: f32, y: f32, w: f32, h: f32, r: f32, color: [u8; 3]) {
+    let layers = [(r, 0.0), (r * 0.45, r * 0.3), (r * 0.12, r * 0.75)];
+    for (dx, dy) in layers {
+        if w > dx * 2.0 && h > dy * 2.0 {
+            rects.push(Rect {
+                x: x + dx,
+                y: y + dy,
+                w: w - dx * 2.0,
+                h: h - dy * 2.0,
+                color,
+                ..Default::default()
+            });
+        }
+    }
+}
+
 fn push_span(
     text: &str,
     kind: u8,
