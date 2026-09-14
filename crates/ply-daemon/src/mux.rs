@@ -935,6 +935,7 @@ impl Mux {
             rows,
             events_tx,
             pane_names,
+            deleted: false,
             client_sizes: HashMap::new(),
             client_focus: HashMap::new(),
         })
