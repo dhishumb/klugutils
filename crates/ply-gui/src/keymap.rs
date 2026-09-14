@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn ply_preset_has_leader_and_no_shift_chords() {
+    fn ply_preset_has_leader_and_direct_chords() {
         let km = Keymap::preset("ply");
         assert_eq!(
             km.lookup(None, &c("cmd+;")),
@@ -604,7 +604,10 @@ mod tests {
             Some(&[Action::GoToTab(3)][..])
         );
         assert!(km.lookup(None, &c("cmd+shift+d")).is_none());
-        assert!(km.lookup(None, &c("cmd+shift+p")).is_none());
+        assert_eq!(
+            km.lookup(None, &c("cmd+shift+p")),
+            Some(&[Action::SplitDown][..])
+        );
         assert!(km.lookup(None, &c("alt+h")).is_none());
         assert_eq!(km.mode_order[0], "leader");
     }

@@ -23,8 +23,8 @@
 
 ctrl_shift_alias = true
 
-# ---- Direct ⌘ chords: the day-to-day set. Panes: ⌘p new, ⌘d / ⌘w
-# split / close, ⌘+arrows resize, ⌘⇧+arrows (or ⌘hjkl) move focus.
+# ---- Direct ⌘ chords: the day-to-day set. Panes: ⌘p new (⌘⇧p below),
+# ⌘d / ⌘w split / close, ⌘+arrows resize, ⌘⇧+arrows (or ⌘hjkl) move focus.
 # Tabs: ⌘t / ⌘x new / close, ⌘[ ⌘] ⌘1-9 switch. ⌘o sessions, ⌘e files,
 # ⌘f grep, ⌘i AI. Everything else is one key behind the leader (⌘;).
 # Alt is left alone for window managers like AeroSpace.
@@ -35,6 +35,7 @@ ctrl_shift_alias = true
 "cmd+." = "hints"
 "cmd+p" = "new pane"
 "cmd+d" = "split right"
+"cmd+shift+p" = "split down"
 "cmd+w" = "close pane"
 "cmd+x" = "close tab"
 "cmd+h" = "focus left"

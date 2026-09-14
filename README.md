@@ -166,7 +166,7 @@ cargo run --release -p ply-gui
    `Ctrl+n` resize, `Ctrl+h` move, `Ctrl+s` scroll, `Ctrl+o` session,
    `Ctrl+g` lock. Presets are TOML files — `ply keymap ply` prints one.
 3. Press **`⌘?`** for the help overlay — the live keymap, per mode.
-4. Press **`⌘p`** for a new pane, **`⌘; s`** to split down, move focus
+4. Press **`⌘p`** for a new pane, **`⌘⇧p`** to split down, move focus
    with **`⌘⇧arrows`** (or `⌘h/j/k/l`), resize with **`⌘arrows`**; `new tab`, `float`, `layout tiled` from the
    **`⌘; :`** palette.
 5. Press **`⌘i`** to toggle an AI sidecar — needs Ollama running
@@ -273,7 +273,7 @@ chords still work.
 | Chord          | Action                                                |
 | -------------- | ----------------------------------------------------- |
 | `⌘p` `⌘d`      | New pane (split right)                                |
-| `⌘; s`         | New split down (stacked)                              |
+| `⌘⇧p` `⌘; s`   | New split down (stacked)                              |
 | `⌘w`           | Close focused pane                                    |
 | `⌘⇧← → ↑ ↓`    | Move focus (also `⌘h ⌘j ⌘k ⌘l`)                       |
 | `⌘← → ↑ ↓`     | Resize the active split                               |

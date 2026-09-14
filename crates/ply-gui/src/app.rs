@@ -5442,7 +5442,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Fast paths",
-            desc: "⌘p new pane · ⌘w close · ⌘←↑↓→ resize · ⌘⇧←↑↓→ or ⌘hjkl focus · ⌘t ⌘x tabs · ⌘o sessions · ⌘e files",
+            desc: "⌘p new pane (⌘⇧p below) · ⌘w close · ⌘←↑↓→ resize · ⌘⇧←↑↓→ or ⌘hjkl focus · ⌘t ⌘x tabs · ⌘o sessions · ⌘e files",
         },
         HintChip {
             key: "Sticky modes",
@@ -5464,7 +5464,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Make a new split below",
-            desc: "⌘; s",
+            desc: "⌘⇧p  · ⌘; s",
         },
         HintChip {
             key: "Close the focused pane",

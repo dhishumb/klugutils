@@ -6,7 +6,20 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **Resizing a split no longer leaves prompt fragments behind.** The
+  reflow now passes the shell's own rows (its current prompt and
+  command line, delimited by the OSC 133 marks) through unchanged —
+  clipped when narrowing, never re-wrapped — so zsh's post-SIGWINCH
+  repaint (cursor-up its own line count, clear) lands on the right
+  rows. A two-line prompt with a right-aligned clock used to gain a
+  row on every narrowing, leaving purple `~` blocks strewn around the
+  pane. Prompt marks now survive a resize instead of being dropped.
+
 ### Changed
+
+- `⌘⇧p` splits down (beside `⌘p` new pane); leader `s` still works.
 
 - **Daily chords on ⌘ + arrows.** `⌘p` new pane, `⌘←↑↓→` resize,
   `⌘⇧←↑↓→` move focus (`⌘hjkl` still works); the file picker moves to
