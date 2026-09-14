@@ -13,6 +13,11 @@ All notable changes to plyterm will be documented here. Format adapted from
   `⌘e`; prompt jumps are leader `<` / `>`. After a day of real use the
   leader-only resize and focus were too slow for the things you do
   every minute.
+- **`ply` from a shell returns immediately.** A GUI launch typed at a
+  prompt re-launches through `/Applications/Plyterm.app` when it's
+  installed (proper Dock icon, no process pinned to the shell), else
+  spawns itself detached. `ply -f` keeps the old attached behaviour
+  for logs.
 
 - **Keymap: leader instead of ⌘⇧.** The default preset keeps the
   unshifted ⌘ fast paths (`⌘d` `⌘w` `⌘hjkl` `⌘p` `⌘f` `⌘o` `⌘i` `⌘r`

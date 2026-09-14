@@ -31,13 +31,26 @@ fn main() -> Result<()> {
         }))
         .init();
 
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    // `ply -f` / `--foreground` keeps the GUI attached to this terminal
+    // (logs on stderr); otherwise a GUI launch from a shell hands off.
+    let foreground = args
+        .get(1)
+        .map(|s| s == "-f" || s == "--foreground")
+        .unwrap_or(false);
+    if foreground {
+        args.remove(1);
+    }
     // After flag handling so `--version` / `--help` never touch $HOME.
     if !matches!(
         args.get(1).map(|s| s.as_str()),
         Some("--version" | "-V" | "--help" | "-h")
     ) {
         ply_config::migrate_legacy_home();
+    }
+    let is_gui_launch = matches!(args.get(1).map(|s| s.as_str()), None | Some("attach"));
+    if is_gui_launch && !foreground && detach_from_shell(&args[1..])? {
+        return Ok(());
     }
     match args.get(1).map(|s| s.as_str()) {
         Some("ls") | Some("list") => run_ls(),
@@ -146,12 +159,75 @@ fn main() -> Result<()> {
     }
 }
 
+/// A GUI launch typed into a shell shouldn't pin that shell: re-launch
+/// through Plyterm.app when it's installed (so the Dock shows the real
+/// icon and the window is a proper app), else spawn ourselves detached.
+/// Returns true when the caller should exit — the launched process owns
+/// the window from here. Not taken when stdin isn't a terminal (that's
+/// the .app shim or a script calling us) or under `PLY_FOREGROUND=1`.
+fn detach_from_shell(gui_args: &[String]) -> Result<bool> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || std::env::var_os("PLY_FOREGROUND").is_some() {
+        return Ok(false);
+    }
+    // `open` doesn't forward our environment, so turn $PLY_SESSION into
+    // an explicit `attach <name>` first.
+    let mut forward: Vec<String> = gui_args.to_vec();
+    if forward.is_empty()
+        && let Ok(s) = std::env::var("PLY_SESSION")
+        && !s.is_empty()
+    {
+        forward = vec!["attach".into(), s];
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let candidates = [
+            Some(std::path::PathBuf::from("/Applications/Plyterm.app")),
+            home.map(|h| h.join("Applications").join("Plyterm.app")),
+        ];
+        if let Some(app) = candidates.into_iter().flatten().find(|p| p.is_dir()) {
+            let mut cmd = std::process::Command::new("/usr/bin/open");
+            cmd.arg("-na").arg(&app);
+            if !forward.is_empty() {
+                cmd.arg("--args").args(&forward);
+            }
+            let status = cmd.status().context("open Plyterm.app")?;
+            if status.success() {
+                return Ok(true);
+            }
+            eprintln!("ply: `open {}` failed; launching directly", app.display());
+        }
+    }
+    // No bundle: run a detached copy of ourselves in its own process
+    // group with stdio closed, so the shell prompt comes straight back.
+    let exe = std::env::current_exe().context("current exe")?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&forward)
+        .env("PLY_FOREGROUND", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn().context("spawn detached ply")?;
+    Ok(true)
+}
+
 fn print_help() {
     println!("ply — modern GPU terminal + multiplexer");
     println!();
     println!("USAGE:");
-    println!("    ply                       attach to the `default` session (or $PLY_SESSION)");
+    println!(
+        "    ply                       open the last-used session (or $PLY_SESSION) in a new window"
+    );
     println!("    ply attach <name>         attach to / create a named session");
+    println!(
+        "    ply -f | --foreground …   run the window attached to this terminal (logs on stderr)"
+    );
     println!("    ply ls                    list sessions on the daemon");
     println!("    ply rename <old> <new>    rename a session (in-memory + on-disk state)");
     println!("    ply delete <name>         remove a session (kills shells, drops on-disk state)");
