@@ -282,54 +282,47 @@ fn reflow_blank(c: &Cell) -> bool {
             .intersects(Flags::INVERSE | Flags::WIDE_CONTINUATION)
 }
 
-/// Re-wrap `history` + `grid` (the primary screen) at `new_cols`, then cut
-/// the last `new_rows` physical rows as the new screen (keeping the cursor
-/// on it) and the rest as history. Returns the new grid, cursor and history.
-fn reflow(
-    grid: &Grid,
+/// Result of [`reflow`].
+struct ReflowOut {
+    grid: Grid,
     cursor: CursorState,
-    history: &VecDeque<HistRow>,
-    new_rows: u16,
+    history: VecDeque<HistRow>,
+    /// Index into the rewrapped row list of the first screen row (every
+    /// row before it went to history).
+    screen_start: usize,
+    /// The passthrough region, if one was applied: `(first physical row,
+    /// one past the last, index of the first in the rewrapped list)`.
+    raw: Option<(usize, usize, usize)>,
+}
+
+/// Join soft-wrapped `rows` into logical lines and re-wrap them at
+/// `ncols`, appending to `out`. `cur` is the cursor as (index into
+/// `rows`, column); returns its position as (index into `out`, column).
+fn rewrap_rows(
+    rows: &[(Vec<Cell>, bool)],
+    cur: Option<(usize, u16)>,
+    old_cols: usize,
+    ncols: usize,
     new_cols: u16,
-    max_history: usize,
-) -> (Grid, CursorState, VecDeque<HistRow>) {
-    let old_cols = grid.cols() as usize;
-    let ncols = new_cols as usize;
-
-    // 1. Physical rows: history, then the used part of the screen (through
-    //    the last non-blank row or the cursor row, whichever is lower).
-    let mut phys: Vec<(Vec<Cell>, bool)> = history
-        .iter()
-        .map(|h| (h.cells.clone(), h.wrapped))
-        .collect();
-    let hist_n = phys.len();
-    let mut last_used = cursor.row.min(grid.rows().saturating_sub(1)) as usize;
-    for r in (0..grid.rows()).rev() {
-        if grid.row_cells(r).iter().any(|c| !reflow_blank(c)) {
-            last_used = last_used.max(r as usize);
-            break;
-        }
-    }
-    for r in 0..=last_used {
-        phys.push((grid.row_cells(r as u16).to_vec(), grid.wrapped(r as u16)));
-    }
-    let cur_phys = hist_n + cursor.row as usize;
-
-    // 2. Logical lines: join soft-wrapped rows. Wrapped rows are full
-    //    width by construction; only a line's last row is trimmed.
+    out: &mut Vec<(Vec<Cell>, bool)>,
+) -> Option<(usize, u16)> {
+    // Logical lines: join soft-wrapped rows. Wrapped rows are full width
+    // by construction; only a line's last row is trimmed.
     let mut lines: Vec<Vec<Cell>> = Vec::new();
-    let mut cur_line = 0usize;
+    let mut cur_line = usize::MAX;
     let mut cur_off = 0usize;
     let mut i = 0usize;
-    while i < phys.len() {
+    while i < rows.len() {
         let mut line: Vec<Cell> = Vec::new();
         loop {
-            let (cells, wrapped) = &phys[i];
-            if i == cur_phys {
+            let (cells, wrapped) = &rows[i];
+            if let Some((ci, col)) = cur
+                && i == ci
+            {
                 cur_line = lines.len();
-                cur_off = line.len() + cursor.col as usize;
+                cur_off = line.len() + col as usize;
             }
-            if *wrapped && i + 1 < phys.len() {
+            if *wrapped && i + 1 < rows.len() {
                 let mut c = cells.clone();
                 c.resize(old_cols.max(cells.len()), Cell::blank());
                 line.extend(c);
@@ -347,15 +340,14 @@ fn reflow(
         }
         lines.push(line);
     }
-    if lines.is_empty() {
+    if lines.is_empty() && cur.is_some() {
         lines.push(Vec::new());
+        cur_line = 0;
     }
 
-    // 3. Re-wrap at the new width, never splitting a wide char from its
-    //    continuation cell.
-    let mut out: Vec<(Vec<Cell>, bool)> = Vec::new();
-    let mut new_cur_phys = 0usize;
-    let mut new_cur_col: u16 = 0;
+    // Re-wrap at the new width, never splitting a wide char from its
+    // continuation cell.
+    let mut result = None;
     for (li, line) in lines.iter().enumerate() {
         let line_start = out.len();
         let mut chunks: Vec<Vec<Cell>> = Vec::new();
@@ -391,13 +383,121 @@ fn reflow(
             while chunks.len() <= r_in {
                 chunks.push(Vec::new());
             }
-            new_cur_phys = line_start + r_in;
-            new_cur_col = c;
+            result = Some((line_start + r_in, c));
         }
         let n = chunks.len();
         for (ci, chunk) in chunks.into_iter().enumerate() {
             out.push((chunk, ci + 1 < n));
         }
+    }
+    result
+}
+
+/// Re-wrap `history` + `grid` (the primary screen) at `new_cols`, then cut
+/// the last `new_rows` physical rows as the new screen (keeping the cursor
+/// on it) and the rest as history.
+///
+/// `keep` is a range of physical rows (history first, then the screen)
+/// the shell owns — its current prompt and command line, delimited by the
+/// OSC 133 marks. Those rows pass through untouched (clipped when
+/// narrowing, never re-wrapped): the shell repaints them itself after
+/// SIGWINCH by moving the cursor up its own line count and clearing, and
+/// if we had inserted rows (a prompt with a right-aligned clock is wider
+/// than the new pane) that repaint would land too low and leave fragments
+/// of the old prompt behind.
+fn reflow(
+    grid: &Grid,
+    cursor: CursorState,
+    history: &VecDeque<HistRow>,
+    new_rows: u16,
+    new_cols: u16,
+    max_history: usize,
+    keep: Option<(usize, usize)>,
+) -> ReflowOut {
+    let old_cols = grid.cols() as usize;
+    let ncols = new_cols as usize;
+
+    // 1. Physical rows: history, then the used part of the screen (through
+    //    the last non-blank row or the cursor row, whichever is lower).
+    let mut phys: Vec<(Vec<Cell>, bool)> = history
+        .iter()
+        .map(|h| (h.cells.clone(), h.wrapped))
+        .collect();
+    let hist_n = phys.len();
+    let mut last_used = cursor.row.min(grid.rows().saturating_sub(1)) as usize;
+    for r in (0..grid.rows()).rev() {
+        if grid.row_cells(r).iter().any(|c| !reflow_blank(c)) {
+            last_used = last_used.max(r as usize);
+            break;
+        }
+    }
+    for r in 0..=last_used {
+        phys.push((grid.row_cells(r as u16).to_vec(), grid.wrapped(r as u16)));
+    }
+    let cur_phys = hist_n + cursor.row as usize;
+
+    // 2. Snap the passthrough region to logical-line boundaries so a
+    //    soft-wrapped line is never half re-wrapped.
+    let keep = keep.and_then(|(k0, k1)| {
+        let mut k0 = k0.min(phys.len());
+        let mut k1 = k1.min(phys.len());
+        while k0 > 0 && phys[k0 - 1].1 {
+            k0 -= 1;
+        }
+        while k1 > 0 && k1 < phys.len() && phys[k1 - 1].1 {
+            k1 += 1;
+        }
+        (k0 < k1).then_some((k0, k1))
+    });
+
+    // 3. Rewrap the rows before the region, copy the region, rewrap the
+    //    rest.
+    let mut out: Vec<(Vec<Cell>, bool)> = Vec::new();
+    let mut new_cur: Option<(usize, u16)> = None;
+    let mut raw_out: Option<(usize, usize, usize)> = None;
+    let segments: Vec<(std::ops::Range<usize>, bool)> = match keep {
+        Some((k0, k1)) => vec![(0..k0, false), (k0..k1, true), (k1..phys.len(), false)],
+        None => vec![(0..phys.len(), false)],
+    };
+    for (range, raw) in segments {
+        if range.is_empty() && !(range.start == 0 && phys.is_empty()) {
+            continue;
+        }
+        let cur_here = if range.contains(&cur_phys) || (phys.is_empty() && cur_phys == 0) {
+            Some((cur_phys - range.start, cursor.col))
+        } else {
+            None
+        };
+        if raw {
+            let base = out.len();
+            raw_out = Some((range.start, range.end, base));
+            for p in range.clone() {
+                let (cells, wrapped) = &phys[p];
+                let mut row: Vec<Cell> = cells.iter().take(ncols).cloned().collect();
+                if row.len() == ncols
+                    && ncols > 0
+                    && row[ncols - 1].flags.contains(Flags::WIDE)
+                    && cells
+                        .get(ncols)
+                        .is_some_and(|c| c.flags.contains(Flags::WIDE_CONTINUATION))
+                {
+                    row[ncols - 1] = Cell::blank();
+                }
+                out.push((row, *wrapped && p + 1 < range.end));
+            }
+            if let Some((ci, col)) = cur_here {
+                new_cur = Some((base + ci, col.min(new_cols)));
+            }
+        } else {
+            let slice = &phys[range];
+            if let Some(c) = rewrap_rows(slice, cur_here, old_cols, ncols, new_cols, &mut out) {
+                new_cur = Some(c);
+            }
+        }
+    }
+    let (new_cur_phys, new_cur_col) = new_cur.unwrap_or((out.len().saturating_sub(1), 0));
+    if out.is_empty() {
+        out.push((Vec::new(), false));
     }
 
     // 4. Cut the screen from the bottom, but never above the cursor.
@@ -420,15 +520,71 @@ fn reflow(
     while hist.len() > max_history {
         hist.pop_front();
     }
-    (
-        new_grid,
-        CursorState {
+    ReflowOut {
+        grid: new_grid,
+        cursor: CursorState {
             row: cursor_row,
             col: new_cur_col.min(new_cols),
             ..cursor
         },
-        hist,
-    )
+        history: hist,
+        screen_start: start,
+        raw: raw_out,
+    }
+}
+
+/// The physical-row range (history first, then screen) the shell owns
+/// right now, from the OSC 133 marks: the last prompt start (`A`) at or
+/// above the cursor, through the matching output start (`C`) if the
+/// command is running, else to the end. `None` without shell integration
+/// or when the prompt has scrolled out of history.
+fn shell_owned_rows(
+    marks: &[(u64, u8)],
+    evicted: u64,
+    hist_n: usize,
+    cursor_row: u16,
+) -> Option<(usize, usize)> {
+    let cur_abs = evicted + hist_n as u64 + cursor_row as u64;
+    let (ai, a) = marks
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (r, k))| *k == b'A' && *r <= cur_abs)
+        .map(|(i, (r, _))| (i, *r))?;
+    if a < evicted {
+        return None;
+    }
+    let c = marks[ai + 1..]
+        .iter()
+        .find(|(_, k)| *k == b'C')
+        .map(|(r, _)| *r);
+    let k0 = (a - evicted) as usize;
+    let k1 = match c {
+        Some(c) if c > a => (c - evicted) as usize,
+        Some(_) => return None,
+        None => usize::MAX,
+    };
+    Some((k0, k1))
+}
+
+/// Carry prompt marks across a reflow: rows in the passthrough region keep
+/// a 1:1 mapping (`raw`), everything else was renumbered and is dropped.
+fn remap_marks(marks: &mut Vec<(u64, u8)>, evicted: u64, raw: Option<(usize, usize, usize)>) {
+    let Some((k0, k1, o0)) = raw else {
+        marks.clear();
+        return;
+    };
+    marks.retain_mut(|(abs, _)| {
+        let Some(p) = abs.checked_sub(evicted) else {
+            return false;
+        };
+        let p = p as usize;
+        if p < k0 || p >= k1 {
+            return false;
+        }
+        *abs = evicted + (o0 + (p - k0)) as u64;
+        true
+    });
 }
 
 fn push_color(params: &mut Vec<String>, c: Color, base: u8, bright_base: u8, ext: u8) {
@@ -1077,28 +1233,47 @@ impl Term {
             return;
         }
         let st = &mut self.state;
+        // Absolute index of the oldest history row: marks are absolute, the
+        // reflow works in physical indices from that row.
+        let evicted = st.abs_base.saturating_sub(st.history.len() as u64);
         if st.mode.contains(TermMode::ALT_SCREEN) {
             st.grid.resize(rows, cols);
             if let Some(primary) = st.saved_primary.take() {
                 let cur = st.saved_primary_cursor.unwrap_or_default();
-                let (g, c, h) = reflow(&primary, cur, &st.history, rows, cols, st.max_history);
-                st.saved_primary = Some(g);
-                st.saved_primary_cursor = Some(c);
-                st.history = h;
+                let keep = shell_owned_rows(&st.marks, evicted, st.history.len(), cur.row);
+                let r = reflow(&primary, cur, &st.history, rows, cols, st.max_history, keep);
+                st.saved_primary = Some(r.grid);
+                st.saved_primary_cursor = Some(r.cursor);
+                st.history = r.history;
+                remap_marks(&mut st.marks, evicted, r.raw);
+                st.abs_base = evicted + r.screen_start as u64;
+            } else {
+                st.marks.clear();
             }
             st.cursor.row = st.cursor.row.min(rows.saturating_sub(1));
             st.cursor.col = st.cursor.col.min(cols.saturating_sub(1));
         } else {
-            let (g, c, h) = reflow(&st.grid, st.cursor, &st.history, rows, cols, st.max_history);
-            st.grid = g;
-            st.cursor = c;
-            st.history = h;
+            let keep = shell_owned_rows(&st.marks, evicted, st.history.len(), st.cursor.row);
+            let r = reflow(
+                &st.grid,
+                st.cursor,
+                &st.history,
+                rows,
+                cols,
+                st.max_history,
+                keep,
+            );
+            st.grid = r.grid;
+            st.cursor = r.cursor;
+            st.history = r.history;
+            // Reflow renumbers rows; only marks inside the shell-owned
+            // region (which moved as a block) survive — the ones that
+            // matter for the next resize.
+            remap_marks(&mut st.marks, evicted, r.raw);
+            st.abs_base = evicted + r.screen_start as u64;
         }
         st.rows = rows;
         st.cols = cols;
-        // Reflow renumbers rows; prompt marks would point at the wrong
-        // places. They come back with the next prompt.
-        st.marks.clear();
         st.saved_cursor.row = st.saved_cursor.row.min(rows.saturating_sub(1));
         st.saved_cursor.col = st.saved_cursor.col.min(cols.saturating_sub(1));
         st.scrollback_offset = 0;
@@ -3018,6 +3193,51 @@ mod tests {
         b.feed(&a.dump_state());
         b.resize(3, 10);
         assert_eq!(row_text(&b, 0), "0123456789", "soft wrap survived the dump");
+    }
+
+    #[test]
+    fn resize_leaves_the_prompt_rows_to_the_shell() {
+        // Two-line prompt with a right-aligned clock (p10k style). Row 1 is
+        // wider than the new width but must be clipped, not wrapped: the
+        // shell repaints its prompt with cursor-up + clear and an inserted
+        // row would leave a fragment of the old prompt above it.
+        let mut t = Term::new(4, 20);
+        t.feed(b"out\r\n\x1b]133;A\x1b\\~ dir\x1b[15G12:34\r\n> \x1b]133;B\x1b\\");
+        assert_eq!(t.cursor(), (2, 2));
+        t.resize(4, 10);
+        assert_eq!(row_text(&t, 0).trim_end(), "out");
+        assert_eq!(
+            row_text(&t, 1).trim_end(),
+            "~ dir",
+            "clock clipped, row kept"
+        );
+        assert_eq!(row_text(&t, 2).trim_end(), ">");
+        assert_eq!(t.cursor(), (2, 2));
+        assert!(t.has_prompt_marks(), "marks survive the resize");
+        // A second, narrower resize still knows the prompt rows.
+        t.resize(4, 4);
+        assert_eq!(row_text(&t, 1).trim_end(), "~ di");
+        assert_eq!(row_text(&t, 2).trim_end(), ">");
+        assert_eq!(t.cursor(), (2, 2));
+        // Widening never brings clipped cells back, and never un-wraps
+        // the shell's rows into something it didn't draw.
+        t.resize(4, 20);
+        assert_eq!(row_text(&t, 1).trim_end(), "~ di");
+        assert_eq!(t.cursor(), (2, 2));
+    }
+
+    #[test]
+    fn resize_rewraps_output_after_the_prompt() {
+        // Command running: the prompt + command rows (A..C) are the
+        // shell's, the output after C re-wraps like any other text.
+        let mut t = Term::new(5, 20);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\cmd\x1b[15G12:34\r\n\x1b]133;C\x1b\\abcdefghijklmnop\r\n");
+        assert_eq!(t.cursor(), (2, 0));
+        t.resize(5, 8);
+        assert_eq!(row_text(&t, 0).trim_end(), "$ cmd", "prompt clipped");
+        assert_eq!(row_text(&t, 1).trim_end(), "abcdefgh");
+        assert_eq!(row_text(&t, 2).trim_end(), "ijklmnop");
+        assert_eq!(t.cursor(), (3, 0));
     }
 
     #[test]
