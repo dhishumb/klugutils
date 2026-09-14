@@ -62,7 +62,8 @@ What the installer does:
 After an upgrade, just launch plyterm. The daemon from the previous
 version is restarted automatically by the version handshake and your
 sessions come back from disk with a clean prompt in each pane's
-saved directory. Nothing to kill by hand.
+saved directory. Nothing to kill by hand. [UPGRADING.md](UPGRADING.md)
+has a verify-and-fix checklist for the machine you upgraded.
 
 ## Starting and quitting
 
@@ -548,6 +549,9 @@ PLY_LATENCY=1 ply                    # per-frame render timings
 ```
 
 ## Diagnostics
+
+[UPGRADING.md](UPGRADING.md) walks through checks with expected output
+and the fix for each; the short version:
 
 ```sh
 ply --version

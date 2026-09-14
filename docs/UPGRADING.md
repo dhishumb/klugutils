@@ -1,0 +1,193 @@
+# Upgrading, verifying, and fixing an install
+
+A checklist for a machine that already runs plyterm, written so that
+you — or an AI assistant with a shell (Copilot, Claude, …) — can run
+it top to bottom, compare against the expected output, and apply the
+matching fix. Every command is safe to run on a working install.
+
+## 1. Upgrade
+
+```sh
+# 1. Quit plyterm (⌘q). The daemon keeps every session running.
+cd ~/source/rust/plyterm            # your checkout
+git pull
+./scripts/install.sh --upgrade      # builds release binaries, installs, refreshes Plyterm.app
+# 2. Relaunch: Spotlight / Dock "Plyterm", or type `ply` in any terminal.
+```
+
+`--upgrade` never touches `~/.ply/config.toml`. `SKIP_BUILD=1` reuses
+an existing `target/release/`; `PLY_SKIP_MACAPP=1` skips the .app
+rebuild (only useful when iterating on the binaries).
+
+### What happens on the first launch after an upgrade
+
+- The new `ply` finds the old `plyd` still running and the protocol
+  handshake fails on purpose. `ply` restarts the daemon from the new
+  binary and reattaches. No manual kill needed.
+- Sessions, tabs, pane layout, pane names and each pane's directory
+  come back from `~/.ply/state.redb`. The **shells inside are fresh**:
+  anything running in a pane at that moment is gone. Finish or detach
+  long-running work before upgrading.
+- The daemon rewrites the shell-integration shim in `~/.ply/shell/`
+  on start, so new hooks land in the next pane you open.
+
+## 2. Verify
+
+Run each check in a **pane inside plyterm** unless it says otherwise.
+
+| # | Check | Expected | If not |
+| - | ----- | -------- | ------ |
+| 1 | `ply --version` (any terminal) | the version you just pulled | §3.1 |
+| 2 | `pgrep -laf plyd` | one line, path `~/.local/bin/plyd` | §3.2 |
+| 3 | `ply ls` | your sessions, current one starred | §3.2 |
+| 4 | `echo $PLY $PLY_SHELL_INTEGRATION` | `1 /Users/<you>/.ply/shell/ply.zsh` | §3.3 |
+| 5 | `typeset -f _ply_precmd >/dev/null && echo hooked` | `hooked` | §3.3 |
+| 6 | press `⌘;` then `<` | cursor jumps to the previous prompt | §3.3 |
+| 7 | `ls /Applications/Plyterm.app/Contents/MacOS/ply` | exists | §3.4 |
+| 8 | in another terminal: `ply` | prompt returns at once, a plyterm window opens with the real icon | §3.4 / §3.5 |
+| 9 | `ply keymaps` | `ply built-in`, `zellij built-in`, plus your files | §3.6 |
+| 10 | `⌘p` then `⌘←` a few times | a new pane; divider moves left in small steps; no stray prompt pieces | §3.7 |
+
+## 3. Fix recipes
+
+### 3.1 Wrong version after upgrade
+
+`which ply` must print `~/.local/bin/ply`. If it prints something
+else (Homebrew, an old `/usr/local/bin/ply`), remove or reorder it in
+`PATH`. If `~/.local/bin` is missing from `PATH`, add
+`export PATH="$HOME/.local/bin:$PATH"` to `.zshenv` (not `.zshrc`, so
+the .app shim finds it too).
+
+### 3.2 Daemon problems
+
+```sh
+pgrep -laf plyd                      # which binary is running?
+ls -l "${XDG_RUNTIME_DIR:-$HOME/.ply/run}/ply/sock" 2>/dev/null || ls -l ~/.ply/run/sock
+```
+
+- Two daemons, or one from an old path: `pkill -x plyd`, relaunch
+  plyterm. Sessions persist (fresh shells).
+- `ply ls` hangs or says it cannot connect: the socket file above is
+  stale. `pkill -x plyd; rm -f ~/.ply/run/sock`, relaunch.
+- Daemon logs: `pkill -x plyd; RUST_LOG=info ~/.local/bin/plyd` in a
+  spare terminal, then launch plyterm and read that terminal.
+
+### 3.3 Shell integration not active
+
+Symptoms: check 4 prints only `1`, check 5 prints nothing, prompt
+jumps do nothing, new panes open in `$HOME` instead of the current
+directory, resizing a split leaves fragments of the old prompt.
+
+Facts the fix relies on:
+
+- Integration is **on by default** (`[shell] integration = true`).
+- It arrives through `ZDOTDIR`: the daemon spawns `zsh` with
+  `ZDOTDIR=~/.ply/shell/zsh`. That directory's `.zshenv` / `.zprofile`
+  / `.zshrc` / `.zlogin` each source your real file of the same name
+  (from `$PLY_ZDOTDIR_ORIG`, your own `ZDOTDIR` or `$HOME`), and
+  `.zshrc` then sources `~/.ply/shell/ply.zsh`. Your dotfiles are never
+  edited.
+- `ply.zsh` bails out early unless `$PLY` is set and the shell is
+  interactive.
+
+Diagnose in a pane, in order:
+
+```sh
+grep -n integration ~/.ply/config.toml          # `integration = false` → set true, pkill -x plyd, relaunch
+ls ~/.ply/shell/ply.zsh ~/.ply/shell/zsh/.zshrc # missing → daemon could not write ~/.ply; check permissions, pkill -x plyd, relaunch
+echo $ZDOTDIR $PLY_ZDOTDIR_ORIG                 # ZDOTDIR should be your own dir (or empty) after startup
+grep -n 'ZDOTDIR\|exec zsh\|exec .*sh' ~/.zshenv ~/.zshrc ~/.zprofile 2>/dev/null
+```
+
+The last line finds the usual culprit: a dotfile that **re-exports
+`ZDOTDIR`** to another directory or **`exec`s a different shell**
+before `ply.zsh` gets a chance. Fix: keep your `ZDOTDIR` export in
+`.zshenv` only (the shim reads it through `PLY_ZDOTDIR_ORIG`), and if
+you must `exec` into another shell, source
+`"$PLY_SHELL_INTEGRATION"` from that shell's rc instead.
+
+Manual fallback that always works: add to the end of your `.zshrc`
+
+```sh
+[[ -n $PLY_SHELL_INTEGRATION ]] && source "$PLY_SHELL_INTEGRATION"
+```
+
+(the guard inside `ply.zsh` makes a second load a no-op).
+
+Other shells: fish and bash have no hook file yet; the integration
+only covers zsh.
+
+### 3.4 `ply` from a terminal keeps the shell busy / generic Dock icon
+
+Expected since v1.2: typing `ply` in a terminal re-launches through
+`/Applications/Plyterm.app` and returns immediately, so the window is
+a proper app with the real icon. If the prompt stays busy or the icon
+is generic:
+
+```sh
+ls /Applications/Plyterm.app/Contents/MacOS/ply    # missing → ./scripts/macapp.sh --install
+ply --version                                      # must be ≥ 1.2.1; older builds ran in the foreground
+```
+
+`ply -f` (or `PLY_FOREGROUND=1 ply`) deliberately keeps it attached —
+use that to read logs (`RUST_LOG=info ply -f 2> plyterm.log`).
+
+### 3.5 Codesign / Keychain prompt during install
+
+`install.sh` signs the binaries with a local `ply-codesign` identity
+when one exists in the keychain, and skips signing when it doesn't.
+A Keychain dialog that never gets answered stalls the install at the
+`codesign` step. Answer it, or run with `PLY_SKIP_CODESIGN=1` (the
+only cost is re-granting Documents / Downloads access after some
+upgrades). Details: `docs/CODE_SIGNING.md`.
+
+### 3.6 Keys don't match the docs
+
+- `[keys]` changes apply on the **next launch** of plyterm, not live.
+- `ply keymap ply` prints the exact preset this build ships; compare
+  it with what you expect before assuming a bug.
+- A file `~/.ply/keymaps/ply.toml` **replaces** the built-in `ply`
+  preset by name; rename it if that is not what you want.
+- `⌘;` doing nothing: something else owns it. Check AeroSpace /
+  Karabiner / macOS Keyboard Shortcuts for a binding on ⌘;.
+- Alt chords are only in the `zellij` preset; the default preset
+  never uses Alt.
+
+### 3.7 Resizing a split corrupts the pane
+
+Fixed in the build after v1.2.0 for shells with integration (the
+reflow leaves the shell's prompt rows alone; see the CHANGELOG). If it
+still happens: run checks 4–6 — a pane **without** integration gets the
+generic reflow, which any prompt with a right-aligned segment (p10k
+clock, starship time) can trip over.
+
+## 4. Notes for an AI assistant working on this machine
+
+- Never edit `~/.zshrc` / `~/.zshenv` to make integration work unless
+  §3.3's diagnosis points at them; the shim is the supported path.
+- Never launch the GUI with `nohup …/Contents/MacOS/ply &` or by
+  running the binary from a script: use `open -a Plyterm` or `ply`.
+- `pkill -x plyd` is safe for layout/state (it persists) but kills
+  every shell in every session. Say so before doing it.
+- The one config file is `~/.ply/config.toml`; keymaps live in
+  `~/.ply/keymaps/*.toml`; state in `~/.ply/state.redb`; the last
+  session name in `~/.ply/last_session`; the shell shim in
+  `~/.ply/shell/`; the daemon socket in `$XDG_RUNTIME_DIR/ply/sock` or
+  `~/.ply/run/sock`.
+- Environment a pane inherits: `PLY=1`, `PLY_SHELL_INTEGRATION`,
+  `PLY_ZDOTDIR_ORIG`, `KITTY_WINDOW_ID`, `TERM_PROGRAM=ghostty` (so
+  image tools use the Kitty graphics protocol).
+- Source of truth for bindings: `crates/ply-config/keymaps/*.toml`.
+  Source of truth for the shell hooks: `crates/ply-daemon/shell/ply.zsh`.
+
+## 5. Coming from Ghostty + zellij
+
+- Ghostty's shell integration and plyterm's coexist; remove nothing.
+- Ghostty theme names work as-is: `[theme] preset = "Catppuccin Mocha"`;
+  the `themes` palette command previews every Ghostty theme live.
+- zellij's "detach" is closing the window; the daemon keeps the
+  session. `ply` or `⌘o` reattaches.
+- zellij muscle memory: `[keys] preset = "zellij"` adds its Ctrl modes
+  on top of the ⌘ chords, but it uses Alt for focus, which collides
+  with AeroSpace. The default preset (⌘ chords + `⌘;` leader) avoids
+  Alt entirely.

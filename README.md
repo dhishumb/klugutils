@@ -618,8 +618,15 @@ PLY_LOGIN_SHELL=1 ply             # force login shells (rare)
 
 ## Troubleshooting
 
+[docs/UPGRADING.md](docs/UPGRADING.md) is the long form: an upgrade
+checklist with expected outputs and fix recipes, written so an AI
+assistant with a shell can run it.
+
 | Symptom                                              | Most likely cause / fix                                                                                            |
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `ply` in a terminal keeps the prompt busy / generic Dock icon | Pre-1.2.1 build, or `/Applications/Plyterm.app` missing (`./scripts/macapp.sh --install`). `ply -f` keeps it attached on purpose. |
+| Prompt jumps do nothing; new panes open in `$HOME`   | Shell integration not loaded: `echo $PLY_SHELL_INTEGRATION` in a pane, then [docs/UPGRADING.md §3.3](docs/UPGRADING.md). |
+| Resizing a split leaves pieces of the old prompt     | Same cause as above — the reflow needs the prompt marks to leave the shell's rows alone.                            |
 | Empty window for several seconds on launch          | macOS maximize animation. Plyterm starts with `with_visible(false)` and shows after 3 stable frames; expected.        |
 | `[keys]` or `[shell]` change not picking up          | Theme, font and cursor reload live; `[keys]` needs a relaunch of plyterm, `[shell]` needs the daemon bounced (`pkill plyd`, relaunch — sessions persist). |
 | Release download returns 404                         | The repo is private: log in (`gh auth login`) and use `gh release download`, or open the release page in a browser while signed in. |
