@@ -20,6 +20,10 @@ All notable changes to plyterm will be documented here. Format adapted from
 ### Changed
 
 - `⌘⇧p` splits down (beside `⌘p` new pane); leader `s` still works.
+- **Resize is finer and consistent.** Each `⌘`-arrow press moves the
+  divider 2% of the parent split (was 5%), and it always moves in the
+  direction pressed — previously `⌘←` moved the divider right when the
+  focused pane was on the right of it.
 
 - **Daily chords on ⌘ + arrows.** `⌘p` new pane, `⌘←↑↓→` resize,
   `⌘⇧←↑↓→` move focus (`⌘hjkl` still works); the file picker moves to

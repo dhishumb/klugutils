@@ -366,8 +366,10 @@ impl PaneTree {
                     }
                     let contains = in_a || in_b;
                     if contains && *split_dir == dir {
-                        let new = if in_a { *ratio + delta } else { *ratio - delta };
-                        *ratio = new.clamp(0.05, 0.95);
+                        // The divider moves in the direction pressed
+                        // (delta < 0 = left / up) whichever side the
+                        // pane is on — one mental model for ⌘←/→/↑/↓.
+                        *ratio = (*ratio + delta).clamp(0.05, 0.95);
                         return (true, true);
                     }
                     (contains, false)
@@ -607,15 +609,24 @@ mod tests {
     }
 
     #[test]
-    fn resize_adjusts_matching_split() {
+    fn resize_moves_the_divider_in_the_pressed_direction() {
         let mut t = PaneTree::single(p(1));
         t.split(p(1), p(2), SplitDir::Vertical); // side by side, ratio 0.5
-        // Resize pane 1 wider by 10%.
+        // "Right" from the left pane: divider moves right, pane 1 grows.
         assert!(t.resize(p(1), SplitDir::Vertical, 0.10));
         if let PaneTree::Split { ratio, .. } = &t {
             assert!((*ratio - 0.6).abs() < 0.001);
         } else {
             panic!("expected split");
         }
+        // "Right" from the right pane: same divider, same direction.
+        assert!(t.resize(p(2), SplitDir::Vertical, 0.10));
+        if let PaneTree::Split { ratio, .. } = &t {
+            assert!((*ratio - 0.7).abs() < 0.001);
+        } else {
+            panic!("expected split");
+        }
+        // No matching split direction: nothing to resize.
+        assert!(!t.resize(p(2), SplitDir::Horizontal, 0.10));
     }
 }

@@ -37,7 +37,9 @@ use crate::keymap::{KeyChord, Keymap};
 pub const INITIAL_COLS: u16 = 100;
 pub const INITIAL_ROWS: u16 = 32;
 const PIXEL_LINES_PER_TICK: f32 = 18.0;
-const RESIZE_STEP: f32 = 0.05;
+/// Divider move per ⌘-arrow press, as a fraction of the parent split.
+/// 2% is a couple of cells on a full-width split — nudge, not lurch.
+const RESIZE_STEP: f32 = 0.02;
 
 /// Decoded RGBA buffer for a Kitty graphics protocol image, ready for
 /// the renderer to upload to a wgpu texture and draw at `(place_row,
