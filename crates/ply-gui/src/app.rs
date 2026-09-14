@@ -351,8 +351,12 @@ enum FinderKind {
 /// rename the right thing and Enter jump straight to a specific pane.
 #[derive(Debug, Clone, Copy)]
 enum SessionRowKind {
-    Session(usize),     // index into FinderState.sessions
-    Pane(usize, usize), // (session_idx, pane_idx within that session)
+    /// Index into `FinderState.sessions`.
+    Session(usize),
+    /// `(session_idx, tab_idx)` — a tab row under an expanded session.
+    Tab(usize, usize),
+    /// `(session_idx, tab_idx, pane_idx within that tab)`.
+    Pane(usize, usize, usize),
 }
 
 #[derive(Debug, Clone)]
@@ -361,6 +365,9 @@ enum RenameTarget {
     Session(String),
     /// Rename a pane — we already know its PaneId from the layout.
     Pane(PaneId),
+    /// Rename a tab of the *attached* session by 0-based index (the
+    /// daemon's RenameWindow only addresses the current session).
+    Tab(usize),
 }
 
 impl FinderKind {
@@ -368,7 +375,7 @@ impl FinderKind {
         match self {
             FinderKind::Files => "files",
             FinderKind::Ripgrep => "rg",
-            FinderKind::Sessions => "sess",
+            FinderKind::Sessions => "sessions",
             FinderKind::Themes => "theme",
         }
     }
@@ -593,13 +600,15 @@ impl FinderState {
 
     fn selected_session(&self) -> Option<&ply_protocol::SessionInfo> {
         match self.selected_row()? {
-            SessionRowKind::Session(si) | SessionRowKind::Pane(si, _) => self.sessions.get(si),
+            SessionRowKind::Session(si)
+            | SessionRowKind::Tab(si, _)
+            | SessionRowKind::Pane(si, _, _) => self.sessions.get(si),
         }
     }
 
     fn selected_pane(&self) -> Option<&ply_protocol::PaneSummary> {
-        if let SessionRowKind::Pane(si, pi) = self.selected_row()? {
-            self.sessions.get(si)?.panes.get(pi)
+        if let SessionRowKind::Pane(si, wi, pi) = self.selected_row()? {
+            self.sessions.get(si)?.windows.get(wi)?.panes.get(pi)
         } else {
             None
         }
@@ -626,12 +635,26 @@ impl FinderState {
             self.rows.push(SessionRowKind::Session(si));
             items.push(format_session_row(s, current_session));
             if self.expanded.contains(&s.name) {
-                if s.panes.is_empty() {
+                if s.windows.is_empty() {
                     self.rows.push(SessionRowKind::Session(si));
-                    items.push("    └ (no live panes — on-disk session)".to_string());
-                } else {
-                    for (pi, p) in s.panes.iter().enumerate() {
-                        self.rows.push(SessionRowKind::Pane(si, pi));
+                    items.push("    (no live panes — on-disk session)".to_string());
+                }
+                // Session → tabs → panes, mirroring the top strip.
+                for (wi, w) in s.windows.iter().enumerate() {
+                    self.rows.push(SessionRowKind::Tab(si, wi));
+                    let n = w.panes.len();
+                    let panes = if n == 1 {
+                        "1 pane".to_string()
+                    } else {
+                        format!("{n} panes")
+                    };
+                    let active = if w.active { "  · active" } else { "" };
+                    items.push(format!(
+                        "    ▸ {}  ({panes}){active}",
+                        tab_display_name(wi, &w.name)
+                    ));
+                    for (pi, p) in w.panes.iter().enumerate() {
+                        self.rows.push(SessionRowKind::Pane(si, wi, pi));
                         let label = pane_names
                             .get(&p.id)
                             .map(|n| n.as_str())
@@ -644,8 +667,8 @@ impl FinderState {
                                 }
                             });
                         let text = match label {
-                            Some(lbl) => format!("    └ pane {}: {}", p.index, lbl),
-                            None => format!("    └ pane {}", p.index),
+                            Some(lbl) => format!("        └ pane {}: {}", p.index, lbl),
+                            None => format!("        └ pane {}", p.index),
                         };
                         items.push(text);
                     }
@@ -1382,6 +1405,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // Always cache the session list so the top-strip tab
                 // bar has data even when the finder isn't open. The
                 // finder branch below still re-uses it for the picker.
+                let list = normalize_session_tabs(list);
                 state.sessions = list.clone();
                 state.window.request_redraw();
                 if let Mode::Finder(fs) = &mut state.mode
@@ -2128,6 +2152,12 @@ impl State {
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| format!("pane {}", pid.0)),
                 ),
+                Some(RenameTarget::Tab(wi)) => Some(
+                    self.windows
+                        .get(*wi)
+                        .map(|w| tab_display_name(*wi, &w.name))
+                        .unwrap_or_else(|| format!("Tab {}", wi + 1)),
+                ),
                 None => None,
             },
             _ => None,
@@ -2163,9 +2193,12 @@ impl State {
                     (FinderKind::Sessions, Some(RenameTarget::Session(_))) => {
                         Some("Enter rename session · Esc cancel")
                     }
-                    (FinderKind::Sessions, None) => {
-                        Some("Enter attach · Tab expand · ⌘R rename · ⌘Del delete · Esc close")
+                    (FinderKind::Sessions, Some(RenameTarget::Tab(_))) => {
+                        Some("Enter rename tab · Esc cancel")
                     }
+                    (FinderKind::Sessions, None) => Some(
+                        "Enter attach · Tab expand · ⌘r rename · ⌘⌫ delete session · Esc close",
+                    ),
                     (FinderKind::Files, _) | (FinderKind::Ripgrep, _) => {
                         Some("Enter open · Esc close")
                     }
@@ -3838,7 +3871,29 @@ impl State {
                                         fs.rename_target = Some(RenameTarget::Session(name));
                                     }
                                 }
-                                SessionRowKind::Pane(_, _) => {
+                                SessionRowKind::Tab(si, wi) => {
+                                    // The daemon renames tabs of the
+                                    // attached session only.
+                                    let is_current = fs
+                                        .sessions
+                                        .get(si)
+                                        .map(|s| {
+                                            Some(s.name.as_str()) == self.current_session.as_deref()
+                                        })
+                                        .unwrap_or(false);
+                                    let name = fs
+                                        .sessions
+                                        .get(si)
+                                        .and_then(|s| s.windows.get(wi))
+                                        .map(|w| w.name.clone());
+                                    if is_current && let Some(name) = name {
+                                        fs.input.clear();
+                                        fs.input.push_str(&name);
+                                        fs.cursor = fs.input.len();
+                                        fs.rename_target = Some(RenameTarget::Tab(wi));
+                                    }
+                                }
+                                SessionRowKind::Pane(_, _, _) => {
                                     if let Some(p) = fs.selected_pane() {
                                         let pane_id = p.id;
                                         let existing = self
@@ -3958,6 +4013,12 @@ impl State {
                                     let _ = self
                                         .commands
                                         .send(ClientMsg::RenamePane { pane, name: new });
+                                }
+                                RenameTarget::Tab(index) => {
+                                    let _ = self.commands.send(ClientMsg::RenameWindow {
+                                        index: Some(index),
+                                        name: new,
+                                    });
                                 }
                             }
                             // Refresh the list so the rename shows up.
@@ -4256,19 +4317,34 @@ impl State {
                             });
                         }
                     }
-                    // Pane row: attach to the parent session AND focus the
-                    // selected pane. We send Attach + FocusPane back-to-back
-                    // so the daemon receives them in order.
-                    Some(SessionRowKind::Pane(si, pi)) => {
+                    // Tab row: attach to the parent session and switch to
+                    // that tab. Attach + FocusWindow go back-to-back so the
+                    // daemon receives them in order.
+                    Some(SessionRowKind::Tab(si, wi)) => {
+                        if let Some(info) = fs.sessions.get(si) {
+                            let _ = self.commands.send(ClientMsg::Attach {
+                                session: info.name.clone(),
+                                cols,
+                                rows,
+                            });
+                            let _ = self.commands.send(ClientMsg::FocusWindow { index: wi });
+                        }
+                    }
+                    // Pane row: attach, switch to its tab, focus the pane.
+                    Some(SessionRowKind::Pane(si, wi, pi)) => {
                         if let (Some(info), Some(p)) = (
                             fs.sessions.get(si),
-                            fs.sessions.get(si).and_then(|s| s.panes.get(pi)),
+                            fs.sessions
+                                .get(si)
+                                .and_then(|s| s.windows.get(wi))
+                                .and_then(|w| w.panes.get(pi)),
                         ) {
                             let _ = self.commands.send(ClientMsg::Attach {
                                 session: info.name.clone(),
                                 cols,
                                 rows,
                             });
+                            let _ = self.commands.send(ClientMsg::FocusWindow { index: wi });
                             let _ = self.commands.send(ClientMsg::FocusPane { pane: p.id });
                         }
                     }
@@ -5255,9 +5331,41 @@ fn format_session_row(info: &ply_protocol::SessionInfo, current_session: Option<
     } else {
         format!("{} panes", info.pane_count)
     };
+    let counts = match info.windows.len() {
+        0 | 1 => panes,
+        n => format!("{n} tabs · {panes}"),
+    };
     let is_current = current_session.map(|s| s == info.name).unwrap_or(false);
     let attached = if is_current { "  · attached" } else { "" };
-    format!("{}   ({}){}", info.name, panes, attached)
+    format!("{}   ({counts}){attached}", info.name)
+}
+
+/// "Tab 3" for an unnamed tab (the daemon names them by index), else
+/// "Tab 3: name" — the same rule the top strip uses.
+fn tab_display_name(wi: usize, name: &str) -> String {
+    if name.is_empty() || name == (wi + 1).to_string() {
+        format!("Tab {}", wi + 1)
+    } else {
+        format!("Tab {}: {name}", wi + 1)
+    }
+}
+
+/// Daemons older than protocol 10 send panes without tabs; show them as
+/// one tab so the picker's session → tab → pane shape holds.
+fn normalize_session_tabs(
+    mut list: Vec<ply_protocol::SessionInfo>,
+) -> Vec<ply_protocol::SessionInfo> {
+    for s in &mut list {
+        if s.windows.is_empty() && !s.panes.is_empty() {
+            s.windows.push(ply_protocol::WindowSummary {
+                index: 0,
+                name: String::new(),
+                active: true,
+                panes: s.panes.clone(),
+            });
+        }
+    }
+    list
 }
 
 /// Build the hint-bar chips for the current mode. The full keymap with
@@ -5439,20 +5547,24 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
             desc: "↑ ↓ moves through sessions AND their (expanded) panes",
         },
         HintChip {
-            key: "Expand a session to see its panes",
-            desc: "Tab on a session row toggles its pane drilldown",
+            key: "Expand a session to see its tabs and panes",
+            desc: "Tab on a session row toggles the drilldown: session → tabs → panes",
         },
         HintChip {
             key: "Switch to a session",
             desc: "highlight a session row → Enter",
         },
         HintChip {
-            key: "Jump straight to a specific pane",
-            desc: "expand the session with Tab → highlight the pane → Enter",
+            key: "Jump straight to a tab or pane",
+            desc: "expand the session with Tab → highlight the tab or pane row → Enter",
         },
         HintChip {
             key: "Rename whatever is highlighted",
-            desc: "⌘r on a session row renames the session; on a pane row renames that pane",
+            desc: "⌘r renames the session, tab (attached session only) or pane under the cursor",
+        },
+        HintChip {
+            key: "Delete a session",
+            desc: "⌘⌫ on its row — kills its shells and its saved state; not the attached one",
         },
         HintChip {
             key: "Make a brand-new session",
@@ -5472,7 +5584,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Sessions vs tabs",
-            desc: "a session is a workspace that survives the window; tabs live inside it",
+            desc: "a session is a workspace that survives the window; tabs live inside it, panes inside tabs",
         },
     ];
     static FIND: &[HintChip] = &[

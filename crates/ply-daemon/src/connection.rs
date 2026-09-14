@@ -463,6 +463,26 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                             index: (i + 1) as u32,
                         })
                         .collect();
+                    let windows: Vec<ply_protocol::WindowSummary> = s
+                        .windows
+                        .iter()
+                        .enumerate()
+                        .map(|(wi, w)| ply_protocol::WindowSummary {
+                            index: wi as u32,
+                            name: w.name.clone(),
+                            active: wi == s.active,
+                            panes: w
+                                .all_panes()
+                                .iter()
+                                .enumerate()
+                                .map(|(i, id)| ply_protocol::PaneSummary {
+                                    id: *id,
+                                    title: String::new(),
+                                    index: (i + 1) as u32,
+                                })
+                                .collect(),
+                        })
+                        .collect();
                     infos.insert(
                         name.clone(),
                         SessionInfo {
@@ -470,6 +490,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                             pane_count: panes.len() as u32,
                             attached: true,
                             panes,
+                            windows,
                         },
                     );
                 }
@@ -479,6 +500,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                         pane_count: 0,
                         attached: false,
                         panes: Vec::new(),
+                        windows: Vec::new(),
                     });
                 }
                 let list: Vec<SessionInfo> = infos.into_values().collect();

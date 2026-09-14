@@ -26,6 +26,12 @@ All notable changes to plyterm will be documented here. Format adapted from
   works too). Files may `extends` another preset, set
   `ctrl_shift_alias` / `passthrough`, and bind `[modes."*"]` into every
   mode. `ply keymaps` lists presets, `ply keymap <name>` prints one.
+- **Session picker** lists session → tabs → panes (Enter on a tab row
+  switches to it; `⌘r` renames a tab of the attached session), uses
+  the same border, input field, dim and accent colours as the help
+  modal, and its footer says `⌘r` / `⌘⌫` instead of `⌘R` / `⌘Del`.
+  Protocol version 10: `SessionInfo.windows` carries per-tab pane
+  lists (older daemons still work; their panes show as one tab).
 - **Help overlay** is a fixed-size bordered modal with a category
   sidebar and fzf-style fuzzy search (nucleo) across every binding and
   recipe; `↑↓` walk categories or hits, the selected hit expands to its

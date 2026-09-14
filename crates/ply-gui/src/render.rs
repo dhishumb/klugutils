@@ -1168,27 +1168,58 @@ impl Renderer {
             // it'll naturally land to the right of the tabs. If there's
             // not enough width, cosmic-text clips on the right edge of
             // the buffer (set_size below) and that's OK.
-            let split_marker = if pane_total > 1 { "split" } else { "single" };
-            let meta_text = match focused {
-                Some(p) => {
-                    let name = p
-                        .name
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| format!("p{}/{}", p.index, pane_total));
-                    format!("    ·  {name}  ·  {split_marker}")
-                }
-                None => "    ·  detached".to_string(),
-            };
-            let mut meta_text = match win.key_mode {
-                Some(m) => format!("{meta_text}  ·  [{}]", m.to_uppercase()),
-                None => meta_text,
-            };
+            // Status chips after the tabs — key mode on the accent, ZOOM /
+            // SYNC on grey — then a dim readout of the focused pane:
+            // "<label> · pane 2 of 3", where the label is the user's name
+            // for the pane, else the shell's title (OSC 2), else nothing.
+            let mut chip_ranges: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+            let mut chips: Vec<(String, bool)> = Vec::new();
+            if let Some(m) = win.key_mode {
+                chips.push((m.to_uppercase(), true));
+            }
             if win.zoomed {
-                meta_text.push_str("  ·  ZOOM");
+                chips.push(("ZOOM".into(), false));
             }
             if win.sync {
-                meta_text.push_str("  ·  SYNC");
+                chips.push(("SYNC".into(), false));
             }
+            if !chips.is_empty() {
+                let g = text.len();
+                text.push_str("   ");
+                spans.push((g..text.len(), 2));
+            }
+            for (label, accent_chip) in &chips {
+                let g = text.len();
+                text.push(' ');
+                spans.push((g..text.len(), 2));
+                let l = text.len();
+                text.push_str(label);
+                spans.push((l..text.len(), 1));
+                chip_ranges.push((l..text.len(), *accent_chip));
+                let g = text.len();
+                text.push_str("  ");
+                spans.push((g..text.len(), 2));
+            }
+            let meta_text = match focused {
+                Some(p) => {
+                    let label = p
+                        .name
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| Some(p.term.title()).filter(|s| !s.is_empty()));
+                    let position = if pane_total > 1 {
+                        format!("pane {} of {pane_total}", p.index)
+                    } else {
+                        String::new()
+                    };
+                    match (label, position.is_empty()) {
+                        (Some(l), false) => format!("    {l}  ·  {position}"),
+                        (Some(l), true) => format!("    {l}"),
+                        (None, false) => format!("    {position}"),
+                        (None, true) => String::new(),
+                    }
+                }
+                None => "    detached".to_string(),
+            };
             let m_start = text.len();
             text.push_str(&meta_text);
             spans.push((m_start..text.len(), 3));
@@ -1259,6 +1290,16 @@ impl Renderer {
                 );
                 self.tab_bounds
                     .push((name.clone(), [rect_x, tab_top, rect_w, tab_h]));
+            }
+            for (range, accent_chip) in &chip_ranges {
+                let x = self.padding + (range.start as f32) * self.cell_width - pad_px;
+                let w = (range.len() as f32) * self.cell_width + pad_px * 2.0;
+                let color = if *accent_chip {
+                    self.theme.border_active
+                } else {
+                    inactive_bg
+                };
+                push_pill(&mut self.rects, x, pill_y, w, pill_h, pill_r, color);
             }
 
             // Build attrs and feed the buffer. We only rebuild the
@@ -1473,14 +1514,22 @@ impl Renderer {
                 color: self.theme.finder_bg,
                 alpha: self.theme.bg_opacity,
             });
-            self.rects.push(Rect {
-                x: card_x,
-                y: card_y,
-                w: card_w,
-                h: accent,
-                color: self.theme.border_active,
-                ..Default::default()
-            });
+            // Border on all four sides, like the help modal.
+            for (x, y, w, hh) in [
+                (card_x, card_y, card_w, accent),
+                (card_x, card_y + card_h - accent, card_w, accent),
+                (card_x, card_y, accent, card_h),
+                (card_x + card_w - accent, card_y, accent, card_h),
+            ] {
+                self.rects.push(Rect {
+                    x,
+                    y,
+                    w,
+                    h: hh,
+                    color: self.theme.border_active,
+                    ..Default::default()
+                });
+            }
 
             // Highlight bar behind the selected result row. With expanded
             // sessions, items above the selected one may span multiple lines —
@@ -1488,6 +1537,25 @@ impl Renderer {
             // line (when present) pushes everything down by 1 row.
             let location_lines = if fv.location.is_some() { 1 } else { 0 };
             let header_rows = location_lines + 2; // location? + input + spacer
+            // Input field: a darker bar with an accent stripe, same as the
+            // help modal's search row.
+            let input_y = inner_top + location_lines as f32 * self.line_height;
+            self.rects.push(Rect {
+                x: card_x + self.padding,
+                y: input_y,
+                w: list_w - self.padding * 2.0,
+                h: self.line_height,
+                color: self.theme.bg,
+                ..Default::default()
+            });
+            self.rects.push(Rect {
+                x: card_x + self.padding,
+                y: input_y,
+                w: accent * 2.0,
+                h: self.line_height,
+                color: self.theme.border_active,
+                ..Default::default()
+            });
             if !fv.visible.is_empty() && fv.selected_visible < fv.visible.len() {
                 let preceding_lines: usize = lines_per_item.iter().take(fv.selected_visible).sum();
                 let row_y = inner_top + (preceding_lines + header_rows) as f32 * self.line_height;
@@ -1547,14 +1615,12 @@ impl Renderer {
                     if i > 0 {
                         push_span("\n", 0, &mut content, &mut ranges);
                     }
-                    let mark = if i == fv.selected_visible {
-                        "▶ "
-                    } else {
-                        "  "
-                    };
+                    let selected = i == fv.selected_visible;
+                    let mark = if selected { "▶ " } else { "  " };
+                    let line_start = ranges.len();
                     push_span(
                         mark,
-                        if i == fv.selected_visible { 2 } else { 1 },
+                        if selected { 2 } else { 1 },
                         &mut content,
                         &mut ranges,
                     );
@@ -1566,6 +1632,13 @@ impl Renderer {
                         }
                         FinderKindHint::PaneRename | FinderKindHint::Themes => {
                             push_span(line, 0, &mut content, &mut ranges)
+                        }
+                    }
+                    // The highlighted row sits on the accent bar: dark bold
+                    // text there, whatever colours the line was given.
+                    if selected {
+                        for (_, kind) in ranges[line_start..].iter_mut() {
+                            *kind = 6;
                         }
                     }
                 }
@@ -1598,10 +1671,12 @@ impl Renderer {
                 self.theme.finder_fg[1],
                 self.theme.finder_fg[2],
             ));
+            // Dim = halfway between fg and bg, the help modal's rule, so
+            // every popup reads the same on any theme.
             let dim_attrs = base.color(Color::rgb(
-                self.theme.border_inactive[0].saturating_add(0x40),
-                self.theme.border_inactive[1].saturating_add(0x30),
-                self.theme.border_inactive[2].saturating_add(0x20),
+                ((self.theme.palette_fg[0] as u16 + self.theme.bg[0] as u16) / 2) as u8,
+                ((self.theme.palette_fg[1] as u16 + self.theme.bg[1] as u16) / 2) as u8,
+                ((self.theme.palette_fg[2] as u16 + self.theme.bg[2] as u16) / 2) as u8,
             ));
             let accent_attrs = base.color(Color::rgb(
                 self.theme.border_active[0],
@@ -1618,16 +1693,27 @@ impl Renderer {
                 self.theme.ansi[1][1],
                 self.theme.ansi[1][2],
             ));
-            let prompt_attrs = base.color(Color::rgb(
-                self.theme.cursor[0],
-                self.theme.cursor[1],
-                self.theme.cursor[2],
-            ));
+            // Prompt in the accent (not the cursor colour — on themes where
+            // the two differ the popups looked like two different apps).
+            let prompt_attrs = base
+                .color(Color::rgb(
+                    self.theme.border_active[0],
+                    self.theme.border_active[1],
+                    self.theme.border_active[2],
+                ))
+                .weight(Weight::BOLD);
             self.finder_buffer.set_size(
                 &mut self.font_system,
                 Some(list_w - self.padding * 4.0),
                 Some(card_h - self.padding * 4.0),
             );
+            let on_select_attrs = base
+                .color(Color::rgb(
+                    self.theme.bg[0],
+                    self.theme.bg[1],
+                    self.theme.bg[2],
+                ))
+                .weight(Weight::BOLD);
             let spans_iter = ranges.iter().map(|(r, kind)| {
                 let attrs = match kind {
                     0 => default_attrs,
@@ -1635,6 +1721,7 @@ impl Renderer {
                     2 => accent_attrs,
                     3 => num_attrs,
                     4 => match_attrs,
+                    6 => on_select_attrs,
                     _ => prompt_attrs,
                 };
                 (&content[r.clone()], attrs)
@@ -3442,6 +3529,24 @@ fn style_session_line(
     content: &mut String,
     ranges: &mut Vec<(std::ops::Range<usize>, u8)>,
 ) {
+    if let Some(rest) = line.strip_prefix("    ▸ ") {
+        // Tab row — "▸ Tab N[: name]  (k panes)[ · active]": name bright,
+        // counts dim, "active" in the accent.
+        push_span("    ▸ ", 1, content, ranges);
+        let (name, tail) = match rest.find("  (") {
+            Some(i) => rest.split_at(i),
+            None => (rest, ""),
+        };
+        push_span(name, 0, content, ranges);
+        if let Some(a) = tail.find("active") {
+            push_span(&tail[..a], 1, content, ranges);
+            push_span("active", 2, content, ranges);
+            push_span(&tail[a + "active".len()..], 1, content, ranges);
+        } else {
+            push_span(tail, 1, content, ranges);
+        }
+        return;
+    }
     if line.starts_with("    ") {
         // Pane sub-row — entire line dim except the trailing label.
         if let Some(idx) = line.find(": ") {

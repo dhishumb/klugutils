@@ -63,6 +63,9 @@ impl From<&ply_config::Theme> for ThemeColors {
             selection: t.selection,
             border_active: t.border_active,
             border_inactive: t.border_inactive,
+            // Popup selection bar follows the theme's accent so every
+            // theme's overlays match its borders and cursor.
+            finder_select_bg: t.border_active,
             bg_opacity: t.bg_opacity,
             ansi: t.ansi,
             ..ThemeColors::default()

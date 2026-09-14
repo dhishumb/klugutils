@@ -214,11 +214,13 @@ which stays in pane mode so you can keep tapping.
 `⌘o` (zellij: `Ctrl+o w`, palette: `sessions`) opens the session
 picker.
 
-- **↑ ↓** moves through sessions; **Tab** expands a session to show
-  its panes.
-- **Enter** on a session attaches to it; on a pane row jumps focus
-  to that pane.
-- **`⌘r`** renames the highlighted row (session or pane).
+- **↑ ↓** moves through the rows; **Tab** expands a session to show
+  its tabs, and each tab's panes under it — the same session → tab →
+  pane shape as the top strip.
+- **Enter** on a session attaches to it; on a tab row switches to that
+  tab; on a pane row focuses that pane.
+- **`⌘r`** renames the highlighted row (session, tab of the attached
+  session, or pane). **`⌘⌫`** deletes a session (not the attached one).
 - **Type a name not in the list** + Enter creates a new session.
 
 Sessions live in `~/.ply/state.redb`: tabs, pane trees, floats,

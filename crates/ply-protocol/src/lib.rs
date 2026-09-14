@@ -12,8 +12,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// a variant decodes garbage rather than failing cleanly — the handshake
 /// is the only thing standing between an upgrade and a silently dead
 /// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds;
-/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes; 7 = layout presets; 8 = stacked panes; 9 = SplitPaneIn.
-pub const PROTOCOL_VERSION: u32 = 9;
+/// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes; 7 = layout presets; 8 = stacked panes; 9 = SplitPaneIn;
+/// 10 = per-tab pane lists in SessionInfo.
+pub const PROTOCOL_VERSION: u32 = 10;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -165,8 +166,21 @@ pub struct PaneSummary {
     pub id: PaneId,
     /// Last OSC 2 window title from the shell (empty if never set).
     pub title: String,
-    /// 1-based index inside the session's pane list at snapshot time.
+    /// 1-based index inside its list at snapshot time (the session's flat
+    /// list in `SessionInfo::panes`, the tab's list in `WindowSummary`).
     pub index: u32,
+}
+
+/// One tab of a session as the session picker shows it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowSummary {
+    /// 0-based position in tab order (what `FocusWindow` takes).
+    pub index: u32,
+    /// Tab name; the daemon defaults it to the 1-based index as text.
+    pub name: String,
+    /// The session's active tab.
+    pub active: bool,
+    pub panes: Vec<PaneSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,9 +188,13 @@ pub struct SessionInfo {
     pub name: String,
     pub pane_count: u32,
     pub attached: bool,
-    /// Filled in for live sessions; empty for purely on-disk sessions the
-    /// daemon hasn't loaded yet.
+    /// Every pane of the session, flat. Filled in for live sessions; empty
+    /// for purely on-disk sessions the daemon hasn't loaded yet.
     pub panes: Vec<PaneSummary>,
+    /// The same panes grouped by tab, in tab order. Empty from daemons
+    /// older than protocol 10 — clients fall back to `panes`.
+    #[serde(default)]
+    pub windows: Vec<WindowSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
