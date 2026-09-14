@@ -33,6 +33,7 @@ ctrl_shift_alias = true
 "cmd+." = "hints"
 "cmd+d" = "split right"
 "cmd+w" = "close pane"
+"cmd+x" = "close tab"
 "cmd+h" = "focus left"
 "cmd+j" = "focus down"
 "cmd+k" = "focus up"

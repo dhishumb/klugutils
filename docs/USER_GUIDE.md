@@ -94,7 +94,7 @@ Bindings come from a preset plus your overrides in
 overlay listing the live bindings, per mode, with fuzzy search.
 
 The default `ply` preset has two layers: unshifted ⌘ fast paths (`⌘d`
-`⌘w` `⌘hjkl` `⌘t` `⌘1-9` `⌘p` `⌘f` `⌘o` `⌘i` …) and a tmux-style
+`⌘w` `⌘hjkl` `⌘t` `⌘x` `⌘1-9` `⌘p` `⌘f` `⌘o` `⌘i` …) and a tmux-style
 leader — `⌘;` then one key (`s` split down, `x` close, `z` zoom, `t`
 new tab, `:` palette, `[` copy mode, `/` search, …). The hint bar
 lists the keys while the leader waits; `r` / `m` enter sticky resize /

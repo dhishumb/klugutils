@@ -203,7 +203,8 @@ Full architectural detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 The complete list is `⌘?` inside plyterm (fuzzy-searchable) — what
 follows is the most useful subset. Two kinds of chord:
 
-- **Fast paths**: unshifted ⌘ chords for the things you hit constantly.
+- **Fast paths**: unshifted ⌘ chords for the things you hit constantly
+  (`⌘d` split, `⌘w` close pane, `⌘t` / `⌘x` new / close tab, …).
   No ⌘⇧ chords anywhere. Linux/Windows muscle memory works via
   `Ctrl+Shift` as a fallback.
 - **The leader**: `⌘;` then one key. tmux-style; the hint bar lists
@@ -282,8 +283,8 @@ chords still work.
 ### Tabs (windows)
 
 A session holds one or more windows (tabs), each with its own pane
-tree. `⌘t` new tab, `⌘]` / `⌘[` next / prev, `⌘1`-`⌘9` jump; leader
-`w` close, `,` rename, `b` break pane out, `y` sync. From the palette:
+tree. `⌘t` new tab, `⌘x` close tab, `⌘]` / `⌘[` next / prev, `⌘1`-`⌘9`
+jump; leader `,` rename, `b` break pane out, `y` sync. From the palette:
 `new tab`, `close tab`, `next tab`, `prev tab`, `tab <n>`, `rename tab
 <name>`, `move tab left|right`, `zoom` (focused pane alone at full
 size), `sync` (type into every pane of the tab at once), `break pane`

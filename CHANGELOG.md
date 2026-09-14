@@ -15,7 +15,8 @@ All notable changes to plyterm will be documented here. Format adapted from
   `1-9` `,` `b` `y` tabs, `o` `e` `g` finders, `/` search, `[` copy
   mode, `:` palette, `?` help, `a` `i` AI, `u` maximise, `!` wipe
   sessions). Every ⌘⇧ chord is gone; `⌘t` is now new tab (was a file
-  picker alias), `⌘1`-`⌘9` jump to tabs, `⌘[` / `⌘]` cycle them. Alt
+  picker alias), `⌘x` closes it, `⌘1`-`⌘9` jump to tabs, `⌘[` / `⌘]`
+  cycle them. Alt
   is unused so AeroSpace-style window managers keep it. The chord that
   entered a mode now leaves it again.
 - **Keymaps are TOML files.** The `ply` and `zellij` presets live in

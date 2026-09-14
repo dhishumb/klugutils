@@ -5410,7 +5410,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Close the tab",
-            desc: "⌘; w",
+            desc: "⌘x  · ⌘; w",
         },
         HintChip {
             key: "Rename the tab",
