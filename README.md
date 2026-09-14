@@ -166,8 +166,8 @@ cargo run --release -p ply-gui
    `Ctrl+n` resize, `Ctrl+h` move, `Ctrl+s` scroll, `Ctrl+o` session,
    `Ctrl+g` lock. Presets are TOML files — `ply keymap ply` prints one.
 3. Press **`⌘?`** for the help overlay — the live keymap, per mode.
-4. Press **`⌘d`** to split right, **`⌘; s`** to split down, move focus
-   with **`⌘h/j/k/l`**; `new tab`, `float`, `layout tiled` from the
+4. Press **`⌘p`** for a new pane, **`⌘; s`** to split down, move focus
+   with **`⌘⇧arrows`** (or `⌘h/j/k/l`), resize with **`⌘arrows`**; `new tab`, `float`, `layout tiled` from the
    **`⌘; :`** palette.
 5. Press **`⌘i`** to toggle an AI sidecar — needs Ollama running
    locally (`brew install ollama && ollama serve` once;
@@ -203,10 +203,10 @@ Full architectural detail in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 The complete list is `⌘?` inside plyterm (fuzzy-searchable) — what
 follows is the most useful subset. Two kinds of chord:
 
-- **Fast paths**: unshifted ⌘ chords for the things you hit constantly
-  (`⌘d` split, `⌘w` close pane, `⌘t` / `⌘x` new / close tab, …).
-  No ⌘⇧ chords anywhere. Linux/Windows muscle memory works via
-  `Ctrl+Shift` as a fallback.
+- **Fast paths**: ⌘ chords for the day-to-day — `⌘p` new pane, `⌘w`
+  close it, `⌘←↑↓→` resize, `⌘⇧←↑↓→` (or `⌘hjkl`) move focus, `⌘t` /
+  `⌘x` new / close tab, `⌘o` sessions, `⌘e` files. Linux/Windows
+  muscle memory works via `Ctrl+Shift` as a fallback.
 - **The leader**: `⌘;` then one key. tmux-style; the hint bar lists
   every key while it waits; `Esc` or `⌘;` again cancels. `r` and `m`
   enter sticky resize / move modes (`hjkl` repeats until `Esc`).
@@ -272,11 +272,11 @@ chords still work.
 
 | Chord          | Action                                                |
 | -------------- | ----------------------------------------------------- |
-| `⌘d`           | New split right (side-by-side)                        |
+| `⌘p` `⌘d`      | New pane (split right)                                |
 | `⌘; s`         | New split down (stacked)                              |
 | `⌘w`           | Close focused pane                                    |
-| `⌘h ⌘j ⌘k ⌘l`  | Move focus left / down / up / right                   |
-| `⌘; r` + `hjkl` | Resize the active split (Esc when done)              |
+| `⌘⇧← → ↑ ↓`    | Move focus (also `⌘h ⌘j ⌘k ⌘l`)                       |
+| `⌘← → ↑ ↓`     | Resize the active split                               |
 | `⌘; z`         | Zoom the pane to the full window                      |
 | `⌘r`           | Rename focused pane                                   |
 
@@ -332,7 +332,7 @@ is `Ctrl+p Space` in the zellij preset (tmux's prefix-Space).
 
 | Chord  | Action                                                                  |
 | ------ | ----------------------------------------------------------------------- |
-| `⌘p` `⌘t` | File picker (`fd` if installed, else built-in walker; nucleo ranks)  |
+| `⌘e`   | File picker (`fd` if installed, else built-in walker; nucleo ranks)     |
 | `⌘f`   | Ripgrep — `pat` for raw rg, ` filter` to fuzzy-refine: `rg pat \| fzf`  |
 | `⌘; :`  | Command palette — every action by name: `split right`, `new tab`, `move pane left`, `theme dracula`, `search`, … |
 | `themes` (palette) | Theme picker: presets + every Ghostty theme, previewed live as you move; Enter keeps, Esc reverts |
@@ -474,7 +474,7 @@ New zsh panes get plyterm's hooks automatically through a `ZDOTDIR` shim
 hooks emit OSC 7 (working directory) and OSC 133 (prompt marks), which
 give you:
 
-- `⌘↑` / `⌘↓` — jump to the previous / next prompt in scrollback
+- `⌘; <` / `⌘; >` — jump to the previous / next prompt in scrollback
   (`prompt prev` / `prompt next` in the palette; `[` / `]` in the
   zellij preset's scroll mode).
 - `copy output` in the palette — the last command's output to the

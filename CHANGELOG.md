@@ -8,6 +8,12 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ### Changed
 
+- **Daily chords on ⌘ + arrows.** `⌘p` new pane, `⌘←↑↓→` resize,
+  `⌘⇧←↑↓→` move focus (`⌘hjkl` still works); the file picker moves to
+  `⌘e`; prompt jumps are leader `<` / `>`. After a day of real use the
+  leader-only resize and focus were too slow for the things you do
+  every minute.
+
 - **Keymap: leader instead of ⌘⇧.** The default preset keeps the
   unshifted ⌘ fast paths (`⌘d` `⌘w` `⌘hjkl` `⌘p` `⌘f` `⌘o` `⌘i` `⌘r`
   …) and adds a tmux-style leader: `⌘;` then one key (`s` split down,

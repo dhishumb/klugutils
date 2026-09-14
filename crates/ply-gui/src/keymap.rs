@@ -512,6 +512,7 @@ impl Keymap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ply_palette::Direction;
 
     fn c(s: &str) -> KeyChord {
         KeyChord::parse(s).expect("chord")
@@ -588,6 +589,16 @@ mod tests {
             Some(&[Action::Mode("resize".into())][..])
         );
         assert_eq!(km.lookup(None, &c("cmd+t")), Some(&[Action::NewTab][..]));
+        assert_eq!(km.lookup(None, &c("cmd+p")), Some(&[Action::NewPane][..]));
+        assert_eq!(km.lookup(None, &c("cmd+e")), Some(&[Action::Files][..]));
+        assert_eq!(
+            km.lookup(None, &c("cmd+left")),
+            Some(&[Action::Resize(Direction::Left)][..])
+        );
+        assert_eq!(
+            km.lookup(None, &c("cmd+shift+left")),
+            Some(&[Action::Focus(Direction::Left)][..])
+        );
         assert_eq!(
             km.lookup(None, &c("cmd+3")),
             Some(&[Action::GoToTab(3)][..])

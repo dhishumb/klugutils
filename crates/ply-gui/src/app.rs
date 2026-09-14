@@ -5442,7 +5442,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Fast paths",
-            desc: "the unshifted ⌘ chords (⌘d ⌘w ⌘hjkl ⌘t ⌘1-9 ⌘p ⌘f ⌘o ⌘i …) skip the leader",
+            desc: "⌘p new pane · ⌘w close · ⌘←↑↓→ resize · ⌘⇧←↑↓→ or ⌘hjkl focus · ⌘t ⌘x tabs · ⌘o sessions · ⌘e files",
         },
         HintChip {
             key: "Sticky modes",
@@ -5459,8 +5459,8 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     ];
     static SPLITS: &[HintChip] = &[
         HintChip {
-            key: "Make a new split to the right",
-            desc: "⌘d  · ⌘; d  (or Ctrl+Shift+D)",
+            key: "Make a new pane",
+            desc: "⌘p  — splits the focused pane to the right (⌘d does the same)",
         },
         HintChip {
             key: "Make a new split below",
@@ -5472,11 +5472,11 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Move focus left / down / up / right",
-            desc: "⌘h  ⌘j  ⌘k  ⌘l  · ⌘; hjkl",
+            desc: "⌘⇧← ⌘⇧↓ ⌘⇧↑ ⌘⇧→  · ⌘h ⌘j ⌘k ⌘l",
         },
         HintChip {
             key: "Resize the active split",
-            desc: "⌘; r then hjkl / arrows, + - grow / shrink; Esc when done",
+            desc: "⌘← ⌘↓ ⌘↑ ⌘→  — or ⌘; r for a sticky resize mode (hjkl, Esc when done)",
         },
         HintChip {
             key: "Swap the pane with a neighbour",
@@ -5590,7 +5590,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     static FIND: &[HintChip] = &[
         HintChip {
             key: "Open a file in cwd (fzf-style picker)",
-            desc: "⌘p  · ⌘; e  — uses `fd` if installed, else built-in walker; nucleo fuzzy ranks",
+            desc: "⌘e  · ⌘; e  — uses `fd` if installed, else built-in walker; nucleo fuzzy ranks",
         },
         HintChip {
             key: "Grep across cwd",
@@ -5610,7 +5610,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Jump between shell prompts",
-            desc: "⌘↑  ⌘↓",
+            desc: "⌘; <  ⌘; >",
         },
     ];
     static CLIPBOARD: &[HintChip] = &[

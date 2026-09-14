@@ -93,8 +93,10 @@ Bindings come from a preset plus your overrides in
 `~/.ply/config.toml`. `⌘?` (or `help` in the palette) opens the help
 overlay listing the live bindings, per mode, with fuzzy search.
 
-The default `ply` preset has two layers: unshifted ⌘ fast paths (`⌘d`
-`⌘w` `⌘hjkl` `⌘t` `⌘x` `⌘1-9` `⌘p` `⌘f` `⌘o` `⌘i` …) and a tmux-style
+The default `ply` preset has two layers: ⌘ fast paths for the daily
+set (`⌘p` new pane, `⌘w` close, `⌘←↑↓→` resize, `⌘⇧←↑↓→` / `⌘hjkl`
+focus, `⌘t` `⌘x` `⌘1-9` tabs, `⌘o` sessions, `⌘e` files, `⌘f` grep,
+`⌘i` AI) and a tmux-style
 leader — `⌘;` then one key (`s` split down, `x` close, `z` zoom, `t`
 new tab, `:` palette, `[` copy mode, `/` search, …). The hint bar
 lists the keys while the leader waits; `r` / `m` enter sticky resize /
@@ -145,11 +147,11 @@ apply on the next launch; theme, font and cursor changes apply live.
 
 | Goal                       | plyterm preset       | zellij preset               |
 | -------------------------- | ----------------- | --------------------------- |
-| Split right (side-by-side) | `⌘d`              | `Ctrl+p r` · `Alt+n`         |
+| New pane / split right     | `⌘p` · `⌘d`       | `Ctrl+p r` · `Alt+n`         |
 | Split down (stacked)       | `⌘; s`            | `Ctrl+p d`                  |
 | Close focused pane         | `⌘w`              | `Ctrl+p x`                  |
-| Move focus                 | `⌘h ⌘j ⌘k ⌘l`     | `Alt+h j k l` · `Ctrl+p h j k l` |
-| Resize the divider         | `⌘; r` + `h j k l` | `Ctrl+n h j k l`            |
+| Move focus                 | `⌘⇧← → ↑ ↓` · `⌘h ⌘j ⌘k ⌘l` | `Alt+h j k l` · `Ctrl+p h j k l` |
+| Resize the divider         | `⌘← → ↑ ↓` · `⌘; r` + `h j k l` | `Ctrl+n h j k l`      |
 | Zoom the pane to full size | `⌘; z`            | `Ctrl+p f`                  |
 | Swap with a neighbour      | `⌘; m` + `h j k l` | `Ctrl+h h j k l`            |
 | Rename a pane              | `⌘r`              | `Ctrl+p c`                  |
@@ -229,7 +231,7 @@ to disk, so a daemon restart gives fresh shells in the right places.
 
 ## Finding files and text
 
-- **`⌘p`** (`files`) — file picker in the pane's directory. Uses `fd`
+- **`⌘e`** (`files`) — file picker in the pane's directory. Uses `fd`
   if installed, otherwise the built-in walker; nucleo ranks fuzzy
   matches; the right column previews the highlighted file. Enter
   opens it in `$EDITOR` in the pane.
@@ -248,7 +250,7 @@ The picker header shows `in <cwd>` so you know what's being searched.
 pane incrementally. `Enter` / `↓` for an older match, `⇧Enter` / `↑`
 for a newer one, `Esc` closes and leaves the viewport where it is.
 
-`⌘↑` / `⌘↓` (`prompt prev` / `prompt next`; scroll mode `[` / `]`)
+`⌘; <` / `⌘; >` (`prompt prev` / `prompt next`; scroll mode `[` / `]`)
 jump between shell prompts. Shift+scroll-wheel browses scrollback;
 `scroll bottom` snaps back.
 

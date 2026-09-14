@@ -23,14 +23,17 @@
 
 ctrl_shift_alias = true
 
-# ---- Direct ⌘ chords: fast paths for what you hit constantly. No ⌘⇧
-# chords; everything else lives behind the leader (⌘;). Alt is left
-# alone for window managers like AeroSpace.
+# ---- Direct ⌘ chords: the day-to-day set. Panes: ⌘p new, ⌘d / ⌘w
+# split / close, ⌘+arrows resize, ⌘⇧+arrows (or ⌘hjkl) move focus.
+# Tabs: ⌘t / ⌘x new / close, ⌘[ ⌘] ⌘1-9 switch. ⌘o sessions, ⌘e files,
+# ⌘f grep, ⌘i AI. Everything else is one key behind the leader (⌘;).
+# Alt is left alone for window managers like AeroSpace.
 
 "cmd+;" = "mode leader"
 "cmd+?" = "help"
 "cmd+/" = "help"
 "cmd+." = "hints"
+"cmd+p" = "new pane"
 "cmd+d" = "split right"
 "cmd+w" = "close pane"
 "cmd+x" = "close tab"
@@ -38,6 +41,14 @@ ctrl_shift_alias = true
 "cmd+j" = "focus down"
 "cmd+k" = "focus up"
 "cmd+l" = "focus right"
+"cmd+shift+left" = "focus left"
+"cmd+shift+down" = "focus down"
+"cmd+shift+up" = "focus up"
+"cmd+shift+right" = "focus right"
+"cmd+left" = "resize left"
+"cmd+down" = "resize down"
+"cmd+up" = "resize up"
+"cmd+right" = "resize right"
 "cmd+r" = "rename pane"
 "cmd+t" = "new tab"
 "cmd+[" = "prev tab"
@@ -51,13 +62,11 @@ ctrl_shift_alias = true
 "cmd+7" = "tab 7"
 "cmd+8" = "tab 8"
 "cmd+9" = "tab 9"
-"cmd+p" = "files"
+"cmd+e" = "files"
 "cmd+f" = "ripgrep"
 "cmd+o" = "sessions"
 "cmd+i" = "ai"
 "cmd+b" = "borders"
-"cmd+up" = "prompt prev"
-"cmd+down" = "prompt next"
 
 # ---- Leader (⌘; then one key). One action, then back to the shell —
 # except `r` / `m`, which enter the resize / move modes below.
@@ -104,6 +113,8 @@ ctrl_shift_alias = true
 "e" = ["files", "normal"]
 "g" = ["ripgrep", "normal"]
 "/" = ["search", "normal"]
+"<" = ["prompt prev", "normal"]
+">" = ["prompt next", "normal"]
 "[" = ["copy mode", "normal"]
 ":" = ["palette", "normal"]
 "?" = ["help", "normal"]
