@@ -8,6 +8,40 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ### Fixed
 
+- **Zoom follows the focus.** A zoomed window renders exactly one
+  pane, but `set_focus` never touched `zoomed` — so focusing a
+  neighbour while zoomed left the old pane on screen and sent your
+  keystrokes to one you couldn't see. Focus now drags the zoom with
+  it, floats excepted (they're drawn over the zoom anyway), which is
+  what makes cycling panes full-screen work at all.
+- **Terminal text no longer draws over popup cards.** Every text area
+  in a frame — terminal rows included — goes into one
+  `text_renderer.render()` that runs after the quad pass, and the
+  finder and help modals draw their scrim and card as quads, so the
+  grid's glyphs painted straight over the card and tangled with the
+  text on it. It read as washed-out modal text; no alpha value could
+  have fixed it, because the interference was layering, not
+  transparency. Pane rows, stack bars, images and the block cursor now
+  sit out a frame that a full-screen modal owns. The card itself is
+  opaque — the scrim still honours `bg_opacity`, so the desktop shows
+  through around it — and dim text mixes 70% toward fg against the
+  card's own ground instead of 50% against the window bg.
+- **The rename prompt stopped printing the name twice.** The prefix
+  spelled out the old name and the input was *also* seeded with it, so
+  renaming read `rename work → work`. On a tab row it was worse: the
+  prefix ran through `tab_display_name`, so the picker's `Tab 2: `
+  decoration leaked into the prompt as `rename Tab 2: foo → foo`. The
+  prefix now names the kind being renamed — `rename session → `,
+  `rename tab → `, `rename pane → ` — and the editable name stays in
+  the input where it can be edited. The hint line under it said "the
+  highlighted session's name" for tabs and panes too; it names the
+  right thing now.
+- **`⌘b` reclaims the title-bar space.** Toggling decorations left the
+  window frame exactly where it was, so dropping the title bar opened
+  a strip of dead space at the top of the screen instead of the grid
+  growing into it. The zoom is re-applied across the toggle, reading
+  `is_maximized()` first — because once the title bar is gone macOS
+  stops reporting the frame as zoomed.
 - **Resizing a split no longer leaves prompt fragments behind.** The
   reflow now passes the shell's own rows (its current prompt and
   command line, delimited by the OSC 133 marks) through unchanged —
@@ -19,6 +53,13 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ### Added
 
+- **`⌘n` creates a session from the sessions picker.** Creating one
+  only worked through the "no matches — Enter creates with this name"
+  fallback, so as soon as what you typed was a prefix of an existing
+  session the picker attached to that one and there was no way to make
+  the new one at all. `⌘n` (or `Ctrl-n`) now creates outright: named
+  from whatever is typed, or the first unused `session-N` when the box
+  is empty. Footer and help updated to say so.
 - **`ply checkpoint [--stop] [name]`**, `ply checkpoints`, `ply restore
   <name>`: copy state + config under `~/.ply/checkpoints/<name>/` with
   a README of the sessions and how to resume, for the moment before a
@@ -31,6 +72,15 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ### Changed
 
+- **`⌘z` zooms, `⌘n` focuses the next pane** (`⌘;` Tab for the
+  leader), so `⌘z` then `⌘n` walks a tab's panes one full-screen at a
+  time. `FocusNext` already existed as a palette action with no key on
+  it.
+- **The title strip drops the "pane 1 of 2" counter.** The focused
+  pane is already the one wearing the active border, so a count of
+  where it sits in the layout told you nothing you couldn't see. The
+  strip shows just the pane's label, and `PaneRender::index` goes with
+  it — nothing else read it.
 - `⌘⇧p` splits down (beside `⌘p` new pane); leader `s` still works.
 - **Resize is finer and consistent.** Each `⌘`-arrow press moves the
   divider 2% of the parent split (was 5%), and it always moves in the
