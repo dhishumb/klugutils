@@ -42,7 +42,7 @@ use kludge_dap::{
 };
 use std::sync::mpsc as std_mpsc;
 use kludge_storage::KvStore;
-use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction, TabRole};
+use kludge_tab_api::{Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabAction, TabRole};
 
 pub struct EditorTab {
     buffers: Vec<Buffer>,
@@ -225,6 +225,11 @@ pub struct EditorTab {
     /// Cached `rg`-on-PATH probe result. Lazy — populated on the
     /// first `:grep`. `None` = not probed yet, `Some(b)` = probed.
     grep_rg_available: Option<bool>,
+    /// The directory / shell this session was launched from. Used
+    /// wherever the tab needs a "where am I" fallback — `:grep` root,
+    /// explorer root, DAP launch cwd — instead of the process cwd,
+    /// which under the daemon belongs to the server.
+    ctx: SessionCtx,
 }
 
 /// Per-breakpoint advanced fields. Plain breakpoints leave all
@@ -413,6 +418,7 @@ impl EditorTab {
         config: Arc<Config>,
         kv: Arc<dyn KvStore>,
         dap: Option<Arc<DapManager>>,
+        ctx: SessionCtx,
     ) -> Self {
         let breakpoints = load_breakpoints(&*kv);
         let dap_watches_exprs = load_watches(&*kv);
@@ -482,6 +488,7 @@ impl EditorTab {
             grep_overlay: None,
             grep_rx: None,
             grep_rg_available: None,
+            ctx,
         };
         tab.refresh_breakpoint_markers();
         tab
@@ -1467,7 +1474,7 @@ impl EditorTab {
             let root = data
                 .explorer_root
                 .map(PathBuf::from)
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+                .unwrap_or_else(|| self.ctx.cwd_buf());
             let mut ex = Explorer::new(root);
             ex.width = data.explorer_width.clamp(EXPLORER_MIN_WIDTH, EXPLORER_MAX_WIDTH);
             self.explorer = Some(ex);
@@ -1609,8 +1616,7 @@ impl EditorTab {
                 self.active_buffer()
                     .map(|b| project_root_for_detail(&b.path).root)
             })
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+            .unwrap_or_else(|| self.ctx.cwd_buf());
 
         let use_rg = *self
             .grep_rg_available
@@ -2788,9 +2794,7 @@ impl EditorTab {
                 .active_buffer()
                 .and_then(|b| b.path.parent().map(Path::to_path_buf))
                 .filter(|p| p.is_dir())
-                .unwrap_or_else(|| {
-                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                });
+                .unwrap_or_else(|| self.ctx.cwd_buf());
             self.explorer = Some(Explorer::new(root));
             self.explorer_focused = true;
         }
@@ -3988,8 +3992,8 @@ impl EditorTab {
         };
         let Some(dap) = self.dap.clone() else { return };
         let file_path = self.active_buffer().map(|b| b.path.clone());
-        let cwd = std::env::current_dir().ok();
-        let vars = LaunchVars::from_file_and_cwd(file_path.as_deref(), cwd.as_deref());
+        let cwd = self.ctx.cwd_buf();
+        let vars = LaunchVars::from_file_and_cwd(file_path.as_deref(), Some(cwd.as_path()));
         let resolved = vars.expand(&cfg);
         // Surface unresolved placeholders rather than letting the
         // adapter fail with a cryptic error.
@@ -5612,8 +5616,7 @@ impl EditorTab {
                 );
                 self.set_status(pretty, StatusKind::Info);
                 self.dap_retry_after_install = true;
-                let cwd = std::env::current_dir()
-                    .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let cwd = self.ctx.cwd_buf();
                 self.pending_action = Some(TabAction::SuspendAndRun {
                     program: install_program,
                     args: install_args,

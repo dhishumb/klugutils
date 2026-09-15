@@ -22,7 +22,7 @@ use ratatui::{
 
 use kludge_buffer::{Buffer, EditOutcome};
 use kludge_config::Config;
-use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabRole};
+use kludge_tab_api::{Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabRole};
 
 mod git;
 
@@ -115,6 +115,10 @@ pub struct GitTab {
     /// `gg` (top-of-diff, forwarded to `DiffView`) from `gb` (open
     /// blame popup, handled here).
     diff_g_pending: bool,
+    /// Directory / shell this session was launched from. Handed to the
+    /// agent layer when drafting commit / PR bodies so the agent runs
+    /// where the user is.
+    ctx: SessionCtx,
 }
 
 /// State for the conflict-resolve popup (`M` in the Status pane on a
@@ -377,11 +381,12 @@ enum Pane {
 }
 
 impl GitTab {
-    pub fn new(rt: tokio::runtime::Handle, config: Arc<Config>) -> Self {
+    pub fn new(rt: tokio::runtime::Handle, config: Arc<Config>, ctx: SessionCtx) -> Self {
         let repos = discover_repos(&config.git.repos);
         let (tx, rx) = mpsc::channel();
         let mut tab = Self {
             rt,
+            ctx,
             config: config.clone(),
             repo_idx: (!repos.is_empty()).then_some(0),
             error: build_repo_error(&config, &repos),
@@ -1674,6 +1679,7 @@ impl GitTab {
         self.body_draft_preamble.clear();
 
         let rt = self.rt.clone();
+        let ctx = self.ctx.clone();
         rt.spawn(async move {
             let user_prompt = match build_commit_prompt(&repo).await {
                 Ok(p) => p,
@@ -1689,6 +1695,7 @@ impl GitTab {
                 fallback_endpoint,
                 fallback_model,
                 tx,
+                ctx,
             )
             .await;
         });
@@ -1731,6 +1738,7 @@ impl GitTab {
         self.body_draft_preamble.clear();
 
         let rt = self.rt.clone();
+        let ctx = self.ctx.clone();
         rt.spawn(async move {
             // Approve doesn't read the diff; comment reads a small slice.
             // Keeps the prompt fast for the typical "I just want to ship
@@ -1754,6 +1762,7 @@ impl GitTab {
                 fallback_endpoint,
                 fallback_model,
                 tx,
+                ctx,
             )
             .await;
         });
@@ -1804,6 +1813,7 @@ impl GitTab {
         self.body_draft_preamble = preamble;
 
         let rt = self.rt.clone();
+        let ctx = self.ctx.clone();
         rt.spawn(async move {
             dlog("pr.create.task", "task started");
             let _ = tx.send(DraftMsg::Notice("reading branch state…".into()));
@@ -1827,6 +1837,7 @@ impl GitTab {
                 fallback_endpoint,
                 fallback_model,
                 tx,
+                ctx,
             )
             .await;
             dlog("pr.create.task", "run_body_draft returned");
@@ -5088,6 +5099,7 @@ async fn run_body_draft(
     fallback_endpoint: String,
     fallback_model: String,
     tx: mpsc::Sender<DraftMsg>,
+    ctx: SessionCtx,
 ) {
     dlog(
         "run_body_draft",
@@ -5100,7 +5112,7 @@ async fn run_body_draft(
     if let Some(cfg) = primary {
         let name = cfg.name.clone();
         dlog("run_body_draft", format!("trying primary {name}"));
-        match try_primary_agent(&cfg, system, &user_prompt, &tx).await {
+        match try_primary_agent(&cfg, system, &user_prompt, &tx, &ctx).await {
             Ok(()) => {
                 dlog("run_body_draft", format!("primary {name} ok"));
                 return;
@@ -5140,6 +5152,7 @@ async fn try_primary_agent(
     system: &'static str,
     user_prompt: &str,
     tx: &mpsc::Sender<DraftMsg>,
+    ctx: &SessionCtx,
 ) -> Result<(), String> {
     dlog(
         "try_primary",
@@ -5163,7 +5176,7 @@ async fn try_primary_agent(
     // the agent layer. Off the chat transcript: this session lives
     // only inside this task and is destroyed once we drain it.
     let rt = tokio::runtime::Handle::current();
-    let session = kludge_agents::spawn_session(cfg, &rt)
+    let session = kludge_agents::spawn_session(cfg, &rt, &ctx)
         .map_err(|e| format!("spawn: {e}"))?;
     session
         .user_tx

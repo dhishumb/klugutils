@@ -1,8 +1,42 @@
 # Architecture
 
-`kludge` is a single-binary terminal app. The shell owns the screen, a
-vector of tabs, and a chat pane. Each tab is independent; the chat pane can
-optionally dispatch typed commands to whichever tab is focused.
+`kludge` is a single binary that plays two roles: a **server** holding
+the state, and a thin **client** per terminal. The shell owns the
+screen, a vector of tabs, and a chat pane. Each tab is independent; the
+chat pane can optionally dispatch typed commands to whichever tab is
+focused.
+
+## Process model
+
+```
+terminal 1 ──┐                    ┌─ Session A: App + Terminal<WireBackend> ─┐
+terminal 2 ──┼─ unix socket ──────┼─ Session B: App + Terminal<WireBackend> ─┼─ Services
+terminal N ──┘   (cell diffs ↓)   └─ Session N: ...                          ┘  (Arc'd)
+                 (key events ↑)         shared: ChatPane (one transcript)
+```
+
+Rendering happens **on the server**. That works because no tab crate
+touches the terminal directly — every tab draws into a ratatui `Frame`,
+which the server points at a `WireBackend` (see `crates/kludge-ipc`).
+The client paints the resulting cell diffs and forwards input back.
+
+Each session is a thread owning its own `App`, so clients get
+independent views — Emacs frames, not mirrored screens. Sessions outlive
+their client: closing a terminal detaches, and `kludge --attach <id>`
+resumes with tab state intact.
+
+`Services` holds what is shared once per server: the LanceDB handle, the
+tokio runtime, `LspManager`, the coder `Index` and its embedding model,
+`SysMonitor`, and the shared `ChatPane`. `DapManager` is deliberately
+per-session — a debug session is single-controller.
+
+Work that needs a real tty (suspend-to-shell, `fzf`, DAP adapter
+installers) can't run on the server, so it is sent to the client as a
+`ClientOp` and performed there.
+
+`kludge --standalone` runs the old single-process build. It goes through
+the same session loop via the `Frontend` trait, so it can't drift from
+the daemon path.
 
 ## Screen layout
 

@@ -1,0 +1,179 @@
+//! Length-prefixed framing over a byte stream.
+//!
+//! `u32` big-endian length, then a bincode body. Both sides are the
+//! same binary talking over a Unix socket, so there is no need for a
+//! self-describing format — but see `cell.rs` for the one place that
+//! constrains what may be serialized.
+
+use std::io::{self, Read, Write};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+/// Refuse to allocate for absurd frames. A full repaint of a very large
+/// terminal is well under a megabyte; this is only here so a desynced
+/// or hostile stream can't ask for a gigabyte buffer.
+const MAX_FRAME: u32 = 64 * 1024 * 1024;
+
+/// Encode and write one message. Does not flush.
+pub fn write_msg<W: Write, T: Serialize>(w: &mut W, msg: &T) -> io::Result<()> {
+    let body = bincode::serialize(msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("encode: {e}")))?;
+    let len = u32::try_from(body.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "message too large"))?;
+    if len > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("message of {len} bytes exceeds the {MAX_FRAME} byte frame limit"),
+        ));
+    }
+    w.write_all(&len.to_be_bytes())?;
+    w.write_all(&body)?;
+    Ok(())
+}
+
+/// Read exactly one message, blocking until it is complete.
+///
+/// Returns `UnexpectedEof` when the peer closed the connection cleanly
+/// between frames — callers treat that as "disconnected", not an error.
+pub fn read_msg<R: Read, T: DeserializeOwned>(r: &mut R) -> io::Result<T> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_be_bytes(len_buf);
+    if len > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame of {len} bytes exceeds the {MAX_FRAME} byte limit"),
+        ));
+    }
+    let mut body = vec![0u8; len as usize];
+    r.read_exact(&mut body)?;
+    bincode::deserialize(&body)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("decode: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::proto::{Attach, ClientMsg, ServerMsg, TermCaps};
+
+    fn caps() -> TermCaps {
+        TermCaps {
+            cols: 120,
+            rows: 40,
+            image_protocol: "kitty".into(),
+            font_size: (8, 16),
+            bracketed_paste: true,
+        }
+    }
+
+    #[test]
+    fn framing_roundtrips_a_single_message() {
+        let msg = ClientMsg::Resize {
+            cols: 100,
+            rows: 30,
+        };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &msg).unwrap();
+        let got: ClientMsg = read_msg(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(got, msg);
+    }
+
+    #[test]
+    fn framing_preserves_message_boundaries() {
+        let a = ClientMsg::Hello {
+            protocol: crate::proto::PROTOCOL_VERSION,
+            binary_version: "2.0.1".into(),
+            term: caps(),
+            cwd: "/tmp/project".into(),
+            shell: "/bin/zsh".into(),
+            attach: Attach::New,
+        };
+        let b = ClientMsg::Detach;
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &a).unwrap();
+        write_msg(&mut buf, &b).unwrap();
+
+        let mut cur = Cursor::new(buf);
+        assert_eq!(read_msg::<_, ClientMsg>(&mut cur).unwrap(), a);
+        assert_eq!(read_msg::<_, ClientMsg>(&mut cur).unwrap(), b);
+    }
+
+    /// Every `Event` variant the client can forward has to survive
+    /// bincode. crossterm's derives don't use `untagged`, but its
+    /// bitflags fields (`KeyModifiers`, `KeyEventState`) are the kind
+    /// of thing that silently changes shape, so pin it with a test.
+    #[test]
+    fn crossterm_events_survive_the_wire() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton,
+            MouseEvent, MouseEventKind,
+        };
+        let events = [
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(
+                KeyCode::F(5),
+                KeyModifiers::ALT | KeyModifiers::SHIFT,
+            )),
+            Event::Key(KeyEvent {
+                code: KeyCode::Esc,
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Release,
+                state: KeyEventState::KEYPAD,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: 4,
+                row: 9,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Paste("hello\nworld".into()),
+            Event::Resize(80, 24),
+            Event::FocusGained,
+            Event::FocusLost,
+        ];
+        for ev in events {
+            let msg = ClientMsg::Input(ev.clone());
+            let mut buf = Vec::new();
+            write_msg(&mut buf, &msg).unwrap();
+            let got: ClientMsg = read_msg(&mut Cursor::new(buf)).unwrap();
+            assert_eq!(got, msg, "event {ev:?} did not round-trip");
+        }
+    }
+
+    #[test]
+    fn server_frame_roundtrips() {
+        use crate::cell::{WireCell, WireColor};
+        let msg = ServerMsg::Frame {
+            cells: vec![(
+                3,
+                7,
+                WireCell {
+                    symbol: "▲".into(),
+                    fg: WireColor::Rgb(9, 9, 9),
+                    bg: WireColor::Reset,
+                    underline_color: WireColor::Reset,
+                    modifier: 0b11,
+                    skip: true,
+                },
+            )],
+            cursor: Some((3, 7)),
+            cursor_visible: true,
+        };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &msg).unwrap();
+        let got: ServerMsg = read_msg(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(got, msg);
+    }
+
+    #[test]
+    fn truncated_stream_reports_eof() {
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &ClientMsg::Detach).unwrap();
+        buf.truncate(buf.len() - 1);
+        let err = read_msg::<_, ClientMsg>(&mut Cursor::new(buf)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+}

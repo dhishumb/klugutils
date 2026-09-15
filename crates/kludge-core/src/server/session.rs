@@ -1,0 +1,413 @@
+//! One server-side session: an [`App`] plus the plumbing that binds it
+//! to whichever client is currently attached.
+//!
+//! The session thread owns the `App` and never stops running while the
+//! session lives. Clients come and go around it:
+//!
+//! ```text
+//!   client socket ──reader thread──> msg_tx ──┐
+//!                                             ├──> session thread (App loop)
+//!   client socket <──writer thread── frame_rx ┘
+//! ```
+//!
+//! Both helper threads are replaced wholesale on re-attach; the session
+//! thread only ever sees [`SessionInput`] messages, so it doesn't care
+//! how many clients have come and gone.
+
+use std::io;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crossterm::event::Event;
+use kludge_ipc::{ClientMsg, ClientOp, ServerMsg, SessionId, SessionInfo, TermCaps, WireBackend};
+use kludge_tab_api::SessionCtx;
+use ratatui::Terminal;
+use ratatui_image::picker::{Picker, ProtocolType};
+
+use crate::app::{App, Services};
+use crate::frontend::{Frontend, OpOutcome};
+use crate::server::Registry;
+
+/// What reaches the session thread. Client messages arrive wrapped;
+/// attach/detach are synthesized by the accept path.
+enum SessionInput {
+    Client(ClientMsg),
+    /// A new client bound to this session.
+    Attached(TermCaps),
+    /// The current client went away; keep running, stop rendering.
+    Detached,
+}
+
+/// Handle the accept loop keeps for a live session.
+pub struct SessionHandle {
+    pub id: SessionId,
+    cwd: PathBuf,
+    started: Instant,
+    /// Where to push input for the session thread.
+    input_tx: Sender<SessionInput>,
+    /// Where the session's rendered frames go. Swapped on re-attach.
+    out: Arc<Mutex<Option<UnixStream>>>,
+    attached: Arc<AtomicBool>,
+    /// Name of the tab currently in front, for `kludge --list`.
+    active_tab: Arc<Mutex<String>>,
+}
+
+impl SessionHandle {
+    pub fn attached(&self) -> bool {
+        self.attached.load(Ordering::Relaxed)
+    }
+
+    pub fn info(&self) -> SessionInfo {
+        SessionInfo {
+            id: self.id,
+            cwd: self.cwd.clone(),
+            active_tab: self.active_tab.lock().unwrap().clone(),
+            attached: self.attached(),
+            age_secs: self.started.elapsed().as_secs(),
+        }
+    }
+
+    /// Bind a freshly-handshaked client to this session.
+    ///
+    /// Installs the new write half, then spawns a reader thread that
+    /// pumps the client's messages into the session loop. Called both
+    /// for a brand-new session and for a re-attach.
+    pub fn attach_client(&self, reader: UnixStream, writer: UnixStream, caps: TermCaps) {
+        *self.out.lock().unwrap() = Some(writer);
+        self.attached.store(true, Ordering::Relaxed);
+        let _ = self.input_tx.send(SessionInput::Attached(caps));
+
+        let tx = self.input_tx.clone();
+        let attached = self.attached.clone();
+        let out = self.out.clone();
+        std::thread::Builder::new()
+            .name(format!("kludge-session-{}-reader", self.id))
+            .spawn(move || {
+                let mut reader = reader;
+                loop {
+                    match kludge_ipc::read_msg::<_, ClientMsg>(&mut reader) {
+                        Ok(ClientMsg::Bye) | Ok(ClientMsg::Detach) => break,
+                        Ok(msg) => {
+                            if tx.send(SessionInput::Client(msg)).is_err() {
+                                // Session thread is gone.
+                                return;
+                            }
+                        }
+                        // Any read error means this client is gone —
+                        // a clean disconnect and a crashed terminal
+                        // are the same thing from here.
+                        Err(_) => break,
+                    }
+                }
+                attached.store(false, Ordering::Relaxed);
+                *out.lock().unwrap() = None;
+                let _ = tx.send(SessionInput::Detached);
+            })
+            .ok();
+    }
+}
+
+/// Start a session: its own thread, its own `App`, sharing `services`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_session(
+    id: SessionId,
+    cwd: PathBuf,
+    ctx: SessionCtx,
+    caps: TermCaps,
+    services: Arc<Services>,
+    registry: Arc<Registry>,
+    shutdown: Arc<AtomicBool>,
+) -> Arc<SessionHandle> {
+    let (input_tx, input_rx) = channel::<SessionInput>();
+    let (frame_tx, frame_rx) = channel::<ServerMsg>();
+    let out: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
+    let attached = Arc::new(AtomicBool::new(false));
+    let active_tab = Arc::new(Mutex::new(String::new()));
+
+    let handle = Arc::new(SessionHandle {
+        id,
+        cwd,
+        started: Instant::now(),
+        input_tx,
+        out: out.clone(),
+        attached: attached.clone(),
+        active_tab: active_tab.clone(),
+    });
+
+    // Writer thread: drains rendered frames and writes them to
+    // whichever client is currently bound. Frames produced while
+    // detached are dropped on the floor — the next attach forces a
+    // full repaint anyway.
+    {
+        let out = out.clone();
+        std::thread::Builder::new()
+            .name(format!("kludge-session-{id}-writer"))
+            .spawn(move || {
+                while let Ok(msg) = frame_rx.recv() {
+                    let mut guard = out.lock().unwrap();
+                    let Some(stream) = guard.as_mut() else {
+                        continue;
+                    };
+                    if kludge_ipc::write_msg(stream, &msg).is_err() {
+                        // Client vanished mid-write; the reader thread
+                        // will notice and post Detached.
+                        *guard = None;
+                    }
+                }
+            })
+            .ok();
+    }
+
+    {
+        let handle_for_thread = handle.clone();
+        std::thread::Builder::new()
+            .name(format!("kludge-session-{id}"))
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_session(
+                        id,
+                        ctx,
+                        caps,
+                        services,
+                        input_rx,
+                        frame_tx,
+                        attached,
+                        active_tab,
+                        shutdown,
+                    )
+                }));
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => eprintln!("kludge server: session {id} ended: {e}"),
+                    // One session panicking must not take the server —
+                    // and the other nine clients — down with it.
+                    Err(_) => eprintln!("kludge server: session {id} panicked; session closed"),
+                }
+                // Tell the client to exit, then drop out of the registry.
+                {
+                    let mut guard = handle_for_thread.out.lock().unwrap();
+                    if let Some(stream) = guard.as_mut() {
+                        let _ = kludge_ipc::write_msg(stream, &ServerMsg::Quit);
+                    }
+                    *guard = None;
+                }
+                registry.remove(id);
+            })
+            .ok();
+    }
+
+    handle
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session(
+    id: SessionId,
+    ctx: SessionCtx,
+    caps: TermCaps,
+    services: Arc<Services>,
+    input_rx: Receiver<SessionInput>,
+    frame_tx: Sender<ServerMsg>,
+    attached: Arc<AtomicBool>,
+    active_tab: Arc<Mutex<String>>,
+    shutdown: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let picker = picker_from_caps(&caps);
+    let mut app = App::new_session(services, picker, ctx);
+    let backend = WireBackend::new(caps.cols.max(1), caps.rows.max(1), frame_tx);
+    // `WireBackend::Error` is `Infallible`, so this can only be `Ok`.
+    let terminal = Terminal::new(backend).expect("WireBackend construction is infallible");
+
+    let mut fe = WireFrontend {
+        id,
+        terminal,
+        input_rx,
+        attached,
+        active_tab,
+        shutdown,
+        pending_events: std::collections::VecDeque::new(),
+        next_op_id: 1,
+        finished: false,
+    };
+    app.run(&mut fe)
+}
+
+/// Rebuild the client's image capabilities server-side.
+///
+/// The probe has to happen on the client — it needs the real tty — so
+/// the results ride in on [`TermCaps`] and get reassembled here. Font
+/// size matters: it's what image widgets use to work out how many cells
+/// a picture occupies.
+fn picker_from_caps(caps: &TermCaps) -> Picker {
+    let (w, h) = caps.font_size;
+    // `from_fontsize` is deprecated in favour of `from_query_stdio`,
+    // but querying is exactly what the server cannot do: it has no tty.
+    // The client already ran the probe and sent us the answer, so this
+    // is the constructor that fits — reinstating a stdio query here
+    // would probe the daemon's (nonexistent) terminal instead.
+    #[allow(deprecated)]
+    let mut picker = if w > 0 && h > 0 {
+        Picker::from_fontsize((w, h))
+    } else {
+        Picker::halfblocks()
+    };
+    match caps.image_protocol.as_str() {
+        "kitty" => picker.set_protocol_type(ProtocolType::Kitty),
+        "sixel" => picker.set_protocol_type(ProtocolType::Sixel),
+        "iterm2" | "iterm" => picker.set_protocol_type(ProtocolType::Iterm2),
+        // "halfblocks" and anything unrecognised keep the halfblocks
+        // fallback, which every terminal can render.
+        _ => {}
+    }
+    picker
+}
+
+/// The server side of a client connection, as the session loop sees it.
+struct WireFrontend {
+    id: SessionId,
+    terminal: Terminal<WireBackend>,
+    input_rx: Receiver<SessionInput>,
+    attached: Arc<AtomicBool>,
+    active_tab: Arc<Mutex<String>>,
+    shutdown: Arc<AtomicBool>,
+    /// Input events pulled off the channel while waiting for something
+    /// else (an `OpResult`). Drained before reading the channel again
+    /// so keystrokes never get reordered or lost.
+    pending_events: std::collections::VecDeque<Event>,
+    next_op_id: u64,
+    finished: bool,
+}
+
+impl WireFrontend {
+    /// Handle a non-input message inline. Returns the event to hand to
+    /// the app, if this message carried one.
+    fn absorb(&mut self, msg: SessionInput) -> Option<Event> {
+        match msg {
+            SessionInput::Client(ClientMsg::Input(ev)) => Some(ev),
+            SessionInput::Client(ClientMsg::Resize { cols, rows }) => {
+                self.apply_size(cols, rows);
+                // Tabs that lay out against the terminal size want to
+                // hear about this too.
+                Some(Event::Resize(cols, rows))
+            }
+            SessionInput::Attached(caps) => {
+                self.attached.store(true, Ordering::Relaxed);
+                self.apply_size(caps.cols, caps.rows);
+                None
+            }
+            SessionInput::Detached => {
+                self.attached.store(false, Ordering::Relaxed);
+                None
+            }
+            // `OpResult` outside `run_op` means the client answered an
+            // op we already gave up on. Nothing to do.
+            SessionInput::Client(ClientMsg::OpResult { .. }) => None,
+            SessionInput::Client(ClientMsg::Hello { .. }) => None,
+            SessionInput::Client(ClientMsg::Detach) | SessionInput::Client(ClientMsg::Bye) => {
+                self.attached.store(false, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Resize the backend and force a full repaint.
+    ///
+    /// Both halves matter: ratatui diffs against its previous buffer,
+    /// so painting a new geometry against the old one leaves debris on
+    /// the client's screen.
+    fn apply_size(&mut self, cols: u16, rows: u16) {
+        self.terminal.backend_mut().resize(cols.max(1), rows.max(1));
+        let _ = self.terminal.clear();
+    }
+}
+
+impl Frontend for WireFrontend {
+    fn draw(&mut self, app: &mut App) -> io::Result<()> {
+        *self.active_tab.lock().unwrap() = app.active_tab_name().to_string();
+        // Infallible backend — the draw itself cannot fail.
+        let _ = self.terminal.draw(|frame| app.render(frame));
+        Ok(())
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
+        if let Some(ev) = self.pending_events.pop_front() {
+            return Ok(Some(ev));
+        }
+        if self.shutdown.load(Ordering::Relaxed) {
+            self.finished = true;
+            return Ok(None);
+        }
+        match self.input_rx.recv_timeout(timeout) {
+            Ok(msg) => Ok(self.absorb(msg)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            // Every sender is gone, so no client can ever attach again.
+            Err(RecvTimeoutError::Disconnected) => {
+                self.finished = true;
+                Ok(None)
+            }
+        }
+    }
+
+    fn run_op(&mut self, op: ClientOp) -> io::Result<OpOutcome> {
+        // Nobody is attached, so there is no tty to run this on.
+        // Reporting failure is the honest answer: the editor's
+        // install-then-retry flow checks `success` and won't spin.
+        if !self.attached.load(Ordering::Relaxed) {
+            return Ok(OpOutcome::default());
+        }
+        let op_id = self.next_op_id;
+        self.next_op_id += 1;
+        self.terminal
+            .backend_mut()
+            .send(ServerMsg::RunOnClient { id: op_id, op });
+
+        // Block until the client reports back, buffering anything else
+        // that arrives meanwhile. The client is busy running a child
+        // process against its tty, which can take as long as the user
+        // likes — there is deliberately no timeout.
+        loop {
+            match self.input_rx.recv() {
+                Ok(SessionInput::Client(ClientMsg::OpResult {
+                    id,
+                    success,
+                    stdout,
+                })) if id == op_id => {
+                    // The client tore its screen down and put it back,
+                    // so nothing we previously drew is still there.
+                    let _ = self.terminal.clear();
+                    return Ok(OpOutcome { success, stdout });
+                }
+                Ok(SessionInput::Detached) => {
+                    // Client vanished mid-op; it is never answering.
+                    self.attached.store(false, Ordering::Relaxed);
+                    return Ok(OpOutcome::default());
+                }
+                Ok(other) => {
+                    if let Some(ev) = self.absorb(other) {
+                        self.pending_events.push_back(ev);
+                    }
+                }
+                Err(_) => {
+                    self.finished = true;
+                    return Ok(OpOutcome::default());
+                }
+            }
+        }
+    }
+
+    fn attached(&self) -> bool {
+        self.attached.load(Ordering::Relaxed)
+    }
+
+    fn finished(&self) -> bool {
+        self.finished || self.shutdown.load(Ordering::Relaxed)
+    }
+
+    fn leave(&mut self) -> io::Result<()> {
+        eprintln!("kludge server: session {} closed", self.id);
+        Ok(())
+    }
+}

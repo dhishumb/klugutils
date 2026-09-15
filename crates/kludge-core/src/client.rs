@@ -1,0 +1,448 @@
+//! The thin client: owns a real terminal, owns no state.
+//!
+//! Its whole job is to forward input up to the server and paint the
+//! cell diffs that come back. The one exception is [`ClientOp`]: work
+//! that needs a real tty (suspend to a shell, run an installer, drive
+//! `fzf`) can only happen here, so the server asks and the client
+//! performs.
+
+use std::io::{self, Write, stdout};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::Duration;
+
+use crossterm::execute;
+use kludge_ipc::{
+    Attach, ClientMsg, ClientOp, PROTOCOL_VERSION, ServerMsg, SessionId, SessionInfo, TermCaps,
+};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui_image::picker::ProtocolType;
+
+use crate::paths;
+
+/// The terminal's size, with a sane fallback.
+///
+/// `crossterm::terminal::size` can succeed and still report `0x0` — a
+/// pty whose window size was never set does exactly that. Rendering
+/// against zero would paint nothing at all, so treat it the same as a
+/// failed query.
+fn terminal_size() -> (u16, u16) {
+    match crossterm::terminal::size() {
+        Ok((cols, rows)) if cols > 0 && rows > 0 => (cols, rows),
+        _ => (80, 24),
+    }
+}
+
+/// How a `kludge` invocation wants to reach the server.
+pub enum ClientMode {
+    /// Start a new session (auto-spawning a server if needed).
+    New,
+    /// Re-attach to an existing session.
+    Attach(SessionId),
+    /// Print the session list and exit.
+    List,
+}
+
+/// Connect (spawning a server if needed) and run until the session ends.
+pub fn run(mode: ClientMode) -> color_eyre::Result<()> {
+    match mode {
+        ClientMode::List => {
+            let sessions = list_sessions()?;
+            print_sessions(&sessions);
+            Ok(())
+        }
+        ClientMode::New => attach(Attach::New),
+        ClientMode::Attach(id) => attach(Attach::Resume(id)),
+    }
+}
+
+/// Ask the server for its session list without attaching.
+pub fn list_sessions() -> color_eyre::Result<Vec<SessionInfo>> {
+    if !crate::server::server_running() {
+        return Ok(Vec::new());
+    }
+    let mut stream = connect()?;
+    // A list-only probe never renders, so the capabilities it reports
+    // are placeholders.
+    handshake(
+        &mut stream,
+        Attach::ListOnly,
+        TermCaps {
+            cols: 80,
+            rows: 24,
+            image_protocol: "halfblocks".into(),
+            font_size: (0, 0),
+            bracketed_paste: false,
+        },
+    )
+    .map(|(_, sessions)| sessions)
+}
+
+fn print_sessions(sessions: &[SessionInfo]) {
+    if sessions.is_empty() {
+        println!("no kludge sessions running");
+        return;
+    }
+    println!("{:<5} {:<10} {:<12} {}", "ID", "STATE", "TAB", "DIRECTORY");
+    for s in sessions {
+        println!(
+            "{:<5} {:<10} {:<12} {}",
+            s.id,
+            if s.attached { "attached" } else { "detached" },
+            s.active_tab,
+            s.cwd.display()
+        );
+    }
+}
+
+/// The full attach path: connect, handshake, then run the paint loop.
+fn attach(how: Attach) -> color_eyre::Result<()> {
+    // Probe image capabilities before entering the alternate screen —
+    // the probe writes to stdout and reads the reply, which is only
+    // meaningful against the real terminal.
+    let (config, _) = kludge_config::Config::load_or_default();
+    let picker = crate::build_picker(&config.explorer.image_protocol);
+    let (cols, rows) = terminal_size();
+    let caps = TermCaps {
+        cols,
+        rows,
+        image_protocol: protocol_name(picker.protocol_type()),
+        font_size: picker.font_size(),
+        bracketed_paste: true,
+    };
+
+    ensure_server_running()?;
+    let mut stream = connect()?;
+    let (session_id, _) = handshake(&mut stream, how, caps)?;
+
+    let reader = stream.try_clone()?;
+    let (msg_tx, msg_rx) = channel::<ServerMsg>();
+    std::thread::Builder::new()
+        .name("kludge-client-reader".into())
+        .spawn(move || {
+            let mut reader = reader;
+            while let Ok(msg) = kludge_ipc::read_msg::<_, ServerMsg>(&mut reader) {
+                if msg_tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        })
+        .ok();
+
+    let mut terminal = ratatui::init();
+    let result = paint_loop(&mut terminal, &mut stream, &msg_rx, session_id);
+    ratatui::restore();
+    result.map_err(Into::into)
+}
+
+/// Paint frames, forward input, run the ops the server asks for.
+fn paint_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    stream: &mut UnixStream,
+    msg_rx: &Receiver<ServerMsg>,
+    _session_id: SessionId,
+) -> io::Result<()> {
+    let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
+    // The client keeps its own copy of the screen so it can repaint
+    // after a `Redraw`, and so a resize doesn't leave stale cells.
+    let (cols, rows) = terminal_size();
+    let mut screen = Buffer::empty(Rect::new(0, 0, cols, rows));
+    let mut cursor: Option<(u16, u16)> = None;
+
+    loop {
+        // Drain everything the server has sent, then paint once.
+        let mut dirty = false;
+        loop {
+            match msg_rx.try_recv() {
+                Ok(ServerMsg::Frame {
+                    cells,
+                    cursor: cur,
+                    cursor_visible,
+                }) => {
+                    for (x, y, c) in cells {
+                        if screen.area.contains(Position::new(x, y)) {
+                            screen[(x, y)] = c.to_cell();
+                        }
+                    }
+                    cursor = cursor_visible.then_some(cur).flatten();
+                    dirty = true;
+                }
+                Ok(ServerMsg::Redraw) => {
+                    screen.reset();
+                    let _ = terminal.clear();
+                    dirty = true;
+                }
+                Ok(ServerMsg::RunOnClient { id, op }) => {
+                    let outcome = run_op(terminal, op);
+                    kludge_ipc::write_msg(
+                        stream,
+                        &ClientMsg::OpResult {
+                            id,
+                            success: outcome.success,
+                            stdout: outcome.stdout,
+                        },
+                    )?;
+                    stream.flush()?;
+                    // The child scribbled over the screen; ask for
+                    // everything back.
+                    screen.reset();
+                    let _ = terminal.clear();
+                }
+                Ok(ServerMsg::Quit) => {
+                    let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
+                    return Ok(());
+                }
+                Ok(ServerMsg::Welcome { .. }) | Ok(ServerMsg::Refused { .. }) => {}
+                Err(TryRecvError::Empty) => break,
+                // Server went away.
+                Err(TryRecvError::Disconnected) => {
+                    let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
+                    return Ok(());
+                }
+            }
+        }
+
+        if dirty {
+            blit(terminal, &screen, cursor)?;
+        }
+
+        // Forward input.
+        if crossterm::event::poll(Duration::from_millis(16))? {
+            let ev = crossterm::event::read()?;
+            if let crossterm::event::Event::Resize(cols, rows) = ev {
+                let (cols, rows) = if cols > 0 && rows > 0 {
+                    (cols, rows)
+                } else {
+                    terminal_size()
+                };
+                screen = Buffer::empty(Rect::new(0, 0, cols, rows));
+                let _ = terminal.resize(Rect::new(0, 0, cols, rows));
+                kludge_ipc::write_msg(stream, &ClientMsg::Resize { cols, rows })?;
+            } else {
+                kludge_ipc::write_msg(stream, &ClientMsg::Input(ev))?;
+            }
+            stream.flush()?;
+        }
+    }
+}
+
+/// Copy our mirror of the server's screen onto the real terminal.
+fn blit(
+    terminal: &mut ratatui::DefaultTerminal,
+    screen: &Buffer,
+    cursor: Option<(u16, u16)>,
+) -> io::Result<()> {
+    terminal.draw(|frame| {
+        let area = frame.area();
+        let buf = frame.buffer_mut();
+        for y in 0..area.height.min(screen.area.height) {
+            for x in 0..area.width.min(screen.area.width) {
+                buf[(x, y)] = screen[(x, y)].clone();
+            }
+        }
+        if let Some((cx, cy)) = cursor {
+            frame.set_cursor_position(Position::new(cx, cy));
+        }
+    })?;
+    Ok(())
+}
+
+/// Run a [`ClientOp`] against this terminal and report the outcome.
+fn run_op(terminal: &mut ratatui::DefaultTerminal, op: ClientOp) -> crate::frontend::OpOutcome {
+    use crate::frontend::{OpOutcome, run_fzf, suspend_and_run};
+    match op {
+        ClientOp::SuspendAndRun { program, args, cwd } => OpOutcome {
+            success: suspend_and_run(terminal, &program, &args, &cwd).unwrap_or(false),
+            stdout: None,
+        },
+        ClientOp::ShellSuspend { shell, cwd } => OpOutcome {
+            success: suspend_and_run(terminal, &shell, &[], &cwd).unwrap_or(false),
+            stdout: None,
+        },
+        ClientOp::FzfSelect {
+            producer,
+            fzf_args,
+            cwd,
+        } => {
+            let sel = run_fzf(terminal, &producer, &fzf_args, &cwd).unwrap_or(None);
+            OpOutcome {
+                success: sel.is_some(),
+                stdout: sel,
+            }
+        }
+    }
+}
+
+fn connect() -> io::Result<UnixStream> {
+    UnixStream::connect(paths::socket_path()?)
+}
+
+/// Send `Hello` and read the reply.
+fn handshake(
+    stream: &mut UnixStream,
+    attach: Attach,
+    term: TermCaps,
+) -> color_eyre::Result<(SessionId, Vec<SessionInfo>)> {
+    kludge_ipc::write_msg(
+        stream,
+        &ClientMsg::Hello {
+            protocol: PROTOCOL_VERSION,
+            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            term,
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            shell: std::env::var("SHELL").unwrap_or_else(|_| "sh".into()),
+            attach,
+        },
+    )?;
+    stream.flush()?;
+    match kludge_ipc::read_msg::<_, ServerMsg>(stream)? {
+        ServerMsg::Welcome {
+            session_id,
+            sessions,
+        } => Ok((session_id, sessions)),
+        ServerMsg::Refused { reason } => Err(color_eyre::eyre::eyre!(reason)),
+        other => Err(color_eyre::eyre::eyre!(
+            "unexpected reply to Hello: {other:?}"
+        )),
+    }
+}
+
+/// Start a detached server if none is listening, then wait for it.
+///
+/// This is what makes `kludge` behave like `emacsclient -a ''`: the
+/// first terminal of the day pays the startup cost, every one after it
+/// attaches instantly.
+pub fn ensure_server_running() -> color_eyre::Result<()> {
+    if crate::server::server_running() {
+        return Ok(());
+    }
+    spawn_daemon()?;
+
+    // Wait for the socket to answer. Startup opens LanceDB and may load
+    // an embedding model, so give it room — but not forever.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if crate::server::server_running() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(color_eyre::eyre::eyre!(
+        "timed out waiting for the kludge server to start — see {}",
+        paths::server_log_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "~/.kludge/server.log".into())
+    ))
+}
+
+/// Fork off `kludge server --daemonize`, fully detached from this tty.
+fn spawn_daemon() -> color_eyre::Result<()> {
+    let exe = std::env::current_exe()?;
+    let log_path = paths::server_log_path()?;
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("server")
+        .arg("--daemonize")
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        // New session: the daemon must not die when this terminal
+        // closes, and must not be in our foreground process group
+        // (where it would take SIGINT along with us).
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    cmd.spawn()?;
+    Ok(())
+}
+
+/// Ask a running server to shut down, and wait until it has.
+///
+/// Waiting matters: the server gives its sessions up to five seconds to
+/// checkpoint on the way out, so it is still answering the socket for a
+/// while after the signal. A `restart` that didn't wait would find the
+/// dying server still listening and never start a new one.
+pub fn stop_server() -> color_eyre::Result<()> {
+    let Some(meta) = crate::server::server_meta() else {
+        if crate::server::server_running() {
+            println!("kludge server is running but has no metadata file; leaving it alone");
+        } else {
+            println!("no kludge server running");
+        }
+        return Ok(());
+    };
+    #[cfg(unix)]
+    unsafe {
+        // SIGTERM lets the server checkpoint sessions and tear its
+        // socket down on the way out.
+        libc::kill(meta.pid as libc::pid_t, libc::SIGTERM);
+    }
+    println!("stopping kludge server (pid {})…", meta.pid);
+    if wait_for_server_stopped(Duration::from_secs(10)) {
+        println!("kludge server stopped");
+        Ok(())
+    } else {
+        Err(color_eyre::eyre::eyre!(
+            "kludge server (pid {}) did not stop within 10s",
+            meta.pid
+        ))
+    }
+}
+
+/// Poll until nothing is listening, or `timeout` elapses.
+fn wait_for_server_stopped(timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if !crate::server::server_running() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    !crate::server::server_running()
+}
+
+/// Print whether a server is up, and what it's running.
+pub fn server_status() -> color_eyre::Result<()> {
+    if !crate::server::server_running() {
+        println!("kludge server: not running");
+        return Ok(());
+    }
+    match crate::server::server_meta() {
+        Some(m) => println!(
+            "kludge server: running (pid {}, kludge {}, protocol v{})",
+            m.pid, m.version, m.protocol
+        ),
+        None => println!("kludge server: running"),
+    }
+    let sessions = list_sessions()?;
+    print_sessions(&sessions);
+    Ok(())
+}
+
+fn protocol_name(p: ProtocolType) -> String {
+    match p {
+        ProtocolType::Kitty => "kitty",
+        ProtocolType::Sixel => "sixel",
+        ProtocolType::Iterm2 => "iterm2",
+        ProtocolType::Halfblocks => "halfblocks",
+    }
+    .to_string()
+}

@@ -1,0 +1,32 @@
+//! Wire protocol between the kludge server and its thin terminal
+//! clients.
+//!
+//! kludge runs Emacs-style: one long-lived server process owns the
+//! state and the expensive singletons (LanceDB, language servers, the
+//! embedding model, agent child processes), and each terminal runs a
+//! thin client attached over a Unix socket. Clients get independent
+//! views — like Emacs frames — rather than mirrors of one screen.
+//!
+//! Rendering happens on the server, which is only possible because no
+//! tab crate touches the terminal directly: every tab draws into a
+//! ratatui `Frame`. The server points that at a [`WireBackend`] and
+//! ships the resulting cell diffs to the client, which paints them and
+//! forwards input back.
+//!
+//! Layout:
+//! - [`proto`] — the message types and [`proto::PROTOCOL_VERSION`]
+//! - [`cell`] — wire form of a ratatui cell (and why it is mirrored)
+//! - [`codec`] — length-prefixed framing
+//! - [`backend`] — the server-side ratatui backend
+
+pub mod backend;
+pub mod cell;
+pub mod codec;
+pub mod proto;
+
+pub use backend::WireBackend;
+pub use cell::{WireCell, WireColor};
+pub use codec::{read_msg, write_msg};
+pub use proto::{
+    Attach, ClientMsg, ClientOp, PROTOCOL_VERSION, ServerMsg, SessionId, SessionInfo, TermCaps,
+};

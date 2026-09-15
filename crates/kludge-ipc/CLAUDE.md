@@ -1,0 +1,96 @@
+# kludge-ipc — server ↔ client wire protocol
+
+The contract between the kludge daemon and its thin terminal clients.
+Tiny and dependency-light on purpose: both sides are the same binary,
+so this crate only has to describe the bytes between them.
+
+## The shape
+
+kludge runs Emacs-style. One long-lived **server** owns the state and
+the expensive singletons; each terminal runs a thin **client** attached
+over a Unix socket. Clients get independent views — like Emacs frames —
+not mirrors of one screen.
+
+```
+terminal 1 ──┐                    ┌─ Session A: App + Terminal<WireBackend> ─┐
+terminal 2 ──┼─ unix socket ──────┼─ Session B: App + Terminal<WireBackend> ─┼─ Services
+terminal N ──┘   (cell diffs ↓)   └─ Session N: ...                          ┘  (Arc'd)
+                 (key events ↑)         shared: ChatPane (one transcript)
+```
+
+**Rendering happens on the server.** That's only possible because no
+tab crate touches the terminal directly — every tab draws into a
+ratatui `Frame`. The server points that at a [`WireBackend`] and ships
+the resulting cell diffs.
+
+## Modules
+
+- **`proto`** — `ClientMsg` / `ServerMsg` / `ClientOp` / `TermCaps`,
+  plus `PROTOCOL_VERSION`.
+- **`cell`** — `WireCell` / `WireColor`, the wire form of a ratatui cell.
+- **`codec`** — `u32` length prefix + bincode body.
+- **`backend`** — `WireBackend`, the server-side ratatui backend.
+
+## Why the cell types are mirrored
+
+ratatui *does* derive serde for `Cell` behind its `serde` feature, but
+`Color`'s `Deserialize` is built on `#[serde(untagged)]` (it accepts
+both `"#FF00FF"` and the pre-0.26 `{"Rgb": [...]}` shape). Untagged
+enums need a **self-describing** format; bincode is not one, so
+decoding would fail at runtime. `Modifier` has the same hazard — it's a
+bitflags type whose serde shape depends on `is_human_readable`.
+
+Mirroring is also much denser, which matters when this is the per-cell
+payload of every frame: a colour costs 1–4 bytes instead of a 7-byte
+`"#FF00FF"` string. And because the mirror types are ours, the protocol
+stays stable across ratatui upgrades instead of silently changing shape.
+
+`crossterm::event::Event` **is** sent using its own derives — none of
+them rely on `untagged`. A test in `codec.rs` pins that, because the
+bitflags fields (`KeyModifiers`, `KeyEventState`) are exactly the kind
+of thing that changes shape quietly.
+
+## `Cell::skip` carries the images
+
+`ratatui-image` renders by writing a whole escape sequence into one
+cell's `symbol` and marking the cells it visually covers as `skip`.
+Inline images therefore survive the trip only because `WireCell` carries
+both fields. `cell.rs` has a test that round-trips a Kitty sequence.
+
+## Client-side operations
+
+Some work needs a real tty the server doesn't have. `ClientOp` maps 1:1
+onto the `TabAction` variants that tear the TUI down and hand the
+terminal to a child process:
+
+| `ClientOp`       | Raised by                                    |
+| ---------------- | -------------------------------------------- |
+| `SuspendAndRun`  | `TabAction::SuspendAndRun` (DAP installers)  |
+| `FzfSelect`      | `TabAction::FzfSelect` (explorer `f`)        |
+| `ShellSuspend`   | `!` suspend-to-shell                         |
+
+The server sends `RunOnClient`, blocks that session (buffering input
+events so no keystroke is lost or reordered), and waits for `OpResult`.
+There is deliberately no timeout — the user may sit in that shell as
+long as they like.
+
+## Protocol versioning
+
+`PROTOCOL_VERSION` is bumped whenever anything in `proto` changes shape.
+Client and server come from the same binary, so a mismatch means **a
+stale daemon is still running after a rebuild** — by far the most common
+snag while developing. The handshake refuses with a message naming both
+versions and telling the user to run `kludge server restart`.
+
+## Gotchas
+
+- **Sends are best-effort.** A session outlives its client, so frames
+  rendered while detached go nowhere. That's the design, not a failure.
+- **After a resize, always force a full repaint.** ratatui diffs against
+  its previous buffer; painting new geometry against the old one leaves
+  debris on the client's screen. `WireBackend::resize` records the size,
+  and the caller must follow with `Terminal::clear`.
+- **A `0x0` terminal is a real thing.** `crossterm::terminal::size` can
+  succeed and still report zero on a pty whose window size was never
+  set. The client treats that as "unknown" and falls back to 80x24;
+  passing it through renders nothing at all.

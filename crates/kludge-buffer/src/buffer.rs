@@ -1270,6 +1270,13 @@ impl Buffer {
 
 /// Render `path` relative to the current working directory when possible —
 /// otherwise display as-is. Keeps the modeline tight on long absolute paths.
+///
+/// The last remaining process-cwd read outside `SessionCtx`. Under the
+/// daemon that's the server's directory, so a modeline may show an
+/// absolute path where it would have shown a relative one — cosmetic
+/// only. Threading a `SessionCtx` this far down means touching every
+/// `Buffer` constructor, which is better done alongside the
+/// shared-buffer split rather than ahead of it.
 fn display_path(path: &Path) -> String {
     if let Ok(cwd) = std::env::current_dir()
         && let Ok(rel) = path.strip_prefix(&cwd)

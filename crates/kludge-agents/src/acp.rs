@@ -12,6 +12,7 @@ use std::sync::mpsc;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
+use kludge_tab_api::SessionCtx;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc as tmpsc;
 
@@ -24,12 +25,12 @@ impl AgentFactory for AcpFactory {
     fn kind(&self) -> &str {
         "acp"
     }
-    fn spawn(&self, cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
-        spawn(cfg, rt)
+    fn spawn(&self, cfg: &AgentConfig, rt: &Handle, ctx: &SessionCtx) -> Result<Session, String> {
+        spawn(cfg, rt, ctx)
     }
 }
 
-pub fn spawn(cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
+pub fn spawn(cfg: &AgentConfig, rt: &Handle, ctx: &SessionCtx) -> Result<Session, String> {
     if cfg.command.is_empty() {
         return Err(format!("agent '{}': empty command", cfg.name));
     }
@@ -39,9 +40,14 @@ pub fn spawn(cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
     let name = cfg.name.clone();
     let command = cfg.command.clone();
     let env = cfg.env.clone();
+    // The ACP `session/new` handshake reports a working directory to
+    // the agent; it must be the session's, not the process's.
+    let cwd = ctx.cwd().to_string_lossy().into_owned();
 
     rt.spawn(async move {
-        if let Err(e) = run_acp_loop(name.clone(), command, env, user_rx, event_tx.clone()).await {
+        if let Err(e) =
+            run_acp_loop(name.clone(), command, env, cwd, user_rx, event_tx.clone()).await
+        {
             let _ = event_tx.send(AgentEvent::Error(format!("{name}: {e}")));
         }
     });
@@ -57,6 +63,7 @@ async fn run_acp_loop(
     agent_name: String,
     command: Vec<String>,
     env: std::collections::BTreeMap<String, String>,
+    cwd: String,
     mut user_rx: tmpsc::UnboundedReceiver<UserMsg>,
     event_tx: mpsc::Sender<AgentEvent>,
 ) -> Result<(), String> {
@@ -67,6 +74,11 @@ async fn run_acp_loop(
     for (k, v) in &env {
         cmd.env(k, v);
     }
+    // Run the agent child in the session's directory too, so relative
+    // paths it resolves agree with the cwd reported in `session/new`.
+    // In standalone mode this is the process cwd it would have
+    // inherited anyway.
+    cmd.current_dir(&cwd);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -126,7 +138,6 @@ async fn run_acp_loop(
     // session/new
     let new_id = next_id;
     next_id += 1;
-    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     writer
         .send(&json_rpc_request(
             new_id,

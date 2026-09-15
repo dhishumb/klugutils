@@ -8,6 +8,85 @@ inline pty terminal.
 Keep `main.rs` thin — wire-up only. All real logic lives in
 modules.
 
+## Client / server split
+
+`main.rs` dispatches to one of three roles:
+
+- **client** (`client.rs`) — the default. Owns a real terminal, owns no
+  state. Forwards input up, paints cell diffs coming down, and performs
+  the `ClientOp`s the server can't (suspend-to-shell, `fzf`, installers).
+- **server** (`server/`) — `serve()` binds the socket, builds
+  [`Services`] once, and accepts forever. Each connection is handshaked
+  and then starts a session or re-attaches to one.
+- **standalone** (`--standalone`) — the original single-process build.
+
+### The `Frontend` trait
+
+`app.rs`'s session loop is written against `frontend::Frontend`, not a
+concrete terminal, with two impls:
+
+- `LocalFrontend` — a real tty in this process (standalone).
+- `WireFrontend` (`server/session.rs`) — renders into a `WireBackend`
+  and bounces tty-bound work to the attached client.
+
+Standalone deliberately runs *the same loop* as the daemon. A separate
+legacy path would rot the moment the daemon path grew a feature.
+
+### Session lifecycle
+
+A session outlives its client. The session thread owns the `App` and
+never stops while the session lives; clients come and go around it:
+
+```
+  client socket ──reader thread──> input_tx ──┐
+                                              ├──> session thread (App loop)
+  client socket <──writer thread── frame_rx ──┘
+```
+
+Both helper threads are replaced wholesale on re-attach, so the session
+thread only ever sees `SessionInput` and doesn't care how many clients
+have been through. A detached session keeps ticking but skips rendering.
+
+Each session runs under `catch_unwind` — one tab panicking closes that
+client's session, not the other nine.
+
+`kludge server stop` sends SIGTERM; the handler is installed **without**
+`SA_RESTART` so the parked `accept()` returns `EINTR` and the loop
+notices. Sessions then get up to five seconds to run
+`checkpoint_session` before the socket is removed.
+
+## Chat: shared pane, per-session view
+
+`ChatPane` is the conversation — transcript, `AgentManager`, in-flight
+turns, background jobs, coder runs. It lives in `Services` behind an
+`Arc<Mutex<..>>` and is shared by every session, so a turn started in
+one terminal streams into all of them.
+
+`ChatView` is what must *not* be shared, and each session owns one:
+
+| Field | Why it's per-session |
+| ----- | -------------------- |
+| `input` | Typing in one terminal must not appear in the others |
+| `viewport_top` / `auto_follow` | Scrolling one must not yank the rest |
+| `at_picker_open` | Modal state belongs to one keyboard |
+| `pending_attachments`, `sticky_attachments` | Context queued for *this* session's next turn |
+| `route_override`, `next_model_override`, `broadcast_next`, `strategy_override` | Describe a message being composed, not the conversation |
+| `ctx` | `!grep` / `!sh` / `!ship` must resolve where *you* are |
+
+Methods that touch any of these take `view: &mut ChatView`. When adding
+a `!command`, ask whether it mutates the conversation (pane) or the
+message being composed (view).
+
+Two consequences worth knowing:
+
+- Startup warnings (config / keymap / debug) are pushed **once**, by
+  `Services::new`. Pushing them per session would append N copies to one
+  shared transcript.
+- `refresh_embeddings` builds its router with `EmbeddingsRouter::from_client`
+  around the shared `EmbeddingClient`. Changing `[router.embeddings]` and
+  running `!reload` therefore won't swap the backend until the server
+  restarts — the alternative was one ONNX model per attached client.
+
 ## Async runtime
 
 Sits on a dedicated thread (`runtime.rs`). The TUI event loop

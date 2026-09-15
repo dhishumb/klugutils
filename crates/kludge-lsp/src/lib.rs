@@ -11,7 +11,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Mutex, mpsc as std_mpsc},
+    sync::{Arc, Mutex, mpsc as std_mpsc},
 };
 
 use lsp_types::{
@@ -27,11 +27,31 @@ pub use lang::{server_for_ext, workspace_root};
 
 use server::{ServerCmd, ServerHandle, spawn_server};
 
+/// Per-URI bookkeeping for documents that are open in one or more
+/// views. `refs` counts live [`LspDoc`] handles; `version` is the
+/// single authoritative `textDocument/didChange` version for the URI.
+struct DocState {
+    refs: usize,
+    version: i32,
+}
+
+/// Shared open-document registry. Held by both [`LspManager`] and
+/// every [`LspDoc`] it hands out, so a doc can decrement its own
+/// refcount on drop without reaching back into the manager.
+type DocRegistry = Arc<Mutex<HashMap<Url, DocState>>>;
+
 /// Holds one LSP server per (language_id, workspace_root) pair, lazily
 /// started.
 pub struct LspManager {
     rt: Handle,
     servers: Mutex<HashMap<(String, PathBuf), ServerHandle>>,
+    /// Open documents, refcounted by URI. The LSP spec allows exactly
+    /// one `didOpen` per URI per server, and the server tracks one
+    /// version sequence for it — so when several views hold the same
+    /// file (two editor splits, or two attached daemon clients) they
+    /// must share one open and one version counter rather than each
+    /// running their own.
+    docs: DocRegistry,
 }
 
 impl LspManager {
@@ -39,6 +59,7 @@ impl LspManager {
         Self {
             rt,
             servers: Mutex::new(HashMap::new()),
+            docs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -59,20 +80,41 @@ impl LspManager {
         let uri = Url::from_file_path(path).ok()?;
         let (diag_tx, diag_rx) = std_mpsc::channel();
 
-        handle
-            .cmd_tx
-            .send(ServerCmd::DidOpen {
+        // Decide open-vs-join under the registry lock so two threads
+        // racing on the same URI can't both send a `didOpen`. Sending
+        // on an unbounded channel doesn't block, so holding the lock
+        // across the send is safe.
+        let mut docs = self.docs.lock().unwrap();
+        let already_open = docs.get(&uri).is_some_and(|st| st.refs > 0);
+        let cmd = if already_open {
+            ServerCmd::Subscribe {
+                uri: uri.clone(),
+                diag_tx,
+            }
+        } else {
+            ServerCmd::DidOpen {
                 uri: uri.clone(),
                 text: text.to_string(),
                 language_id: spec.language_id.to_string(),
                 diag_tx,
+            }
+        };
+        // Only take a reference once the send succeeded, otherwise a
+        // dead server would leave a phantom refcount behind that keeps
+        // the URI permanently "open".
+        handle.cmd_tx.send(cmd).ok()?;
+        docs.entry(uri.clone())
+            .or_insert(DocState {
+                refs: 0,
+                version: 0,
             })
-            .ok()?;
+            .refs += 1;
+        drop(docs);
 
         Some(LspDoc {
             handle,
             uri,
-            version: 0,
+            docs: self.docs.clone(),
             diag_rx,
             last_diags: Vec::new(),
             completion_rx: None,
@@ -84,11 +126,14 @@ impl LspManager {
     }
 }
 
-/// One open document's view onto the LSP. Drop sends DidClose.
+/// One open document's view onto the LSP. Several of these can point
+/// at the same URI; the last one dropped sends `DidClose`.
 pub struct LspDoc {
     handle: ServerHandle,
     uri: Url,
-    version: i32,
+    /// Shared with [`LspManager`] — source of both the refcount and
+    /// the document version sequence.
+    docs: DocRegistry,
     diag_rx: std_mpsc::Receiver<Vec<Diagnostic>>,
     last_diags: Vec<Diagnostic>,
     completion_rx: Option<std_mpsc::Receiver<Option<CompletionResponse>>>,
@@ -100,11 +145,22 @@ pub struct LspDoc {
 
 impl LspDoc {
     pub fn did_change(&mut self, text: String) {
-        self.version = self.version.wrapping_add(1);
+        // The version sequence belongs to the URI, not to this view —
+        // two views editing one document must not each run their own
+        // counter or the server sees versions go backwards.
+        let version = {
+            let mut docs = self.docs.lock().unwrap();
+            let st = docs.entry(self.uri.clone()).or_insert(DocState {
+                refs: 1,
+                version: 0,
+            });
+            st.version = st.version.wrapping_add(1);
+            st.version
+        };
         let _ = self.handle.cmd_tx.send(ServerCmd::DidChange {
             uri: self.uri.clone(),
             text,
-            version: self.version,
+            version,
         });
     }
 
@@ -317,8 +373,25 @@ impl LspDoc {
 
 impl Drop for LspDoc {
     fn drop(&mut self) {
-        let _ = self.handle.cmd_tx.send(ServerCmd::DidClose {
-            uri: self.uri.clone(),
-        });
+        // Only the last view of a URI closes it. Closing while another
+        // view still holds the document would drop the server's copy
+        // out from under it — diagnostics stop and later `didChange`
+        // notifications reference a closed document.
+        let mut docs = self.docs.lock().unwrap();
+        let last = match docs.get_mut(&self.uri) {
+            Some(st) => {
+                st.refs = st.refs.saturating_sub(1);
+                st.refs == 0
+            }
+            // No entry means the registry was already cleaned up;
+            // treat this as the last reference.
+            None => true,
+        };
+        if last {
+            docs.remove(&self.uri);
+            let _ = self.handle.cmd_tx.send(ServerCmd::DidClose {
+                uri: self.uri.clone(),
+            });
+        }
     }
 }

@@ -309,7 +309,8 @@ impl EmbeddingsRouter {
         }
     }
 
-    #[allow(dead_code)]
+    /// Build a router around an existing client, so several consumers
+    /// can share one loaded model instead of each loading their own.
     pub fn from_client(client: Arc<EmbeddingClient>, top_k: usize) -> Self {
         Self {
             client,

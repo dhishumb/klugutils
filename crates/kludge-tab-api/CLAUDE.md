@@ -25,6 +25,19 @@ tab crates don't have to learn the whole app shell to compile.
 - **`HelpSection`** — `(title, Vec<(key, desc)>)` rows surfaced in
   the `?` overlay and stitched into the chat agent's help system
   prompt.
+- **`SessionCtx`** — the directory and shell a session was launched
+  from. Cheap to clone (`Arc` inside), immutable by design.
+
+## Never read the process cwd
+
+`std::env::current_dir()` and `$SHELL` are *process*-global. Under the
+daemon one server serves many clients, each launched from a different
+terminal in a different directory, so the process values belong to
+whichever shell happened to start the daemon — not to any user.
+
+Take a `SessionCtx` at construction and read `ctx.cwd()` / `ctx.shell()`
+instead. `SessionCtx::from_process_env()` seeds one for standalone mode
+and tests, which is why the change was behaviour-preserving.
 
 ## Design rules
 

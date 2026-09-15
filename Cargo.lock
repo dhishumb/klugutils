@@ -665,6 +665,9 @@ name = "bitflags"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4512299f36f043ab09a583e57bceb5a5aab7a73db1805848e8fef3c9e8c78b3"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "bitpacking"
@@ -1234,6 +1237,7 @@ dependencies = [
  "mio 1.2.0",
  "parking_lot 0.12.5",
  "rustix 1.1.4",
+ "serde",
  "signal-hook",
  "signal-hook-mio",
  "winapi",
@@ -3524,6 +3528,7 @@ version = "2.0.1"
 dependencies = [
  "kludge-agents",
  "kludge-config",
+ "kludge-tab-api",
  "reqwest",
  "serde",
  "serde_json",
@@ -3589,6 +3594,7 @@ dependencies = [
  "kludge-buffer",
  "kludge-config",
  "kludge-dap",
+ "kludge-ipc",
  "kludge-lsp",
  "kludge-storage",
  "kludge-tab-api",
@@ -3598,7 +3604,6 @@ dependencies = [
  "kludge-tab-git",
  "kludge-tab-http",
  "kludge-tab-notes",
- "kludge-tab-toonsmith",
  "kludge-tab-yoink",
  "libc",
  "lsp-types",
@@ -3638,6 +3643,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "kludge-ipc"
+version = "2.0.1"
+dependencies = [
+ "bincode",
+ "crossterm",
+ "ratatui",
+ "serde",
 ]
 
 [[package]]
@@ -3787,23 +3802,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
-]
-
-[[package]]
-name = "kludge-tab-toonsmith"
-version = "2.0.1"
-dependencies = [
- "arboard",
- "crossterm",
- "kludge-config",
- "kludge-tab-api",
- "ratatui",
- "serde_json",
- "tokio",
- "toonsmith-api-client",
- "toonsmith-contracts",
- "toonsmith-schema",
- "toonsmith-storage-redb",
 ]
 
 [[package]]
@@ -6302,15 +6300,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redb"
-version = "4.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e925444704b5f17d32bf42f5b6e2df050bceebc3dcd6e71cc73dafe8092e839"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6875,19 +6864,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "serde_yaml"
-version = "0.9.34+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
-dependencies = [
- "indexmap 2.14.0",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
 ]
 
 [[package]]
@@ -7938,56 +7914,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
-name = "toonsmith-api-client"
-version = "1.1.0"
-dependencies = [
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
-]
-
-[[package]]
-name = "toonsmith-contracts"
-version = "1.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "toonsmith-schema",
-]
-
-[[package]]
-name = "toonsmith-schema"
-version = "1.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "serde_yaml",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "toonsmith-storage-redb"
-version = "1.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "dirs 5.0.1",
- "redb",
- "serde",
- "serde_yaml",
- "thiserror 1.0.69",
- "tokio",
- "toonsmith-contracts",
- "toonsmith-schema",
- "tracing",
-]
-
-[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8276,12 +8202,6 @@ dependencies = [
  "crypto-common",
  "subtle",
 ]
-
-[[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"
