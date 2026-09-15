@@ -2184,7 +2184,7 @@ impl State {
                         Some("Enter rename tab · Esc cancel")
                     }
                     (FinderKind::Sessions, None) => Some(
-                        "Enter attach · Tab expand · ⌘r rename · ⌘⌫ delete session · Esc close",
+                        "Enter attach · ⌘n new · Tab expand · ⌘r rename · ⌘⌫ delete · Esc close",
                     ),
                     (FinderKind::Files, _) | (FinderKind::Ripgrep, _) => {
                         Some("Enter open · Esc close")
@@ -3912,6 +3912,35 @@ impl State {
                         self.window.request_redraw();
                         return;
                     }
+                    // Sessions-only: ⌘n / Ctrl-n creates a session named by
+                    // whatever is typed (or an unused `session-N` when the
+                    // box is empty) and attaches to it. Enter only created
+                    // one when NOTHING matched, so typing a name that was a
+                    // prefix of an existing session left no way to make it.
+                    let new_chord = ctrl_or_cmd
+                        && matches!(&event.logical_key, WKey::Character(s) if s.eq_ignore_ascii_case("n"));
+                    if new_chord {
+                        let typed = fs.input.trim();
+                        let name = if typed.is_empty() {
+                            let taken: Vec<&str> =
+                                fs.sessions.iter().map(|s| s.name.as_str()).collect();
+                            (1..)
+                                .map(|n| format!("session-{n}"))
+                                .find(|c| !taken.contains(&c.as_str()))
+                                .expect("an unused session-N always exists")
+                        } else {
+                            typed.to_string()
+                        };
+                        let (cols, rows) = self.renderer.grid_size_with_hint(self.hint_visible);
+                        let _ = self.commands.send(ClientMsg::Attach {
+                            session: name,
+                            cols,
+                            rows,
+                        });
+                        self.mode = Mode::Terminal;
+                        self.window.request_redraw();
+                        return;
+                    }
                     // Sessions-only: Cmd+Backspace (or Cmd+Delete) deletes
                     // the highlighted session — kills its shells, removes
                     // on-disk state, refreshes the picker. Only fires on a
@@ -5555,6 +5584,10 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         HintChip {
             key: "Switch to a session",
             desc: "highlight a session row → Enter",
+        },
+        HintChip {
+            key: "Create a session",
+            desc: "⌘n — uses whatever you've typed as the name, or picks session-N when empty",
         },
         HintChip {
             key: "Jump straight to a tab or pane",
