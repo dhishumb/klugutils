@@ -26,6 +26,13 @@
 #   KLUDGE_CONFIG_DIR=...  ./scripts/install.sh   # use a different config dir
 #   SKIP_BUILD=1           ./scripts/install.sh   # reuse existing target/release/kludge
 #   KLUDGE_BIN=./kludge    ./scripts/install.sh --upgrade   # release-tarball flow
+#   KLUDGE_SKIP_SERVER_STOP=1 ./scripts/install.sh # leave a running server alone
+#
+# kludge runs a daemon (one server, N terminal clients). Installing a new
+# binary while an old server is still running would leave the two
+# speaking different protocol versions, so this script stops the running
+# server for you. Sessions checkpoint on the way out, and the next
+# `kludge` starts a fresh server automatically.
 #
 # Inside a release tarball:
 #   tar xzf kludge-1.1.0-aarch64-apple-darwin.tar.gz
@@ -41,7 +48,7 @@ for arg in "$@"; do
         --upgrade) MODE="upgrade" ;;
         --full)    MODE="full" ;;
         -h|--help)
-            sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -79,11 +86,22 @@ warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 # target/release/kludge → fresh cargo build (unless SKIP_BUILD=1).
 SOURCE_BIN=""
 if [[ -n "${KLUDGE_BIN:-}" ]]; then
-    if [[ ! -x "$KLUDGE_BIN" ]]; then
-        warn "KLUDGE_BIN=$KLUDGE_BIN — not an executable file"
+    # Accept either the binary itself or a directory containing it, so
+    # both `KLUDGE_BIN=./kludge` and `KLUDGE_BIN=.` work from inside an
+    # extracted release tarball.
+    if [[ -d "$KLUDGE_BIN" ]]; then
+        if [[ ! -x "$KLUDGE_BIN/kludge" ]]; then
+            warn "KLUDGE_BIN=$KLUDGE_BIN is a directory but has no kludge binary in it"
+            warn "(was the tarball extracted intact?)"
+            exit 1
+        fi
+        SOURCE_BIN="$KLUDGE_BIN/kludge"
+    elif [[ -x "$KLUDGE_BIN" ]]; then
+        SOURCE_BIN="$KLUDGE_BIN"
+    else
+        warn "KLUDGE_BIN=$KLUDGE_BIN — not a directory or an executable file"
         exit 1
     fi
-    SOURCE_BIN="$KLUDGE_BIN"
     info "using prebuilt binary at $SOURCE_BIN"
 elif [[ -x "target/release/kludge" && "${SKIP_BUILD:-0}" == "1" ]]; then
     SOURCE_BIN="target/release/kludge"
@@ -118,7 +136,48 @@ mkdir -p "$BIN_DIR"
 install -m 755 "$SOURCE_BIN" "$BIN_DIR/kludge"
 ok "installed $BIN_DIR/kludge"
 
-# 3a. Smoke-test the freshly-installed binary. `--version` is a pure
+# 3a. Stop a server left running by the previous install.
+#
+# kludge is a daemon plus thin clients, and the two handshake on a
+# protocol version. A server still running the old binary refuses the
+# new client outright ("run kludge server restart") — correct, but a
+# lousy first impression right after an install. Stopping it here means
+# the next `kludge` just spawns a fresh one.
+#
+# Safe to do with the *new* binary: `server stop` reads the pid from
+# ~/.kludge/run/server.json and sends SIGTERM, so it never speaks the
+# protocol and can't mismatch. Sessions checkpoint on the way out.
+#
+# Gated on the socket actually existing, so this is a no-op on a fresh
+# machine and when upgrading from a pre-daemon kludge (which never
+# created one).
+stop_running_server() {
+    if [[ "${KLUDGE_SKIP_SERVER_STOP:-0}" == "1" ]]; then
+        info "KLUDGE_SKIP_SERVER_STOP=1 — leaving any running server alone"
+        return
+    fi
+    # Mirrors crates/kludge-core/src/paths.rs. Note this is always
+    # ~/.kludge/run, not $KLUDGE_CONFIG_DIR — the runtime dir is fixed.
+    local sock
+    if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+        sock="$XDG_RUNTIME_DIR/kludge/server.sock"
+    else
+        sock="$HOME/.kludge/run/server.sock"
+    fi
+    [[ -S "$sock" ]] || return 0
+
+    info "a kludge server is running — stopping it so the new binary takes over"
+    if "$BIN_DIR/kludge" server stop >/dev/null 2>&1; then
+        ok "stopped the running kludge server"
+    else
+        warn "couldn't stop the running server automatically"
+        warn "run \`kludge server restart\` before attaching, or you'll get a"
+        warn "protocol-mismatch refusal from the old daemon"
+    fi
+}
+stop_running_server
+
+# 3b. Smoke-test the freshly-installed binary. `--version` is a pure
 # `println!` — no LanceDB / tokio / TUI bring-up — so a clean exit
 # confirms the binary spawns end-to-end.
 if version_out="$("$BIN_DIR/kludge" --version 2>&1)"; then
@@ -139,6 +198,7 @@ if [[ "$MODE" == "upgrade" ]]; then
     esac
     echo
     bold "kludge upgraded."
+    echo "Run \`kludge\` to attach — a server on the new binary starts automatically."
     exit 0
 fi
 
@@ -193,7 +253,12 @@ esac
 cat <<EOF
 Next steps:
 
-  - Try it:               kludge
+  - Try it:               kludge          (attaches a client; starts the
+                                           server on first run)
+  - Sessions:             kludge --list
+                          kludge --attach <id>    reattach after a terminal dies
+  - The daemon:           kludge server status | stop | restart
+                          kludge --standalone     one-off, no server
   - Read the index:       cat $EXAMPLES_INDEX_DST
   - Edit your config:     \$EDITOR $CONFIG_FILE
   - Set up a real chat agent:
@@ -212,6 +277,12 @@ Next steps:
       gh                     — Git tab PR popup (H key)
       ollama + nomic-embed-text — !index repo RAG for the chat coder loop
 
+kludge runs one server and a thin client per terminal, Emacs-style.
+Ten terminals share one database, one language server per project and
+one chat conversation — and a session outlives the terminal it was
+launched from, so a closed or crashed terminal reattaches with
+\`kludge --attach\`.
+
 Layout under $CONFIG_DIR:
   config.toml          live config (loaded on every launch)
   rules.toml           optional — your user-level coder rules
@@ -220,6 +291,11 @@ Layout under $CONFIG_DIR:
   rules.example/       reference: rules.toml shape (free-form + lints)
   examples.README.md   index of everything in *.example/
   db/                  embedded database (HTTP, transcripts, workspaces, …)
+  run/                 server socket + pid (0700; \$XDG_RUNTIME_DIR/kludge
+                       instead when your platform sets it)
+  server.log           daemon stdout/stderr — first place to look if
+                       \`kludge\` can't reach a server it just started
 
-Uninstall: rm $BIN_DIR/kludge   (and $CONFIG_DIR if you want a clean slate)
+Uninstall: kludge server stop && rm $BIN_DIR/kludge
+           (and $CONFIG_DIR if you want a clean slate)
 EOF

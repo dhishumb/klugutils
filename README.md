@@ -325,6 +325,7 @@ Override script behaviour:
 PREFIX=/usr/local      ./scripts/install.sh   # /usr/local/bin (needs sudo)
 KLUDGE_CONFIG_DIR=...  ./scripts/install.sh   # different config dir
 SKIP_BUILD=1           ./scripts/install.sh   # reuse target/release/kludge
+KLUDGE_SKIP_SERVER_STOP=1 ./scripts/install.sh # leave a running server alone
 ./scripts/install.sh --upgrade                # skip config seeding (existing user)
 ./scripts/install.sh --help                   # all flags
 ```

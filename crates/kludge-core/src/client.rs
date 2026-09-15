@@ -22,6 +22,21 @@ use ratatui_image::picker::ProtocolType;
 
 use crate::paths;
 
+/// Print a line to stdout, tolerating a closed pipe.
+///
+/// `println!` panics when the write fails, so `kludge --list | head`
+/// would take the whole process down with a "failed printing to stdout"
+/// panic. Restoring the default SIGPIPE disposition process-wide isn't
+/// an option: the server writes frames to client sockets, and a client
+/// vanishing mid-write would then kill the daemon and everybody else's
+/// session with it.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 /// The terminal's size, with a sane fallback.
 ///
 /// `crossterm::terminal::size` can succeed and still report `0x0` — a
@@ -82,12 +97,12 @@ pub fn list_sessions() -> color_eyre::Result<Vec<SessionInfo>> {
 
 fn print_sessions(sessions: &[SessionInfo]) {
     if sessions.is_empty() {
-        println!("no kludge sessions running");
+        outln!("no kludge sessions running");
         return;
     }
-    println!("{:<5} {:<10} {:<12} {}", "ID", "STATE", "TAB", "DIRECTORY");
+    outln!("{:<5} {:<10} {:<12} {}", "ID", "STATE", "TAB", "DIRECTORY");
     for s in sessions {
-        println!(
+        outln!(
             "{:<5} {:<10} {:<12} {}",
             s.id,
             if s.attached { "attached" } else { "detached" },
@@ -383,9 +398,9 @@ fn spawn_daemon() -> color_eyre::Result<()> {
 pub fn stop_server() -> color_eyre::Result<()> {
     let Some(meta) = crate::server::server_meta() else {
         if crate::server::server_running() {
-            println!("kludge server is running but has no metadata file; leaving it alone");
+            outln!("kludge server is running but has no metadata file; leaving it alone");
         } else {
-            println!("no kludge server running");
+            outln!("no kludge server running");
         }
         return Ok(());
     };
@@ -395,9 +410,9 @@ pub fn stop_server() -> color_eyre::Result<()> {
         // socket down on the way out.
         libc::kill(meta.pid as libc::pid_t, libc::SIGTERM);
     }
-    println!("stopping kludge server (pid {})…", meta.pid);
+    outln!("stopping kludge server (pid {})…", meta.pid);
     if wait_for_server_stopped(Duration::from_secs(10)) {
-        println!("kludge server stopped");
+        outln!("kludge server stopped");
         Ok(())
     } else {
         Err(color_eyre::eyre::eyre!(
@@ -422,15 +437,15 @@ fn wait_for_server_stopped(timeout: Duration) -> bool {
 /// Print whether a server is up, and what it's running.
 pub fn server_status() -> color_eyre::Result<()> {
     if !crate::server::server_running() {
-        println!("kludge server: not running");
+        outln!("kludge server: not running");
         return Ok(());
     }
     match crate::server::server_meta() {
-        Some(m) => println!(
+        Some(m) => outln!(
             "kludge server: running (pid {}, kludge {}, protocol v{})",
             m.pid, m.version, m.protocol
         ),
-        None => println!("kludge server: running"),
+        None => outln!("kludge server: running"),
     }
     let sessions = list_sessions()?;
     print_sessions(&sessions);
