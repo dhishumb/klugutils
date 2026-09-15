@@ -180,7 +180,7 @@ upgrades). Details: `docs/CODE_SIGNING.md`.
 
 ### 3.7 Resizing a split corrupts the pane
 
-Fixed in the build after v1.2.0 for shells with integration (the
+Fixed in v1.3.0 for shells with integration (the
 reflow leaves the shell's prompt rows alone; see the CHANGELOG). If it
 still happens: run checks 4–6 — a pane **without** integration gets the
 generic reflow, which any prompt with a right-aligned segment (p10k

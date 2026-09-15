@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.3.0] — 2026-09-15
+
 ### Fixed
 
 - **The sessions picker showed no tabs for a session you weren't
