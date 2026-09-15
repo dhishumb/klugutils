@@ -8,6 +8,16 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ### Fixed
 
+- **The sessions picker showed no tabs for a session you weren't
+  attached to.** `ListSessions` described the live sessions from memory
+  and everything else as `pane_count: 0` with an empty window list, so
+  every detached session read as `(0 panes)` with nothing under it —
+  its tabs appeared only once you attached, which looks exactly like a
+  session that lost them. A detached session now describes itself from
+  its saved layout, which is the layout it will come back with. The
+  pane ids in those rows are the saved ones and get remapped on attach,
+  so the tab index is what actually moves you; focusing a stale id was
+  already a no-op.
 - **Zoom follows the focus.** A zoomed window renders exactly one
   pane, but `set_focus` never touched `zoomed` — so focusing a
   neighbour while zoomed left the old pane on screen and sent your

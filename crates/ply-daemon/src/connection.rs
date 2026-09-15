@@ -494,14 +494,27 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                         },
                     );
                 }
+                // A session nobody is attached to still has a layout on
+                // disk, and it is the same layout it will come back with.
+                // Reporting it as zero panes and no tabs made the picker
+                // say "(0 panes)" and show no tab rows for every session
+                // but the live one — which reads as "the tabs are gone"
+                // right up until you attach and they all reappear.
                 for name in saved {
-                    infos.entry(name.clone()).or_insert(SessionInfo {
-                        name,
-                        pane_count: 0,
-                        attached: false,
-                        panes: Vec::new(),
-                        windows: Vec::new(),
-                    });
+                    if infos.contains_key(&name) {
+                        continue;
+                    }
+                    let info = match storage.load_layout(&name) {
+                        Ok(Some(snap)) => saved_session_info(&name, &snap),
+                        _ => SessionInfo {
+                            name: name.clone(),
+                            pane_count: 0,
+                            attached: false,
+                            panes: Vec::new(),
+                            windows: Vec::new(),
+                        },
+                    };
+                    infos.insert(name, info);
                 }
                 let list: Vec<SessionInfo> = infos.into_values().collect();
                 send(&writer, &ServerMsg::Sessions(list)).await?;
@@ -722,4 +735,50 @@ async fn send(
 ) -> Result<(), ProtocolError> {
     let mut w = writer.lock().await;
     write_frame(&mut *w, msg).await
+}
+
+/// Describe a session from its saved layout, for the picker's session →
+/// tab → pane tree. Mirrors the shape the live path builds, with two
+/// differences that follow from nothing running: `attached` is false, and
+/// the pane ids are the *saved* ones. Those ids are remapped when the
+/// session is recreated, so acting on one is a no-op (`Session::set_focus`
+/// rejects a pane it doesn't own) — the tab index alongside it is what
+/// actually gets you there.
+fn saved_session_info(name: &str, snap: &ply_protocol::LayoutSnapshot) -> SessionInfo {
+    let summaries = |ids: &[PaneId]| -> Vec<ply_protocol::PaneSummary> {
+        ids.iter()
+            .enumerate()
+            .map(|(i, id)| ply_protocol::PaneSummary {
+                id: *id,
+                title: String::new(),
+                index: (i + 1) as u32,
+            })
+            .collect()
+    };
+    let window_panes = |w: &ply_protocol::WindowSnapshot| -> Vec<PaneId> {
+        let mut v = ply_mux::leaves(&ply_mux::from_wire(&w.tree));
+        v.extend(w.floating.iter().map(|f| f.pane));
+        v
+    };
+    let windows: Vec<ply_protocol::WindowSummary> = snap
+        .windows
+        .iter()
+        .enumerate()
+        .map(|(wi, w)| ply_protocol::WindowSummary {
+            index: wi as u32,
+            name: w.name.clone(),
+            active: wi == snap.active,
+            panes: summaries(&window_panes(w)),
+        })
+        .collect();
+    let mut flat: Vec<PaneId> = snap.windows.iter().flat_map(window_panes).collect();
+    flat.sort_by_key(|id| id.0);
+    flat.dedup();
+    SessionInfo {
+        name: name.to_string(),
+        pane_count: flat.len() as u32,
+        attached: false,
+        panes: summaries(&flat),
+        windows,
+    }
 }

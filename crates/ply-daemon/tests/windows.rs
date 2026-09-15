@@ -690,3 +690,100 @@ async fn zoom_follows_focus() {
     let _ = std::fs::remove_dir_all(&tmp);
     res.expect("timed out");
 }
+
+fn leaf_count(t: &ply_protocol::TreeNode) -> usize {
+    match t {
+        ply_protocol::TreeNode::Leaf(_) => 1,
+        ply_protocol::TreeNode::Split { a, b, .. } => leaf_count(a) + leaf_count(b),
+        ply_protocol::TreeNode::Stack { panes, .. } => panes.len(),
+    }
+}
+
+/// Hello, then ListSessions, without ever attaching.
+async fn list_sessions(sock: &std::path::Path) -> Vec<ply_protocol::SessionInfo> {
+    let stream = UnixStream::connect(sock).await.unwrap();
+    let (mut r, mut w) = stream.into_split();
+    write_frame(
+        &mut w,
+        &ClientMsg::Hello(Hello {
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol_version: PROTOCOL_VERSION,
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap();
+    write_frame(&mut w, &ClientMsg::ListSessions).await.unwrap();
+    loop {
+        match read_frame::<_, ServerMsg>(&mut r).await.unwrap() {
+            ServerMsg::Sessions(list) => return list,
+            _ => continue,
+        }
+    }
+}
+
+/// The picker builds its session → tab → pane tree out of `ListSessions`.
+/// A session that exists only on disk has to describe itself from its saved
+/// layout — reported as zero panes and no tabs, it reads in the picker as
+/// "my tabs are gone", and they only reappear once you attach.
+#[tokio::test]
+async fn list_sessions_reports_tabs_of_a_detached_session() {
+    let tmp = short_tempdir("ld");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(20), async {
+        let (mut r, mut w, l) = attach(&sock, "d").await;
+        // Two tabs, and a split in the second so the pane count is not
+        // just the tab count.
+        write_frame(&mut w, &ClientMsg::NewWindow).await.unwrap();
+        wait_layout(&mut r, |l| l.windows.len() == 2).await;
+        let focused = l.focused;
+        write_frame(
+            &mut w,
+            &ClientMsg::SplitPane {
+                from: focused,
+                dir: SplitDir::Vertical,
+                cmd: None,
+                env: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        wait_layout(&mut r, |l| {
+            l.windows.iter().map(|w| leaf_count(&w.tree)).sum::<usize>() == 3
+        })
+        .await;
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    res.expect("setup timed out");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Fresh daemon, nobody attached: the session exists only on disk.
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(10), async {
+        let list = list_sessions(&sock).await;
+        let d = list
+            .iter()
+            .find(|s| s.name == "d")
+            .expect("saved session is listed");
+        assert!(!d.attached, "nobody is attached to it");
+        assert_eq!(d.windows.len(), 2, "both tabs described while detached");
+        assert_eq!(d.pane_count, 3, "pane count spans every tab");
+        assert_eq!(
+            d.windows.iter().map(|w| w.panes.len()).sum::<usize>(),
+            3,
+            "each tab lists its own panes"
+        );
+        assert!(
+            d.windows.iter().filter(|w| w.active).count() <= 1,
+            "at most one tab is marked active"
+        );
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("list timed out");
+}
