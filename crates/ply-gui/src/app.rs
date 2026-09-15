@@ -2739,8 +2739,19 @@ impl State {
                 self.blink_anchor = Instant::now();
             }
             Action::ToggleDecorations => {
+                // Read the zoom state first: once the title bar is gone
+                // macOS no longer reports the frame as zoomed, so asking
+                // afterwards would lose it.
+                let was_maximized = self.window.is_maximized();
                 self.decorations_on = !self.decorations_on;
                 self.window.set_decorations(self.decorations_on);
+                // macOS keeps the old frame when the decorations change,
+                // leaving dead space where the title bar used to be.
+                // Re-zoom so the content reclaims the full screen rect.
+                if was_maximized {
+                    self.window.set_maximized(false);
+                    self.window.set_maximized(true);
+                }
                 // macOS doesn't always fire Resized when only the
                 // decorations toggle; re-sync the renderer + PTY grid.
                 let size = self.window.inner_size();
