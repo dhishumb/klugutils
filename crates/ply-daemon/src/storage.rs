@@ -12,6 +12,10 @@ use redb::{Database, ReadableTable, TableDefinition};
 const LAYOUTS: TableDefinition<&str, &[u8]> = TableDefinition::new("layouts");
 const REPLAYS: TableDefinition<&str, &[u8]> = TableDefinition::new("replays");
 
+/// Prefix on every `ReplaySnapshot` blob. The trailing byte is the format
+/// version — bump it and old blobs are ignored rather than misread.
+const REPLAY_MAGIC: &[u8] = b"PLYRPL\x01";
+
 pub struct Storage {
     db: Database,
 }
@@ -61,6 +65,28 @@ struct LayoutSnapshotV5 {
     cwds: std::collections::HashMap<PaneId, String>,
     windows: Vec<WindowSnapshotV5>,
     active: usize,
+}
+
+/// What each pane's screen looked like, keyed by the pane ids of the
+/// layout snapshot written in the same pass. The bytes are
+/// `Term::dump_scrollback` output: feed them to a fresh `Term` and the
+/// scrollback and last screen come back.
+///
+/// Stored in its own table rather than inside `LayoutSnapshot` because the
+/// two have very different write rates — the layout is small and flushed
+/// every 5s, this is orders of magnitude bigger and flushed rarely.
+///
+/// On disk it carries `REPLAY_MAGIC`. Earlier versions of ply used this
+/// same table for a raw 64 KiB output ring, and postcard is not
+/// self-describing: one of those blobs deserializes into this shape
+/// *cleanly*, whole buffer consumed, as a single pane holding 64 KiB of
+/// unparsed PTY bytes. Feeding that to a restored pane is precisely the
+/// mid-escape-sequence garbage the dump-on-attach design exists to
+/// prevent, and the length check that guards `decode_layout` doesn't catch
+/// it — so the bytes have to say what they are.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct ReplaySnapshot {
+    pub panes: std::collections::HashMap<PaneId, Vec<u8>>,
 }
 
 fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
@@ -180,6 +206,40 @@ impl Storage {
             return Ok(None);
         };
         Ok(Some(decode_layout(v.value())?))
+    }
+
+    pub fn save_replay(&self, name: &str, replay: &ReplaySnapshot) -> Result<()> {
+        let mut bytes = REPLAY_MAGIC.to_vec();
+        bytes.extend_from_slice(&postcard::to_allocvec(replay)?);
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(REPLAYS)?;
+            table.insert(name, bytes.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// A replay that doesn't decode is not worth failing a restore over —
+    /// the pane still comes back, just without its scrollback — so anything
+    /// unrecognised reads as `None` and is overwritten by the next save.
+    pub fn load_replay(&self, name: &str) -> Result<Option<ReplaySnapshot>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(REPLAYS)?;
+        let Some(v) = table.get(name)? else {
+            return Ok(None);
+        };
+        let Some(body) = v.value().strip_prefix(REPLAY_MAGIC) else {
+            tracing::debug!(%name, "ignoring pre-magic replay blob");
+            return Ok(None);
+        };
+        match postcard::take_from_bytes::<ReplaySnapshot>(body) {
+            Ok((r, [])) => Ok(Some(r)),
+            _ => {
+                tracing::warn!(%name, "discarding undecodable replay snapshot");
+                Ok(None)
+            }
+        }
     }
 
     pub fn list_session_names(&self) -> Result<Vec<String>> {
@@ -320,6 +380,55 @@ mod tests {
         assert!(s.load_layout("beta").unwrap().is_some());
         assert!(s.load_layout("alpha").unwrap().is_none());
         assert!(!s.rename_session("nope", "x").unwrap());
+    }
+
+    /// The table used to hold a raw output ring, and one of those blobs
+    /// deserializes into `ReplaySnapshot` cleanly — whole buffer consumed —
+    /// as a single pane of unparsed PTY bytes. The length check that guards
+    /// layouts can't tell the difference, so only the magic keeps it out.
+    /// Stood up here as a bare postcard body, which is what the old writer
+    /// left behind and what a coincidentally-valid blob looks like.
+    #[test]
+    fn load_replay_rejects_a_pre_magic_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::open(dir.path().join("t.redb")).unwrap();
+        let mut ring = ReplaySnapshot::default();
+        ring.panes.insert(PaneId(0), vec![0xABu8; 4096]);
+        let junk = postcard::to_allocvec(&ring).unwrap();
+        assert!(
+            matches!(
+                postcard::take_from_bytes::<ReplaySnapshot>(&junk),
+                Ok((_, []))
+            ),
+            "precondition: the unprefixed bytes really do decode as a snapshot"
+        );
+        {
+            let txn = s.db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(REPLAYS).unwrap();
+                t.insert("old", junk.as_slice()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        assert!(
+            s.load_replay("old").unwrap().is_none(),
+            "a pre-magic blob must not be replayed into a pane"
+        );
+    }
+
+    #[test]
+    fn replay_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::open(dir.path().join("t.redb")).unwrap();
+        let mut r = ReplaySnapshot::default();
+        r.panes.insert(PaneId(3), b"\x1bchello".to_vec());
+        s.save_replay("a", &r).unwrap();
+        let got = s
+            .load_replay("a")
+            .unwrap()
+            .expect("saved replay reads back");
+        assert_eq!(got.panes.get(&PaneId(3)).unwrap().as_slice(), b"\x1bchello");
+        assert!(s.load_replay("missing").unwrap().is_none());
     }
 
     #[test]

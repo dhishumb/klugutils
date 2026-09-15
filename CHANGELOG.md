@@ -53,6 +53,18 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ### Added
 
+- **Scrollback survives a daemon restart.** Restoring a session put the
+  panes back in the right places and then started every one of them at a
+  bare prompt: the layout was on disk, what you had been reading was not.
+  plyd now dumps each pane's screen and history alongside the layout, and
+  paints it back before the replacement shell writes a byte, so a restart
+  (or a crash) comes back to the output you were looking at. The shells
+  themselves are still new — plyd owns the PTYs, so nothing that was
+  running can outlive it — and panes still respawn in their saved cwd.
+  Saved every 30s and on clean shutdown, gated on the panes' `Term`
+  revisions so an idle session writes nothing; `PLY_REPLAY_FLUSH_SECS`
+  tunes the interval. 1000 rows per pane, and a pane whose dump is
+  outsized is trimmed hard rather than allowed to bloat the state file.
 - **`⌘n` creates a session from the sessions picker.** Creating one
   only worked through the "no matches — Enter creates with this name"
   fallback, so as soon as what you typed was a prefix of an existing
@@ -72,6 +84,11 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ### Changed
 
+- **Persisted scrollback is a re-render, not a recording.** What goes to
+  disk is the primary screen and its history — never the alt screen,
+  mouse tracking, bracketed paste, application cursor keys or the charset.
+  The program that set those is gone by definition, and the fresh shell
+  taking its place has no way to turn them back off.
 - **`⌘z` zooms, `⌘n` focuses the next pane** (`⌘;` Tab for the
   leader), so `⌘z` then `⌘n` walks a tab's panes one full-screen at a
   time. `FocusNext` already existed as a palette action with no key on

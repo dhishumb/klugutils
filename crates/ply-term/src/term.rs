@@ -915,6 +915,77 @@ impl Term {
         }
     }
 
+    /// Paint the primary screen — the tail of history, then the grid —
+    /// into `out`. Each history row ends in CR LF so the receiving parser
+    /// scrolls it into its own history exactly as it happened here.
+    /// Soft-wrapped rows are emitted in full with no newline: the receiving
+    /// parser (same width) wraps at the same place and marks the row
+    /// wrapped, so reflow works after an attach too.
+    ///
+    /// While the alt screen is up the primary grid lives in
+    /// `saved_primary`, so this paints what the user would see on exiting
+    /// the full-screen program, not the program itself.
+    fn dump_primary(&self, out: &mut Vec<u8>, sgr: &mut SgrState, max_history: usize) {
+        let st = &self.state;
+        let main_grid = if st.mode.contains(TermMode::ALT_SCREEN) {
+            st.saved_primary.as_ref().unwrap_or(&st.grid)
+        } else {
+            &st.grid
+        };
+        let skip = st.history.len().saturating_sub(max_history);
+        for row in st.history.iter().skip(skip) {
+            dump_row(out, row.cells.iter(), sgr, !row.wrapped);
+            if !row.wrapped {
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        let (rows, cols) = (main_grid.rows(), main_grid.cols());
+        for r in 0..rows {
+            let cells = (0..cols).filter_map(|c| main_grid.cell(r, c));
+            let wrapped = main_grid.wrapped(r);
+            dump_row(out, cells, sgr, !wrapped);
+            if r + 1 < rows && !wrapped {
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+
+    /// A re-render for *persistence*: scrollback and the primary screen,
+    /// and deliberately nothing else.
+    ///
+    /// `dump_state` reproduces the live terminal for a client that is
+    /// attaching to a pane whose program is still running. This is for the
+    /// opposite case — the daemon writes it to disk, and it is fed to a
+    /// pane whose program is *gone*, because a fresh shell is spawned in
+    /// its place on restore. So everything that belonged to that program
+    /// is dropped: the alt screen (its full-screen UI), mouse tracking,
+    /// bracketed paste, application cursor keys, the kitty flags, the
+    /// charset, its scroll region and its title. Restoring those would
+    /// leave the new shell wearing a dead program's modes, with nothing
+    /// running to turn them off.
+    ///
+    /// The cursor lands where the primary cursor was, so the new shell's
+    /// first prompt paints over the old one instead of below it. Written
+    /// at one width and replayed at another the rows wrap differently —
+    /// the layout snapshot records the session size, so in practice they
+    /// match.
+    pub fn dump_scrollback(&self, max_history: usize) -> Vec<u8> {
+        let st = &self.state;
+        let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
+        out.extend_from_slice(b"\x1bc\x1b[?25l");
+        let mut sgr = SgrState::default();
+        self.dump_primary(&mut out, &mut sgr, max_history);
+        out.extend_from_slice(b"\x1b[0m");
+        let cursor = if st.mode.contains(TermMode::ALT_SCREEN) {
+            st.saved_primary_cursor.unwrap_or(st.cursor)
+        } else {
+            st.cursor
+        };
+        out.extend_from_slice(format!("\x1b[{};{}H", cursor.row + 1, cursor.col + 1).as_bytes());
+        out.extend_from_slice(b"\x1b[?25h");
+        out
+    }
+
     /// Re-render the terminal's entire state as a byte stream that, fed to
     /// a fresh `Term` of the same size, reproduces it: scrollback, both
     /// screens, attributes, cursor, and every mode an application may have
@@ -927,35 +998,8 @@ impl Term {
         // Reset everything, hide the cursor while we paint.
         out.extend_from_slice(b"\x1bc\x1b[?25l");
         let on_alt = st.mode.contains(TermMode::ALT_SCREEN);
-        let main_grid = if on_alt {
-            st.saved_primary.as_ref().unwrap_or(&st.grid)
-        } else {
-            &st.grid
-        };
         let mut sgr = SgrState::default();
-
-        // Primary screen: the tail of history, then the grid. Each history
-        // row ends in CR LF so the receiving parser scrolls it into its own
-        // history exactly as it happened here.
-        // Soft-wrapped rows are emitted in full with no newline: the
-        // receiving parser (same width) wraps at the same place and marks
-        // the row wrapped, so reflow works after an attach too.
-        let skip = st.history.len().saturating_sub(DUMP_MAX_HISTORY_ROWS);
-        for row in st.history.iter().skip(skip) {
-            dump_row(&mut out, row.cells.iter(), &mut sgr, !row.wrapped);
-            if !row.wrapped {
-                out.extend_from_slice(b"\r\n");
-            }
-        }
-        let (rows, cols) = (main_grid.rows(), main_grid.cols());
-        for r in 0..rows {
-            let cells = (0..cols).filter_map(|c| main_grid.cell(r, c));
-            let wrapped = main_grid.wrapped(r);
-            dump_row(&mut out, cells, &mut sgr, !wrapped);
-            if r + 1 < rows && !wrapped {
-                out.extend_from_slice(b"\r\n");
-            }
-        }
+        self.dump_primary(&mut out, &mut sgr, DUMP_MAX_HISTORY_ROWS);
         out.extend_from_slice(b"\x1b[0m");
         sgr = SgrState::default();
 
@@ -2990,6 +3034,60 @@ mod tests {
             }
         }
         assert_eq!(a.cursor(), b.cursor(), "cursor");
+    }
+
+    /// What the daemon persists must replay as a plain terminal: the
+    /// program that owned the alt screen and those modes is gone, and the
+    /// fresh shell taking its place has no way to turn them back off.
+    #[test]
+    fn dump_scrollback_drops_a_dead_program_s_modes() {
+        let mut a = Term::new(4, 20);
+        // Scrollback, then a full-screen program: alt screen, mouse
+        // tracking, bracketed paste, application cursor keys.
+        a.feed(b"before\r\n\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?1h");
+        a.feed(b"FULLSCREEN-UI");
+
+        let dump = a.dump_scrollback(1000);
+        let mut b = Term::new(4, 20);
+        b.feed(&dump);
+
+        assert!(!b.mouse_enabled(), "mouse tracking must not come back");
+        assert!(!b.bracketed_paste(), "bracketed paste must not come back");
+        let text: String = (0..4)
+            .flat_map(|r| (0..20).map(move |c| (r, c)))
+            .filter_map(|(r, c)| b.cell(r, c).map(|x| x.contents().to_string()))
+            .collect();
+        assert!(
+            !text.contains("FULLSCREEN-UI"),
+            "alt-screen contents must not be restored, got {text:?}"
+        );
+        assert!(
+            text.contains("before"),
+            "the primary screen must survive, got {text:?}"
+        );
+    }
+
+    /// The point of persisting it at all: lines that scrolled off come back.
+    #[test]
+    fn dump_scrollback_replays_history() {
+        let mut a = Term::new(3, 20);
+        for i in 0..10 {
+            a.feed(format!("line{i}\r\n").as_bytes());
+        }
+        let mut b = Term::new(3, 20);
+        b.feed(&a.dump_scrollback(1000));
+        // `line0` is long gone from the 3-row grid; it has to arrive as
+        // history, which is exactly what a restored pane needs.
+        let (rows, cols) = b.size();
+        let visible: String = (0..rows)
+            .flat_map(|r| (0..cols).map(move |c| (r, c)))
+            .filter_map(|(r, c)| b.cell(r, c).map(|x| x.contents().to_string()))
+            .collect();
+        assert!(visible.contains("line9"), "tail on screen, got {visible:?}");
+        assert!(
+            b.dump_state().windows(5).any(|w| w == b"line0"),
+            "scrolled-off lines must be replayable"
+        );
     }
 
     #[test]

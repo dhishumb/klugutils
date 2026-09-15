@@ -1,6 +1,10 @@
 // Attaching to a live session gets a clean re-render of the screen (from
-// the daemon's own terminal state), and a daemon restart gives a fresh
-// shell with no stale output.
+// the daemon's own terminal state), and a restarted session re-renders the
+// same way rather than replaying raw output.
+//
+// Whether the *scrollback* comes back across a restart is
+// `scrollback_survives_daemon_restart` in persistence.rs; this test is
+// about the shape of what a client receives, not how much of it there is.
 
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -91,7 +95,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 #[tokio::test]
-async fn attach_gets_rendered_screen_and_restart_is_clean() {
+async fn attach_gets_rendered_screen_and_restart_re_renders() {
     let tmp = short_tempdir();
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
@@ -146,14 +150,17 @@ async fn attach_gets_rendered_screen_and_restart_is_clean() {
     let _ = child.wait();
     res.expect("live attach phase timed out");
 
-    // Restart the daemon: the session comes back with a fresh shell and
-    // none of the old output.
+    // Restart the daemon. Whatever the restored pane shows, the client must
+    // get it the same way as a live attach: a re-render of the daemon's own
+    // terminal state, never raw PTY bytes it could start parsing halfway
+    // through an escape sequence.
     let (mut child, sock) = spawn_daemon(&tmp).await;
     let res = timeout(Duration::from_secs(10), async {
         let (_r, _w, _pane, replay) = attach(&sock, "sb").await;
         assert!(
-            !contains(&replay, b"PLY_MARKER_42"),
-            "stale output replayed after restart"
+            replay.starts_with(b"\x1bc"),
+            "restored replay is not a state dump: {:?}",
+            String::from_utf8_lossy(&replay)
         );
     })
     .await;

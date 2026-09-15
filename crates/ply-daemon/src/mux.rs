@@ -9,9 +9,19 @@ use ply_protocol::{LayoutSnapshot, PaneId, SplitDir};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Mutex, broadcast};
 
-use crate::storage::Storage;
+use crate::storage::{ReplaySnapshot, Storage};
 
 const SESSION_EVENT_CAPACITY: usize = 1024;
+
+/// Scrollback rows persisted per pane. `Term` keeps more than this in
+/// memory for a live attach; this is what survives the daemon, and it is
+/// the one number trading disk (and redb write time) for how far back you
+/// can scroll after a restart.
+const REPLAY_MAX_HISTORY_ROWS: usize = 1000;
+/// A wide pane full of dense output can still encode large, so a dump past
+/// this is retried with far less history rather than written as-is.
+const REPLAY_MAX_BYTES: usize = 256 * 1024;
+const REPLAY_TRIM_HISTORY_ROWS: usize = 200;
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
@@ -20,6 +30,19 @@ pub enum SessionEvent {
     /// `Session::snapshot_for`.
     Layout,
     PaneExit(PaneId, Option<i32>),
+}
+
+/// The optional half of `Pane::spawn_with`, so the common spawns can say
+/// what they mean and leave the rest alone.
+#[derive(Default)]
+pub struct SpawnOpts<'a> {
+    /// Run this instead of the user's `$SHELL`.
+    pub argv_override: Option<Vec<String>>,
+    pub extra_env: &'a [(String, String)],
+    /// Where the process starts; `$HOME` if it no longer exists.
+    pub cwd: Option<std::path::PathBuf>,
+    /// A `Term::dump_scrollback` blob to paint before the process runs.
+    pub replay: Option<&'a [u8]>,
 }
 
 pub struct Pane {
@@ -42,7 +65,7 @@ impl Pane {
         cols: u16,
         events_tx: broadcast::Sender<SessionEvent>,
     ) -> Result<Self> {
-        Self::spawn_with(id, rows, cols, events_tx, None, &[], None)
+        Self::spawn_with(id, rows, cols, events_tx, SpawnOpts::default())
     }
 
     /// `Pane::spawn` in a specific directory (falls back to `$HOME` if
@@ -54,22 +77,61 @@ impl Pane {
         events_tx: broadcast::Sender<SessionEvent>,
         cwd: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        Self::spawn_with(id, rows, cols, events_tx, None, &[], cwd)
+        Self::spawn_with(
+            id,
+            rows,
+            cols,
+            events_tx,
+            SpawnOpts {
+                cwd,
+                ..Default::default()
+            },
+        )
     }
 
-    /// `Pane::spawn` variant that takes an optional `argv` override and
-    /// extra env vars. Used by the AI sidecar feature to launch
-    /// `ply-ai` instead of `$SHELL` without forking the entire spawn
-    /// path.
+    /// `Pane::spawn_in` for a pane coming back from disk: `replay` is the
+    /// `Term::dump_scrollback` blob saved before the daemon stopped, and it
+    /// is painted into the pane's screen before the new shell writes a
+    /// byte. The shell itself is new — only the picture of the old one is
+    /// restored.
+    pub fn spawn_restored(
+        id: PaneId,
+        rows: u16,
+        cols: u16,
+        events_tx: broadcast::Sender<SessionEvent>,
+        cwd: Option<std::path::PathBuf>,
+        replay: Option<&[u8]>,
+    ) -> Result<Self> {
+        Self::spawn_with(
+            id,
+            rows,
+            cols,
+            events_tx,
+            SpawnOpts {
+                cwd,
+                replay,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// `Pane::spawn` variant taking everything optional at once: an `argv`
+    /// override and extra env vars (the AI sidecar launches `ply-ai`
+    /// instead of `$SHELL` this way, without forking the entire spawn
+    /// path), a starting directory, and a screen to restore.
     pub fn spawn_with(
         id: PaneId,
         rows: u16,
         cols: u16,
         events_tx: broadcast::Sender<SessionEvent>,
-        argv_override: Option<Vec<String>>,
-        extra_env: &[(String, String)],
-        cwd: Option<std::path::PathBuf>,
+        opts: SpawnOpts<'_>,
     ) -> Result<Self> {
+        let SpawnOpts {
+            argv_override,
+            extra_env,
+            cwd,
+            replay,
+        } = opts;
         // `[shell]` from ~/.ply/config.toml. Re-read per spawn so a config
         // edit applies to the next pane without bouncing the daemon.
         let cfg = ply_config::load(&ply_config::default_path());
@@ -234,6 +296,17 @@ impl Pane {
         let mut reader = pair.master.try_clone_reader().context("clone reader")?;
 
         let term = Arc::new(std::sync::Mutex::new(ply_term::Term::new(rows, cols)));
+        // Paint the restored screen in before the reader thread is spawned,
+        // so the new shell's first prompt lands on top of the old one
+        // rather than racing it.
+        if let Some(bytes) = replay
+            && !bytes.is_empty()
+            && let Ok(mut t) = term.lock()
+        {
+            t.feed(bytes);
+            let _ = t.take_responses();
+            let _ = t.drain_kitty_images();
+        }
         let child_slot = Arc::new(std::sync::Mutex::new(Some(child)));
 
         // PTY reader: blocking thread (portable-pty is sync). Feeds the
@@ -712,6 +785,36 @@ impl Session {
         }
     }
 
+    /// Every pane's screen, keyed by the same pane ids `snapshot` writes,
+    /// so a restore can pair them up. Panes whose dump is implausibly large
+    /// even after trimming are left out — losing one pane's scrollback
+    /// beats a multi-megabyte write on every slow tick.
+    pub fn replay_snapshot(&self) -> ReplaySnapshot {
+        let panes = self
+            .panes
+            .iter()
+            .filter_map(|(id, pane)| {
+                let t = pane.term.lock().ok()?;
+                let mut bytes = t.dump_scrollback(REPLAY_MAX_HISTORY_ROWS);
+                if bytes.len() > REPLAY_MAX_BYTES {
+                    bytes = t.dump_scrollback(REPLAY_TRIM_HISTORY_ROWS);
+                }
+                (bytes.len() <= REPLAY_MAX_BYTES).then_some((*id, bytes))
+            })
+            .collect();
+        ReplaySnapshot { panes }
+    }
+
+    /// Each pane's `Term` revision. Cheap to collect, and it changes on any
+    /// output at all, so the slow scrollback flush can skip a session where
+    /// nothing has been printed since last time.
+    pub fn pane_revisions(&self) -> HashMap<PaneId, u64> {
+        self.panes
+            .iter()
+            .filter_map(|(id, p)| p.term.lock().ok().map(|t| (*id, t.revision())))
+            .collect()
+    }
+
     pub fn snapshot(&self) -> LayoutSnapshot {
         // Strip empty labels so the client doesn't paint blank names.
         let pane_names = self
@@ -862,6 +965,8 @@ impl Mux {
         // saved cwd and rebuild each tree with the new ids.
         let mut mapping: HashMap<PaneId, PaneId> = HashMap::new();
         let mut panes: HashMap<PaneId, Arc<Pane>> = HashMap::new();
+        // Keyed by the *saved* pane ids, which is what we still have here.
+        let replays = self.storage.load_replay(name).ok().flatten();
         let saved_trees: Vec<PaneTree> = saved
             .windows
             .iter()
@@ -879,7 +984,11 @@ impl Mux {
             let new_id = self.alloc_pane_id();
             mapping.insert(old_id, new_id);
             let cwd = saved.cwds.get(&old_id).map(std::path::PathBuf::from);
-            let pane = Pane::spawn_in(new_id, rows, cols, events_tx.clone(), cwd)?;
+            let replay = replays
+                .as_ref()
+                .and_then(|r| r.panes.get(&old_id))
+                .map(Vec::as_slice);
+            let pane = Pane::spawn_restored(new_id, rows, cols, events_tx.clone(), cwd, replay)?;
             panes.insert(new_id, Arc::new(pane));
         }
         let mut windows: Vec<Window> = saved
@@ -963,7 +1072,7 @@ impl Mux {
     pub async fn persist_all(&self) {
         for (_, s) in self.snapshot_handles() {
             let s = s.lock().await;
-            persist(&self.storage, &s);
+            persist_with_replay(&self.storage, &s);
         }
     }
 
@@ -1133,33 +1242,95 @@ fn persist(storage: &Storage, session: &Session) {
     }
 }
 
+/// Layout *and* every pane's scrollback. Dumping the screens costs orders
+/// of magnitude more than the layout, so this is only for the paths that
+/// can afford it: the clean-shutdown save and the slow tick of
+/// `periodic_flush`. Layout-only `persist` stays on the hot paths.
+fn persist_with_replay(storage: &Storage, session: &Session) {
+    persist(storage, session);
+    if session.deleted {
+        return;
+    }
+    if let Err(e) = storage.save_replay(&session.name, &session.replay_snapshot()) {
+        tracing::warn!(error = ?e, name = %session.name, "save replay failed");
+    }
+}
+
+/// Seconds between scrollback flushes, default 30. The layout is small and
+/// saved every 5s; the screens are not, so they go at a slower cadence — a
+/// crash costs you the last half-minute of output, never the layout. Turn
+/// it down with `PLY_REPLAY_FLUSH_SECS` to trade disk writes for losing
+/// less on a hard kill (`0` is treated as 1).
+fn replay_flush_interval() -> std::time::Duration {
+    let secs = std::env::var("PLY_REPLAY_FLUSH_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(30)
+        .max(1);
+    std::time::Duration::from_secs(secs)
+}
+
 /// Re-save the layout every few seconds if anything in it moved — the
 /// pane cwds change as the user `cd`s around and there's no event for
 /// that. Skipped when the snapshot is byte-identical so idle sessions
 /// cost nothing on disk.
+///
+/// On its own, slower timer the panes' scrollback is written too, so a
+/// daemon that dies without running its shutdown save still comes back
+/// with recent output on screen instead of bare prompts. That half is
+/// gated on the panes' `Term` revisions: a session nobody has typed in
+/// costs one cheap comparison and no write.
 async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut layout_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    layout_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Start one period in, not immediately: tokio's first tick fires at
+    // once, and a session that has existed for zero seconds has nothing on
+    // screen worth a write.
+    let replay_every = replay_flush_interval();
+    let mut replay_tick =
+        tokio::time::interval_at(tokio::time::Instant::now() + replay_every, replay_every);
+    replay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last: Vec<u8> = Vec::new();
+    let mut last_revs: HashMap<PaneId, u64> = HashMap::new();
     loop {
-        tick.tick().await;
-        let (name, snap) = {
-            let s = session.lock().await;
-            if s.deleted {
-                return;
+        tokio::select! {
+            _ = layout_tick.tick() => {
+                let (name, snap) = {
+                    let s = session.lock().await;
+                    if s.deleted {
+                        return;
+                    }
+                    (s.name.clone(), s.snapshot())
+                };
+                let Ok(bytes) = postcard::to_allocvec(&snap) else {
+                    continue;
+                };
+                if bytes == last {
+                    continue;
+                }
+                if let Err(e) = storage.save_layout(&name, &snap) {
+                    tracing::warn!(error = ?e, %name, "periodic save_layout failed");
+                } else {
+                    last = bytes;
+                }
             }
-            (s.name.clone(), s.snapshot())
-        };
-        let Ok(bytes) = postcard::to_allocvec(&snap) else {
-            continue;
-        };
-        if bytes == last {
-            continue;
-        }
-        if let Err(e) = storage.save_layout(&name, &snap) {
-            tracing::warn!(error = ?e, %name, "periodic save_layout failed");
-        } else {
-            last = bytes;
+            _ = replay_tick.tick() => {
+                let (name, replay) = {
+                    let s = session.lock().await;
+                    if s.deleted {
+                        return;
+                    }
+                    let revs = s.pane_revisions();
+                    if revs == last_revs {
+                        continue;
+                    }
+                    last_revs = revs;
+                    (s.name.clone(), s.replay_snapshot())
+                };
+                if let Err(e) = storage.save_replay(&name, &replay) {
+                    tracing::warn!(error = ?e, %name, "periodic save_replay failed");
+                }
+            }
         }
     }
 }
@@ -1233,7 +1404,18 @@ pub async fn split_pane(
         let cwd = s.panes.get(&from).and_then(|p| p.cwd());
         (s.rows, s.cols, cwd)
     };
-    let pane = Pane::spawn_with(new_id, rows, cols, events_tx, cmd, &env, cwd)?;
+    let pane = Pane::spawn_with(
+        new_id,
+        rows,
+        cols,
+        events_tx,
+        SpawnOpts {
+            argv_override: cmd,
+            extra_env: &env,
+            cwd,
+            ..Default::default()
+        },
+    )?;
     let mut s = session.lock().await;
     let Some(wi) = s.window_of(from) else {
         anyhow::bail!("split: pane {from} not found");

@@ -178,3 +178,117 @@ async fn split_layout_survives_daemon_restart() {
 
     res2.expect("round 2 timed out");
 }
+
+fn tagged_tempdir(tag: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/tmp/p{:x}{tag}p", std::process::id()))
+}
+
+/// Same daemon, but flushing scrollback every second instead of every 30,
+/// so the test doesn't have to sit through the production cadence.
+fn spawn_daemon_fast_replay(tmp: &std::path::Path) -> Child {
+    Command::new(bin_path())
+        .env("XDG_RUNTIME_DIR", tmp)
+        .env("PLY_STATE_DIR", tmp)
+        .env("PLY_REPLAY_FLUSH_SECS", "1")
+        .env_remove("HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn plyd")
+}
+
+/// The layout coming back is only half of what a restart owes you: a pane
+/// restored as a bare prompt has lost the output you were reading. The
+/// daemon dumps each pane's screen on its slow tick, so a *hard* kill (no
+/// clean shutdown, the case that actually happens) still replays it.
+#[tokio::test]
+async fn scrollback_survives_daemon_restart() {
+    let tmp = tagged_tempdir("sb");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let sock = tmp.join("ply/sock");
+
+    // --- Round 1: print something, let the flush catch it, then SIGKILL.
+    let mut daemon = spawn_daemon_fast_replay(&tmp);
+    wait_for_socket(&sock).await;
+
+    let res1 = timeout(Duration::from_secs(30), async {
+        let (mut r, mut w, attached) = handshake_and_attach(&sock, "sb").await;
+        let pane = match attached {
+            ServerMsg::Attached { layout, .. } => layout.focused,
+            other => panic!("expected Attached, got {other:?}"),
+        };
+        let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap();
+
+        // Split the marker across two printf args: the typed line the shell
+        // echoes back contains "PLY%s" and "MARKER", never "PLYMARKER", so
+        // seeing the whole word means the command actually ran.
+        write_frame(
+            &mut w,
+            &ClientMsg::SendInput {
+                pane,
+                bytes: b"printf 'PLY%s\\n' MARKER\n".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Ok(ServerMsg::PaneOutput { bytes, .. })) = timeout(
+                Duration::from_millis(300),
+                read_frame::<_, ServerMsg>(&mut r),
+            )
+            .await
+                && String::from_utf8_lossy(&bytes).contains("PLYMARKER")
+            {
+                return;
+            }
+        }
+        panic!("shell never printed the marker");
+    })
+    .await;
+    res1.expect("round 1 timed out");
+
+    // Let the 1s replay tick write the screens, then kill without warning:
+    // no SIGTERM, so nothing but the periodic flush has saved anything.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // --- Round 2: the marker should come back in the pane's replay.
+    let mut daemon2 = spawn_daemon_fast_replay(&tmp);
+    wait_for_socket(&sock).await;
+
+    let res2 = timeout(Duration::from_secs(20), async {
+        let (mut r, _w, attached) = handshake_and_attach(&sock, "sb").await;
+        assert!(
+            matches!(attached, ServerMsg::Attached { .. }),
+            "expected Attached, got {attached:?}"
+        );
+        // The restored screen arrives as the pane's replay, ahead of
+        // anything the freshly spawned shell prints.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if let Ok(Ok(ServerMsg::PaneReplay { bytes, .. })) = timeout(
+                Duration::from_millis(300),
+                read_frame::<_, ServerMsg>(&mut r),
+            )
+            .await
+                && String::from_utf8_lossy(&bytes).contains("PLYMARKER")
+            {
+                return;
+            }
+        }
+        panic!("restored pane had no scrollback: the marker was not replayed");
+    })
+    .await;
+
+    let _ = daemon2.kill();
+    let _ = daemon2.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    res2.expect("round 2 timed out");
+}
