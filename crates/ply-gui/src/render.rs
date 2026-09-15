@@ -849,6 +849,13 @@ impl Renderer {
         self.rects.clear();
         self.overlay_rects.clear();
         self.cursor_glyph = None;
+        // The finder and the help modal lay a full-screen scrim + card over
+        // everything. Every text area — terminal rows included — goes into
+        // one `text_renderer.render()` that runs *after* the quad pass, so
+        // grid glyphs would paint straight over the card and shred the text
+        // on it. Alpha can't fix that; the rows have to stay out of the
+        // frame entirely while a modal owns the screen.
+        let modal_covers_screen = finder.is_some() || help.is_some();
         let trace = latency_trace();
         let t0 = std::time::Instant::now();
         self.stat_rows_walked = 0;
@@ -986,7 +993,12 @@ impl Renderer {
                 alpha: 0.6,
             });
         }
-        for (bar, buf) in win.stack_bars.iter().zip(self.bar_buffers.iter()) {
+        for (bar, buf) in win
+            .stack_bars
+            .iter()
+            .zip(self.bar_buffers.iter())
+            .filter(|_| !modal_covers_screen)
+        {
             text_areas.push(TextArea {
                 buffer: buf,
                 left: bar.rect.x as f32 * self.cell_width + self.padding,
@@ -1005,7 +1017,7 @@ impl Renderer {
             });
         }
 
-        for pr in panes {
+        for pr in panes.iter().filter(|_| !modal_covers_screen) {
             let Some(state) = self.pane_state.get(&pr.id) else {
                 continue;
             };
@@ -1506,14 +1518,16 @@ impl Renderer {
                 color: self.theme.palette_bg,
                 alpha: self.theme.bg_opacity,
             });
-            // Card body + top accent.
+            // Card body + top accent. Opaque on purpose: the scrim above
+            // still honours `bg_opacity` so the desktop shows through
+            // around the card, but text on the card needs a solid ground.
             self.rects.push(Rect {
                 x: card_x,
                 y: card_y,
                 w: card_w,
                 h: card_h,
                 color: self.theme.finder_bg,
-                alpha: self.theme.bg_opacity,
+                alpha: 1.0,
             });
             // Border on all four sides, like the help modal.
             for (x, y, w, hh) in [
@@ -1672,12 +1686,13 @@ impl Renderer {
                 self.theme.finder_fg[1],
                 self.theme.finder_fg[2],
             ));
-            // Dim = halfway between fg and bg, the help modal's rule, so
-            // every popup reads the same on any theme.
+            // Dim = 70% of the way to fg, mixed against the CARD's ground
+            // (finder_bg), not the window bg — the old 50/50-against-bg
+            // rule made secondary text on the card wash out.
             let dim_attrs = base.color(Color::rgb(
-                ((self.theme.palette_fg[0] as u16 + self.theme.bg[0] as u16) / 2) as u8,
-                ((self.theme.palette_fg[1] as u16 + self.theme.bg[1] as u16) / 2) as u8,
-                ((self.theme.palette_fg[2] as u16 + self.theme.bg[2] as u16) / 2) as u8,
+                dim_on_card(self.theme.palette_fg[0], self.theme.finder_bg[0]),
+                dim_on_card(self.theme.palette_fg[1], self.theme.finder_bg[1]),
+                dim_on_card(self.theme.palette_fg[2], self.theme.finder_bg[2]),
             ));
             let accent_attrs = base.color(Color::rgb(
                 self.theme.border_active[0],
@@ -2164,13 +2179,14 @@ impl Renderer {
                 color: self.theme.palette_bg,
                 alpha: self.theme.bg_opacity,
             });
+            // Opaque card — see the finder's note above.
             self.rects.push(Rect {
                 x: card_x,
                 y: card_y,
                 w: card_w,
                 h: card_h,
                 color: self.theme.finder_bg,
-                alpha: self.theme.bg_opacity,
+                alpha: 1.0,
             });
             for (x, y, w, hh) in [
                 (card_x, card_y, card_w, accent),
@@ -2339,9 +2355,9 @@ impl Renderer {
                 self.theme.palette_fg[2],
             );
             let dim_color = Color::rgb(
-                ((self.theme.palette_fg[0] as u16 + self.theme.bg[0] as u16) / 2) as u8,
-                ((self.theme.palette_fg[1] as u16 + self.theme.bg[1] as u16) / 2) as u8,
-                ((self.theme.palette_fg[2] as u16 + self.theme.bg[2] as u16) / 2) as u8,
+                dim_on_card(self.theme.palette_fg[0], self.theme.finder_bg[0]),
+                dim_on_card(self.theme.palette_fg[1], self.theme.finder_bg[1]),
+                dim_on_card(self.theme.palette_fg[2], self.theme.finder_bg[2]),
             );
             let match_color = Color::rgb(
                 self.theme.ansi[1][0],
@@ -2451,12 +2467,19 @@ impl Renderer {
             &self.rects,
             self.apply_srgb,
         );
+        // The cursor layer renders after the text pass, so the block cursor
+        // would sit on top of a modal card too.
+        let overlay_rects: &[Rect] = if modal_covers_screen {
+            &[]
+        } else {
+            &self.overlay_rects
+        };
         self.overlay_quads.update(
             &self.device,
             &self.queue,
             self.config.width as f32,
             self.config.height as f32,
-            &self.overlay_rects,
+            overlay_rects,
             self.apply_srgb,
         );
 
@@ -2494,7 +2517,7 @@ impl Renderer {
             }
         }
         let mut image_draws: Vec<ImageDraw<'_>> = Vec::new();
-        for pr in panes {
+        for pr in panes.iter().filter(|_| !modal_covers_screen) {
             let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
             let pane_top =
                 pr.cell_rect.y as f32 * self.line_height + self.padding + self.title_strip_height();
@@ -2542,7 +2565,7 @@ impl Renderer {
                 &mut self.swash_cache,
             )
             .context("text_renderer.prepare")?;
-        let cursor_area: Vec<TextArea> = match self.cursor_glyph {
+        let cursor_area: Vec<TextArea> = match self.cursor_glyph.filter(|_| !modal_covers_screen) {
             Some((x, y)) => vec![TextArea {
                 buffer: &self.cursor_buffer,
                 left: x,
@@ -3436,6 +3459,13 @@ fn build_row_spans(
         });
     }
     (text, spans)
+}
+
+/// Secondary ("dim") text on a popup card: 70% of the way from the card's
+/// own background to the foreground. Enough separation to read as
+/// secondary, enough contrast to still be legible on any theme.
+fn dim_on_card(fg: u8, card_bg: u8) -> u8 {
+    (card_bg as f32 + (fg as f32 - card_bg as f32) * 0.70).round() as u8
 }
 
 /// FNV-1a mix step. Cheap, decent quality for short row digests.
