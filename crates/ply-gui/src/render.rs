@@ -237,11 +237,7 @@ pub struct PaneRender<'a> {
     pub term: &'a ply_term::Term,
     pub selection: Option<&'a Selection>,
     pub is_focused: bool,
-    /// 1-based index of this pane within the focused window's layout, in the
-    /// same left-to-right, top-to-bottom order the app collected leaves.
-    /// Shown in the pane's top-left title strip.
-    pub index: usize,
-    /// Optional name. None falls back to "pane <index>".
+    /// Optional user-set label for the pane.
     pub name: Option<&'a str>,
     /// Search matches to paint, viewport-relative `(row, col, len,
     /// is_current)`.
@@ -1073,7 +1069,6 @@ impl Renderer {
             });
 
             let focused = panes.iter().find(|p| p.is_focused);
-            let pane_total = panes.len();
 
             // Compose the strip text. Layout: "  <tab1>    <tab2>    ...
             // <tabN>     · <pane-info> · diff-info?". Single string +
@@ -1213,24 +1208,16 @@ impl Renderer {
                 text.push_str("  ");
                 spans.push((g..text.len(), 2));
             }
+            // Just the focused pane's label. The old "pane 1 of 2" counter
+            // lived here too, but the pane you're typing in is already the
+            // one with the active border — the count said nothing.
             let meta_text = match focused {
-                Some(p) => {
-                    let label = p
-                        .name
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| Some(p.term.title()).filter(|s| !s.is_empty()));
-                    let position = if pane_total > 1 {
-                        format!("pane {} of {pane_total}", p.index)
-                    } else {
-                        String::new()
-                    };
-                    match (label, position.is_empty()) {
-                        (Some(l), false) => format!("    {l}  ·  {position}"),
-                        (Some(l), true) => format!("    {l}"),
-                        (None, false) => format!("    {position}"),
-                        (None, true) => String::new(),
-                    }
-                }
+                Some(p) => p
+                    .name
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Some(p.term.title()).filter(|s| !s.is_empty()))
+                    .map(|l| format!("    {l}"))
+                    .unwrap_or_default(),
                 None => "    detached".to_string(),
             };
             let m_start = text.len();

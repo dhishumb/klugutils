@@ -2096,7 +2096,7 @@ impl State {
             _ => None,
         };
         let mut panes: Vec<PaneRender> = Vec::with_capacity(layout.len());
-        for (i, (id, r)) in layout.iter().enumerate() {
+        for (id, r) in layout.iter() {
             let Some(parser) = self.panes.get(id) else {
                 continue;
             };
@@ -2111,7 +2111,6 @@ impl State {
                     None
                 },
                 is_focused,
-                index: i + 1,
                 name: self.pane_names.get(id).map(|s| s.as_str()),
                 copy_cursor: if is_focused { copy_cursor } else { None },
                 highlights: if search_pane == Some(*id) {
