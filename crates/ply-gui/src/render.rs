@@ -386,7 +386,8 @@ pub struct FinderOverlay<'a> {
     /// When `Some`, the picker is in inline-rename mode for that session
     /// name. The renderer prefixes the input with "rename <old> →" and
     /// dims the results below to signal "not a filter".
-    pub rename_old: Option<&'a str>,
+    /// `Some("session" | "tab" | "pane")` while a rename is in progress.
+    pub rename_kind: Option<&'a str>,
     /// Per-row hint shown beneath the input (chord cheat sheet). Optional.
     pub footer: Option<&'a str>,
     /// `true` while a background worker is still populating `visible`.
@@ -1582,20 +1583,20 @@ impl Renderer {
             } else {
                 0
             };
-            let prompt_prefix = match fv.rename_old {
-                Some(old) => format!("rename {old} → "),
+            let prompt_prefix = match fv.rename_kind {
+                Some(kind) => format!("rename {kind} → "),
                 None => format!(":{} ", fv.kind_label),
             };
             push_span(&prompt_prefix, 5, &mut content, &mut ranges);
             push_span(fv.input, 0, &mut content, &mut ranges);
-            if fv.rename_old.is_none() {
+            if fv.rename_kind.is_none() {
                 let count_str = format!("   [{}/{}]", fv.total_matches, fv.total_items);
                 push_span(&count_str, 1, &mut content, &mut ranges);
             }
             push_span("\n\n", 1, &mut content, &mut ranges);
-            if fv.rename_old.is_some() {
+            if let Some(kind) = fv.rename_kind {
                 push_span(
-                    "  (typing replaces the highlighted session's name)",
+                    &format!("  (edit the {kind} name, then Enter)"),
                     1,
                     &mut content,
                     &mut ranges,

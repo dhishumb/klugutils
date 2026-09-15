@@ -2133,33 +2133,19 @@ impl State {
             }),
             _ => None,
         };
-        let pane_rename_old: Option<String> = match &self.mode {
-            Mode::PaneRename { pane, .. } => Some(
-                self.pane_names
-                    .get(pane)
-                    .cloned()
-                    .unwrap_or_else(|| "this pane".to_string()),
-            ),
+        // The rename prompt reads "rename <kind> → <editable name>". The
+        // input is seeded with the current name, so the prefix names the
+        // KIND being renamed — spelling the name out here too printed it
+        // twice ("rename work → work", "rename Tab 2: foo → foo").
+        let pane_rename_kind: Option<&'static str> = match &self.mode {
+            Mode::PaneRename { .. } => Some("pane"),
             _ => None,
         };
-        // Pre-compute the rename heading for the session picker so its
-        // String can be borrowed into FinderOverlay below.
-        let finder_rename_label: Option<String> = match &self.mode {
+        let finder_rename_kind: Option<&'static str> = match &self.mode {
             Mode::Finder(fs) => match &fs.rename_target {
-                Some(RenameTarget::Session(name)) => Some(name.clone()),
-                Some(RenameTarget::Pane(pid)) => Some(
-                    self.pane_names
-                        .get(pid)
-                        .cloned()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("pane {}", pid.0)),
-                ),
-                Some(RenameTarget::Tab(wi)) => Some(
-                    self.windows
-                        .get(*wi)
-                        .map(|w| tab_display_name(*wi, &w.name))
-                        .unwrap_or_else(|| format!("Tab {}", wi + 1)),
-                ),
+                Some(RenameTarget::Session(_)) => Some("session"),
+                Some(RenameTarget::Pane(_)) => Some("pane"),
+                Some(RenameTarget::Tab(_)) => Some("tab"),
                 None => None,
             },
             _ => None,
@@ -2180,7 +2166,7 @@ impl State {
                 selected_visible: 0,
                 total_matches: 0,
                 total_items: 0,
-                rename_old: pane_rename_old.as_deref(),
+                rename_kind: pane_rename_kind,
                 footer: Some("Enter save · Esc cancel · empty value clears the label"),
                 pending: false,
                 location: None,
@@ -2223,7 +2209,7 @@ impl State {
                     selected_visible,
                     total_matches: fs.matches.len(),
                     total_items: fs.items.len(),
-                    rename_old: finder_rename_label.as_deref(),
+                    rename_kind: finder_rename_kind,
                     footer,
                     pending: fs.pending,
                     location: finder_location.as_deref(),
