@@ -545,9 +545,17 @@ impl Session {
         };
         self.client_focus.insert(conn, pane);
         self.active = wi;
-        self.windows[wi].focused = pane;
+        let w = &mut self.windows[wi];
+        w.focused = pane;
         // Focusing a stacked pane brings it to the front of its stack.
-        self.windows[wi].tree.set_stack_active(pane);
+        w.tree.set_stack_active(pane);
+        // A zoomed window renders exactly one pane, so the zoom has to
+        // follow the focus — otherwise focusing a neighbour leaves the old
+        // pane on screen and types into one the user can't see. Floats are
+        // drawn over the zoom, so they don't take it with them.
+        if w.zoomed.is_some() && !w.is_floating(pane) {
+            w.zoomed = Some(pane);
+        }
         true
     }
 

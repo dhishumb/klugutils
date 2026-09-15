@@ -5482,7 +5482,11 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Zoom the pane to the full window",
-            desc: "⌘; z  (again to unzoom)",
+            desc: "⌘z  · ⌘; z  (again to unzoom)",
+        },
+        HintChip {
+            key: "Cycle through the tab's panes",
+            desc: "⌘n  · ⌘; Tab  — while zoomed the zoom follows, so each one fills the window",
         },
         HintChip {
             key: "Float / embed · stack / unstack",

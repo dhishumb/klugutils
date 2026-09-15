@@ -24,7 +24,9 @@
 ctrl_shift_alias = true
 
 # ---- Direct ⌘ chords: the day-to-day set. Panes: ⌘p new (⌘⇧p below),
-# ⌘d / ⌘w split / close, ⌘+arrows resize, ⌘⇧+arrows (or ⌘hjkl) move focus.
+# ⌘d / ⌘w split / close, ⌘+arrows resize, ⌘⇧+arrows (or ⌘hjkl) move focus,
+# ⌘z fullscreen (zoom), ⌘n cycle panes — the zoom follows focus, so ⌘z then
+# ⌘n walks the tab's panes one at a time, each full screen.
 # Tabs: ⌘t / ⌘x new / close, ⌘[ ⌘] ⌘1-9 switch. ⌘o sessions, ⌘e files,
 # ⌘f grep, ⌘i AI. Everything else is one key behind the leader (⌘;).
 # Alt is left alone for window managers like AeroSpace.
@@ -68,6 +70,8 @@ ctrl_shift_alias = true
 "cmd+o" = "sessions"
 "cmd+i" = "ai"
 "cmd+b" = "borders"
+"cmd+z" = "zoom"
+"cmd+n" = "focus next"
 
 # ---- Leader (⌘; then one key). One action, then back to the shell —
 # except `r` / `m`, which enter the resize / move modes below.
@@ -91,6 +95,7 @@ ctrl_shift_alias = true
 "right" = ["focus right", "normal"]
 "r" = "mode resize"
 "m" = "mode move"
+"tab" = ["focus next", "normal"]
 # tabs
 "t" = ["new tab", "normal"]
 "w" = ["close tab", "normal"]

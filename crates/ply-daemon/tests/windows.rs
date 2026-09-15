@@ -624,3 +624,69 @@ async fn windows_survive_daemon_restart() {
     let _ = std::fs::remove_dir_all(&tmp);
     res.expect("round 2 timed out");
 }
+
+// A zoomed window renders exactly one pane, so focusing a neighbour has to
+// drag the zoom along — otherwise the old pane stays on screen while the
+// keystrokes go somewhere invisible. This is what makes ⌘z then ⌘n walk the
+// tab's panes one full-screen at a time.
+#[tokio::test]
+async fn zoom_follows_focus() {
+    let tmp = short_tempdir("zf");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (mut child, sock) = spawn_daemon(&tmp).await;
+    let res = timeout(Duration::from_secs(30), async {
+        let (mut r, mut w, l0) = attach(&sock, "zf").await;
+        let a = l0.focused;
+        write_frame(
+            &mut w,
+            &ClientMsg::SplitPane {
+                from: a,
+                dir: SplitDir::Vertical,
+                cmd: None,
+                env: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let l = wait_layout(&mut r, |l| {
+            ply_mux::leaves(&ply_mux::from_wire(&l.tree)).len() == 2
+        })
+        .await;
+        let b = l.focused;
+        assert_ne!(a, b);
+
+        // Zoom b, then focus a: the zoom must move to a, not stay on b.
+        write_frame(&mut w, &ClientMsg::ToggleZoom { pane: None })
+            .await
+            .unwrap();
+        wait_layout(&mut r, |l| l.windows[0].zoomed == Some(b)).await;
+        write_frame(&mut w, &ClientMsg::FocusPane { pane: a })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.focused == a).await;
+        assert_eq!(
+            l.windows[0].zoomed,
+            Some(a),
+            "zoom should follow focus onto the newly focused pane"
+        );
+
+        // Unzooming still clears it outright rather than re-pinning.
+        write_frame(&mut w, &ClientMsg::ToggleZoom { pane: None })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.windows[0].zoomed.is_none()).await;
+        assert_eq!(l.focused, a, "unzoom leaves focus where it was");
+
+        // With no zoom set, focus changes must not invent one.
+        write_frame(&mut w, &ClientMsg::FocusPane { pane: b })
+            .await
+            .unwrap();
+        let l = wait_layout(&mut r, |l| l.focused == b).await;
+        assert_eq!(l.windows[0].zoomed, None, "focus alone never zooms");
+    })
+    .await;
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("timed out");
+}
