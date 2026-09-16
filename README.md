@@ -51,8 +51,6 @@ The name is on purpose.
 - [Tab 4 — Git](#tab-4--git)
 - [Tab 5 — DB](#tab-5--db)
 - [Tab 6 — Notes](#tab-6--notes)
-- [Tab 7 — Yoink](#tab-7--yoink)
-- [Tab 8 — Toonsmith](#tab-8--toonsmith)
 - [The chat pane](#the-chat-pane)
 - [Inline terminal](#inline-terminal)
 - [System / process popup](#system--process-popup)
@@ -99,11 +97,8 @@ A single binary with (eight tabs as of v1.0.0):
   render at the position the markdown declares using a custom
   `kludge://image/<id>` URL scheme. `[[wiki-link]]` cross-references
   with `f` to follow. Filter by tag (`t`) or category (`C`).
-- **Yoink tab** — read-only viewer over the yoink password vault.
   Master-password unlock, grouped browse + search, tap to copy with
   auto-clearing clipboard.
-- **Toonsmith tab** — viewer over the toonsmith agent store +
-  remote-control runner via the desktop API. Triggers agent runs
   without leaving kludge.
 - **Chat pane** — always-on assistant at the bottom. Pluggable
   backends (ACP / ollama / claude / aider / copilot / echo /
@@ -325,6 +320,7 @@ Override script behaviour:
 PREFIX=/usr/local      ./scripts/install.sh   # /usr/local/bin (needs sudo)
 KLUDGE_CONFIG_DIR=...  ./scripts/install.sh   # different config dir
 SKIP_BUILD=1           ./scripts/install.sh   # reuse target/release/kludge
+KLUDGE_SKIP_SERVER_STOP=1 ./scripts/install.sh # leave a running server alone
 ./scripts/install.sh --upgrade                # skip config seeding (existing user)
 ./scripts/install.sh --help                   # all flags
 ```
@@ -940,30 +936,7 @@ On chat startup, kludge runs a one-shot migration: any note with
 attachments but no body refs gets `![alt](kludge://image/<id>)`
 lines injected so existing image-only notes render correctly.
 
-## Tab 7 — Yoink
 
-Read-only viewer over a [yoink](https://github.com/dhishumb/yoink)
-password vault. Master-password unlock, grouped browse + search,
-tap-to-copy with auto-clearing clipboard. Edits happen in the
-standalone yoink TUI binary — kludge never writes the vault.
-
-Compile gate: `tab-yoink` feature on `kludge-core` (default on).
-Hide per-user with `[yoink] enabled = false`. Default vault path
-is `~/.yoink/vault.yoink`; override with `[yoink] vault_path`.
-
-## Tab 8 — Toonsmith
-
-Viewer over the
-[toonsmith](https://github.com/dhishumb/toonsmith) agent store
-plus a remote-control runner backed by the toonsmith desktop API
-(`/health`, `/agents`, `/agents/<n>/run`, `/runs/<id>/resume`).
-Triggers agent runs without leaving kludge; falls back to printing
-an equivalent curl command if the API isn't reachable.
-
-Compile gate: `tab-toonsmith` feature on `kludge-core` (default
-on). Hide per-user with `[toonsmith] enabled = false`. Default
-store path is `~/.toonsmith/store.redb`, default API URL is
-`http://127.0.0.1:7878`.
 
 ## The chat pane
 

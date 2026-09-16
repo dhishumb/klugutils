@@ -16,6 +16,7 @@ use std::sync::{
 
 use serde::Deserialize;
 use serde_json::json;
+use kludge_tab_api::SessionCtx;
 use tokio::runtime::Handle;
 
 use kludge_config::AgentConfig;
@@ -27,7 +28,7 @@ impl AgentFactory for OllamaFactory {
     fn kind(&self) -> &str {
         "ollama"
     }
-    fn spawn(&self, cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
+    fn spawn(&self, cfg: &AgentConfig, rt: &Handle, _ctx: &SessionCtx) -> Result<Session, String> {
         spawn(cfg, rt)
     }
 }

@@ -5,6 +5,7 @@ use std::{
 };
 
 use crossterm::event::{Event, KeyCode, KeyModifiers};
+use kludge_tab_api::SessionCtx;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use ratatui::{
     Frame,
@@ -27,7 +28,7 @@ pub struct TerminalPane {
 }
 
 impl TerminalPane {
-    pub fn spawn(rows: u16, cols: u16) -> std::io::Result<Self> {
+    pub fn spawn(rows: u16, cols: u16, ctx: &SessionCtx) -> std::io::Result<Self> {
         let pty = native_pty_system();
         let pair = pty
             .openpty(PtySize {
@@ -38,11 +39,11 @@ impl TerminalPane {
             })
             .map_err(io_err)?;
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
-        let mut cmd = CommandBuilder::new(&shell);
-        if let Ok(cwd) = std::env::current_dir() {
-            cmd.cwd(cwd);
-        }
+        // Shell and cwd come from the session, so a pty opened by a
+        // daemon client starts in the directory that client was
+        // launched from rather than the server's.
+        let mut cmd = CommandBuilder::new(ctx.shell());
+        cmd.cwd(ctx.cwd());
         cmd.env("TERM", "xterm-256color");
 
         let child = pair.slave.spawn_command(cmd).map_err(io_err)?;

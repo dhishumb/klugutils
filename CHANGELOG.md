@@ -4,6 +4,110 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] — 2026-09-16
+
+Major: kludge is now a daemon plus thin terminal clients. Typing
+`kludge` no longer starts a self-contained process — it attaches to a
+server, starting one if none is running. Nothing about your config
+changes, and `kludge --standalone` preserves the old behaviour, but
+"what happens when I type kludge" is different enough to warrant the
+major bump.
+
+### Removed
+
+- **Toonsmith and Yoink tabs.** Both were addon tabs depending on
+  sibling repos by path (`../../../toonsmith/`,
+  `../../../pwdmanager/yoink/`), so kludge only built on a machine that
+  happened to have those checked out next to it — and it stopped
+  building entirely when toonsmith replaced its storage crate upstream.
+  kludge now has **no cross-repo path dependencies** and builds anywhere
+  it is cloned. Their config sections (`[yoink]`, `[toonsmith]`) and
+  cargo features (`tab-yoink`, `tab-toonsmith`) are gone; an existing
+  `config.toml` carrying them still parses, the keys are just ignored.
+
+### Added — Emacs-style client/server
+
+kludge is no longer one process per terminal. A long-lived **server**
+owns the state; each terminal runs a thin **client** attached over a
+Unix socket, with its own independent view — like Emacs frames.
+
+- `kludge` attaches to the server, spawning a detached one if none is
+  running (`emacsclient -a ''` behaviour). `kludge --list`,
+  `kludge --attach <id>`, and `kludge server start|stop|status|restart`
+  round out the surface. `kludge --standalone` keeps the old
+  single-process build as an escape hatch.
+- **Sessions outlive their terminal.** Close or crash a terminal and the
+  session keeps running; `kludge --attach <id>` picks it back up with
+  tab state intact.
+- **One of everything, not N.** Ten terminals now share one LanceDB
+  handle, one language server per (language, project), one in-process
+  embedding model, and one set of agent child processes.
+- **One chat conversation**, shared and streamed to every attached
+  client, while each keeps its own input line, scroll position and
+  queued context.
+- New `kludge-ipc` crate: the wire protocol plus `WireBackend`, a
+  ratatui backend that streams cell diffs instead of writing to a tty.
+  Only new dependency is `bincode`, already present via the lance stack.
+
+### Added — shared editor state
+
+Workspaces and buffer text are now shared across sessions, which is
+what the server was for: open kludge in two terminals and they're two
+views of one editor, Emacs-style.
+
+- **Buffer text is shared per path.** A file open in several sessions
+  has one text behind it — edits in one terminal show up in the others
+  within a tick, saved or not. Each view keeps its **own cursor, mode
+  and selection**, so they behave like Emacs frames rather than mirrored
+  screens.
+- **Joining a file picks up unsaved work.** Opening a path another
+  session is editing shows *its* text, not the stale copy on disk —
+  otherwise saving would silently clobber their edits.
+- **Auto-workspaces stay fresh.** They're re-persisted whenever the
+  buffer list changes, not only on project switch and quit, so another
+  terminal switching to that project opens the current file set.
+- `:wload` no longer refuses when buffers are dirty. Unsaved work lives
+  in the shared store and outlives the view, so the guard only got in
+  the way; it warns instead.
+- `:e` adopts the file's project root when none is set, so a session
+  that only ever uses `:e` still forms an auto-workspace other
+  terminals can find.
+
+Known limits: whole-text sync means two sessions editing the *same*
+file at once is last-writer-wins rather than a merge (sequential
+handoff is exact); adopting a remote change costs the local undo
+history for those edits; and the store is memory-only, so unsaved work
+still dies with the server.
+
+### Fixed
+
+- `LspManager` now refcounts open documents per URI. Two views of the
+  same file previously each sent their own `didOpen` and ran their own
+  `didChange` version counter against one language server, which
+  desyncs it. Diagnostics now fan out to every view of a document, and
+  only the last one to close sends `didClose`.
+- Chat background results no longer stall while the chat pane is hidden.
+  The six result channels were drained inside `ChatPane::render`, so
+  collapsing chat (or maximizing the inline terminal) quietly froze
+  agent replies, indexing progress and apply steps until it was shown
+  again. Draining now happens in `tick`, once per loop iteration.
+- A terminal reporting a `0x0` size no longer renders a blank screen;
+  it falls back to 80x24.
+
+### Changed
+
+- The Toonsmith tab (an optional addon) is **parked**. Its cross-repo
+  dependency `toonsmith-storage-redb` was replaced upstream by
+  `toonsmith-storage-lancedb`, whose `AgentRepository` is now
+  `#[async_trait]`. Because a missing path-dep fails at manifest load,
+  the dead dependency was taking the whole workspace build down with it.
+  The crate is excluded from the workspace and its `#[cfg]` blocks are
+  left in place, so restoring it later is a manifest revert plus an
+  async port.
+- Anything that needs "where am I" now takes a `SessionCtx` instead of
+  reading the process cwd / `$SHELL`, which under the daemon belong to
+  the server rather than to any user.
+
 ## [2.0.1] — 2026-05-24
 
 Patch release: point the bundled-embedder defaults at the published

@@ -20,6 +20,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
+use crate::shared::SharedDocs;
 use kludge_lsp::LspDoc;
 use kludge_tab_api::TabAction;
 
@@ -80,6 +81,14 @@ pub struct Buffer {
     /// `EditorTab` per render tick from `DapState`. Example:
     /// `"▶ RUNNING"` / `"⏸ STOPPED 42"` / `None`.
     pub dap_state_label: Option<String>,
+    /// Shared text for this path, when the buffer is backed by one.
+    ///
+    /// Scratch / host-persisted buffers (Notes, commit messages) have
+    /// no meaningful path and stay `None` — they're per-view by nature.
+    docs: Option<SharedDocs>,
+    /// Version of the shared document this view has already seen. A
+    /// cheap integer compare against the store decides whether to pull.
+    doc_version: u64,
 }
 
 /// Selection state for the completion popup.
@@ -142,11 +151,23 @@ impl Buffer {
     pub fn open(
         lsp: &kludge_lsp::LspManager,
         path: PathBuf,
+        docs: Option<SharedDocs>,
     ) -> std::io::Result<Self> {
-        let content = match fs::read_to_string(&path) {
+        let on_disk = match fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e),
+        };
+        // Join the shared document if one exists. Another session may
+        // have unsaved work in this file — that text wins over what's
+        // on disk, otherwise opening it here would show stale content
+        // and saving would clobber their edits.
+        let (content, doc_version, dirty) = match docs.as_ref() {
+            Some(store) => {
+                let entry = store.lock().unwrap().open(&path, on_disk.clone());
+                (entry.text, entry.version, entry.dirty)
+            }
+            None => (on_disk.clone(), 0, false),
         };
         let syntax_ext = path
             .extension()
@@ -159,8 +180,13 @@ impl Buffer {
             handler: EditorEventHandler::vim_mode(),
             path,
             last_sent_text: content.clone(),
-            original_text: content,
-            dirty: false,
+            // `original_text` is the on-disk baseline that `dirty` is
+            // measured against. When we joined someone else's unsaved
+            // work, the content we're showing is ahead of disk, so the
+            // baseline has to stay the disk text for `dirty` to mean
+            // anything.
+            original_text: on_disk,
+            dirty,
             command: None,
             z_pending: false,
             status: None,
@@ -177,6 +203,8 @@ impl Buffer {
             dap_breakpoints: std::collections::BTreeSet::new(),
             dap_exec_line: None,
             dap_state_label: None,
+            docs,
+            doc_version,
         })
     }
 
@@ -216,6 +244,8 @@ impl Buffer {
             dap_breakpoints: std::collections::BTreeSet::new(),
             dap_exec_line: None,
             dap_state_label: None,
+            docs: None,
+            doc_version: 0,
         })
     }
 
@@ -242,6 +272,75 @@ impl Buffer {
     /// buffer's content out of band of the save flow.
     pub fn text(&self) -> String {
         String::from(self.editor.lines.clone())
+    }
+
+    /// Push this view's text into the shared document.
+    ///
+    /// Called from the three places that already recompute `dirty`, so
+    /// the text is materialized once and reused rather than polled.
+    fn publish_shared(&mut self, text: &str) {
+        let Some(store) = self.docs.as_ref() else { return };
+        let version = store.lock().unwrap().publish(&self.path, text, self.dirty);
+        // Record the version we just created so `sync_shared` doesn't
+        // immediately pull our own edit straight back in.
+        self.doc_version = version;
+    }
+
+    /// Adopt any edit another session made to this file.
+    ///
+    /// Called once per tick. The common case is an integer compare
+    /// against the store's version — the text is only cloned when
+    /// something actually changed, so an idle buffer costs nothing.
+    ///
+    /// Returns true when the view was updated, so the caller can
+    /// refresh anything derived from the text.
+    pub fn sync_shared(&mut self) -> bool {
+        let Some(store) = self.docs.clone() else {
+            return false;
+        };
+        {
+            let guard = store.lock().unwrap();
+            match guard.version(&self.path) {
+                Some(v) if v == self.doc_version => return false,
+                Some(_) => {}
+                // Somebody forgot the document (`:bd!` elsewhere). Keep
+                // showing what we have rather than blanking the view.
+                None => return false,
+            }
+        }
+        let Some(entry) = store.lock().unwrap().snapshot(&self.path) else {
+            return false;
+        };
+        self.adopt_text(&entry.text);
+        self.dirty = entry.dirty;
+        self.doc_version = entry.version;
+        true
+    }
+
+    /// Replace the rope in place, keeping this view's cursor and mode.
+    ///
+    /// Deliberately not `replace()`, which resets the path, the LSP
+    /// attachment and the dirty flag — here the document is the same
+    /// document, just further along. Assigning `editor.lines` rather
+    /// than rebuilding `EditorState` is what preserves the cursor and
+    /// the current vim mode; the cursor is then clamped, since the new
+    /// text may be shorter than where this view was sitting.
+    fn adopt_text(&mut self, text: &str) {
+        self.editor.lines = Lines::from(text);
+        self.last_sent_text = text.to_string();
+        clamp_cursor_to(&mut self.editor, text);
+        if let Some(doc) = self.lsp.as_mut() {
+            doc.did_change(text.to_string());
+        }
+    }
+
+    /// Drop this document's shared entry, discarding any unsaved text
+    /// in it. Only for `:bd!`-style forced closes — a plain close
+    /// leaves the entry so re-opening the path finds the work again.
+    pub fn forget_shared(&mut self) {
+        if let Some(store) = self.docs.as_ref() {
+            store.lock().unwrap().forget(&self.path);
+        }
     }
 
     /// Update the set of DAP breakpoint lines for this buffer (1-
@@ -309,6 +408,8 @@ impl Buffer {
             dap_breakpoints: std::collections::BTreeSet::new(),
             dap_exec_line: None,
             dap_state_label: None,
+            docs: None,
+            doc_version: 0,
         }
     }
 
@@ -533,6 +634,7 @@ impl Buffer {
         if !self.readonly {
             self.dirty = new_text != self.original_text;
             if text_changed {
+                self.publish_shared(&new_text);
                 if let Some(doc) = self.lsp.as_mut() {
                     doc.did_change(new_text.clone());
                 }
@@ -738,6 +840,7 @@ impl Buffer {
         if applied > 0 {
             let new_text = String::from(self.editor.lines.clone());
             self.dirty = new_text != self.original_text;
+            self.publish_shared(&new_text);
             if let Some(doc) = self.lsp.as_mut() {
                 doc.did_change(new_text.clone());
             }
@@ -805,6 +908,7 @@ impl Buffer {
 
         let new_text_str = String::from(self.editor.lines.clone());
         self.dirty = new_text_str != self.original_text;
+        self.publish_shared(&new_text_str);
         if let Some(doc) = self.lsp.as_mut() {
             doc.did_change(new_text_str.clone());
         }
@@ -1053,8 +1157,11 @@ impl Buffer {
         let text = String::from(self.editor.lines.clone());
         match fs::write(&self.path, &text) {
             Ok(()) => {
-                self.original_text = text;
+                self.original_text = text.clone();
                 self.dirty = false;
+                // Other views of this file are still showing it as
+                // modified until they hear the save landed.
+                self.publish_shared(&text);
                 self.status = Some((
                     format!("\"{}\" written", self.path.display()),
                     StatusKind::Info,
@@ -1270,6 +1377,28 @@ impl Buffer {
 
 /// Render `path` relative to the current working directory when possible —
 /// otherwise display as-is. Keeps the modeline tight on long absolute paths.
+///
+/// The last remaining process-cwd read outside `SessionCtx`. Under the
+/// daemon that's the server's directory, so a modeline may show an
+/// absolute path where it would have shown a relative one — cosmetic
+/// only. Threading a `SessionCtx` this far down means touching every
+/// `Buffer` constructor, which is better done alongside the
+/// shared-buffer split rather than ahead of it.
+/// Pull the cursor back inside `text`.
+///
+/// After adopting a remote edit the document may be shorter than where
+/// this view was sitting, and edtui will happily index out of bounds.
+/// Derived from the text rather than the `Jagged` API so it doesn't
+/// depend on edtui internals.
+fn clamp_cursor_to(editor: &mut EditorState, text: &str) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let max_row = lines.len().saturating_sub(1);
+    let row = editor.cursor.row.min(max_row);
+    let max_col = lines.get(row).map_or(0, |l| l.chars().count());
+    editor.cursor.row = row;
+    editor.cursor.col = editor.cursor.col.min(max_col);
+}
+
 fn display_path(path: &Path) -> String {
     if let Ok(cwd) = std::env::current_dir()
         && let Ok(rel) = path.strip_prefix(&cwd)

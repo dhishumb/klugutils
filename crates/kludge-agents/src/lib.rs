@@ -9,7 +9,7 @@ use std::sync::{Arc, mpsc};
 use tokio::runtime::Handle;
 
 use kludge_config::{AgentConfig, Config};
-use kludge_tab_api::{Attachment, ChatContext};
+use kludge_tab_api::{Attachment, ChatContext, SessionCtx};
 
 pub mod acp;
 pub mod coder;
@@ -77,7 +77,16 @@ pub struct Session {
 /// factory with `AgentRegistry::register` at App startup.
 pub trait AgentFactory: Send + Sync {
     fn kind(&self) -> &str;
-    fn spawn(&self, cfg: &AgentConfig, rt: &Handle) -> Result<Session, String>;
+    /// `ctx` carries the working directory the agent should run in.
+    /// It's the *session's* directory, not the process's — under the
+    /// daemon the server process's cwd is wherever the daemon happened
+    /// to be started and means nothing to the user.
+    fn spawn(
+        &self,
+        cfg: &AgentConfig,
+        rt: &Handle,
+        ctx: &SessionCtx,
+    ) -> Result<Session, String>;
 }
 
 /// Indexed collection of `AgentFactory`s, keyed by `kind()`. Used by
@@ -116,10 +125,15 @@ impl AgentRegistry {
     /// Dispatch on `cfg.kind`. Returns an "unknown agent kind" error
     /// when no factory is registered — symmetrical with the legacy
     /// `spawn_session` shape so call sites need no error-handling tweaks.
-    pub fn spawn(&self, cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
+    pub fn spawn(
+        &self,
+        cfg: &AgentConfig,
+        rt: &Handle,
+        ctx: &SessionCtx,
+    ) -> Result<Session, String> {
         for f in &self.factories {
             if f.kind() == cfg.kind {
-                return f.spawn(cfg, rt);
+                return f.spawn(cfg, rt, ctx);
             }
         }
         Err(format!("unknown agent kind: {}", cfg.kind))
@@ -149,6 +163,10 @@ pub struct AgentManager {
     /// Parallel to `sessions` — same keys, same lifetimes.
     session_models: std::collections::BTreeMap<String, Option<String>>,
     registry: Arc<AgentRegistry>,
+    /// Working directory / shell of the session that owns this
+    /// manager. Handed to every factory at spawn so agents run where
+    /// the user is, not where the daemon was started.
+    ctx: SessionCtx,
     /// Auto-generated kludge help (keymap + tab descriptions). When set,
     /// it's prepended to the system prompt of any agent whose `roles`
     /// list includes `"help"` — so the user can ask "how do I make a
@@ -157,8 +175,24 @@ pub struct AgentManager {
 }
 
 impl AgentManager {
-    pub fn new(config: Arc<Config>, rt: Handle) -> Self {
-        Self::with_registry(config, rt, Arc::new(AgentRegistry::with_builtins()))
+    pub fn new(config: Arc<Config>, rt: Handle, ctx: SessionCtx) -> Self {
+        Self::with_registry(
+            config,
+            rt,
+            Arc::new(AgentRegistry::with_builtins()),
+            ctx,
+        )
+    }
+
+    /// Point newly-spawned agents at a different working directory.
+    ///
+    /// The manager is shared by every session on a server, but "where
+    /// should this agent run" belongs to the terminal that sent the
+    /// turn — so the chat pane sets this from the composing session
+    /// just before dispatch. Sessions already spawned keep the
+    /// directory they started in.
+    pub fn set_ctx(&mut self, ctx: SessionCtx) {
+        self.ctx = ctx;
     }
 
     /// Like `new`, but the caller picks the registry — used by the app
@@ -168,6 +202,7 @@ impl AgentManager {
         config: Arc<Config>,
         rt: Handle,
         registry: Arc<AgentRegistry>,
+        ctx: SessionCtx,
     ) -> Self {
         Self {
             config,
@@ -176,6 +211,7 @@ impl AgentManager {
             session_models: Default::default(),
             registry,
             help_text: None,
+            ctx,
         }
     }
 
@@ -309,7 +345,7 @@ impl AgentManager {
             if let Some(m) = model_override {
                 cfg.model = Some(m.to_string());
             }
-            let session = self.registry.spawn(&cfg, &self.rt)?;
+            let session = self.registry.spawn(&cfg, &self.rt, &self.ctx)?;
             self.sessions.insert(agent_name.to_string(), session);
             self.session_models
                 .insert(agent_name.to_string(), cfg.model.clone());
@@ -372,8 +408,12 @@ impl AgentManager {
 /// holding the manager-installed registry). The one-shot Git path
 /// today only uses ollama / acp, so it stays correct without plumbing
 /// a registry into the Git tab.
-pub fn spawn_session(cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
-    AgentRegistry::with_builtins().spawn(cfg, rt)
+pub fn spawn_session(
+    cfg: &AgentConfig,
+    rt: &Handle,
+    ctx: &SessionCtx,
+) -> Result<Session, String> {
+    AgentRegistry::with_builtins().spawn(cfg, rt, ctx)
 }
 
 /// Best-effort token count from a piece of text. Used as a fallback when

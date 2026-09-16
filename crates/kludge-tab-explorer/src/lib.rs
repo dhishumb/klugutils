@@ -14,7 +14,7 @@ use std::{
 use crossterm::event::{Event, KeyCode};
 use kludge_buffer::{Buffer, EditOutcome, StatusKind, editor_command};
 use kludge_lsp::LspManager;
-use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction, TabRole};
+use kludge_tab_api::{Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabAction, TabRole};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -110,8 +110,10 @@ enum Preview {
 }
 
 impl ExplorerTab {
-    pub fn new(picker: Picker, lsp: Arc<LspManager>) -> Self {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    pub fn new(picker: Picker, lsp: Arc<LspManager>, ctx: SessionCtx) -> Self {
+        // Seed from the session's launch directory, not the process
+        // cwd — under the daemon they're different things.
+        let cwd = ctx.cwd_buf();
         let mut tab = Self {
             cwd,
             entries: Vec::new(),
@@ -738,7 +740,7 @@ impl ExplorerTab {
     }
 
     fn open_editor(&mut self, path: PathBuf) {
-        if let Ok(buf) = Buffer::open(&self.lsp, path) {
+        if let Ok(buf) = Buffer::open(&self.lsp, path, None) {
             self.edit = Some(buf);
         }
     }

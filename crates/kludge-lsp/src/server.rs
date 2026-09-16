@@ -39,6 +39,15 @@ pub enum ServerCmd {
         language_id: String,
         diag_tx: std_mpsc::Sender<Vec<lsp_types::Diagnostic>>,
     },
+    /// Attach another diagnostics listener to a URI that is already
+    /// open. Sent instead of [`ServerCmd::DidOpen`] when a second view
+    /// opens the same file — the LSP spec allows exactly one
+    /// `didOpen` per URI, so re-sending one would desync the server's
+    /// document state.
+    Subscribe {
+        uri: Url,
+        diag_tx: std_mpsc::Sender<Vec<lsp_types::Diagnostic>>,
+    },
     DidChange {
         uri: Url,
         text: String,
@@ -76,7 +85,11 @@ pub enum ServerCmd {
 }
 
 /// Subscriber map: per-URI sink for diagnostics.
-type DiagSubs = Arc<Mutex<HashMap<Url, std_mpsc::Sender<Vec<lsp_types::Diagnostic>>>>>;
+/// Diagnostic subscribers per URI. A `Vec` rather than a single sender
+/// because one document can be open in several views at once (two
+/// editor tabs, or — under the daemon — two attached clients). The LSP
+/// server publishes diagnostics once per URI; we fan them out.
+type DiagSubs = Arc<Mutex<HashMap<Url, Vec<std_mpsc::Sender<Vec<lsp_types::Diagnostic>>>>>>;
 
 #[derive(Clone)]
 pub struct ServerHandle {
@@ -94,9 +107,15 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
             let mut router = Router::new(());
             router.notification::<lsp_types::notification::PublishDiagnostics>(
                 move |_, params: PublishDiagnosticsParams| {
-                    let map = subs_for_router.lock().unwrap();
-                    if let Some(tx) = map.get(&params.uri) {
-                        let _ = tx.send(params.diagnostics);
+                    let mut map = subs_for_router.lock().unwrap();
+                    if let Some(txs) = map.get_mut(&params.uri) {
+                        // Retain only live subscribers — a view that
+                        // dropped its `LspDoc` between publishes leaves
+                        // a closed receiver behind.
+                        txs.retain(|tx| tx.send(params.diagnostics.clone()).is_ok());
+                        if txs.is_empty() {
+                            map.remove(&params.uri);
+                        }
                     }
                     ControlFlow::Continue(())
                 },
@@ -248,7 +267,11 @@ async fn run_actor(
                 language_id,
                 diag_tx,
             } => {
-                subs.lock().unwrap().insert(uri.clone(), diag_tx);
+                subs.lock()
+                    .unwrap()
+                    .entry(uri.clone())
+                    .or_default()
+                    .push(diag_tx);
                 let _ = server.did_open(DidOpenTextDocumentParams {
                     text_document: TextDocumentItem {
                         uri,
@@ -257,6 +280,9 @@ async fn run_actor(
                         text,
                     },
                 });
+            }
+            ServerCmd::Subscribe { uri, diag_tx } => {
+                subs.lock().unwrap().entry(uri).or_default().push(diag_tx);
             }
             ServerCmd::DidChange { uri, text, version } => {
                 let _ = server.did_change(DidChangeTextDocumentParams {

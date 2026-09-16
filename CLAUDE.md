@@ -3,6 +3,13 @@
 A terminal UI workbench built with [Ratatui]. Tabs across the top each host an
 independent tool; a persistent chat agent at the bottom can drive any tab.
 
+kludge runs Emacs-style: a long-lived **server** owns the state, and each
+terminal runs a thin **client** attached over a Unix socket. Ten terminals
+share one LanceDB handle, one language server per project, one embedding
+model and one chat conversation — and a session outlives the terminal it
+was launched from, so a crashed terminal reattaches instead of starting
+over.
+
 This file is the durable contract between contributors (human or AI) and the
 project. Update it when architecture, conventions, or planned tabs change.
 
@@ -31,16 +38,6 @@ one consistent interface:
   vector-search over the coder index.
 - **Tab 6 — Notes (addon).** Markdown notes persisted as rows in the
   `notes/items` vector table. Inline editor, vector search.
-- **Tab 7 — Yoink (addon).** Read-only viewer over a yoink password
-  vault. Master-password unlock, grouped browse + search, tap to copy.
-  Edits happen in the standalone yoink TUI binary; kludge never writes
-  the vault. Compile with `tab-yoink` feature (default-on); hide
-  per-user with `[yoink] enabled = false`.
-- **Tab 8 — Toonsmith (addon).** Read viewer over the cross-repo
-  toonsmith agent store (redb at `~/.toonsmith/store.redb`) + remote-
-  control runner backed by the toonsmith desktop API. Compile with
-  `tab-toonsmith` feature (default-on); hide per-user with
-  `[toonsmith] enabled = false`.
 - **Bottom chat pane.** Always-on chat agent that routes to ollama /
   ACP-backed agents (claude / aider / copilot). Can dispatch typed
   commands to the active tab.
@@ -72,6 +69,7 @@ one consistent interface:
 | Repo walker          | `ignore` 0.4                | gitignore-aware walk for `!index`       |
 | Hashing              | `sha2` 0.10                 | Chunk-id derivation + note-id derivation |
 | Lint-rule engine     | `regex` 1 + `globset` 0.4   | `[[lints]]` deny / require regexes      |
+| Client/server IPC    | `bincode` 1 + `std::os::unix::net` | Length-prefixed frames over a Unix socket. bincode already ships via the lance stack — zero added bytes. |
 | Legacy sled (migrator only) | `sled` 0.34          | Read-side only for `kludge migrate-sled` |
 
 Add dependencies only when a tab actually needs them — keep the binary lean.
@@ -84,6 +82,7 @@ under `crates/`. The binary is built from `kludge-core`.
 ```
 kludge-core/             # bin crate — app shell, main, chat, runtime, sysmon, term
 kludge-tab-api/          # Tab trait, TabAction, ChatContext, Attachment, HelpSection, TabRole
+kludge-ipc/              # server<->client wire protocol + WireBackend (cell-diff streaming)
 kludge-storage/          # KvStore + VectorStore traits + LanceStore impl + (legacy) SledStore for the migrator
 kludge-buffer/           # vim-modal Buffer (shared by editor / git / notes inline edits)
 kludge-lsp/              # async-lsp wrapper, server actor, lang registry
@@ -96,13 +95,13 @@ kludge-tab-git/          # core (lazygit-flavored + gh PRs)
 kludge-tab-http/         # addon, feature `tab-http` (default-on)
 kludge-tab-db/           # addon, feature `tab-db` (default-on)
 kludge-tab-notes/        # addon, feature `tab-notes` (default-on)
-kludge-tab-yoink/        # addon, feature `tab-yoink` (default-on) — depends on cross-repo yoink-core
-kludge-tab-toonsmith/    # addon, feature `tab-toonsmith` (default-on) — depends on cross-repo toonsmith-{schema,storage-redb,contracts,api-client}
 kludge-agent-azure-oauth/ # addon, feature `agent-azure` (default-OFF) — Azure OpenAI via APIM + OAuth
 ```
 
 Addon tab crates are pulled in via `optional = true` deps on `kludge-core`,
-gated by `tab-http` / `tab-db` / `tab-notes` features. `cargo check
+gated by `tab-http` / `tab-db` / `tab-notes` features. Every crate lives
+in this repo — kludge has no cross-repo path dependencies, so it builds
+anywhere it's cloned. `cargo check
 -p kludge-core --no-default-features` produces a slim build of just the
 core tabs (Explorer / Editor / Git). No tab crate depends on another
 tab crate — cross-tab communication routes through `TabAction` only.
@@ -123,6 +122,8 @@ are touched:
 - [`kludge-core`](crates/kludge-core/CLAUDE.md) — chat `@`-picker,
   `~` process popup, runtime threading, command palette, session restore,
   `kludge init` wizard
+- [`kludge-ipc`](crates/kludge-ipc/CLAUDE.md) — server/client wire
+  protocol, `WireBackend`, why ratatui cells are mirrored
 - [`kludge-storage`](crates/kludge-storage/CLAUDE.md) — KV/vector
   traits, LanceDB backend, table-name sanitization
 - [`kludge-agents`](crates/kludge-agents/CLAUDE.md) — router rules,
@@ -149,10 +150,6 @@ are touched:
   vector search
 - [`kludge-tab-notes`](crates/kludge-tab-notes/CLAUDE.md) — Notes
   tab, backlinks, image attachments
-- [`kludge-tab-yoink`](crates/kludge-tab-yoink/CLAUDE.md) — read-only
-  yoink password vault viewer
-- [`kludge-tab-toonsmith`](crates/kludge-tab-toonsmith/CLAUDE.md) —
-  toonsmith agent store viewer + desktop-API runner
 - [`kludge-agent-azure-oauth`](crates/kludge-agent-azure-oauth/CLAUDE.md) —
   Azure OpenAI via APIM + OAuth (reference addon-agent shape)
 
@@ -172,6 +169,55 @@ See `docs/ARCHITECTURE.md` for the module diagram and data flow.
 | assistant: ...                                         |  (collapsible)
 +--------------------------------------------------------+
 ```
+
+## Client / server
+
+`kludge` with no arguments behaves like `emacsclient -a ''`: it attaches
+to the server, spawning a detached one first if nothing is listening.
+
+| Command                  | Does                                            |
+| ------------------------ | ----------------------------------------------- |
+| `kludge`                 | Attach a new session (auto-starts the server)   |
+| `kludge --list`          | List running sessions                           |
+| `kludge --attach <id>`   | Re-attach to a detached session                 |
+| `kludge --standalone`    | Single-process, no server (escape hatch)        |
+| `kludge server start\|stop\|status\|restart` | Manage the daemon             |
+
+Socket lives at `$XDG_RUNTIME_DIR/kludge/server.sock`, falling back to
+`~/.kludge/run/server.sock` (mode 0600 — an attached session reaches the
+whole filesystem, agent credentials and the vault viewer). The server
+logs to `~/.kludge/server.log`.
+
+### What is shared, and what is not
+
+| Shared (one per server) | Per session |
+| ----------------------- | ----------- |
+| `LanceStore`, tokio runtime | `App` and every tab instance |
+| `LspManager` — one server per (lang, root) | tty size, `Picker`, cwd, `$SHELL` |
+| `Index` + `EmbeddingClient` (the ONNX model) | chat input line, scroll, `@`-picker |
+| `SysMonitor`, `Config` | editor buffers/splits, explorer cwd, git cursors |
+| `ChatPane` — one transcript, one set of agents | `ChatView` — see below |
+
+`DapManager` is deliberately **per session**: a debug session is
+single-controller, so two clients launching one would collide.
+
+### Rules for working on this
+
+- **Tabs must never touch the terminal.** Every tab draws into a ratatui
+  `Frame`; that is the only reason server-side rendering works at all.
+  A tab that writes to stdout breaks every attached client.
+- **Never read the process cwd or `$SHELL`.** Under the daemon they are
+  the server's, not the user's. Take a `SessionCtx` (in `kludge-tab-api`)
+  and read `ctx.cwd()` / `ctx.shell()` instead.
+- **Split shared state from view state.** `ChatPane` holds the
+  conversation; `ChatView` holds the half-typed input, the scroll
+  position and the context queued for the turn this session is about to
+  send. Anything that would look wrong mirrored into ten terminals at
+  once belongs in the view.
+- **Don't hold the chat lock across blocking I/O.** Every attached
+  client renders through it.
+- **Work needing a real tty goes through `ClientOp`**, never done
+  in-process on the server — see `kludge-ipc`.
 
 ## Code conventions
 

@@ -57,7 +57,7 @@ pub enum Action {
 /// Loaded keymap. Lookups are by `(KeyCode, KeyModifiers)` — we strip
 /// `KeyEventKind` and the OS-specific `state` field so it doesn't matter
 /// whether the terminal sent `Press` vs `Repeat`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct KeyMap {
     pub global: HashMap<(KeyCode, KeyModifiers), Action>,
 }

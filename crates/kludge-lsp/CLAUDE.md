@@ -45,8 +45,17 @@ language-specific markers (e.g. `Cargo.toml`, `package.json`, `.git`).
   cursor and the LSP spec's UTF-16 positions. Applied at every
   boundary — request build, completion accept, code-action apply,
   diagnostic highlighting, and the cursor-vs-diagnostic check.
-- **Shutdown**: `LspDoc::drop` sends `didClose`. Servers stay alive
-  across documents; tokio's `kill_on_drop` cleans them up on app exit.
+- **Shared documents**: `LspManager` refcounts open documents by URI.
+  The LSP spec allows exactly one `didOpen` per URI per server, and
+  the server keeps a single version sequence for it — so when several
+  views hold the same file (two editor splits, or two attached daemon
+  clients) the second and later `open_doc` calls send
+  `ServerCmd::Subscribe` instead of a second `didOpen`, and all views
+  share one `didChange` version counter. Diagnostics fan out to every
+  subscriber; closed receivers are pruned on publish.
+- **Shutdown**: `LspDoc::drop` decrements the URI's refcount and only
+  the *last* view sends `didClose`. Servers stay alive across
+  documents; tokio's `kill_on_drop` cleans them up on app exit.
 - **Missing servers**: if the language server binary isn't on `PATH`,
   the child spawn fails silently and the editor still works as a
   plain modal editor — no diagnostics, but no error either.

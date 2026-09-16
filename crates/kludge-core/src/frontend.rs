@@ -1,0 +1,256 @@
+//! What a session needs from "a terminal", abstracted so the session
+//! loop is written once.
+//!
+//! Two implementations:
+//!
+//! - [`LocalFrontend`] — a real tty in this process. Standalone mode
+//!   (`kludge --standalone`).
+//! - `WireFrontend` (in `server::session`) — a ratatui backend that
+//!   ships cell diffs to an attached client, and bounces tty-bound work
+//!   back to it.
+//!
+//! Keeping standalone on the same loop as the daemon is deliberate: a
+//! separate legacy path would rot the moment the daemon path grew a
+//! feature.
+
+use std::io;
+use std::io::stdout;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use crossterm::event::{self, Event};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use kludge_ipc::ClientOp;
+use ratatui::DefaultTerminal;
+
+use crate::app::App;
+
+/// Result of a [`ClientOp`] that ran against a real terminal.
+#[derive(Debug, Clone, Default)]
+pub struct OpOutcome {
+    /// Child exited zero.
+    pub success: bool,
+    /// Captured stdout, for `FzfSelect`. `None` when cancelled.
+    pub stdout: Option<String>,
+}
+
+pub trait Frontend {
+    /// Paint the app. Skipped entirely while [`Frontend::attached`] is
+    /// false — a detached session has nowhere to draw.
+    fn draw(&mut self, app: &mut App) -> io::Result<()>;
+
+    /// Wait up to `timeout` for the next input event.
+    ///
+    /// Returning `Ok(None)` means "nothing happened, keep looping" —
+    /// the loop still ticks background work on every pass, which is how
+    /// async results surface without a keystroke.
+    fn next_event(&mut self, timeout: Duration) -> io::Result<Option<Event>>;
+
+    /// Run something that needs a real tty: suspend to a shell, run an
+    /// installer, drive `fzf`.
+    fn run_op(&mut self, op: ClientOp) -> io::Result<OpOutcome>;
+
+    /// False when no client is currently painting this session.
+    /// Detached sessions keep running; they just don't render.
+    fn attached(&self) -> bool {
+        true
+    }
+
+    /// True once this frontend can never produce input again (the tty
+    /// closed, or the session was told to shut down), so the loop
+    /// should exit even though the user never pressed `q`.
+    fn finished(&self) -> bool {
+        false
+    }
+
+    /// Called once before the loop starts.
+    fn enter(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Called once after the loop exits.
+    fn leave(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Standalone mode: a real terminal owned by this process.
+pub struct LocalFrontend<'t> {
+    terminal: &'t mut DefaultTerminal,
+}
+
+impl<'t> LocalFrontend<'t> {
+    pub fn new(terminal: &'t mut DefaultTerminal) -> Self {
+        Self { terminal }
+    }
+}
+
+impl Frontend for LocalFrontend<'_> {
+    fn draw(&mut self, app: &mut App) -> io::Result<()> {
+        self.terminal.draw(|frame| app.render(frame))?;
+        Ok(())
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
+        if event::poll(timeout)? {
+            Ok(Some(event::read()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn run_op(&mut self, op: ClientOp) -> io::Result<OpOutcome> {
+        match op {
+            ClientOp::SuspendAndRun { program, args, cwd } => {
+                let success = suspend_and_run(self.terminal, &program, &args, &cwd)?;
+                Ok(OpOutcome {
+                    success,
+                    stdout: None,
+                })
+            }
+            ClientOp::ShellSuspend { shell, cwd } => {
+                let success = suspend_and_run(self.terminal, &shell, &[], &cwd)?;
+                Ok(OpOutcome {
+                    success,
+                    stdout: None,
+                })
+            }
+            ClientOp::FzfSelect {
+                producer,
+                fzf_args,
+                cwd,
+            } => {
+                let sel = run_fzf(self.terminal, &producer, &fzf_args, &cwd)?;
+                Ok(OpOutcome {
+                    success: sel.is_some(),
+                    stdout: sel,
+                })
+            }
+        }
+    }
+
+    fn enter(&mut self) -> io::Result<()> {
+        // Ask the terminal to deliver paste events through crossterm
+        // instead of replaying each character as a fast keystroke
+        // burst. HTTP / chat / editor input handlers consume these via
+        // `Event::Paste(text)`. Failing to enable just means the
+        // terminal stays in keystroke mode — not fatal.
+        let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
+        Ok(())
+    }
+
+    fn leave(&mut self) -> io::Result<()> {
+        let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
+        Ok(())
+    }
+}
+
+/// Tear down the TUI, run a child to completion, put the TUI back.
+pub fn suspend_and_run(
+    terminal: &mut DefaultTerminal,
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+) -> io::Result<bool> {
+    disable_raw_mode()?;
+    execute!(stdout(), LeaveAlternateScreen)?;
+
+    let exit_status = Command::new(program).args(args).current_dir(cwd).status();
+    let success = matches!(&exit_status, Ok(s) if s.success());
+
+    // Re-enter alt screen + raw mode. If either fails, the controlling
+    // tty is gone (e.g. the user closed the terminal pane while the
+    // child shell was still running). Bail out instead of letting the
+    // main loop spin in a half-broken state, which would keep the
+    // storage lock held and prevent the next launch from starting.
+    if let Err(e) = enable_raw_mode() {
+        eprintln!(
+            "kludge: tty raw-mode unavailable after `!` ({e}); shell must \
+             have detached. Exiting cleanly so the storage lock is released."
+        );
+        return Err(io::Error::other(format!("tty lost after suspend: {e}")));
+    }
+    if let Err(e) = execute!(stdout(), EnterAlternateScreen) {
+        let _ = disable_raw_mode();
+        eprintln!(
+            "kludge: alt-screen unavailable after `!` ({e}); shell must \
+             have detached. Exiting cleanly so the storage lock is released."
+        );
+        return Err(io::Error::other(format!("tty lost after suspend: {e}")));
+    }
+    // Re-arm bracketed paste — entering the alt-screen on the return
+    // trip from a child process drops it.
+    let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
+    terminal.clear()?;
+    Ok(success)
+}
+
+/// Tear down the TUI, run `producer | fzf`, restore, return the pick.
+pub fn run_fzf(
+    terminal: &mut DefaultTerminal,
+    producer: &[String],
+    fzf_args: &[String],
+    cwd: &Path,
+) -> io::Result<Option<String>> {
+    if producer.is_empty() {
+        return Ok(None);
+    }
+    disable_raw_mode()?;
+    execute!(stdout(), LeaveAlternateScreen)?;
+
+    let result = run_fzf_inner(producer, fzf_args, cwd);
+
+    enable_raw_mode()?;
+    execute!(stdout(), EnterAlternateScreen)?;
+    let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
+    terminal.clear()?;
+    result
+}
+
+/// The tty-free half of [`run_fzf`], so the client can reuse it without
+/// owning a ratatui terminal.
+pub fn run_fzf_inner(
+    producer: &[String],
+    fzf_args: &[String],
+    cwd: &Path,
+) -> io::Result<Option<String>> {
+    let mut left = Command::new(&producer[0])
+        .args(&producer[1..])
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let Some(left_out) = left.stdout.take() else {
+        let _ = left.wait();
+        return Ok(None);
+    };
+
+    let fzf = Command::new("fzf")
+        .args(fzf_args)
+        .current_dir(cwd)
+        .stdin(Stdio::from(left_out))
+        .stdout(Stdio::piped())
+        .spawn();
+
+    let fzf = match fzf {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = left.kill();
+            let _ = left.wait();
+            return Err(e);
+        }
+    };
+
+    let out = fzf.wait_with_output()?;
+    let _ = left.wait();
+    if !out.status.success() {
+        // Non-zero is the normal "user pressed Esc" path.
+        return Ok(None);
+    }
+    let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok((!picked.is_empty()).then_some(picked))
+}

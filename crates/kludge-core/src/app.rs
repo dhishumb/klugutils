@@ -1,17 +1,9 @@
-use std::{
-    io::stdout,
-    path::Path,
-    process::{Command, Stdio},
-    time::Duration,
-};
+use std::time::Duration;
 
-use crossterm::{
-    event::{self, Event, KeyCode, KeyModifiers},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
+use crossterm::event::{Event, KeyCode, KeyModifiers};
+use kludge_ipc::ClientOp;
 use ratatui::{
-    DefaultTerminal, Frame,
+    Frame,
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -27,7 +19,7 @@ use kludge_lsp::LspManager;
 use kludge_storage::{KvStore, VectorStore};
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
-use kludge_tab_api::{HelpSection, Tab, TabAction, TabRole};
+use kludge_tab_api::{HelpSection, SessionCtx, Tab, TabAction, TabRole};
 use kludge_tab_git::GitTab;
 #[cfg(feature = "tab-db")]
 use kludge_tab_db::DbTab;
@@ -35,13 +27,10 @@ use kludge_tab_db::DbTab;
 use kludge_tab_http::HttpTab;
 #[cfg(feature = "tab-notes")]
 use kludge_tab_notes::NotesTab;
-#[cfg(feature = "tab-toonsmith")]
-use kludge_tab_toonsmith::ToonsmithTab;
-#[cfg(feature = "tab-yoink")]
-use kludge_tab_yoink::YoinkTab;
 
 use crate::{
-    chat::ChatPane,
+    chat::{ChatPane, ChatView},
+    frontend::Frontend,
     keymaps::{Action, KeyMap},
     palette::{self, PaletteKind, PaletteState},
     process_view::{ProcessOutcome, ProcessView},
@@ -50,7 +39,7 @@ use crate::{
     term::TerminalPane,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const GOAL: &str =
     "kludge — a terminal workbench of slightly-hacked-together tools. Tabs hold independent utilities; the chat pane below \
@@ -74,7 +63,10 @@ pub struct App {
     /// just drops the key, and reordering the registration block stays
     /// safe.
     roles: HashMap<TabRole, usize>,
-    chat: ChatPane,
+    /// The shared conversation (see [`Services::chat`]).
+    chat: Arc<Mutex<ChatPane>>,
+    /// This session's own view of it.
+    chat_view: ChatView,
     chat_focused: bool,
     chat_state: ChatState,
     terminal: Option<TerminalPane>,
@@ -109,6 +101,10 @@ pub struct App {
     /// written on quit. Tabs already hold their own clones; this
     /// one is just the App's tail-end persistence path.
     kv: Arc<dyn KvStore>,
+    /// Directory / shell this session was launched from. Seeded from
+    /// the process environment in standalone mode; under the daemon
+    /// each attached client supplies its own.
+    ctx: SessionCtx,
 }
 
 /// Chat-pane visibility. `\` cycles Collapsed → Normal → Maximized.
@@ -129,9 +125,45 @@ enum TerminalState {
     Maximized,
 }
 
-impl App {
+/// Everything one kludge process shares across every session it runs.
+///
+/// Built once — at server start, or at launch in standalone mode — and
+/// handed to each session by `Arc`. This is the whole point of the
+/// daemon: ten terminals share one LanceDB handle, one `rust-analyzer`
+/// per project, one in-process embedding model, one set of agent child
+/// processes, instead of ten of each.
+pub struct Services {
+    pub kv: Arc<dyn KvStore>,
+    pub vec: Arc<dyn VectorStore>,
+    pub rt: tokio::runtime::Handle,
+    pub lsp: Arc<LspManager>,
+    pub config: Arc<Config>,
+    pub index: Arc<Index>,
+    pub embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
+    pub sysmon: Arc<SysMonitor>,
+    /// Parsed `~/.kludge/debug.toml`. Shared, but each session builds
+    /// its own `DapManager` from it — a debug session is
+    /// single-controller, so two clients launching one would collide.
+    pub debug_config: kludge_dap::DebugConfig,
+    pub keymap: KeyMap,
+    /// Shared document text, keyed by path. A file open in several
+    /// sessions has one text behind it, so edits in one terminal show
+    /// up in the others; each view keeps its own cursor and mode.
+    pub docs: kludge_buffer::shared::SharedDocs,
+    /// The chat conversation, shared by every session on this server.
+    ///
+    /// One transcript, one set of agent sessions, one set of in-flight
+    /// turns — so a turn started in one terminal streams into all of
+    /// them. Each session keeps its own [`ChatView`] (input line,
+    /// scroll position, queued context) alongside this.
+    pub chat: Arc<Mutex<ChatPane>>,
+}
+
+impl Services {
+    /// Open the shared layers. Expensive — the embedding model and the
+    /// LanceDB handle both live here — so exactly one of these exists
+    /// per process.
     pub fn new(
-        picker: Picker,
         lsp: Arc<LspManager>,
         kv: Arc<dyn KvStore>,
         vec: Arc<dyn VectorStore>,
@@ -140,39 +172,106 @@ impl App {
         config_warning: Option<String>,
         keymap: KeyMap,
         keymap_warnings: Vec<String>,
-    ) -> Self {
+    ) -> color_eyre::Result<Self> {
         // The coder index is shared between the chat pane (which writes
-        // it via !index and reads it for !search / !agent) and the new
-        // DB tab (read-only browser + vector search UI). One Arc, three
-        // consumers.
-        let embed_client = Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
+        // it via !index and reads it for !search / !agent) and the DB
+        // tab (read-only browser + vector search UI).
+        let embed = Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
             config.router.embeddings.clone(),
         ));
         let index = Arc::new(
             Index::open(
                 kv.clone(),
                 vec.clone(),
-                embed_client.clone(),
+                embed.clone(),
                 rt.clone(),
                 config.coder.index.clone(),
             )
-            .expect("open coder index"),
+            .map_err(|e| color_eyre::eyre::eyre!("open coder index: {e}"))?,
         );
-
-        // DAP manager — parses ~/.kludge/debug.toml at startup and
-        // holds the runtime handle for future session spawns. The
-        // Editor tab takes a clone so F9 breakpoint toggles can be
-        // forwarded to whatever launch starts next; F5 wiring lands
-        // in Phase 4c.
         let (debug_config, debug_warning) = load_debug_config();
-        let dap = Arc::new(DapManager::new(rt.clone(), debug_config));
+        let sysmon = SysMonitor::spawn(&rt);
+        let docs = kludge_buffer::new_shared_docs();
+
+        // Built here rather than per session so the transcript, the
+        // agent sessions and the startup warnings exist exactly once.
+        let mut chat = ChatPane::new(
+            GOAL,
+            config.clone(),
+            config_warning.clone(),
+            rt.clone(),
+            kv.clone(),
+            sysmon.clone(),
+            index.clone(),
+            embed.clone(),
+            SessionCtx::from_process_env(),
+        );
+        for w in &keymap_warnings {
+            chat.push_startup_warning(format!("keymaps: {w}"));
+        }
+        if let Some(w) = &debug_warning {
+            chat.push_startup_warning(format!("debug: {w}"));
+        }
+        let chat = Arc::new(Mutex::new(chat));
+
+        Ok(Self {
+            kv,
+            vec,
+            rt,
+            lsp,
+            config,
+            index,
+            embed,
+            sysmon,
+            debug_config,
+            keymap,
+            docs,
+            chat,
+        })
+    }
+}
+
+impl App {
+    /// Build one session's view over the shared [`Services`].
+    ///
+    /// `picker` and `ctx` are the per-session bits: the image
+    /// capabilities and launch directory of the terminal this session
+    /// belongs to. Under the daemon they come from the attaching
+    /// client, not from this process's environment.
+    pub fn new_session(services: Arc<Services>, picker: Picker, ctx: SessionCtx) -> Self {
+        // Config warnings, keymap warnings and the debug-config warning
+        // are pushed onto the shared transcript once, by `Services::new`
+        // — not here, or every attaching client would append another
+        // copy of them to the same conversation.
+        let Services {
+            kv,
+            vec,
+            rt,
+            lsp,
+            config,
+            index,
+            embed,
+            sysmon,
+            debug_config,
+            keymap,
+            docs,
+            ..
+        } = &*services;
+        let (kv, vec, rt) = (kv.clone(), vec.clone(), rt.clone());
+        let (lsp, config, index) = (lsp.clone(), config.clone(), index.clone());
+        let (embed_client, sysmon) = (embed.clone(), sysmon.clone());
+        let keymap = keymap.clone();
+
+        // DAP manager — per session on purpose (see `Services`). The
+        // parsed config it's built from is shared.
+        let dap = Arc::new(DapManager::new(rt.clone(), debug_config.clone()));
 
         let mut tabs: Vec<Box<dyn Tab>> = Vec::new();
         // Notes tab also needs the picker for image attachments. Clone
         // is cheap — Picker is just a capability snapshot, not a live
         // protocol stream.
         let notes_picker = picker.clone();
-        tabs.push(Box::new(ExplorerTab::new(picker, lsp.clone())));
+        tabs.push(Box::new(ExplorerTab::new(picker, lsp.clone(), ctx.clone())));
         #[cfg(feature = "tab-http")]
         tabs.push(Box::new(HttpTab::new(kv.clone(), rt.clone())));
         tabs.push(Box::new(EditorTab::new(
@@ -180,8 +279,14 @@ impl App {
             config.clone(),
             kv.clone(),
             Some(dap.clone()),
+            ctx.clone(),
+            docs.clone(),
         )));
-        tabs.push(Box::new(GitTab::new(rt.clone(), config.clone())));
+        tabs.push(Box::new(GitTab::new(
+            rt.clone(),
+            config.clone(),
+            ctx.clone(),
+        )));
         #[cfg(feature = "tab-db")]
         tabs.push(Box::new(DbTab::new(kv.clone(), index.clone(), rt.clone())));
         #[cfg(feature = "tab-notes")]
@@ -192,17 +297,6 @@ impl App {
             rt.clone(),
             notes_picker,
         )));
-        #[cfg(feature = "tab-toonsmith")]
-        if config.toonsmith.enabled {
-            tabs.push(Box::new(ToonsmithTab::new(
-                config.toonsmith.clone(),
-                rt.clone(),
-            )));
-        }
-        #[cfg(feature = "tab-yoink")]
-        if config.yoink.enabled {
-            tabs.push(Box::new(YoinkTab::new(config.yoink.clone())));
-        }
         // Silence unused-when-feature-off lints for inputs that only
         // some tabs consume.
         let _ = (&kv, &vec, &embed_client, &index);
@@ -213,24 +307,12 @@ impl App {
                 roles.entry(r).or_insert(i);
             }
         }
-        let sysmon = SysMonitor::spawn(&rt);
         let help_text = Arc::new(build_help_text(&tabs));
-        let mut chat = ChatPane::new(
-            GOAL,
-            config,
-            config_warning,
-            rt,
-            kv.clone(),
-            sysmon.clone(),
-            index,
-        );
-        chat.set_help_text(help_text);
-        for w in keymap_warnings {
-            chat.push_startup_warning(format!("keymaps: {w}"));
-        }
-        if let Some(w) = debug_warning {
-            chat.push_startup_warning(format!("debug: {w}"));
-        }
+        let chat = services.chat.clone();
+        // Idempotent: every session computes the same help text from the
+        // same tab set, so the last writer wins harmlessly.
+        chat.lock().unwrap().set_help_text(help_text);
+        let mut chat_view = ChatView::new(ctx.clone());
         // Cross-restart session state: persisted as a single JSON
         // blob in `session/v1`. Read once here, then re-applied to
         // the constructed tabs / chat below.
@@ -253,7 +335,11 @@ impl App {
                 }
             }
         }
-        chat.restore_viewport(saved.chat_viewport_top, saved.chat_auto_follow);
+        ChatPane::restore_viewport(
+            &mut chat_view,
+            saved.chat_viewport_top,
+            saved.chat_auto_follow,
+        );
         let active = (saved.active_tab as usize).min(tabs.len().saturating_sub(1));
 
         Self {
@@ -261,6 +347,7 @@ impl App {
             active,
             roles,
             chat,
+            chat_view,
             chat_focused: false,
             chat_state: ChatState::Normal,
             terminal: None,
@@ -278,6 +365,7 @@ impl App {
             keymap,
             palette: None,
             kv,
+            ctx,
         }
     }
 
@@ -301,7 +389,7 @@ impl App {
                     .map(|p| p.display().to_string());
             }
         }
-        let (chat_top, chat_follow) = self.chat.viewport_state();
+        let (chat_top, chat_follow) = ChatPane::viewport_state(&self.chat_view);
         let s = Session {
             active_tab: u8::try_from(self.active).unwrap_or(u8::MAX),
             chat_viewport_top: chat_top,
@@ -340,7 +428,10 @@ impl App {
             }
             PaletteKind::Chat(cmd) => {
                 self.focus_chat();
-                self.chat.prefill_input(&format!("!{cmd} "));
+                self.chat
+                    .lock()
+                    .unwrap()
+                    .prefill_input(&format!("!{cmd} "), &mut self.chat_view);
             }
         }
     }
@@ -377,47 +468,64 @@ impl App {
         }
     }
 
-    pub fn run(&mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
-        // Ask the terminal to deliver paste events through crossterm
-        // instead of replaying each character as a fast keystroke
-        // burst. HTTP / chat / editor input handlers consume these
-        // via `Event::Paste(text)`. Failing to enable just means the
-        // terminal stays in keystroke mode — not fatal.
-        let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
-        while !self.quit {
+    /// The session loop.
+    ///
+    /// Written against [`Frontend`] rather than a concrete terminal so
+    /// standalone mode and a daemon-attached session run the exact same
+    /// code — the only difference is where frames go and where
+    /// tty-bound work runs.
+    pub fn run(&mut self, fe: &mut dyn Frontend) -> std::io::Result<()> {
+        fe.enter()?;
+        while !self.quit && !fe.finished() {
             if let Some(term) = self.terminal.as_mut()
                 && term.pump()
             {
                 self.terminal = None;
                 self.term_focused = false;
             }
-            terminal.draw(|frame| self.render(frame))?;
-            if event::poll(Duration::from_millis(100))? {
-                let evt = event::read()?;
+            // Advance the chat state machine once per loop iteration.
+            // This used to live inside `ChatPane::render`, which meant
+            // background results stalled whenever the pane wasn't
+            // drawn (chat collapsed, or terminal maximized).
+            self.chat.lock().unwrap().tick(&mut self.chat_view);
+            // A detached session keeps ticking but has nowhere to
+            // paint, so skip the render rather than diff against a
+            // screen nobody is looking at.
+            if fe.attached() {
+                fe.draw(self)?;
+            }
+            if let Some(evt) = fe.next_event(Duration::from_millis(100))? {
                 self.handle_event(&evt);
                 if std::mem::take(&mut self.pending_shell) {
-                    let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
-                    let cwd = std::env::current_dir()
-                        .unwrap_or_else(|_| std::path::PathBuf::from("."));
-                    suspend_and_run(terminal, &shell, &[], &cwd)?;
+                    fe.run_op(ClientOp::ShellSuspend {
+                        shell: self.ctx.shell().to_string(),
+                        cwd: self.ctx.cwd_buf(),
+                    })?;
                 }
             }
             // Pending tab actions get drained every tick, NOT just
             // after a keystroke. Some are queued async — most
             // notably `DapEvent::AdapterMissing` schedules a
             // `SuspendAndRun` for the installer. If we only checked
-            // inside the event::poll branch, the install would never
-            // fire until the user pressed a key.
+            // inside the event branch, the install would never fire
+            // until the user pressed a key.
             if let Some(action) = self.tabs[self.active].take_pending_action() {
                 match action {
                     TabAction::SuspendAndRun { program, args, cwd } => {
-                        let success =
-                            suspend_and_run(terminal, &program, &args, &cwd)?;
-                        self.tabs[self.active].after_resume(success);
+                        let out = fe.run_op(ClientOp::SuspendAndRun { program, args, cwd })?;
+                        self.tabs[self.active].after_resume(out.success);
                     }
-                    TabAction::FzfSelect { producer, fzf_args, cwd } => {
-                        let sel = run_fzf(terminal, &producer, &fzf_args, &cwd)?;
-                        self.tabs[self.active].fzf_selected(sel);
+                    TabAction::FzfSelect {
+                        producer,
+                        fzf_args,
+                        cwd,
+                    } => {
+                        let out = fe.run_op(ClientOp::FzfSelect {
+                            producer,
+                            fzf_args,
+                            cwd,
+                        })?;
+                        self.tabs[self.active].fzf_selected(out.stdout);
                     }
                     TabAction::OpenInEditorTab(path) => {
                         if let Some(&idx) = self.roles.get(&TabRole::Editor) {
@@ -444,7 +552,7 @@ impl App {
                         self.focus_chat();
                     }
                     TabAction::IndexProject(root) => {
-                        self.chat.start_background_index(root);
+                        self.chat.lock().unwrap().start_background_index(root);
                     }
                     TabAction::RunChatCommand(cmd) => {
                         // Auto-expand chat so the user sees the
@@ -453,7 +561,10 @@ impl App {
                         // pre-collapsed state too, which is what we
                         // want when the chord fires from elsewhere.
                         self.focus_chat();
-                        self.chat.run_command_external(&cmd);
+                        self.chat
+                            .lock()
+                            .unwrap()
+                            .run_command_external(&cmd, &mut self.chat_view);
                     }
                 }
             }
@@ -463,11 +574,16 @@ impl App {
         // Errors are absorbed inside `checkpoint_session` — quitting
         // shouldn't be blocked by a stale-DB write.
         self.checkpoint_session();
-        let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
+        fe.leave()?;
         Ok(())
     }
 
-    fn render(&mut self, frame: &mut Frame) {
+    /// The tab currently in front, for the `kludge --list` summary.
+    pub fn active_tab_name(&self) -> &str {
+        self.tabs[self.active].name()
+    }
+
+    pub(crate) fn render(&mut self, frame: &mut Frame) {
         let term_visible = self.terminal.is_some() && self.terminal_state != TerminalState::Hidden;
         let term_max = term_visible && self.terminal_state == TerminalState::Maximized;
         let chat_max = !term_max && self.chat_state == ChatState::Maximized;
@@ -481,7 +597,12 @@ impl App {
                     t.render(frame, chunks[1], self.term_focused);
                 }
             } else {
-                self.chat.render(frame, chunks[1], self.chat_focused);
+                self.chat.lock().unwrap().render(
+                    frame,
+                    chunks[1],
+                    self.chat_focused,
+                    &mut self.chat_view,
+                );
             }
             if self.help_open {
                 render_help_overlay(
@@ -507,7 +628,7 @@ impl App {
         } else {
             match self.chat_state {
                 ChatState::Collapsed => 1,
-                ChatState::Normal => self.chat.height(),
+                ChatState::Normal => self.chat.lock().unwrap().height(),
                 ChatState::Maximized => unreachable!(),
             }
         };
@@ -546,7 +667,12 @@ impl App {
                 chunks[3],
             );
         } else {
-            self.chat.render(frame, chunks[3], self.chat_focused);
+            self.chat.lock().unwrap().render(
+                frame,
+                chunks[3],
+                self.chat_focused,
+                &mut self.chat_view,
+            );
         }
 
         if self.help_open {
@@ -698,8 +824,11 @@ impl App {
             }
             let active = self.active;
             let tabs = &self.tabs;
-            self.chat
-                .handle_event(evt, || tabs[active].chat_context());
+            self.chat.lock().unwrap().handle_event(
+                evt,
+                || tabs[active].chat_context(),
+                &mut self.chat_view,
+            );
             return;
         }
 
@@ -916,7 +1045,7 @@ impl App {
     /// Hidden preserves the inner shell's state (history, cwd, scrollback).
     fn cycle_terminal_state(&mut self) {
         if self.terminal.is_none() {
-            match TerminalPane::spawn(14, 80) {
+            match TerminalPane::spawn(14, 80, &self.ctx) {
                 Ok(t) => self.terminal = Some(t),
                 Err(_) => return,
             }
@@ -1264,95 +1393,3 @@ fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
         .split(v)[0]
 }
 
-fn suspend_and_run(
-    terminal: &mut DefaultTerminal,
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-) -> std::io::Result<bool> {
-    disable_raw_mode()?;
-    execute!(stdout(), LeaveAlternateScreen)?;
-
-    let exit_status = Command::new(program).args(args).current_dir(cwd).status();
-    let success = matches!(&exit_status, Ok(s) if s.success());
-
-    // Re-enter alt screen + raw mode. If either fails, the controlling tty
-    // is gone (e.g. the user closed the terminal pane while the child shell
-    // was still running). Bail out instead of letting the main loop spin in
-    // a half-broken state, which would keep the sled lock held and prevent
-    // the next `cargo run` from starting.
-    if let Err(e) = enable_raw_mode() {
-        eprintln!(
-            "kludge: tty raw-mode unavailable after `!` ({e}); shell must \
-             have detached. Exiting cleanly so the sled lock is released."
-        );
-        return Err(std::io::Error::other(format!(
-            "tty lost after suspend: {e}"
-        )));
-    }
-    if let Err(e) = execute!(stdout(), EnterAlternateScreen) {
-        let _ = disable_raw_mode();
-        eprintln!(
-            "kludge: alt-screen unavailable after `!` ({e}); shell must \
-             have detached. Exiting cleanly so the sled lock is released."
-        );
-        return Err(std::io::Error::other(format!(
-            "tty lost after suspend: {e}"
-        )));
-    }
-    // Re-arm bracketed paste — entering the alt-screen on the
-    // return trip from a child process drops it.
-    let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
-    terminal.clear()?;
-    Ok(success)
-}
-
-fn run_fzf(
-    terminal: &mut DefaultTerminal,
-    producer: &[String],
-    fzf_args: &[String],
-    cwd: &Path,
-) -> std::io::Result<Option<String>> {
-    if producer.is_empty() {
-        return Ok(None);
-    }
-    disable_raw_mode()?;
-    execute!(stdout(), LeaveAlternateScreen)?;
-
-    let result = run_fzf_inner(producer, fzf_args, cwd);
-
-    enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen)?;
-    let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
-    terminal.clear()?;
-    result
-}
-
-fn run_fzf_inner(
-    producer: &[String],
-    fzf_args: &[String],
-    cwd: &Path,
-) -> std::io::Result<Option<String>> {
-    let mut producer_child = Command::new(&producer[0])
-        .args(&producer[1..])
-        .current_dir(cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let producer_stdout = producer_child.stdout.take().expect("piped");
-
-    let fzf_child = Command::new("fzf")
-        .args(fzf_args)
-        .current_dir(cwd)
-        .stdin(Stdio::from(producer_stdout))
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let output = fzf_child.wait_with_output()?;
-    let _ = producer_child.wait();
-
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let sel = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((!sel.is_empty()).then_some(sel))
-}

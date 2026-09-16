@@ -43,7 +43,7 @@ First five keys to learn:
 | Key   | Does                                                 |
 | ----- | ---------------------------------------------------- |
 | `?`   | Toggle the help overlay (lists every keybinding)     |
-| `Tab` | Cycle tabs (Files · HTTP · Editor · Git · DB · Notes · Yoink · Toonsmith) |
+| `Tab` | Cycle tabs (Files · HTTP · Editor · Git · DB · Notes) |
 | `1`–`9` | Jump straight to tab N                             |
 | `i`   | Focus the chat input · `Esc` to leave                |
 | `q`   | Quit (when not focused on chat or a modal)           |
@@ -70,7 +70,7 @@ search (`v`).
 | [Config file](guides/config.md)             | Every key in `~/.kludge/config.toml` · `kludge init` · session restore namespace |
 | [Keybinding cheatsheet](guides/keybindings.md) | All bindings on one page                      |
 
-Editor, DB, Yoink, and Toonsmith tabs aren't covered in their own
+Editor and DB tabs aren't covered in their own
 guide files yet — see the relevant sections in the top-level
 [`../README.md`](../README.md).
 
@@ -78,7 +78,7 @@ guide files yet — see the relevant sections in the top-level
 
 | Path                              | What                                            |
 | --------------------------------- | ----------------------------------------------- |
-| `~/.kludge/config.toml`           | App config (chat / router / agents / routes / git repos / notes / yoink / toonsmith) |
+| `~/.kludge/config.toml`           | App config (chat / router / agents / routes / git repos / notes) |
 | `~/.kludge/rules.toml`            | Optional user-level coder rules                 |
 | `~/.kludge/keymaps.toml`          | Optional additive user keymap overrides         |
 | `~/.kludge/debug.toml`            | Optional DAP `[[launch]]` entries               |

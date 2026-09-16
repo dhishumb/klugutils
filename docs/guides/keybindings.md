@@ -13,7 +13,7 @@ shows the same data, scoped to the current focused widget.
 | -------------- | --------------------------------------------------- |
 | `?`            | Toggle help overlay                                 |
 | `q`            | Quit                                                |
-| `Tab` / `S-Tab`| Cycle tabs (Files · HTTP · Editor · Git · DB · Notes · Yoink · Toonsmith) |
+| `Tab` / `S-Tab`| Cycle tabs (Files · HTTP · Editor · Git · DB · Notes) |
 | `1`–`9`        | Jump to tab N                                       |
 | `Alt+1`–`Alt+9`| Jump to tab N — works even from inside an editor buffer |
 | `Alt+Tab` / `Alt+S-Tab` | Cycle tabs from anywhere                    |
@@ -305,17 +305,6 @@ tags: [a, b]
 pinned: true
 ---
 ```
-
-## Yoink tab (tab 7)
-
-Read-only — every key is read-side. Defer to the tab's `?` overlay
-for exhaustive coverage; the high-frequency keys are `j`/`k` move,
-`Enter` to copy, `/` filter, `?` help.
-
-## Toonsmith tab (tab 8)
-
-Same shape as Yoink — read-side browse + a `run` affordance. `?`
-shows the overlay.
 
 ## Chat (focused via `i`)
 

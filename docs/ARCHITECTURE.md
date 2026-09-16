@@ -1,8 +1,42 @@
 # Architecture
 
-`kludge` is a single-binary terminal app. The shell owns the screen, a
-vector of tabs, and a chat pane. Each tab is independent; the chat pane can
-optionally dispatch typed commands to whichever tab is focused.
+`kludge` is a single binary that plays two roles: a **server** holding
+the state, and a thin **client** per terminal. The shell owns the
+screen, a vector of tabs, and a chat pane. Each tab is independent; the
+chat pane can optionally dispatch typed commands to whichever tab is
+focused.
+
+## Process model
+
+```
+terminal 1 ──┐                    ┌─ Session A: App + Terminal<WireBackend> ─┐
+terminal 2 ──┼─ unix socket ──────┼─ Session B: App + Terminal<WireBackend> ─┼─ Services
+terminal N ──┘   (cell diffs ↓)   └─ Session N: ...                          ┘  (Arc'd)
+                 (key events ↑)         shared: ChatPane (one transcript)
+```
+
+Rendering happens **on the server**. That works because no tab crate
+touches the terminal directly — every tab draws into a ratatui `Frame`,
+which the server points at a `WireBackend` (see `crates/kludge-ipc`).
+The client paints the resulting cell diffs and forwards input back.
+
+Each session is a thread owning its own `App`, so clients get
+independent views — Emacs frames, not mirrored screens. Sessions outlive
+their client: closing a terminal detaches, and `kludge --attach <id>`
+resumes with tab state intact.
+
+`Services` holds what is shared once per server: the LanceDB handle, the
+tokio runtime, `LspManager`, the coder `Index` and its embedding model,
+`SysMonitor`, and the shared `ChatPane`. `DapManager` is deliberately
+per-session — a debug session is single-controller.
+
+Work that needs a real tty (suspend-to-shell, `fzf`, DAP adapter
+installers) can't run on the server, so it is sent to the client as a
+`ClientOp` and performed there.
+
+`kludge --standalone` runs the old single-process build. It goes through
+the same session loop via the `Frontend` trait, so it can't drift from
+the daemon path.
 
 ## Screen layout
 
@@ -140,25 +174,7 @@ slash-delimited free-form paths; the list pane sorts by
 (pinned, category, updated_at) and surfaces a magenta
 `[category]` prefix per row.
 
-### Tab 7 — Yoink
 
-Read-only viewer over a yoink password vault file (master-password
-unlock, grouped browse + search, tap-to-copy with auto-clearing
-clipboard). Compile-gated by the `tab-yoink` feature on
-`kludge-core` (default on); hide per-user with
-`[yoink] enabled = false`. The vault never lives in
-`~/.kludge/lance/` — it stays in the yoink TUI's own location
-(default `~/.yoink/vault.yoink`).
-
-### Tab 8 — Toonsmith
-
-Viewer over the toonsmith agent store (read-side over
-`~/.toonsmith/store.redb`) plus a thin client over the toonsmith
-desktop API. Triggers agent runs via
-`POST /agents/<n>/run`; falls back to printing an equivalent
-curl command when the API isn't reachable. Compile-gated by
-`tab-toonsmith` (default on); hide with
-`[toonsmith] enabled = false`.
 
 ## Module diagram
 
@@ -184,8 +200,6 @@ flowchart TB
         git[kludge-tab-git]
         db[kludge-tab-db]
         notes[kludge-tab-notes]
-        yoink[kludge-tab-yoink]
-        toonsmith[kludge-tab-toonsmith]
     end
 
     subgraph chat[kludge-core/chat.rs]
@@ -287,8 +301,6 @@ LanceDB connection.
 | Coder runs    | `coder/runs`              | KV     | Persisted `PersistedRun` records (incl. in-flight resume payload) for `!runs` / `!resume` |
 | Notes         | `notes/items`             | vector | One row per note (title · body_md · tags · pinned · category · attachments) |
 |               | `notes/images`            | KV     | Raw image bytes keyed by sha256 (referenced from `notes/items` via `kludge://image/<id>`) |
-| Yoink         | (read-only over the standalone vault file — not in `~/.kludge/lance/`) | — | — |
-| Toonsmith     | (read-only over the toonsmith store at `~/.toonsmith/store.redb`)      | — | — |
 
 The DB tab (tab 5) discovers all of the above via the store's
 generic listing and renders them with a JSON / hex-preview decoder,

@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use kludge_tab_api::SessionCtx;
 use regex::Regex;
 use serde::Deserialize;
 
@@ -149,7 +150,11 @@ impl Rules {
     /// files are silently treated as empty. Parse errors return them
     /// alongside the (possibly partial) merged rules so the chat can
     /// surface them as warnings.
-    pub fn load() -> (Self, Vec<String>) {
+    ///
+    /// `ctx` supplies the directory the project-rules search starts
+    /// from, so two daemon sessions in different repos each pick up
+    /// their own `.kludge/rules.toml`.
+    pub fn load(ctx: &SessionCtx) -> (Self, Vec<String>) {
         let mut warnings: Vec<String> = Vec::new();
         let mut user = RulesFile::default();
         let mut user_path: Option<PathBuf> = None;
@@ -171,7 +176,7 @@ impl Rules {
             }
         }
 
-        if let Some(p) = find_project_rules() {
+        if let Some(p) = find_project_rules(ctx.cwd()) {
             match std::fs::read_to_string(&p) {
                 Ok(text) => match toml::from_str::<RulesFile>(&text) {
                     Ok(f) => {
@@ -558,9 +563,12 @@ fn user_rules_path() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".kludge").join("rules.toml"))
 }
 
-fn find_project_rules() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    let mut dir: &Path = cwd.as_path();
+/// Walk up from the session's directory looking for
+/// `.kludge/rules.toml`. Takes the start directory explicitly rather
+/// than reading the process cwd, which under the daemon belongs to the
+/// server rather than to any client.
+fn find_project_rules(from: &Path) -> Option<PathBuf> {
+    let mut dir: &Path = from;
     loop {
         let candidate = dir.join(".kludge").join("rules.toml");
         if candidate.is_file() {

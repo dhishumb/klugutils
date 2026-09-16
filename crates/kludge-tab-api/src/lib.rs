@@ -12,9 +12,73 @@
 //! tiny stable surface instead of pulling in the whole app.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crossterm::event::Event;
 use ratatui::{Frame, layout::Rect};
+
+/// Per-session working context — the directory and shell a session was
+/// launched from.
+///
+/// `std::env::current_dir()` and `$SHELL` are *process*-global. That's
+/// fine for the single-process build, but under the daemon one server
+/// serves many clients, each launched from a different terminal in a
+/// different directory, so the process values are meaningless there.
+/// Everything that used to reach for the process cwd takes a
+/// `SessionCtx` instead; standalone mode seeds one from the process
+/// environment via [`SessionCtx::from_process_env`], which is why this
+/// change is behaviour-preserving today.
+///
+/// Cheap to clone — the payload sits behind an `Arc`. Immutable by
+/// design: a session's launch directory is fixed at attach time. Tabs
+/// that navigate (the explorer's `cwd`, the editor's project root)
+/// keep their own mutable state and only use this as the seed.
+#[derive(Clone, Debug)]
+pub struct SessionCtx(Arc<SessionCtxInner>);
+
+#[derive(Debug)]
+struct SessionCtxInner {
+    cwd: PathBuf,
+    shell: String,
+}
+
+impl SessionCtx {
+    pub fn new(cwd: PathBuf, shell: String) -> Self {
+        Self(Arc::new(SessionCtxInner { cwd, shell }))
+    }
+
+    /// Seed from this process's environment. Used by standalone mode
+    /// and by tests; the daemon builds sessions from the values the
+    /// client reports at attach instead.
+    pub fn from_process_env() -> Self {
+        Self::new(
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            std::env::var("SHELL").unwrap_or_else(|_| "sh".into()),
+        )
+    }
+
+    /// The directory this session was launched from.
+    pub fn cwd(&self) -> &Path {
+        &self.0.cwd
+    }
+
+    /// Owned clone of [`SessionCtx::cwd`], for the many call sites that
+    /// need a `PathBuf` to hand to a command builder.
+    pub fn cwd_buf(&self) -> PathBuf {
+        self.0.cwd.clone()
+    }
+
+    /// The session's login shell, for `!` suspend and the inline pty.
+    pub fn shell(&self) -> &str {
+        &self.0.shell
+    }
+}
+
+impl Default for SessionCtx {
+    fn default() -> Self {
+        Self::from_process_env()
+    }
+}
 
 /// Snapshot of "what's the user looking at right now" used by the chat
 /// agent layer. Tabs implement [`Tab::chat_context`] and return one of

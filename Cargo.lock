@@ -18,16 +18,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "aead"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
-dependencies = [
- "crypto-common",
- "generic-array",
-]
-
-[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -149,18 +139,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "argon2"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
-dependencies = [
- "base64ct",
- "blake2",
- "cpufeatures 0.2.17",
- "password-hash",
 ]
 
 [[package]]
@@ -606,12 +584,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "base64ct"
-version = "1.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
-
-[[package]]
 name = "bigdecimal"
 version = "0.4.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -665,6 +637,9 @@ name = "bitflags"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4512299f36f043ab09a583e57bceb5a5aab7a73db1805848e8fef3c9e8c78b3"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "bitpacking"
@@ -895,30 +870,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
-name = "chacha20"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3613f74bd2eac03dad61bd53dbe620703d4371614fe0bc3b9f04dd36fe4e818"
-dependencies = [
- "cfg-if",
- "cipher",
- "cpufeatures 0.2.17",
-]
-
-[[package]]
-name = "chacha20poly1305"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35"
-dependencies = [
- "aead",
- "chacha20",
- "cipher",
- "poly1305",
- "zeroize",
-]
-
-[[package]]
 name = "chrono"
 version = "0.4.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -940,17 +891,6 @@ checksum = "a6139a8597ed92cf816dfb33f5dd6cf0bb93a6adc938f11039f371bc5bcd26c3"
 dependencies = [
  "chrono",
  "phf 0.12.1",
-]
-
-[[package]]
-name = "cipher"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
-dependencies = [
- "crypto-common",
- "inout",
- "zeroize",
 ]
 
 [[package]]
@@ -1234,6 +1174,7 @@ dependencies = [
  "mio 1.2.0",
  "parking_lot 0.12.5",
  "rustix 1.1.4",
+ "serde",
  "signal-hook",
  "signal-hook-mio",
  "winapi",
@@ -1261,7 +1202,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
- "rand_core 0.6.4",
  "typenum",
 ]
 
@@ -3343,15 +3283,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "inout"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
-dependencies = [
- "generic-array",
-]
-
-[[package]]
 name = "instability"
 version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3520,10 +3451,11 @@ dependencies = [
 
 [[package]]
 name = "kludge-agent-azure-oauth"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "kludge-agents",
  "kludge-config",
+ "kludge-tab-api",
  "reqwest",
  "serde",
  "serde_json",
@@ -3532,7 +3464,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-agents"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "fastembed",
  "ignore",
@@ -3548,7 +3480,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-buffer"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "crossterm",
  "edtui",
@@ -3561,7 +3493,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-config"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "dirs 5.0.1",
  "serde",
@@ -3570,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-core"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "arboard",
  "async-lsp",
@@ -3589,6 +3521,7 @@ dependencies = [
  "kludge-buffer",
  "kludge-config",
  "kludge-dap",
+ "kludge-ipc",
  "kludge-lsp",
  "kludge-storage",
  "kludge-tab-api",
@@ -3598,8 +3531,6 @@ dependencies = [
  "kludge-tab-git",
  "kludge-tab-http",
  "kludge-tab-notes",
- "kludge-tab-toonsmith",
- "kludge-tab-yoink",
  "libc",
  "lsp-types",
  "notify",
@@ -3630,7 +3561,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-dap"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "dirs 5.0.1",
  "libc",
@@ -3641,8 +3572,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kludge-ipc"
+version = "3.0.0"
+dependencies = [
+ "bincode",
+ "crossterm",
+ "ratatui",
+ "serde",
+]
+
+[[package]]
 name = "kludge-lsp"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "async-lsp",
  "dirs 5.0.1",
@@ -3655,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-storage"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -3671,7 +3612,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-api"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -3680,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-db"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "crossterm",
  "kludge-agents",
@@ -3693,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-editor"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -3714,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-explorer"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -3733,7 +3674,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-git"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "crossterm",
  "dirs 5.0.1",
@@ -3750,7 +3691,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-http"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3772,7 +3713,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-notes"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "crossterm",
  "dirs 5.0.1",
@@ -3787,36 +3728,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
-]
-
-[[package]]
-name = "kludge-tab-toonsmith"
-version = "2.0.1"
-dependencies = [
- "arboard",
- "crossterm",
- "kludge-config",
- "kludge-tab-api",
- "ratatui",
- "serde_json",
- "tokio",
- "toonsmith-api-client",
- "toonsmith-contracts",
- "toonsmith-schema",
- "toonsmith-storage-redb",
-]
-
-[[package]]
-name = "kludge-tab-yoink"
-version = "2.0.1"
-dependencies = [
- "arboard",
- "crossterm",
- "kludge-config",
- "kludge-tab-api",
- "ratatui",
- "uuid",
- "yoink-core",
 ]
 
 [[package]]
@@ -5267,12 +5178,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "opaque-debug"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
-
-[[package]]
 name = "openssl"
 version = "0.10.80"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5460,17 +5365,6 @@ dependencies = [
  "redox_syscall 0.5.18",
  "smallvec",
  "windows-link",
-]
-
-[[package]]
-name = "password-hash"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
-dependencies = [
- "base64ct",
- "rand_core 0.6.4",
- "subtle",
 ]
 
 [[package]]
@@ -5696,17 +5590,6 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide",
-]
-
-[[package]]
-name = "poly1305"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf"
-dependencies = [
- "cpufeatures 0.2.17",
- "opaque-debug",
- "universal-hash",
 ]
 
 [[package]]
@@ -6302,15 +6185,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redb"
-version = "4.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e925444704b5f17d32bf42f5b6e2df050bceebc3dcd6e71cc73dafe8092e839"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6488,25 +6362,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rmp"
-version = "0.8.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ba8be72d372b2c9b35542551678538b562e7cf86c3315773cae48dfbfe7790c"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
-name = "rmp-serde"
-version = "1.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
-dependencies = [
- "rmp",
- "serde",
 ]
 
 [[package]]
@@ -6727,15 +6582,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
-name = "secrecy"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
-dependencies = [
- "zeroize",
-]
-
-[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6875,19 +6721,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "serde_yaml"
-version = "0.9.34+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
-dependencies = [
- "indexmap 2.14.0",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
 ]
 
 [[package]]
@@ -7938,56 +7771,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
-name = "toonsmith-api-client"
-version = "1.1.0"
-dependencies = [
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
-]
-
-[[package]]
-name = "toonsmith-contracts"
-version = "1.1.0"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "toonsmith-schema",
-]
-
-[[package]]
-name = "toonsmith-schema"
-version = "1.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "serde_yaml",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "toonsmith-storage-redb"
-version = "1.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "dirs 5.0.1",
- "redb",
- "serde",
- "serde_yaml",
- "thiserror 1.0.69",
- "tokio",
- "toonsmith-contracts",
- "toonsmith-schema",
- "tracing",
-]
-
-[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8266,22 +8049,6 @@ name = "unicode_categories"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39ec24b3121d976906ece63c9daad25b85969647682eee313cb5779fdd69e14e"
-
-[[package]]
-name = "universal-hash"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
-dependencies = [
- "crypto-common",
- "subtle",
-]
-
-[[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"
@@ -9329,25 +9096,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "yoink-core"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "base64 0.22.1",
- "bincode",
- "chacha20poly1305",
- "chrono",
- "rand 0.8.6",
- "rmp-serde",
- "secrecy",
- "serde",
- "subtle",
- "thiserror 1.0.69",
- "uuid",
- "zeroize",
-]
-
-[[package]]
 name = "yoke"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9416,20 +9164,6 @@ name = "zeroize"
 version = "1.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
-dependencies = [
- "zeroize_derive",
-]
-
-[[package]]
-name = "zeroize_derive"
-version = "1.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85a5b4158499876c763cb03bc4e49185d3cccbabb15b33c627f7884f43db852e"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
-]
 
 [[package]]
 name = "zerotrie"

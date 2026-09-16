@@ -14,6 +14,7 @@ description = "Azure OpenAI (via APIM) chat agent with OAuth auth — addon for 
 [dependencies]
 kludge-agents = { path = "../kludge-agents", default-features = false }
 kludge-config = { path = "../kludge-config" }
+kludge-tab-api = { path = "../kludge-tab-api" }
 
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "sync", "time"] }
 serde = { version = "1.0.219", features = ["derive"] }

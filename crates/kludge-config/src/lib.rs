@@ -39,8 +39,6 @@ pub struct Config {
     pub git: GitConfig,
     pub editor: EditorConfig,
     pub explorer: ExplorerConfig,
-    pub toonsmith: ToonsmithConfig,
-    pub yoink: YoinkConfig,
 }
 
 /// Role-keyed routing overrides. `[policy.roles.<role>]` pins both
@@ -714,95 +712,7 @@ impl Default for Config {
             git: GitConfig::default(),
             editor: EditorConfig::default(),
             explorer: ExplorerConfig::default(),
-            toonsmith: ToonsmithConfig::default(),
-            yoink: YoinkConfig::default(),
         }
-    }
-}
-
-/// Configuration for the optional Yoink tab. Compile in by enabling
-/// the `tab-yoink` feature on `kludge-core`; once compiled, users who
-/// don't keep a yoink vault on this machine can set `enabled = false`
-/// to hide the tab without rebuilding. Tab is read-only — edits go
-/// through the yoink desktop binary, not kludge.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct YoinkConfig {
-    /// Show the tab. Defaults to true when the feature is compiled in.
-    pub enabled: bool,
-    /// Path to the yoink vault. Tilde-prefixed paths are expanded
-    /// against `$HOME`. Default matches yoink's own default location.
-    pub vault_path: String,
-    /// Seconds before the clipboard auto-clears after copy. yoink's
-    /// own vault carries this too; the tab can't read it pre-unlock,
-    /// so this duplicates the value for the locked path.
-    pub clipboard_clear_secs: u64,
-}
-
-impl Default for YoinkConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            vault_path: "~/.yoink/vault.yoink".into(),
-            clipboard_clear_secs: 15,
-        }
-    }
-}
-
-impl YoinkConfig {
-    /// Resolve `vault_path` against `$HOME` (handles `~/...`).
-    pub fn resolved_vault_path(&self) -> PathBuf {
-        let p = self.vault_path.trim();
-        if let Some(rest) = p.strip_prefix("~/") {
-            if let Some(home) = std::env::var_os("HOME") {
-                return PathBuf::from(home).join(rest);
-            }
-        }
-        PathBuf::from(p)
-    }
-}
-
-/// Configuration for the optional Toonsmith tab. Compile in by enabling
-/// the `tab-toonsmith` feature on `kludge-core`; once compiled, users
-/// who don't actually run toonsmith can set `enabled = false` to hide
-/// the tab without rebuilding. Tab is read + execute only — it never
-/// writes the toonsmith store; the toonsmith desktop app stays the
-/// canonical writer + scheduler + API host.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ToonsmithConfig {
-    /// Show the tab. Defaults to true when the feature is compiled in.
-    pub enabled: bool,
-    /// Path to the toonsmith redb store (created by the desktop app on
-    /// first launch). Tilde-prefixed paths are expanded against `$HOME`.
-    pub store_path: String,
-    /// Base URL of the running toonsmith desktop API (`/health`,
-    /// `/agents`, `/agents/<n>/run`, `/runs/<id>/resume`). Used by the
-    /// "run" affordance in the tab. If the URL isn't reachable the tab
-    /// falls back to showing an equivalent curl command.
-    pub api_url: String,
-}
-
-impl Default for ToonsmithConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            store_path: "~/.toonsmith/store.redb".into(),
-            api_url: "http://127.0.0.1:7878".into(),
-        }
-    }
-}
-
-impl ToonsmithConfig {
-    /// Resolve `store_path` against `$HOME` (handles `~/...`).
-    pub fn resolved_store_path(&self) -> PathBuf {
-        let p = self.store_path.trim();
-        if let Some(rest) = p.strip_prefix("~/") {
-            if let Some(home) = std::env::var_os("HOME") {
-                return PathBuf::from(home).join(rest);
-            }
-        }
-        PathBuf::from(p)
     }
 }
 
@@ -1116,13 +1026,6 @@ line_numbers  = "absolute"
 #   "halfblocks" — universal colored-block fallback
 image_protocol = "auto"
 
-# Yoink tab — read-only viewer for a yoink password vault. Edits live
-# in the standalone yoink TUI; the tab here just decrypts and copies.
-# Set `enabled = false` if you don't run yoink on this machine.
-[yoink]
-enabled               = true
-vault_path            = "~/.yoink/vault.yoink"
-clipboard_clear_secs  = 15
 "#;
 
 impl Config {

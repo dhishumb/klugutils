@@ -144,6 +144,21 @@ curl -L https://github.com/dhishumb/kludge/releases/download/models-v1/kludge-mo
 
 ## Troubleshooting
 
+**`protocol mismatch: server speaks vN … client speaks vM`** — a kludge
+server from a previous install is still running. `scripts/install.sh`
+stops it for you, so you'll normally only see this after replacing the
+binary by hand (or with `KLUDGE_SKIP_SERVER_STOP=1`). Fix:
+
+```sh
+kludge server restart
+```
+
+**`timed out waiting for the kludge server to start`** — the daemon
+failed during startup. It logs to `~/.kludge/server.log`; the usual
+causes are a LanceDB directory another process still holds, or a
+bad `[router.embeddings]` backend. `kludge --standalone` runs
+single-process and will surface the same error inline.
+
 **`fetch-models: needs both release_tag and release_asset`** —
 your `~/.kludge/config.toml` was written by v2.0 (or earlier) and
 left those fields empty. Either:

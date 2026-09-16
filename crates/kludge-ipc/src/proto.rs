@@ -1,0 +1,159 @@
+//! Messages exchanged between a kludge client and the kludge server.
+//!
+//! One server process owns the state; each terminal runs a thin client
+//! that forwards input up and paints cell diffs coming down. The split
+//! follows Emacs: independent views (frames) over shared state, rather
+//! than mirrored views.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::cell::WireCell;
+
+/// Bumped whenever the shape of anything in this module changes.
+///
+/// Client and server are built from the same binary, so a mismatch
+/// means a stale daemon is still running after a rebuild — the single
+/// most likely failure while developing this. The handshake rejects it
+/// with an actionable message rather than letting the two sides
+/// misinterpret each other's bytes.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Stable identifier for a session, handed out at attach.
+pub type SessionId = u32;
+
+/// What the client's terminal can do. Probed once on the client, where
+/// the real tty lives, and sent up at attach — the server renders for
+/// this, so it must not guess from its own environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermCaps {
+    pub cols: u16,
+    pub rows: u16,
+    /// Resolved image protocol name (`kitty` / `sixel` / `iterm2` /
+    /// `halfblocks`), as produced by the client's `Picker` probe.
+    pub image_protocol: String,
+    /// Character cell size in pixels, needed to lay out inline images.
+    /// `(0, 0)` when the terminal didn't report one.
+    pub font_size: (u16, u16),
+    pub bracketed_paste: bool,
+}
+
+/// How a connecting client wants to be attached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Attach {
+    /// Start a fresh session.
+    New,
+    /// Re-attach to an existing session, keeping its tab state. Falls
+    /// back to a refusal if the id is gone.
+    Resume(SessionId),
+    /// Don't attach at all — just ask for the session list and
+    /// disconnect. Backs `kludge --list`.
+    ListOnly,
+}
+
+/// Summary of one live session, for `kludge --list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    /// Directory the session was launched from.
+    pub cwd: PathBuf,
+    /// Name of the tab currently in front.
+    pub active_tab: String,
+    /// False when the session is running with no client painting it.
+    pub attached: bool,
+    /// Seconds since the session was created.
+    pub age_secs: u64,
+}
+
+/// Work the server needs the *client* to perform, because it needs a
+/// real terminal the server does not have.
+///
+/// These map 1:1 onto the `TabAction` variants that tear down the TUI
+/// and hand the tty to a child process. In standalone mode the same
+/// operations run in-process against the local terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientOp {
+    /// Drop out of the alternate screen, run a child to completion,
+    /// then restore. Used for installers and `SuspendAndRun`.
+    SuspendAndRun {
+        program: String,
+        args: Vec<String>,
+        cwd: PathBuf,
+    },
+    /// Run `producer | fzf <args>` against the tty and report back
+    /// whatever the user picked.
+    FzfSelect {
+        producer: Vec<String>,
+        fzf_args: Vec<String>,
+        cwd: PathBuf,
+    },
+    /// `!` — suspend to an interactive shell until the user exits it.
+    ShellSuspend { shell: String, cwd: PathBuf },
+}
+
+/// Client → server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientMsg {
+    /// Always the first message on a connection.
+    Hello {
+        protocol: u32,
+        /// `CARGO_PKG_VERSION` of the client binary, for the refusal
+        /// message when protocols disagree.
+        binary_version: String,
+        term: TermCaps,
+        /// Directory the client was launched from. Becomes the
+        /// session's `SessionCtx` cwd.
+        cwd: PathBuf,
+        /// The client's `$SHELL`, for `!` suspend and the inline pty.
+        shell: String,
+        attach: Attach,
+    },
+    /// A terminal event read from the client's tty.
+    ///
+    /// `crossterm::event::Event` carries its own serde derives, and
+    /// unlike ratatui's `Color` none of them rely on `untagged`, so it
+    /// travels as-is.
+    Input(crossterm::event::Event),
+    Resize { cols: u16, rows: u16 },
+    /// Result of a [`ClientOp`] the server asked for.
+    OpResult {
+        id: u64,
+        success: bool,
+        /// Captured stdout, for `FzfSelect`. `None` when cancelled.
+        stdout: Option<String>,
+    },
+    /// Leave the session running and disconnect.
+    Detach,
+    /// Disconnecting for good.
+    Bye,
+}
+
+/// Server → client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerMsg {
+    Welcome {
+        session_id: SessionId,
+        sessions: Vec<SessionInfo>,
+    },
+    /// Attach refused — protocol mismatch, unknown session id, or a
+    /// session that is already attached elsewhere.
+    Refused { reason: String },
+    /// A batch of changed cells plus where the cursor ended up.
+    ///
+    /// ratatui's `Terminal` already diffs against its previous buffer,
+    /// so this only carries what actually changed.
+    Frame {
+        cells: Vec<(u16, u16, WireCell)>,
+        cursor: Option<(u16, u16)>,
+        cursor_visible: bool,
+    },
+    /// Throw away the local screen and expect a full repaint. Sent on
+    /// re-attach and after a resize, where diffing against a stale
+    /// buffer would leave debris.
+    Redraw,
+    /// Do this on your tty and report back with `OpResult`.
+    RunOnClient { id: u64, op: ClientOp },
+    /// The session ended (user quit); the client should exit cleanly.
+    Quit,
+}

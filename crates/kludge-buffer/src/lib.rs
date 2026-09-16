@@ -4,5 +4,8 @@
 //! highlighting, and an LSP bridge for diagnostics.
 
 mod buffer;
+pub mod shared;
 
 pub use buffer::{Buffer, EditOutcome, PendingJump, StatusKind, editor_command};
+pub use shared::{DocEntry, DocStore, SharedDocs, new_shared_docs};
+

@@ -33,6 +33,7 @@ use std::sync::{Arc, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use kludge_tab_api::SessionCtx;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::runtime::Handle;
@@ -50,7 +51,7 @@ impl AgentFactory for AzureOAuthFactory {
         "azure-oauth"
     }
 
-    fn spawn(&self, cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
+    fn spawn(&self, cfg: &AgentConfig, rt: &Handle, _ctx: &SessionCtx) -> Result<Session, String> {
         spawn(cfg, rt)
     }
 }

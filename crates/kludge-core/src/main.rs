@@ -1,13 +1,17 @@
 mod app;
 mod chat;
+mod client;
 mod fetch_models;
+mod frontend;
 mod init;
 mod keymaps;
 mod models_cmd;
 mod palette;
+mod paths;
 mod process_view;
 mod rules;
 mod runtime;
+mod server;
 mod session;
 mod sysmon;
 mod term;
@@ -44,6 +48,18 @@ fn main() -> color_eyre::Result<()> {
             let runtime = Runtime::spawn();
             return models_cmd::run(runtime.handle().clone(), &args[1..]);
         }
+        Some("server") => return run_server_cmd(&args[1..]),
+        Some("--list") | Some("-l") => {
+            return client::run(client::ClientMode::List);
+        }
+        Some("--attach") | Some("-a") => {
+            let Some(id) = args.get(1).and_then(|s| s.parse().ok()) else {
+                return Err(color_eyre::eyre::eyre!(
+                    "--attach needs a session id (see `kludge --list`)"
+                ));
+            };
+            return client::run(client::ClientMode::Attach(id));
+        }
         Some("--help") | Some("-h") => {
             print_help();
             return Ok(());
@@ -52,7 +68,30 @@ fn main() -> color_eyre::Result<()> {
             println!(":(){{:k|:l|:u|:d|:g|:e&}};: {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        _ => {}
+        // Default: behave like `emacsclient -a ''` — attach to the
+        // server, starting one first if nothing is listening.
+        None => return client::run(client::ClientMode::New),
+        Some("--standalone") => {}
+        Some(other) => {
+            return Err(color_eyre::eyre::eyre!(
+                "unknown argument {other:?} — try `kludge --help`"
+            ));
+        }
+    }
+
+    run_standalone()
+}
+
+/// The original single-process build: one terminal, one `App`, no
+/// socket. Kept as an escape hatch and as a debugging aid — it runs
+/// the same session loop the daemon does, just against a local tty.
+fn run_standalone() -> color_eyre::Result<()> {
+    if server::server_running() {
+        eprintln!(
+            "kludge: warning — a kludge server is already running. Two \
+             processes writing the same LanceDB directory is exactly what \
+             the daemon exists to avoid. Consider plain `kludge` instead."
+        );
     }
 
     let (config, config_warning) = Config::load_or_default();
@@ -71,8 +110,10 @@ fn main() -> color_eyre::Result<()> {
     let vec: Arc<dyn VectorStore> = lance;
     let (keymap, keymap_warnings) = keymaps::load();
     let config = Arc::new(config);
-    let mut app = App::new(
-        picker,
+    // Standalone mode: the session's context *is* the process
+    // environment. Under the daemon each client reports its own.
+    let ctx = kludge_tab_api::SessionCtx::from_process_env();
+    let services = Arc::new(app::Services::new(
         lsp,
         kv,
         vec,
@@ -81,7 +122,8 @@ fn main() -> color_eyre::Result<()> {
         config_warning,
         keymap,
         keymap_warnings,
-    );
+    )?);
+    let mut app = App::new_session(services, picker, ctx);
     ratatui::run(|terminal| {
         // Install our panic hook AFTER ratatui::init() has installed
         // its own. The hook chain runs LIFO on panic — we want ours
@@ -91,9 +133,39 @@ fn main() -> color_eyre::Result<()> {
         // top of main, ratatui's hook would already have run restore()
         // before ours got a chance to intervene.
         install_panic_hook();
-        app.run(terminal)
+        let mut fe = frontend::LocalFrontend::new(terminal);
+        app.run(&mut fe)
     })?;
     Ok(())
+}
+
+/// `kludge server <start|stop|status|restart>` — and the internal
+/// `--daemonize` form the client spawns.
+fn run_server_cmd(args: &[String]) -> color_eyre::Result<()> {
+    match args.first().map(String::as_str) {
+        // Spawned by the client; this process *is* the server.
+        Some("--daemonize") => server::serve(),
+        Some("start") => {
+            if server::server_running() {
+                println!("kludge server: already running");
+                return Ok(());
+            }
+            client::ensure_server_running()?;
+            client::server_status()
+        }
+        Some("stop") => client::stop_server(),
+        Some("status") | None => client::server_status(),
+        Some("restart") => {
+            // `stop_server` blocks until the old server is really gone,
+            // so the new one can bind the socket cleanly.
+            client::stop_server()?;
+            client::ensure_server_running()?;
+            client::server_status()
+        }
+        Some(other) => Err(color_eyre::eyre::eyre!(
+            "unknown `kludge server` subcommand {other:?} — expected start/stop/status/restart"
+        )),
+    }
 }
 
 fn print_help() {
@@ -101,7 +173,11 @@ fn print_help() {
         ":(){{:k|:l|:u|:d|:g|:e&}};: {} — terminal workbench\n\
          \n\
          USAGE:\n  \
-             kludge                        Launch the TUI (backed by LanceDB at ~/.kludge/lance).\n  \
+             kludge                        Attach a client, starting the server if needed.\n  \
+             kludge --list                 List running sessions.\n  \
+             kludge --attach <id>          Re-attach to a detached session.\n  \
+             kludge --standalone           Run single-process, no server (escape hatch).\n  \
+             kludge server <cmd>           start | stop | status | restart the daemon.\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
              kludge init [--force]         Interactive first-run wizard (profile + embedding backend).\n  \
@@ -269,7 +345,7 @@ fn install_tty_signal_ignores() {}
 /// stdout writes, no leak risk). Other explicit values run the probe
 /// (to capture font-size) then force the requested protocol — useful
 /// inside Zellij + a kitty-capable terminal where detection misfires.
-fn build_picker(image_protocol: &str) -> Picker {
+pub(crate) fn build_picker(image_protocol: &str) -> Picker {
     use std::io::{self, Write};
 
     let raw = image_protocol.trim().to_ascii_lowercase();

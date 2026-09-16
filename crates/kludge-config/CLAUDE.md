@@ -1,7 +1,7 @@
 # kludge-config — `~/.kludge/config.toml`
 
 Owns the schema for the kludge runtime config: chat / router /
-agents / coder / explorer / notes / yoink / toonsmith / network.
+agents / coder / explorer / notes / network.
 The crate is sync-only (file I/O via `std::fs`); profile overlay
 merge happens at load time before deserialization.
 
@@ -44,7 +44,7 @@ no-op.
 - `[[agents]]` — ollama / claude / copilot / aider / azure-oauth
   table. Each carries `models[]`, `policy`, `roles`, weight.
 - `[coder]` — index + RAG + run / ship config.
-- `[explorer]`, `[notes]`, `[yoink]`, `[toonsmith]` — per-tab.
+- `[explorer]`, `[notes]` — per-tab.
 - `[network]` — proxy / ca_bundle / extra_headers shared across
   every HTTP-style call (overridable per embedder / per agent).
 

@@ -31,7 +31,7 @@ use kludge_storage::KvStore;
 
 use kludge_config::Config;
 use crate::rules::{Rules, Severity};
-use kludge_tab_api::{Attachment, ChatContext};
+use kludge_tab_api::{Attachment, ChatContext, SessionCtx};
 
 const TREE_TRANSCRIPTS: &str = "chat/transcripts";
 const CTX_OUTPUT_LIMIT: usize = 32 * 1024;
@@ -55,15 +55,25 @@ const THINKING_LINES: &[&str] = &[
     "🕵️  searching the embedding space…",
 ];
 
-pub struct ChatPane {
-    goal: String,
-    transcript: Vec<Entry>,
+/// One session's view of the shared chat.
+///
+/// The conversation itself — transcript, agent sessions, in-flight
+/// turns, background jobs — lives in [`ChatPane`] and is shared by
+/// every client attached to this server. What sits here is the part
+/// that must *not* be shared: the half-typed input line, where this
+/// terminal has scrolled to, and the context queued up for the turn
+/// this session is about to send.
+///
+/// Without the split, typing in one terminal would appear in all of
+/// them and scrolling in one would yank the others along with it.
+#[derive(Default)]
+pub struct ChatView {
+    /// The half-composed input line.
     input: String,
 
-    agents: AgentManager,
-    config: Arc<Config>,
-    config_warning: Option<String>,
-
+    /// Routing/model overrides for the turn *this* session is about to
+    /// send. They describe a message being composed, not the
+    /// conversation, so they belong to whoever is typing.
     route_override: Option<String>,
     /// One-shot model override consumed by the next `submit_prompt`.
     /// Set by `!<agent> [model] ...` parsing; cleared after dispatch.
@@ -72,12 +82,59 @@ pub struct ChatPane {
     broadcast_next: bool,
     strategy_override: Option<BroadcastStrategy>,
     pending_attachments: Vec<Attachment>,
+    /// When true, queued attachments are cloned (not drained) on send so
+    /// they ride along with every subsequent turn until cleared via `@x`.
+    sticky_attachments: bool,
+
+    /// Scroll position within the shared transcript.
+    viewport_top: usize,
+    auto_follow: bool,
+    last_viewport_height: u16,
+    last_max_offset: usize,
+
+    /// `@`-picker UX. While open, the next keystroke is a picker action.
+    at_picker_open: bool,
+
+    /// Directory / shell of the terminal this view belongs to.
+    ///
+    /// Lives here rather than on the shared pane because it answers
+    /// "where am I": `!grep`, `!sh`, `!index`, `!ship`, `!lint` and
+    /// relative `@file` paths must resolve against the terminal that
+    /// typed them, not against whichever one happened to start the
+    /// server.
+    ctx: SessionCtx,
+}
+
+impl ChatView {
+    pub fn new(ctx: SessionCtx) -> Self {
+        Self {
+            ctx,
+            // Start pinned to the newest entry, like a terminal.
+            auto_follow: true,
+            ..Default::default()
+        }
+    }
+}
+
+pub struct ChatPane {
+    goal: String,
+    transcript: Vec<Entry>,
+
+    agents: AgentManager,
+    config: Arc<Config>,
+    config_warning: Option<String>,
 
     active_broadcast: Option<BroadcastTurn>,
     muted: BTreeSet<String>,
     next_turn_id: u64,
 
     embeddings: Option<EmbeddingsRouter>,
+    /// The process-wide embedding client, shared with the coder index.
+    /// Held so `refresh_embeddings` can build a router around the
+    /// *existing* model rather than loading a second copy — with the
+    /// bundled ONNX backend that would otherwise cost one full model
+    /// per attached client.
+    embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
 
     apply: Option<ApplyState>,
 
@@ -112,16 +169,6 @@ pub struct ChatPane {
     usage_by_agent: std::collections::BTreeMap<String, Usage>,
     session_usage: Usage,
 
-    viewport_top: usize,
-    auto_follow: bool,
-    last_viewport_height: u16,
-    last_max_offset: usize,
-
-    /// `@`-picker UX. While open, the next keystroke is a picker action.
-    at_picker_open: bool,
-    /// When true, queued attachments are cloned (not drained) on send so
-    /// they ride along with every subsequent turn until cleared via `@x`.
-    sticky_attachments: bool,
     /// Process / system snapshot source for `@p`.
     sysmon: Arc<crate::sysmon::SysMonitor>,
 }
@@ -387,6 +434,13 @@ impl ChatPane {
         kv: Arc<dyn KvStore>,
         sysmon: Arc<crate::sysmon::SysMonitor>,
         index: Arc<Index>,
+        embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
+        // Bootstrap context only, not stored: used for the initial
+        // `rules.toml` lookup and as the agent layer's default working
+        // directory. Per-command paths resolve against the *composing*
+        // session's `ChatView::ctx` instead, since this pane is shared
+        // by every attached client.
+        ctx: SessionCtx,
     ) -> Self {
         // Build the agent registry: every kind that ships in
         // `kludge-agents` (echo / acp / ollama), plus addon kinds gated
@@ -400,9 +454,14 @@ impl ChatPane {
             registry.register(Box::new(kludge_agent_azure_oauth::AzureOAuthFactory));
         }
         let registry = Arc::new(registry);
-        let agents = AgentManager::with_registry(config.clone(), rt.clone(), registry);
+        let agents = AgentManager::with_registry(
+            config.clone(),
+            rt.clone(),
+            registry,
+            ctx.clone(),
+        );
         let coder = Coder::new(config.clone());
-        let (rules, rule_warnings) = Rules::load();
+        let (rules, rule_warnings) = Rules::load(&ctx);
         let mut transcript: Vec<Entry> = Vec::new();
         if let Some(w) = &config_warning {
             transcript.push(Entry::Error(format!("config: {w}")));
@@ -421,15 +480,9 @@ impl ChatPane {
         let mut chat = Self {
             goal: goal.to_string(),
             transcript,
-            input: String::new(),
             agents,
             config,
             config_warning,
-            route_override: None,
-            next_model_override: None,
-            broadcast_next: false,
-            strategy_override: None,
-            pending_attachments: Vec::new(),
             active_broadcast: None,
             muted: BTreeSet::new(),
             next_turn_id: 1,
@@ -448,13 +501,8 @@ impl ChatPane {
             in_flight: std::collections::BTreeMap::new(),
             usage_by_agent: std::collections::BTreeMap::new(),
             session_usage: Usage::default(),
-            viewport_top: 0,
-            auto_follow: true,
-            last_viewport_height: 0,
-            last_max_offset: 0,
-            at_picker_open: false,
-            sticky_attachments: false,
             sysmon,
+            embed,
         };
         chat.refresh_embeddings();
         chat.notify_in_flight_runs();
@@ -463,7 +511,14 @@ impl ChatPane {
 
     fn refresh_embeddings(&mut self) {
         self.embeddings = if self.config.router.mode.eq_ignore_ascii_case("embeddings") {
-            Some(EmbeddingsRouter::new(self.config.router.embeddings.clone()))
+            // Reuses the shared client deliberately. One consequence:
+            // changing `[router.embeddings]` and running `!reload`
+            // won't swap the backend until the server restarts, since
+            // the model is now process-wide rather than pane-local.
+            Some(EmbeddingsRouter::from_client(
+                self.embed.clone(),
+                self.config.router.embeddings.top_k.max(1),
+            ))
         } else {
             None
         };
@@ -498,22 +553,39 @@ impl ChatPane {
         }
     }
 
-    pub fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
+    /// Advance the chat state machine by one tick: drain every
+    /// background result channel into `self`.
+    ///
+    /// Kept separate from [`ChatPane::render`] on purpose. Under the
+    /// daemon/client split the server renders once *per attached
+    /// client*, but the state machine must advance exactly once per
+    /// tick regardless of how many clients are painting (or whether
+    /// any are attached at all). The app loop calls this once per
+    /// iteration, before drawing.
+    pub fn tick(&mut self, view: &mut ChatView) {
         self.drain_agent_events();
         self.drain_apply();
-        self.drain_ctx_jobs();
+        self.drain_ctx_jobs(view);
         self.drain_index_jobs();
         self.drain_timeouts();
         self.drain_coder_test();
+    }
 
+    pub fn render(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        focused: bool,
+        view: &mut ChatView,
+    ) {
         let border_style = if focused {
             Style::default().fg(Color::LightMagenta)
         } else {
             Style::default().fg(Color::DarkGray)
         };
-        let route_label = if let Some(n) = &self.route_override {
+        let route_label = if let Some(n) = &view.route_override {
             format!("pin→{n}")
-        } else if self.broadcast_next
+        } else if view.broadcast_next
             || self.config.chat.default_routing.eq_ignore_ascii_case("broadcast")
         {
             "broadcast".into()
@@ -574,17 +646,17 @@ impl ChatPane {
                 lines.push(l);
             }
         }
-        if !self.pending_attachments.is_empty() {
-            let sticky = if self.sticky_attachments { " · 📌 sticky" } else { "" };
+        if !view.pending_attachments.is_empty() {
+            let sticky = if view.sticky_attachments { " · 📌 sticky" } else { "" };
             lines.push(Line::from(Span::styled(
                 format!(
                     "[{} attachment(s) queued{sticky} — @x or !detach to clear]",
-                    self.pending_attachments.len()
+                    view.pending_attachments.len()
                 ),
                 Style::default().fg(Color::LightYellow).italic(),
             )));
         }
-        if self.at_picker_open {
+        if view.at_picker_open {
             lines.push(Line::from(Span::styled(
                 "@-picker · p=process · @=sticky toggle · x=clear · ?=help · Esc=cancel",
                 Style::default().fg(Color::LightCyan).bold(),
@@ -595,22 +667,22 @@ impl ChatPane {
         let total_lines = total_wrapped_height(&lines, viewport_w);
         let para = Paragraph::new(lines).wrap(Wrap { trim: false });
         let max_offset = total_lines.saturating_sub(viewport_h as usize);
-        if self.auto_follow {
-            self.viewport_top = max_offset;
-        } else if self.viewport_top > max_offset {
-            self.viewport_top = max_offset;
+        if view.auto_follow {
+            view.viewport_top = max_offset;
+        } else if view.viewport_top > max_offset {
+            view.viewport_top = max_offset;
         }
-        self.last_viewport_height = viewport_h;
-        self.last_max_offset = max_offset;
+        view.last_viewport_height = viewport_h;
+        view.last_max_offset = max_offset;
         frame.render_widget(
-            para.scroll((self.viewport_top as u16, 0)),
+            para.scroll((view.viewport_top as u16, 0)),
             layout[0],
         );
-        if !self.auto_follow && max_offset > self.viewport_top {
+        if !view.auto_follow && max_offset > view.viewport_top {
             // Tiny "more below" indicator overlaid at the bottom-right.
             let hint = format!(
                 " ↓ {} more · End to follow ",
-                max_offset - self.viewport_top
+                max_offset - view.viewport_top
             );
             let w = (hint.len() as u16).min(layout[0].width);
             let area = Rect {
@@ -644,7 +716,7 @@ impl ChatPane {
         };
         let prompt = Line::from(vec![
             Span::styled("› ", Style::default().fg(arrow_color).bold()),
-            self.input.clone().into(),
+            view.input.clone().into(),
             if focused {
                 Span::styled("▏", Style::default().fg(Color::LightMagenta))
             } else {
@@ -692,6 +764,7 @@ impl ChatPane {
         &mut self,
         event: &Event,
         ctx_provider: impl FnOnce() -> Option<ChatContext>,
+        view: &mut ChatView,
     ) {
         // Bracketed-paste lands here as a single Paste event. Append
         // to the input bar — newlines preserved as `\n` so multi-line
@@ -700,7 +773,7 @@ impl ChatPane {
         // state, the existing key handler decides).
         if let Event::Paste(text) = event {
             for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
-                self.input.push(ch);
+                view.input.push(ch);
             }
             return;
         }
@@ -710,7 +783,7 @@ impl ChatPane {
         }
         if let Some(run) = self.coder_run.as_ref()
             && matches!(run.phase, CoderRunPhase::AwaitingConfirm)
-            && self.input.is_empty()
+            && view.input.is_empty()
         {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -755,62 +828,62 @@ impl ChatPane {
         }
         match key.code {
             KeyCode::Up => {
-                self.scroll_by(-1);
+                self.scroll_by(-1, view);
                 return;
             }
             KeyCode::Down => {
-                self.scroll_by(1);
+                self.scroll_by(1, view);
                 return;
             }
             KeyCode::PageUp => {
-                self.scroll_by(-(self.last_viewport_height.saturating_sub(1) as i32));
+                self.scroll_by(-(view.last_viewport_height.saturating_sub(1) as i32), view);
                 return;
             }
             KeyCode::PageDown => {
-                self.scroll_by(self.last_viewport_height.saturating_sub(1) as i32);
+                self.scroll_by(view.last_viewport_height.saturating_sub(1) as i32, view);
                 return;
             }
             KeyCode::Home => {
-                self.viewport_top = 0;
-                self.auto_follow = false;
+                view.viewport_top = 0;
+                view.auto_follow = false;
                 return;
             }
             KeyCode::End => {
-                self.auto_follow = true;
+                view.auto_follow = true;
                 return;
             }
-            KeyCode::Esc if self.at_picker_open => {
-                self.at_picker_open = false;
+            KeyCode::Esc if view.at_picker_open => {
+                view.at_picker_open = false;
                 return;
             }
-            KeyCode::Char(c) if self.at_picker_open => {
-                self.handle_picker_key(c);
-                self.at_picker_open = false;
+            KeyCode::Char(c) if view.at_picker_open => {
+                self.handle_picker_key(c, view);
+                view.at_picker_open = false;
                 return;
             }
             // `@` opens the picker only when input is empty so the user
             // can still type literal `@` mid-message. Empty-input is the
             // natural moment to "add context".
-            KeyCode::Char('@') if self.input.is_empty() => {
-                self.at_picker_open = true;
+            KeyCode::Char('@') if view.input.is_empty() => {
+                view.at_picker_open = true;
                 return;
             }
-            KeyCode::Char(c) => self.input.push(c),
+            KeyCode::Char(c) => view.input.push(c),
             KeyCode::Backspace => {
-                self.input.pop();
+                view.input.pop();
             }
             KeyCode::Enter => {
-                self.auto_follow = true;
-                let line = std::mem::take(&mut self.input);
+                view.auto_follow = true;
+                let line = std::mem::take(&mut view.input);
                 let trimmed = line.trim().to_string();
                 if trimmed.is_empty() {
                     return;
                 }
                 if let Some(rest) = trimmed.strip_prefix('!') {
                     let lazy_ctx = LazyCtx::new(ctx_provider);
-                    self.run_command(rest, lazy_ctx);
+                    self.run_command(rest, lazy_ctx, view);
                 } else {
-                    self.submit_prompt(trimmed, ctx_provider());
+                    self.submit_prompt(trimmed, ctx_provider(), view);
                 }
             }
             _ => {}
@@ -1110,7 +1183,12 @@ impl ChatPane {
         self.active_broadcast = None;
     }
 
-    fn submit_prompt(&mut self, text: String, ctx: Option<ChatContext>) {
+    fn submit_prompt(&mut self, text: String, ctx: Option<ChatContext>, view: &mut ChatView) {
+        // An agent spawned for this turn should run where the user who
+        // sent it is, not where the server happens to be. Agents
+        // already running keep their original directory.
+        self.agents.set_ctx(view.ctx.clone());
+
         // `!norag <question>` skips the per-help-role RAG
         // augmentation for this turn (useful for plain-knowledge
         // questions where the codebase chunks would just add
@@ -1132,7 +1210,7 @@ impl ChatPane {
             None
         };
 
-        let extensions = collected_extensions(&attach_ctx, &self.pending_attachments);
+        let extensions = collected_extensions(&attach_ctx, &view.pending_attachments);
         let tab_kind = attach_ctx.as_ref().map(|c| c.kind);
         let input = MatchInput {
             prompt: &text,
@@ -1140,7 +1218,7 @@ impl ChatPane {
             extensions,
         };
 
-        let (targets, explanation) = self.pick_targets(&input);
+        let (targets, explanation) = self.pick_targets(&input, view);
         if targets.is_empty() {
             self.transcript.push(Entry::Error(
                 "no agents configured — edit ~/.kludge/config.toml then !reload".into(),
@@ -1158,7 +1236,7 @@ impl ChatPane {
         let turn_id = if targets.len() > 1 {
             let id = self.next_turn_id;
             self.next_turn_id += 1;
-            let strategy = self
+            let strategy = view
                 .strategy_override
                 .unwrap_or_else(|| {
                     BroadcastStrategy::parse(&self.config.chat.broadcast_strategy)
@@ -1199,10 +1277,10 @@ impl ChatPane {
 
         // Sticky mode keeps queued attachments across turns; otherwise we
         // drain them so each prompt only carries what was just queued.
-        let attachments = if self.sticky_attachments {
-            self.pending_attachments.clone()
+        let attachments = if view.sticky_attachments {
+            view.pending_attachments.clone()
         } else {
-            std::mem::take(&mut self.pending_attachments)
+            std::mem::take(&mut view.pending_attachments)
         };
         // Consume the one-shot model override here so a stray send
         // after a per-message prompt doesn't accidentally re-use it.
@@ -1210,7 +1288,7 @@ impl ChatPane {
         // convention the user types `!<agent> [model] ...` against a
         // specific agent, so broadcasts via `!route auto` carry no
         // override.
-        let model_override = self.next_model_override.take();
+        let model_override = view.next_model_override.take();
         let mut errors: Vec<String> = Vec::new();
         for name in &targets {
             let timeout_ms = self
@@ -1251,7 +1329,7 @@ impl ChatPane {
             self.transcript.push(Entry::Error(e));
         }
 
-        self.broadcast_next = false;
+        view.broadcast_next = false;
     }
 
     fn drain_timeouts(&mut self) {
@@ -1331,8 +1409,8 @@ impl ChatPane {
         );
     }
 
-    fn pick_targets(&mut self, input: &MatchInput<'_>) -> (Vec<String>, String) {
-        if let Some(name) = &self.route_override {
+    fn pick_targets(&mut self, input: &MatchInput<'_>, view: &mut ChatView) -> (Vec<String>, String) {
+        if let Some(name) = &view.route_override {
             return (vec![name.clone()], format!("override → {name}"));
         }
         let rt = self.agents.rt().clone();
@@ -1342,7 +1420,7 @@ impl ChatPane {
             self.embeddings.as_mut(),
             &rt,
         );
-        let broadcast = self.broadcast_next
+        let broadcast = view.broadcast_next
             || self.config.chat.default_routing.eq_ignore_ascii_case("broadcast");
         if !broadcast {
             decision.primaries.truncate(1);
@@ -1357,8 +1435,8 @@ impl ChatPane {
         (decision.primaries, format!("broadcast · {}", decision.explanation))
     }
 
-    pub fn pick_agent(&self) -> Option<String> {
-        if let Some(name) = &self.route_override {
+    pub fn pick_agent(&self, view: &ChatView) -> Option<String> {
+        if let Some(name) = &view.route_override {
             return Some(name.clone());
         }
         self.config.default_agent()
@@ -1371,27 +1449,27 @@ impl ChatPane {
     /// either form. No active-tab ChatContext is attached — the
     /// caller bakes whatever it needs (paths, etc.) into the command
     /// string itself.
-    pub(crate) fn run_command_external(&mut self, raw: &str) {
+    pub(crate) fn run_command_external(&mut self, raw: &str, view: &mut ChatView) {
         let trimmed = raw.trim_start().trim_start_matches('!').trim();
         if trimmed.is_empty() {
             return;
         }
-        self.run_command(trimmed, LazyCtx::new(|| None));
+        self.run_command(trimmed, LazyCtx::new(|| None), view);
     }
 
     /// Pre-fill the chat input with `text` (without sending). Used by
     /// the cross-app command palette to drop `!<cmd> ` into the input
     /// so the user can complete arguments before pressing Enter.
-    pub(crate) fn prefill_input(&mut self, text: &str) {
-        self.input.clear();
-        self.input.push_str(text);
+    pub(crate) fn prefill_input(&mut self, text: &str, view: &mut ChatView) {
+        view.input.clear();
+        view.input.push_str(text);
     }
 
     /// Snapshot of the chat viewport for session save: where the
     /// scrollback was sitting (`viewport_top`) and whether the user
     /// was in "follow latest" mode. Cheap accessor; no I/O.
-    pub(crate) fn viewport_state(&self) -> (usize, bool) {
-        (self.viewport_top, self.auto_follow)
+    pub(crate) fn viewport_state(view: &ChatView) -> (usize, bool) {
+        (view.viewport_top, view.auto_follow)
     }
 
     /// Restore a saved viewport. Bounds-checking happens lazily —
@@ -1400,9 +1478,9 @@ impl ChatPane {
     /// will pull the viewport to the bottom regardless of the saved
     /// `top`, which is the right behavior (the saved transcript may
     /// have grown since checkpoint).
-    pub(crate) fn restore_viewport(&mut self, top: usize, auto_follow: bool) {
-        self.viewport_top = top;
-        self.auto_follow = auto_follow;
+    pub(crate) fn restore_viewport(view: &mut ChatView, top: usize, auto_follow: bool) {
+        view.viewport_top = top;
+        view.auto_follow = auto_follow;
     }
 
     /// Catalog of every chat slash-command surfaced in the command
@@ -1450,6 +1528,7 @@ impl ChatPane {
         &mut self,
         raw: &str,
         mut ctx: LazyCtx<F>,
+        view: &mut ChatView,
     ) {
         let mut parts = raw.split_whitespace();
         let cmd = parts.next().unwrap_or("");
@@ -1457,29 +1536,29 @@ impl ChatPane {
         match cmd {
             "help" => self.cmd_help(),
             "agents" => self.cmd_agents(),
-            "route" => self.cmd_route(&rest),
-            "broadcast" => self.cmd_broadcast(),
-            "attach" => self.cmd_attach(&rest),
-            "detach" => self.cmd_detach(),
+            "route" => self.cmd_route(&rest, view),
+            "broadcast" => self.cmd_broadcast(view),
+            "attach" => self.cmd_attach(&rest, view),
+            "detach" => self.cmd_detach(view),
             "ctx" => self.dump_context(ctx.take()),
-            "reload" => self.cmd_reload(),
-            "reset" => self.cmd_reset(&rest),
+            "reload" => self.cmd_reload(view),
+            "reset" => self.cmd_reset(&rest, view),
             "apply" => self.cmd_apply(&rest),
-            "strategy" => self.cmd_strategy(&rest),
-            "file" => self.cmd_file(&rest),
-            "grep" => self.cmd_grep(&rest),
-            "sh" => self.cmd_sh(&rest),
+            "strategy" => self.cmd_strategy(&rest, view),
+            "file" => self.cmd_file(&rest, view),
+            "grep" => self.cmd_grep(&rest, view),
+            "sh" => self.cmd_sh(&rest, view),
             "save" => self.cmd_save(&rest),
             "load" => self.cmd_load(&rest),
             "transcripts" => self.cmd_transcripts(),
             "cancel" => self.cmd_cancel(),
             "clear" => self.cmd_clear(),
-            "index" => self.cmd_index(&rest),
+            "index" => self.cmd_index(&rest, view),
             "search" => self.cmd_search(&rest),
             "tree" => self.cmd_tree(&rest),
-            "rules" => self.cmd_rules(&rest),
-            "lint" => self.cmd_lint(&rest),
-            "agent" => self.cmd_agent(&rest),
+            "rules" => self.cmd_rules(&rest, view),
+            "lint" => self.cmd_lint(&rest, view),
+            "agent" => self.cmd_agent(&rest, view),
             "skip" => self.cmd_skip(&rest),
             "unskip" => self.cmd_unskip(&rest),
             "usage" | "cost" => self.cmd_usage(),
@@ -1487,7 +1566,7 @@ impl ChatPane {
             "run" => self.cmd_run(&rest),
             "resume" => self.cmd_resume(&rest),
             "plan-deps" | "plandeps" => self.cmd_plan_deps(),
-            "ship" => self.cmd_ship(&rest),
+            "ship" => self.cmd_ship(&rest, view),
             other => {
                 // Per-message override: `!<agent> [model] <prompt>` or
                 // `!<agent> @<explicit-model-id> <prompt>`. Falls through
@@ -1495,8 +1574,10 @@ impl ChatPane {
                 // configured agent name. Reserved subcommands above win
                 // over agents whose name collides with them, so naming an
                 // agent `route` or `agent` is a footgun the user owns.
-                if let Some(prompt_ctx) = self.try_per_message_override(other, &rest, &mut ctx) {
-                    self.submit_prompt(prompt_ctx.0, prompt_ctx.1);
+                if let Some(prompt_ctx) =
+                    self.try_per_message_override(other, &rest, &mut ctx, view)
+                {
+                    self.submit_prompt(prompt_ctx.0, prompt_ctx.1, view);
                 } else {
                     self.transcript
                         .push(Entry::Error(format!("unknown command: !{other}")));
@@ -1515,6 +1596,7 @@ impl ChatPane {
         head: &str,
         rest: &[&str],
         ctx: &mut LazyCtx<F>,
+        view: &mut ChatView,
     ) -> Option<(String, Option<ChatContext>)> {
         let agent_cfg = self.config.agent(head)?.clone();
 
@@ -1565,12 +1647,12 @@ impl ChatPane {
 
         // Latch the one-shot route + model overrides; `submit_prompt`'s
         // dispatch path picks them up and clears them after the send.
-        self.route_override = Some(agent_cfg.name.clone());
-        self.next_model_override = model_override;
+        view.route_override = Some(agent_cfg.name.clone());
+        view.next_model_override = model_override;
         Some((prompt, ctx.take()))
     }
 
-    fn cmd_file(&mut self, rest: &[&str]) {
+    fn cmd_file(&mut self, rest: &[&str], view: &mut ChatView) {
         if rest.is_empty() {
             self.transcript
                 .push(Entry::Error("usage: !file <path>[:start[-end]]".into()));
@@ -1581,9 +1663,7 @@ impl ChatPane {
         let path = if path.is_absolute() {
             path
         } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(&path)
+            view.ctx.cwd().join(&path)
         };
         let body = match std::fs::read_to_string(&path) {
             Ok(b) => b,
@@ -1609,20 +1689,20 @@ impl ChatPane {
             "attached: {label} ({} bytes)",
             slice.len()
         )));
-        self.pending_attachments.push(Attachment::Text {
+        view.pending_attachments.push(Attachment::Text {
             label,
             body: slice,
         });
     }
 
-    fn cmd_grep(&mut self, rest: &[&str]) {
+    fn cmd_grep(&mut self, rest: &[&str], view: &ChatView) {
         if rest.is_empty() {
             self.transcript
                 .push(Entry::Error("usage: !grep <pattern>".into()));
             return;
         }
         let pat = rest.join(" ");
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = view.ctx.cwd_buf();
         let label = format!("grep {pat}");
         let (tx, rx) = std::sync::mpsc::channel::<CtxResult>();
         let pat_owned = pat.clone();
@@ -1666,7 +1746,7 @@ impl ChatPane {
         self.ctx_jobs.push(CtxJob { label, rx });
     }
 
-    fn cmd_sh(&mut self, rest: &[&str]) {
+    fn cmd_sh(&mut self, rest: &[&str], view: &ChatView) {
         if rest.is_empty() {
             self.transcript
                 .push(Entry::Error("usage: !sh <command>".into()));
@@ -1674,7 +1754,7 @@ impl ChatPane {
         }
         let command = rest.join(" ");
         let label = format!("$ {command}");
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = view.ctx.cwd_buf();
         let (tx, rx) = std::sync::mpsc::channel::<CtxResult>();
         let cmd_owned = command.clone();
         let rt = self.agents.rt().clone();
@@ -1984,7 +2064,7 @@ impl ChatPane {
         attachments.push(Attachment::Text { label, body });
     }
 
-    fn drain_ctx_jobs(&mut self) {
+    fn drain_ctx_jobs(&mut self, view: &mut ChatView) {
         if self.ctx_jobs.is_empty() {
             return;
         }
@@ -2019,7 +2099,7 @@ impl ChatPane {
             } else {
                 self.transcript.push(Entry::System(line));
             }
-            self.pending_attachments.push(Attachment::Text {
+            view.pending_attachments.push(Attachment::Text {
                 label,
                 body: res.body,
             });
@@ -2099,32 +2179,30 @@ impl ChatPane {
         }
     }
 
-    fn scroll_by(&mut self, delta: i32) {
+    fn scroll_by(&mut self, delta: i32, view: &mut ChatView) {
         if delta == 0 {
             return;
         }
-        if self.auto_follow {
-            self.viewport_top = self.last_max_offset;
-            self.auto_follow = false;
+        if view.auto_follow {
+            view.viewport_top = view.last_max_offset;
+            view.auto_follow = false;
         }
-        let next = self.viewport_top as i64 + delta as i64;
+        let next = view.viewport_top as i64 + delta as i64;
         let next = next.max(0) as usize;
-        let next = next.min(self.last_max_offset);
-        self.viewport_top = next;
-        if next >= self.last_max_offset {
-            self.auto_follow = true;
+        let next = next.min(view.last_max_offset);
+        view.viewport_top = next;
+        if next >= view.last_max_offset {
+            view.auto_follow = true;
         }
     }
 
-    fn cmd_index(&mut self, rest: &[&str]) {
+    fn cmd_index(&mut self, rest: &[&str], view: &ChatView) {
         let reset = rest.iter().any(|s| *s == "--reset");
         let path: PathBuf = rest
             .iter()
             .find(|s| !s.starts_with("--"))
             .map(|s| PathBuf::from(s))
-            .unwrap_or_else(|| {
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-            });
+            .unwrap_or_else(|| view.ctx.cwd_buf());
         if reset {
             match self.index.clear() {
                 Ok(()) => self.transcript.push(Entry::System("index reset".into())),
@@ -2231,7 +2309,7 @@ impl ChatPane {
     /// and hands it to the existing `cmd_agent` pipeline; the
     /// planner decomposes per-file naturally via multi-hop
     /// retrieval over each path.
-    fn cmd_ship(&mut self, rest: &[&str]) {
+    fn cmd_ship(&mut self, rest: &[&str], view: &ChatView) {
         let parsed = match parse_ship_args(rest) {
             Ok(p) => p,
             Err(msg) => {
@@ -2239,7 +2317,7 @@ impl ChatPane {
                 return;
             }
         };
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = view.ctx.cwd_buf();
         // Resolve paths — either the explicit list, or git output.
         let resolved: Vec<PathBuf> = match parsed.source {
             ShipSource::Paths(list) => list,
@@ -2376,10 +2454,10 @@ impl ChatPane {
                 .to_string(),
         );
         let utterance = lines.join("\n");
-        self.cmd_agent(&[utterance.as_str()]);
+        self.cmd_agent(&[utterance.as_str()], view);
     }
 
-    fn cmd_agent(&mut self, rest: &[&str]) {
+    fn cmd_agent(&mut self, rest: &[&str], view: &ChatView) {
         let dry = rest.iter().any(|s| *s == "--dry");
         let utterance: String = rest
             .iter()
@@ -2401,7 +2479,7 @@ impl ChatPane {
             return;
         }
 
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = view.ctx.cwd_buf();
         let repo_root = find_repo_root(&cwd);
         let test = self.coder.resolve_test_command(&repo_root);
         let planner = self.coder.resolve_role(CoderRole::Planner);
@@ -3370,9 +3448,9 @@ impl ChatPane {
         }
     }
 
-    fn cmd_rules(&mut self, rest: &[&str]) {
+    fn cmd_rules(&mut self, rest: &[&str], view: &ChatView) {
         if rest.first() == Some(&"reload") {
-            let (r, warnings) = Rules::load();
+            let (r, warnings) = Rules::load(&view.ctx);
             for w in &warnings {
                 self.transcript.push(Entry::Error(format!("rules: {w}")));
             }
@@ -3407,14 +3485,14 @@ impl ChatPane {
         }
     }
 
-    fn cmd_lint(&mut self, rest: &[&str]) {
+    fn cmd_lint(&mut self, rest: &[&str], view: &ChatView) {
         if self.rules.lints.is_empty() {
             self.transcript.push(Entry::System(
                 "no lints loaded · add [[lints]] to rules.toml".into(),
             ));
             return;
         }
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cwd = view.ctx.cwd_buf();
         let raw = if rest.is_empty() {
             String::new()
         } else {
@@ -3510,9 +3588,9 @@ impl ChatPane {
         }
     }
 
-    fn cmd_strategy(&mut self, rest: &[&str]) {
+    fn cmd_strategy(&mut self, rest: &[&str], view: &mut ChatView) {
         let Some(&target) = rest.first() else {
-            let cur = match self.strategy_override {
+            let cur = match view.strategy_override {
                 Some(s) => format!("override: {}", s.label()),
                 None => format!("config: {}", self.config.chat.broadcast_strategy),
             };
@@ -3521,7 +3599,7 @@ impl ChatPane {
             return;
         };
         if target == "auto" {
-            self.strategy_override = None;
+            view.strategy_override = None;
             self.transcript.push(Entry::System(
                 "broadcast strategy: auto (use config)".into(),
             ));
@@ -3529,7 +3607,7 @@ impl ChatPane {
         }
         match BroadcastStrategy::parse(target) {
             Some(s) => {
-                self.strategy_override = Some(s);
+                view.strategy_override = Some(s);
                 self.transcript.push(Entry::System(format!(
                     "broadcast strategy override: {}",
                     s.label()
@@ -4328,9 +4406,9 @@ impl ChatPane {
         }
     }
 
-    fn cmd_broadcast(&mut self) {
-        self.broadcast_next = !self.broadcast_next;
-        if self.broadcast_next {
+    fn cmd_broadcast(&mut self, view: &mut ChatView) {
+        view.broadcast_next = !view.broadcast_next;
+        if view.broadcast_next {
             self.transcript.push(Entry::System(
                 "broadcast: armed — next prompt fans out to every matching agent".into(),
             ));
@@ -4340,7 +4418,7 @@ impl ChatPane {
         }
     }
 
-    fn cmd_route(&mut self, rest: &[&str]) {
+    fn cmd_route(&mut self, rest: &[&str], view: &mut ChatView) {
         let Some(&target) = rest.first() else {
             self.transcript.push(Entry::Error(
                 "usage: !route <agent name>  |  !route auto".into(),
@@ -4348,7 +4426,7 @@ impl ChatPane {
             return;
         };
         if target == "auto" {
-            self.route_override = None;
+            view.route_override = None;
             self.transcript.push(Entry::System("route: auto".into()));
             return;
         }
@@ -4357,12 +4435,12 @@ impl ChatPane {
                 .push(Entry::Error(format!("unknown agent: {target}")));
             return;
         }
-        self.route_override = Some(target.to_string());
+        view.route_override = Some(target.to_string());
         self.transcript
             .push(Entry::System(format!("route pinned: {target}")));
     }
 
-    fn cmd_attach(&mut self, rest: &[&str]) {
+    fn cmd_attach(&mut self, rest: &[&str], view: &mut ChatView) {
         if rest.is_empty() {
             self.transcript
                 .push(Entry::Error("usage: !attach <path>".into()));
@@ -4373,9 +4451,7 @@ impl ChatPane {
         let path = if path.is_absolute() {
             path
         } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(path)
+            view.ctx.cwd().join(path)
         };
         if !path.exists() {
             self.transcript
@@ -4383,20 +4459,20 @@ impl ChatPane {
             return;
         }
         let display = path.display().to_string();
-        self.pending_attachments
+        view.pending_attachments
             .push(Attachment::File { path, range: None });
         self.transcript
             .push(Entry::System(format!("attached: {display}")));
     }
 
-    fn cmd_detach(&mut self) {
-        if self.pending_attachments.is_empty() {
+    fn cmd_detach(&mut self, view: &mut ChatView) {
+        if view.pending_attachments.is_empty() {
             self.transcript
                 .push(Entry::System("no queued attachments".into()));
             return;
         }
-        let n = self.pending_attachments.len();
-        self.pending_attachments.clear();
+        let n = view.pending_attachments.len();
+        view.pending_attachments.clear();
         self.transcript
             .push(Entry::System(format!("cleared {n} attachment(s)")));
     }
@@ -4404,11 +4480,11 @@ impl ChatPane {
     /// One keystroke after `@` opened the picker. Each branch stays
     /// silent unless something happened (queues an attachment, toggles a
     /// mode, or shows help in the transcript).
-    fn handle_picker_key(&mut self, c: char) {
+    fn handle_picker_key(&mut self, c: char, view: &mut ChatView) {
         match c {
             '@' => {
-                self.sticky_attachments = !self.sticky_attachments;
-                let on = self.sticky_attachments;
+                view.sticky_attachments = !view.sticky_attachments;
+                let on = view.sticky_attachments;
                 self.transcript.push(Entry::System(
                     if on {
                         "sticky attachments: ON (cleared with @x)".into()
@@ -4426,13 +4502,13 @@ impl ChatPane {
                     snap.cpu_total,
                     snap.mem_pct
                 );
-                self.pending_attachments.push(Attachment::Text {
+                view.pending_attachments.push(Attachment::Text {
                     label: label.clone(),
                     body,
                 });
                 self.transcript.push(Entry::System(format!("attached: {label}")));
             }
-            'x' => self.cmd_detach(),
+            'x' => self.cmd_detach(view),
             '?' => {
                 self.transcript.push(Entry::System(
                     "@-picker — p: process snapshot · @: toggle sticky · x: clear queued · ?: this help · Esc: cancel".into(),
@@ -4462,7 +4538,7 @@ impl ChatPane {
         }
     }
 
-    fn cmd_reload(&mut self) {
+    fn cmd_reload(&mut self, view: &ChatView) {
         let (cfg, warn) = Config::load_or_default();
         let cfg = Arc::new(cfg);
         self.config = cfg.clone();
@@ -4474,7 +4550,7 @@ impl ChatPane {
             self.transcript
                 .push(Entry::Error(format!("config: {w}")));
         }
-        let (rules, rule_warnings) = Rules::load();
+        let (rules, rule_warnings) = Rules::load(&view.ctx);
         for w in &rule_warnings {
             self.transcript.push(Entry::Error(format!("rules: {w}")));
         }
@@ -4488,14 +4564,14 @@ impl ChatPane {
         )));
     }
 
-    fn cmd_reset(&mut self, rest: &[&str]) {
+    fn cmd_reset(&mut self, rest: &[&str], view: &ChatView) {
         if rest.first() == Some(&"all") {
             let n = self.agents.reset_all();
             self.transcript
                 .push(Entry::System(format!("dropped {n} session(s)")));
             return;
         }
-        let Some(target) = self.pick_agent() else {
+        let Some(target) = self.pick_agent(view) else {
             self.transcript
                 .push(Entry::Error("no agent picked".into()));
             return;

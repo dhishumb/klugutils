@@ -4,6 +4,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
+use kludge_tab_api::SessionCtx;
 use tokio::runtime::Handle;
 
 use kludge_config::AgentConfig;
@@ -17,7 +18,7 @@ impl AgentFactory for EchoFactory {
     fn kind(&self) -> &str {
         "echo"
     }
-    fn spawn(&self, cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
+    fn spawn(&self, cfg: &AgentConfig, rt: &Handle, _ctx: &SessionCtx) -> Result<Session, String> {
         Ok(spawn(cfg, rt))
     }
 }
