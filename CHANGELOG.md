@@ -13,6 +13,22 @@ changes, and `kludge --standalone` preserves the old behaviour, but
 "what happens when I type kludge" is different enough to warrant the
 major bump.
 
+### Changed
+
+- **Chat starts collapsed.** The inline terminal was already hidden, so
+  a fresh session is now all tab. `<leader> c` (or `\`) brings chat up.
+- **`<leader> c` / `<leader> s` cycle the chat pane and the inline
+  terminal**, from any tab. `<leader>` is `[editor] leader` (space by
+  default) — the same prefix the editor already uses, so there's one
+  key to learn. The shell owns the chord for tabs that don't capture
+  input; the editor owns it when buffers are open and posts
+  `TabAction::CycleChat` / `CycleTerminal` back. `\` and `` ` `` still
+  work as aliases.
+- New `Tab::reserves_key`, so a tab can keep a key the shell would
+  otherwise hold as a chord prefix. The Files tab reserves `Space`,
+  which marks the entry under the cursor and has to act on the press —
+  so the leader chord doesn't apply there and the aliases are the way in.
+
 ### Fixed
 
 - A daemon that dies during startup now reports **why**, inline. It runs

@@ -259,9 +259,22 @@ collide with the multiplexer's keymap.
 | `i`            | Focus chat input                        |
 | `<leader> i` (editor) | Focus chat input from inside a buffer    |
 | `Esc`          | Defocus chat input → return to tab      |
-| `\`            | Collapse / expand chat pane             |
+| `<leader> c`   | Cycle chat: collapsed → normal → maximized (alias: `\`) |
+| `<leader> s`   | Cycle inline terminal: hidden → normal → maximized (alias: `` ` ``) |
 | `!`            | Suspend to `$SHELL` (exit shell to return) |
 | `~`            | Toggle the system / process popup overlay |
+
+`<leader>` is the global chord prefix (`[editor] leader`, space by
+default). The shell owns it for tabs that don't capture input; the
+editor owns it when buffers are open and posts `TabAction::CycleChat` /
+`CycleTerminal` back, so the same chord works either way.
+
+One exception: a tab can claim the prefix key via `Tab::reserves_key`
+when it acts on the bare press. The Files tab does, because `Space`
+marks the entry under the cursor — so use `\` / `` ` `` there.
+
+Chat and the inline terminal both start hidden; a fresh session is all
+tab.
 
 Per-tab keys (vim motions, ex commands, fold chords, …) live in each
 tab's `CLAUDE.md` and source.

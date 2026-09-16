@@ -20,10 +20,17 @@ shows the same data, scoped to the current focused widget.
 | `Alt+P`        | Cross-app command palette (App / Tab / Chat entries) |
 | `i`            | Focus chat input                                    |
 | `Esc`          | Leave chat / terminal focus                         |
-| `\`            | Cycle chat pane: collapsed → normal → maximized     |
-| `` ` ``        | Cycle inline pty terminal: hidden → normal → maximized (state preserved) |
+| `<leader> c`   | Cycle chat pane: collapsed → normal → maximized (alias: `\`) |
+| `<leader> s`   | Cycle inline pty terminal: hidden → normal → maximized, state preserved (alias: `` ` ``) |
 | `!`            | Suspend kludge to `$SHELL`                          |
 | `~`            | Toggle the system / process popup                   |
+
+`<leader>` is the global chord prefix — `[editor] leader`, space by
+default — and works from every tab, including inside an editor buffer.
+The exception is the Files tab, where `Space` marks the entry under the
+cursor; use the `\` / `` ` `` aliases there.
+
+Chat and the inline terminal both start hidden.
 
 ## Files tab — browse
 

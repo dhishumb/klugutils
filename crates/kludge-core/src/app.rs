@@ -105,6 +105,13 @@ pub struct App {
     /// the process environment in standalone mode; under the daemon
     /// each attached client supplies its own.
     ctx: SessionCtx,
+    /// The global chord prefix, from `[editor] leader`. Shared with the
+    /// editor's own leader so there's one key to learn.
+    leader: char,
+    /// True between the leader key and the key it modifies. Only ever
+    /// set for tabs that don't capture input — inside an editor buffer
+    /// the editor owns the chord and posts a `TabAction` instead.
+    leader_pending: bool,
 }
 
 /// Chat-pane visibility. `\` cycles Collapsed → Normal → Maximized.
@@ -259,6 +266,7 @@ impl App {
         } = &*services;
         let (kv, vec, rt) = (kv.clone(), vec.clone(), rt.clone());
         let (lsp, config, index) = (lsp.clone(), config.clone(), index.clone());
+        let leader = config.editor.leader_char();
         let (embed_client, sysmon) = (embed.clone(), sysmon.clone());
         let keymap = keymap.clone();
 
@@ -349,7 +357,10 @@ impl App {
             chat,
             chat_view,
             chat_focused: false,
-            chat_state: ChatState::Normal,
+            // Chat starts out of the way; `<leader> c` (or `\`) opens
+            // it. The inline terminal is likewise hidden until asked
+            // for, so a fresh session is all tab.
+            chat_state: ChatState::Collapsed,
             terminal: None,
             terminal_state: TerminalState::Hidden,
             term_focused: false,
@@ -365,6 +376,8 @@ impl App {
             keymap,
             palette: None,
             kv,
+            leader,
+            leader_pending: false,
             ctx,
         }
     }
@@ -551,6 +564,12 @@ impl App {
                     TabAction::FocusChat => {
                         self.focus_chat();
                     }
+                    TabAction::CycleChat => {
+                        self.cycle_chat_state();
+                    }
+                    TabAction::CycleTerminal => {
+                        self.cycle_terminal_state();
+                    }
                     TabAction::IndexProject(root) => {
                         self.chat.lock().unwrap().start_background_index(root);
                     }
@@ -660,7 +679,7 @@ impl App {
                         Style::default().fg(Color::DarkGray).italic(),
                     ),
                     Span::styled(
-                        "— \\ cycles · ` for terminal · i to focus chat",
+                        "— <leader>c cycles · <leader>s terminal · i to focus chat",
                         Style::default().fg(Color::DarkGray),
                     ),
                 ])),
@@ -722,8 +741,8 @@ impl App {
             push("?", "help", true, &mut spans);
             push("q", "quit", true, &mut spans);
             push("i", "chat", true, &mut spans);
-            push("\\", "chat size", true, &mut spans);
-            push("`", "term size", true, &mut spans);
+            push("␣c", "chat size", true, &mut spans);
+            push("␣s", "term size", true, &mut spans);
             push("~", "system", true, &mut spans);
             push("!", "shell", true, &mut spans);
             push("Tab", "cycle", true, &mut spans);
@@ -881,6 +900,29 @@ impl App {
                 }
             }
             self.tabs[self.active].handle_event(evt);
+            return;
+        }
+
+        // Global leader chord. Only reachable when the active tab
+        // isn't capturing input — inside an editor buffer the editor
+        // owns `<leader>` and posts a `TabAction` back to us instead,
+        // so the same chord works everywhere without the shell ever
+        // stealing a space the user meant to type.
+        if std::mem::take(&mut self.leader_pending) {
+            match key.code {
+                KeyCode::Char('c') => self.cycle_chat_state(),
+                KeyCode::Char('s') => self.cycle_terminal_state(),
+                // Anything else cancels the chord. The key is then
+                // dropped rather than re-dispatched, so a mistyped
+                // chord can't fire something destructive.
+                _ => {}
+            }
+            return;
+        }
+        if key.code == KeyCode::Char(self.leader)
+            && !self.tabs[self.active].reserves_key(&key.code)
+        {
+            self.leader_pending = true;
             return;
         }
 
@@ -1302,8 +1344,14 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ("q", "Quit"),
                 ("i", "Focus chat input"),
                 ("Esc", "Defocus chat or terminal → return to tab"),
-                ("\\", "Cycle chat: collapsed → normal → maximized"),
-                ("`", "Cycle terminal: hidden → normal → maximized (state preserved)"),
+                (
+                    "<leader> c",
+                    "Cycle chat: collapsed → normal → maximized (also `\\`)",
+                ),
+                (
+                    "<leader> s",
+                    "Cycle terminal: hidden → normal → maximized, state preserved (also `` ` ``)",
+                ),
                 ("!", "Suspend to $SHELL (exit shell to return)"),
                 ("Tab / S-Tab", "Cycle tabs"),
                 ("1..9", "Jump to tab N"),

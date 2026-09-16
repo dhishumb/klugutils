@@ -2670,6 +2670,19 @@ impl EditorTab {
     fn handle_leader_key(&mut self, code: KeyCode) -> bool {
         let area = Rect::new(0, 0, 200, 60); // best-effort; resize-aware nav uses last frame's area
         match code {
+            // `<leader> c` / `<leader> s` — cycle the shell's chat pane
+            // and inline terminal. The app shell handles this chord
+            // itself for tabs that don't capture input; we're the tab
+            // that does, so we post the action back instead. Same keys
+            // either way.
+            KeyCode::Char('c') => {
+                self.pending_action = Some(TabAction::CycleChat);
+                true
+            }
+            KeyCode::Char('s') => {
+                self.pending_action = Some(TabAction::CycleTerminal);
+                true
+            }
             // `<leader> o` — toggle the debug-output panel that
             // tails ~/.kludge/dap.log entries plus the program's
             // own stdout/stderr (via DAP Output events).
@@ -2795,6 +2808,16 @@ impl EditorTab {
 
     fn handle_leader_key_explorer(&mut self, code: KeyCode) -> bool {
         match code {
+            // Same shell-pane chords as the buffer panes, so the keys
+            // don't change meaning depending on where focus sits.
+            KeyCode::Char('c') => {
+                self.pending_action = Some(TabAction::CycleChat);
+                true
+            }
+            KeyCode::Char('s') => {
+                self.pending_action = Some(TabAction::CycleTerminal);
+                true
+            }
             KeyCode::Char('l') => {
                 // Return focus to the panes (first leaf).
                 self.explorer_focused = false;

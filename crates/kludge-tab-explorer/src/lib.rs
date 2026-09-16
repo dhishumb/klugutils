@@ -811,6 +811,13 @@ impl Tab for ExplorerTab {
         self.edit.is_some() || self.prompt.is_some()
     }
 
+    /// `Space` marks the entry under the cursor, and marking has to
+    /// happen on the press — so the shell can't hold it as a chord
+    /// prefix here.
+    fn reserves_key(&self, code: &KeyCode) -> bool {
+        matches!(code, KeyCode::Char(' '))
+    }
+
     fn take_pending_action(&mut self) -> Option<TabAction> {
         self.pending_action.take()
     }
