@@ -31,3 +31,11 @@ __debug_bin*
 .aider.chat.history.md
 .aider.input.history
 .aider.tags.cache.v*
+
+# Work-machine scratch. The porting prompts (work/port-from-work.md,
+# work/copilot-instructions.md) ARE tracked — the work box gets them by
+# fetching origin. These are machine-specific or work-internal and
+# deliberately stay out of the public repo.
+work/config.toml
+work/keymaps.toml
+work/azure-oauth-integration.instructions.md
