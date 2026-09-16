@@ -317,6 +317,22 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     crate::mux::toggle_sync(s, &storage, conn_id).await?;
                 }
             }
+            ClientMsg::MovePaneTo {
+                pane,
+                session: target,
+                window,
+            } => {
+                if let Some(s) = &session {
+                    let res = {
+                        let mut m = mux.lock().await;
+                        m.move_pane_to(s, pane, &target, window).await
+                    };
+                    if let Err(e) = res {
+                        send(&writer, &ServerMsg::Error(format!("move pane: {e}"))).await?;
+                    }
+                }
+            }
+
             ClientMsg::BreakPane { pane } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();
@@ -696,6 +712,23 @@ async fn pump_events(
                 // gets the layout from its own point of view instead.
                 let snap = session.lock().await.snapshot_for(conn_id);
                 if send(&writer, &ServerMsg::Layout(snap)).await.is_err() {
+                    break;
+                }
+            }
+            Ok(SessionEvent::PaneAdopted(pane)) => {
+                // The pane arrives with a screenful of output already on
+                // it, so send the same clean re-render an attach would.
+                let bytes = {
+                    let s = session.lock().await;
+                    s.panes
+                        .get(&pane)
+                        .and_then(|p| p.term.lock().ok().map(|t| t.dump_state()))
+                };
+                if let Some(bytes) = bytes
+                    && send(&writer, &ServerMsg::PaneReplay { pane, bytes })
+                        .await
+                        .is_err()
+                {
                     break;
                 }
             }

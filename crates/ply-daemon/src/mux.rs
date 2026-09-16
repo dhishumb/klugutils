@@ -29,6 +29,11 @@ pub enum SessionEvent {
     /// The layout changed; each client pulls its own view via
     /// `Session::snapshot_for`.
     Layout,
+    /// A pane arrived from elsewhere with a screen already full of
+    /// output. New panes need no replay — they have nothing on them yet —
+    /// but a moved one would render blank until it happened to print
+    /// again, so its clients are told to re-render it.
+    PaneAdopted(PaneId),
     PaneExit(PaneId, Option<i32>),
 }
 
@@ -45,6 +50,15 @@ pub struct SpawnOpts<'a> {
     pub replay: Option<&'a [u8]>,
 }
 
+/// Publish on whichever session currently owns the pane. A poisoned lock
+/// would mean a panic while retargeting; dropping the event is better than
+/// taking the reader thread down with it.
+fn send_event(events: &Arc<std::sync::Mutex<broadcast::Sender<SessionEvent>>>, ev: SessionEvent) {
+    if let Ok(tx) = events.lock() {
+        let _ = tx.send(ev);
+    }
+}
+
 pub struct Pane {
     #[allow(dead_code)]
     pub id: PaneId,
@@ -56,6 +70,11 @@ pub struct Pane {
     /// `term.dump_state()` — a clean re-render — instead of raw output
     /// bytes, so a client never starts mid-escape-sequence.
     pub term: Arc<std::sync::Mutex<ply_term::Term>>,
+    /// Where this pane's output goes. Behind a handle the reader thread
+    /// re-reads on every chunk, rather than a `Sender` cloned once at
+    /// spawn, because a pane can be moved to a different session while
+    /// its process keeps running — and its output has to follow it.
+    events: Arc<std::sync::Mutex<broadcast::Sender<SessionEvent>>>,
 }
 
 impl Pane {
@@ -312,8 +331,9 @@ impl Pane {
         // PTY reader: blocking thread (portable-pty is sync). Feeds the
         // daemon-side terminal and publishes Output. When the reader EOFs,
         // it waits on the child and publishes PaneExit.
+        let events = Arc::new(std::sync::Mutex::new(events_tx));
         {
-            let events_tx = events_tx.clone();
+            let events = events.clone();
             let term = term.clone();
             let child_slot = child_slot.clone();
             std::thread::Builder::new()
@@ -352,7 +372,7 @@ impl Pane {
                                     let _ = t.take_responses();
                                     let _ = t.drain_kitty_images();
                                 }
-                                let _ = events_tx.send(SessionEvent::Output(id, chunk));
+                                send_event(&events, SessionEvent::Output(id, chunk));
                             }
                             Err(_) => break,
                         }
@@ -366,7 +386,7 @@ impl Pane {
                         Some(mut c) => c.wait().ok().map(|s| s.exit_code() as i32),
                         None => None,
                     };
-                    let _ = events_tx.send(SessionEvent::PaneExit(id, status));
+                    send_event(&events, SessionEvent::PaneExit(id, status));
                 })
                 .context("spawn pty reader thread")?;
         }
@@ -377,7 +397,17 @@ impl Pane {
             master: Arc::new(Mutex::new(pair.master)),
             child: child_slot,
             term,
+            events,
         })
+    }
+
+    /// Point this pane's output at a different session's event bus. Called
+    /// when the pane is moved; the PTY, the child and the screen are
+    /// untouched, only where the bytes are published changes.
+    pub fn retarget(&self, tx: broadcast::Sender<SessionEvent>) {
+        if let Ok(mut slot) = self.events.lock() {
+            *slot = tx;
+        }
     }
 
     /// Working directory of the pane's foreground process (the shell, or
@@ -773,6 +803,53 @@ impl Session {
         true
     }
 
+    /// Take a live pane out of this session, keeping it alive, for a move
+    /// into another window or session. Unlike `remove_pane` the `Arc` is
+    /// handed back rather than dropped, so the PTY and the process on the
+    /// other end of it survive the journey.
+    ///
+    /// Refuses to move the last pane of a single-window session: the move
+    /// would leave a session with nothing in it, which is worse than
+    /// telling you no.
+    pub fn detach_pane(&mut self, id: PaneId) -> Option<(Arc<Pane>, Option<String>)> {
+        if self.windows.len() == 1 && self.windows[0].all_panes().len() == 1 {
+            return None;
+        }
+        let pane = self.panes.get(&id).cloned()?;
+        if !self.remove_pane(id) {
+            return None;
+        }
+        Some((pane, self.pane_names.remove(&id)))
+    }
+
+    /// Take in a pane from elsewhere, splitting it into `window`'s focused
+    /// pane. Side by side, like `⌘d` — a moved pane arrives the way a new
+    /// one would, and `⌘; space` or move mode rearranges it from there.
+    pub fn adopt_pane(
+        &mut self,
+        pane: Arc<Pane>,
+        window: usize,
+        name: Option<String>,
+    ) -> Result<()> {
+        let wi = window.min(self.windows.len().saturating_sub(1));
+        let Some(w) = self.windows.get_mut(wi) else {
+            anyhow::bail!("session has no windows");
+        };
+        let id = pane.id;
+        let anchor = w.focused;
+        if !w.tree.split(anchor, id, SplitDir::Vertical) {
+            anyhow::bail!("couldn't place the pane in tab {}", wi + 1);
+        }
+        w.focused = id;
+        // A zoom showing some other pane would hide the arrival entirely.
+        w.zoomed = None;
+        self.panes.insert(id, pane);
+        if let Some(n) = name {
+            self.pane_names.insert(id, n);
+        }
+        Ok(())
+    }
+
     /// Name for a new window: the lowest unused number.
     fn next_window_name(&self) -> String {
         let mut n = self.windows.len() + 1;
@@ -1074,6 +1151,85 @@ impl Mux {
             let s = s.lock().await;
             persist_with_replay(&self.storage, &s);
         }
+    }
+
+    /// Move a live pane into `window` of `to_name` — another tab of the
+    /// same session, or a tab of a different one — with its process still
+    /// running.
+    ///
+    /// A pane's PTY lives in `Session::panes`, independent of which
+    /// window's tree points at it, so the move is bookkeeping plus one
+    /// retarget: the reader thread publishes through a handle, and
+    /// swapping it is what makes the output follow the pane to its new
+    /// session's clients.
+    ///
+    /// The two sessions are locked one at a time, never together — this
+    /// runs under the mux lock, and holding two session locks at once is
+    /// how you write a deadlock.
+    pub async fn move_pane_to(
+        &mut self,
+        from: &Arc<Mutex<Session>>,
+        pane: PaneId,
+        to_name: &str,
+        window: usize,
+    ) -> Result<()> {
+        let (from_name, rows, cols) = {
+            let s = from.lock().await;
+            (s.name.clone(), s.rows, s.cols)
+        };
+        // The target may only exist on disk; bring it up so there is
+        // something to move into. Sized from the source, which the target
+        // corrects for its own clients on their next resize.
+        let to = self.get_or_create(to_name, rows, cols)?;
+        let same_session = from_name == to_name;
+        if same_session {
+            let s = from.lock().await;
+            if s.window_of(pane) == Some(window.min(s.windows.len().saturating_sub(1))) {
+                anyhow::bail!("pane is already in that tab");
+            }
+        }
+
+        let (moved, label) = {
+            let mut s = from.lock().await;
+            s.detach_pane(pane)
+                .ok_or_else(|| anyhow::anyhow!("can't move a session's only pane"))?
+        };
+
+        // Retarget before adopting: between the two the pane belongs to
+        // nobody, and output published to a session that doesn't list it
+        // yet is ignored, whereas output published to the session it just
+        // left would be drawn in the wrong window.
+        let (to_tx, to_rows, to_cols) = {
+            let s = to.lock().await;
+            (s.events_tx.clone(), s.rows, s.cols)
+        };
+        if !same_session {
+            moved.retarget(to_tx);
+            moved.resize(to_rows, to_cols).await;
+        }
+
+        {
+            let mut s = to.lock().await;
+            if let Err(e) = s.adopt_pane(moved.clone(), window, label) {
+                // Put it back rather than lose a running process.
+                drop(s);
+                let mut src = from.lock().await;
+                let _ = src.adopt_pane(moved, 0, None);
+                layout_changed(&src, &self.storage).await;
+                return Err(e);
+            }
+        }
+
+        {
+            let s = from.lock().await;
+            layout_changed(&s, &self.storage).await;
+        }
+        {
+            let s = to.lock().await;
+            layout_changed(&s, &self.storage).await;
+            let _ = s.events_tx.send(SessionEvent::PaneAdopted(pane));
+        }
+        Ok(())
     }
 
     pub fn snapshot_handles(&self) -> Vec<(String, Arc<Mutex<Session>>)> {

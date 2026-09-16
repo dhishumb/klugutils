@@ -13,8 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// is the only thing standing between an upgrade and a silently dead
 /// window. History: 1 = v0.1.0–v1.0.0; 2 = VersionMismatch + cwds;
 /// 3 = SendInputTo / Ack; 4 = windows (tabs), zoom, sync, break pane; 5 = SwapPane; 6 = floating panes; 7 = layout presets; 8 = stacked panes; 9 = SplitPaneIn;
-/// 10 = per-tab pane lists in SessionInfo.
-pub const PROTOCOL_VERSION: u32 = 10;
+/// 10 = per-tab pane lists in SessionInfo; 11 = MovePaneTo.
+pub const PROTOCOL_VERSION: u32 = 11;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -366,6 +366,18 @@ pub enum ClientMsg {
         pane: PaneId,
         dw: i16,
         dh: i16,
+    },
+    /// Move `pane` into `window` of `session` — another tab of this
+    /// session, or a tab of an entirely different one — keeping the
+    /// process running. It is split into that window's focused pane.
+    /// Naming the session by string rather than assuming "the one I'm
+    /// attached to" is what lets the picker offer every session at once.
+    ///
+    /// Appended, not inserted: postcard encodes variants by index.
+    MovePaneTo {
+        pane: PaneId,
+        session: String,
+        window: usize,
     },
 }
 

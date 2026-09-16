@@ -413,6 +413,10 @@ struct FinderState {
     /// Preview text for the highlighted item, keyed by its item index so
     /// it is only re-read when the highlight moves.
     preview: Option<(usize, String)>,
+    /// When `Some`, the sessions picker is choosing a destination for this
+    /// pane rather than a session to attach to: Enter moves it there and
+    /// leaves you where you are.
+    move_pane: Option<PaneId>,
 }
 
 const FINDER_VISIBLE_ROWS: usize = 10;
@@ -438,6 +442,7 @@ impl FinderState {
             selected: 0,
             pending: false,
             preview: None,
+            move_pane: None,
         }
     }
 
@@ -457,6 +462,7 @@ impl FinderState {
             selected: 0,
             pending: false,
             preview: None,
+            move_pane: None,
         }
     }
 
@@ -476,6 +482,7 @@ impl FinderState {
             selected: 0,
             pending: false,
             preview: None,
+            move_pane: None,
         }
     }
 
@@ -495,6 +502,15 @@ impl FinderState {
             selected: 0,
             pending: true,
             preview: None,
+            move_pane: None,
+        }
+    }
+
+    /// The sessions picker in "where should this pane go" mode.
+    fn new_move_pane(pane: PaneId) -> Self {
+        Self {
+            move_pane: Some(pane),
+            ..Self::new_sessions()
         }
     }
 
@@ -2193,6 +2209,14 @@ impl State {
                         "↑↓ preview live · Enter keep · Esc revert · [theme] preset = \"<name>\" makes it stick",
                     ),
                 };
+                // Same list, different question — say so, because "Enter
+                // attach" and "Enter move the pane here" are very
+                // different things to do by reflex.
+                let footer = if fs.move_pane.is_some() {
+                    Some("Enter move the pane here · Tab expand tabs · Esc cancel")
+                } else {
+                    footer
+                };
                 let kind_hint = match fs.kind {
                     FinderKind::Files => FinderKindHint::Files,
                     FinderKind::Ripgrep => FinderKindHint::Ripgrep,
@@ -2201,7 +2225,11 @@ impl State {
                 };
                 Some(FinderOverlay {
                     kind: kind_hint,
-                    kind_label: fs.kind.label(),
+                    kind_label: if fs.move_pane.is_some() {
+                        "move pane to"
+                    } else {
+                        fs.kind.label()
+                    },
                     input: fs.input.as_str(),
                     cursor_col: fs.input[..fs.cursor].chars().count(),
                     visible,
@@ -2690,6 +2718,15 @@ impl State {
             Action::Sessions => {
                 let _ = self.commands.send(ClientMsg::ListSessions);
                 self.mode = Mode::Finder(FinderState::new_sessions());
+                self.blink_anchor = Instant::now();
+            }
+            Action::MovePaneTo => {
+                let p = match need_pane(pane) {
+                    Ok(p) => p,
+                    Err(e) => return Some(e),
+                };
+                let _ = self.commands.send(ClientMsg::ListSessions);
+                self.mode = Mode::Finder(FinderState::new_move_pane(p));
                 self.blink_anchor = Instant::now();
             }
             Action::Diff(args) => {
@@ -4333,6 +4370,41 @@ impl State {
             FinderKind::Sessions => {
                 let (cols, rows) = self.renderer.grid_size_with_hint(self.hint_visible);
                 let row = fs.rows.get(idx).copied();
+                // "Move this pane where?" rather than "attach where?": the
+                // highlighted row names a destination tab, the pane goes
+                // there with whatever it is running, and you stay put.
+                if let Some(moving) = fs.move_pane {
+                    let dest = match row {
+                        Some(SessionRowKind::Session(si)) => fs
+                            .sessions
+                            .get(si)
+                            // No tab picked, so the session's own active one.
+                            .map(|info| {
+                                let wi = info.windows.iter().position(|w| w.active).unwrap_or(0);
+                                (info.name.clone(), wi)
+                            }),
+                        Some(SessionRowKind::Tab(si, wi))
+                        | Some(SessionRowKind::Pane(si, wi, _)) => {
+                            fs.sessions.get(si).map(|info| (info.name.clone(), wi))
+                        }
+                        // Typing a name that matches nothing would mean
+                        // moving into a session that doesn't exist yet;
+                        // the daemon creates it, so let it through.
+                        None => {
+                            let typed = fs.input.trim();
+                            (!typed.is_empty()).then(|| (typed.to_string(), 0))
+                        }
+                    };
+                    if let Some((session, window)) = dest {
+                        let _ = self.commands.send(ClientMsg::MovePaneTo {
+                            pane: moving,
+                            session,
+                            window,
+                        });
+                    }
+                    // The caller drops us back to the terminal.
+                    return;
+                }
                 match row {
                     // Session row: attach (creating if needed).
                     Some(SessionRowKind::Session(si)) => {
@@ -5558,6 +5630,10 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         HintChip {
             key: "Break the pane out into its own tab",
             desc: "⌘; b",
+        },
+        HintChip {
+            key: "Move the pane to another tab or session",
+            desc: "⌘; M  — the picker opens; Enter on a session or tab sends the pane there, still running, and leaves you where you are",
         },
         HintChip {
             key: "Type into every pane of the tab at once",

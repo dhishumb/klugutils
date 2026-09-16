@@ -6,6 +6,21 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **Move a running pane to another tab — or another session — with
+  `⌘; M`.** The sessions picker opens and asks where it should go;
+  Enter on a session sends it to that session's active tab, Enter on a
+  tab row sends it to exactly that tab, and you stay where you are. The
+  process keeps running throughout: a pane's PTY lives in its session's
+  pane map rather than in a window tree, so the move is bookkeeping
+  plus pointing the pane's output at its new session's clients. The
+  screen is re-rendered on arrival instead of sitting blank until the
+  program next prints. A session that exists only on disk is brought up
+  to receive the pane. Moving a single-window session's last pane is
+  refused — it would leave a session with nothing in it. Protocol
+  version 11 (`MovePaneTo`).
+
 ## [1.3.0] — 2026-09-15
 
 ### Fixed

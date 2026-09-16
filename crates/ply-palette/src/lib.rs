@@ -162,6 +162,8 @@ pub enum Action {
     ToggleSync,
     Zoom,
     BreakPane,
+    /// Open the session picker to choose where the focused pane goes.
+    MovePaneTo,
     MoveTab(Direction),
     /// Swap the focused pane with its neighbour (`None` = next in order).
     MovePane(Option<Direction>),
@@ -249,6 +251,7 @@ impl Action {
             ToggleSync => "sync input".into(),
             Zoom => "zoom".into(),
             BreakPane => "break pane to tab".into(),
+            MovePaneTo => "move pane to…".into(),
             MoveTab(d) => format!("move tab {}", dir_word(*d)),
             MovePane(Some(d)) => format!("move pane {}", dir_word(*d)),
             MovePane(None) => "move pane".into(),
@@ -406,6 +409,7 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["sync"] | ["toggle", "sync"] | ["sync", "input"] => ToggleSync,
         ["zoom"] | ["fullscreen"] | ["toggle", "zoom"] => Zoom,
         ["break", "pane"] => BreakPane,
+        ["move", "pane", "to"] | ["send", "pane"] | ["move", "pane", "to", "session"] => MovePaneTo,
         ["move", "tab", arg] => MoveTab(dir_arg(arg).ok_or(ParseError::BadTab)?),
         ["move", "pane"] | ["swap", "pane"] | ["swap"] => MovePane(None),
         ["move", "pane", arg] | ["swap", "pane", arg] => {

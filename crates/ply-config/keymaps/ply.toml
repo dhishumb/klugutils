@@ -103,6 +103,9 @@ ctrl_shift_alias = true
 "p" = ["prev tab", "normal"]
 "," = ["rename tab", "normal"]
 "b" = ["break pane", "normal"]
+# Move the focused pane, still running, into any tab of any session —
+# the picker opens and asks where.
+"M" = ["move pane to", "normal"]
 "y" = ["sync", "normal"]
 "space" = ["layout next", "normal"]
 "1" = ["tab 1", "normal"]
