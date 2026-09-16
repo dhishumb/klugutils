@@ -26,9 +26,41 @@ pub fn runtime_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Longest path a Unix socket can live at.
+///
+/// `sockaddr_un.sun_path` is a fixed-size array — 104 bytes on
+/// macOS/BSD, 108 on Linux — and one of those is the NUL terminator.
+/// Exceeding it fails at `bind` with a famously unhelpful error, so we
+/// check before we get there.
+#[cfg(target_os = "linux")]
+const SUN_PATH_MAX: usize = 108;
+#[cfg(not(target_os = "linux"))]
+const SUN_PATH_MAX: usize = 104;
+
 /// The Unix socket clients connect to.
+///
+/// Fails early when the path is too long for a Unix socket rather than
+/// letting `bind` do it: the daemon starts detached, so its `bind`
+/// failure would land in the log while the user only sees the client
+/// time out. A long `$HOME` or a long `XDG_RUNTIME_DIR` is enough to
+/// trigger it.
 pub fn socket_path() -> io::Result<PathBuf> {
-    Ok(runtime_dir()?.join("server.sock"))
+    let path = runtime_dir()?.join("server.sock");
+    let len = path.as_os_str().len();
+    // +1 for the NUL terminator `bind` appends.
+    if len + 1 > SUN_PATH_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "socket path is {len} bytes but a Unix socket allows at most {} — \
+                 set XDG_RUNTIME_DIR to a shorter directory (e.g. XDG_RUNTIME_DIR=/tmp/kludge) \
+                 and restart the server.\n  path: {}",
+                SUN_PATH_MAX - 1,
+                path.display()
+            ),
+        ));
+    }
+    Ok(path)
 }
 
 /// Metadata about the running server (pid, version). Written at start,

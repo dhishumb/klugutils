@@ -13,6 +13,18 @@ changes, and `kludge --standalone` preserves the old behaviour, but
 "what happens when I type kludge" is different enough to warrant the
 major bump.
 
+### Fixed
+
+- A daemon that dies during startup now reports **why**, inline. It runs
+  detached, so its failure went to `~/.kludge/server.log` while the user
+  saw only "timed out waiting for the kludge server to start". The
+  client now quotes the last error from the log — e.g. `lance open:
+  ... Not a directory` — with the log path for the full story.
+- A socket path too long for a Unix socket fails immediately with the
+  byte count, the limit and the fix, instead of the above timeout.
+  `sockaddr_un.sun_path` caps at 104 bytes (108 on Linux), which a long
+  `$HOME` or `XDG_RUNTIME_DIR` can exceed.
+
 ### Removed
 
 - **Toonsmith and Yoink tabs.** Both were addon tabs depending on

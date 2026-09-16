@@ -333,6 +333,10 @@ pub fn ensure_server_running() -> color_eyre::Result<()> {
     if crate::server::server_running() {
         return Ok(());
     }
+    // Surface an unusable socket path here rather than letting the
+    // detached daemon fail on `bind` — its error would go to the log
+    // while the caller saw nothing but a timeout.
+    paths::socket_path()?;
     spawn_daemon()?;
 
     // Wait for the socket to answer. Startup opens LanceDB and may load
@@ -344,12 +348,58 @@ pub fn ensure_server_running() -> color_eyre::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Err(color_eyre::eyre::eyre!(
-        "timed out waiting for the kludge server to start — see {}",
-        paths::server_log_path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "~/.kludge/server.log".into())
-    ))
+    // The daemon is detached, so whatever killed it went to the log and
+    // nowhere the user can see. Quote the tail rather than making them
+    // go find it.
+    let log = paths::server_log_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "~/.kludge/server.log".into());
+    Err(match last_server_error() {
+        Some(reason) => color_eyre::eyre::eyre!(
+            "the kludge server failed to start:\n  {reason}\n\nFull log: {log}"
+        ),
+        None => color_eyre::eyre::eyre!(
+            "timed out waiting for the kludge server to start — see {log}"
+        ),
+    })
+}
+
+/// Pull the most recent error out of the server log.
+///
+/// The log accumulates across runs, so this walks backwards for the
+/// last `Error:`-prefixed block and returns the message under it —
+/// which is the line `color_eyre` writes for whatever aborted startup.
+fn last_server_error() -> Option<String> {
+    let path = paths::server_log_path().ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    let idx = lines.iter().rposition(|l| l.trim_start().starts_with("Error:"))?;
+    // color_eyre renders `Error:` then an indented, ANSI-coloured
+    // `   0: <message>` on the next non-empty line.
+    lines[idx + 1..]
+        .iter()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| strip_ansi(l.trim()).trim_start_matches("0: ").to_string())
+}
+
+/// Drop ANSI colour codes so a logged error reads cleanly when we
+/// re-print it.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // Skip to the end of the escape sequence.
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Fork off `kludge server --daemonize`, fully detached from this tty.
