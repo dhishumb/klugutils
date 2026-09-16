@@ -3106,7 +3106,7 @@ impl State {
                 out.push_str(&format!("{chord:<16} {label}\n"));
             }
         }
-        out.push_str("\n## Palette commands (⌘; : / `palette`)\n");
+        out.push_str("\n## Palette commands (⌘: / `palette`)\n");
         out.push_str(ply_palette::COMMAND_REFERENCE);
         std::fs::write(&path, out).ok()?;
         Some(path)
@@ -5469,7 +5469,7 @@ fn normalize_session_tabs(
 
 /// Build the hint-bar chips for the current mode. The full keymap with
 /// instructions lives in the help overlay (⌘?). Chips are lowercase to match
-/// the keys you actually press (⌘ is the leader; no need to hold shift for
+/// the keys you actually press (⌘ prefixes everything; no need to hold shift for
 /// most commands).
 fn hint_chips_for_mode(mode: &Mode) -> Vec<(String, String)> {
     match mode {
@@ -5532,20 +5532,21 @@ fn hint_chips_for_mode(mode: &Mode) -> Vec<(String, String)> {
 
 /// Static help overlay content. Reads top-to-bottom as a guided "how to do
 /// X" — first the answer in plain English, then the chord. Cmd is the
-/// macOS-native leader; Ctrl+Shift works everywhere as a fallback.
+/// The ⌘ chord you already press is the group prefix, so nothing is ever
+/// more than two keys; Ctrl+Shift works everywhere as a fallback.
 fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     static LEADER: &[HintChip] = &[
         HintChip {
-            key: "The leader",
-            desc: "⌘; then one key — the hint bar shows every key while it's waiting; Esc or ⌘; again cancels",
+            key: "Two keys, never three",
+            desc: "⌘p panes · ⌘t tabs · ⌘s sessions · ⌘g go — then one letter; the hint bar lists them while the group waits, Esc backs out",
         },
         HintChip {
             key: "Fast paths",
-            desc: "⌘p new pane (⌘⇧p below) · ⌘w close · ⌘←↑↓→ resize · ⌘⇧←↑↓→ or ⌘hjkl focus · ⌘t ⌘x tabs · ⌘o sessions · ⌘e files",
+            desc: "one press, no second key: ⌘d split · ⌘⇧p split ↓ · ⌘w close · ⌘z zoom · ⌘n cycle · ⌘←↑↓→ resize · ⌘⇧←↑↓→ or ⌘hjkl focus · ⌘[ ⌘] ⌘1-9 tabs · ⌘o ⌘e ⌘f finders",
         },
         HintChip {
             key: "Sticky modes",
-            desc: "⌘; r resize · ⌘; m move — hjkl repeats until Esc / Enter",
+            desc: "⌘p r resize · ⌘p w move — hjkl repeats until Esc / Enter",
         },
         HintChip {
             key: "Change any of it",
@@ -5563,11 +5564,11 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Make a new split below",
-            desc: "⌘⇧p  · ⌘; s",
+            desc: "⌘⇧p  · ⌘p s",
         },
         HintChip {
             key: "Close the focused pane",
-            desc: "⌘w  · ⌘; x  (or Ctrl+Shift+W)",
+            desc: "⌘w  · ⌘p x  (or Ctrl+Shift+W)",
         },
         HintChip {
             key: "Move focus left / down / up / right",
@@ -5575,27 +5576,27 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Resize the active split",
-            desc: "⌘← ⌘↓ ⌘↑ ⌘→  — or ⌘; r for a sticky resize mode (hjkl, Esc when done)",
+            desc: "⌘← ⌘↓ ⌘↑ ⌘→  — or ⌘p r for a sticky resize mode (hjkl, Esc when done)",
         },
         HintChip {
             key: "Swap the pane with a neighbour",
-            desc: "⌘; m then hjkl; Esc when done",
+            desc: "⌘p w then hjkl; Esc when done",
         },
         HintChip {
             key: "Zoom the pane to the full window",
-            desc: "⌘z  · ⌘; z  (again to unzoom)",
+            desc: "⌘z  · ⌘p z  (again to unzoom)",
         },
         HintChip {
             key: "Cycle through the tab's panes",
-            desc: "⌘n  · ⌘; Tab  — while zoomed the zoom follows, so each one fills the window",
+            desc: "⌘n  — while zoomed the zoom follows, so each one fills the window",
         },
         HintChip {
             key: "Float / embed · stack / unstack",
-            desc: "⌘; f  ·  ⌘; v",
+            desc: "⌘p f  ·  ⌘p v",
         },
         HintChip {
             key: "Rename the focused pane",
-            desc: "⌘r  · ⌘; c  → popup; Enter saves; empty value clears",
+            desc: "⌘r  · ⌘p c  → popup; Enter saves; empty value clears",
         },
         HintChip {
             key: "Rename any pane from the session popup",
@@ -5603,41 +5604,41 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Cycle the tiling layout",
-            desc: "⌘; Space  — or `layout tiled|main-vertical|…` in the palette",
+            desc: "⌘p Space  — or `layout tiled|main-vertical|…` in the palette",
         },
     ];
     static TABS: &[HintChip] = &[
         HintChip {
             key: "New tab",
-            desc: "⌘t  · ⌘; t  — each tab has its own pane tree; click a tab in the top strip to switch",
+            desc: "⌘t n  — each tab has its own pane tree; click a tab in the top strip to switch",
         },
         HintChip {
             key: "Next / previous tab",
-            desc: "⌘]  ⌘[  · ⌘; n  ⌘; p",
+            desc: "⌘]  ⌘[  · ⌘t l  ⌘t h",
         },
         HintChip {
             key: "Jump to tab 1-9",
-            desc: "⌘1 … ⌘9  · ⌘; 1-9",
+            desc: "⌘1 … ⌘9  · ⌘t 1-9",
         },
         HintChip {
             key: "Close the tab",
-            desc: "⌘x  · ⌘; w",
+            desc: "⌘x  · ⌘t x",
         },
         HintChip {
             key: "Rename the tab",
-            desc: "⌘; ,  — or `rename tab <name>` in the palette",
+            desc: "⌘t r  — or `rename tab <name>` in the palette",
         },
         HintChip {
             key: "Break the pane out into its own tab",
-            desc: "⌘; b",
+            desc: "⌘p b",
         },
         HintChip {
             key: "Move the pane to another tab or session",
-            desc: "⌘; M  — the picker opens; Enter on a session or tab sends the pane there, still running, and leaves you where you are",
+            desc: "⌘p m  (or ⌘s m)  — the picker opens; Enter on a session or tab sends the pane there, still running, and leaves you where you are",
         },
         HintChip {
             key: "Type into every pane of the tab at once",
-            desc: "⌘; y  toggles sync — a SYNC chip shows in the hint bar",
+            desc: "⌘t y  toggles sync — a SYNC chip shows in the hint bar",
         },
         HintChip {
             key: "Move the tab left / right",
@@ -5647,7 +5648,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     static SESSIONS: &[HintChip] = &[
         HintChip {
             key: "Open the session manager",
-            desc: "⌘o  · ⌘; o  — popup lists every session and its panes",
+            desc: "⌘o  · ⌘s o  — popup lists every session and its panes",
         },
         HintChip {
             key: "Navigate the popup",
@@ -5679,7 +5680,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Make a brand-new session",
-            desc: "type a name not in the list → Enter (or ⌘; : then `new <name>`)",
+            desc: "type a name not in the list → Enter (or ⌘: then `new <name>`)",
         },
         HintChip {
             key: "Make a session from the shell",
@@ -5701,11 +5702,11 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     static FIND: &[HintChip] = &[
         HintChip {
             key: "Open a file in cwd (fzf-style picker)",
-            desc: "⌘e  · ⌘; e  — uses `fd` if installed, else built-in walker; nucleo fuzzy ranks",
+            desc: "⌘e  · ⌘g f  — uses `fd` if installed, else built-in walker; nucleo fuzzy ranks",
         },
         HintChip {
             key: "Grep across cwd",
-            desc: "⌘f  · ⌘; g  → type `pat` for ripgrep, add ` filter` to fuzzy-refine like `rg pat | fzf filter`",
+            desc: "⌘f  · ⌘g g  → type `pat` for ripgrep, add ` filter` to fuzzy-refine like `rg pat | fzf filter`",
         },
         HintChip {
             key: "See what the picker is searching",
@@ -5713,15 +5714,15 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Open the command palette",
-            desc: "⌘; :  — try: sp · vsp · close · focus h|j|k|l · rename <name> · new <name>",
+            desc: "⌘:  — try: sp · vsp · close · focus h|j|k|l · rename <name> · new <name>",
         },
         HintChip {
             key: "Search the scrollback",
-            desc: "⌘; /  — Enter/↓ older match, ⇧Enter/↑ newer, Esc leaves the viewport there",
+            desc: "⌘g /  — Enter/↓ older match, ⇧Enter/↑ newer, Esc leaves the viewport there",
         },
         HintChip {
             key: "Jump between shell prompts",
-            desc: "⌘; <  ⌘; >",
+            desc: "⌘g k  ⌘g j",
         },
     ];
     static CLIPBOARD: &[HintChip] = &[
@@ -5743,7 +5744,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Vim-style copy mode",
-            desc: "⌘; [ → hjkl or arrows · v linear · Ctrl+v block · y yank · Esc exit",
+            desc: "⌘g [ → hjkl or arrows · v linear · Ctrl+v block · y yank · Esc exit",
         },
     ];
     static MISC: &[HintChip] = &[
@@ -5753,7 +5754,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Toggle maximize",
-            desc: "⌘; u  — ⌘m stays as macOS minimize-to-Dock",
+            desc: "⌘u  — ⌘m stays as macOS minimize-to-Dock",
         },
         HintChip {
             key: "Hide / show this bottom hint bar",
@@ -5761,7 +5762,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Show / hide this help",
-            desc: "⌘?  · ⌘; ?",
+            desc: "⌘?  · ⌘/",
         },
         HintChip {
             key: "Close any overlay (help, palette, finder)",
@@ -5773,17 +5774,17 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Wipe every session on the server",
-            desc: "⌘; !  — kills all shells across all sessions; confirmation required",
+            desc: "⌘s !  — kills all shells across all sessions; confirmation required",
         },
     ];
     static AI: &[HintChip] = &[
         HintChip {
             key: "Toggle AI sidecar (right split)",
-            desc: "⌘i  · ⌘; a  — opens if none; closes the focused (or most-recent) AI pane otherwise",
+            desc: "⌘i  · ⌘g a  — opens if none; closes the focused (or most-recent) AI pane otherwise",
         },
         HintChip {
             key: "Toggle AI sidecar (split below)",
-            desc: "⌘; i",
+            desc: "⌘g i",
         },
         HintChip {
             key: "Read a diff in a pane",
@@ -5795,7 +5796,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Seed prompt with the current selection",
-            desc: "select text in copy-mode (⌘; [ then v) then ⌘i — text rides in via PLY_AI_SEED",
+            desc: "select text in copy-mode (⌘g [ then v) then ⌘i — text rides in via PLY_AI_SEED",
         },
         HintChip {
             key: "List available models",

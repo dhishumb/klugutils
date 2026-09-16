@@ -574,22 +574,31 @@ mod tests {
     }
 
     #[test]
-    fn ply_preset_has_leader_and_direct_chords() {
+    fn ply_preset_has_group_chords_and_direct_chords() {
         let km = Keymap::preset("ply");
+        // The ⌘ chord you already press is the group prefix — there is no
+        // separate leader to hit first, and ⌘; is gone.
+        assert!(km.lookup(None, &c("cmd+;")).is_none());
         assert_eq!(
-            km.lookup(None, &c("cmd+;")),
-            Some(&[Action::Mode("leader".into())][..])
+            km.lookup(None, &c("cmd+p")),
+            Some(&[Action::Mode("pane".into())][..])
         );
         assert_eq!(
-            km.lookup(Some("leader"), &c("s")),
+            km.lookup(Some("pane"), &c("s")),
             Some(&[Action::SplitDown, Action::Mode("normal".into())][..])
         );
         assert_eq!(
-            km.lookup(Some("leader"), &c("r")),
+            km.lookup(Some("pane"), &c("r")),
             Some(&[Action::Mode("resize".into())][..])
         );
-        assert_eq!(km.lookup(None, &c("cmd+t")), Some(&[Action::NewTab][..]));
-        assert_eq!(km.lookup(None, &c("cmd+p")), Some(&[Action::NewPane][..]));
+        assert_eq!(
+            km.lookup(None, &c("cmd+t")),
+            Some(&[Action::Mode("tab".into())][..])
+        );
+        assert_eq!(
+            km.lookup(Some("tab"), &c("n")),
+            Some(&[Action::NewTab, Action::Mode("normal".into())][..])
+        );
         assert_eq!(km.lookup(None, &c("cmd+e")), Some(&[Action::Files][..]));
         assert_eq!(
             km.lookup(None, &c("cmd+left")),
@@ -609,7 +618,7 @@ mod tests {
             Some(&[Action::SplitDown][..])
         );
         assert!(km.lookup(None, &c("alt+h")).is_none());
-        assert_eq!(km.mode_order[0], "leader");
+        assert_eq!(km.mode_order[0], "pane");
     }
 
     #[test]
@@ -685,7 +694,7 @@ extends = "ply"
         // Nine tab chords fold into one chip.
         assert!(h.iter().any(|(k, l)| k == "⌘1-9" && l == "tab 1-9"));
         assert!(!h.iter().any(|(_, l)| l == "tab 2"));
-        let h = km.hints(Some("leader"));
+        let h = km.hints(Some("tab"));
         assert!(h.iter().any(|(k, l)| k == "1-9" && l == "tab 1-9"));
         let km = Keymap::preset("zellij");
         let h = km.hints(Some("pane"));

@@ -15,6 +15,11 @@
 # `ply keymap ply` to print this file, `⌘?` inside plyterm for the live
 # list, or see docs/USER_GUIDE.md.
 #
+# Two keys, never three: the ⌘ chord you already press *is* the prefix.
+# ⌘p is panes, ⌘t tabs, ⌘s sessions, ⌘g go/find — press one, then a
+# single letter. There is no separate leader key to hit first. The
+# things you do every minute stay one chord (⌘d ⌘w ⌘z ⌘n ⌘hjkl, ⌘+arrows).
+#
 # Header options:
 #   extends = "<preset>"        start from another preset, then apply this file
 #   ctrl_shift_alias = true     every unshifted cmd+<key> direct chord also
@@ -23,23 +28,25 @@
 
 ctrl_shift_alias = true
 
-# ---- Direct ⌘ chords: the day-to-day set. Panes: ⌘p new (⌘⇧p below),
-# ⌘d / ⌘w split / close, ⌘+arrows resize, ⌘⇧+arrows (or ⌘hjkl) move focus,
-# ⌘z fullscreen (zoom), ⌘n cycle panes — the zoom follows focus, so ⌘z then
-# ⌘n walks the tab's panes one at a time, each full screen.
-# Tabs: ⌘t / ⌘x new / close, ⌘[ ⌘] ⌘1-9 switch. ⌘o sessions, ⌘e files,
-# ⌘f grep, ⌘i AI. Everything else is one key behind the leader (⌘;).
+# ---- Direct ⌘ chords: one press, one action. These are the ones you do
+# every minute — splitting, closing, moving focus, resizing, zooming.
+# ⌘z fullscreens the focused pane and ⌘n cycles panes; the zoom follows
+# focus, so ⌘z then ⌘n walks the tab one pane at a time, each full screen.
 # Alt is left alone for window managers like AeroSpace.
 
-"cmd+;" = "mode leader"
 "cmd+?" = "help"
 "cmd+/" = "help"
 "cmd+." = "hints"
-"cmd+p" = "new pane"
+# vim's `:`, and what the old leader used. ⌘k is focus-up (hjkl), so the
+# palette can't have it.
+"cmd+:" = "palette"
+# panes
 "cmd+d" = "split right"
 "cmd+shift+p" = "split down"
 "cmd+w" = "close pane"
-"cmd+x" = "close tab"
+"cmd+z" = "zoom"
+"cmd+n" = "focus next"
+"cmd+r" = "rename pane"
 "cmd+h" = "focus left"
 "cmd+j" = "focus down"
 "cmd+k" = "focus up"
@@ -52,8 +59,8 @@ ctrl_shift_alias = true
 "cmd+down" = "resize down"
 "cmd+up" = "resize up"
 "cmd+right" = "resize right"
-"cmd+r" = "rename pane"
-"cmd+t" = "new tab"
+# tabs
+"cmd+x" = "close tab"
 "cmd+[" = "prev tab"
 "cmd+]" = "next tab"
 "cmd+1" = "tab 1"
@@ -65,49 +72,57 @@ ctrl_shift_alias = true
 "cmd+7" = "tab 7"
 "cmd+8" = "tab 8"
 "cmd+9" = "tab 9"
+# finders & window
 "cmd+e" = "files"
 "cmd+f" = "ripgrep"
 "cmd+o" = "sessions"
 "cmd+i" = "ai"
 "cmd+b" = "borders"
-"cmd+z" = "zoom"
-"cmd+n" = "focus next"
+"cmd+u" = "maximize"
 
-# ---- Leader (⌘; then one key). One action, then back to the shell —
-# except `r` / `m`, which enter the resize / move modes below.
+# ---- The four group chords. Press one, then a single letter; Esc backs
+# out. The hint bar lists the letters while the group is waiting, so the
+# groups are self-documenting — you never have to remember a whole map,
+# only which of the four nouns you are talking about.
 
-[modes.leader]
-# panes
+"cmd+p" = "mode pane"
+"cmd+t" = "mode tab"
+"cmd+s" = "mode session"
+"cmd+g" = "mode go"
+
+# ---- ⌘p — panes. `r` and `w` enter the sticky resize / move modes below,
+# which repeat until Esc.
+
+[modes.pane]
+"n" = ["new pane", "normal"]
 "d" = ["split right", "normal"]
 "s" = ["split down", "normal"]
 "x" = ["close pane", "normal"]
 "z" = ["zoom", "normal"]
+"c" = ["rename pane", "normal"]
 "f" = ["float", "normal"]
 "v" = ["stack", "normal"]
-"c" = ["rename pane", "normal"]
-"h" = ["focus left", "normal"]
-"j" = ["focus down", "normal"]
-"k" = ["focus up", "normal"]
-"l" = ["focus right", "normal"]
-"left" = ["focus left", "normal"]
-"down" = ["focus down", "normal"]
-"up" = ["focus up", "normal"]
-"right" = ["focus right", "normal"]
-"r" = "mode resize"
-"m" = "mode move"
-"tab" = ["focus next", "normal"]
-# tabs
-"t" = ["new tab", "normal"]
-"w" = ["close tab", "normal"]
-"n" = ["next tab", "normal"]
-"p" = ["prev tab", "normal"]
-"," = ["rename tab", "normal"]
 "b" = ["break pane", "normal"]
 # Move the focused pane, still running, into any tab of any session —
 # the picker opens and asks where.
-"M" = ["move pane to", "normal"]
-"y" = ["sync", "normal"]
+"m" = ["move pane to", "normal"]
 "space" = ["layout next", "normal"]
+"r" = "mode resize"
+"w" = "mode move"
+"esc" = "normal"
+"enter" = "normal"
+
+# ---- ⌘t — tabs.
+
+[modes.tab]
+"n" = ["new tab", "normal"]
+"x" = ["close tab", "normal"]
+"h" = ["prev tab", "normal"]
+"l" = ["next tab", "normal"]
+"r" = ["rename tab", "normal"]
+"y" = ["sync", "normal"]
+"H" = ["move tab left", "normal"]
+"L" = ["move tab right", "normal"]
 "1" = ["tab 1", "normal"]
 "2" = ["tab 2", "normal"]
 "3" = ["tab 3", "normal"]
@@ -117,23 +132,33 @@ ctrl_shift_alias = true
 "7" = ["tab 7", "normal"]
 "8" = ["tab 8", "normal"]
 "9" = ["tab 9", "normal"]
-# finders & overlays
+"esc" = "normal"
+"enter" = "normal"
+
+# ---- ⌘s — sessions. `m` is here as well as under ⌘p: moving a pane is
+# as much a session thought as a pane one, and you shouldn't have to
+# remember which.
+
+[modes.session]
 "o" = ["sessions", "normal"]
-"e" = ["files", "normal"]
+"m" = ["move pane to", "normal"]
+"!" = ["clear all sessions", "normal"]
+"esc" = "normal"
+"enter" = "normal"
+
+# ---- ⌘g — go: finding things, and moving around inside the pane.
+
+[modes.go]
+"f" = ["files", "normal"]
 "g" = ["ripgrep", "normal"]
 "/" = ["search", "normal"]
-"<" = ["prompt prev", "normal"]
-">" = ["prompt next", "normal"]
 "[" = ["copy mode", "normal"]
-":" = ["palette", "normal"]
-"?" = ["help", "normal"]
+"t" = ["themes", "normal"]
+"k" = ["prompt prev", "normal"]
+"j" = ["prompt next", "normal"]
+"y" = ["copy output", "normal"]
 "a" = ["ai", "normal"]
 "i" = ["ai down", "normal"]
-# window
-"u" = ["maximize", "normal"]
-"!" = ["clear all sessions", "normal"]
-# leave
-";" = "normal"
 "esc" = "normal"
 "enter" = "normal"
 

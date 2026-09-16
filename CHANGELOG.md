@@ -6,6 +6,24 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **Keymap: the ⌘ chord you already press is the prefix, and `⌘;` is
+  gone.** Nothing is longer than two keys. `⌘p` panes, `⌘t` tabs, `⌘s`
+  sessions, `⌘g` go/find — press one, then a single letter (`⌘p s`
+  split down, `⌘p m` move pane to…, `⌘t n` new tab, `⌘g [` copy mode,
+  `⌘g /` search). The old shape was a separate leader key *then* a
+  letter, which is three presses for everything that isn't a fast path
+  and puts `;` under the little finger before you have even started.
+  The things you do every minute stay one chord: `⌘d` `⌘w` `⌘z` `⌘n`,
+  `⌘hjkl`, `⌘`+arrows, `⌘[` `⌘]` `⌘1-9`, `⌘o` `⌘e` `⌘f` `⌘i`. The
+  palette moves to `⌘:` and maximise to `⌘u`; `⌘p` and `⌘t` are groups
+  now rather than "new pane" / "new tab", which are `⌘p n` and `⌘t n`.
+  The hint bar lists a group's letters while it waits, so the map is
+  discoverable rather than memorised. No code changed — modes were
+  always an open, string-keyed set, so this is the preset TOML plus the
+  help text.
+
 ### Added
 
 - **Move a running pane to another tab — or another session — with

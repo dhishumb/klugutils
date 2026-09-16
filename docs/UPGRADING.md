@@ -67,7 +67,7 @@ Run each check in a **pane inside plyterm** unless it says otherwise.
 | 3 | `ply ls` | your sessions, current one starred | §3.2 |
 | 4 | `echo $PLY $PLY_SHELL_INTEGRATION` | `1 /Users/<you>/.ply/shell/ply.zsh` | §3.3 |
 | 5 | `typeset -f _ply_precmd >/dev/null && echo hooked` | `hooked` | §3.3 |
-| 6 | press `⌘;` then `<` | cursor jumps to the previous prompt | §3.3 |
+| 6 | press `⌘g` then `k` | cursor jumps to the previous prompt | §3.3 |
 | 7 | `ls /Applications/Plyterm.app/Contents/MacOS/ply` | exists | §3.4 |
 | 8 | in another terminal: `ply` | prompt returns at once, a plyterm window opens with the real icon | §3.4 / §3.5 |
 | 9 | `ply keymaps` | `ply built-in`, `zellij built-in`, plus your files | §3.6 |
@@ -173,8 +173,8 @@ upgrades). Details: `docs/CODE_SIGNING.md`.
   it with what you expect before assuming a bug.
 - A file `~/.ply/keymaps/ply.toml` **replaces** the built-in `ply`
   preset by name; rename it if that is not what you want.
-- `⌘;` doing nothing: something else owns it. Check AeroSpace /
-  Karabiner / macOS Keyboard Shortcuts for a binding on ⌘;.
+- A group chord (`⌘p` `⌘t` `⌘s` `⌘g`) doing nothing: something else
+  owns it. Check AeroSpace / Karabiner / macOS Keyboard Shortcuts.
 - Alt chords are only in the `zellij` preset; the default preset
   never uses Alt.
 
@@ -214,5 +214,5 @@ clock, starship time) can trip over.
   session. `ply` or `⌘o` reattaches.
 - zellij muscle memory: `[keys] preset = "zellij"` adds its Ctrl modes
   on top of the ⌘ chords, but it uses Alt for focus, which collides
-  with AeroSpace. The default preset (⌘ chords + `⌘;` leader) avoids
+  with AeroSpace. The default preset (⌘ chords + ⌘ group chords) avoids
   Alt entirely.

@@ -824,7 +824,7 @@ impl Session {
 
     /// Take in a pane from elsewhere, splitting it into `window`'s focused
     /// pane. Side by side, like `⌘d` — a moved pane arrives the way a new
-    /// one would, and `⌘; space` or move mode rearranges it from there.
+    /// one would, and `⌘p space` or move mode rearranges it from there.
     pub fn adopt_pane(
         &mut self,
         pane: Arc<Pane>,
