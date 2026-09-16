@@ -818,7 +818,7 @@ struct State {
     /// Active zellij-style key mode; `None` = normal.
     key_mode: Option<String>,
     quit_requested: bool,
-    /// Last ⌘p file walk: (cwd, when, items). See the ⌘p chord.
+    /// Last ⌘e file walk: (cwd, when, items). See the ⌘e chord.
     walk_cache: Option<(std::path::PathBuf, Instant, Arc<Vec<String>>)>,
     /// Ripgrep runs are debounced (typing `foobar` used to launch six full
     /// recursive greps) and cancelled when a newer query supersedes them.

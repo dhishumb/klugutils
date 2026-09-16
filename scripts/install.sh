@@ -423,7 +423,7 @@ Next steps:
   - Edit your config:       \$EDITOR $CONFIG_FILE
                             (zellij keys: [keys] preset = "zellij")
   - Optional helpers (auto-detected):
-      fd · rg               — \`⌘p\` / \`⌘f\` finder backends
+      fd · rg               — \`⌘e\` / \`⌘f\` finder backends
       ollama                — local AI sidecar (\`⌘i\` inside ply):
                               brew install ollama && ollama serve
                               ollama pull llama3.2

@@ -248,7 +248,7 @@ measure before moving it.
   cancellation token and debounce.
 - Stream scan results in batches of 2k rather than one event at 50k.
 - Cache the file walk per cwd for the life of the window; invalidate
-  on `⌘p` if the cwd changed or 60 s elapsed.
+  on `⌘e` if the cwd changed or 60 s elapsed.
 
 ### 2.7 Small things on hot paths
 `std::env::var_os` is called on every `PaneOutput`, every keystroke
@@ -342,7 +342,7 @@ bound under `Ctrl-g`; two plyterm windows on one session behave; the
   missing.
 - **OSC 8 hyperlinks** with `⌘`-click; file:line patterns in output
   open in `$EDITOR` the same way the finders do.
-- **Finder preview pane** (bat-style, first 40 lines) for `⌘p` / `⌘f`.
+- **Finder preview pane** (bat-style, first 40 lines) for `⌘e` / `⌘f`.
 - OSC 52 read side, since nvim's clipboard provider probes it
   (shipped; `[clipboard] osc52_read`).
 
