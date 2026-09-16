@@ -4,7 +4,26 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.0.0] — 2026-09-16
+
+Major: kludge is now a daemon plus thin terminal clients. Typing
+`kludge` no longer starts a self-contained process — it attaches to a
+server, starting one if none is running. Nothing about your config
+changes, and `kludge --standalone` preserves the old behaviour, but
+"what happens when I type kludge" is different enough to warrant the
+major bump.
+
+### Removed
+
+- **Toonsmith and Yoink tabs.** Both were addon tabs depending on
+  sibling repos by path (`../../../toonsmith/`,
+  `../../../pwdmanager/yoink/`), so kludge only built on a machine that
+  happened to have those checked out next to it — and it stopped
+  building entirely when toonsmith replaced its storage crate upstream.
+  kludge now has **no cross-repo path dependencies** and builds anywhere
+  it is cloned. Their config sections (`[yoink]`, `[toonsmith]`) and
+  cargo features (`tab-yoink`, `tab-toonsmith`) are gone; an existing
+  `config.toml` carrying them still parses, the keys are just ignored.
 
 ### Added — Emacs-style client/server
 

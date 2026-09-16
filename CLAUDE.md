@@ -38,16 +38,6 @@ one consistent interface:
   vector-search over the coder index.
 - **Tab 6 — Notes (addon).** Markdown notes persisted as rows in the
   `notes/items` vector table. Inline editor, vector search.
-- **Tab 7 — Yoink (addon).** Read-only viewer over a yoink password
-  vault. Master-password unlock, grouped browse + search, tap to copy.
-  Edits happen in the standalone yoink TUI binary; kludge never writes
-  the vault. Compile with `tab-yoink` feature (default-on); hide
-  per-user with `[yoink] enabled = false`.
-- **Tab 8 — Toonsmith (addon).** Read viewer over the cross-repo
-  toonsmith agent store (redb at `~/.toonsmith/store.redb`) + remote-
-  control runner backed by the toonsmith desktop API. Compile with
-  `tab-toonsmith` feature (default-on); hide per-user with
-  `[toonsmith] enabled = false`.
 - **Bottom chat pane.** Always-on chat agent that routes to ollama /
   ACP-backed agents (claude / aider / copilot). Can dispatch typed
   commands to the active tab.
@@ -105,13 +95,13 @@ kludge-tab-git/          # core (lazygit-flavored + gh PRs)
 kludge-tab-http/         # addon, feature `tab-http` (default-on)
 kludge-tab-db/           # addon, feature `tab-db` (default-on)
 kludge-tab-notes/        # addon, feature `tab-notes` (default-on)
-kludge-tab-yoink/        # addon, feature `tab-yoink` (default-on) — depends on cross-repo yoink-core
-kludge-tab-toonsmith/    # addon, feature `tab-toonsmith` (default-on) — depends on cross-repo toonsmith-{schema,storage-redb,contracts,api-client}
 kludge-agent-azure-oauth/ # addon, feature `agent-azure` (default-OFF) — Azure OpenAI via APIM + OAuth
 ```
 
 Addon tab crates are pulled in via `optional = true` deps on `kludge-core`,
-gated by `tab-http` / `tab-db` / `tab-notes` features. `cargo check
+gated by `tab-http` / `tab-db` / `tab-notes` features. Every crate lives
+in this repo — kludge has no cross-repo path dependencies, so it builds
+anywhere it's cloned. `cargo check
 -p kludge-core --no-default-features` produces a slim build of just the
 core tabs (Explorer / Editor / Git). No tab crate depends on another
 tab crate — cross-tab communication routes through `TabAction` only.
@@ -160,10 +150,6 @@ are touched:
   vector search
 - [`kludge-tab-notes`](crates/kludge-tab-notes/CLAUDE.md) — Notes
   tab, backlinks, image attachments
-- [`kludge-tab-yoink`](crates/kludge-tab-yoink/CLAUDE.md) — read-only
-  yoink password vault viewer
-- [`kludge-tab-toonsmith`](crates/kludge-tab-toonsmith/CLAUDE.md) —
-  toonsmith agent store viewer + desktop-API runner
 - [`kludge-agent-azure-oauth`](crates/kludge-agent-azure-oauth/CLAUDE.md) —
   Azure OpenAI via APIM + OAuth (reference addon-agent shape)
 

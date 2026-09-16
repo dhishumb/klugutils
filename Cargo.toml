@@ -1,13 +1,6 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-# Parked: the Toonsmith tab's cross-repo dep `toonsmith-storage-redb`
-# was replaced upstream by `toonsmith-storage-lancedb`, whose
-# `AgentRepository` is now `#[async_trait]`. Until the tab is ported to
-# that surface it can't even load, which takes the whole workspace with
-# it — so it's excluded here and its optional dep is commented out in
-# `crates/kludge-core/Cargo.toml`.
-exclude = ["crates/kludge-tab-toonsmith"]
 
 # All workspace crates share the kludge release version. Bump here
 # at every tag — individual crates inherit via `version.workspace =
@@ -15,7 +8,7 @@ exclude = ["crates/kludge-tab-toonsmith"]
 # repository link) is co-located so adding a new tab crate doesn't
 # require remembering them.
 [workspace.package]
-version = "2.0.1"
+version = "3.0.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/dhishumb/kludge"

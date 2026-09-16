@@ -174,25 +174,7 @@ slash-delimited free-form paths; the list pane sorts by
 (pinned, category, updated_at) and surfaces a magenta
 `[category]` prefix per row.
 
-### Tab 7 — Yoink
 
-Read-only viewer over a yoink password vault file (master-password
-unlock, grouped browse + search, tap-to-copy with auto-clearing
-clipboard). Compile-gated by the `tab-yoink` feature on
-`kludge-core` (default on); hide per-user with
-`[yoink] enabled = false`. The vault never lives in
-`~/.kludge/lance/` — it stays in the yoink TUI's own location
-(default `~/.yoink/vault.yoink`).
-
-### Tab 8 — Toonsmith
-
-Viewer over the toonsmith agent store (read-side over
-`~/.toonsmith/store.redb`) plus a thin client over the toonsmith
-desktop API. Triggers agent runs via
-`POST /agents/<n>/run`; falls back to printing an equivalent
-curl command when the API isn't reachable. Compile-gated by
-`tab-toonsmith` (default on); hide with
-`[toonsmith] enabled = false`.
 
 ## Module diagram
 
@@ -218,8 +200,6 @@ flowchart TB
         git[kludge-tab-git]
         db[kludge-tab-db]
         notes[kludge-tab-notes]
-        yoink[kludge-tab-yoink]
-        toonsmith[kludge-tab-toonsmith]
     end
 
     subgraph chat[kludge-core/chat.rs]
@@ -321,8 +301,6 @@ LanceDB connection.
 | Coder runs    | `coder/runs`              | KV     | Persisted `PersistedRun` records (incl. in-flight resume payload) for `!runs` / `!resume` |
 | Notes         | `notes/items`             | vector | One row per note (title · body_md · tags · pinned · category · attachments) |
 |               | `notes/images`            | KV     | Raw image bytes keyed by sha256 (referenced from `notes/items` via `kludge://image/<id>`) |
-| Yoink         | (read-only over the standalone vault file — not in `~/.kludge/lance/`) | — | — |
-| Toonsmith     | (read-only over the toonsmith store at `~/.toonsmith/store.redb`)      | — | — |
 
 The DB tab (tab 5) discovers all of the above via the store's
 generic listing and renders them with a JSON / hex-preview decoder,

@@ -13,23 +13,14 @@ edition = "2024"
 name = "kludge"
 path = "src/main.rs"
 
-# The Toonsmith tab is parked (see workspace Cargo.toml), but its
-# `#[cfg(feature = "tab-toonsmith")]` blocks stay in app.rs so the port
-# back is a one-line manifest revert. Declare the cfg as known so those
-# blocks don't raise `unexpected_cfgs`.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("tab-toonsmith"))'] }
-
 [features]
 # Default features mirror the current monolithic build. Each addon tab
 # is wired to its own crate so `--no-default-features` produces a slim
 # build of just the core tabs (Explorer, Editor, Git).
-default = ["tab-http", "tab-db", "tab-notes", "tab-yoink", "bundled-embeddings"]
+default = ["tab-http", "tab-db", "tab-notes", "bundled-embeddings"]
 tab-http      = ["dep:kludge-tab-http"]
 tab-db        = ["dep:kludge-tab-db"]
 tab-notes     = ["dep:kludge-tab-notes"]
-# tab-toonsmith = ["dep:kludge-tab-toonsmith"]  # parked — see workspace Cargo.toml
-tab-yoink     = ["dep:kludge-tab-yoink"]
 # Forward the in-process ONNX embedder feature to kludge-agents. Opt out
 # with `--no-default-features` to drop the ~50MB ORT native lib.
 bundled-embeddings = ["kludge-agents/bundled-embeddings"]
@@ -56,8 +47,6 @@ kludge-tab-git      = { path = "../kludge-tab-git" }
 kludge-tab-http     = { path = "../kludge-tab-http",  optional = true }
 kludge-tab-db       = { path = "../kludge-tab-db",    optional = true }
 kludge-tab-notes    = { path = "../kludge-tab-notes", optional = true }
-# kludge-tab-toonsmith = { path = "../kludge-tab-toonsmith", optional = true }  # parked
-kludge-tab-yoink    = { path = "../kludge-tab-yoink", optional = true }
 kludge-agents       = { path = "../kludge-agents", default-features = false }
 kludge-agent-azure-oauth = { path = "../kludge-agent-azure-oauth", optional = true }
 
