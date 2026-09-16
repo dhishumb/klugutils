@@ -34,7 +34,7 @@ use ratatui::{
 };
 use serde::{Deserialize, Serialize};
 
-use kludge_buffer::{Buffer, EditOutcome, StatusKind};
+use kludge_buffer::{Buffer, EditOutcome, StatusKind, shared::SharedDocs};
 use kludge_config::Config;
 use kludge_lsp::LspManager;
 use kludge_dap::{
@@ -230,6 +230,15 @@ pub struct EditorTab {
     /// explorer root, DAP launch cwd — instead of the process cwd,
     /// which under the daemon belongs to the server.
     ctx: SessionCtx,
+    /// Shared document text, so a file open in several sessions shows
+    /// the same content everywhere. Each view keeps its own cursor and
+    /// mode; only the text is common. See `kludge_buffer::shared`.
+    docs: SharedDocs,
+    /// Set when the buffer list changed, so `render` re-persists the
+    /// auto-workspace. Another terminal switching to this project
+    /// reads that blob to know which files to open, so letting it go
+    /// stale means it opens the wrong set.
+    workspace_dirty: bool,
 }
 
 /// Per-breakpoint advanced fields. Plain breakpoints leave all
@@ -419,6 +428,7 @@ impl EditorTab {
         kv: Arc<dyn KvStore>,
         dap: Option<Arc<DapManager>>,
         ctx: SessionCtx,
+        docs: SharedDocs,
     ) -> Self {
         let breakpoints = load_breakpoints(&*kv);
         let dap_watches_exprs = load_watches(&*kv);
@@ -489,6 +499,8 @@ impl EditorTab {
             grep_rx: None,
             grep_rg_available: None,
             ctx,
+            docs,
+            workspace_dirty: false,
         };
         tab.refresh_breakpoint_markers();
         tab
@@ -505,9 +517,10 @@ impl EditorTab {
         if let Some(i) = self.buffers.iter().position(|b| b.path == path) {
             return Some(i);
         }
-        match Buffer::open(&self.lsp, path) {
+        match Buffer::open(&self.lsp, path, Some(self.docs.clone())) {
             Ok(buf) => {
                 self.buffers.push(buf);
+                self.workspace_dirty = true;
                 Some(self.buffers.len() - 1)
             }
             Err(e) => {
@@ -538,6 +551,7 @@ impl EditorTab {
             format!("[scratch {}]", n + 1)
         };
         self.buffers.push(Buffer::scratch(label));
+        self.workspace_dirty = true;
         let buf_idx = self.buffers.len() - 1;
         match self.layout.take() {
             None => {
@@ -579,6 +593,19 @@ impl EditorTab {
     }
 
     fn open_or_focus(&mut self, path: PathBuf) {
+        // Adopt this file's project root when we don't have one yet.
+        // Without it there's no auto-workspace to persist, so another
+        // terminal switching to this project would find nothing —
+        // `:e` would leave the session invisible to everyone else.
+        //
+        // Only when unset: if a root is already established, `:e` keeps
+        // vim's semantics and just opens the file into the current
+        // workspace rather than triggering a project switch.
+        if self.current_project_root.is_none() {
+            let root = project_root_for_detail(&path).root;
+            self.current_project_root = Some(root);
+            self.workspace_dirty = true;
+        }
         let Some(buf_idx) = self.open_buffer(path) else { return };
         match self.layout.take() {
             None => {
@@ -706,6 +733,7 @@ impl EditorTab {
         };
 
         self.buffers.remove(removing);
+        self.workspace_dirty = true;
 
         let Some(fallback) = fallback_old else {
             // No buffers left — clear the layout entirely.
@@ -807,6 +835,7 @@ impl EditorTab {
         let active_new = new_idx[active];
 
         // Drop the buffers we don't keep.
+        self.workspace_dirty = true;
         let bufs = std::mem::take(&mut self.buffers);
         self.buffers = bufs
             .into_iter()
@@ -855,6 +884,7 @@ impl EditorTab {
                 i += 1;
             } else {
                 self.buffers.remove(i);
+                self.workspace_dirty = true;
                 if let Some(t) = self.layout.as_mut() {
                     for_each_leaf_mut(t, &mut |l| {
                         if l.buf > i {
@@ -1441,14 +1471,13 @@ impl EditorTab {
                 return;
             }
         };
-        // Refuse if any current buffer is dirty.
-        if self.buffers.iter().any(|b| b.dirty) {
-            self.set_status(
-                "current buffers are dirty — save or :bd! before :wload".into(),
-                StatusKind::Error,
-            );
-            return;
-        }
+        // Unsaved work used to block a workspace switch, because the
+        // buffers were about to be dropped and the edits with them.
+        // They now live in the shared document store, which outlives
+        // this view — switching away and back (or switching from
+        // another terminal) finds them again — so the guard would only
+        // get in the way. Warn instead of refusing.
+        let dirty_count = self.buffers.iter().filter(|b| b.dirty).count();
         // Wipe current state and rebuild.
         self.buffers.clear();
         self.layout = None;
@@ -1486,7 +1515,17 @@ impl EditorTab {
         // `open_path` calls within this project don't trigger a
         // workspace-switch loop.
         self.current_project_root = data.project_root.as_deref().map(PathBuf::from);
-        self.set_status(format!("loaded workspace `{name}`"), StatusKind::Info);
+        if dirty_count > 0 {
+            self.set_status(
+                format!(
+                    "loaded workspace `{name}` · {dirty_count} unsaved buffer(s) kept in the \
+                     background (re-open the path to get back to them)"
+                ),
+                StatusKind::Info,
+            );
+        } else {
+            self.set_status(format!("loaded workspace `{name}`"), StatusKind::Info);
+        }
     }
 
     fn workspace_list(&mut self) {
@@ -1588,6 +1627,39 @@ impl EditorTab {
         // Clear any status banner :wload left behind — the session
         // restore is invisible from the user's perspective.
         self.status = None;
+    }
+
+    /// Persist the current auto-workspace now, if we're in one.
+    ///
+    /// The auto-workspace used to be written only on project switch
+    /// and on quit, which was fine when one process owned the editor.
+    /// Under the daemon another terminal can switch to this project at
+    /// any moment, and it reads the workspace blob to know which files
+    /// and layout to show — so a stale blob means it opens the wrong
+    /// set. Called whenever the buffer list or layout changes.
+    fn flush_auto_workspace(&mut self) {
+        let Some(root) = self.current_project_root.clone() else {
+            return;
+        };
+        if self.buffers.is_empty() {
+            return;
+        }
+        let name = auto_workspace_name(&root);
+        self.workspace_save_silent(&name);
+    }
+
+    /// Pull in any edits other sessions made to the files this view
+    /// has open.
+    ///
+    /// Under the daemon the same file can be open in several
+    /// terminals, and the text behind it is shared (each view keeps
+    /// its own cursor). Called once per render; the common case is an
+    /// integer version compare per buffer, so an idle editor pays
+    /// almost nothing.
+    fn sync_shared_docs(&mut self) {
+        for buf in self.buffers.iter_mut() {
+            buf.sync_shared();
+        }
     }
 
     /// Save the current auto-workspace, if any. Called by the app
@@ -1863,6 +1935,14 @@ impl Tab for EditorTab {
         self.drain_dap_events();
         // Drain streaming `:grep` results into the overlay.
         self.drain_grep();
+        // Adopt edits other sessions made to files we have open. Cheap
+        // when nothing changed — a version compare per buffer.
+        self.sync_shared_docs();
+        // Re-persist the auto-workspace if our buffer list moved, so
+        // another terminal switching to this project sees it.
+        if std::mem::take(&mut self.workspace_dirty) {
+            self.flush_auto_workspace();
+        }
 
         // Compute the body area, optionally splitting off the explorer.
         let (explorer_area, body_area) = match self.explorer.as_ref() {

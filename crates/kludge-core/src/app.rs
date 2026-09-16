@@ -150,6 +150,10 @@ pub struct Services {
     /// single-controller, so two clients launching one would collide.
     pub debug_config: kludge_dap::DebugConfig,
     pub keymap: KeyMap,
+    /// Shared document text, keyed by path. A file open in several
+    /// sessions has one text behind it, so edits in one terminal show
+    /// up in the others; each view keeps its own cursor and mode.
+    pub docs: kludge_buffer::shared::SharedDocs,
     /// The chat conversation, shared by every session on this server.
     ///
     /// One transcript, one set of agent sessions, one set of in-flight
@@ -191,6 +195,7 @@ impl Services {
         );
         let (debug_config, debug_warning) = load_debug_config();
         let sysmon = SysMonitor::spawn(&rt);
+        let docs = kludge_buffer::new_shared_docs();
 
         // Built here rather than per session so the transcript, the
         // agent sessions and the startup warnings exist exactly once.
@@ -224,6 +229,7 @@ impl Services {
             sysmon,
             debug_config,
             keymap,
+            docs,
             chat,
         })
     }
@@ -252,6 +258,7 @@ impl App {
             sysmon,
             debug_config,
             keymap,
+            docs,
             ..
         } = &*services;
         let (kv, vec, rt) = (kv.clone(), vec.clone(), rt.clone());
@@ -277,6 +284,7 @@ impl App {
             kv.clone(),
             Some(dap.clone()),
             ctx.clone(),
+            docs.clone(),
         )));
         tabs.push(Box::new(GitTab::new(
             rt.clone(),

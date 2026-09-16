@@ -30,6 +30,36 @@ Unix socket, with its own independent view — like Emacs frames.
   ratatui backend that streams cell diffs instead of writing to a tty.
   Only new dependency is `bincode`, already present via the lance stack.
 
+### Added — shared editor state
+
+Workspaces and buffer text are now shared across sessions, which is
+what the server was for: open kludge in two terminals and they're two
+views of one editor, Emacs-style.
+
+- **Buffer text is shared per path.** A file open in several sessions
+  has one text behind it — edits in one terminal show up in the others
+  within a tick, saved or not. Each view keeps its **own cursor, mode
+  and selection**, so they behave like Emacs frames rather than mirrored
+  screens.
+- **Joining a file picks up unsaved work.** Opening a path another
+  session is editing shows *its* text, not the stale copy on disk —
+  otherwise saving would silently clobber their edits.
+- **Auto-workspaces stay fresh.** They're re-persisted whenever the
+  buffer list changes, not only on project switch and quit, so another
+  terminal switching to that project opens the current file set.
+- `:wload` no longer refuses when buffers are dirty. Unsaved work lives
+  in the shared store and outlives the view, so the guard only got in
+  the way; it warns instead.
+- `:e` adopts the file's project root when none is set, so a session
+  that only ever uses `:e` still forms an auto-workspace other
+  terminals can find.
+
+Known limits: whole-text sync means two sessions editing the *same*
+file at once is last-writer-wins rather than a merge (sequential
+handoff is exact); adopting a remote change costs the local undo
+history for those edits; and the store is memory-only, so unsaved work
+still dies with the server.
+
 ### Fixed
 
 - `LspManager` now refcounts open documents per URI. Two views of the

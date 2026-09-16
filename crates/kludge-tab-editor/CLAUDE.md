@@ -137,10 +137,28 @@ A workspace bundles the open buffers + split layout + explorer
 state + line-number mode under a name. Persisted in
 `editor/workspaces` so they survive across kludge restarts.
 
+**Shared across sessions.** The KV table is server-wide, so a workspace
+saved in one terminal is loadable in another — that's the point of the
+daemon. Two things make it work:
+
+- The auto-workspace is re-persisted whenever the buffer list changes
+  (`workspace_dirty` → `flush_auto_workspace` in `render`), not just on
+  project switch and quit. A stale blob would mean another terminal
+  opens the wrong file set.
+- Buffer *text* is shared per path (see
+  [`kludge-buffer`](../kludge-buffer/CLAUDE.md)), so switching to a
+  workspace another terminal is editing shows its **unsaved** work, not
+  the stale disk copy. Cursors stay per-view.
+
+`:e` adopts the file's project root when none is set yet, so a session
+that only ever uses `:e` still forms an auto-workspace other terminals
+can find. When a root is already established `:e` keeps vim semantics
+and just opens the file into the current workspace.
+
 | Command              | Action                                   |
 | -------------------- | ---------------------------------------- |
 | `:wsave <name>`      | Save the current state under `<name>`. Scratch buffers are skipped (only on-disk paths persist). |
-| `:wload <name>`      | Restore. Refuses if any current buffer is dirty — save (`:w`) or discard (`:bd!`) first. |
+| `:wload <name>`      | Restore. Unsaved buffers are kept in the shared document store rather than blocking the switch — re-open the path to get back to them. |
 | `:wlist`             | Show all saved workspace names           |
 | `:wdel <name>`       | Delete a workspace                       |
 | `<leader> w n`       | Cycle to next workspace (sorted by name). Starts from current if loaded, else first. |

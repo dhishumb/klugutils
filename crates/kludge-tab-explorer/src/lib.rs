@@ -740,7 +740,7 @@ impl ExplorerTab {
     }
 
     fn open_editor(&mut self, path: PathBuf) {
-        if let Ok(buf) = Buffer::open(&self.lsp, path) {
+        if let Ok(buf) = Buffer::open(&self.lsp, path, None) {
             self.edit = Some(buf);
         }
     }
