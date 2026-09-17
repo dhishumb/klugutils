@@ -11,8 +11,11 @@ learned from a real bug.
 ```sh
 cargo fmt --all --check && cargo clippy --workspace --all-targets   # must be silent
 cargo test --workspace --no-fail-fast                               # ~150 tests, all green
-cargo build --release && PLY_SKIP_MACAPP=1 SKIP_BUILD=1 ./scripts/install.sh --upgrade
+PLY_SKIP_MACAPP=1 ./scripts/install.sh --upgrade                      # builds, installs, relaunches
 ```
+
+`install.sh` runs `cargo build --release` itself; `SKIP_BUILD=1` only
+reuses `target/release` from a build you already did (say, for tests).
 
 - The installer relaunches a running plyterm itself (`PLY_NO_RELAUNCH=1`
   to skip). Bouncing by hand: SIGTERM `ply` then `plyd` (the
