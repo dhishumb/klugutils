@@ -363,6 +363,16 @@ them, generalised. Check these before claiming daemon code works.
   routing (`block_on`) all still run under it and freeze every attached
   terminal for their duration. Don't add to that list; convert to
   `rt.spawn` + channel like `!grep`/`!sh` already do.
+- **Per-render work multiplies by the client count — render only when
+  something changed.** The loop redrew every session at 10 Hz, and the
+  editor re-highlights on each render, so three idle windows on a big
+  file pegged the CPU and lagged input. A window now draws only within
+  a settle window of the last change (`App::run`). Corollary: a tab must
+  **not** drain its async channels inside `render` — that couples "keep
+  LSP/DAP/sync alive" to "repaint", which blocks skipping idle draws.
+  Drain in `Tab::poll` (runs every loop, returns whether to redraw);
+  keep `render` pure. This is the same tick-vs-render split chat already
+  has.
 - **Test multi-client behaviour with two live clients.** Every finding
   above is invisible from one terminal. Drive a second `kludge` under
   `script(1)` against an *isolated* daemon (`XDG_RUNTIME_DIR=/tmp/x
