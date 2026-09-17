@@ -1,0 +1,109 @@
+# plyterm — working notes for coding agents
+
+plyterm is a GPU terminal (`ply`, winit + wgpu) with a tmux-style
+multiplexer daemon (`plyd`) and an AI sidecar (`ply-ai`). Read
+`docs/ARCHITECTURE.md` for the shape; this file is the rules that are
+easy to get wrong and expensive when you do. Every one of them was
+learned from a real bug.
+
+## The loop
+
+```sh
+cargo fmt --all --check && cargo clippy --workspace --all-targets   # must be silent
+cargo test --workspace --no-fail-fast                               # ~150 tests, all green
+cargo build --release && PLY_SKIP_MACAPP=1 SKIP_BUILD=1 ./scripts/install.sh --upgrade
+pkill -TERM -x ply; sleep 1; pkill -TERM -x plyd; open -a Plyterm     # bounce
+```
+
+- Bounce with `open -a Plyterm`, never `nohup .../MacOS/ply &` (Dock loses
+  the icon). SIGTERM the daemon, not SIGKILL: the clean-shutdown save
+  runs on SIGTERM. Layouts survive a bounce; running shells do not —
+  plyd owns the PTYs.
+- `PLY_SKIP_MACAPP=1` skips the .app rebuild, whose codesign step hangs
+  on a Keychain prompt. `/Applications/Plyterm.app` is a shim onto
+  `~/.local/bin/ply`, so installing the binaries is enough.
+- A throwaway client that talks to a running plyd must send the exact
+  workspace version in `Hello`. A mismatch makes the daemon persist and
+  **exit** by design — you will kill the user's shells by looking.
+- `~/.ply/state.redb` can't be opened while plyd holds it; copy it first.
+- Don't fix clippy with `#[allow]`; restructure (`SpawnOpts` is the
+  precedent for too-many-arguments).
+
+## Daemon (`crates/ply-daemon`)
+
+- **Lock order.** Never hold the `Mux` lock while awaiting a `Session`
+  lock. `close_window` takes a session and then the mux; a handler that
+  takes the mux and then a session deadlocks the whole daemon against
+  it. Work in phases — validate under one lock, release, then the next —
+  and never hold two session locks at once. `move_pane_to` is the model.
+- Validate before you create. A refused operation must leave nothing
+  behind (no spawned session, no persisted layout).
+- A pane's PTY lives in `Session::panes`; window trees only point at it.
+  Removing a window must sweep *all* of its panes (`all_panes()`), floats
+  included, or they become running processes no layout can show.
+- Persistence has two tiers: `persist` (layout, cheap, on every change
+  and every 5 s) and `persist_with_replay` (adds every pane's screen; the
+  30 s tick and clean shutdown only). Don't put the expensive one on a
+  hot path.
+- `Term::dump_state` reproduces a live terminal for an attaching client.
+  `Term::dump_scrollback` is for a pane whose program is *gone* (restore
+  from disk): no alt screen, no modes. Don't swap them.
+
+## Protocol (`crates/ply-protocol`)
+
+- postcard encodes enum variants by index and is not self-describing.
+  **Append** new `ClientMsg` / `ServerMsg` variants at the end, never
+  insert. Any change to those enums or to `LayoutSnapshot` bumps
+  `PROTOCOL_VERSION` in the same commit.
+- Reading old blobs: `take_from_bytes` and insist the remainder is empty
+  (`decode_layout`), and give any new on-disk blob a magic prefix
+  (`REPLAY_MAGIC`) — a foreign blob can decode "cleanly" into a new shape.
+- The version handshake restarts a mismatched daemon; that's the upgrade
+  path, not an error to paper over.
+
+## Keymaps (`crates/ply-config/keymaps/*.toml`, `ply-gui/src/keymap.rs`)
+
+- The default scheme: one-press ⌘ chords for the every-minute set, and
+  four **group** chords — `⌘p` panes, `⌘t` tabs, `⌘s` sessions, `⌘g`
+  go — followed by one letter. Nothing is three keys. Keep it that way.
+- Modes are an open, string-keyed set and **merge per key across
+  presets**. `zellij.toml` extends `ply` and owns `pane` / `tab` /
+  `session`; ply's groups are `panes` / `tabs` / `sessions` / `go` for
+  that reason. A new mode needs a name nobody else uses.
+- With ⌘ held, macOS reports the *unshifted* key: ⌘? arrives as
+  `cmd+/`, ⌘: as `cmd+;`. Bind both spellings for shifted punctuation.
+- `[modes."*"]` binds into every mode; that is where Esc/Enter → normal
+  live. Don't copy them per mode.
+- After any binding change: the help overlay and the AI's keymap
+  reference are **generated** from the resolved keymap, but the recipe
+  chips in `app.rs` (`help_overlay_sections`), `README.md`,
+  `docs/USER_GUIDE.md`, `docs/UPGRADING.md` and `scripts/install.sh` are
+  hand-written and go stale. Grep for `⌘` and check every claim resolves.
+- Test every preset the change can touch (`Keymap::preset("zellij")` too).
+
+## Tests
+
+- Daemon integration tests spawn a real `plyd`: set `XDG_RUNTIME_DIR`
+  and `PLY_STATE_DIR` to a per-test dir with a **unique short tag**
+  (`/tmp/p{pid}xx`), because macOS Unix socket paths must be under 104
+  bytes and tests in one binary run concurrently. `child.kill()` and
+  remove the dir when done.
+- To prove a shell ran a command, print a marker the typed line can't
+  contain: `printf 'PLY%s\n' MARKER` — the echo has the pieces, only the
+  output has `PLYMARKER`.
+- A test for a fix must fail without the fix. Sabotage the fix once and
+  watch it go red before you trust the green.
+- Wait on conditions (`wait_layout`, an `until` loop), not on sleeps.
+
+## Commits and docs
+
+- One focused commit per change, after the loop above passes and the
+  app has been bounced; push to `origin/main` without being asked.
+- Subject: `scope: lowercase summary` (`mux:`, `daemon:`, `finder:`,
+  `keys:`, `render:`, `docs:`, `release:`). The body says *why* and what
+  was wrong before; it should read well in a year.
+- Every user-visible change gets a `CHANGELOG.md` `[Unreleased]` entry in
+  the same commit, in the existing voice: what was wrong, what changed,
+  why. Releases follow `docs/RELEASING.md` exactly.
+- Comments explain why, at the density of the surrounding code. Match the
+  file you're in.
