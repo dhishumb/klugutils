@@ -368,6 +368,17 @@ them, generalised. Check these before claiming daemon code works.
   `script(1)` against an *isolated* daemon (`XDG_RUNTIME_DIR=/tmp/x
   KLUDGE_LANCE_PATH=/tmp/x/lance`) — never against the user's running
   server, and never with a socket path over 103 bytes.
+- **Don't black-box keychords through a pty; unit-test the state
+  machine.** The image-capability probe (`from_query_stdio`) writes to
+  the tty and reads the reply; under a bare `script(1)` pty there's no
+  responder, and leftover bytes get parsed as phantom key events that
+  eat the first real keystroke. That makes `printf`-driven chord tests
+  flaky and non-reproducible. Extract the resolution to a pure function
+  (`resolve_leader` is the pattern) and test that; use the pty only for
+  a corroborating smoke check. And `cargo build` before running the
+  binary — `cargo check`/`cargo test` won't refresh `target/debug` in
+  a way you can rely on for a manual run, and a stale binary invents
+  failures.
 - **Don't re-do expensive work per open.** The help modal re-embedded
   its whole corpus on every `?` — ~65 remote calls. Cache across opens
   and key the cache to its inputs.
