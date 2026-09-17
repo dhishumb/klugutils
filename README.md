@@ -496,10 +496,13 @@ jump to [Troubleshooting](#troubleshooting).
 +---------------------------------------------------+
 ```
 
-Press `?` at any time for the live keybinding overlay — it always knows
-the current bindings, including any chord/widget context. The hint bar
-between the tab body and the chat input shows the most useful keys for
-where the focus currently is.
+Press `?` at any time for the keybinding modal — it always knows the
+current bindings, including any chord/widget context. Browse one
+category at a time with `←`/`→`, or just start typing: every binding in
+every category is fuzzy-ranked with the matched characters highlighted,
+and when an embedding backend is reachable, bindings that fuzzy missed
+but mean the same thing are appended as `~related`. `Esc` clears the
+query, then closes. There is no hint bar — the row belongs to the tab.
 
 ## Global keybindings
 
@@ -507,7 +510,7 @@ These work from any tab when no widget is capturing input.
 
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
-| `?`            | Toggle help overlay                                 |
+| `?`            | Searchable keybinding modal (categories · fuzzy · semantic) |
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs                                          |
 | `1`–`9`        | Jump to tab N                                       |

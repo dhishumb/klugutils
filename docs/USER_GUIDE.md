@@ -42,7 +42,7 @@ First five keys to learn:
 
 | Key   | Does                                                 |
 | ----- | ---------------------------------------------------- |
-| `?`   | Toggle the help overlay (lists every keybinding)     |
+| `?`   | Searchable keybinding modal (browse by category, or type to search) |
 | `Tab` | Cycle tabs (Files · HTTP · Editor · Git · DB · Notes) |
 | `1`–`9` | Jump straight to tab N                             |
 | `i`   | Focus the chat input · `Esc` to leave                |
@@ -99,7 +99,7 @@ These work from any tab when no widget is capturing input.
 
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
-| `?`            | Toggle help overlay                                 |
+| `?`            | Searchable keybinding modal                         |
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs                                          |
 | `1`–`9`        | Jump to tab N                                       |

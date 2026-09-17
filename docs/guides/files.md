@@ -137,10 +137,12 @@ Inline images need a terminal that speaks an inline-graphics protocol
 (Kitty, Ghostty, WezTerm, iTerm2). zellij and tmux often block these
 protocols — kludge will show a fallback message in that case.
 
-## Hint bar / help overlay
+## Help modal
 
-The hint bar between the file body and the chat pane shows the most
-useful keys for the current mode (browse vs editor vs prompt). Press
-`?` for the full keybinding reference; any key dismisses it.
+Press `?` for the keybinding reference. The Files tab's most-used keys
+lead as their own category; `←`/`→` browses the rest, or type to
+fuzzy-search every binding with the matches highlighted. `Esc` clears
+the query, then closes. (There is no longer a hint bar — its row went
+back to the file body.)
 
 [edtui]: https://github.com/preiter93/edtui

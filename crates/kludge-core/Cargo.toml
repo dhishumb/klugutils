@@ -52,6 +52,10 @@ kludge-agent-azure-oauth = { path = "../kludge-agent-azure-oauth", optional = tr
 
 # External
 color-eyre = "0.6.3"
+# Fuzzy matching for the `?` keybinding modal. NEW DEPENDENCY — the
+# same matcher plyterm uses; gives matched character indices, which
+# is what lets the modal highlight what your query hit.
+nucleo-matcher = "0.3"
 crossterm = "0.29.0"
 ratatui = "0.30.0"
 ratatui-image = { version = "10.0.8", default-features = false, features = ["image-defaults", "crossterm"] }

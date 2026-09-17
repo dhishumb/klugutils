@@ -3,6 +3,7 @@ mod chat;
 mod client;
 mod fetch_models;
 mod frontend;
+mod help;
 mod init;
 mod keymaps;
 mod models_cmd;

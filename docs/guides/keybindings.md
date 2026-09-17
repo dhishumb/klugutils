@@ -11,7 +11,7 @@ shows the same data, scoped to the current focused widget.
 
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
-| `?`            | Toggle help overlay                                 |
+| `?`            | Searchable keybinding modal — browse by category, or type to fuzzy-search with highlights; `Esc` clears, then closes |
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs (Files · HTTP · Editor · Git · DB · Notes) |
 | `1`–`9`        | Jump to tab N                                       |

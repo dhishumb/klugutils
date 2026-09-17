@@ -249,7 +249,7 @@ collide with the multiplexer's keymap.
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
-| `?`            | Toggle help overlay                     |
+| `?`            | Searchable keybinding modal (categories · fuzzy · semantic) |
 | `q`            | Quit (when chat not focused)            |
 | `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input) |
 | `Alt+Tab` / `Alt+S-Tab` | Cycle tabs — works even from input-capturing tabs |
@@ -285,8 +285,11 @@ built-ins always win for plain letters/digits. Globals with a modifier
 `chat.focus` works from inside an editor buffer. See the file's
 in-line comments for the full action list.
 
-A persistent hint bar sits between the active tab body and the chat
-pane. The full reference lives in the `?` overlay.
+There is no hint bar. The full reference is the `?` modal: browse by
+category, or type to fuzzy-search every binding with matched characters
+highlighted; an embedding pass appends `~related` bindings the fuzzy
+match missed, when an embedding backend is reachable. `Tab::hints()`
+still feeds the modal — it becomes the "<Tab> — most used" category.
 
 ## Adding a new tab
 

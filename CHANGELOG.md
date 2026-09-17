@@ -15,6 +15,25 @@ major bump.
 
 ### Changed
 
+- **The `?` help is a searchable modal; the bottom hint bar is gone.**
+  Enough bindings had accumulated that the hint bar stopped being a
+  reference and became wallpaper, so its row goes back to the tab. The
+  modal is shaped after plyterm's: a category sidebar with per-category
+  counts, rows on the right, a query line on top. Empty query browses
+  one category at a time (`←→`/`Tab` to switch); typing fuzzy-ranks
+  every binding across every category (nucleo, fzf-style) and
+  highlights the matched characters, with the sidebar turning into a
+  histogram of where the hits landed. The active tab's short list leads
+  as "<Tab> — most used". `Esc` clears the query, then closes.
+- **Semantic suggestions in the help modal.** Binding text is embedded
+  through the shared `EmbeddingClient` and the query is cosine-ranked
+  against it, so bindings fuzzy *missed* are appended as `~related` —
+  "close the window" can surface `:q` with no substring in common.
+  Best-effort: it runs in the background, kicks in at three characters,
+  and is a silent no-op when the embedding backend is off or
+  unreachable. New dependency: `nucleo-matcher` (the matcher plyterm
+  uses; it hands back match indices, which is what the highlighting
+  needs).
 - **Chat starts collapsed.** The inline terminal was already hidden, so
   a fresh session is now all tab. `<leader> c` (or `\`) brings chat up.
 - **`<leader> c` / `<leader> s` cycle the chat pane and the inline

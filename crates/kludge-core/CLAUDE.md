@@ -213,10 +213,55 @@ addressable thing:
 | `Esc`                | Cancel                                   |
 
 Implementation: `crates/kludge-core/src/palette.rs` owns the entry
-list, fuzzy matcher (~30 lines, hand-rolled substring scoring — no
-`nucleo-matcher` / `fuzzy-matcher` dep), and overlay state. The
-overlay is rendered next to the existing help / process popups in
-`app.rs::render_palette_overlay`.
+list, fuzzy matcher (~30 lines, hand-rolled substring scoring), and
+overlay state. The overlay is rendered next to the help / process
+popups in `app.rs::render_palette_overlay`. `nucleo-matcher` is now
+in the tree for the help modal below; the palette wasn't migrated to
+it — its list is short enough that the hand-rolled scorer is fine.
+
+## Help modal (`?`)
+
+`crates/kludge-core/src/help.rs`. Replaces both the old filter-only
+overlay and the bottom hint bar — the bar's row goes back to the tab.
+Shaped after plyterm's help: category sidebar with per-category counts
+on the left, rows on the right, query line on top.
+
+Two modes, switched by whether the query is empty:
+
+- **Browse** — the sidebar picks a category; the body lists it in
+  definition order. `←`/`→` or `Tab`/`S-Tab` switch category.
+- **Search** — every binding in every category is fuzzy-ranked with
+  `nucleo-matcher` (the matcher plyterm uses), keeping matched
+  character indices so the renderer can highlight them. The sidebar
+  becomes a histogram of where the hits landed, and each row shows
+  its category.
+
+Contents are rebuilt on every open (`App::open_help`) from
+`global_help_sections()`, the active tab's `help_sections()`, and its
+`hints()` — the short list leads as "<Tab> — most used", which is what
+the hint bar used to put in front of you.
+
+**Semantic pass.** On open, a background task embeds every binding's
+`"<key>  <desc>"` through the shared `EmbeddingClient` (one corpus per
+open; most sessions never press `?`, so nothing is done at startup).
+Once the query reaches three characters, the query is embedded and
+cosine-ranked against the corpus, and up to six bindings that fuzzy
+*missed* are appended as `~related`. Everything is best-effort and
+non-blocking: results are polled on render and only shown when they
+correspond to the *current* query, and a failed embed (backend off,
+ollama down, model missing) silently leaves the modal fuzzy-only.
+
+| Key                  | Action                                       |
+| -------------------- | -------------------------------------------- |
+| `?`                  | Open (also `Action::Help`, `:help` in the editor) |
+| type                 | Fuzzy-search across every category            |
+| `↑` / `↓`            | Move cursor                                   |
+| `PgUp` / `PgDn`      | Jump 10 rows                                  |
+| `←` / `→`            | Previous / next category (browse only)        |
+| `Tab` / `S-Tab`      | Same, works while searching too               |
+| `Backspace`          | Edit the query                                |
+| `Esc`                | Clear the query; on an empty query, close     |
+| `?`                  | Close (empty query only — otherwise it's typed) |
 
 ## System / process popup (`~`)
 
