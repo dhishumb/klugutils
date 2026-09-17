@@ -583,6 +583,17 @@ impl ChatPane {
         }
     }
 
+    /// True while the chat is doing something that streams or animates:
+    /// an in-flight turn (tokens arriving, elapsed timer ticking), an
+    /// apply/coder run, or a background index job. The shell uses this
+    /// to decide whether to keep redrawing — an idle chat returns false.
+    pub fn has_activity(&self) -> bool {
+        !self.in_flight.is_empty()
+            || self.apply.is_some()
+            || self.coder_run.is_some()
+            || !self.index_jobs.is_empty()
+    }
+
     /// Advance the chat state machine by one tick: drain every
     /// background result channel into `self`.
     ///

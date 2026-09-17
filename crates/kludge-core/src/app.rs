@@ -470,6 +470,15 @@ impl App {
     /// tty-bound work runs.
     pub fn run(&mut self, fe: &mut dyn Frontend) -> std::io::Result<()> {
         fe.enter()?;
+        // Only redraw when something changed, or changed recently. An
+        // idle window then renders zero times a second instead of ten —
+        // which, multiplied across several attached clients each holding
+        // a syntax-highlighted buffer, is the difference between a quiet
+        // machine and a pegged one. The settle window keeps painting for
+        // a beat after activity so async results that land just after a
+        // keystroke (LSP diagnostics, a completing turn) still appear.
+        const SETTLE: Duration = Duration::from_millis(1500);
+        let mut last_change = std::time::Instant::now();
         while !self.quit && !fe.finished() {
             if let Some(term) = self.terminal.as_mut()
                 && term.pump()
@@ -477,19 +486,35 @@ impl App {
                 self.terminal = None;
                 self.term_focused = false;
             }
-            // Advance the chat state machine once per loop iteration.
-            // This used to live inside `ChatPane::render`, which meant
-            // background results stalled whenever the pane wasn't
-            // drawn (chat collapsed, or terminal maximized).
-            self.chat.lock().unwrap_or_else(|e| e.into_inner()).tick(&mut self.chat_view);
-            // A detached session keeps ticking but has nowhere to
-            // paint, so skip the render rather than diff against a
-            // screen nobody is looking at.
-            if fe.attached() {
+            // Advance async state every iteration, independent of
+            // rendering: chat drains its channels, the active tab drains
+            // LSP / DAP / grep and adopts shared-document edits. This is
+            // what lets us skip the *draw* while still keeping state
+            // live (a token streaming in, another window's edit landing).
+            let chat_active = {
+                let mut chat = self.chat.lock().unwrap_or_else(|e| e.into_inner());
+                chat.tick(&mut self.chat_view);
+                chat.has_activity()
+            };
+            let tab_active = self.tabs[self.active].poll();
+            if chat_active || tab_active {
+                last_change = std::time::Instant::now();
+            }
+
+            // Draw when a repaint is owed (attach/resize), while the
+            // system popup is animating, or within the settle window of
+            // the last change. Otherwise the frame is identical to the
+            // last one, so skip it.
+            let owed = fe.redraw_requested();
+            let dirty =
+                owed || self.process_open || last_change.elapsed() < SETTLE;
+            if fe.attached() && dirty {
                 fe.draw(self)?;
             }
+
             if let Some(evt) = fe.next_event(Duration::from_millis(100))? {
                 self.handle_event(&evt);
+                last_change = std::time::Instant::now();
                 if std::mem::take(&mut self.pending_shell) {
                     fe.run_op(ClientOp::ShellSuspend {
                         shell: self.ctx.shell().to_string(),
@@ -504,6 +529,9 @@ impl App {
             // inside the event branch, the install would never fire
             // until the user pressed a key.
             if let Some(action) = self.tabs[self.active].take_pending_action() {
+                // Handling an action changes state (and a suspend/fzf op
+                // leaves the client's screen scribbled), so keep drawing.
+                last_change = std::time::Instant::now();
                 match action {
                     TabAction::SuspendAndRun { program, args, cwd } => {
                         let out = fe.run_op(ClientOp::SuspendAndRun { program, args, cwd })?;

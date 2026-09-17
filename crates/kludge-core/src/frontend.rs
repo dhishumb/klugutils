@@ -60,6 +60,13 @@ pub trait Frontend {
         true
     }
 
+    /// True once when a full repaint is owed — after a client attaches
+    /// or the terminal resized — so the shell draws even if nothing
+    /// else changed. Clears on read.
+    fn redraw_requested(&mut self) -> bool {
+        false
+    }
+
     /// True once this frontend can never produce input again (the tty
     /// closed, or the session was told to shut down), so the loop
     /// should exit even though the user never pressed `q`.

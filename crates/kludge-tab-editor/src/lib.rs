@@ -628,19 +628,21 @@ impl EditorTab {
     /// the active one — a stale response from a backgrounded pane is
     /// still meaningful). For each: open or focus the target file,
     /// then seek the cursor on the now-active buffer.
-    fn consume_pending_jumps(&mut self) {
+    fn consume_pending_jumps(&mut self) -> bool {
         let mut jumps: Vec<kludge_buffer::PendingJump> = Vec::new();
         for buf in self.buffers.iter_mut() {
             if let Some(j) = buf.take_pending_jump() {
                 jumps.push(j);
             }
         }
+        let jumped = !jumps.is_empty();
         for j in jumps {
             self.open_or_focus(j.path);
             if let Some(buf) = self.active_buffer_mut() {
                 buf.editor.cursor = edtui::Index2::new(j.line as usize, j.col as usize);
             }
         }
+        jumped
     }
 
     /// Split the active leaf in `dir`. If `path` is given, the new pane
@@ -1671,10 +1673,12 @@ impl EditorTab {
     /// its own cursor). Called once per render; the common case is an
     /// integer version compare per buffer, so an idle editor pays
     /// almost nothing.
-    fn sync_shared_docs(&mut self) {
+    fn sync_shared_docs(&mut self) -> bool {
+        let mut changed = false;
         for buf in self.buffers.iter_mut() {
-            buf.sync_shared();
+            changed |= buf.sync_shared();
         }
+        changed
     }
 
     /// Save the current auto-workspace, if any. Called by the app
@@ -1939,25 +1943,28 @@ impl Tab for EditorTab {
         Some(self)
     }
 
-    fn render(&mut self, frame: &mut Frame, area: Rect) {
-        // Drain any pending LSP go-to-definition jumps from the active
-        // buffer before laying out. open_or_focus may add a new buffer
-        // / split, which we want reflected in this same frame.
-        self.consume_pending_jumps();
-        // Drain DAP events the actor task pushed onto our channel
-        // (initialized, stopped, terminated, …). May set status and
-        // update `dap_state` which the modeline reads.
+    fn poll(&mut self) -> bool {
+        let jumped = self.consume_pending_jumps();
         self.drain_dap_events();
-        // Drain streaming `:grep` results into the overlay.
         self.drain_grep();
-        // Adopt edits other sessions made to files we have open. Cheap
-        // when nothing changed — a version compare per buffer.
-        self.sync_shared_docs();
-        // Re-persist the auto-workspace if our buffer list moved, so
-        // another terminal switching to this project sees it.
+        let synced = self.sync_shared_docs();
         if std::mem::take(&mut self.workspace_dirty) {
             self.flush_auto_workspace();
         }
+        // Redraw if a jump or a cross-session edit landed, or while
+        // async work is live: a running debug session and an open grep
+        // overlay both stream results that need repainting, so keep
+        // drawing while either is active. An idle editor (static file,
+        // no debugger, no search) returns false → the shell skips its
+        // render, which is the whole point.
+        jumped || synced || self.dap_session.is_some() || self.grep_overlay.is_some()
+    }
+
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
+        // Async state (LSP jumps, DAP events, grep results, shared-doc
+        // sync, workspace flush) is advanced in `poll`, which the shell
+        // calls every loop iteration — not here — so it keeps working
+        // even on the frames the shell skips rendering an idle tab.
 
         // Compute the body area, optionally splitting off the explorer.
         let (explorer_area, body_area) = match self.explorer.as_ref() {

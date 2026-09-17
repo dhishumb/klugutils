@@ -200,6 +200,19 @@ pub trait Tab {
     fn render(&mut self, frame: &mut Frame, area: Rect);
     fn handle_event(&mut self, event: &Event);
 
+    /// Advance the tab's async state without rendering: drain LSP / DAP
+    /// / search channels, adopt shared-document edits, etc. Called once
+    /// per app-loop iteration, *before* the render decision.
+    ///
+    /// Return `true` if anything changed or work is still in flight, so
+    /// the shell knows to draw this frame. This is what lets the shell
+    /// skip rendering an idle tab — a static editor then costs nothing,
+    /// instead of re-highlighting at 10 Hz per window. Default is a
+    /// no-op returning `false` (nothing to advance, nothing to draw).
+    fn poll(&mut self) -> bool {
+        false
+    }
+
     /// The app shell uses this to route role-based actions (e.g.
     /// `TabAction::OpenInEditorTab`). Default is [`TabRole::Other`];
     /// the editor / explorer / git tabs override.

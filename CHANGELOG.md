@@ -10,6 +10,17 @@ Fixes from testing the daemon on a real workload.
 
 ### Fixed
 
+- **Idle windows no longer burn CPU.** The event loop redrew every
+  session at 10 Hz unconditionally, so each attached window re-ran the
+  editor's syntax highlighting continuously — three windows on a
+  large file pegged the machine and made input lag. Rendering is now
+  conditional: a window draws only when something changed or changed
+  within the last ~1.5s, so an idle window renders zero frames a
+  second. Measured with three windows idle on a 5k-line file: ~18% CPU
+  and climbing → ~0%. Async state (LSP, DAP, grep, cross-session edits)
+  still advances every loop via the new `Tab::poll`, independent of
+  drawing, so nothing goes stale.
+
 - **A new terminal opens in its own directory, not the last project's.**
   Every session was replaying a shared `session/v1` blob and reopening
   whichever project some other terminal quit on — so a fresh terminal

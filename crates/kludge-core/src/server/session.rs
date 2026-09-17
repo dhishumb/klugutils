@@ -231,6 +231,7 @@ fn run_session(
         pending_events: std::collections::VecDeque::new(),
         next_op_id: 1,
         finished: false,
+        redraw_pending: true,
     };
     app.run(&mut fe)
 }
@@ -279,6 +280,8 @@ struct WireFrontend {
     pending_events: std::collections::VecDeque<Event>,
     next_op_id: u64,
     finished: bool,
+    /// A full repaint is owed (fresh attach or resize).
+    redraw_pending: bool,
 }
 
 impl WireFrontend {
@@ -296,6 +299,9 @@ impl WireFrontend {
             SessionInput::Attached(caps) => {
                 self.attached.store(true, Ordering::Relaxed);
                 self.apply_size(caps.cols, caps.rows);
+                // A re-attached client has a blank screen; owe it a full
+                // paint even if nothing else changed this tick.
+                self.redraw_pending = true;
                 None
             }
             SessionInput::Detached => {
@@ -321,6 +327,7 @@ impl WireFrontend {
     fn apply_size(&mut self, cols: u16, rows: u16) {
         self.terminal.backend_mut().resize(cols.max(1), rows.max(1));
         let _ = self.terminal.clear();
+        self.redraw_pending = true;
     }
 }
 
@@ -406,8 +413,10 @@ impl Frontend for WireFrontend {
                     stdout,
                 })) if id == op_id => {
                     // The client tore its screen down and put it back,
-                    // so nothing we previously drew is still there.
+                    // so nothing we previously drew is still there:
+                    // reset the diff base and owe a full repaint.
                     let _ = self.terminal.clear();
+                    self.redraw_pending = true;
                     return Ok(OpOutcome { success, stdout });
                 }
                 Ok(SessionInput::Detached) => {
@@ -430,6 +439,10 @@ impl Frontend for WireFrontend {
 
     fn attached(&self) -> bool {
         self.attached.load(Ordering::Relaxed)
+    }
+
+    fn redraw_requested(&mut self) -> bool {
+        std::mem::take(&mut self.redraw_pending)
     }
 
     fn finished(&self) -> bool {
