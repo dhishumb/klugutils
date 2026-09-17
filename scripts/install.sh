@@ -27,6 +27,13 @@
 #   SKIP_BUILD=1           ./scripts/install.sh   # reuse existing target/release/kludge
 #   KLUDGE_BIN=./kludge    ./scripts/install.sh --upgrade   # release-tarball flow
 #   KLUDGE_SKIP_SERVER_STOP=1 ./scripts/install.sh # leave a running server alone
+#   KLUDGE_KEEP_IMAGE_PROTOCOL=1 ./scripts/install.sh # don't touch image_protocol
+#
+# v3 fixed inline images on daemon clients, so the `image_protocol =
+# "halfblocks"` workaround this project previously recommended is no
+# longer needed. If your existing config still carries it, this script
+# rewrites it to "auto" (announced, reversible, opt out with
+# KLUDGE_KEEP_IMAGE_PROTOCOL=1). Any other explicit value is left alone.
 #
 # kludge runs a daemon (one server, N terminal clients). Installing a new
 # binary while an old server is still running would leave the two
@@ -176,6 +183,33 @@ stop_running_server() {
     fi
 }
 stop_running_server
+
+# 3a2. Retire the `image_protocol = "halfblocks"` workaround.
+#
+# Inline images were blank on daemon clients until v3 (ratatui's diff
+# dropped the image's skip cells before they reached the wire), and the
+# fix INSTALL.md / the changelog recommended was to force halfblocks.
+# That's now undoing our own advice, so an upgrade clears it back to
+# "auto". Narrow on purpose: only the exact halfblocks value is
+# touched — a deliberate "kitty"/"sixel"/"iterm2" choice is never
+# changed — and KLUDGE_KEEP_IMAGE_PROTOCOL=1 skips it entirely.
+migrate_image_protocol() {
+    [[ "${KLUDGE_KEEP_IMAGE_PROTOCOL:-0}" == "1" ]] && return 0
+    [[ -f "$CONFIG_FILE" ]] || return 0
+    # Match `image_protocol = "halfblocks"` with any surrounding
+    # whitespace; leave commented lines and other values untouched.
+    if grep -Eq '^[[:space:]]*image_protocol[[:space:]]*=[[:space:]]*"halfblocks"' "$CONFIG_FILE"; then
+        # In-place, portable across GNU/BSD sed (no -i arg differences):
+        # write to a temp and move back, preserving the rest verbatim.
+        local tmp
+        tmp="$(mktemp)"
+        sed -E 's/^([[:space:]]*image_protocol[[:space:]]*=[[:space:]]*)"halfblocks"/\1"auto"/' \
+            "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE"
+        ok "image_protocol: halfblocks → auto (v3 renders images on daemon clients)"
+        info "  keep halfblocks? set image_protocol in $CONFIG_FILE, or KLUDGE_KEEP_IMAGE_PROTOCOL=1"
+    fi
+}
+migrate_image_protocol
 
 # 3b. Smoke-test the freshly-installed binary. `--version` is a pure
 # `println!` — no LanceDB / tokio / TUI bring-up — so a clean exit
