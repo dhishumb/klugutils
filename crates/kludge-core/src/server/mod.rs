@@ -55,20 +55,20 @@ impl Registry {
     }
 
     fn insert(&self, handle: Arc<SessionHandle>) {
-        self.sessions.lock().unwrap().insert(handle.id, handle);
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(handle.id, handle);
     }
 
     /// Called by a session thread as it exits.
     pub fn remove(&self, id: SessionId) {
-        self.sessions.lock().unwrap().remove(&id);
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     }
 
     fn get(&self, id: SessionId) -> Option<Arc<SessionHandle>> {
-        self.sessions.lock().unwrap().get(&id).cloned()
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
     }
 
     fn len(&self) -> usize {
-        self.sessions.lock().unwrap().len()
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Snapshot for `kludge --list`.
@@ -116,6 +116,31 @@ fn install_shutdown_handler() {
 #[cfg(not(unix))]
 fn install_shutdown_handler() {}
 
+/// Wake the accept loop once a shutdown has been requested.
+///
+/// The handler sets a flag, but the loop is parked in `accept()`, and
+/// std's `UnixListener::accept` retries `EINTR` internally — so the
+/// signal alone never returns control to us and the flag would only be
+/// noticed when the next client happened to connect. A signal handler
+/// can't connect to a socket itself (not async-signal-safe), so this
+/// thread watches the flag and makes the one wake-up connection on its
+/// behalf. That's the same nudge `kludge server stop` gives via its
+/// liveness probe, made deliberate.
+fn spawn_shutdown_waker(sock_path: std::path::PathBuf) {
+    std::thread::Builder::new()
+        .name("kludge-shutdown-waker".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+                    let _ = UnixStream::connect(&sock_path);
+                    return;
+                }
+            }
+        })
+        .ok();
+}
+
 /// Metadata written next to the socket so a client can tell a live
 /// server from a stale socket left by a crash.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -140,6 +165,12 @@ pub fn serve() -> color_eyre::Result<()> {
             ));
         }
         let _ = std::fs::remove_file(&sock_path);
+        // A stale socket means a stale metadata file too. Leaving it
+        // would let `server stop` SIGTERM whatever process now owns
+        // that pid.
+        if let Ok(meta) = paths::server_meta_path() {
+            let _ = std::fs::remove_file(meta);
+        }
     }
 
     let listener = UnixListener::bind(&sock_path)?;
@@ -186,6 +217,7 @@ pub fn serve() -> color_eyre::Result<()> {
     );
 
     install_shutdown_handler();
+    spawn_shutdown_waker(sock_path.clone());
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     for stream in listener.incoming() {
         if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
@@ -312,13 +344,11 @@ fn handle_connection(
         }
         Attach::New => {
             let id = registry.allocate_id();
-            kludge_ipc::write_msg(
-                &mut writer,
-                &ServerMsg::Welcome {
-                    session_id: id,
-                    sessions: registry.list(),
-                },
-            )?;
+            // Spawn and register *before* writing Welcome. Until
+            // `attach_client` runs the session has no writer, so it
+            // can't emit a frame ahead of the Welcome — and if spawning
+            // panics, the client gets a closed socket (an error it can
+            // report) rather than a Welcome followed by silence.
             let ctx = kludge_tab_api::SessionCtx::new(cwd.clone(), shell);
             let handle = spawn_session(
                 id,
@@ -330,6 +360,13 @@ fn handle_connection(
                 shutdown,
             );
             registry.insert(handle.clone());
+            kludge_ipc::write_msg(
+                &mut writer,
+                &ServerMsg::Welcome {
+                    session_id: id,
+                    sessions: registry.list(),
+                },
+            )?;
             handle.attach_client(reader, writer, term);
             Ok(())
         }

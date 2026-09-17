@@ -71,7 +71,7 @@ impl LspManager {
         let root = workspace_root(path, spec.root_markers);
 
         let key = (spec.language_id.to_string(), root.clone());
-        let mut servers = self.servers.lock().unwrap();
+        let mut servers = self.servers.lock().unwrap_or_else(|e| e.into_inner());
         let handle = servers
             .entry(key)
             .or_insert_with(|| spawn_server(&self.rt, spec.clone(), root.clone()))
@@ -84,7 +84,7 @@ impl LspManager {
         // racing on the same URI can't both send a `didOpen`. Sending
         // on an unbounded channel doesn't block, so holding the lock
         // across the send is safe.
-        let mut docs = self.docs.lock().unwrap();
+        let mut docs = self.docs.lock().unwrap_or_else(|e| e.into_inner());
         let already_open = docs.get(&uri).is_some_and(|st| st.refs > 0);
         let cmd = if already_open {
             ServerCmd::Subscribe {
@@ -149,7 +149,7 @@ impl LspDoc {
         // two views editing one document must not each run their own
         // counter or the server sees versions go backwards.
         let version = {
-            let mut docs = self.docs.lock().unwrap();
+            let mut docs = self.docs.lock().unwrap_or_else(|e| e.into_inner());
             let st = docs.entry(self.uri.clone()).or_insert(DocState {
                 refs: 1,
                 version: 0,
@@ -377,7 +377,7 @@ impl Drop for LspDoc {
         // view still holds the document would drop the server's copy
         // out from under it — diagnostics stop and later `didChange`
         // notifications reference a closed document.
-        let mut docs = self.docs.lock().unwrap();
+        let mut docs = self.docs.lock().unwrap_or_else(|e| e.into_inner());
         let last = match docs.get_mut(&self.uri) {
             Some(st) => {
                 st.refs = st.refs.saturating_sub(1);

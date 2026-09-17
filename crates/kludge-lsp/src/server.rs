@@ -107,7 +107,7 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
             let mut router = Router::new(());
             router.notification::<lsp_types::notification::PublishDiagnostics>(
                 move |_, params: PublishDiagnosticsParams| {
-                    let mut map = subs_for_router.lock().unwrap();
+                    let mut map = subs_for_router.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(txs) = map.get_mut(&params.uri) {
                         // Retain only live subscribers — a view that
                         // dropped its `LspDoc` between publishes leaves
@@ -282,7 +282,7 @@ async fn run_actor(
                 });
             }
             ServerCmd::Subscribe { uri, diag_tx } => {
-                subs.lock().unwrap().entry(uri).or_default().push(diag_tx);
+                subs.lock().unwrap_or_else(|e| e.into_inner()).entry(uri).or_default().push(diag_tx);
             }
             ServerCmd::DidChange { uri, text, version } => {
                 let _ = server.did_change(DidChangeTextDocumentParams {
@@ -295,7 +295,7 @@ async fn run_actor(
                 });
             }
             ServerCmd::DidClose { uri } => {
-                subs.lock().unwrap().remove(&uri);
+                subs.lock().unwrap_or_else(|e| e.into_inner()).remove(&uri);
                 let _ = server.did_close(DidCloseTextDocumentParams {
                     text_document: TextDocumentIdentifier { uri },
                 });

@@ -50,6 +50,58 @@ major bump.
 
 ### Fixed
 
+Findings from a high-effort review of the daemon work, all fixed before
+the cut:
+
+- **Re-opening a file no longer shows stale text.** The shared document
+  store cached file contents with no refresh, so a file rewritten on
+  disk (checkout, formatter) re-opened with the old text and `:w`
+  clobbered the new one. A *clean* cached document is now just a cache
+  — disk wins; only a *dirty* one is authoritative.
+- **The explorer's inline edit joins the shared document** instead of
+  opening a private copy, so a file can't be live as two divergent
+  writable buffers.
+- **Space works in the HTTP tab again.** The global `<leader>` chord
+  was swallowing its six bare-Space bindings (toggle header, cycle
+  method, …) and dropping the next key too. HTTP now reserves Space,
+  as Files already did.
+- **`!grep` / `!sh` results reach the terminal that asked.** Context
+  jobs lived on the shared chat pane and were drained by whichever
+  session ticked first; they're per-view now.
+- **Project `rules.toml` is per terminal.** The shared pane loaded
+  rules once from the server's cwd, so every repo got the first
+  repo's lints and `!rules reload` rebound them for everyone. Each
+  session loads its own; a coder run snapshots the rules it started
+  with.
+- **`:wload` refuses again on dirty *scratch* buffers.** Relaxing the
+  guard was right for file buffers (their text survives in the store)
+  and wrong for scratch ones, which have no store entry and were being
+  silently dropped.
+- **A bare SIGTERM stops the daemon.** The handler set a flag, but
+  `accept()` retries `EINTR` internally so the loop never woke; a
+  watcher thread now nudges it. Previously only `kludge server stop`
+  worked, and only because its liveness probe happened to connect.
+- **`server stop` can't signal a recycled pid.** It now requires the
+  socket to answer and the pid's command name to be kludge before
+  `kill`, and clears a stale `server.json` instead. `install.sh` runs
+  this automatically, which is why it mattered.
+- **A panic in one session no longer strands the daemon.** Shared
+  mutexes are locked poison-tolerantly; before, one poisoned lock made
+  every other session and every new client panic while the server
+  stayed up serving no one.
+- **Attach can't leave a client hung**: the session is registered
+  before `Welcome` is written.
+- The help modal's embedded corpus is cached across opens (it was
+  re-embedding every binding on each `?`), and its fuzzy pass runs
+  once per frame.
+
+Known, deferred: `!ship`, `!file`, `!search` and embeddings-mode
+routing still run blocking work under the chat lock and freeze other
+attached terminals for their duration (milliseconds for you unless
+`router.mode = "embeddings"`); and inline images are blanked on daemon
+clients because ratatui's diff drops `skip` cells before they reach the
+wire — `image_protocol = "halfblocks"` sidesteps it.
+
 - A daemon that dies during startup now reports **why**, inline. It runs
   detached, so its failure went to `~/.kludge/server.log` while the user
   saw only "timed out waiting for the kludge server to start". The

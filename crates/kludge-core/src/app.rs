@@ -77,6 +77,9 @@ pub struct App {
     /// The `?` keybinding modal. `Some` while open; rebuilt on each
     /// open so it picks up the active tab's bindings.
     help: Option<HelpState>,
+    /// The modal's embedded corpus, kept across opens so `?` doesn't
+    /// re-embed every binding each time — ~65 remote calls otherwise.
+    help_semantic: Arc<Mutex<crate::help::SemanticState>>,
     pending_shell: bool,
     sysmon: Arc<SysMonitor>,
     process_view: ProcessView,
@@ -277,7 +280,12 @@ impl App {
         // is cheap — Picker is just a capability snapshot, not a live
         // protocol stream.
         let notes_picker = picker.clone();
-        tabs.push(Box::new(ExplorerTab::new(picker, lsp.clone(), ctx.clone())));
+        tabs.push(Box::new(ExplorerTab::new(
+            picker,
+            lsp.clone(),
+            ctx.clone(),
+            docs.clone(),
+        )));
         #[cfg(feature = "tab-http")]
         tabs.push(Box::new(HttpTab::new(kv.clone(), rt.clone())));
         tabs.push(Box::new(EditorTab::new(
@@ -317,7 +325,7 @@ impl App {
         let chat = services.chat.clone();
         // Idempotent: every session computes the same help text from the
         // same tab set, so the last writer wins harmlessly.
-        chat.lock().unwrap().set_help_text(help_text);
+        chat.lock().unwrap_or_else(|e| e.into_inner()).set_help_text(help_text);
         let mut chat_view = ChatView::new(ctx.clone());
         // Cross-restart session state: persisted as a single JSON
         // blob in `session/v1`. Read once here, then re-applied to
@@ -364,6 +372,7 @@ impl App {
             term_focused: false,
             quit: false,
             help: None,
+            help_semantic: Arc::new(Mutex::new(crate::help::SemanticState::default())),
             pending_shell: false,
             sysmon,
             process_view: ProcessView::new(),
@@ -497,7 +506,7 @@ impl App {
             // This used to live inside `ChatPane::render`, which meant
             // background results stalled whenever the pane wasn't
             // drawn (chat collapsed, or terminal maximized).
-            self.chat.lock().unwrap().tick(&mut self.chat_view);
+            self.chat.lock().unwrap_or_else(|e| e.into_inner()).tick(&mut self.chat_view);
             // A detached session keeps ticking but has nowhere to
             // paint, so skip the render rather than diff against a
             // screen nobody is looking at.
@@ -568,7 +577,7 @@ impl App {
                         self.cycle_terminal_state();
                     }
                     TabAction::IndexProject(root) => {
-                        self.chat.lock().unwrap().start_background_index(root);
+                        self.chat.lock().unwrap_or_else(|e| e.into_inner()).start_background_index(root);
                     }
                     TabAction::RunChatCommand(cmd) => {
                         // Auto-expand chat so the user sees the
@@ -613,7 +622,7 @@ impl App {
                     t.render(frame, chunks[1], self.term_focused);
                 }
             } else {
-                self.chat.lock().unwrap().render(
+                self.chat.lock().unwrap_or_else(|e| e.into_inner()).render(
                     frame,
                     chunks[1],
                     self.chat_focused,
@@ -637,7 +646,7 @@ impl App {
         } else {
             match self.chat_state {
                 ChatState::Collapsed => 1,
-                ChatState::Normal => self.chat.lock().unwrap().height(),
+                ChatState::Normal => self.chat.lock().unwrap_or_else(|e| e.into_inner()).height(),
                 ChatState::Maximized => unreachable!(),
             }
         };
@@ -672,7 +681,7 @@ impl App {
                 chunks[2],
             );
         } else {
-            self.chat.lock().unwrap().render(
+            self.chat.lock().unwrap_or_else(|e| e.into_inner()).render(
                 frame,
                 chunks[2],
                 self.chat_focused,
@@ -781,7 +790,7 @@ impl App {
             }
             let active = self.active;
             let tabs = &self.tabs;
-            self.chat.lock().unwrap().handle_event(
+            self.chat.lock().unwrap_or_else(|e| e.into_inner()).handle_event(
                 evt,
                 || tabs[active].chat_context(),
                 &mut self.chat_view,
@@ -911,6 +920,7 @@ impl App {
             self.tabs[self.active].hints(),
             Some(self.embed.clone()),
             Some(self.rt.clone()),
+            self.help_semantic.clone(),
         ));
     }
 

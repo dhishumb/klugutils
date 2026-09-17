@@ -70,6 +70,7 @@ one consistent interface:
 | Hashing              | `sha2` 0.10                 | Chunk-id derivation + note-id derivation |
 | Lint-rule engine     | `regex` 1 + `globset` 0.4   | `[[lints]]` deny / require regexes      |
 | Client/server IPC    | `bincode` 1 + `std::os::unix::net` | Length-prefixed frames over a Unix socket. bincode already ships via the lance stack — zero added bytes. |
+| Fuzzy matching       | `nucleo-matcher` 0.3        | `?` help modal only — returns match indices for highlighting. The palette keeps its hand-rolled scorer. |
 | Legacy sled (migrator only) | `sled` 0.34          | Read-side only for `kludge migrate-sled` |
 
 Add dependencies only when a tab actually needs them — keep the binary lean.
@@ -308,6 +309,69 @@ See `.claude/skills/add-tab/SKILL.md` for the step-by-step. Short form:
    wrapped in `#[cfg(feature = "tab-<name>")]` if it's an addon.
 
 ## Working agreements for AI contributors
+
+### Daemon-era rules (learned the hard way)
+
+A review of the client/server work found twelve confirmed bugs that a
+single-process mindset produces reliably. Each rule below is one of
+them, generalised. Check these before claiming daemon code works.
+
+- **"For whom?" state lives on the view, never the shared pane.** If a
+  value answers *which terminal asked* — a job result, queued context,
+  the cwd, project rules, an input line, a scroll position — it belongs
+  on `ChatView` / the per-session tab, not `ChatPane` / `Services`.
+  Putting `ctx_jobs` on the shared pane handed `!grep` output to
+  whichever session ticked first; bootstrapping `Rules` from the
+  server's cwd gave every repo the first repo's lints.
+- **Every tab that binds a bare key the shell uses as a chord prefix
+  must override `Tab::reserves_key`.** The prefix is speculative — the
+  shell can't know a second key is coming — so a tab acting on the bare
+  press never sees it. Files was caught; HTTP's six bare-Space bindings
+  were not. When touching chords: `grep -rn "Char(' ')" crates/*/src`.
+- **Never `.lock().unwrap()` on daemon-shared state.** Use
+  `.lock().unwrap_or_else(|e| e.into_inner())`. `catch_unwind` keeps
+  the daemon alive after a session panics, so a poisoned mutex would
+  otherwise strand a live server that can serve no one.
+- **A cache of disk state needs a refresh-or-evict story on day one.**
+  `DocStore` cached file text with no eviction; a closed-then-rewritten
+  file reopened stale and `:w` clobbered the disk. Rule: a *clean* cached
+  document is only a cache — disk wins; only a *dirty* one is
+  authoritative.
+- **Every writer of a shared document must go through the store.** The
+  explorer's inline edit opened a private `Buffer` and the file became
+  two divergent writable copies. New `Buffer::open` call sites take the
+  `SharedDocs`, not `None`, unless the buffer is genuinely per-view
+  (scratch, host-persisted).
+- **Relaxing a guard needs the same safety for every case the guard
+  covered.** `:wload` stopped refusing on dirty buffers because file
+  text survives in the store — but scratch buffers never publish, so
+  they were silently dropped. Enumerate what the guard protected.
+- **`std` retries `EINTR` for you; a signal handler can't wake
+  `accept()`.** Setting a flag in the handler and clearing `SA_RESTART`
+  did nothing — `UnixListener::accept` loops on `EINTR` internally.
+  Wake the loop deliberately (a watcher thread that connects once).
+- **Never signal a pid read from a file without proving it's yours.**
+  `server.json` survives a crash; the pid gets recycled; `install.sh`
+  runs `server stop` automatically. Check the socket answers *and* the
+  process's `comm` is kludge before `kill`.
+- **Nothing observable to the client before the session is registered.**
+  Write `Welcome` after `spawn_session` + `registry.insert`, before
+  `attach_client`. Otherwise a spawn panic leaves a client hung on a
+  Welcome it already received.
+- **No blocking I/O under the chat lock — and know the list.** Today
+  `!ship` (git), `!file`/`!lint` (fs), `!search` and embeddings-mode
+  routing (`block_on`) all still run under it and freeze every attached
+  terminal for their duration. Don't add to that list; convert to
+  `rt.spawn` + channel like `!grep`/`!sh` already do.
+- **Test multi-client behaviour with two live clients.** Every finding
+  above is invisible from one terminal. Drive a second `kludge` under
+  `script(1)` against an *isolated* daemon (`XDG_RUNTIME_DIR=/tmp/x
+  KLUDGE_LANCE_PATH=/tmp/x/lance`) — never against the user's running
+  server, and never with a socket path over 103 bytes.
+- **Don't re-do expensive work per open.** The help modal re-embedded
+  its whole corpus on every `?` — ~65 remote calls. Cache across opens
+  and key the cache to its inputs.
+
 
 - Prefer small, focused PRs that touch one crate at a time.
 - Don't add a dependency without flagging it in the PR description.

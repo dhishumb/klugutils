@@ -20,7 +20,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 /// Fully merged rules state. Cheap to hand around (small).
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Rules {
     /// Section name → lines of free-form rules. Section names follow
     /// the source TOML — `[code.style]` becomes `"code.style"`,

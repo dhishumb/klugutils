@@ -164,7 +164,7 @@ impl Buffer {
         // and saving would clobber their edits.
         let (content, doc_version, dirty) = match docs.as_ref() {
             Some(store) => {
-                let entry = store.lock().unwrap().open(&path, on_disk.clone());
+                let entry = store.lock().unwrap_or_else(|e| e.into_inner()).open(&path, on_disk.clone());
                 (entry.text, entry.version, entry.dirty)
             }
             None => (on_disk.clone(), 0, false),
@@ -280,7 +280,7 @@ impl Buffer {
     /// the text is materialized once and reused rather than polled.
     fn publish_shared(&mut self, text: &str) {
         let Some(store) = self.docs.as_ref() else { return };
-        let version = store.lock().unwrap().publish(&self.path, text, self.dirty);
+        let version = store.lock().unwrap_or_else(|e| e.into_inner()).publish(&self.path, text, self.dirty);
         // Record the version we just created so `sync_shared` doesn't
         // immediately pull our own edit straight back in.
         self.doc_version = version;
@@ -299,7 +299,7 @@ impl Buffer {
             return false;
         };
         {
-            let guard = store.lock().unwrap();
+            let guard = store.lock().unwrap_or_else(|e| e.into_inner());
             match guard.version(&self.path) {
                 Some(v) if v == self.doc_version => return false,
                 Some(_) => {}
@@ -308,7 +308,7 @@ impl Buffer {
                 None => return false,
             }
         }
-        let Some(entry) = store.lock().unwrap().snapshot(&self.path) else {
+        let Some(entry) = store.lock().unwrap_or_else(|e| e.into_inner()).snapshot(&self.path) else {
             return false;
         };
         self.adopt_text(&entry.text);
@@ -339,7 +339,7 @@ impl Buffer {
     /// leaves the entry so re-opening the path finds the work again.
     pub fn forget_shared(&mut self) {
         if let Some(store) = self.docs.as_ref() {
-            store.lock().unwrap().forget(&self.path);
+            store.lock().unwrap_or_else(|e| e.into_inner()).forget(&self.path);
         }
     }
 
@@ -413,7 +413,11 @@ impl Buffer {
         }
     }
 
-    fn is_scratch(&self) -> bool {
+    /// True for `:new` / `:enew` buffers with no on-disk path. Public
+    /// because the editor's workspace switch must treat these
+    /// differently: a scratch buffer has no shared document to fall
+    /// back on, so dropping it dirty loses the text outright.
+    pub fn is_scratch(&self) -> bool {
         let s = self.path.to_string_lossy();
         s.starts_with('[') && s.ends_with(']')
     }

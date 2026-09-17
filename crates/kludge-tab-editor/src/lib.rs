@@ -1471,12 +1471,27 @@ impl EditorTab {
                 return;
             }
         };
-        // Unsaved work used to block a workspace switch, because the
-        // buffers were about to be dropped and the edits with them.
-        // They now live in the shared document store, which outlives
-        // this view — switching away and back (or switching from
-        // another terminal) finds them again — so the guard would only
-        // get in the way. Warn instead of refusing.
+        // File-backed buffers may switch away while dirty: their text
+        // lives in the shared document store, which outlives this view,
+        // so re-opening the path finds it again. Scratch buffers get no
+        // such safety net — they have no path and never publish to the
+        // store — so a dirty one would simply be lost. Keep refusing
+        // for those.
+        let dirty_scratch = self
+            .buffers
+            .iter()
+            .filter(|b| b.dirty && b.is_scratch())
+            .count();
+        if dirty_scratch > 0 {
+            self.set_status(
+                format!(
+                    "{dirty_scratch} unsaved scratch buffer(s) would be lost — \
+                     `:w <path>` or `:bd!` them before :wload"
+                ),
+                StatusKind::Error,
+            );
+            return;
+        }
         let dirty_count = self.buffers.iter().filter(|b| b.dirty).count();
         // Wipe current state and rebuild.
         self.buffers.clear();
@@ -2603,7 +2618,10 @@ impl Tab for EditorTab {
                 title: "Editor — workspaces",
                 bindings: vec![
                     (":wsave <name>", "Save current buffers + layout + explorer"),
-                    (":wload <name>", "Restore (refuses if any buffer is dirty)"),
+                    (
+                        ":wload <name>",
+                        "Restore (dirty file buffers are kept in the shared store; refuses on dirty scratch)",
+                    ),
                     (":wlist", "List saved workspaces"),
                     (":wdel <name>", "Delete a workspace"),
                     ("<leader> w n", "Cycle to next workspace (sorted by name)"),

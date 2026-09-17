@@ -446,14 +446,37 @@ fn spawn_daemon() -> color_eyre::Result<()> {
 /// while after the signal. A `restart` that didn't wait would find the
 /// dying server still listening and never start a new one.
 pub fn stop_server() -> color_eyre::Result<()> {
-    let Some(meta) = crate::server::server_meta() else {
-        if crate::server::server_running() {
-            outln!("kludge server is running but has no metadata file; leaving it alone");
-        } else {
-            outln!("no kludge server running");
+    // Nothing listening means nothing to stop — whatever server.json
+    // says. A daemon that died uncleanly leaves the file behind, and
+    // its pid may since have been handed to an unrelated process.
+    // `install.sh` runs this automatically, so guessing wrong here
+    // would mean the installer SIGTERMs your build or your editor.
+    if !crate::server::server_running() {
+        if let Ok(meta) = paths::server_meta_path() {
+            if meta.exists() {
+                let _ = std::fs::remove_file(&meta);
+                outln!("no kludge server running (cleared stale {})", meta.display());
+                return Ok(());
+            }
         }
+        outln!("no kludge server running");
+        return Ok(());
+    }
+    let Some(meta) = crate::server::server_meta() else {
+        outln!("kludge server is running but has no metadata file; leaving it alone");
         return Ok(());
     };
+    // Belt and braces: the pid must actually be a kludge process.
+    if !pid_is_kludge(meta.pid) {
+        return Err(color_eyre::eyre::eyre!(
+            "server.json names pid {} but that isn't a kludge process — not sending SIGTERM. \
+             Remove {} if the daemon is gone.",
+            meta.pid,
+            paths::server_meta_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        ));
+    }
     #[cfg(unix)]
     unsafe {
         // SIGTERM lets the server checkpoint sessions and tear its
@@ -469,6 +492,21 @@ pub fn stop_server() -> color_eyre::Result<()> {
             "kludge server (pid {}) did not stop within 10s",
             meta.pid
         ))
+    }
+}
+
+/// Does `pid` belong to a kludge binary? Checks the process's command
+/// name so a recycled pid can never be mistaken for our daemon.
+fn pid_is_kludge(pid: u32) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let comm = String::from_utf8_lossy(&o.stdout);
+            comm.trim().rsplit('/').next().is_some_and(|n| n.starts_with("kludge"))
+        }
+        _ => false,
     }
 }
 

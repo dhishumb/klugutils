@@ -75,16 +75,32 @@ impl DocStore {
     /// wins over what's on disk — joining a live document must not
     /// silently discard the edits already in it.
     pub fn open(&mut self, path: &Path, from_disk: String) -> DocEntry {
-        if let Some(existing) = self.docs.get(path) {
-            return existing.clone();
+        match self.docs.get_mut(path) {
+            // Someone has unsaved work here: that is the live document
+            // and it beats the disk copy.
+            Some(existing) if existing.dirty => existing.clone(),
+            // A clean entry is just a cache of what disk *used* to say.
+            // Disk is authoritative for a clean document — a `git
+            // checkout` or a formatter may have rewritten the file since
+            // — so refresh from it and bump the version so any view
+            // still holding the old text pulls the new one.
+            Some(existing) => {
+                if existing.text != from_disk {
+                    existing.text = from_disk;
+                    existing.version += 1;
+                }
+                existing.clone()
+            }
+            None => {
+                let entry = DocEntry {
+                    text: from_disk,
+                    version: 1,
+                    dirty: false,
+                };
+                self.docs.insert(path.to_path_buf(), entry.clone());
+                entry
+            }
         }
-        let entry = DocEntry {
-            text: from_disk,
-            version: 1,
-            dirty: false,
-        };
-        self.docs.insert(path.to_path_buf(), entry.clone());
-        entry
     }
 
     /// Record an edit and return the new version.
@@ -181,6 +197,21 @@ mod tests {
         let joined = s.open(p, "on disk".into());
         assert_eq!(joined.text, "edited but not saved");
         assert!(joined.dirty);
+    }
+
+    /// The review's clobber case: close a clean buffer, rewrite the file
+    /// on disk (checkout, formatter), re-open. The old cached text must
+    /// not win over the new disk contents.
+    #[test]
+    fn reopening_a_clean_document_refreshes_from_disk() {
+        let mut s = store();
+        let p = Path::new("/tmp/a.rs");
+        s.open(p, "v1".into());
+        let v_before = s.version(p).unwrap();
+        let reopened = s.open(p, "v2 (rewritten externally)".into());
+        assert_eq!(reopened.text, "v2 (rewritten externally)");
+        assert!(!reopened.dirty);
+        assert!(reopened.version > v_before, "views holding v1 must be told to pull");
     }
 
     #[test]

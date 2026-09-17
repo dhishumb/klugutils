@@ -65,7 +65,7 @@ impl SessionHandle {
         SessionInfo {
             id: self.id,
             cwd: self.cwd.clone(),
-            active_tab: self.active_tab.lock().unwrap().clone(),
+            active_tab: self.active_tab.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             attached: self.attached(),
             age_secs: self.started.elapsed().as_secs(),
         }
@@ -77,7 +77,7 @@ impl SessionHandle {
     /// pumps the client's messages into the session loop. Called both
     /// for a brand-new session and for a re-attach.
     pub fn attach_client(&self, reader: UnixStream, writer: UnixStream, caps: TermCaps) {
-        *self.out.lock().unwrap() = Some(writer);
+        *self.out.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
         self.attached.store(true, Ordering::Relaxed);
         let _ = self.input_tx.send(SessionInput::Attached(caps));
 
@@ -104,7 +104,7 @@ impl SessionHandle {
                     }
                 }
                 attached.store(false, Ordering::Relaxed);
-                *out.lock().unwrap() = None;
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let _ = tx.send(SessionInput::Detached);
             })
             .ok();
@@ -148,7 +148,7 @@ pub fn spawn_session(
             .name(format!("kludge-session-{id}-writer"))
             .spawn(move || {
                 while let Ok(msg) = frame_rx.recv() {
-                    let mut guard = out.lock().unwrap();
+                    let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(stream) = guard.as_mut() else {
                         continue;
                     };
@@ -189,7 +189,7 @@ pub fn spawn_session(
                 }
                 // Tell the client to exit, then drop out of the registry.
                 {
-                    let mut guard = handle_for_thread.out.lock().unwrap();
+                    let mut guard = handle_for_thread.out.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(stream) = guard.as_mut() {
                         let _ = kludge_ipc::write_msg(stream, &ServerMsg::Quit);
                     }
@@ -326,7 +326,7 @@ impl WireFrontend {
 
 impl Frontend for WireFrontend {
     fn draw(&mut self, app: &mut App) -> io::Result<()> {
-        *self.active_tab.lock().unwrap() = app.active_tab_name().to_string();
+        *self.active_tab.lock().unwrap_or_else(|e| e.into_inner()) = app.active_tab_name().to_string();
         // Infallible backend — the draw itself cannot fail.
         let _ = self.terminal.draw(|frame| app.render(frame));
         Ok(())

@@ -14,6 +14,7 @@ use std::{
 use crossterm::event::{Event, KeyCode};
 use kludge_buffer::{Buffer, EditOutcome, StatusKind, editor_command};
 use kludge_lsp::LspManager;
+use kludge_buffer::shared::SharedDocs;
 use kludge_tab_api::{Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabAction, TabRole};
 use ratatui::{
     Frame,
@@ -36,6 +37,10 @@ const IMAGE_BYTE_LIMIT: u64 = 16 * 1024 * 1024;
 
 pub struct ExplorerTab {
     cwd: PathBuf,
+    /// Shared document text. The inline edit (`I`) must join the same
+    /// document the Editor tab holds — otherwise the same file is live
+    /// as two writable copies and whichever saves last wins silently.
+    docs: SharedDocs,
     entries: Vec<Entry>,
     parent_entries: Vec<Entry>,
     parent_selected: Option<usize>,
@@ -110,12 +115,13 @@ enum Preview {
 }
 
 impl ExplorerTab {
-    pub fn new(picker: Picker, lsp: Arc<LspManager>, ctx: SessionCtx) -> Self {
+    pub fn new(picker: Picker, lsp: Arc<LspManager>, ctx: SessionCtx, docs: SharedDocs) -> Self {
         // Seed from the session's launch directory, not the process
         // cwd — under the daemon they're different things.
         let cwd = ctx.cwd_buf();
         let mut tab = Self {
             cwd,
+            docs,
             entries: Vec::new(),
             parent_entries: Vec::new(),
             parent_selected: None,
@@ -740,7 +746,7 @@ impl ExplorerTab {
     }
 
     fn open_editor(&mut self, path: PathBuf) {
-        if let Ok(buf) = Buffer::open(&self.lsp, path, None) {
+        if let Ok(buf) = Buffer::open(&self.lsp, path, Some(self.docs.clone())) {
             self.edit = Some(buf);
         }
     }

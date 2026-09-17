@@ -61,11 +61,19 @@ impl Entry {
 }
 
 /// Result of the semantic pass, filled in on a worker.
+///
+/// Held by `App` and handed to each `HelpState`, so the corpus is
+/// embedded once per session rather than on every `?` — with a remote
+/// embedder that's ~65 HTTP calls per open otherwise.
 #[derive(Default)]
-struct SemanticState {
+pub struct SemanticState {
     /// One embedding per entry, in `entries` order. `None` until the
     /// background pass finishes (or forever, if embeddings are off).
     corpus: Option<Vec<Vec<f32>>>,
+    /// The haystacks `corpus` was built from. The entry list changes
+    /// with the active tab, so a corpus is only valid for a matching
+    /// list.
+    corpus_for: Vec<String>,
     /// Entry indices the last query matched semantically, best first.
     hits: Vec<usize>,
     /// The query `hits` corresponds to, so a stale result doesn't get
@@ -84,6 +92,7 @@ pub struct HelpState {
     pub categories: Vec<String>,
     entries: Vec<Entry>,
     matcher: Matcher,
+    /// Shared with `App`; see [`SemanticState`].
     semantic: Arc<Mutex<SemanticState>>,
     embed: Option<Arc<EmbeddingClient>>,
     rt: Option<tokio::runtime::Handle>,
@@ -112,6 +121,7 @@ impl HelpState {
         tab_hints: Vec<(&'static str, &'static str)>,
         embed: Option<Arc<EmbeddingClient>>,
         rt: Option<tokio::runtime::Handle>,
+        semantic: Arc<Mutex<SemanticState>>,
     ) -> Self {
         let mut categories: Vec<String> = Vec::new();
         let mut entries: Vec<Entry> = Vec::new();
@@ -150,7 +160,7 @@ impl HelpState {
             categories,
             entries,
             matcher: Matcher::new(Config::DEFAULT),
-            semantic: Arc::new(Mutex::new(SemanticState::default())),
+            semantic,
             embed,
             rt,
         };
@@ -170,14 +180,19 @@ impl HelpState {
         if !embed.is_enabled() {
             return;
         }
+        let texts: Vec<String> = self.entries.iter().map(Entry::haystack).collect();
         {
-            let mut sem = self.semantic.lock().unwrap();
-            if sem.corpus.is_some() || sem.running {
+            let mut sem = self.semantic.lock().unwrap_or_else(|e| e.into_inner());
+            // Reuse a corpus built for this exact entry list; the list
+            // changes with the active tab, so anything else is stale.
+            if sem.running || (sem.corpus.is_some() && sem.corpus_for == texts) {
                 return;
             }
+            sem.corpus = None;
+            sem.hits.clear();
+            sem.hits_for.clear();
             sem.running = true;
         }
-        let texts: Vec<String> = self.entries.iter().map(Entry::haystack).collect();
         let semantic = self.semantic.clone();
         rt.spawn(async move {
             let mut out = Vec::with_capacity(texts.len());
@@ -187,13 +202,14 @@ impl HelpState {
                     // One failure means the backend isn't usable;
                     // don't hammer it for every remaining binding.
                     Err(_) => {
-                        semantic.lock().unwrap().running = false;
+                        semantic.lock().unwrap_or_else(|e| e.into_inner()).running = false;
                         return;
                     }
                 }
             }
-            let mut sem = semantic.lock().unwrap();
+            let mut sem = semantic.lock().unwrap_or_else(|e| e.into_inner());
             sem.corpus = Some(out);
+            sem.corpus_for = texts;
             sem.running = false;
         });
     }
@@ -211,7 +227,7 @@ impl HelpState {
             return;
         };
         let corpus = {
-            let sem = self.semantic.lock().unwrap();
+            let sem = self.semantic.lock().unwrap_or_else(|e| e.into_inner());
             if sem.running || sem.hits_for == self.query {
                 return;
             }
@@ -220,7 +236,7 @@ impl HelpState {
                 None => return,
             }
         };
-        self.semantic.lock().unwrap().running = true;
+        self.semantic.lock().unwrap_or_else(|e| e.into_inner()).running = true;
         let query = self.query.clone();
         let semantic = self.semantic.clone();
         rt.spawn(async move {
@@ -236,7 +252,7 @@ impl HelpState {
                 }
                 Err(_) => Vec::new(),
             };
-            let mut sem = semantic.lock().unwrap();
+            let mut sem = semantic.lock().unwrap_or_else(|e| e.into_inner());
             sem.hits = hits;
             sem.hits_for = query;
             sem.running = false;
@@ -296,7 +312,7 @@ impl HelpState {
             .collect();
 
         // Append what the embedder thinks is related but fuzzy missed.
-        let sem = self.semantic.lock().unwrap();
+        let sem = self.semantic.lock().unwrap_or_else(|e| e.into_inner());
         if sem.hits_for == self.query {
             for &i in sem.hits.iter() {
                 if rows.len() >= scored.len() + SEMANTIC_LIMIT {
@@ -316,15 +332,15 @@ impl HelpState {
         rows
     }
 
-    /// Per-category hit counts for the sidebar.
-    fn counts(&mut self) -> Vec<usize> {
+    /// Per-category hit counts for the sidebar, derived from an
+    /// already-computed row list so the fuzzy pass runs once per frame.
+    fn counts_from(&self, rows: &[Row]) -> Vec<usize> {
         let mut counts = vec![0usize; self.categories.len()];
         if self.query.is_empty() {
             for e in &self.entries {
                 counts[e.category] += 1;
             }
         } else {
-            let rows = self.rows();
             for r in rows {
                 counts[self.entries[r.entry].category] += 1;
             }
@@ -381,8 +397,8 @@ impl HelpState {
 
         let searching = !self.query.is_empty();
         let total = self.entries.len();
-        let counts = self.counts();
         let rows = self.rows();
+        let counts = self.counts_from(&rows);
         let hits = rows.len();
 
         let title = if searching {
@@ -610,6 +626,7 @@ mod tests {
             vec![("j/k", "move")],
             None,
             None,
+            Arc::new(Mutex::new(SemanticState::default())),
         )
     }
 
@@ -660,7 +677,8 @@ mod tests {
         for c in "delete".chars() {
             s.push_query(c);
         }
-        let counts = s.counts();
+        let rows = s.rows();
+        let counts = s.counts_from(&rows);
         let editor = s.categories.iter().position(|c| c == "Editor").unwrap();
         assert!(counts[editor] > 0);
     }

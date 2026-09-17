@@ -95,6 +95,18 @@ pub struct ChatView {
     /// `@`-picker UX. While open, the next keystroke is a picker action.
     at_picker_open: bool,
 
+    /// In-flight `!grep` / `!sh` / `!file` jobs whose output attaches to
+    /// *this* view's next turn. Per-view, not on the shared pane: with
+    /// several terminals attached, a shared list would hand the result
+    /// to whichever session's tick drained it first.
+    ctx_jobs: Vec<CtxJob>,
+
+    /// Project rules for *this* terminal's repo. Per-view because
+    /// `rules.toml` is found by walking up from the session's cwd —
+    /// on the shared pane every session got whichever repo happened
+    /// to start the daemon.
+    rules: Rules,
+
     /// Directory / shell of the terminal this view belongs to.
     ///
     /// Lives here rather than on the shared pane because it answers
@@ -107,7 +119,12 @@ pub struct ChatView {
 
 impl ChatView {
     pub fn new(ctx: SessionCtx) -> Self {
+        // Parse warnings are surfaced by `!rules` on demand; the shared
+        // pane already reports them once at startup for the server's
+        // own directory.
+        let (rules, _warnings) = Rules::load(&ctx);
         Self {
+            rules,
             ctx,
             // Start pinned to the newest entry, like a terminal.
             auto_follow: true,
@@ -139,7 +156,6 @@ pub struct ChatPane {
     apply: Option<ApplyState>,
 
     kv: Arc<dyn KvStore>,
-    ctx_jobs: Vec<CtxJob>,
     /// Background `index_repo` runs initiated by
     /// `TabAction::IndexProject` (the editor on first file-open in a
     /// new VCS root). Drained per tick like `ctx_jobs` but doesn't
@@ -161,7 +177,6 @@ pub struct ChatPane {
     /// on the next dispatch, then cleared at end-of-turn.
     skip_rag_next_turn: bool,
     index: Arc<Index>,
-    rules: Rules,
     coder: Coder,
     coder_run: Option<CoderRun>,
 
@@ -242,6 +257,10 @@ struct CoderRun {
     coder_agent: Option<String>,
     reviewer_agent: Option<String>,
     repo_root: PathBuf,
+    /// Rules of the session that started the run, snapshotted so the
+    /// run's prompts and post-run lint stay consistent even if the
+    /// user `!rules reload`s midway.
+    rules: Rules,
     test_command: Vec<String>,
     test_label: String,
     plan: Option<CoderPlan>,
@@ -461,7 +480,9 @@ impl ChatPane {
             ctx.clone(),
         );
         let coder = Coder::new(config.clone());
-        let (rules, rule_warnings) = Rules::load(&ctx);
+        // Bootstrap load only for its parse warnings. Behaviour uses the
+        // per-view rules (see `ChatView::rules`).
+        let (_, rule_warnings) = Rules::load(&ctx);
         let mut transcript: Vec<Entry> = Vec::new();
         if let Some(w) = &config_warning {
             transcript.push(Entry::Error(format!("config: {w}")));
@@ -489,13 +510,11 @@ impl ChatPane {
             embeddings: None,
             apply: None,
             kv,
-            ctx_jobs: Vec::new(),
             index_jobs: Vec::new(),
             indexed_projects: HashSet::new(),
             file_watchers: HashMap::new(),
             skip_rag_next_turn: false,
             index,
-            rules,
             coder,
             coder_run: None,
             in_flight: std::collections::BTreeMap::new(),
@@ -1564,7 +1583,7 @@ impl ChatPane {
             "usage" | "cost" => self.cmd_usage(),
             "runs" => self.cmd_runs(),
             "run" => self.cmd_run(&rest),
-            "resume" => self.cmd_resume(&rest),
+            "resume" => self.cmd_resume(&rest, view),
             "plan-deps" | "plandeps" => self.cmd_plan_deps(),
             "ship" => self.cmd_ship(&rest, view),
             other => {
@@ -1695,7 +1714,7 @@ impl ChatPane {
         });
     }
 
-    fn cmd_grep(&mut self, rest: &[&str], view: &ChatView) {
+    fn cmd_grep(&mut self, rest: &[&str], view: &mut ChatView) {
         if rest.is_empty() {
             self.transcript
                 .push(Entry::Error("usage: !grep <pattern>".into()));
@@ -1743,10 +1762,10 @@ impl ChatPane {
         });
         self.transcript
             .push(Entry::System(format!("running: {label} …")));
-        self.ctx_jobs.push(CtxJob { label, rx });
+        view.ctx_jobs.push(CtxJob { label, rx });
     }
 
-    fn cmd_sh(&mut self, rest: &[&str], view: &ChatView) {
+    fn cmd_sh(&mut self, rest: &[&str], view: &mut ChatView) {
         if rest.is_empty() {
             self.transcript
                 .push(Entry::Error("usage: !sh <command>".into()));
@@ -1803,7 +1822,7 @@ impl ChatPane {
         });
         self.transcript
             .push(Entry::System(format!("running: {label} …")));
-        self.ctx_jobs.push(CtxJob { label, rx });
+        view.ctx_jobs.push(CtxJob { label, rx });
     }
 
     /// Kick off `Index::index_repo(root)` on a blocking task so the
@@ -2065,11 +2084,11 @@ impl ChatPane {
     }
 
     fn drain_ctx_jobs(&mut self, view: &mut ChatView) {
-        if self.ctx_jobs.is_empty() {
+        if view.ctx_jobs.is_empty() {
             return;
         }
         let mut completed: Vec<(String, CtxResult)> = Vec::new();
-        self.ctx_jobs.retain(|job| match job.rx.try_recv() {
+        view.ctx_jobs.retain(|job| match job.rx.try_recv() {
             Ok(res) => {
                 completed.push((job.label.clone(), res));
                 false
@@ -2515,8 +2534,8 @@ impl ChatPane {
             chat.transcript.push(Entry::System(format!(
                 "  index · {} chunk(s); rules · {} entry(s), {} lint(s)",
                 chat.index.chunk_count(),
-                chat.rules.rule_count(),
-                chat.rules.lints.len()
+                view.rules.rule_count(),
+                view.rules.lints.len()
             )));
         };
 
@@ -2602,7 +2621,7 @@ impl ChatPane {
         let dir_map = self.dir_map_for_prompt();
         let prompt_text = build_prompt(&PromptInputs {
             utterance: &utterance,
-            rules_block: &self.rules.system_prompt(),
+            rules_block: &view.rules.system_prompt(),
             repo_root: &repo_root.display().to_string(),
             test_command: &test.command,
             test_source: test.source,
@@ -2631,6 +2650,7 @@ impl ChatPane {
         let now = now_secs();
         let run_id = new_run_id(&utterance, now);
         self.coder_run = Some(CoderRun {
+            rules: view.rules.clone(),
             run_id,
             started_at: now,
             utterance,
@@ -2936,7 +2956,7 @@ impl ChatPane {
             step_index: run.step_index,
             total_steps: plan.steps.len(),
             utterance: &run.utterance,
-            rules_block: &self.rules.system_prompt(),
+            rules_block: &run.rules.system_prompt(),
             repo_root: &run.repo_root.display().to_string(),
             test_command: &run.test_command,
             exit_code: code,
@@ -3014,7 +3034,7 @@ impl ChatPane {
             step_index: run.step_index,
             total_steps: plan.steps.len(),
             utterance: &run.utterance,
-            rules_block: &self.rules.system_prompt(),
+            rules_block: &run.rules.system_prompt(),
             repo_root: &run.repo_root.display().to_string(),
             touched_files: &touched,
             max_lines_per_file: 200,
@@ -3132,7 +3152,11 @@ impl ChatPane {
             step_index,
             total_steps,
             utterance: &utterance,
-            rules_block: &self.rules.system_prompt(),
+            rules_block: &self
+                .coder_run
+                .as_ref()
+                .map(|r| r.rules.system_prompt())
+                .unwrap_or_default(),
             repo_root: &repo_root.display().to_string(),
             hits: &hits,
             max_lines_per_hit: 60,
@@ -3172,7 +3196,7 @@ impl ChatPane {
         )));
 
         // Native-lint pass over every file the run touched.
-        if !run.touched_files.is_empty() && !self.rules.lints.is_empty() {
+        if !run.touched_files.is_empty() && !run.rules.lints.is_empty() {
             let mut total_findings = 0usize;
             for path in &run.touched_files {
                 let abs = if path.is_absolute() {
@@ -3184,7 +3208,7 @@ impl ChatPane {
                     continue;
                 };
                 let rel = path.display().to_string();
-                let findings = self.rules.lint_file(&rel, &content);
+                let findings = run.rules.lint_file(&rel, &content);
                 if findings.is_empty() {
                     continue;
                 }
@@ -3448,35 +3472,35 @@ impl ChatPane {
         }
     }
 
-    fn cmd_rules(&mut self, rest: &[&str], view: &ChatView) {
+    fn cmd_rules(&mut self, rest: &[&str], view: &mut ChatView) {
         if rest.first() == Some(&"reload") {
             let (r, warnings) = Rules::load(&view.ctx);
             for w in &warnings {
                 self.transcript.push(Entry::Error(format!("rules: {w}")));
             }
-            self.rules = r;
+            view.rules = r;
         }
-        if self.rules.sources.is_empty() {
+        if view.rules.sources.is_empty() {
             self.transcript.push(Entry::System(
                 "no rules.toml found · ~/.kludge/rules.toml or <repo>/.kludge/rules.toml".into(),
             ));
             return;
         }
-        for p in &self.rules.sources {
+        for p in &view.rules.sources {
             self.transcript
                 .push(Entry::System(format!("source: {}", p.display())));
         }
         self.transcript.push(Entry::System(format!(
             "{} text rule(s) across {} section(s); {} lint(s)",
-            self.rules.rule_count(),
-            self.rules.sections.len(),
-            self.rules.lints.len(),
+            view.rules.rule_count(),
+            view.rules.sections.len(),
+            view.rules.lints.len(),
         )));
-        for (section, items) in &self.rules.sections {
+        for (section, items) in &view.rules.sections {
             self.transcript
                 .push(Entry::System(format!("  [{}] · {} entry(ies)", section, items.len())));
         }
-        for lint in &self.rules.lints {
+        for lint in &view.rules.lints {
             self.transcript.push(Entry::System(format!(
                 "  lint {} ({})",
                 lint.name,
@@ -3486,7 +3510,7 @@ impl ChatPane {
     }
 
     fn cmd_lint(&mut self, rest: &[&str], view: &ChatView) {
-        if self.rules.lints.is_empty() {
+        if view.rules.lints.is_empty() {
             self.transcript.push(Entry::System(
                 "no lints loaded · add [[lints]] to rules.toml".into(),
             ));
@@ -3518,7 +3542,7 @@ impl ChatPane {
             .strip_prefix(&cwd)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| target_path.display().to_string());
-        let findings = self.rules.lint_file(&rel, &content);
+        let findings = view.rules.lint_file(&rel, &content);
         if findings.is_empty() {
             self.transcript
                 .push(Entry::System(format!("no findings · {}", rel)));
@@ -4154,7 +4178,7 @@ impl ChatPane {
     /// or has no plan to resume from. Re-dispatches the coder agent
     /// for the saved `step_index`; downstream steps then proceed
     /// as if no restart happened.
-    fn cmd_resume(&mut self, rest: &[&str]) {
+    fn cmd_resume(&mut self, rest: &[&str], view: &ChatView) {
         if self.coder_run.is_some() {
             self.transcript.push(Entry::Error(
                 "a coder run is already in progress · abort it first (n/q at confirm)".into(),
@@ -4197,6 +4221,7 @@ impl ChatPane {
             record.current_phase.as_deref().unwrap_or("generating_step"),
         )));
         self.coder_run = Some(CoderRun {
+            rules: view.rules.clone(),
             run_id: record.run_id.clone(),
             started_at: record.started_at,
             utterance: record.utterance.clone(),
@@ -4538,7 +4563,7 @@ impl ChatPane {
         }
     }
 
-    fn cmd_reload(&mut self, view: &ChatView) {
+    fn cmd_reload(&mut self, view: &mut ChatView) {
         let (cfg, warn) = Config::load_or_default();
         let cfg = Arc::new(cfg);
         self.config = cfg.clone();
@@ -4554,13 +4579,13 @@ impl ChatPane {
         for w in &rule_warnings {
             self.transcript.push(Entry::Error(format!("rules: {w}")));
         }
-        self.rules = rules;
+        view.rules = rules;
         let default = self.config.default_agent().unwrap_or_else(|| "(none)".into());
         self.transcript.push(Entry::System(format!(
             "config reloaded · default agent: {default} · router: {} · {} rule(s) · {} lint(s)",
             self.config.router.mode,
-            self.rules.rule_count(),
-            self.rules.lints.len(),
+            view.rules.rule_count(),
+            view.rules.lints.len(),
         )));
     }
 
