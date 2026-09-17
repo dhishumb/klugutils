@@ -17,6 +17,11 @@ All notable changes to plyterm will be documented here. Format adapted from
   clean-shutdown save keeps layout and scrollback), then `open` the app
   from a helper that outlives the shell the script ran in — because
   that shell is usually a plyterm pane. `PLY_NO_RELAUNCH=1` opts out.
+- **`install.sh` warns when another `ply` shadows the one it installed.**
+  Being on `PATH` was checked; being *first* on it was not, so an older
+  copy in a previous prefix or a tarball directory kept winning every
+  `ply` command — and an old enough one treats an unknown argument as a
+  session name and opens a window. The installer now names both paths.
 
 ## [1.4.0] — 2026-09-16
 

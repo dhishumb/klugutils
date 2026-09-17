@@ -287,6 +287,20 @@ else
     warn "smoke test failed — \`$BIN_DIR/ply --version\` did not run cleanly"
 fi
 
+# 2a'. The one we installed has to be the one `ply` runs. Being *on*
+# PATH isn't enough — an older copy earlier on PATH (a previous prefix,
+# a tarball directory, /usr/local/bin) silently wins every command,
+# and an old enough one treats unknown arguments as a session name and
+# opens a window. Report the shadow by path rather than running it.
+if resolved="$(command -v ply 2>/dev/null)" && [[ -n "$resolved" ]] \
+    && ! [[ "$resolved" -ef "$BIN_DIR/ply" ]]; then
+    echo
+    warn "\`ply\` on your PATH is NOT the one just installed:"
+    warn "    runs:      $resolved"
+    warn "    installed: $BIN_DIR/ply"
+    warn "Put $BIN_DIR earlier in PATH, or remove the other copy."
+fi
+
 # 2b. macOS-only: build & install Plyterm.app so the Dock / Launchpad /
 # Cmd-Tab show the real ply icon. The .app is a thin shim around
 # the binary we just installed, so updates flow through automatically.
