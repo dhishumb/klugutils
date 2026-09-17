@@ -9,6 +9,8 @@
 #             them, and ensure ~/.ply/ exists. Safe to re-run.
 #
 #   --upgrade Binary-only — install the binaries and stop. No config
+#             touched. If plyterm is running it is relaunched on the new
+#             binaries (PLY_NO_RELAUNCH=1 to leave it alone).
 #             touched. Use this when ~/.ply/ is already set up and
 #             you just want fresher binaries on $PATH.
 #
@@ -309,6 +311,50 @@ maybe_install_macapp() {
     fi
 }
 
+# Relaunch a running plyterm on the new binaries. The old client and
+# daemon would otherwise keep running the old code until the user
+# noticed; and a `ply` typed later would meet the old daemon, which
+# exits on the version mismatch and takes every shell with it at a
+# moment nobody chose. Better to do it now, cleanly, and say so.
+#
+# This script is usually run *inside* plyterm, so the shell it is
+# running in dies with the old client. Everything after the message
+# therefore happens in a nohup'd helper that outlives this shell:
+# SIGTERM the client, then the daemon (its clean-shutdown save keeps
+# every pane's layout and scrollback), wait for the daemon to go, and
+# `open` the app — via launchd, so the Dock keeps the real icon.
+relaunch_running_app() {
+    if [[ "$(uname -s)" != "Darwin" ]]; then return; fi
+    if [[ -n "${PLY_NO_RELAUNCH:-}" ]]; then return; fi
+    if ! pgrep -x ply >/dev/null 2>&1 && ! pgrep -x plyd >/dev/null 2>&1; then
+        return   # nothing running; the next launch picks up the new binaries
+    fi
+    local app=""
+    for cand in "/Applications/Plyterm.app" "$HOME/Applications/Plyterm.app"; do
+        if [[ -d "$cand" ]]; then app="$cand"; break; fi
+    done
+    if [[ -z "$app" ]]; then
+        warn "plyterm is running but Plyterm.app wasn't found — quit and relaunch it by hand"
+        return
+    fi
+    echo
+    bold "Relaunching plyterm on the new binaries…"
+    echo "  Sessions, tabs and scrollback come back; the shells themselves restart."
+    echo "  (PLY_NO_RELAUNCH=1 skips this.)"
+    nohup /bin/sh -c '
+        sleep 1
+        pkill -TERM -x ply  2>/dev/null
+        sleep 1
+        pkill -TERM -x plyd 2>/dev/null
+        for _ in $(seq 1 40); do
+            pgrep -x plyd >/dev/null 2>&1 || break
+            sleep 0.25
+        done
+        exec /usr/bin/open -a "$0"
+    ' "$app" >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+}
+
 # 3. Upgrade mode stops here — leave config alone (but still refresh
 # the Mac .app so its shim points at the new binary).
 if [[ "$MODE" == "upgrade" ]]; then
@@ -323,6 +369,7 @@ if [[ "$MODE" == "upgrade" ]]; then
     esac
     echo
     bold "ply upgraded."
+    relaunch_running_app
     exit 0
 fi
 
@@ -443,3 +490,4 @@ Full reference: docs/USER_GUIDE.md
 
 Uninstall: rm $BIN_DIR/{ply,plyd,ply-ai}   (and $CONFIG_DIR for a clean slate)
 EOF
+relaunch_running_app

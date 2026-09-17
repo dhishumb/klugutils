@@ -134,9 +134,12 @@ ply --version   # → ply 1.4.0
 ply             # or: open -a Plyterm
 ```
 
-**Upgrading**: download the new tarball and run the `--upgrade` line.
-Launch plyterm; the running daemon from the old version is restarted by
-the version handshake and your sessions come back with clean prompts.
+**Upgrading**: download the new tarball and run the `--upgrade` line —
+from inside plyterm is fine. If plyterm is running, the installer
+relaunches it on the new binaries: sessions, tabs and scrollback come
+back, the shells themselves restart. `PLY_NO_RELAUNCH=1` leaves the
+running one alone, in which case the next launch replaces the old daemon
+via the version handshake.
 
 ### Build from source
 

@@ -6,6 +6,18 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **`install.sh` relaunches a running plyterm.** An upgrade used to
+  install the binaries and leave the old client and daemon running the
+  old code, so you quit and relaunched by hand — and a `ply` typed
+  before you did met the old daemon, which exits on the version mismatch
+  and takes every shell with it at a moment nobody chose. The installer
+  now says so and does it: SIGTERM the client, then the daemon (its
+  clean-shutdown save keeps layout and scrollback), then `open` the app
+  from a helper that outlives the shell the script ran in — because
+  that shell is usually a plyterm pane. `PLY_NO_RELAUNCH=1` opts out.
+
 ## [1.4.0] — 2026-09-16
 
 ### Changed

@@ -59,8 +59,10 @@ What the installer does:
 - in full mode, creates `~/.ply/` with a starter `config.toml`.
   An existing config is never touched.
 
-After an upgrade, just launch plyterm. The daemon from the previous
-version is restarted automatically by the version handshake and your
+The installer relaunches a running plyterm on the new binaries (run it
+from inside plyterm if you like; `PLY_NO_RELAUNCH=1` opts out). If
+nothing was running, just launch plyterm. Either way the daemon from
+the previous version is replaced by the version handshake and your
 sessions come back from disk with a clean prompt in each pane's
 saved directory. Nothing to kill by hand. [UPGRADING.md](UPGRADING.md)
 has a verify-and-fix checklist for the machine you upgraded.
