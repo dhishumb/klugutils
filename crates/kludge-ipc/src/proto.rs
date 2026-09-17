@@ -18,7 +18,7 @@ use crate::cell::WireCell;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -147,6 +147,19 @@ pub enum ServerMsg {
         cells: Vec<(u16, u16, WireCell)>,
         cursor: Option<(u16, u16)>,
         cursor_visible: bool,
+        /// Cells the client must leave alone this frame.
+        ///
+        /// `ratatui-image` draws an image by writing the escape sequence
+        /// into one anchor cell and marking every cell it covers
+        /// `skip`. ratatui's `Buffer::diff` deliberately drops skip
+        /// cells — that's how a local terminal avoids overpainting the
+        /// image — which means `Backend::draw` never sees them and they
+        /// can't ride in `cells`. Without this list the client's mirror
+        /// holds blank cells there, paints them after the anchor, and
+        /// wipes the image. The server scans its buffer after each draw
+        /// and sends the positions; the client marks them skip so its
+        /// own diff drops them the same way.
+        skip: Vec<(u16, u16)>,
     },
     /// Throw away the local screen and expect a full repaint. Sent on
     /// re-attach and after a resize, where diffing against a stale

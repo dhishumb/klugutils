@@ -327,8 +327,38 @@ impl WireFrontend {
 impl Frontend for WireFrontend {
     fn draw(&mut self, app: &mut App) -> io::Result<()> {
         *self.active_tab.lock().unwrap_or_else(|e| e.into_inner()) = app.active_tab_name().to_string();
-        // Infallible backend — the draw itself cannot fail.
-        let _ = self.terminal.draw(|frame| app.render(frame));
+        // Collect skip cells *inside* the draw closure. ratatui's diff
+        // drops them before `Backend::draw` sees them (that's how a
+        // local terminal avoids overpainting an image), so they never
+        // reach the frame on their own. We must scan `frame.buffer_mut`
+        // — the buffer being rendered — and not the terminal's buffer
+        // afterwards: `draw` ends with `swap_buffers`, which resets the
+        // buffer `current_buffer_mut` then points at, so a post-draw
+        // scan finds nothing. See `ServerMsg::Frame::skip`.
+        let mut skip: Vec<(u16, u16)> = Vec::new();
+        let _ = self.terminal.draw(|frame| {
+            app.render(frame);
+            let buf = frame.buffer_mut();
+            let area = buf.area;
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    if buf[(x, y)].skip {
+                        skip.push((x, y));
+                    }
+                }
+            }
+        });
+        if !skip.is_empty() {
+            // The draw's own frame already went out (without these
+            // cells); send the skip map as a cells-less follow-up. The
+            // client applies both before its next paint.
+            self.terminal.backend_mut().send(ServerMsg::Frame {
+                cells: Vec::new(),
+                cursor: None,
+                cursor_visible: true,
+                skip,
+            });
+        }
         Ok(())
     }
 

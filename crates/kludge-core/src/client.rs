@@ -175,13 +175,31 @@ fn paint_loop(
                     cells,
                     cursor: cur,
                     cursor_visible,
+                    skip,
                 }) => {
+                    // A fresh draw clears last frame's skip marks: the
+                    // image may have moved or gone. A cells-less
+                    // follow-up (skip map only) leaves them alone.
+                    if !cells.is_empty() {
+                        for y in 0..screen.area.height {
+                            for x in 0..screen.area.width {
+                                screen[(x, y)].skip = false;
+                            }
+                        }
+                    }
                     for (x, y, c) in cells {
                         if screen.area.contains(Position::new(x, y)) {
                             screen[(x, y)] = c.to_cell();
                         }
                     }
-                    cursor = cursor_visible.then_some(cur).flatten();
+                    for (x, y) in skip {
+                        if screen.area.contains(Position::new(x, y)) {
+                            screen[(x, y)].skip = true;
+                        }
+                    }
+                    if let Some(c) = cur {
+                        cursor = cursor_visible.then_some(c);
+                    }
                     dirty = true;
                 }
                 Ok(ServerMsg::Redraw) => {

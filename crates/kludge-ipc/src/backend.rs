@@ -142,6 +142,11 @@ impl Backend for WireBackend {
             cells,
             cursor: Some((self.cursor.x, self.cursor.y)),
             cursor_visible: self.cursor_visible,
+            // The backend only ever sees ratatui's diff, which has
+            // already dropped skip cells. The session scans the full
+            // buffer after each draw and sends the skip map as a
+            // follow-up frame via `send`.
+            skip: Vec::new(),
         });
         Ok(())
     }
@@ -189,6 +194,76 @@ mod tests {
         }
         assert!(frames > 0, "expected at least one frame");
         assert_eq!(&painted, reference.backend().buffer());
+    }
+
+    /// The image path at the wire level. ratatui's diff drops cells
+    /// marked `skip` before `Backend::draw` ever sees them, so the
+    /// frame a draw produces cannot carry them — the session has to scan
+    /// the buffer and send them itself. Without that the client paints
+    /// blanks over the image.
+    #[test]
+    fn skip_cells_are_absent_from_the_draw_and_sent_separately() {
+        let (tx, rx) = mpsc::channel();
+        let mut terminal = Terminal::new(WireBackend::new(6, 2, tx)).unwrap();
+        terminal
+            .draw(|f| {
+                let buf = f.buffer_mut();
+                // An "image": the anchor carries the escape sequence,
+                // the cells it covers are marked skip.
+                buf[(0, 0)].set_symbol("\x1b_Gpayload\x1b\\");
+                for x in 1..4 {
+                    buf[(x, 0)].set_skip(true);
+                }
+            })
+            .unwrap();
+
+        let ServerMsg::Frame { cells, skip, .. } = rx.try_recv().expect("a frame") else {
+            panic!("expected a frame");
+        };
+        assert!(
+            cells.iter().any(|(x, y, c)| *x == 0 && *y == 0 && c.symbol.starts_with('\x1b')),
+            "the anchor escape must travel"
+        );
+        assert!(
+            cells.iter().all(|(x, y, _)| !(*y == 0 && (1..4).contains(x))),
+            "the diff must have dropped the covered cells: {cells:?}"
+        );
+        assert!(skip.is_empty(), "a draw's own frame carries no skip map");
+
+        // What the session does: scan inside the draw closure. A
+        // post-draw scan of `current_buffer_mut` would find nothing —
+        // `draw` swaps and resets that buffer on the way out — so this
+        // second draw scans `frame.buffer_mut` directly, the way
+        // session.rs does.
+        let mut found = Vec::new();
+        terminal
+            .draw(|f| {
+                let buf = f.buffer_mut();
+                buf[(0, 0)].set_symbol("\x1b_Gpayload\x1b\\");
+                for x in 1..4u16 {
+                    buf[(x, 0)].set_skip(true);
+                }
+                for x in 0..6u16 {
+                    if buf[(x, 0)].skip {
+                        found.push((x, 0));
+                    }
+                }
+            })
+            .unwrap();
+        // Drain the frame that second draw produced.
+        let _ = rx.try_recv();
+        assert_eq!(found, vec![(1, 0), (2, 0), (3, 0)]);
+        terminal.backend_mut().send(ServerMsg::Frame {
+            cells: Vec::new(),
+            cursor: None,
+            cursor_visible: true,
+            skip: found.clone(),
+        });
+        let ServerMsg::Frame { cells, skip, .. } = rx.try_recv().expect("skip frame") else {
+            panic!("expected a frame");
+        };
+        assert!(cells.is_empty());
+        assert_eq!(skip, found);
     }
 
     #[test]

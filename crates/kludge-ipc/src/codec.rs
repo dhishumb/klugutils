@@ -161,6 +161,7 @@ mod tests {
             )],
             cursor: Some((3, 7)),
             cursor_visible: true,
+            skip: vec![(4, 7), (5, 7)],
         };
         let mut buf = Vec::new();
         write_msg(&mut buf, &msg).unwrap();

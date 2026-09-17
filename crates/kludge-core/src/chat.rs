@@ -100,6 +100,8 @@ pub struct ChatView {
     /// several terminals attached, a shared list would hand the result
     /// to whichever session's tick drained it first.
     ctx_jobs: Vec<CtxJob>,
+    /// In-flight `!search` queries, per view for the same reason.
+    search_jobs: Vec<SearchJob>,
 
     /// Project rules for *this* terminal's repo. Per-view because
     /// `rules.toml` is found by walking up from the session's cwd —
@@ -205,6 +207,15 @@ struct CtxJob {
 struct CtxResult {
     body: String,
     failed: bool,
+}
+
+/// In-flight `!search`, per view. `Index::search` embeds the query
+/// with a blocking wrapper, so it runs on `spawn_blocking` and reports
+/// back here rather than holding the chat lock for the embed's
+/// round-trip.
+struct SearchJob {
+    query: String,
+    rx: std::sync::mpsc::Receiver<Result<Vec<kludge_agents::index::Hit>, String>>,
 }
 
 struct IndexJob {
@@ -585,6 +596,7 @@ impl ChatPane {
         self.drain_agent_events();
         self.drain_apply();
         self.drain_ctx_jobs(view);
+        self.drain_search_jobs(view);
         self.drain_index_jobs();
         self.drain_timeouts();
         self.drain_coder_test();
@@ -1573,7 +1585,7 @@ impl ChatPane {
             "cancel" => self.cmd_cancel(),
             "clear" => self.cmd_clear(),
             "index" => self.cmd_index(&rest, view),
-            "search" => self.cmd_search(&rest),
+            "search" => self.cmd_search(&rest, view),
             "tree" => self.cmd_tree(&rest),
             "rules" => self.cmd_rules(&rest, view),
             "lint" => self.cmd_lint(&rest, view),
@@ -1684,34 +1696,47 @@ impl ChatPane {
         } else {
             view.ctx.cwd().join(&path)
         };
-        let body = match std::fs::read_to_string(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.transcript
-                    .push(Entry::Error(format!("read failed: {e}")));
-                return;
-            }
-        };
-        let (slice, label_range) = match range {
-            Some((start, end)) => {
-                let lines: Vec<&str> = body.lines().collect();
-                let total = lines.len();
-                let s = start.saturating_sub(1).min(total);
-                let e = end.min(total).max(s);
-                let chunk = lines[s..e].join("\n");
-                (chunk, format!(":{}-{}", start, end))
-            }
-            None => (body, String::new()),
+        // Read off the render thread. This handler runs under the
+        // process-wide chat lock, so a synchronous read of a large file
+        // (or a slow disk) would stall every attached terminal, not
+        // just this one. Same shape as `!grep`: a job on the view,
+        // drained each tick into `pending_attachments`.
+        let label_range = match range {
+            Some((start, end)) => format!(":{start}-{end}"),
+            None => String::new(),
         };
         let label = format!("{}{label_range}", path.display());
-        self.transcript.push(Entry::System(format!(
-            "attached: {label} ({} bytes)",
-            slice.len()
-        )));
-        view.pending_attachments.push(Attachment::Text {
-            label,
-            body: slice,
+        let (tx, rx) = std::sync::mpsc::channel::<CtxResult>();
+        let rt = self.agents.rt().clone();
+        rt.spawn_blocking(move || {
+            let body = match std::fs::read_to_string(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx.send(CtxResult {
+                        body: format!("read failed: {e}"),
+                        failed: true,
+                    });
+                    return;
+                }
+            };
+            let slice = match range {
+                Some((start, end)) => {
+                    let lines: Vec<&str> = body.lines().collect();
+                    let total = lines.len();
+                    let s = start.saturating_sub(1).min(total);
+                    let e = end.min(total).max(s);
+                    lines[s..e].join("\n")
+                }
+                None => body,
+            };
+            let _ = tx.send(CtxResult {
+                body: slice,
+                failed: false,
+            });
         });
+        self.transcript
+            .push(Entry::System(format!("reading: {label} …")));
+        view.ctx_jobs.push(CtxJob { label, rx });
     }
 
     fn cmd_grep(&mut self, rest: &[&str], view: &mut ChatView) {
@@ -2272,7 +2297,7 @@ impl ChatPane {
         truncate_tree(&text, self.config.coder.index.max_dir_map_lines)
     }
 
-    fn cmd_search(&mut self, rest: &[&str]) {
+    fn cmd_search(&mut self, rest: &[&str], view: &mut ChatView) {
         if rest.is_empty() {
             self.transcript
                 .push(Entry::Error("usage: !search <query>".into()));
@@ -2280,32 +2305,67 @@ impl ChatPane {
         }
         let q = rest.join(" ");
         let top_k = self.config.coder.top_k;
-        match self.index.search(&q, top_k) {
-            Ok(hits) if hits.is_empty() => {
-                self.transcript
-                    .push(Entry::System("no hits — run !index first?".into()));
+        // `Index::search` embeds the query through a blocking wrapper
+        // (`embed_blocking`), which is a network or ONNX round-trip.
+        // This handler runs under the chat lock shared by every
+        // attached terminal, so it must not wait here. Blocking work
+        // can't run on a tokio worker either — the wrapper `block_on`s
+        // — hence `spawn_blocking`, same as `!index`.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let index = self.index.clone();
+        let q_owned = q.clone();
+        self.agents.rt().spawn_blocking(move || {
+            let _ = tx.send(index.search(&q_owned, top_k));
+        });
+        self.transcript
+            .push(Entry::System(format!("searching: `{q}` …")));
+        view.search_jobs.push(SearchJob { query: q, rx });
+    }
+
+    fn drain_search_jobs(&mut self, view: &mut ChatView) {
+        if view.search_jobs.is_empty() {
+            return;
+        }
+        let mut done: Vec<(String, Result<Vec<kludge_agents::index::Hit>, String>)> = Vec::new();
+        view.search_jobs.retain(|job| match job.rx.try_recv() {
+            Ok(res) => {
+                done.push((job.query.clone(), res));
+                false
             }
-            Ok(hits) => {
-                self.transcript
-                    .push(Entry::System(format!("{} hit(s) for `{q}`:", hits.len())));
-                for h in hits {
-                    let preview: String = h
-                        .snippet
-                        .split('\n')
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(120)
-                        .collect();
-                    self.transcript.push(Entry::System(format!(
-                        "  {:.2}  {}:{}-{}  {}",
-                        h.score, h.path, h.start_line, h.end_line, preview
-                    )));
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                done.push((job.query.clone(), Err("search task dropped".into())));
+                false
+            }
+        });
+        for (q, res) in done {
+            match res {
+                Ok(hits) if hits.is_empty() => {
+                    self.transcript
+                        .push(Entry::System("no hits — run !index first?".into()));
                 }
+                Ok(hits) => {
+                    self.transcript
+                        .push(Entry::System(format!("{} hit(s) for `{q}`:", hits.len())));
+                    for h in hits {
+                        let preview: String = h
+                            .snippet
+                            .split('\n')
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(120)
+                            .collect();
+                        self.transcript.push(Entry::System(format!(
+                            "  {:.2}  {}:{}-{}  {}",
+                            h.score, h.path, h.start_line, h.end_line, preview
+                        )));
+                    }
+                }
+                Err(e) => self
+                    .transcript
+                    .push(Entry::Error(format!("search failed: {e}"))),
             }
-            Err(e) => self
-                .transcript
-                .push(Entry::Error(format!("search failed: {e}"))),
         }
     }
 

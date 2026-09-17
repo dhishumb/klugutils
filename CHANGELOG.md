@@ -95,12 +95,24 @@ the cut:
   re-embedding every binding on each `?`), and its fuzzy pass runs
   once per frame.
 
-Known, deferred: `!ship`, `!file`, `!search` and embeddings-mode
-routing still run blocking work under the chat lock and freeze other
-attached terminals for their duration (milliseconds for you unless
-`router.mode = "embeddings"`); and inline images are blanked on daemon
-clients because ratatui's diff drops `skip` cells before they reach the
-wire — `image_protocol = "halfblocks"` sidesteps it.
+- **Inline images render on daemon clients.** ratatui's diff drops
+  `skip` cells (the area an image covers) before they reach the
+  backend, so the client painted blanks over them. The server now
+  scans the rendered buffer for skip cells and sends them as a
+  `Frame.skip` map (protocol v2); the client marks its mirror so its
+  own diff drops them the same way a local terminal does. Set
+  `[explorer] image_protocol` back to `auto` if you'd forced
+  `halfblocks` to work around this.
+- **`!file` and `!search` no longer freeze other terminals.** Both ran
+  synchronous work — a file read, a query embed — under the chat lock
+  shared by every attached session. They're async context jobs now,
+  like `!grep`, drained per view.
+
+Known, deferred: `!ship` (git resolution) and embeddings-mode prompt
+routing still run blocking work under the chat lock. Both are the
+harder conversions — `!ship` continues after resolving and routing
+consumes per-turn overrides at dispatch — and both are milliseconds
+for you unless `router.mode = "embeddings"`, which you don't run.
 
 - A daemon that dies during startup now reports **why**, inline. It runs
   detached, so its failure went to `~/.kludge/server.log` while the user
