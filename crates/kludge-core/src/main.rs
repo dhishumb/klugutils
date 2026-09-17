@@ -13,7 +13,6 @@ mod process_view;
 mod rules;
 mod runtime;
 mod server;
-mod session;
 mod sysmon;
 mod term;
 

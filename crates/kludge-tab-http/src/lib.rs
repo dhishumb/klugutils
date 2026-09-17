@@ -4058,12 +4058,6 @@ impl Tab for HttpTab {
             || self.ws_session.as_ref().map(|s| s.editing).unwrap_or(false)
     }
 
-    /// `Space` toggles a header/param row, cycles the method on the URL
-    /// bar, and flips settings — six bare-Space bindings that all act
-    /// on the press. The shell must not hold it as a chord prefix here.
-    fn reserves_key(&self, code: &KeyCode) -> bool {
-        matches!(code, KeyCode::Char(' '))
-    }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
         self.drain_send();

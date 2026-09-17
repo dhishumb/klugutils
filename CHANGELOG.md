@@ -4,6 +4,40 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Fixes from testing the daemon on a real workload.
+
+### Fixed
+
+- **A new terminal opens in its own directory, not the last project's.**
+  Every session was replaying a shared `session/v1` blob and reopening
+  whichever project some other terminal quit on — so a fresh terminal
+  in repo B showed repo A. A new session now starts on the Explorer,
+  rooted at the directory it was launched from, with no buffers open;
+  open a file or `:wload` to establish a project for that terminal.
+  "Come back where you left off" is served by the session outliving its
+  client (`kludge --attach`), not by replaying a blob into a new one.
+- **Startup no longer pegs the CPU on a large repo.** That auto-reopen
+  spawned a language server against the last project's files on every
+  new terminal — rust-analyzer indexing a big monorepo is what melted
+  the machine. Dropping the auto-reopen removes the trigger; a language
+  server now starts only when you actually open a file.
+- **The chat/terminal toggle works on every tab, including Files.** It
+  had ridden on a Space-leader chord that the Files tab stole for its
+  "mark" binding, so it did nothing on the tab you land on. The leader
+  is now speculative and deferred: pressing it waits for the next key;
+  `c`/`s` cycle chat/terminal; anything else (including a lone Space to
+  mark) replays the leader to the tab and carries on. The resolution is
+  a pure, unit-tested function — the interactive path is too exposed to
+  terminal quirks to test reliably. `\` and `` ` `` remain as direct
+  aliases, and `Tab::reserves_key` is gone.
+
+### Removed
+
+- The cross-restart `session/v1` blob and its module. Superseded by
+  live-session reattach under the daemon.
+
 ## [3.0.0] — 2026-09-16
 
 Major: kludge is now a daemon plus thin terminal clients. Typing

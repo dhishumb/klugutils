@@ -35,7 +35,6 @@ use crate::{
     keymaps::{Action, KeyMap},
     palette::{self, PaletteKind, PaletteState},
     process_view::{ProcessOutcome, ProcessView},
-    session::{self, Session},
     sysmon::SysMonitor,
     term::TerminalPane,
 };
@@ -92,10 +91,6 @@ pub struct App {
     /// open; opening with `Alt+P` builds a fresh state each time so
     /// new tabs / commands appear immediately.
     palette: Option<PaletteState>,
-    /// KV handle kept for the cross-restart session checkpoint
-    /// written on quit. Tabs already hold their own clones; this
-    /// one is just the App's tail-end persistence path.
-    kv: Arc<dyn KvStore>,
     /// Directory / shell this session was launched from. Seeded from
     /// the process environment in standalone mode; under the daemon
     /// each attached client supplies its own.
@@ -326,35 +321,25 @@ impl App {
         // Idempotent: every session computes the same help text from the
         // same tab set, so the last writer wins harmlessly.
         chat.lock().unwrap_or_else(|e| e.into_inner()).set_help_text(help_text);
-        let mut chat_view = ChatView::new(ctx.clone());
-        // Cross-restart session state: persisted as a single JSON
-        // blob in `session/v1`. Read once here, then re-applied to
-        // the constructed tabs / chat below.
-        let saved = session::load(&*kv);
-
-        // Restore the editor's last project root via the existing
-        // auto-workspace machinery. We do this through the cached
-        // role lookup so addon-tab disable / reordering doesn't
-        // break the restore.
-        if let Some(root_str) = saved.editor_last_project_root.as_deref() {
-            let root = std::path::PathBuf::from(root_str);
-            if root.is_dir() {
-                if let Some(&idx) = roles.get(&TabRole::Editor) {
-                    if let Some(ed) = tabs[idx]
-                        .as_any_mut()
-                        .and_then(|a| a.downcast_mut::<EditorTab>())
-                    {
-                        ed.restore_project(root);
-                    }
-                }
-            }
-        }
-        ChatPane::restore_viewport(
-            &mut chat_view,
-            saved.chat_viewport_top,
-            saved.chat_auto_follow,
-        );
-        let active = (saved.active_tab as usize).min(tabs.len().saturating_sub(1));
+        let chat_view = ChatView::new(ctx.clone());
+        // A fresh session starts where its terminal was launched, not
+        // where some other terminal last was.
+        //
+        // The old single-process build restored the last project from a
+        // shared `session/v1` blob so relaunching came back where you
+        // left off. Under the daemon that's wrong twice over: a new
+        // terminal in repo B would open repo A's files (whichever
+        // session quit last wrote the blob), and auto-opening a large
+        // project on every new terminal kicks off an LSP spawn plus a
+        // full coder-index walk — which is what melts the CPU on a big
+        // work repo. "Come back where you left off" is now served by
+        // the session outliving its client (`kludge --attach`), not by
+        // replaying a blob into a fresh one.
+        //
+        // So: the editor starts empty and the explorer in `ctx.cwd()`
+        // (seeded in their constructors). Open a file or `:wload` a
+        // workspace to establish a project for *this* terminal.
+        let active = 0;
 
         Self {
             tabs,
@@ -379,7 +364,6 @@ impl App {
             process_open: false,
             keymap,
             palette: None,
-            kv,
             embed: embed_client,
             rt: rt_handle,
             leader,
@@ -393,29 +377,20 @@ impl App {
     /// latest snapshot. Errors are swallowed inside `session::save`
     /// — a failed write shouldn't keep the user from quitting.
     fn checkpoint_session(&mut self) {
-        // Editor first — it needs to flush its current auto-workspace
-        // before we capture the project root, otherwise the workspace
-        // blob misses any post-switch buffer edits.
-        let mut editor_root: Option<String> = None;
+        // Flush the editor's current auto-workspace so `editor/workspaces`
+        // reflects the latest buffer set + layout — that's what `:wload`
+        // and a re-attach read back. The old cross-restart `session/v1`
+        // blob is gone: under the daemon a session is restored by
+        // staying alive and reattaching, not by replaying a blob into a
+        // fresh one (see `new_session`).
         if let Some(&idx) = self.roles.get(&TabRole::Editor) {
             if let Some(ed) = self.tabs[idx]
                 .as_any_mut()
                 .and_then(|a| a.downcast_mut::<EditorTab>())
             {
                 ed.checkpoint();
-                editor_root = ed
-                    .current_project_root_path()
-                    .map(|p| p.display().to_string());
             }
         }
-        let (chat_top, chat_follow) = ChatPane::viewport_state(&self.chat_view);
-        let s = Session {
-            active_tab: u8::try_from(self.active).unwrap_or(u8::MAX),
-            chat_viewport_top: chat_top,
-            chat_auto_follow: chat_follow,
-            editor_last_project_root: editor_root,
-        };
-        session::save(&*self.kv, &s);
     }
 
     /// Open the cross-app command palette. Rebuilds the entry list
@@ -850,27 +825,52 @@ impl App {
             return;
         }
 
-        // Global leader chord. Only reachable when the active tab
-        // isn't capturing input — inside an editor buffer the editor
-        // owns `<leader>` and posts a `TabAction` back to us instead,
-        // so the same chord works everywhere without the shell ever
-        // stealing a space the user meant to type.
-        if std::mem::take(&mut self.leader_pending) {
-            match key.code {
-                KeyCode::Char('c') => self.cycle_chat_state(),
-                KeyCode::Char('s') => self.cycle_terminal_state(),
-                // Anything else cancels the chord. The key is then
-                // dropped rather than re-dispatched, so a mistyped
-                // chord can't fire something destructive.
-                _ => {}
+        // Global leader chord (default: Space), on tabs that don't
+        // capture input. Inside an editor buffer the editor owns
+        // `<leader>` in normal mode and posts a `TabAction` back, so
+        // the toggle works there too.
+        //
+        // The leader is speculative: pressing it arms `leader_pending`
+        // and we wait for the next key. `c`/`s` toggle chat/terminal;
+        // anything else means the leader was *not* a chord prefix, so
+        // we replay it to the active tab as its own binding (Space =
+        // "mark" on the Files tab) and then let the key that followed
+        // be handled normally. That's why a lone Space still selects —
+        // it just resolves on your next keystroke, with no timeout.
+        match resolve_leader(self.leader_pending, self.leader, key.code, key.modifiers) {
+            LeaderOutcome::CycleChat => {
+                self.leader_pending = false;
+                self.cycle_chat_state();
+                return;
             }
-            return;
-        }
-        if key.code == KeyCode::Char(self.leader)
-            && !self.tabs[self.active].reserves_key(&key.code)
-        {
-            self.leader_pending = true;
-            return;
+            LeaderOutcome::CycleTerminal => {
+                self.leader_pending = false;
+                self.cycle_terminal_state();
+                return;
+            }
+            LeaderOutcome::Arm => {
+                self.leader_pending = true;
+                return;
+            }
+            LeaderOutcome::ReplayLeaderThenArm => {
+                // Leader pressed twice: the first was "just select",
+                // the second re-arms. Deliver one leader keystroke to
+                // the tab (Space = mark on Files), stay armed.
+                self.replay_leader_to_tab();
+                self.leader_pending = true;
+                return;
+            }
+            LeaderOutcome::ReplayLeaderThenKey => {
+                // Leader then a non-chord key: the leader was the tab's
+                // own binding; replay it, then fall through so this key
+                // is handled too.
+                self.leader_pending = false;
+                self.replay_leader_to_tab();
+                // fall through to normal handling of `key`
+            }
+            LeaderOutcome::PassThrough => {
+                self.leader_pending = false;
+            }
         }
 
         match key.code {
@@ -990,6 +990,17 @@ impl App {
     }
 
     /// `\` — cycle chat: Collapsed → Normal → Maximized → Collapsed.
+    /// Deliver a single leader keypress to the active tab as its own
+    /// binding (Space = "mark" on the Files tab). Used when a leader
+    /// press turned out not to start a chat/terminal chord.
+    fn replay_leader_to_tab(&mut self) {
+        let ev = Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char(self.leader),
+            KeyModifiers::NONE,
+        ));
+        self.tabs[self.active].handle_event(&ev);
+    }
+
     fn cycle_chat_state(&mut self) {
         self.chat_state = match self.chat_state {
             ChatState::Collapsed => ChatState::Normal,
@@ -1132,6 +1143,115 @@ fn render_palette_overlay(frame: &mut Frame, state: &PaletteState) {
 /// Static keymap reference shown in the `?` overlay. Pulled out of `App`
 /// so `build_help_text` can stitch it into the chat agent's system prompt
 /// without needing a constructed App.
+/// What a keypress means for the global `<leader>` chord.
+///
+/// Pure so the state machine can be unit-tested without a live `App`
+/// (the interactive path is at the mercy of terminal quirks — stray
+/// bytes from the image-capability probe, event batching — that make
+/// black-box testing unreliable).
+///
+/// The contract, matching the way a vim leader behaves for a user:
+/// pressing the leader arms a pending state; the *next* key decides.
+/// `c`/`s` are the chord; the leader again means "the first press was
+/// just the tab's own key, and here's another"; anything else means
+/// the leader was the tab's key and this keypress is unrelated.
+#[derive(Debug, PartialEq, Eq)]
+enum LeaderOutcome {
+    CycleChat,
+    CycleTerminal,
+    /// Arm the pending state; wait for the next key.
+    Arm,
+    /// Replay the leader to the tab, then re-arm (leader pressed twice).
+    ReplayLeaderThenArm,
+    /// Replay the leader to the tab, then handle this key normally.
+    ReplayLeaderThenKey,
+    /// Not leader-related; handle this key normally.
+    PassThrough,
+}
+
+fn resolve_leader(
+    pending: bool,
+    leader: char,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> LeaderOutcome {
+    let is_leader = code == KeyCode::Char(leader) && modifiers.is_empty();
+    if pending {
+        match code {
+            KeyCode::Char('c') => LeaderOutcome::CycleChat,
+            KeyCode::Char('s') => LeaderOutcome::CycleTerminal,
+            _ if is_leader => LeaderOutcome::ReplayLeaderThenArm,
+            _ => LeaderOutcome::ReplayLeaderThenKey,
+        }
+    } else if is_leader {
+        LeaderOutcome::Arm
+    } else {
+        LeaderOutcome::PassThrough
+    }
+}
+
+#[cfg(test)]
+mod leader_tests {
+    use super::*;
+
+    const SP: char = ' ';
+    fn ch(c: char) -> KeyCode {
+        KeyCode::Char(c)
+    }
+    fn none() -> KeyModifiers {
+        KeyModifiers::NONE
+    }
+
+    #[test]
+    fn leader_then_c_cycles_chat() {
+        assert_eq!(resolve_leader(false, SP, ch(' '), none()), LeaderOutcome::Arm);
+        assert_eq!(resolve_leader(true, SP, ch('c'), none()), LeaderOutcome::CycleChat);
+    }
+
+    #[test]
+    fn leader_then_s_cycles_terminal() {
+        assert_eq!(resolve_leader(true, SP, ch('s'), none()), LeaderOutcome::CycleTerminal);
+    }
+
+    #[test]
+    fn bare_leader_then_other_replays_then_handles_the_key() {
+        // Space then j on Files: mark (replayed space) + move (j).
+        assert_eq!(
+            resolve_leader(true, SP, ch('j'), none()),
+            LeaderOutcome::ReplayLeaderThenKey
+        );
+    }
+
+    #[test]
+    fn leader_twice_replays_then_rearms() {
+        assert_eq!(
+            resolve_leader(true, SP, ch(' '), none()),
+            LeaderOutcome::ReplayLeaderThenArm
+        );
+    }
+
+    #[test]
+    fn c_without_a_pending_leader_is_not_a_toggle() {
+        // Pressing c on its own must reach the tab, not open chat.
+        assert_eq!(resolve_leader(false, SP, ch('c'), none()), LeaderOutcome::PassThrough);
+    }
+
+    #[test]
+    fn leader_with_a_modifier_is_not_the_leader() {
+        // Ctrl+Space is not a leader press.
+        assert_eq!(
+            resolve_leader(false, SP, ch(' '), KeyModifiers::CONTROL),
+            LeaderOutcome::PassThrough
+        );
+    }
+
+    #[test]
+    fn a_non_space_leader_works_too() {
+        assert_eq!(resolve_leader(false, ',', ch(','), none()), LeaderOutcome::Arm);
+        assert_eq!(resolve_leader(true, ',', ch('c'), none()), LeaderOutcome::CycleChat);
+    }
+}
+
 fn global_help_sections() -> Vec<HelpSection> {
     vec![
         HelpSection {

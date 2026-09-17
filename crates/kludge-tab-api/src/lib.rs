@@ -15,8 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crossterm::event::Event;
-// Re-exported: `Tab::reserves_key` takes one, so every tab crate needs it.
-pub use crossterm::event::KeyCode;
 use ratatui::{Frame, layout::Rect};
 
 /// Per-session working context — the directory and shell a session was
@@ -207,19 +205,6 @@ pub trait Tab {
     /// the editor / explorer / git tabs override.
     fn role(&self) -> TabRole {
         TabRole::Other
-    }
-
-    /// True when this tab binds `code` itself at the top level, so the
-    /// app shell must not swallow it as a chord prefix.
-    ///
-    /// Needed because the global `<leader>` chord is a *prefix*: the
-    /// shell can't know whether a key will be followed by another
-    /// until the next keystroke, so a tab that acts on the bare key
-    /// would never see it. The Files tab's `Space` (mark) is the case
-    /// that forced this. Tabs that reserve the leader key don't get
-    /// the global chord — they keep their own binding instead.
-    fn reserves_key(&self, _code: &KeyCode) -> bool {
-        false
     }
 
     /// When true, the app shell skips its own global shortcuts (Tab cycle,

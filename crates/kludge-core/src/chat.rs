@@ -1496,23 +1496,6 @@ impl ChatPane {
         view.input.push_str(text);
     }
 
-    /// Snapshot of the chat viewport for session save: where the
-    /// scrollback was sitting (`viewport_top`) and whether the user
-    /// was in "follow latest" mode. Cheap accessor; no I/O.
-    pub(crate) fn viewport_state(view: &ChatView) -> (usize, bool) {
-        (view.viewport_top, view.auto_follow)
-    }
-
-    /// Restore a saved viewport. Bounds-checking happens lazily —
-    /// the next render clamps `viewport_top` against the current
-    /// transcript height. Auto-follow `true` means the next render
-    /// will pull the viewport to the bottom regardless of the saved
-    /// `top`, which is the right behavior (the saved transcript may
-    /// have grown since checkpoint).
-    pub(crate) fn restore_viewport(view: &mut ChatView, top: usize, auto_follow: bool) {
-        view.viewport_top = top;
-        view.auto_follow = auto_follow;
-    }
 
     /// Catalog of every chat slash-command surfaced in the command
     /// palette. Mirrors the match arms in [`Self::run_command`]; keep
