@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.4.1] — 2026-09-17
+
 ### Changed
 
 - **`install.sh` relaunches a running plyterm.** An upgrade used to

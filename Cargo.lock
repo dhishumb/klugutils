@@ -2350,7 +2350,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "ply-ai"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "ply-config"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
@@ -2377,7 +2377,7 @@ dependencies = [
 
 [[package]]
 name = "ply-core"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "thiserror 2.0.20",
  "tracing",
@@ -2385,7 +2385,7 @@ dependencies = [
 
 [[package]]
 name = "ply-daemon"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -2406,7 +2406,7 @@ dependencies = [
 
 [[package]]
 name = "ply-finder"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "grep",
  "ignore",
@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "ply-gui"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "ply-mux"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "ply-protocol",
  "serde",
@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "ply-palette"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "ply-protocol",
  "thiserror 2.0.20",
@@ -2460,7 +2460,7 @@ dependencies = [
 
 [[package]]
 name = "ply-protocol"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "postcard",
  "serde",
@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "ply-term"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "bitflags 2.13.2",
  "tracing",
