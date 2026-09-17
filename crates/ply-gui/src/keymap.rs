@@ -577,26 +577,26 @@ mod tests {
     fn ply_preset_has_group_chords_and_direct_chords() {
         let km = Keymap::preset("ply");
         // The ⌘ chord you already press is the group prefix — there is no
-        // separate leader to hit first, and ⌘; is gone.
-        assert!(km.lookup(None, &c("cmd+;")).is_none());
+        // separate leader mode any more.
+        assert!(!km.has_mode("leader"));
         assert_eq!(
             km.lookup(None, &c("cmd+p")),
-            Some(&[Action::Mode("pane".into())][..])
+            Some(&[Action::Mode("panes".into())][..])
         );
         assert_eq!(
-            km.lookup(Some("pane"), &c("s")),
+            km.lookup(Some("panes"), &c("s")),
             Some(&[Action::SplitDown, Action::Mode("normal".into())][..])
         );
         assert_eq!(
-            km.lookup(Some("pane"), &c("r")),
+            km.lookup(Some("panes"), &c("r")),
             Some(&[Action::Mode("resize".into())][..])
         );
         assert_eq!(
             km.lookup(None, &c("cmd+t")),
-            Some(&[Action::Mode("tab".into())][..])
+            Some(&[Action::Mode("tabs".into())][..])
         );
         assert_eq!(
-            km.lookup(Some("tab"), &c("n")),
+            km.lookup(Some("tabs"), &c("n")),
             Some(&[Action::NewTab, Action::Mode("normal".into())][..])
         );
         assert_eq!(km.lookup(None, &c("cmd+e")), Some(&[Action::Files][..]));
@@ -618,7 +618,13 @@ mod tests {
             Some(&[Action::SplitDown][..])
         );
         assert!(km.lookup(None, &c("alt+h")).is_none());
-        assert_eq!(km.mode_order[0], "pane");
+        for m in ["panes", "tabs", "sessions", "go", "resize", "move"] {
+            assert!(km.has_mode(m), "ply preset defines the {m} mode");
+        }
+        // The palette is reachable by the key macOS actually delivers for
+        // ⌘⇧; — cmd+; — as well as the chord the docs spell.
+        assert_eq!(km.lookup(None, &c("cmd+;")), Some(&[Action::Palette][..]));
+        assert_eq!(km.lookup(None, &c("cmd+:")), Some(&[Action::Palette][..]));
     }
 
     #[test]
@@ -686,6 +692,23 @@ extends = "ply"
         );
     }
 
+    /// zellij extends ply and owns modes named pane / tab / session; modes
+    /// merge per key across presets, so ply's groups must use other names
+    /// or Ctrl+o then `!` would wipe every session in the zellij preset.
+    #[test]
+    fn ply_groups_do_not_leak_into_zellij_modes() {
+        let km = Keymap::preset("zellij");
+        assert!(km.lookup(Some("session"), &c("!")).is_none());
+        assert!(km.lookup(Some("pane"), &c("m")).is_none());
+        assert!(km.lookup(Some("tab"), &c("y")).is_none());
+        // And ply's own groups still resolve under their own names.
+        let km = Keymap::preset("ply");
+        assert_eq!(
+            km.lookup(Some("sessions"), &c("!")),
+            Some(&[Action::ClearAllSessions, Action::Mode("normal".into())][..])
+        );
+    }
+
     #[test]
     fn hints_collapse_aliases_and_hide_back() {
         let km = Keymap::preset("ply");
@@ -694,7 +717,7 @@ extends = "ply"
         // Nine tab chords fold into one chip.
         assert!(h.iter().any(|(k, l)| k == "⌘1-9" && l == "tab 1-9"));
         assert!(!h.iter().any(|(_, l)| l == "tab 2"));
-        let h = km.hints(Some("tab"));
+        let h = km.hints(Some("tabs"));
         assert!(h.iter().any(|(k, l)| k == "1-9" && l == "tab 1-9"));
         let km = Keymap::preset("zellij");
         let h = km.hints(Some("pane"));

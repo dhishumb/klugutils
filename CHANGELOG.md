@@ -17,7 +17,8 @@ All notable changes to plyterm will be documented here. Format adapted from
   and puts `;` under the little finger before you have even started.
   The things you do every minute stay one chord: `⌘d` `⌘w` `⌘z` `⌘n`,
   `⌘hjkl`, `⌘`+arrows, `⌘[` `⌘]` `⌘1-9`, `⌘o` `⌘e` `⌘f` `⌘i`. The
-  palette moves to `⌘:` and maximise to `⌘u`; `⌘p` and `⌘t` are groups
+  palette moves to `⌘:` (bound as `⌘;` too — with ⌘ held, macOS reports
+  the unshifted key) and maximise to `⌘u`; `⌘p` and `⌘t` are groups
   now rather than "new pane" / "new tab", which are `⌘p n` and `⌘t n`.
   The hint bar lists a group's letters while it waits, so the map is
   discoverable rather than memorised. No code changed — modes were
@@ -36,8 +37,10 @@ All notable changes to plyterm will be documented here. Format adapted from
   screen is re-rendered on arrival instead of sitting blank until the
   program next prints. A session that exists only on disk is brought up
   to receive the pane. Moving a single-window session's last pane is
-  refused — it would leave a session with nothing in it. Protocol
-  version 11 (`MovePaneTo`).
+  refused — it would leave a session with nothing in it — and so is
+  moving the last tiled pane out of a tab that has floating panes, which
+  would close the tab and kill them. A refusal shows in the hint bar.
+  Protocol version 11 (`MovePaneTo`).
 
 ## [1.3.0] — 2026-09-15
 

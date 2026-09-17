@@ -232,9 +232,9 @@ ply keymap ply > ~/.ply/keymaps/mine.toml   # copy one to edit
 ```toml
 # ~/.ply/keymaps/mine.toml
 extends = "ply"
-"cmd+s" = "split down"                  # add a fast path
-[modes.leader]
-"x" = ["close tab", "normal"]           # rebind a leader key
+"cmd+y" = "split down"                  # add a fast path
+[modes.panes]
+"x" = ["close tab", "normal"]           # rebind a key inside the ⌘p group
 ```
 
 ```toml
@@ -508,7 +508,7 @@ give you:
   zellij preset's scroll mode).
 - `copy output` in the palette — the last command's output to the
   clipboard.
-- `⌘p` / `⌘f` open in the pane's directory, not plyterm's.
+- `⌘e` / `⌘f` open in the pane's directory, not plyterm's.
 - Copy-mode `d` (delta) and `t` (gtrash) only type into a pane that is
   sitting at a prompt, and only if the program is installed.
 - `⌘`-click a URL, an OSC 8 hyperlink, or a `path:line` token to open

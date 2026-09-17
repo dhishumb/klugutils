@@ -460,6 +460,7 @@ move pane [dir]       swap the pane with its neighbour
 zoom | fullscreen     toggle zoom of the focused pane
 sync                  toggle synchronized input for the tab
 break pane            move the pane to its own tab
+move pane to          pick a tab of any session; the pane moves there, still running
 float | embed         move the pane into / out of the floating layer
 floating              show / hide the floating layer
 new floating pane     spawn a shell as a float

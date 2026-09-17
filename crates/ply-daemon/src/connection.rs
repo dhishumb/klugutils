@@ -322,14 +322,10 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 session: target,
                 window,
             } => {
-                if let Some(s) = &session {
-                    let res = {
-                        let mut m = mux.lock().await;
-                        m.move_pane_to(s, pane, &target, window).await
-                    };
-                    if let Err(e) = res {
-                        send(&writer, &ServerMsg::Error(format!("move pane: {e}"))).await?;
-                    }
+                if let Some(s) = &session
+                    && let Err(e) = crate::mux::move_pane_to(&mux, s, pane, &target, window).await
+                {
+                    send(&writer, &ServerMsg::Error(format!("move pane: {e}"))).await?;
                 }
             }
 

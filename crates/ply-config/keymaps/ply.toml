@@ -37,9 +37,11 @@ ctrl_shift_alias = true
 "cmd+?" = "help"
 "cmd+/" = "help"
 "cmd+." = "hints"
-# vim's `:`, and what the old leader used. ⌘k is focus-up (hjkl), so the
-# palette can't have it.
+# vim's `:`. With ⌘ held macOS reports the unshifted key, so ⌘⇧; arrives
+# here as cmd+; — bound alongside, the way cmd+/ twins cmd+? above. (⌘k
+# is focus-up, so the palette can't have it.)
 "cmd+:" = "palette"
+"cmd+;" = "palette"
 # panes
 "cmd+d" = "split right"
 "cmd+shift+p" = "split down"
@@ -84,16 +86,26 @@ ctrl_shift_alias = true
 # out. The hint bar lists the letters while the group is waiting, so the
 # groups are self-documenting — you never have to remember a whole map,
 # only which of the four nouns you are talking about.
+#
+# The mode names are plural on purpose: the zellij preset extends this
+# one and owns `pane` / `tab` / `session`, and modes merge per key across
+# presets. Sharing a name would pour these bindings into zellij's Ctrl
+# modes.
 
-"cmd+p" = "mode pane"
-"cmd+t" = "mode tab"
-"cmd+s" = "mode session"
+"cmd+p" = "mode panes"
+"cmd+t" = "mode tabs"
+"cmd+s" = "mode sessions"
 "cmd+g" = "mode go"
+
+# Esc / Enter leave any mode.
+[modes."*"]
+"esc" = "normal"
+"enter" = "normal"
 
 # ---- ⌘p — panes. `r` and `w` enter the sticky resize / move modes below,
 # which repeat until Esc.
 
-[modes.pane]
+[modes.panes]
 "n" = ["new pane", "normal"]
 "d" = ["split right", "normal"]
 "s" = ["split down", "normal"]
@@ -109,12 +121,10 @@ ctrl_shift_alias = true
 "space" = ["layout next", "normal"]
 "r" = "mode resize"
 "w" = "mode move"
-"esc" = "normal"
-"enter" = "normal"
 
 # ---- ⌘t — tabs.
 
-[modes.tab]
+[modes.tabs]
 "n" = ["new tab", "normal"]
 "x" = ["close tab", "normal"]
 "h" = ["prev tab", "normal"]
@@ -132,19 +142,15 @@ ctrl_shift_alias = true
 "7" = ["tab 7", "normal"]
 "8" = ["tab 8", "normal"]
 "9" = ["tab 9", "normal"]
-"esc" = "normal"
-"enter" = "normal"
 
 # ---- ⌘s — sessions. `m` is here as well as under ⌘p: moving a pane is
 # as much a session thought as a pane one, and you shouldn't have to
 # remember which.
 
-[modes.session]
+[modes.sessions]
 "o" = ["sessions", "normal"]
 "m" = ["move pane to", "normal"]
 "!" = ["clear all sessions", "normal"]
-"esc" = "normal"
-"enter" = "normal"
 
 # ---- ⌘g — go: finding things, and moving around inside the pane.
 
@@ -159,8 +165,6 @@ ctrl_shift_alias = true
 "y" = ["copy output", "normal"]
 "a" = ["ai", "normal"]
 "i" = ["ai down", "normal"]
-"esc" = "normal"
-"enter" = "normal"
 
 # ---- Resize: hjkl / arrows push the divider; stays until Esc / Enter.
 
@@ -178,8 +182,6 @@ ctrl_shift_alias = true
 "-" = "shrink"
 "f" = "grow float"
 "F" = "shrink float"
-"esc" = "normal"
-"enter" = "normal"
 
 # ---- Move: hjkl / arrows swap the pane with a neighbour; H J K L nudge
 # a float; stays until Esc / Enter.
@@ -199,5 +201,3 @@ ctrl_shift_alias = true
 "J" = "move float down"
 "K" = "move float up"
 "L" = "move float right"
-"esc" = "normal"
-"enter" = "normal"

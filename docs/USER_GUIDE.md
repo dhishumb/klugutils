@@ -151,7 +151,7 @@ apply on the next launch; theme, font and cursor changes apply live.
 
 | Goal                       | plyterm preset       | zellij preset               |
 | -------------------------- | ----------------- | --------------------------- |
-| New pane / split right     | `⌘p` · `⌘d`       | `Ctrl+p r` · `Alt+n`         |
+| New pane / split right     | `⌘d` · `⌘p n`     | `Ctrl+p r` · `Alt+n`         |
 | Split down (stacked)       | `⌘⇧p` · `⌘p s`    | `Ctrl+p d`                  |
 | Close focused pane         | `⌘w`              | `Ctrl+p x`                  |
 | Move focus                 | `⌘⇧← → ↑ ↓` · `⌘h ⌘j ⌘k ⌘l` | `Alt+h j k l` · `Ctrl+p h j k l` |

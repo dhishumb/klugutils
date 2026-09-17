@@ -798,6 +798,10 @@ struct State {
     /// Windows (tabs) of the attached session, from the last layout.
     windows: Vec<ply_protocol::WindowSnapshot>,
     active_window: usize,
+    /// The last `ServerMsg::Error`, shown in the hint bar for a few
+    /// seconds. A refused move ("tab 2 would close and lose its floating
+    /// panes") is useless in a log file the user isn't reading.
+    notice: Option<(String, Instant)>,
     /// Active window's zoomed pane and sync flag.
     zoomed: Option<PaneId>,
     sync_on: bool,
@@ -1098,6 +1102,7 @@ impl ApplicationHandler<UserEvent> for App {
             ctx_written_at: HashMap::new(),
             windows: Vec::new(),
             active_window: 0,
+            notice: None,
             zoomed: None,
             sync_on: false,
             floats: Vec::new(),
@@ -1482,6 +1487,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Server(ServerMsg::Error(e)) => {
                 tracing::error!(error = %e, "server error");
+                state.notice = Some((e, Instant::now()));
+                state.window.request_redraw();
             }
             UserEvent::Server(_) => {}
             UserEvent::Disconnected(reason) => {
@@ -2212,7 +2219,7 @@ impl State {
                 // Same list, different question — say so, because "Enter
                 // attach" and "Enter move the pane here" are very
                 // different things to do by reflex.
-                let footer = if fs.move_pane.is_some() {
+                let footer = if fs.move_pane.is_some() && fs.rename_target.is_none() {
                     Some("Enter move the pane here · Tab expand tabs · Esc cancel")
                 } else {
                     footer
@@ -2271,8 +2278,13 @@ impl State {
             }),
             _ => None,
         };
+        let notice_label = self
+            .notice
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(6))
+            .map(|(m, _)| m.clone());
         let hint_label = match &self.mode {
-            Mode::Terminal => mode_label.as_deref(),
+            Mode::Terminal => notice_label.as_deref().or(mode_label.as_deref()),
             Mode::Search(_) => search_label.as_deref(),
             Mode::Help { .. } => Some("help"),
             // Confirmation modal — show the warning message right in
@@ -3890,7 +3902,12 @@ impl State {
                 // session header and the PANE when on an expanded pane row.
                 let ctrl_or_cmd =
                     (self.mods.control_key() || self.mods.super_key()) && !self.mods.shift_key();
-                if fs.kind == FinderKind::Sessions && fs.rename_target.is_none() {
+                // Not while choosing where a pane goes: those chords manage
+                // sessions, and the footer is promising a move.
+                if fs.kind == FinderKind::Sessions
+                    && fs.rename_target.is_none()
+                    && fs.move_pane.is_none()
+                {
                     let rename_chord = matches!(&event.logical_key, WKey::Named(NamedKey::F2))
                         || (ctrl_or_cmd
                             && matches!(&event.logical_key, WKey::Character(s) if s.eq_ignore_ascii_case("r")));
@@ -3954,7 +3971,8 @@ impl State {
                     // box is empty) and attaches to it. Enter only created
                     // one when NOTHING matched, so typing a name that was a
                     // prefix of an existing session left no way to make it.
-                    let new_chord = ctrl_or_cmd
+                    let new_chord = fs.move_pane.is_none()
+                        && ctrl_or_cmd
                         && matches!(&event.logical_key, WKey::Character(s) if s.eq_ignore_ascii_case("n"));
                     if new_chord {
                         let typed = fs.input.trim();
@@ -3990,7 +4008,7 @@ impl State {
                         &event.logical_key,
                         WKey::Named(NamedKey::Backspace) | WKey::Named(NamedKey::Delete)
                     );
-                    let delete_chord = ctrl_or_cmd && is_delete_key;
+                    let delete_chord = fs.move_pane.is_none() && ctrl_or_cmd && is_delete_key;
                     if delete_chord {
                         tracing::info!(
                             super_ = self.mods.super_key(),
@@ -4375,14 +4393,21 @@ impl State {
                 // there with whatever it is running, and you stay put.
                 if let Some(moving) = fs.move_pane {
                     let dest = match row {
-                        Some(SessionRowKind::Session(si)) => fs
-                            .sessions
-                            .get(si)
-                            // No tab picked, so the session's own active one.
-                            .map(|info| {
+                        Some(SessionRowKind::Session(si)) => fs.sessions.get(si).and_then(|info| {
+                            // No tab picked, so the session's active one. For
+                            // the session this window is attached to that
+                            // means *this client's* active tab — the daemon's
+                            // `active` is whichever tab any client touched
+                            // last — and the pane being moved is the focused
+                            // one, so it is already there: nothing to send.
+                            let mine = Some(info.name.as_str()) == self.current_session.as_deref();
+                            if mine {
+                                None
+                            } else {
                                 let wi = info.windows.iter().position(|w| w.active).unwrap_or(0);
-                                (info.name.clone(), wi)
-                            }),
+                                Some((info.name.clone(), wi))
+                            }
+                        }),
                         Some(SessionRowKind::Tab(si, wi))
                         | Some(SessionRowKind::Pane(si, wi, _)) => {
                             fs.sessions.get(si).map(|info| (info.name.clone(), wi))

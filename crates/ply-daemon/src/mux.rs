@@ -781,8 +781,20 @@ impl Session {
             if self.windows.len() == 1 {
                 return false;
             }
+            // The window goes, and so does everything else in it. Floats
+            // left in `panes` with no window pointing at them would be
+            // running processes that no layout can ever show — the same
+            // sweep `close_window` does.
+            let doomed = self.windows[wi].all_panes();
             self.windows.remove(wi);
-            self.panes.remove(&id);
+            for other in doomed {
+                if let Some(p) = self.panes.remove(&other)
+                    && other != id
+                {
+                    p.kill();
+                }
+                self.pane_names.remove(&other);
+            }
             if self.active >= self.windows.len() {
                 self.active = self.windows.len() - 1;
             } else if self.active > wi {
@@ -811,15 +823,38 @@ impl Session {
     /// Refuses to move the last pane of a single-window session: the move
     /// would leave a session with nothing in it, which is worse than
     /// telling you no.
-    pub fn detach_pane(&mut self, id: PaneId) -> Option<(Arc<Pane>, Option<String>)> {
-        if self.windows.len() == 1 && self.windows[0].all_panes().len() == 1 {
-            return None;
-        }
-        let pane = self.panes.get(&id).cloned()?;
+    pub fn detach_pane(&mut self, id: PaneId) -> Result<(Arc<Pane>, Option<String>)> {
+        self.check_detachable(id)?;
+        let pane = self
+            .panes
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no such pane: {id}"))?;
         if !self.remove_pane(id) {
-            return None;
+            anyhow::bail!("can't move a session's only pane");
         }
-        Some((pane, self.pane_names.remove(&id)))
+        Ok((pane, self.pane_names.remove(&id)))
+    }
+
+    /// Would `detach_pane` succeed? Checked up front so a refused move
+    /// does nothing at all — in particular, so it doesn't create the
+    /// target session first and then decline to use it.
+    pub fn check_detachable(&self, id: PaneId) -> Result<()> {
+        let Some(wi) = self.window_of(id) else {
+            anyhow::bail!("no such pane: {id}");
+        };
+        let w = &self.windows[wi];
+        let last_tiled = !w.is_floating(id) && w.leaves() == [id];
+        if last_tiled && self.windows.len() == 1 {
+            anyhow::bail!("can't move a session's only pane");
+        }
+        if last_tiled && !w.floating.is_empty() {
+            // Taking the last tiled pane removes the window, and the window
+            // takes its floats with it — killing shells is not what "move"
+            // means.
+            anyhow::bail!("tab {} would close and lose its floating panes", wi + 1);
+        }
+        Ok(())
     }
 
     /// Take in a pane from elsewhere, splitting it into `window`'s focused
@@ -836,7 +871,14 @@ impl Session {
             anyhow::bail!("session has no windows");
         };
         let id = pane.id;
-        let anchor = w.focused;
+        // The focused pane is where a new split goes — unless it's a
+        // float, which isn't in the tree to be split; then the first tiled
+        // pane stands in.
+        let anchor = if w.is_floating(w.focused) {
+            leaves(&w.tree).first().copied().unwrap_or(w.focused)
+        } else {
+            w.focused
+        };
         if !w.tree.split(anchor, id, SplitDir::Vertical) {
             anyhow::bail!("couldn't place the pane in tab {}", wi + 1);
         }
@@ -1151,85 +1193,6 @@ impl Mux {
             let s = s.lock().await;
             persist_with_replay(&self.storage, &s);
         }
-    }
-
-    /// Move a live pane into `window` of `to_name` — another tab of the
-    /// same session, or a tab of a different one — with its process still
-    /// running.
-    ///
-    /// A pane's PTY lives in `Session::panes`, independent of which
-    /// window's tree points at it, so the move is bookkeeping plus one
-    /// retarget: the reader thread publishes through a handle, and
-    /// swapping it is what makes the output follow the pane to its new
-    /// session's clients.
-    ///
-    /// The two sessions are locked one at a time, never together — this
-    /// runs under the mux lock, and holding two session locks at once is
-    /// how you write a deadlock.
-    pub async fn move_pane_to(
-        &mut self,
-        from: &Arc<Mutex<Session>>,
-        pane: PaneId,
-        to_name: &str,
-        window: usize,
-    ) -> Result<()> {
-        let (from_name, rows, cols) = {
-            let s = from.lock().await;
-            (s.name.clone(), s.rows, s.cols)
-        };
-        // The target may only exist on disk; bring it up so there is
-        // something to move into. Sized from the source, which the target
-        // corrects for its own clients on their next resize.
-        let to = self.get_or_create(to_name, rows, cols)?;
-        let same_session = from_name == to_name;
-        if same_session {
-            let s = from.lock().await;
-            if s.window_of(pane) == Some(window.min(s.windows.len().saturating_sub(1))) {
-                anyhow::bail!("pane is already in that tab");
-            }
-        }
-
-        let (moved, label) = {
-            let mut s = from.lock().await;
-            s.detach_pane(pane)
-                .ok_or_else(|| anyhow::anyhow!("can't move a session's only pane"))?
-        };
-
-        // Retarget before adopting: between the two the pane belongs to
-        // nobody, and output published to a session that doesn't list it
-        // yet is ignored, whereas output published to the session it just
-        // left would be drawn in the wrong window.
-        let (to_tx, to_rows, to_cols) = {
-            let s = to.lock().await;
-            (s.events_tx.clone(), s.rows, s.cols)
-        };
-        if !same_session {
-            moved.retarget(to_tx);
-            moved.resize(to_rows, to_cols).await;
-        }
-
-        {
-            let mut s = to.lock().await;
-            if let Err(e) = s.adopt_pane(moved.clone(), window, label) {
-                // Put it back rather than lose a running process.
-                drop(s);
-                let mut src = from.lock().await;
-                let _ = src.adopt_pane(moved, 0, None);
-                layout_changed(&src, &self.storage).await;
-                return Err(e);
-            }
-        }
-
-        {
-            let s = from.lock().await;
-            layout_changed(&s, &self.storage).await;
-        }
-        {
-            let s = to.lock().await;
-            layout_changed(&s, &self.storage).await;
-            let _ = s.events_tx.send(SessionEvent::PaneAdopted(pane));
-        }
-        Ok(())
     }
 
     pub fn snapshot_handles(&self) -> Vec<(String, Arc<Mutex<Session>>)> {
@@ -1849,6 +1812,107 @@ pub async fn new_window(
     let last = s.windows.len() - 1;
     s.set_active(conn, last);
     layout_changed(&s, &storage).await;
+    Ok(())
+}
+
+/// Move a live pane into `window` of `to_name` — another tab of the same
+/// session, or a tab of a different one — with its process still running.
+///
+/// A pane's PTY lives in `Session::panes`, independent of which window's
+/// tree points at it, so the move is bookkeeping plus one retarget: the
+/// reader thread publishes through a handle, and swapping it is what makes
+/// the output follow the pane to its new session's clients.
+///
+/// Lock discipline: mux and session locks are never held at the same
+/// time. `close_window` takes a session then the mux; a handler that took
+/// the mux and then a session would deadlock the daemon against it. So
+/// this runs in phases — validate under the source, resolve the target
+/// under the mux, then move under one session lock at a time.
+pub async fn move_pane_to(
+    mux: &Arc<Mutex<Mux>>,
+    from: &Arc<Mutex<Session>>,
+    pane: PaneId,
+    to_name: &str,
+    window: usize,
+) -> Result<()> {
+    // 1. Validate first, so a refused move creates nothing.
+    let (from_name, from_tx, rows, cols, src_wi) = {
+        let s = from.lock().await;
+        s.check_detachable(pane)?;
+        let src_wi = s.window_of(pane).expect("checked above");
+        if s.name == to_name && src_wi == window.min(s.windows.len().saturating_sub(1)) {
+            anyhow::bail!("pane is already in that tab");
+        }
+        (s.name.clone(), s.events_tx.clone(), s.rows, s.cols, src_wi)
+    };
+    let same_session = from_name == to_name;
+
+    // 2. The target may only exist on disk; bring it up so there is
+    //    something to move into. Sized from the source; the target's own
+    //    clients correct that on their next resize.
+    let (to, storage) = {
+        let mut m = mux.lock().await;
+        (m.get_or_create(to_name, rows, cols)?, m.storage())
+    };
+
+    // 3. Out of the source. If that emptied a tab below the chosen one,
+    //    the chosen index just shifted down by one.
+    let (moved, label, window) = {
+        let mut s = from.lock().await;
+        let before = s.windows.len();
+        let (moved, label) = s.detach_pane(pane)?;
+        let removed_below = same_session && s.windows.len() < before && src_wi < window;
+        (
+            moved,
+            label,
+            if removed_below { window - 1 } else { window },
+        )
+    };
+
+    // 4. Retarget before adopting: between the two the pane belongs to
+    //    nobody, and output published to a session that doesn't list it
+    //    yet is ignored, whereas output published to the session it just
+    //    left would be drawn in the wrong window. The target's layout pass
+    //    resizes it.
+    if !same_session {
+        let to_tx = to.lock().await.events_tx.clone();
+        moved.retarget(to_tx);
+    }
+
+    // 5. Into the target — or back where it came from, whole, if that
+    //    fails: output pointed back at the source, name kept, original tab.
+    let adopted = to
+        .lock()
+        .await
+        .adopt_pane(moved.clone(), window, label.clone());
+    if let Err(e) = adopted {
+        if !same_session {
+            moved.retarget(from_tx);
+        }
+        let mut src = from.lock().await;
+        let back = src_wi.min(src.windows.len().saturating_sub(1));
+        if let Err(e2) = src.adopt_pane(moved, back, label) {
+            tracing::error!(error = %e2, %pane, "move failed and the pane could not be put back");
+        }
+        layout_changed(&src, &storage).await;
+        return Err(e);
+    }
+
+    // 6. Tell everyone. A same-session move is one session, one layout
+    //    event; only a pane arriving from *elsewhere* needs its screen
+    //    replayed — its new clients have never seen it.
+    if same_session {
+        let s = from.lock().await;
+        layout_changed(&s, &storage).await;
+    } else {
+        {
+            let s = from.lock().await;
+            layout_changed(&s, &storage).await;
+        }
+        let s = to.lock().await;
+        layout_changed(&s, &storage).await;
+        let _ = s.events_tx.send(SessionEvent::PaneAdopted(pane));
+    }
     Ok(())
 }
 
