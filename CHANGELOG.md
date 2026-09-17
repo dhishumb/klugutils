@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-09-16
+
 ### Changed
 
 - **Keymap: the ⌘ chord you already press is the prefix, and `⌘;` is

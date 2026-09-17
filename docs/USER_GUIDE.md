@@ -2,7 +2,7 @@
 
 This is the day-to-day reference — task recipes, not a tour. If
 you're brand new, read the README's [Quick start](../README.md#quick-start)
-first. Everything here assumes plyterm 1.3.0 or newer.
+first. Everything here assumes plyterm 1.4.0 or newer.
 
 ## Contents
 
@@ -33,9 +33,9 @@ with a logged-in account (`gh auth login` once).
 
 ```sh
 # fresh machine
-gh release download v1.3.0 --repo dhishumb/plyterm -p '*.tar.gz'
-tar xzf ply-1.3.0-aarch64-apple-darwin.tar.gz
-cd ply-1.3.0-aarch64-apple-darwin
+gh release download v1.4.0 --repo dhishumb/plyterm -p '*.tar.gz'
+tar xzf ply-1.4.0-aarch64-apple-darwin.tar.gz
+cd ply-1.4.0-aarch64-apple-darwin
 PLY_BIN=. ./scripts/install.sh            # binaries + ~/.ply/config.toml + Plyterm.app
 
 # upgrading an existing install (config untouched)
@@ -560,7 +560,7 @@ and the fix for each; the short version:
 ply --version
 ply ls                     # what sessions does the daemon know about?
 pgrep -laf plyd            # is the daemon running? from which binary?
-gh release view v1.3.0 --repo dhishumb/plyterm --json assets
+gh release view v1.4.0 --repo dhishumb/plyterm --json assets
 ```
 
 - A version or protocol mismatch between `plyterm` and a running `plyd`
