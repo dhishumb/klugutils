@@ -6,6 +6,29 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **The which-key sheet replaces the hint bar.** The bottom strip cost
+  a terminal row all day, reflowed every shell when toggled, and in
+  normal mode tried to fit thirty chords on one line and clipped most
+  of them — the one place nobody needed a list. Now the keys appear
+  the way doom-emacs shows them: pause after a group chord (`⌘p`) and
+  a sheet lays over the bottom of the grid with that level's letters
+  in alphabetical columns, prefixes spelled `+resize`; hold ⌘ by
+  itself and the same sheet lists the direct chords with the groups
+  marked `+panes`. Each key walks a level deeper (`⌘p` then `r` shows
+  the resize keys) and the sheet closes the moment the chord completes
+  or `Esc` backs out. A chord typed at speed never sees it, because the
+  clock restarts on every key; `which_key_delay_ms` under `[keys]` sets
+  the pause (300, or 0 for at once). Copy, search and confirm show
+  their keys the same way, with the search query or the warning on the
+  sheet's title row. Nothing is reserved: the PTY never resizes because
+  ⌘ paused, and pane text is clipped out from under the sheet. `⌘.`
+  (`keys` in the palette, `hints` still accepted) opens the sheet for
+  the current level and holds it until `Esc`. `⌘?` fuzzy help is
+  unchanged. A daemon refusal, which used to show on the bar, now shows
+  on the title strip for six seconds.
+
 ## [1.4.1] — 2026-09-17
 
 ### Changed

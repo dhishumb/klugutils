@@ -91,16 +91,16 @@ pub struct Renderer {
     palette_buffer: Buffer,
     finder_buffer: Buffer,
     preview_buffer: Buffer,
-    hint_buffer: Buffer,
+    which_key_buffer: Buffer,
     /// One buffer per collapsed stack bar, rebuilt every frame (cheap:
     /// a few words each, and only when stacks exist).
     bar_buffers: Vec<Buffer>,
     help_buffer: Buffer,
     title_buffer: Buffer,
     title_last: String,
-    /// Last composed hint-bar text (+ width), so the strip is only
-    /// reshaped when a chord set or the window width changes.
-    hint_last: String,
+    /// Last composed which-key sheet (+ width), so it is only reshaped
+    /// when the level or the window width changes.
+    which_key_last: String,
 
     scale_factor: f32,
     logical_font_size: f32,
@@ -147,7 +147,7 @@ const PADDING_LOGICAL: f32 = 4.0;
 
 /// Toggle for the "boring terminal" reduced-feature render path. When
 /// `PLY_DIAL_BACK=1` is set, the renderer skips every cosmetic / optimization
-/// layer added beyond the core "cell grid + glyph" — title strip, hint bar,
+/// layer added beyond the core "cell grid + glyph" — title strip, which-key sheet,
 /// `+1px` cell bg bleed, faint-blend, copy-mode cursor outline. Lets us
 /// A/B against another terminal to figure out which layer is masking a bug
 /// in the cell pipeline.
@@ -284,6 +284,8 @@ pub struct WindowRender<'a> {
     pub key_mode: Option<&'a str>,
     /// Title bars of collapsed stack members.
     pub stack_bars: &'a [StackBarRender],
+    /// A daemon refusal, shown on the strip's right for a few seconds.
+    pub notice: Option<&'a str>,
 }
 
 /// Optional palette overlay drawn at the bottom of the window.
@@ -294,20 +296,46 @@ pub struct PaletteOverlay<'a> {
     pub error: Option<&'a str>,
 }
 
-/// Single keybind chip shown in the bottom hint bar.
+/// One `key: desc` chip of the help overlay.
 pub struct HintChip<'a> {
     pub key: &'a str,
     pub desc: &'a str,
 }
 
-/// Bottom hint bar — a thin always-visible (when toggled on) row of
-/// `key: desc · key: desc` entries. When this overlay is present it
-/// reserves a row of grid height so panes never get covered by it.
-pub struct HintOverlay<'a> {
-    pub chips: &'a [HintChip<'a>],
-    /// Optional short label shown left-justified before the chips (e.g.
-    /// "help" when the help overlay is open).
-    pub label: Option<&'a str>,
+/// Cells between two which-key columns.
+const WK_COL_GAP: usize = 3;
+
+/// Packed geometry of the which-key sheet for one frame.
+struct WkLayout {
+    panel_y: f32,
+    panel_h: f32,
+    inner_cols: usize,
+    key_w: usize,
+    desc_w: usize,
+    ncols: usize,
+    nrows: usize,
+}
+
+/// One row of the which-key sheet.
+pub struct WhichKeyItem<'a> {
+    pub key: &'a str,
+    pub desc: &'a str,
+    /// Opens another level rather than doing something; drawn in the
+    /// prefix colour, doom's `+panes`.
+    pub prefix: bool,
+}
+
+/// The which-key sheet: doom's popup, laid over the bottom of the grid
+/// while a prefix is pending. It never reserves grid rows — the shell
+/// must not reflow because ⌘ paused — so the renderer clips pane text
+/// out from under it instead.
+pub struct WhichKeyOverlay<'a> {
+    /// The level: `⌘` at the top, `⌘P  panes` inside a group, or a
+    /// built-in mode's own status (`search: foo  (2/9)`).
+    pub title: &'a str,
+    /// Right-aligned on the header row: how to leave.
+    pub footer: &'a str,
+    pub items: &'a [WhichKeyItem<'a>],
 }
 
 /// Section of the help overlay — a category title plus the chips that live
@@ -536,7 +564,7 @@ impl Renderer {
         let palette_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let finder_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let preview_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
-        let hint_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let which_key_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let help_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let title_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let cursor_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
@@ -564,12 +592,12 @@ impl Renderer {
             palette_buffer,
             finder_buffer,
             preview_buffer,
-            hint_buffer,
+            which_key_buffer,
             bar_buffers: Vec::new(),
             help_buffer,
             title_buffer,
             title_last: String::new(),
-            hint_last: String::new(),
+            which_key_last: String::new(),
             surface_dirty: false,
             help_scroll_max: 0,
             help_page_rows: 0,
@@ -625,7 +653,7 @@ impl Renderer {
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
-        self.hint_buffer = Buffer::new(
+        self.which_key_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
@@ -646,7 +674,7 @@ impl Renderer {
             Metrics::new(self.font_size, self.line_height),
         );
         self.title_last.clear();
-        self.hint_last.clear();
+        self.which_key_last.clear();
     }
 
     /// Record a new surface size. The actual `surface.configure` happens
@@ -685,7 +713,7 @@ impl Renderer {
             }
         }
         self.title_last.clear();
-        self.hint_last.clear();
+        self.which_key_last.clear();
     }
 
     /// Swap in new font metrics (used by config hot-reload). Re-creates
@@ -727,7 +755,7 @@ impl Renderer {
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
-        self.hint_buffer = Buffer::new(
+        self.which_key_buffer = Buffer::new(
             &mut self.font_system,
             Metrics::new(self.font_size, self.line_height),
         );
@@ -773,17 +801,6 @@ impl Renderer {
         (col, row)
     }
 
-    /// Returns the bottom-strip height (in physical px) reserved for the hint
-    /// bar when it's visible. One text row tall — chips that don't fit are
-    /// clipped on the right rather than wrapped to a second line, since the
-    /// 2-line wrap looked awkward at narrow widths.
-    fn hint_strip_height(&self) -> f32 {
-        if dial_back() {
-            return 0.0;
-        }
-        self.line_height + self.padding
-    }
-
     /// Reserved height at the top for the title strip ("session · pane N/M ·
     /// split"). Always on so users can see what they're attached to.
     fn title_strip_height(&self) -> f32 {
@@ -793,21 +810,50 @@ impl Renderer {
         self.line_height + self.padding
     }
 
-    pub fn grid_size(&self) -> (u16, u16) {
-        self.grid_size_with_hint(false)
+    /// Where the which-key sheet goes and how its columns pack. Keys are
+    /// right-aligned to the widest key, descriptions padded to the
+    /// widest description, and as many such columns as fit; the sheet
+    /// grows downward from one row up to half the window.
+    fn which_key_layout(&self, wk: &WhichKeyOverlay) -> WkLayout {
+        let inner_w = (self.config.width as f32 - self.padding * 2.0).max(self.cell_width);
+        let inner_cols = (inner_w / self.cell_width).floor().max(1.0) as usize;
+        let n = wk.items.len();
+        let key_w = wk
+            .items
+            .iter()
+            .map(|i| i.key.chars().count())
+            .max()
+            .unwrap_or(1)
+            .clamp(1, 10);
+        let desc_w = wk
+            .items
+            .iter()
+            .map(|i| i.desc.chars().count())
+            .max()
+            .unwrap_or(1)
+            .clamp(1, inner_cols.saturating_sub(key_w + 3).max(1))
+            .min(36);
+        let col_w = key_w + 3 + desc_w + WK_COL_GAP;
+        let max_rows = ((self.config.height as f32 * 0.5 / self.line_height) as usize).max(1);
+        let ncols = (inner_cols / col_w).clamp(1, n.max(1));
+        let nrows = n.div_ceil(ncols).clamp(1, max_rows);
+        let panel_h = (1 + nrows) as f32 * self.line_height + self.padding * 2.0;
+        WkLayout {
+            panel_y: self.config.height as f32 - panel_h,
+            panel_h,
+            inner_cols,
+            key_w,
+            desc_w,
+            ncols,
+            nrows,
+        }
     }
 
-    pub fn grid_size_with_hint(&self, hint_visible: bool) -> (u16, u16) {
-        let reserved_bottom = if hint_visible {
-            self.hint_strip_height()
-        } else {
-            0.0
-        };
+    pub fn grid_size(&self) -> (u16, u16) {
         let reserved_top = self.title_strip_height();
         let usable_w = (self.config.width as f32 - self.padding * 2.0).max(self.cell_width);
         let usable_h =
-            (self.config.height as f32 - self.padding * 2.0 - reserved_top - reserved_bottom)
-                .max(self.line_height);
+            (self.config.height as f32 - self.padding * 2.0 - reserved_top).max(self.line_height);
         let cols = (usable_w / self.cell_width).floor().max(1.0) as u16;
         let rows = (usable_h / self.line_height).floor().max(1.0) as u16;
         (cols, rows)
@@ -835,7 +881,7 @@ impl Renderer {
         win: WindowRender,
         overlay: Option<PaletteOverlay>,
         finder: Option<FinderOverlay>,
-        hint: Option<HintOverlay>,
+        which_key: Option<WhichKeyOverlay>,
         help: Option<HelpOverlay>,
         decoded_images: &HashMap<(PaneId, u32), DecodedImage>,
         window_focused: bool,
@@ -945,6 +991,15 @@ impl Renderer {
         // ---- Pass 2: build pane text areas — one per ROW per pane.
         let bounds_w = self.config.width as i32;
         let bounds_h = self.config.height as i32;
+        // Grid text stops where the which-key sheet starts.
+        let wk_layout = which_key
+            .as_ref()
+            .filter(|_| overlay.is_none() && finder.is_none())
+            .map(|wk| self.which_key_layout(wk));
+        let clip_bottom = wk_layout
+            .as_ref()
+            .map(|l| l.panel_y as i32)
+            .unwrap_or(bounds_h);
         let default_color = Color::rgb(self.theme.fg[0], self.theme.fg[1], self.theme.fg[2]);
         let mut text_areas: Vec<TextArea> = Vec::new();
 
@@ -1006,7 +1061,7 @@ impl Renderer {
                     left: 0,
                     top: 0,
                     right: bounds_w,
-                    bottom: bounds_h,
+                    bottom: clip_bottom,
                 },
                 default_color,
                 custom_glyphs: &[],
@@ -1033,7 +1088,7 @@ impl Renderer {
                         left: 0,
                         top: 0,
                         right: bounds_w,
-                        bottom: bounds_h,
+                        bottom: clip_bottom,
                     },
                     default_color,
                     custom_glyphs: &[],
@@ -1239,6 +1294,14 @@ impl Renderer {
                 text.push_str(&extra);
                 spans.push((s_start..text.len(), 3));
             }
+            if let Some(n) = win.notice {
+                let s_start = text.len();
+                text.push_str("  ·  ");
+                spans.push((s_start..text.len(), 2));
+                let n_start = text.len();
+                text.push_str(n);
+                spans.push((n_start..text.len(), 4));
+            }
 
             // Pills. Each label's rect extends one cell either side
             // (TAB_PAD) and is inset from the strip edges so it reads
@@ -1329,6 +1392,11 @@ impl Renderer {
                     self.theme.palette_fg[2],
                     0xc0,
                 ));
+                let notice_attrs = base.color(Color::rgb(
+                    self.theme.palette_error_fg[0],
+                    self.theme.palette_error_fg[1],
+                    self.theme.palette_error_fg[2],
+                ));
                 self.title_buffer.set_size(
                     &mut self.font_system,
                     Some(self.config.width as f32 - self.padding * 2.0),
@@ -1339,6 +1407,7 @@ impl Renderer {
                         0 => inactive_attrs,
                         1 => active_attrs,
                         2 => sep_attrs,
+                        4 => notice_attrs,
                         _ => meta_attrs,
                     };
                     (&text[r.clone()], attrs)
@@ -1802,34 +1871,90 @@ impl Renderer {
             }
         }
 
-        // ---- Hint bar (always at the very bottom, present when toggled on).
-        // Suppressed when palette or finder is open — those overlays own the
-        // bottom strip and the hint chips would duplicate them.
-        if let Some(h) = hint
-            .as_ref()
-            .filter(|_| overlay.is_none() && finder.is_none())
-        {
-            let strip_h = self.hint_strip_height();
-            let strip_y = self.config.height as f32 - strip_h;
+        // ---- Which-key sheet. Header row names the level and says how
+        // to leave; below it the level's keys in alphabetical columns,
+        // filled top to bottom like doom's popup. The grid text under it
+        // was clipped in pass 2, so the sheet can be as translucent as the
+        // palette without glyphs bleeding through.
+        if let (Some(wk), Some(l)) = (which_key.as_ref(), wk_layout.as_ref()) {
             self.rects.push(Rect {
                 x: 0.0,
-                y: strip_y,
+                y: l.panel_y,
                 w: self.config.width as f32,
-                h: strip_h,
+                h: l.panel_h,
                 color: self.theme.palette_bg,
-                ..Default::default()
+                alpha: self.theme.bg_opacity,
             });
             let accent = self.scale_factor.max(1.0).round();
             self.rects.push(Rect {
                 x: 0.0,
-                y: strip_y,
+                y: l.panel_y,
                 w: self.config.width as f32,
                 h: accent,
-                color: self.theme.border_inactive,
+                color: self.theme.border_active,
                 ..Default::default()
             });
 
-            // Build spans: [label?] [key1][: desc1][ · ][key2][: desc2]...
+            // Styles: 0 key (accent bold), 1 arrow (dim), 2 desc, 3 dim,
+            // 4 title (accent bold), 5 prefix desc.
+            let mut text = String::new();
+            let mut ranges: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
+            let mut push = |s: &str, style: u8| {
+                let start = text.len();
+                text.push_str(s);
+                ranges.push((start..text.len(), style));
+            };
+            let title_len = wk.title.chars().count();
+            let footer_len = wk.footer.chars().count();
+            let title: String = if title_len + 2 + footer_len > l.inner_cols {
+                wk.title
+                    .chars()
+                    .take(l.inner_cols.saturating_sub(footer_len + 3))
+                    .chain(std::iter::once('…'))
+                    .collect()
+            } else {
+                wk.title.to_string()
+            };
+            push(&title, 4);
+            let gap = l
+                .inner_cols
+                .saturating_sub(title.chars().count() + footer_len)
+                .max(2);
+            push(&" ".repeat(gap), 3);
+            push(wk.footer, 3);
+            push("\n", 3);
+            for r in 0..l.nrows {
+                for c in 0..l.ncols {
+                    let Some(it) = wk.items.get(c * l.nrows + r) else {
+                        continue;
+                    };
+                    let key_len = it.key.chars().count();
+                    push(&" ".repeat(l.key_w.saturating_sub(key_len)), 3);
+                    push(it.key, 0);
+                    push(" → ", 1);
+                    let desc: String = if it.desc.chars().count() > l.desc_w {
+                        it.desc
+                            .chars()
+                            .take(l.desc_w.saturating_sub(1))
+                            .chain(std::iter::once('…'))
+                            .collect()
+                    } else {
+                        it.desc.to_string()
+                    };
+                    let desc_len = desc.chars().count();
+                    push(&desc, if it.prefix { 5 } else { 2 });
+                    if c + 1 < l.ncols {
+                        push(
+                            &" ".repeat(l.desc_w.saturating_sub(desc_len) + WK_COL_GAP),
+                            3,
+                        );
+                    }
+                }
+                if r + 1 < l.nrows {
+                    push("\n", 3);
+                }
+            }
+
             let key_color = Color::rgb(
                 self.theme.border_active[0],
                 self.theme.border_active[1],
@@ -1846,76 +1971,54 @@ impl Renderer {
                 self.theme.palette_fg[2],
                 0x80,
             );
+            let prefix_color = Color::rgb(
+                self.theme.ansi[13][0],
+                self.theme.ansi[13][1],
+                self.theme.ansi[13][2],
+            );
             let base = Attrs::new().family(fam(&self.family));
-            let key_attrs = base.color(key_color);
-            let desc_attrs = base.color(desc_color);
-            let sep_attrs = base.color(dim_color);
 
-            let mut text = String::new();
-            let mut ranges: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
-            // 0=key, 1=desc, 2=sep
-            if let Some(label) = h.label {
-                let start = text.len();
-                text.push_str(label);
-                ranges.push((start..text.len(), 0));
-                let start = text.len();
-                text.push_str("  ");
-                ranges.push((start..text.len(), 2));
-            }
-            for (i, chip) in h.chips.iter().enumerate() {
-                if i > 0 {
-                    let start = text.len();
-                    text.push_str(" · ");
-                    ranges.push((start..text.len(), 2));
-                }
-                let start = text.len();
-                text.push_str(chip.key);
-                ranges.push((start..text.len(), 0));
-                let start = text.len();
-                text.push_str(": ");
-                ranges.push((start..text.len(), 2));
-                let start = text.len();
-                text.push_str(chip.desc);
-                ranges.push((start..text.len(), 1));
-            }
-
-            // The strip changes only when the mode's chord set or the
-            // window width does; reshaping it every frame was one of the
-            // larger fixed costs of an idle blink frame.
-            let hint_key = format!("{}\u{0}{}", self.config.width, text);
-            if self.hint_last != hint_key {
-                self.hint_buffer.set_size(
+            // Reshape only when the level or the width changes: with the
+            // sheet up the frame is otherwise an idle blink.
+            let mut sheet_key = format!("{}\u{0}{}\u{0}", self.config.width, text);
+            sheet_key.extend(ranges.iter().map(|(_, k)| char::from(b'0' + k)));
+            if self.which_key_last != sheet_key {
+                self.which_key_buffer.set_size(
                     &mut self.font_system,
                     Some(self.config.width as f32 - self.padding * 2.0),
-                    Some(self.line_height),
+                    Some(l.panel_h),
                 );
+                self.which_key_buffer
+                    .set_wrap(&mut self.font_system, glyphon::cosmic_text::Wrap::None);
                 let spans_iter = ranges.iter().map(|(r, kind)| {
                     let attrs = match kind {
-                        0 => key_attrs,
-                        1 => desc_attrs,
-                        _ => sep_attrs,
+                        0 => base.color(key_color).weight(Weight::BOLD),
+                        2 => base.color(desc_color),
+                        4 => base.color(key_color).weight(Weight::BOLD),
+                        5 => base.color(prefix_color).weight(Weight::BOLD),
+                        _ => base.color(dim_color),
                     };
                     (&text[r.clone()], attrs)
                 });
-                self.hint_buffer.set_rich_text(
+                self.which_key_buffer.set_rich_text(
                     &mut self.font_system,
                     spans_iter,
                     base,
                     Shaping::Advanced,
                 );
-                self.hint_buffer
+                self.which_key_buffer
                     .shape_until_scroll(&mut self.font_system, false);
-                self.hint_last = hint_key;
+                self.which_key_last = sheet_key;
             }
 
             text_areas.push(TextArea {
-                buffer: &self.hint_buffer,
+                buffer: &self.which_key_buffer,
                 left: self.padding,
-                top: strip_y + self.padding * 0.5,
+                top: l.panel_y + self.padding,
                 scale: 1.0,
                 bounds: TextBounds {
                     left: 0,
-                    top: 0,
+                    top: l.panel_y as i32,
                     right: bounds_w,
                     bottom: bounds_h,
                 },
@@ -2456,6 +2559,11 @@ impl Renderer {
         );
         // The cursor layer renders after the text pass, so the block cursor
         // would sit on top of a modal card too.
+        // The cursor must not poke through the which-key sheet either.
+        if wk_layout.is_some() {
+            let clip = clip_bottom as f32;
+            self.overlay_rects.retain(|r| r.y + r.h <= clip);
+        }
         let overlay_rects: &[Rect] = if modal_covers_screen {
             &[]
         } else {
@@ -2562,7 +2670,7 @@ impl Renderer {
                     left: 0,
                     top: 0,
                     right: bounds_w,
-                    bottom: bounds_h,
+                    bottom: clip_bottom,
                 },
                 default_color,
                 custom_glyphs: &[],

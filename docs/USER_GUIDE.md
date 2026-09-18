@@ -104,9 +104,14 @@ close, `⌘z` zoom, `⌘n` cycle panes, `⌘←↑↓→` resize, `⌘⇧←↑�
 already press *is* the prefix — `⌘p` panes, `⌘t` tabs, `⌘s` sessions,
 `⌘g` go/find — followed by one letter (`⌘p s` split down, `⌘p x`
 close, `⌘p z` zoom, `⌘t n` new tab, `⌘g [` copy mode, `⌘g /` search,
-…). There is no separate leader key. The hint bar lists the letters
-while a group waits and `Esc` backs out; `⌘p r` / `⌘p w` enter sticky
-resize / move modes. Alt is untouched.
+…). There is no separate leader key. Pause after a group chord and a
+which-key sheet (the doom-emacs popup) lists the letters over the
+bottom of the grid, prefixes spelled `+resize`; hold ⌘ by itself and
+it lists the direct chords. A chord typed at speed never sees it.
+`Esc` backs out; `⌘p r` / `⌘p w` enter sticky resize / move modes. Alt
+is untouched. `⌘.` (`keys` in the palette) opens the sheet for the
+current level and holds it until `Esc`; `which_key_delay_ms` under
+`[keys]` sets the pause (300 by default, 0 for at once).
 
 Presets are TOML files: the built-ins (`ply`, `zellij`) are embedded,
 and any `~/.ply/keymaps/<name>.toml` can be selected by name (a user
@@ -121,6 +126,7 @@ mode.
 ```toml
 [keys]
 preset = "zellij"           # "ply" (default), "zellij", ~/.ply/keymaps/<name>.toml, or a path
+which_key_delay_ms = 300    # pause before the which-key sheet opens; 0 = at once
 "cmd+d" = "split down"      # any chord → an action (or a list of actions)
 [keys.modes.pane]           # zellij-style modes
 "z" = ["zoom", "normal"]    # plain keys run actions; "normal" leaves the mode
@@ -173,7 +179,7 @@ strip at the top shows them; click one to switch.
 
 Palette: `new tab`, `close tab`, `next tab`, `prev tab`, `tab <n>`,
 `rename tab <name>`, `move tab left|right`, `sync` (type into every
-pane of the tab at once; a `SYNC` chip shows in the hint bar),
+pane of the tab at once; a `SYNC` chip shows in the title strip),
 `break pane` (move the focused pane into a new tab). zellij preset:
 `Ctrl+t` then `n x 1-9 h l r s b`.
 
@@ -262,7 +268,7 @@ jump between shell prompts. Shift+scroll-wheel browses scrollback;
 
 ## Selecting and yanking
 
-`⌘g [` (`copy mode` in the palette) enters vim-style copy mode. The hint bar lists everything; the high-value chords:
+`⌘g [` (`copy mode` in the palette) enters vim-style copy mode. Pause and the which-key sheet lists everything; the high-value chords:
 
 - **`hjkl`** / arrows move; **`0`/`$`** line ends; **`g`/`G`** top/bottom.
 - **`v`** linear visual; **`Ctrl+v`** block visual.
@@ -349,7 +355,7 @@ rg | grep             ripgrep picker
 ai | ai down          open the AI sidecar right / below
 theme <name>          switch theme (preset, Ghostty theme name, or file)
 themes                theme picker with live preview
-hints                 toggle the hint bar
+keys                  open the which-key sheet for this level (Esc closes)
 decorations           toggle window decorations
 maximize              toggle maximized
 mode <name> | normal  enter / leave a key mode

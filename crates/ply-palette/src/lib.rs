@@ -128,7 +128,7 @@ pub enum Action {
     RenameSession(String),
     NewSession(String),
     CopyMode,
-    ToggleHints,
+    WhichKey,
     Palette,
     Files,
     Ripgrep,
@@ -201,7 +201,7 @@ pub enum Action {
 }
 
 impl Action {
-    /// Short human label for hint bars and help.
+    /// Short human label for the which-key sheet and help.
     pub fn label(&self) -> String {
         use Action::*;
         match self {
@@ -218,7 +218,7 @@ impl Action {
             RenameSession(_) => "rename session".into(),
             NewSession(_) => "new session".into(),
             CopyMode => "copy mode".into(),
-            ToggleHints => "hide this bar".into(),
+            WhichKey => "show keys".into(),
             Palette => "command palette".into(),
             Files => "open file".into(),
             Ripgrep => "ripgrep".into(),
@@ -371,7 +371,7 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
             NewSession((*name).to_string())
         }
         ["copy", "mode"] | ["copymode"] => CopyMode,
-        ["hints"] | ["toggle", "hints"] | ["hint", "bar"] => ToggleHints,
+        ["keys"] | ["hints"] | ["which", "key"] | ["whichkey"] => WhichKey,
         ["palette"] | ["command", "palette"] => Palette,
         ["files"] | ["open"] | ["file", "picker"] | ["open", "file"] => Files,
         ["ripgrep"] | ["rg"] | ["grep"] => Ripgrep,
@@ -485,7 +485,7 @@ rg | grep             ripgrep picker
 ai | ai down          open the AI sidecar right / below
 theme <name>          switch theme (preset, Ghostty theme name, or file)
 themes                theme picker with live preview
-hints                 toggle the hint bar
+keys                  show the key panel for the current level (Esc closes)
 decorations           toggle window decorations
 maximize              toggle maximized
 mode <name> | normal  enter / leave a key mode

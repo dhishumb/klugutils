@@ -164,8 +164,8 @@ cargo run --release -p ply-gui
    after it.
 2. **Pick a keymap.** The default is unshifted ⌘ chords, nothing longer
    than two keys:
-   `⌘p` `⌘t` `⌘s` `⌘g` then one letter does everything else (the hint bar shows the keys
-   while it waits). Coming from zellij, put `[keys] preset = "zellij"`
+   `⌘p` `⌘t` `⌘s` `⌘g` then one letter does everything else (pause and a
+   which-key sheet shows the letters; hold ⌘ alone for the rest). Coming from zellij, put `[keys] preset = "zellij"`
    in `~/.ply/config.toml` and relaunch: `Ctrl+p` pane, `Ctrl+t` tab,
    `Ctrl+n` resize, `Ctrl+h` move, `Ctrl+s` scroll, `Ctrl+o` session,
    `Ctrl+g` lock. Presets are TOML files — `ply keymap ply` prints one.
@@ -214,9 +214,11 @@ follows is the most useful subset. Two kinds of chord:
   works via `Ctrl+Shift` as a fallback.
 - **Two keys, never three**: everything else is a ⌘ group chord and one
   letter — `⌘p` panes, `⌘t` tabs, `⌘s` sessions, `⌘g` go/find. There is
-  no separate leader key to press first. The hint bar lists the letters
-  while a group waits; `Esc` backs out. `⌘p r` and `⌘p w` enter sticky
-  resize / move modes (`hjkl` repeats until `Esc`).
+  no separate leader key to press first. Pause after a group chord and a
+  which-key sheet, doom-emacs style, lists the letters; hold ⌘ by itself
+  and it lists the direct chords, with the groups marked `+panes`. It
+  never shows for a chord typed at speed. `Esc` backs out. `⌘p r` and
+  `⌘p w` enter sticky resize / move modes (`hjkl` repeats until `Esc`).
 
 Alt is never used by the default preset, so window managers like
 AeroSpace keep it.
@@ -244,6 +246,7 @@ extends = "ply"
 # ~/.ply/config.toml
 [keys]
 preset = "mine"            # "ply" (default), "zellij", a name in ~/.ply/keymaps/, or a path
+which_key_delay_ms = 300   # pause before the which-key sheet opens; 0 = at once
 "cmd+d" = "split down"     # …or just override single chords here
 [keys.modes.pane]          # per-mode overrides work the same way
 "z" = ["zoom", "normal"]   # a list runs in order; "normal" leaves the mode
@@ -297,7 +300,7 @@ chords still work.
 | `t`            | Theme picker                                   |
 | `a` `i`        | AI sidecar right / below                       |
 
-Standalone: `⌘:` palette, `⌘?` (or `⌘/`) help, `⌘.` hint bar, `⌘u`
+Standalone: `⌘:` palette, `⌘?` (or `⌘/`) help, `⌘.` key sheet, `⌘u`
 maximise, `⌘b` borders, `⌘i` AI, `⌘r` rename pane.
 
 ### Splits & panes
@@ -401,7 +404,7 @@ new sidecar as context — your first prompt asks *about* it.
 | ------ | --------------------------------------------------------------- |
 | `⌘u`    | Toggle maximised window                                         |
 | `⌘b`   | Toggle window decorations                                       |
-| `⌘.`   | Toggle the bottom hint bar                                      |
+| `⌘.`   | Open the which-key sheet for this level and hold it (Esc closes) |
 | `⌘?`   | Open the full help overlay                                      |
 | `Esc`  | Close any overlay                                               |
 | `⌘q`   | Quit (sessions live on; reattach next launch)                   |
@@ -568,8 +571,8 @@ fresh session under the name you were on).
 
 ## Copy mode + selection
 
-`⌘g [` enters vim-style copy mode. The cursor lives on the grid; the
-status hint bar shows the available chords.
+`⌘g [` enters vim-style copy mode. The cursor lives on the grid; pause
+and the which-key sheet shows the available chords.
 
 | Key             | Action                                            |
 | --------------- | ------------------------------------------------- |

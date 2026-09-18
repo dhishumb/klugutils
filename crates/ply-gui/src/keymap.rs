@@ -191,7 +191,7 @@ impl KeyChord {
         })
     }
 
-    /// Compact display for hint bars: `⌘⇧D`, `Ctrl+G`, `Alt+←`.
+    /// Compact display for the which-key sheet and help: `⌘⇧D`, `Ctrl+G`, `Alt+←`.
     pub fn display(&self) -> String {
         let mut s = String::new();
         if self.cmd {
@@ -231,7 +231,7 @@ impl KeyChord {
 #[derive(Debug, Default, Clone)]
 pub struct ModeMap {
     binds: HashMap<KeyChord, Vec<Action>>,
-    /// Insertion order, for stable hint bars.
+    /// Insertion order, for stable help listings.
     order: Vec<KeyChord>,
     /// Unbound keys go to the terminal (zellij's "locked").
     pub passthrough: bool,
@@ -354,9 +354,66 @@ impl Keymap {
         out
     }
 
-    /// `(chord, label)` pairs for the hint bar: the active mode's binds,
-    /// or the direct chords in normal mode.
+    /// `(chord, label)` pairs for the help overlay and the AI's keymap
+    /// reference: the active mode's binds, or the direct chords.
     pub fn hints(&self, mode: Option<&str>) -> Vec<(String, String)> {
+        self.entries(mode, false, false)
+            .into_iter()
+            .map(|e| (e.key, e.desc))
+            .collect()
+    }
+
+    /// The which-key panel for one level: what a key does from here,
+    /// alphabetised the way doom's popup is. `None` is the top level,
+    /// shown while ⌘ is held with nothing else pressed, so ⌘ is dropped
+    /// from those chords — the panel says `d`, not `⌘d`, because the ⌘
+    /// is already under your finger. A key that opens another level is
+    /// a prefix and reads `+panes`, doom's spelling.
+    pub fn which_key(&self, mode: Option<&str>) -> Vec<WhichKeyEntry> {
+        let mut out = self.entries(mode, mode.is_none(), true);
+        out.sort_by_cached_key(|e| sort_key(&e.key));
+        out
+    }
+
+    /// The chords that lead to `mode`, shallowest first: `["⌘p"]` for
+    /// panes, `["⌘p", "R"]` for the resize mode entered from it. Empty
+    /// when nothing binds it (a mode the user typed into the palette).
+    pub fn mode_path(&self, mode: &str) -> Vec<String> {
+        fn enters<'a>(map: &'a ModeMap, target: &str) -> Option<&'a KeyChord> {
+            map.order.iter().find(|c| {
+                map.binds
+                    .get(c)
+                    .map(|a| {
+                        a.iter()
+                            .any(|x| matches!(x, Action::Mode(n) if n == target))
+                    })
+                    .unwrap_or(false)
+            })
+        }
+        if let Some(c) = enters(&self.direct, mode) {
+            return vec![c.display()];
+        }
+        for parent in &self.mode_order {
+            if let Some(mm) = self.modes.get(parent)
+                && let Some(c) = enters(mm, mode)
+                && let Some(p) = enters(&self.direct, parent)
+            {
+                return vec![p.display(), c.display()];
+            }
+        }
+        Vec::new()
+    }
+
+    /// The shared walk behind `hints` and `which_key`: one entry per
+    /// distinct action, in definition order. `strip_cmd` drops ⌘ from
+    /// the displayed chord; `plus_prefix` spells a mode switch `+panes`
+    /// instead of `panes mode`.
+    fn entries(
+        &self,
+        mode: Option<&str>,
+        strip_cmd: bool,
+        plus_prefix: bool,
+    ) -> Vec<WhichKeyEntry> {
         let map = match mode {
             None => &self.direct,
             Some(m) => match self.modes.get(m) {
@@ -364,7 +421,14 @@ impl Keymap {
                 None => return Vec::new(),
             },
         };
-        let mut out: Vec<(String, String)> = Vec::new();
+        let show = |c: &KeyChord| {
+            if strip_cmd && c.cmd {
+                KeyChord { cmd: false, ..*c }.display()
+            } else {
+                c.display()
+            }
+        };
+        let mut out: Vec<WhichKeyEntry> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
         let mut tab_chip: Option<usize> = None;
         let mut tab_first = String::new();
@@ -372,30 +436,47 @@ impl Keymap {
             let Some(actions) = map.binds.get(chord) else {
                 continue;
             };
-            let label: Vec<String> = actions
+            let shown: Vec<&Action> = actions
                 .iter()
                 .filter(
                     |a| !matches!(a, Action::Mode(m) if m == "normal" || Some(m.as_str()) == mode),
                 )
-                .map(|a| a.label())
                 .collect();
-            if label.is_empty() {
+            if shown.is_empty() {
                 continue;
             }
-            let label = label.join(" + ");
+            // Only a bare mode switch is a prefix; "split + mode" is a
+            // command that happens to land somewhere.
+            let prefix = match shown.as_slice() {
+                [Action::Mode(m)] => Some(m.as_str()),
+                _ => None,
+            };
+            let label = match prefix {
+                Some(m) if plus_prefix => format!("+{m}"),
+                _ => shown
+                    .iter()
+                    .map(|a| a.label())
+                    .collect::<Vec<_>>()
+                    .join(" + "),
+            };
+            let prefix = prefix.is_some();
             // `tab 1` … `tab 9` fold into one "⌘1-9 / tab 1-9" chip
             // instead of nine that say the same thing.
             if let Some(Action::GoToTab(n)) = actions.first() {
                 match tab_chip {
                     Some(i) => {
-                        let (key, lbl) = &mut out[i];
-                        *key = format!("{}-{n}", tab_first);
-                        *lbl = format!("tab 1-{n}");
+                        let e = &mut out[i];
+                        e.key = format!("{}-{n}", tab_first);
+                        e.desc = format!("tab 1-{n}");
                     }
                     None => {
-                        tab_first = chord.display();
+                        tab_first = show(chord);
                         tab_chip = Some(out.len());
-                        out.push((tab_first.clone(), label));
+                        out.push(WhichKeyEntry {
+                            key: tab_first.clone(),
+                            desc: label,
+                            prefix: false,
+                        });
                     }
                 }
                 continue;
@@ -405,10 +486,41 @@ impl Keymap {
                 continue;
             }
             seen.push(label.clone());
-            out.push((chord.display(), label));
+            out.push(WhichKeyEntry {
+                key: show(chord),
+                desc: label,
+                prefix,
+            });
         }
         out
     }
+}
+
+/// One row of the which-key panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhichKeyEntry {
+    pub key: String,
+    pub desc: String,
+    /// Pressing it opens another level instead of doing something.
+    pub prefix: bool,
+}
+
+/// doom's `which-key-key-order-alpha`, lowercase first: plain keys
+/// (`a` `B` `[` `1-9`) by letter, then named keys (`Space`, `←`), then
+/// chords that still carry a modifier (`Ctrl+P` in the zellij preset).
+fn sort_key(key: &str) -> (u8, String, bool) {
+    let modified = key.starts_with('⌘') || key.starts_with("Ctrl+") || key.starts_with("Alt+");
+    let bare = key.strip_prefix('⇧').unwrap_or(key);
+    let plain = bare.chars().count() == 1 || bare.ends_with("-9");
+    let group = if modified {
+        2
+    } else if plain {
+        0
+    } else {
+        1
+    };
+    let upper = key.starts_with('⇧');
+    (group, bare.to_lowercase(), upper)
 }
 
 /// Load a preset by name: a user file in `~/.ply/keymaps/` shadows a
@@ -676,6 +788,7 @@ extends = "ply"
                 "pane".into(),
                 vec![("z".into(), vec!["zoom".into(), "normal".into()])],
             )],
+            which_key_delay_ms: 0,
         };
         let km = Keymap::from_config(&keys);
         assert_eq!(
@@ -722,5 +835,51 @@ extends = "ply"
         let km = Keymap::preset("zellij");
         let h = km.hints(Some("pane"));
         assert!(h.iter().any(|(k, l)| k == "D" && l == "split ↓"));
+    }
+
+    #[test]
+    fn which_key_top_level_drops_cmd_and_marks_prefixes() {
+        let km = Keymap::preset("ply");
+        let top = km.which_key(None);
+        let find = |k: &str| top.iter().find(|e| e.key == k).cloned();
+        // ⌘ is held while this level shows, so the panel says `D`.
+        let d = find("D").expect("cmd+d shows as D");
+        assert_eq!(d.desc, "split →");
+        assert!(!d.prefix);
+        assert!(top.iter().all(|e| !e.key.starts_with('⌘')));
+        let p = find("P").expect("cmd+p shows as P");
+        assert_eq!((p.desc.as_str(), p.prefix), ("+panes", true));
+        assert!(find("1-9").is_some(), "tab chords fold without the ⌘");
+        // Alphabetical, lowercase before its shifted twin, plain keys
+        // before named ones.
+        let keys: Vec<&str> = top.iter().map(|e| e.key.as_str()).collect();
+        let pos = |k: &str| keys.iter().position(|x| *x == k).unwrap();
+        assert!(pos("D") < pos("E") && pos("E") < pos("P") && pos("P") < pos("⇧P"));
+        assert!(pos("Z") < pos("←"));
+        // The help overlay keeps its own spelling.
+        assert!(
+            km.hints(None)
+                .iter()
+                .any(|(k, l)| k == "⌘P" && l == "panes mode")
+        );
+    }
+
+    #[test]
+    fn which_key_mode_level_keeps_prefix_and_path() {
+        let km = Keymap::preset("ply");
+        let panes = km.which_key(Some("panes"));
+        let r = panes.iter().find(|e| e.key == "R").expect("r is bound");
+        assert_eq!((r.desc.as_str(), r.prefix), ("+resize", true));
+        let s = panes.iter().find(|e| e.key == "S").expect("s is bound");
+        assert_eq!((s.desc.as_str(), s.prefix), ("split ↓", false));
+        // Esc / Enter → normal are chrome, not entries.
+        assert!(panes.iter().all(|e| e.key != "Esc" && e.key != "Enter"));
+        assert_eq!(km.mode_path("panes"), vec!["⌘P"]);
+        assert_eq!(km.mode_path("resize"), vec!["⌘P", "R"]);
+        assert!(km.mode_path("nowhere").is_empty());
+        let km = Keymap::preset("zellij");
+        assert_eq!(km.mode_path("pane"), vec!["Ctrl+P"]);
+        let pane = km.which_key(Some("pane"));
+        assert!(pane.iter().any(|e| e.key == "D" && e.desc == "split ↓"));
     }
 }

@@ -177,6 +177,10 @@ upgrades). Details: `docs/CODE_SIGNING.md`.
   owns it. Check AeroSpace / Karabiner / macOS Keyboard Shortcuts.
 - Alt chords are only in the `zellij` preset; the default preset
   never uses Alt.
+- No bar of chords along the bottom any more (1.5): the which-key
+  sheet replaced it. Pause after `⌘p` (or hold ⌘ alone) and it opens;
+  `⌘.` opens it and holds it. A `hints` binding in your config still
+  parses and now does that.
 
 ### 3.7 Resizing a split corrupts the pane
 

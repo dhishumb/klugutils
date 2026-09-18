@@ -36,7 +36,7 @@ ctrl_shift_alias = true
 
 "cmd+?" = "help"
 "cmd+/" = "help"
-"cmd+." = "hints"
+"cmd+." = "keys"
 # vim's `:`. With ⌘ held macOS reports the unshifted key, so ⌘⇧; arrives
 # here as cmd+; — bound alongside, the way cmd+/ twins cmd+? above. (⌘k
 # is focus-up, so the palette can't have it.)
@@ -83,9 +83,10 @@ ctrl_shift_alias = true
 "cmd+u" = "maximize"
 
 # ---- The four group chords. Press one, then a single letter; Esc backs
-# out. The hint bar lists the letters while the group is waiting, so the
-# groups are self-documenting — you never have to remember a whole map,
-# only which of the four nouns you are talking about.
+# out. Pause after the chord and the which-key panel lists the letters
+# (hold ⌘ alone for the direct chords), so the groups are
+# self-documenting — you never have to remember a whole map, only which
+# of the four nouns you are talking about.
 #
 # The mode names are plural on purpose: the zellij preset extends this
 # one and owns `pane` / `tab` / `session`, and modes merge per key across

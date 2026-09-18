@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::whichkey::WhichKey;
+
 use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer, notify::RecursiveMode};
 
 use arboard::Clipboard;
@@ -25,7 +27,7 @@ use winit::window::{Window, WindowId};
 use crate::input_map::translate_key;
 use crate::render::{
     FinderKindHint, FinderOverlay, HelpCategory, HelpOverlay, HelpRow, HelpSection, HintChip,
-    HintOverlay, PaletteOverlay, PaneRender, Renderer, WindowRender,
+    PaletteOverlay, PaneRender, Renderer, WhichKeyItem, WhichKeyOverlay, WindowRender,
 };
 use crate::selection::{CellPos, Selection, SelectionMode};
 
@@ -193,6 +195,23 @@ pub enum UserEvent {
     /// transparent flag after window creation — so we just log a warn
     /// when that happens.
     ConfigReload,
+}
+
+/// How long a daemon refusal stays on the title strip.
+const NOTICE_TTL: Duration = Duration::from_secs(6);
+
+/// The which-key sheet's notion of where it is; a change between two
+/// key presses is what re-arms or pins it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WkLevel {
+    /// Terminal mode, no key mode: the ⌘-held level.
+    Top,
+    Mode(String),
+    Copy,
+    Search,
+    Confirm,
+    /// A mode with its own chrome (help, palette, finder, rename).
+    None,
 }
 
 #[derive(Debug)]
@@ -798,7 +817,7 @@ struct State {
     /// Windows (tabs) of the attached session, from the last layout.
     windows: Vec<ply_protocol::WindowSnapshot>,
     active_window: usize,
-    /// The last `ServerMsg::Error`, shown in the hint bar for a few
+    /// The last `ServerMsg::Error`, shown on the title strip for a few
     /// seconds. A refused move ("tab 2 would close and lose its floating
     /// panes") is useless in a log file the user isn't reading.
     notice: Option<(String, Instant)>,
@@ -833,10 +852,13 @@ struct State {
     osc52_read: bool,
     decorations_on: bool,
     last_input_at: Option<Instant>,
-    /// Whether the bottom keybind hint bar is drawn. Toggled via
-    /// `Ctrl-Shift-D`. When this changes we re-emit a ResizeWindow so the
-    /// daemon resizes the PTYs to match the new usable grid height.
-    hint_visible: bool,
+    /// The which-key sheet's clock; its content comes from the keymap
+    /// and the current mode each frame.
+    which_key: WhichKey,
+    /// ⌘ is down and nothing has been pressed with it yet — the top
+    /// level of the sheet is pending. Cleared by the first key, so the
+    /// release of ⌘ after `⌘p` does not close the panes level.
+    super_solo: bool,
     /// Resolved theme fg/bg/cursor; replayed into every newly-spawned Term so
     /// it can answer OSC 10/11/12 color queries from `bat`/`less`/`nvim`.
     fg_rgb: [u8; 3],
@@ -1121,7 +1143,8 @@ impl ApplicationHandler<UserEvent> for App {
             osc52_read: self.config.clipboard.osc52_read,
             decorations_on: self.config.window.decorations,
             last_input_at: None,
-            hint_visible: true,
+            which_key: WhichKey::new(Duration::from_millis(self.config.keys.which_key_delay_ms)),
+            super_solo: false,
             fg_rgb: self.config.theme.fg,
             bg_rgb: self.config.theme.bg,
             cursor_rgb: self.config.theme.cursor,
@@ -1159,7 +1182,7 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(state) = self.state.as_mut() {
             let actual = state.window.inner_size();
             state.renderer.resize(actual);
-            let (cols, rows) = state.renderer.grid_size_with_hint(state.hint_visible);
+            let (cols, rows) = state.renderer.grid_size();
             let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
         }
         // Populate the top-strip session tab bar. The reply comes back
@@ -1187,7 +1210,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // pane_count fields just changed.
                 let _ = self.commands.send(ClientMsg::ListSessions);
                 // Tell the daemon our actual window grid size so it can re-lay out.
-                let (cols, rows) = state.renderer.grid_size_with_hint(state.hint_visible);
+                let (cols, rows) = state.renderer.grid_size();
                 if cols != state.layout_cols || rows != state.layout_rows {
                     let _ = state.commands.send(ClientMsg::ResizeWindow { cols, rows });
                 }
@@ -1601,7 +1624,7 @@ impl ApplicationHandler<UserEvent> for App {
 
             WindowEvent::Resized(size) => {
                 state.renderer.resize(size);
-                let (cols, rows) = state.renderer.grid_size_with_hint(state.hint_visible);
+                let (cols, rows) = state.renderer.grid_size();
                 let _ = state.commands.send(ClientMsg::ResizeWindow { cols, rows });
                 state.window.request_redraw();
             }
@@ -1610,6 +1633,12 @@ impl ApplicationHandler<UserEvent> for App {
                 state.focused = f;
                 if f {
                     state.blink_anchor = Instant::now();
+                } else {
+                    // ⌘-tab away: the release never reaches us.
+                    state.super_solo = false;
+                    if state.key_mode.is_none() {
+                        state.which_key.clear();
+                    }
                 }
                 if let Some(pane) = state.focused_pane {
                     state.send_focus_report(pane, f);
@@ -1619,13 +1648,29 @@ impl ApplicationHandler<UserEvent> for App {
 
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 state.renderer.set_scale_factor(scale_factor as f32);
-                let (cols, rows) = state.renderer.grid_size_with_hint(state.hint_visible);
+                let (cols, rows) = state.renderer.grid_size();
                 let _ = state.commands.send(ClientMsg::ResizeWindow { cols, rows });
                 state.window.request_redraw();
             }
 
             WindowEvent::ModifiersChanged(mods) => {
+                let was = state.mods.super_key();
                 state.mods = mods.state();
+                let now = state.mods.super_key();
+                // ⌘ alone is the top of the which-key sheet: hold it and
+                // the direct chords appear; let go with nothing pressed and
+                // they leave. A key in between (⌘p) hands the sheet to that
+                // level, and releasing ⌘ then means nothing.
+                if now && !was && matches!(state.mode, Mode::Terminal) && state.key_mode.is_none() {
+                    state.super_solo = true;
+                    state.which_key.arm(Instant::now());
+                } else if was && !now {
+                    if state.super_solo && state.key_mode.is_none() && !state.which_key.pinned() {
+                        state.which_key.clear();
+                        state.window.request_redraw();
+                    }
+                    state.super_solo = false;
+                }
             }
 
             WindowEvent::KeyboardInput { event, .. } => {
@@ -1869,6 +1914,24 @@ impl ApplicationHandler<UserEvent> for App {
                 state.spawn_rg_search_if_needed();
             } else {
                 want(due, &mut wake);
+            }
+        }
+
+        // The which-key sheet opens when its idle clock runs out, and a
+        // daemon notice on the title strip leaves after a few seconds.
+        if state.which_key.tick(now) {
+            state.window.request_redraw();
+        }
+        if let Some(due) = state.which_key.due() {
+            want(due, &mut wake);
+        }
+        if let Some((_, at)) = state.notice {
+            let gone = at + NOTICE_TTL;
+            if now >= gone {
+                state.notice = None;
+                state.window.request_redraw();
+            } else {
+                want(gone, &mut wake);
             }
         }
 
@@ -2257,50 +2320,84 @@ impl State {
             .bell_flash_until
             .map(|until| now < until)
             .unwrap_or(false);
-        let chip_strings: Vec<(String, String)> = if self.hint_visible {
+        // The which-key sheet: what the pending prefix can do from here.
+        // Key modes read the keymap; the built-in modes (copy, search,
+        // confirm) carry their own key lists, and search/confirm use the
+        // title row for the thing you must see — the query, the warning.
+        let wk_entries: Vec<crate::keymap::WhichKeyEntry>;
+        let wk_title: String;
+        let wk_footer: &str;
+        let wk_items: Vec<WhichKeyItem>;
+        let which_key_overlay = if self.which_key.visible() {
             match &self.mode {
-                Mode::Terminal => self.keymap.hints(self.key_mode.as_deref()),
-                other => hint_chips_for_mode(other),
-            }
-        } else {
-            Vec::new()
-        };
-        let chips: Vec<HintChip> = chip_strings
-            .iter()
-            .map(|(k, d)| HintChip { key: k, desc: d })
-            .collect();
-        let mode_label = self.key_mode.as_deref().map(|m| format!("{m} mode"));
-        let search_label = match &self.mode {
-            Mode::Search(st) => Some(match st.current {
-                Some(i) => format!("search: {}  ({}/{})", st.query, i + 1, st.matches.len()),
-                None if st.query.is_empty() => "search:".to_string(),
-                None => format!("search: {}  (no matches)", st.query),
-            }),
-            _ => None,
-        };
-        let notice_label = self
-            .notice
-            .as_ref()
-            .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(6))
-            .map(|(m, _)| m.clone());
-        let hint_label = match &self.mode {
-            Mode::Terminal => notice_label.as_deref().or(mode_label.as_deref()),
-            Mode::Search(_) => search_label.as_deref(),
-            Mode::Help { .. } => Some("help"),
-            // Confirmation modal — show the warning message right in
-            // the hint bar so the user can read what they're about to
-            // commit without a separate overlay surface.
-            Mode::Confirm { message, .. } => Some(*message),
-            _ => None,
-        };
-        let hint_overlay = if self.hint_visible {
-            Some(HintOverlay {
-                chips: &chips,
-                label: hint_label,
+                Mode::Terminal => {
+                    let level = self.key_mode.as_deref();
+                    wk_entries = self.keymap.which_key(level);
+                    wk_title = match level {
+                        None => "⌘".to_string(),
+                        Some(m) => {
+                            let path = self.keymap.mode_path(m).join(" ");
+                            if path.is_empty() {
+                                m.to_string()
+                            } else {
+                                format!("{path}  {m}")
+                            }
+                        }
+                    };
+                    wk_footer = match level {
+                        None if self.which_key.pinned() => "Esc  close",
+                        None => "release ⌘  close",
+                        Some(_) => "Esc  back",
+                    };
+                }
+                Mode::Copy(_) => {
+                    wk_entries = builtin_mode_keys(&self.mode);
+                    wk_title = "copy mode".to_string();
+                    wk_footer = "Esc  leave";
+                }
+                Mode::Search(st) => {
+                    wk_entries = builtin_mode_keys(&self.mode);
+                    wk_title = match st.current {
+                        Some(i) => {
+                            format!("search: {}  ({}/{})", st.query, i + 1, st.matches.len())
+                        }
+                        None if st.query.is_empty() => "search:".to_string(),
+                        None => format!("search: {}  (no matches)", st.query),
+                    };
+                    wk_footer = "Esc  close";
+                }
+                Mode::Confirm { message, .. } => {
+                    wk_entries = builtin_mode_keys(&self.mode);
+                    wk_title = (*message).to_string();
+                    wk_footer = "Esc  cancel";
+                }
+                _ => {
+                    wk_entries = Vec::new();
+                    wk_title = String::new();
+                    wk_footer = "";
+                }
+            };
+            wk_items = wk_entries
+                .iter()
+                .map(|e| WhichKeyItem {
+                    key: &e.key,
+                    desc: &e.desc,
+                    prefix: e.prefix,
+                })
+                .collect();
+            (!wk_title.is_empty()).then_some(WhichKeyOverlay {
+                title: &wk_title,
+                footer: wk_footer,
+                items: &wk_items,
             })
         } else {
             None
         };
+        let notice_label = self
+            .notice
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < NOTICE_TTL)
+            .map(|(m, _)| m.as_str());
         let help_owned: Vec<(String, Vec<(String, String)>)>;
         let help_chips: Vec<Vec<HintChip>>;
         let mut help_sections: Vec<HelpSection>;
@@ -2449,13 +2546,14 @@ impl State {
             diff_staged: self.pending_diff_files.first().map(|s| s.as_str()),
             key_mode: self.key_mode.as_deref(),
             stack_bars: &stack_bars,
+            notice: notice_label,
         };
         if let Err(e) = self.renderer.render(
             &panes,
             window_render,
             overlay,
             finder_overlay,
-            hint_overlay,
+            which_key_overlay,
             help_overlay,
             &self.decoded_images,
             self.focused,
@@ -2690,7 +2788,7 @@ impl State {
                 if name.trim().is_empty() {
                     return Some("session name cannot be empty".into());
                 }
-                let (cols, rows) = self.renderer.grid_size_with_hint(self.hint_visible);
+                let (cols, rows) = self.renderer.grid_size();
                 let _ = self.commands.send(ClientMsg::Attach {
                     session: name,
                     cols,
@@ -2710,10 +2808,14 @@ impl State {
                     mode: SelectionMode::Linear,
                 });
             }
-            Action::ToggleHints => {
-                self.hint_visible = !self.hint_visible;
-                let (cols, rows) = self.renderer.grid_size_with_hint(self.hint_visible);
-                let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
+            Action::WhichKey => {
+                // Open the sheet for this level now, and hold it until a
+                // key resolves it — Esc, or the chord you were looking for.
+                if self.which_key.pinned() {
+                    self.which_key.clear();
+                } else {
+                    self.which_key.pin();
+                }
             }
             Action::Palette => {
                 self.mode = Mode::Palette {
@@ -2790,7 +2892,7 @@ impl State {
                 // decorations toggle; re-sync the renderer + PTY grid.
                 let size = self.window.inner_size();
                 self.renderer.resize(size);
-                let (cols, rows) = self.renderer.grid_size_with_hint(self.hint_visible);
+                let (cols, rows) = self.renderer.grid_size();
                 let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
             }
             Action::ToggleMaximize => {
@@ -3500,7 +3602,71 @@ impl State {
         }
     }
 
+    /// Every key press goes through here so the which-key sheet follows
+    /// the prefix: a key that moves to another level re-arms it (an open
+    /// sheet just changes content), one that resolves the prefix closes
+    /// it, and the built-in modes that need their title visible at once
+    /// pin it.
     fn handle_key(&mut self, event: winit::event::KeyEvent) {
+        use winit::keyboard::{Key as WKey, NamedKey};
+
+        // A key with ⌘ down is a chord, not a held ⌘: whatever it does,
+        // releasing ⌘ afterwards should not close the sheet.
+        self.super_solo = false;
+        if self.which_key.pinned()
+            && matches!(self.mode, Mode::Terminal)
+            && self.key_mode.is_none()
+            && matches!(event.logical_key, WKey::Named(NamedKey::Escape))
+        {
+            self.which_key.clear();
+            self.window.request_redraw();
+            return;
+        }
+        let before = self.which_key_level();
+        self.handle_key_inner(event);
+        let after = self.which_key_level();
+        match after {
+            WkLevel::Top | WkLevel::None => self.which_key.clear(),
+            WkLevel::Search | WkLevel::Confirm => {
+                if after != before {
+                    self.which_key.pin();
+                }
+            }
+            // A sticky key mode (resize, move) keeps its sheet up until
+            // Esc: the keys repeat and the sheet is what says so.
+            WkLevel::Mode(_) => {
+                if after != before {
+                    self.which_key.arm(Instant::now());
+                }
+            }
+            // Copy mode shows its keys once, on entry; the first move
+            // takes the sheet down again, or it would sit over the rows
+            // the cursor is heading for.
+            WkLevel::Copy => {
+                if after != before {
+                    self.which_key.arm(Instant::now());
+                } else {
+                    self.which_key.clear();
+                }
+            }
+        }
+    }
+
+    /// Where the which-key sheet would look for its content right now.
+    fn which_key_level(&self) -> WkLevel {
+        match &self.mode {
+            Mode::Terminal => match &self.key_mode {
+                Some(m) => WkLevel::Mode(m.clone()),
+                None => WkLevel::Top,
+            },
+            Mode::Copy(_) => WkLevel::Copy,
+            Mode::Search(_) => WkLevel::Search,
+            Mode::Confirm { .. } => WkLevel::Confirm,
+            _ => WkLevel::None,
+        }
+    }
+
+    fn handle_key_inner(&mut self, event: winit::event::KeyEvent) {
         use winit::keyboard::{Key as WKey, NamedKey};
 
         match std::mem::replace(&mut self.mode, Mode::Terminal) {
@@ -3986,7 +4152,7 @@ impl State {
                         } else {
                             typed.to_string()
                         };
-                        let (cols, rows) = self.renderer.grid_size_with_hint(self.hint_visible);
+                        let (cols, rows) = self.renderer.grid_size();
                         let _ = self.commands.send(ClientMsg::Attach {
                             session: name,
                             cols,
@@ -4386,7 +4552,7 @@ impl State {
                 }
             }
             FinderKind::Sessions => {
-                let (cols, rows) = self.renderer.grid_size_with_hint(self.hint_visible);
+                let (cols, rows) = self.renderer.grid_size();
                 let row = fs.rows.get(idx).copied();
                 // "Move this pane where?" rather than "attach where?": the
                 // highlighted row names a destination tab, the pane goes
@@ -5045,7 +5211,7 @@ impl State {
             cfg.font.line_height,
             cfg.font.family.as_deref().unwrap_or(""),
         );
-        let (cols, rows) = self.renderer.grid_size_with_hint(self.hint_visible);
+        let (cols, rows) = self.renderer.grid_size();
         let _ = self.commands.send(ClientMsg::ResizeWindow { cols, rows });
 
         self.blink_half_period_ms = cfg.cursor.blink_ms as u128;
@@ -5060,6 +5226,8 @@ impl State {
         self.renderer.set_padding(cfg.window.padding);
         crate::render::set_ligatures(cfg.font.ligatures);
         self.keymap = Keymap::from_config(&cfg.keys);
+        self.which_key
+            .set_delay(Duration::from_millis(cfg.keys.which_key_delay_ms));
         if let Some(m) = &self.key_mode
             && !self.keymap.has_mode(m)
         {
@@ -5496,63 +5664,36 @@ fn normalize_session_tabs(
 /// instructions lives in the help overlay (⌘?). Chips are lowercase to match
 /// the keys you actually press (⌘ prefixes everything; no need to hold shift for
 /// most commands).
-fn hint_chips_for_mode(mode: &Mode) -> Vec<(String, String)> {
-    match mode {
-        Mode::Terminal => Vec::new(),
-        Mode::Help { .. } => vec![
-            ("type".to_string(), "fuzzy search".to_string()),
-            ("↑↓ ←→ Tab".to_string(), "category".to_string()),
-            ("PgUp PgDn".to_string(), "scroll".to_string()),
-            ("Esc".to_string(), "close help".to_string()),
+/// The which-key rows for a built-in mode. These are not in the keymap,
+/// so they carry their own list; Esc lives on the sheet's header instead.
+fn builtin_mode_keys(mode: &Mode) -> Vec<crate::keymap::WhichKeyEntry> {
+    let rows: &[(&str, &str)] = match mode {
+        Mode::Copy(_) => &[
+            ("hjkl ←↓↑→", "move"),
+            ("0 $", "line start / end"),
+            ("g G", "top / bottom"),
+            ("v", "linear visual"),
+            ("Ctrl+v", "block visual"),
+            ("y", "yank to clipboard"),
+            ("d", "stage file for delta diff (twice = run)"),
+            ("c", "cancel diff staging"),
+            ("t", "gtrash put file at cursor"),
         ],
-        Mode::Copy(_) => vec![
-            ("hjkl or ←↓↑→".to_string(), "move".to_string()),
-            ("0 $".to_string(), "line start/end".to_string()),
-            ("g G".to_string(), "top / bottom".to_string()),
-            ("v".to_string(), "linear visual".to_string()),
-            (
-                "Ctrl+v".to_string(),
-                "block visual (no trailing blanks)".to_string(),
-            ),
-            ("y".to_string(), "yank to clipboard".to_string()),
-            (
-                "d".to_string(),
-                "stage file at cursor for delta diff (twice = run)".to_string(),
-            ),
-            ("c".to_string(), "cancel diff staging".to_string()),
-            ("t".to_string(), "gtrash put file at cursor".to_string()),
-            ("Esc".to_string(), "exit copy mode".to_string()),
+        Mode::Search(_) => &[
+            ("type", "search scrollback"),
+            ("Enter ↓", "older match"),
+            ("⇧Enter ↑", "newer match"),
         ],
-        Mode::Palette { .. } => vec![
-            ("Enter".to_string(), "run".to_string()),
-            ("Esc".to_string(), "cancel".to_string()),
-            (
-                "try".to_string(),
-                "sp · vsp · close · focus h|j|k|l".to_string(),
-            ),
-        ],
-        Mode::PaneRename { .. } => vec![
-            ("type".to_string(), "edit pane label".to_string()),
-            ("Enter".to_string(), "save".to_string()),
-            ("Esc".to_string(), "cancel".to_string()),
-        ],
-        Mode::Finder(_) => vec![
-            ("type".to_string(), "fuzzy filter".to_string()),
-            ("↑↓".to_string(), "navigate".to_string()),
-            ("Enter".to_string(), "open".to_string()),
-            ("Esc".to_string(), "cancel".to_string()),
-        ],
-        Mode::Search(_) => vec![
-            ("type".to_string(), "search scrollback".to_string()),
-            ("Enter / ↓".to_string(), "older match".to_string()),
-            ("⇧Enter / ↑".to_string(), "newer match".to_string()),
-            ("Esc".to_string(), "close (viewport stays)".to_string()),
-        ],
-        Mode::Confirm { .. } => vec![
-            ("y / Enter".to_string(), "confirm — destructive".to_string()),
-            ("n / Esc".to_string(), "cancel".to_string()),
-        ],
-    }
+        Mode::Confirm { .. } => &[("y Enter", "confirm — destructive"), ("n", "cancel")],
+        _ => &[],
+    };
+    rows.iter()
+        .map(|(k, d)| crate::keymap::WhichKeyEntry {
+            key: (*k).to_string(),
+            desc: (*d).to_string(),
+            prefix: false,
+        })
+        .collect()
 }
 
 /// Static help overlay content. Reads top-to-bottom as a guided "how to do
@@ -5563,7 +5704,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     static LEADER: &[HintChip] = &[
         HintChip {
             key: "Two keys, never three",
-            desc: "⌘p panes · ⌘t tabs · ⌘s sessions · ⌘g go — then one letter; the hint bar lists them while the group waits, Esc backs out",
+            desc: "⌘p panes · ⌘t tabs · ⌘s sessions · ⌘g go — then one letter; pause and the which-key sheet lists them (hold ⌘ alone for the direct chords), Esc backs out",
         },
         HintChip {
             key: "Fast paths",
@@ -5663,7 +5804,7 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
         },
         HintChip {
             key: "Type into every pane of the tab at once",
-            desc: "⌘t y  toggles sync — a SYNC chip shows in the hint bar",
+            desc: "⌘t y  toggles sync — a SYNC chip shows in the title strip",
         },
         HintChip {
             key: "Move the tab left / right",
@@ -5782,8 +5923,8 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
             desc: "⌘u  — ⌘m stays as macOS minimize-to-Dock",
         },
         HintChip {
-            key: "Hide / show this bottom hint bar",
-            desc: "⌘.",
+            key: "Open the which-key sheet and hold it",
+            desc: "⌘.  — the sheet also opens by itself when you pause after ⌘p / ⌘t / ⌘s / ⌘g, or hold ⌘ alone",
         },
         HintChip {
             key: "Show / hide this help",

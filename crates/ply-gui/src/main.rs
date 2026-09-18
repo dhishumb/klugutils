@@ -15,6 +15,7 @@ mod palette;
 mod quad;
 mod render;
 mod selection;
+mod whichkey;
 
 use app::{App, INITIAL_COLS, INITIAL_ROWS, UserEvent};
 use std::sync::Arc;

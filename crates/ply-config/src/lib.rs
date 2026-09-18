@@ -51,6 +51,9 @@ pub struct Keys {
     pub direct: Vec<(String, Vec<String>)>,
     /// Per-mode bindings: `("pane", [("d", ["split down", "normal"])])`.
     pub modes: Vec<(String, ModeBinds)>,
+    /// How long a prefix (⌘ held, or a group chord) waits before the
+    /// which-key panel opens. `0` opens it at once.
+    pub which_key_delay_ms: u64,
 }
 
 /// A keymap preset file (`~/.ply/keymaps/<name>.toml` or one of the
@@ -342,6 +345,7 @@ impl Default for Config {
                 preset: "ply".into(),
                 direct: Vec::new(),
                 modes: Vec::new(),
+                which_key_delay_ms: WHICH_KEY_DELAY_MS,
             },
         }
     }
@@ -388,11 +392,17 @@ fn action_list(v: &toml::Value) -> Option<Vec<String>> {
     }
 }
 
+/// Default which-key idle delay. Long enough that a practised `⌘t n`
+/// never flashes the panel, short enough that a pause shows it before
+/// you start wondering.
+pub const WHICH_KEY_DELAY_MS: u64 = 300;
+
 fn parse_keys(v: &toml::Value) -> Keys {
     let mut keys = Keys {
         preset: "ply".into(),
         direct: Vec::new(),
         modes: Vec::new(),
+        which_key_delay_ms: WHICH_KEY_DELAY_MS,
     };
     let Some(table) = v.as_table() else {
         tracing::warn!("[keys] must be a table; ignoring");
@@ -405,6 +415,10 @@ fn parse_keys(v: &toml::Value) -> Keys {
                     keys.preset = p.to_string();
                 }
             }
+            "which_key_delay_ms" => match val.as_integer() {
+                Some(ms) if ms >= 0 => keys.which_key_delay_ms = ms as u64,
+                _ => tracing::warn!("[keys] which_key_delay_ms must be a non-negative integer"),
+            },
             "modes" => {
                 let Some(modes) = val.as_table() else {
                     tracing::warn!("[keys.modes] must be a table; ignoring");
