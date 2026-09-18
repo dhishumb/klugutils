@@ -20,6 +20,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
+use crate::decorations::{self, IndentWidth, RenderOpts, ScreenMap};
 use crate::shared::SharedDocs;
 use kludge_lsp::LspDoc;
 use kludge_tab_api::TabAction;
@@ -89,6 +90,13 @@ pub struct Buffer {
     /// Version of the shared document this view has already seen. A
     /// cheap integer compare against the store decides whether to pull.
     doc_version: u64,
+    /// Set wherever the text changes, so the decorations' bracket-depth
+    /// prefix table rescans. Cheap to over-set — a missed set costs a
+    /// stale bracket colour, never a crash, because the visible-window
+    /// scan clamps its indices.
+    pub decor_dirty: bool,
+    /// Bracket nesting depth per line, rebuilt only when `decor_dirty`.
+    bracket_cache: crate::decorations::BracketCache,
 }
 
 /// Selection state for the completion popup.
@@ -205,6 +213,8 @@ impl Buffer {
             dap_state_label: None,
             docs,
             doc_version,
+            decor_dirty: true,
+            bracket_cache: crate::decorations::BracketCache::new(),
         })
     }
 
@@ -246,6 +256,8 @@ impl Buffer {
             dap_state_label: None,
             docs: None,
             doc_version: 0,
+            decor_dirty: true,
+            bracket_cache: crate::decorations::BracketCache::new(),
         })
     }
 
@@ -263,6 +275,7 @@ impl Buffer {
         let mut b = Self::scratch(label);
         b.host_persistence = true;
         b.editor = EditorState::new(Lines::from(initial_text.as_str()));
+        b.decor_dirty = true;
         b.original_text = initial_text;
         b
     }
@@ -327,6 +340,7 @@ impl Buffer {
     /// text may be shorter than where this view was sitting.
     fn adopt_text(&mut self, text: &str) {
         self.editor.lines = Lines::from(text);
+        self.decor_dirty = true;
         self.last_sent_text = text.to_string();
         clamp_cursor_to(&mut self.editor, text);
         if let Some(doc) = self.lsp.as_mut() {
@@ -410,6 +424,8 @@ impl Buffer {
             dap_state_label: None,
             docs: None,
             doc_version: 0,
+            decor_dirty: true,
+            bracket_cache: crate::decorations::BracketCache::new(),
         }
     }
 
@@ -429,6 +445,7 @@ impl Buffer {
         self.git_branch = detect_git_branch(&label_path);
         self.path = label_path;
         self.editor = EditorState::new(Lines::from(text.as_str()));
+        self.decor_dirty = true;
         self.last_sent_text = text.clone();
         self.original_text = text;
         self.dirty = false;
@@ -633,6 +650,8 @@ impl Buffer {
 
         let mode_before = self.editor.mode;
         self.handler.on_event(event.clone(), &mut self.editor);
+        // Cheap to over-set; the cost of a missed set is a stale colour.
+        self.decor_dirty = true;
         let new_text = String::from(self.editor.lines.clone());
         let text_changed = new_text != self.last_sent_text;
         if !self.readonly {
@@ -836,6 +855,7 @@ impl Buffer {
             for te in sorted {
                 let char_range = lsp_range_to_char_range(&self.editor.lines, te.range);
                 let new_cursor = replace_range_in_lines(&mut self.editor.lines, char_range, &te.new_text);
+                self.decor_dirty = true;
                 self.editor.cursor = new_cursor;
                 applied += 1;
             }
@@ -908,6 +928,7 @@ impl Buffer {
         };
 
         let new_cursor = replace_range_in_lines(&mut self.editor.lines, range, &new_text);
+        self.decor_dirty = true;
         self.editor.cursor = new_cursor;
 
         let new_text_str = String::from(self.editor.lines.clone());
@@ -1110,6 +1131,7 @@ impl Buffer {
             }
         }
         self.editor.lines = edtui::Lines::from(out.as_str());
+        self.decor_dirty = true;
         self.editor.cursor.row = row;
         self.editor.cursor.col = new_col.min(new_text.chars().count());
         self.dirty = true;
@@ -1140,6 +1162,7 @@ impl Buffer {
         *line = new_line;
         let joined = lines.join("\n");
         self.editor.lines = edtui::Lines::from(joined.as_str());
+        self.decor_dirty = true;
         self.editor.cursor.row = row;
         // Land the cursor on the `t` of `text` — one past `[`.
         self.editor.cursor.col = col + 1;
@@ -1191,7 +1214,24 @@ impl Buffer {
         self.render_with_focus(frame, area, false)
     }
 
+    /// Render with every decoration off. This is what the git commit /
+    /// PR / notes inline editors use — a commit box full of `·` is noise.
     pub fn render_with_focus(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
+        self.render_with_opts(frame, area, focused, &RenderOpts::default());
+    }
+
+    /// Render with the Editor tab's decorations applied.
+    ///
+    /// Two passes: style-only decorations go in as `edtui` highlights
+    /// before the `EditorView` render, glyph decorations are a post-pass
+    /// over the cells afterwards. See `crate::decorations`.
+    pub fn render_with_opts(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        focused: bool,
+        opts: &RenderOpts,
+    ) {
         // Border stays a quiet DarkGray regardless of focus — the
         // focus indicator lives in the modeline's mode-badge background
         // colour, which is already vivid when focused and grey when
@@ -1215,10 +1255,70 @@ impl Buffer {
             .base(Style::default())
             .line_numbers_style(Style::default().fg(Color::DarkGray))
             .hide_status_line();
+
+        // Style-only decorations ride in as highlights so edtui splits the
+        // syntax spans around them for us. Appended after the buffer's own
+        // highlights and truncated back off after the render, so nothing
+        // leaks into the next frame.
+        let base_highlights = self.editor.highlights.len();
+        if opts.highlight_pass_needed() {
+            if self.decor_dirty {
+                self.bracket_cache.mark_dirty();
+                self.decor_dirty = false;
+            }
+            // The viewport offset is last frame's; pad the window by a
+            // screen so a scroll doesn't leave a row undecorated.
+            let height = layout[0].height as usize;
+            let top = self.editor.viewport_offset().1;
+            let rows = top.saturating_sub(height)..top.saturating_add(height * 2);
+            let ext = self.syntax_ext.clone();
+            let extra = decorations::decoration_highlights(
+                &self.editor,
+                opts,
+                focused,
+                rows,
+                ext.as_deref(),
+                &mut self.bracket_cache,
+                &self.editor.highlights,
+            );
+            self.editor.highlights.extend(extra);
+        }
+
         let view = EditorView::new(&mut self.editor)
             .theme(theme)
-            .syntax_highlighter(highlighter);
+            .syntax_highlighter(highlighter)
+            .tab_width(opts.tab_width)
+            .wrap(opts.wrap);
         frame.render_widget(view, layout[0]);
+        self.editor.highlights.truncate(base_highlights);
+
+        // Glyph decorations: a post-pass over the cells edtui just drew.
+        // `viewport_offset()` is read *after* the render because edtui
+        // updates the viewport while rendering.
+        if opts.glyph_pass_needed() {
+            let indent_width = match opts.indent_width {
+                IndentWidth::Fixed(n) => n,
+                IndentWidth::Auto => {
+                    decorations::detect_indent_width(&self.editor.lines, opts.tab_width)
+                }
+            };
+            let map = ScreenMap::build(
+                &self.editor.lines,
+                self.editor.viewport_offset(),
+                layout[0],
+                opts.wrap,
+                opts.tab_width,
+            );
+            decorations::paint_glyphs(
+                frame.buffer_mut(),
+                layout[0],
+                &map,
+                &self.editor,
+                opts,
+                focused,
+                indent_width,
+            );
+        }
 
         frame.render_widget(
             Paragraph::new(self.modeline(focused)),
@@ -2164,5 +2264,142 @@ mod md_format_tests {
     fn checkbox_capital_x_recognised() {
         let (l, _) = cycle_checkbox_prefix("- [X] task");
         assert_eq!(l, "task");
+    }
+}
+
+#[cfg(test)]
+mod host_render_tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    /// The fixture every non-Editor host (git commit box, PR body, notes
+    /// inline editor) stands in for: a host-persisted scratch buffer, no
+    /// syntax extension, no LSP, unfocused.
+    const HOST_FIXTURE: &str = "fix: tighten the parser\n\n  body line with  gaps  \n\ttabbed\n";
+
+    /// Render through the plain `Buffer::render` entry point and dump the
+    /// resulting cells (symbols + every non-default style) as a string.
+    fn dump_render(b: &mut Buffer, w: u16, h: u16, focused: bool) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            if focused {
+                b.render_with_focus(f, area, true);
+            } else {
+                b.render(f, area);
+            }
+        })
+        .unwrap();
+        dump_cells(term.backend().buffer())
+    }
+
+    /// Symbols row by row, then one style-key row per line plus a legend.
+    /// The legend keeps the snapshot short enough to live in the test while
+    /// still failing on any style change anywhere in the pane.
+    fn dump_cells(buf: &ratatui::buffer::Buffer) -> String {
+        const KEYS: &[u8] = b".abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut legend: Vec<(Color, Color, Modifier)> = Vec::new();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            let mut line = String::new();
+            for x in 0..buf.area.width {
+                line.push_str(buf[(x, y)].symbol());
+            }
+            out.push('|');
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+        out.push_str("-- styles --\n");
+        for y in 0..buf.area.height {
+            let mut line = String::new();
+            for x in 0..buf.area.width {
+                let c = &buf[(x, y)];
+                let key = (c.fg, c.bg, c.modifier);
+                let idx = match legend.iter().position(|k| *k == key) {
+                    Some(i) => i,
+                    None => {
+                        legend.push(key);
+                        legend.len() - 1
+                    }
+                };
+                line.push(KEYS[idx.min(KEYS.len() - 1)] as char);
+            }
+            out.push('|');
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out.push_str("-- legend --\n");
+        for (i, (fg, bg, m)) in legend.iter().enumerate() {
+            out.push_str(&format!(
+                "{} {fg:?} {bg:?} {m:?}\n",
+                KEYS[i.min(KEYS.len() - 1)] as char
+            ));
+        }
+        out
+    }
+
+    /// Captured from `main` (commit 634c3e0) *before* decorations existed.
+    /// Notes / explorer inline edits call `Buffer::render`.
+    const SNAPSHOT_UNFOCUSED: &str = "\
+|┌──────────────────────────────────────┐
+|│fix: tighten the parser               │
+|│                                      │
+|│  body line with  gaps                │
+|│  tabbed                              │
+|│                                      │
+|│ NORMAL  [note]  1:1                  │
+|└──────────────────────────────────────┘
+-- styles --
+|........................................
+|.abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.
+|.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.
+|.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.
+|.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.
+|.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.
+|.ccccccccb......bb...bbbbbbbbbbbbbbbbbb.
+|........................................
+-- legend --
+. DarkGray Reset NONE
+a Rgb(0, 0, 0) Rgb(255, 255, 255) NONE
+b Reset Reset NONE
+c Black DarkGray BOLD
+";
+
+    /// Same, for the Git tab's commit / PR modal, which renders focused.
+    const SNAPSHOT_FOCUSED: &str = "\
+|┌──────────────────────────────────────┐
+|│fix: tighten the parser               │
+|│                                      │
+|│  body line with  gaps                │
+|│  tabbed                              │
+|│                                      │
+|│ NORMAL  [note]  1:1                  │
+|└──────────────────────────────────────┘
+-- styles --
+|........................................
+|.abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.
+|.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.
+|.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.
+|.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.
+|.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.
+|.ccccccccbddddddbb...bbbbbbbbbbbbbbbbbb.
+|........................................
+-- legend --
+. DarkGray Reset NONE
+a Rgb(0, 0, 0) Rgb(255, 255, 255) NONE
+b Reset Reset NONE
+c Black LightCyan BOLD
+d Gray Reset NONE
+";
+
+    /// The decorations work must leave every non-Editor `Buffer` host
+    /// pixel-identical: `Buffer::render` / `render_with_focus` use
+    /// `RenderOpts::default()`, which turns every decoration off.
+    #[test]
+    fn host_render_matches_pre_decorations_snapshot() {
+        let mut b = Buffer::scratch_host_persisted("[note]".into(), HOST_FIXTURE.into());
+        assert_eq!(dump_render(&mut b, 40, 8, false), SNAPSHOT_UNFOCUSED);
+        let mut b = Buffer::scratch_host_persisted("[note]".into(), HOST_FIXTURE.into());
+        assert_eq!(dump_render(&mut b, 40, 8, true), SNAPSHOT_FOCUSED);
     }
 }

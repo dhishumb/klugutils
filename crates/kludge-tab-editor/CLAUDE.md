@@ -108,6 +108,48 @@ Defaults to absolute. `:set nu` (absolute), `:set rnu` (relative —
 counts distance from cursor), `:set nonu` to hide. Width auto-sizes
 to the file's line count.
 
+## Decorations
+
+VS Code's reading aids, all inheriting the terminal palette. Built from
+`[editor]` at construction (see
+[`kludge-config`](../kludge-config/CLAUDE.md)) into a single
+`RenderOpts` that's handed to `Buffer::render_with_opts` per pane —
+**only** the Editor tab passes it, so the Git commit box, the PR body
+editor and the Notes editor keep the plain look.
+
+- Spaces `·`, tabs `→ `, in VS Code's `renderWhitespace` modes.
+- `│` indent guides in leading whitespace; a blank line inside a block
+  carries the deeper neighbour's guides; the cursor's own block is
+  brighter.
+- The cursor's row is banded across the full pane width (focused panes
+  only).
+- Trailing whitespace gets a dark-red tint — except on the cursor row
+  while in INSERT.
+- `()[]{}` are coloured by nesting depth (yellow → magenta → cyan);
+  an unmatched closer is red; the pair under the cursor is bold +
+  underlined. Brackets inside `"strings"` and after the language's
+  line-comment leader are skipped.
+- Ruler columns are tinted (default `[100]`).
+
+### `:set`
+
+| Argument                     | Effect                                            |
+| ---------------------------- | ------------------------------------------------- |
+| `list` / `nolist`            | All glyphs on (configured whitespace mode + guides) / off |
+| `ws=<mode>` (`renderwhitespace=`) | `none`/`boundary`/`trailing`/`selection`/`all`, and this becomes what `list` restores |
+| `cul` / `nocul`              | Cursor-line band (`cursorline`)                   |
+| `ig` / `noig`                | Indent guides (`indentguides`)                    |
+| `tws` / `notws`              | Trailing-whitespace tint (`trailingwhitespace`)   |
+| `bp` / `nobp`                | Bracket-pair colours (`bracketpairs`)             |
+| `cc=80,120` / `cc=`          | Ruler columns / clear them (`colorcolumn=`)       |
+| `ts=N`                       | Tab width, 1..16 (`tabstop=`)                     |
+| `wrap` / `nowrap`            | Wrap long lines / scroll horizontally             |
+
+Unknown arguments report `:set <arg> unknown`; a recognised option with
+a bad value reports its own error and leaves the options untouched.
+`apply_decoration_set` is the pure state machine behind this and is
+what the tests drive.
+
 ## File explorer sidebar
 
 `<leader> e` (or `:Lex`) toggles a tree-view sidebar on the left

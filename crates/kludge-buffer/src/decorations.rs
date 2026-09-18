@@ -1,0 +1,1064 @@
+//! Editor decorations — whitespace glyphs, indent guides, cursor line,
+//! trailing whitespace, rainbow brackets, ruler columns.
+//!
+//! Two mechanisms, chosen by what the feature changes:
+//!
+//! * **Style-only** decorations (trailing whitespace, bracket colours) go
+//!   in as `edtui::Highlight`s before the `EditorView` render. Document
+//!   coordinates are wrap-aware for free and edtui already splits syntax
+//!   spans around highlights.
+//! * **Glyph** decorations (`·`, `→`, guide `│`, the cursor-line band and
+//!   the ruler tint) are a post-pass over the ratatui cells *after*
+//!   `EditorView` has drawn, because a `Highlight` cannot change a symbol.
+//!   The post-pass needs a screen map: which source `(row, col)` each cell
+//!   shows. [`ScreenMap::build`] re-implements edtui's layout, and
+//!   `screen_map_matches_edtui_*` pins it to edtui's real output.
+//!
+//! Nothing here runs unless the Editor tab asks for it:
+//! [`RenderOpts::default`] turns every decoration off, which is what
+//! `Buffer::render` (git commit box, PR body, notes editor) uses.
+
+use std::ops::Range;
+
+use edtui::{EditorMode, EditorState, Highlight, Index2, Lines, RowIndex};
+use ratatui::{
+    buffer::Buffer as CellBuffer,
+    layout::{Position, Rect},
+    style::{Color, Modifier, Style},
+};
+use unicode_width::UnicodeWidthChar;
+
+/// Background tints. 256-colour indexes so nothing paints a full-pane
+/// background; they assume a dark terminal (see `[editor]` in the config).
+const CURSOR_LINE_BG: Color = Color::Indexed(236);
+const TRAILING_BG: Color = Color::Indexed(52);
+const RULER_BG: Color = Color::Indexed(235);
+const GLYPH_FG: Color = Color::DarkGray;
+const ACTIVE_GUIDE_FG: Color = Color::Gray;
+/// Bracket colours cycled by nesting depth.
+const BRACKET_COLORS: [Color; 3] = [Color::Yellow, Color::Magenta, Color::Cyan];
+const UNMATCHED_BRACKET: Color = Color::Red;
+
+const SPACE_GLYPH: &str = "·";
+const TAB_GLYPH: &str = "→";
+const GUIDE_GLYPH: &str = "│";
+
+/// How far out of the visible window the blank-line guide rule and the
+/// cursor's bracket-partner search are allowed to walk.
+const BLANK_LOOKAROUND: usize = 500;
+const PARTNER_LOOKAROUND: usize = 2_000;
+
+/// Which whitespace runs get a glyph. Mirrors VS Code's
+/// `editor.renderWhitespace`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WhitespaceMode {
+    /// No glyphs at all.
+    None,
+    /// Leading and trailing runs, plus any run of two or more spaces.
+    /// Never a single space between words.
+    #[default]
+    Boundary,
+    /// Only the trailing run.
+    Trailing,
+    /// Only whitespace inside the current selection.
+    Selection,
+    /// Every space and tab.
+    All,
+}
+
+impl WhitespaceMode {
+    /// Parse a config string; `None` when the value is not a known mode.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(Self::None),
+            "boundary" => Some(Self::Boundary),
+            "trailing" => Some(Self::Trailing),
+            "selection" => Some(Self::Selection),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    /// Parse a config string, falling back to `boundary` on anything
+    /// unrecognised (the loader warns separately).
+    #[must_use]
+    pub fn parse_or_default(s: &str) -> Self {
+        Self::parse(s).unwrap_or(Self::Boundary)
+    }
+}
+
+/// Indent-guide spacing: detected from the buffer, or pinned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum IndentWidth {
+    /// First indented line decides.
+    #[default]
+    Auto,
+    /// Explicit column count.
+    Fixed(usize),
+}
+
+impl IndentWidth {
+    /// Parse `"auto"` or an integer; `None` when neither.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
+        }
+        s.parse::<usize>().ok().filter(|n| *n > 0).map(Self::Fixed)
+    }
+}
+
+/// Everything the Editor tab can turn on for one buffer render.
+/// [`Default`] is the pre-decorations look — every feature off, edtui's
+/// own `tab_width` of 2 and `wrap` of true.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderOpts {
+    pub whitespace: WhitespaceMode,
+    pub indent_guides: bool,
+    pub indent_width: IndentWidth,
+    pub cursor_line: bool,
+    pub trailing_whitespace: bool,
+    pub bracket_pairs: bool,
+    pub rulers: Vec<u16>,
+    pub tab_width: usize,
+    pub wrap: bool,
+}
+
+impl Default for RenderOpts {
+    fn default() -> Self {
+        Self {
+            whitespace: WhitespaceMode::None,
+            indent_guides: false,
+            indent_width: IndentWidth::Auto,
+            cursor_line: false,
+            trailing_whitespace: false,
+            bracket_pairs: false,
+            rulers: Vec::new(),
+            tab_width: 2,
+            wrap: true,
+        }
+    }
+}
+
+impl RenderOpts {
+    /// True when nothing at all would be drawn by the post-pass, so the
+    /// caller can skip building a [`ScreenMap`].
+    #[must_use]
+    pub fn glyph_pass_needed(&self) -> bool {
+        self.whitespace != WhitespaceMode::None
+            || self.indent_guides
+            || self.cursor_line
+            || !self.rulers.is_empty()
+    }
+
+    /// True when any document-coordinate highlight would be produced.
+    #[must_use]
+    pub fn highlight_pass_needed(&self) -> bool {
+        self.trailing_whitespace || self.bracket_pairs
+    }
+}
+
+/// edtui's `helper::char_width`, reproduced: a tab is `tab_width` cells,
+/// anything else is its unicode width.
+#[must_use]
+pub fn char_width(ch: char, tab_width: usize) -> usize {
+    if ch == '\t' {
+        return tab_width;
+    }
+    ch.width().unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------
+// Screen map
+// ---------------------------------------------------------------------
+
+/// One rendered terminal row: which document row it came from, and which
+/// source column each of its cells shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenRow {
+    /// Document row this visual row belongs to.
+    pub src_row: usize,
+    /// `Some((src_col, first))` per cell; `first` marks the leading cell
+    /// of a tab or a wide character. `None` is padding past end-of-line.
+    pub cells: Vec<Option<(usize, bool)>>,
+}
+
+/// The cell-to-source map for one `EditorView` render.
+///
+/// Reproduces edtui's layout: `wrap_spans`' greedy break rule for
+/// `wrap = true`, and the `col_skips` *char* skip for `wrap = false`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScreenMap {
+    rows: Vec<ScreenRow>,
+    width: usize,
+}
+
+impl ScreenMap {
+    /// Build the map for `area`, given the viewport offset edtui settled
+    /// on during the render that just happened.
+    ///
+    /// `area` must be the rect the `EditorView` itself was given, with no
+    /// edtui block, status line or line-number gutter configured — kludge
+    /// draws its own gutter, so `content_main == area` inside edtui.
+    #[must_use]
+    pub fn build(
+        lines: &Lines,
+        offset: (usize, usize),
+        area: Rect,
+        wrap: bool,
+        tab_width: usize,
+    ) -> Self {
+        let width = area.width as usize;
+        let height = area.height as usize;
+        let mut map = Self {
+            rows: Vec::new(),
+            width,
+        };
+        if width == 0 || height == 0 {
+            return map;
+        }
+
+        let mut segment: Vec<(usize, char)> = Vec::new();
+        for (src_row, line) in (offset.1..).zip(lines.iter_row().skip(offset.1)) {
+            if map.rows.len() >= height {
+                break;
+            }
+            if wrap {
+                let mut seg_width = 0usize;
+                segment.clear();
+                for (col, &ch) in line.iter().enumerate() {
+                    let cw = char_width(ch, tab_width);
+                    if seg_width + cw > width {
+                        map.push_row(src_row, &segment, tab_width);
+                        segment.clear();
+                        seg_width = 0;
+                        if map.rows.len() >= height {
+                            break;
+                        }
+                    }
+                    segment.push((col, ch));
+                    seg_width += cw;
+                }
+                if map.rows.len() >= height {
+                    break;
+                }
+                // `wrap_spans` drops a trailing empty chunk but
+                // `RenderLine::num_lines` still reserves one row for an
+                // empty line, so an empty line occupies a row.
+                if !segment.is_empty() || line.is_empty() {
+                    map.push_row(src_row, &segment, tab_width);
+                }
+            } else {
+                segment.clear();
+                segment.extend(
+                    line.iter()
+                        .enumerate()
+                        .skip(offset.0)
+                        .map(|(col, &ch)| (col, ch)),
+                );
+                map.push_row(src_row, &segment, tab_width);
+            }
+        }
+        map
+    }
+
+    fn push_row(&mut self, src_row: usize, segment: &[(usize, char)], tab_width: usize) {
+        let mut cells: Vec<Option<(usize, bool)>> = vec![None; self.width];
+        let mut x = 0usize;
+        for &(col, ch) in segment {
+            if x >= self.width {
+                break;
+            }
+            let cw = char_width(ch, tab_width);
+            for k in 0..cw {
+                if x + k >= self.width {
+                    break;
+                }
+                cells[x + k] = Some((col, k == 0));
+            }
+            x += cw;
+        }
+        self.rows.push(ScreenRow { src_row, cells });
+    }
+
+    /// Visual rows produced, capped at the area height.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// True when nothing is visible.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The map row for visual row `y`.
+    #[must_use]
+    pub fn row(&self, y: usize) -> Option<&ScreenRow> {
+        self.rows.get(y)
+    }
+
+    /// The source position shown at `(x, y)`, if any.
+    #[must_use]
+    pub fn at(&self, x: usize, y: usize) -> Option<(usize, usize, bool)> {
+        let row = self.rows.get(y)?;
+        let (col, first) = (*row.cells.get(x)?)?;
+        Some((row.src_row, col, first))
+    }
+
+    /// Document rows touched by this map, as a half-open range.
+    #[must_use]
+    pub fn visible_rows(&self) -> Range<usize> {
+        match (self.rows.first(), self.rows.last()) {
+            (Some(a), Some(b)) => a.src_row..b.src_row + 1,
+            _ => 0..0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Indent width
+// ---------------------------------------------------------------------
+
+/// Guess the indent width from the first indented line: a leading tab
+/// means `tab_width`, otherwise the space count snapped to 2 / 4 / 8.
+/// Falls back to 4 for a buffer with no indentation.
+#[must_use]
+pub fn detect_indent_width(lines: &Lines, tab_width: usize) -> usize {
+    for line in lines.iter_row().take(200) {
+        match line.first() {
+            Some('\t') => return tab_width.max(1),
+            Some(' ') => {
+                if line.iter().all(|c| c.is_whitespace()) {
+                    continue;
+                }
+                let n = line.iter().take_while(|c| **c == ' ').count();
+                return if n <= 2 {
+                    2
+                } else if n <= 4 {
+                    4
+                } else {
+                    8
+                };
+            }
+            _ => {}
+        }
+    }
+    4
+}
+
+// ---------------------------------------------------------------------
+// Brackets
+// ---------------------------------------------------------------------
+
+/// The bracket characters the scanner tracks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BracketKind {
+    Open(char),
+    Close(char),
+}
+
+/// One bracket found on a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BracketHit {
+    pub col: usize,
+    pub kind: BracketKind,
+    /// Nesting level, counted from zero at the outermost pair.
+    pub depth: u32,
+    /// False for a closer with nothing open — drawn red.
+    pub matched: bool,
+}
+
+/// The line-comment leader for a file extension, if the scanner knows
+/// one. Unknown extensions skip nothing, which is the safe default: a
+/// missed comment only mis-colours a bracket.
+#[must_use]
+pub fn comment_leader(ext: Option<&str>) -> Option<&'static str> {
+    let ext = ext?.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" | "c" | "cpp" | "h" | "js" | "ts" | "go" | "java" | "kt" | "swift" => Some("//"),
+        "py" | "rb" | "sh" | "toml" | "yaml" => Some("#"),
+        "lua" | "sql" | "hs" => Some("--"),
+        _ => None,
+    }
+}
+
+/// Scan one line for brackets, starting at nesting level `depth`.
+/// Double-quoted strings (with backslash escapes) and everything after
+/// `comment` are skipped. Returns the hits and the depth after the line.
+#[must_use]
+pub fn scan_line(chars: &[char], depth: u32, comment: Option<&str>) -> (Vec<BracketHit>, u32) {
+    let mut hits = Vec::new();
+    let mut depth = depth;
+    let mut in_string = false;
+    let mut escaped = false;
+    let leader: Option<Vec<char>> = comment.map(|c| c.chars().collect());
+
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(l) = leader.as_ref()
+            && chars[i..].starts_with(l.as_slice())
+        {
+            break;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' | '[' | '{' => {
+                hits.push(BracketHit {
+                    col: i,
+                    kind: BracketKind::Open(ch),
+                    depth,
+                    matched: true,
+                });
+                depth += 1;
+            }
+            ')' | ']' | '}' => {
+                let matched = depth > 0;
+                depth = depth.saturating_sub(1);
+                hits.push(BracketHit {
+                    col: i,
+                    kind: BracketKind::Close(ch),
+                    depth,
+                    matched,
+                });
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (hits, depth)
+}
+
+/// Per-buffer prefix table of the bracket nesting depth *after* each
+/// line. Rebuilt only when the buffer's text changed, because the scan
+/// is `O(file)` and must not run per render.
+#[derive(Clone, Debug, Default)]
+pub struct BracketCache {
+    depth_at_line: Vec<u32>,
+    dirty: bool,
+    rebuilds: usize,
+}
+
+impl BracketCache {
+    /// A cache that will rebuild on its first use.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            depth_at_line: Vec::new(),
+            dirty: true,
+            rebuilds: 0,
+        }
+    }
+
+    /// Mark the table stale — call wherever the buffer text changes.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// How many full rescans have happened. Test hook.
+    #[must_use]
+    pub fn rebuilds(&self) -> usize {
+        self.rebuilds
+    }
+
+    /// Rebuild the prefix table if it is stale.
+    pub fn ensure(&mut self, lines: &Lines, ext: Option<&str>) {
+        if !self.dirty {
+            return;
+        }
+        let comment = comment_leader(ext);
+        self.depth_at_line.clear();
+        self.depth_at_line.reserve(lines.len());
+        let mut depth = 0u32;
+        for line in lines.iter_row() {
+            let (_, after) = scan_line(line, depth, comment);
+            depth = after;
+            self.depth_at_line.push(depth);
+        }
+        self.dirty = false;
+        self.rebuilds += 1;
+    }
+
+    /// Nesting depth at the *start* of `row`.
+    #[must_use]
+    pub fn depth_before(&self, row: usize) -> u32 {
+        if row == 0 {
+            return 0;
+        }
+        self.depth_at_line.get(row - 1).copied().unwrap_or(0)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Highlights
+// ---------------------------------------------------------------------
+
+fn row_chars(lines: &Lines, row: usize) -> Option<&Vec<char>> {
+    lines.get(RowIndex::new(row))
+}
+
+/// First column of the line's trailing whitespace run, or `None` when the
+/// line has no trailing whitespace.
+fn trailing_start(chars: &[char]) -> Option<usize> {
+    let end = chars.len();
+    let start = chars
+        .iter()
+        .rposition(|c| !c.is_whitespace())
+        .map_or(0, |i| i + 1);
+    if start < end { Some(start) } else { None }
+}
+
+fn covered(existing: &[Highlight], row: usize, col: usize) -> bool {
+    let pos = Index2::new(row, col);
+    existing.iter().any(|h| h.contains(&pos))
+}
+
+/// Build the document-coordinate decorations for one render: the
+/// trailing-whitespace tint and the depth-coloured brackets.
+///
+/// `existing` is the buffer's own highlight list (LSP diagnostics, DAP
+/// markers); a position it already covers is left alone so diagnostics
+/// keep priority whichever span-merge path edtui takes.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn decoration_highlights(
+    state: &EditorState,
+    opts: &RenderOpts,
+    focused: bool,
+    visible_rows: Range<usize>,
+    ext: Option<&str>,
+    cache: &mut BracketCache,
+    existing: &[Highlight],
+) -> Vec<Highlight> {
+    let mut out = Vec::new();
+    let lines = &state.lines;
+    let last_row = lines.len();
+    let rows = visible_rows.start..visible_rows.end.min(last_row);
+
+    if opts.trailing_whitespace {
+        for row in rows.clone() {
+            // While typing on the cursor's own line you are usually
+            // about to fill that space in — VS Code's
+            // `trimTrailingWhitespace` leaves it alone too.
+            if state.mode == EditorMode::Insert && row == state.cursor.row {
+                continue;
+            }
+            let Some(chars) = row_chars(lines, row) else {
+                continue;
+            };
+            let Some(start) = trailing_start(chars) else {
+                continue;
+            };
+            if covered(existing, row, start) {
+                continue;
+            }
+            out.push(Highlight::new(
+                Index2::new(row, start),
+                Index2::new(row, chars.len().saturating_sub(1)),
+                Style::default().bg(TRAILING_BG),
+            ));
+        }
+    }
+
+    if opts.bracket_pairs {
+        cache.ensure(lines, ext);
+        let comment = comment_leader(ext);
+        let mut depth = cache.depth_before(rows.start);
+        let cursor_pair = if focused {
+            cursor_bracket_pair(lines, state.cursor, comment)
+        } else {
+            None
+        };
+        for row in rows {
+            let Some(chars) = row_chars(lines, row) else {
+                continue;
+            };
+            let (hits, after) = scan_line(chars, depth, comment);
+            depth = after;
+            for hit in hits {
+                if covered(existing, row, hit.col) {
+                    continue;
+                }
+                let fg = if hit.matched {
+                    BRACKET_COLORS[(hit.depth as usize) % BRACKET_COLORS.len()]
+                } else {
+                    UNMATCHED_BRACKET
+                };
+                let mut style = Style::default().fg(fg);
+                if cursor_pair.is_some_and(|(a, b)| {
+                    let here = Index2::new(row, hit.col);
+                    a == here || b == here
+                }) {
+                    style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                }
+                let at = Index2::new(row, hit.col);
+                out.push(Highlight::new(at, at, style));
+            }
+        }
+    }
+
+    out
+}
+
+fn bracket_partner(ch: char) -> Option<(char, bool)> {
+    match ch {
+        '(' => Some((')', false)),
+        '[' => Some((']', false)),
+        '{' => Some(('}', false)),
+        ')' => Some(('(', true)),
+        ']' => Some(('[', true)),
+        '}' => Some(('{', true)),
+        _ => None,
+    }
+}
+
+fn hit_char(hit: &BracketHit) -> char {
+    match hit.kind {
+        BracketKind::Open(c) | BracketKind::Close(c) => c,
+    }
+}
+
+/// If the cursor sits on a bracket, return both ends of the pair.
+/// The search walks at most [`PARTNER_LOOKAROUND`] lines each way and
+/// scans each line once, ignoring brackets in strings and comments.
+#[must_use]
+pub fn cursor_bracket_pair(
+    lines: &Lines,
+    cursor: Index2,
+    comment: Option<&str>,
+) -> Option<(Index2, Index2)> {
+    let chars = row_chars(lines, cursor.row)?;
+    let here = *chars.get(cursor.col)?;
+    let (want, reverse) = bracket_partner(here)?;
+    // A bracket inside a string or a comment isn't code — don't pair it.
+    let (hits, _) = scan_line(chars, 0, comment);
+    if !hits.iter().any(|h| h.col == cursor.col) {
+        return None;
+    }
+
+    let from = Index2::new(cursor.row, cursor.col);
+    let mut nesting = 0i32;
+    let rows: Box<dyn Iterator<Item = usize>> = if reverse {
+        Box::new((cursor.row.saturating_sub(PARTNER_LOOKAROUND)..=cursor.row).rev())
+    } else {
+        Box::new(cursor.row..lines.len().min(cursor.row + PARTNER_LOOKAROUND + 1))
+    };
+
+    for row in rows {
+        let Some(chars) = row_chars(lines, row) else {
+            continue;
+        };
+        let (hits, _) = scan_line(chars, 0, comment);
+        let ordered: Box<dyn Iterator<Item = &BracketHit>> = if reverse {
+            Box::new(hits.iter().rev())
+        } else {
+            Box::new(hits.iter())
+        };
+        for hit in ordered {
+            if row == cursor.row {
+                let skip = if reverse {
+                    hit.col >= cursor.col
+                } else {
+                    hit.col <= cursor.col
+                };
+                if skip {
+                    continue;
+                }
+            }
+            let ch = hit_char(hit);
+            if ch == here {
+                nesting += 1;
+            } else if ch == want {
+                if nesting == 0 {
+                    return Some((from, Index2::new(row, hit.col)));
+                }
+                nesting -= 1;
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------
+// Glyph post-pass
+// ---------------------------------------------------------------------
+
+/// Reusable per-source-row scratch so the post-pass allocates once per
+/// render rather than per row (and never per cell).
+#[derive(Default)]
+struct RowScratch {
+    /// True when the source row holds nothing but whitespace.
+    blank: bool,
+    /// Visual column of each char, plus the line's total width.
+    prefix: Vec<usize>,
+    /// Per char: should a whitespace glyph be drawn here.
+    marks: Vec<bool>,
+    /// Visual columns carrying an indent guide.
+    guides: Vec<usize>,
+}
+
+/// Visual width of the leading whitespace run.
+fn leading_visual(chars: &[char], tab_width: usize) -> usize {
+    chars
+        .iter()
+        .take_while(|c| **c == ' ' || **c == '\t')
+        .map(|c| char_width(*c, tab_width))
+        .sum()
+}
+
+fn is_blank(chars: &[char]) -> bool {
+    chars.iter().all(|c| c.is_whitespace())
+}
+
+/// Indent a blank line inherits: the deeper of its nearest non-blank
+/// neighbours, so a guide runs through the gaps inside a block.
+fn effective_indent(lines: &Lines, row: usize, tab_width: usize) -> usize {
+    let Some(chars) = row_chars(lines, row) else {
+        return 0;
+    };
+    if !is_blank(chars) {
+        return leading_visual(chars, tab_width);
+    }
+    let mut up = 0;
+    for r in (0..row).rev().take(BLANK_LOOKAROUND) {
+        if let Some(c) = row_chars(lines, r)
+            && !is_blank(c)
+        {
+            up = leading_visual(c, tab_width);
+            break;
+        }
+    }
+    let mut down = 0;
+    for r in (row + 1..lines.len()).take(BLANK_LOOKAROUND) {
+        if let Some(c) = row_chars(lines, r)
+            && !is_blank(c)
+        {
+            down = leading_visual(c, tab_width);
+            break;
+        }
+    }
+    up.max(down)
+}
+
+/// Columns (char indexes) that should carry a whitespace glyph.
+fn mark_whitespace(
+    chars: &[char],
+    mode: WhitespaceMode,
+    selection: Option<(usize, usize)>,
+    out: &mut Vec<bool>,
+) {
+    out.clear();
+    out.resize(chars.len(), false);
+    if mode == WhitespaceMode::None || chars.is_empty() {
+        return;
+    }
+    let is_ws = |c: char| c == ' ' || c == '\t';
+    let lead = chars.iter().take_while(|c| is_ws(**c)).count();
+    let trail = trailing_start(chars).unwrap_or(chars.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if !is_ws(ch) {
+            continue;
+        }
+        let on = match mode {
+            WhitespaceMode::None => false,
+            WhitespaceMode::All => true,
+            WhitespaceMode::Trailing => i >= trail,
+            WhitespaceMode::Selection => selection.is_some_and(|(a, b)| i >= a && i <= b),
+            WhitespaceMode::Boundary => {
+                // Tabs always show; a single space between words never does.
+                ch == '\t' || i < lead || i >= trail || run_len(chars, i) >= 2
+            }
+        };
+        out[i] = on;
+    }
+}
+
+/// Length of the space run `i` belongs to.
+fn run_len(chars: &[char], i: usize) -> usize {
+    if chars[i] != ' ' {
+        return 1;
+    }
+    let mut a = i;
+    while a > 0 && chars[a - 1] == ' ' {
+        a -= 1;
+    }
+    let mut b = i;
+    while b + 1 < chars.len() && chars[b + 1] == ' ' {
+        b += 1;
+    }
+    b - a + 1
+}
+
+/// Selection columns on `row`, as an inclusive char range. edtui's
+/// `Selection` type isn't re-exported, so this goes through its public
+/// `contains` rather than naming it.
+fn selection_cols(state: &EditorState, row: usize, len: usize) -> Option<(usize, usize)> {
+    let sel = state.selection.as_ref()?;
+    let mut first = None;
+    let mut last = 0;
+    for col in 0..len {
+        if sel.contains(&Index2::new(row, col)) {
+            first.get_or_insert(col);
+            last = col;
+        }
+    }
+    Some((first?, last))
+}
+
+/// Paint the glyph decorations over the cells `EditorView` just drew.
+///
+/// Only touches cells the map resolves, and only when the cell still
+/// holds the symbol the map predicts — if the map and edtui ever
+/// disagree, the pass skips rather than corrupting the pane.
+pub fn paint_glyphs(
+    buf: &mut CellBuffer,
+    area: Rect,
+    map: &ScreenMap,
+    state: &EditorState,
+    opts: &RenderOpts,
+    focused: bool,
+    indent_width: usize,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let lines = &state.lines;
+    let iw = indent_width.max(1);
+    let tab_width = opts.tab_width.max(1);
+    let mut scratch = RowScratch::default();
+    let mut current_row: Option<usize> = None;
+    let mut row_is_first_segment;
+
+    // The indent level the cursor's own block sits at — its guide is
+    // drawn brighter.
+    let active_guide = if opts.indent_guides {
+        let indent = effective_indent(lines, state.cursor.row, tab_width);
+        if indent == 0 {
+            None
+        } else {
+            Some(((indent - 1) / iw) * iw)
+        }
+    } else {
+        None
+    };
+
+    for y in 0..map.len().min(area.height as usize) {
+        let Some(srow) = map.row(y) else { break };
+        row_is_first_segment = current_row != Some(srow.src_row);
+        if row_is_first_segment {
+            current_row = Some(srow.src_row);
+            rebuild_scratch(&mut scratch, state, srow.src_row, opts, iw, tab_width);
+        }
+
+        let sy = area.y + y as u16;
+
+        // Whitespace glyphs and indent guides.
+        if opts.whitespace != WhitespaceMode::None || opts.indent_guides {
+            let chars = row_chars(lines, srow.src_row);
+            for x in 0..area.width as usize {
+                let Some(Some((col, first))) = srow.cells.get(x).copied() else {
+                    continue;
+                };
+                if !first {
+                    continue;
+                }
+                let Some(chars) = chars else { continue };
+                let Some(&ch) = chars.get(col) else { continue };
+                if ch != ' ' && ch != '\t' {
+                    continue;
+                }
+                let visual = scratch.prefix.get(col).copied().unwrap_or(0);
+                let marked = scratch.marks.get(col).copied().unwrap_or(false);
+                // A guide replaces the `·` of a space, never the `→` of a
+                // tab: the tab is a real character, the guide is inferred.
+                // With whitespace glyphs off the guide takes the cell back,
+                // so tab-indented files still get guides.
+                let tab_arrow = ch == '\t' && marked;
+                let guide =
+                    opts.indent_guides && !tab_arrow && scratch.guides.contains(&visual);
+                if !guide && !marked {
+                    continue;
+                }
+                let (glyph, fg) = if guide {
+                    (
+                        GUIDE_GLYPH,
+                        if active_guide == Some(visual) {
+                            ACTIVE_GUIDE_FG
+                        } else {
+                            GLYPH_FG
+                        },
+                    )
+                } else if ch == '\t' {
+                    (TAB_GLYPH, GLYPH_FG)
+                } else {
+                    (SPACE_GLYPH, GLYPH_FG)
+                };
+                let pos = Position::new(area.x + x as u16, sy);
+                let Some(cell) = buf.cell_mut(pos) else {
+                    continue;
+                };
+                // edtui renders a space for both ' ' and each cell of a
+                // tab, so that is what must be there for the map to be
+                // trustworthy.
+                if cell.symbol() != " " {
+                    continue;
+                }
+                cell.set_symbol(glyph);
+                cell.fg = fg;
+            }
+        }
+
+        // Indent guides on a blank line land past end-of-line, where the
+        // map has nothing — paint them by visual column instead. Only
+        // blank lines need this; on a real line every guide column is a
+        // leading-whitespace char the loop above already saw.
+        if opts.indent_guides && row_is_first_segment && scratch.blank {
+            let offset_visual = first_visual_offset(&scratch, srow);
+            for &g in &scratch.guides {
+                if g < offset_visual {
+                    continue;
+                }
+                let x = g - offset_visual;
+                if x >= area.width as usize {
+                    continue;
+                }
+                let pos = Position::new(area.x + x as u16, sy);
+                let Some(cell) = buf.cell_mut(pos) else {
+                    continue;
+                };
+                if cell.symbol() != " " {
+                    continue;
+                }
+                cell.set_symbol(GUIDE_GLYPH);
+                cell.fg = if active_guide == Some(g) {
+                    ACTIVE_GUIDE_FG
+                } else {
+                    GLYPH_FG
+                };
+            }
+        }
+
+        // Cursor line: a band across the whole pane, like VS Code.
+        if opts.cursor_line && focused && srow.src_row == state.cursor.row {
+            for x in 0..area.width {
+                let Some(cell) = buf.cell_mut(Position::new(area.x + x, sy)) else {
+                    continue;
+                };
+                if cell.bg == Color::Reset {
+                    cell.bg = CURSOR_LINE_BG;
+                }
+            }
+        }
+    }
+
+    // Rulers, last: a column tint that yields to anything already
+    // painted (trailing run, DAP line, the cursor band).
+    if !opts.rulers.is_empty() {
+        let h_offset = horizontal_visual_offset(state, opts, map);
+        for &col in &opts.rulers {
+            let col = col as usize;
+            if col < h_offset {
+                continue;
+            }
+            let x = col - h_offset;
+            if x >= area.width as usize {
+                continue;
+            }
+            for y in 0..area.height {
+                let Some(cell) = buf.cell_mut(Position::new(area.x + x as u16, area.y + y)) else {
+                    continue;
+                };
+                if cell.bg == Color::Reset {
+                    cell.bg = RULER_BG;
+                }
+            }
+        }
+    }
+}
+
+/// Visual column the first visible cell of `srow` starts at — non-zero
+/// only when `wrap = false` and the pane is scrolled right.
+fn first_visual_offset(scratch: &RowScratch, srow: &ScreenRow) -> usize {
+    srow.cells
+        .iter()
+        .flatten()
+        .next()
+        .and_then(|(col, _)| scratch.prefix.get(*col).copied())
+        .unwrap_or(0)
+}
+
+fn horizontal_visual_offset(state: &EditorState, opts: &RenderOpts, map: &ScreenMap) -> usize {
+    if opts.wrap {
+        return 0;
+    }
+    let skip = state.viewport_offset().0;
+    if skip == 0 {
+        return 0;
+    }
+    let Some(row) = map.row(0) else { return 0 };
+    let Some(chars) = row_chars(&state.lines, row.src_row) else {
+        return 0;
+    };
+    chars
+        .iter()
+        .take(skip)
+        .map(|c| char_width(*c, opts.tab_width.max(1)))
+        .sum()
+}
+
+fn rebuild_scratch(
+    scratch: &mut RowScratch,
+    state: &EditorState,
+    row: usize,
+    opts: &RenderOpts,
+    iw: usize,
+    tab_width: usize,
+) {
+    let lines = &state.lines;
+    let empty: Vec<char> = Vec::new();
+    let chars = row_chars(lines, row).unwrap_or(&empty);
+    scratch.blank = is_blank(chars);
+
+    scratch.prefix.clear();
+    let mut w = 0;
+    for &ch in chars {
+        scratch.prefix.push(w);
+        w += char_width(ch, tab_width);
+    }
+    scratch.prefix.push(w);
+
+    let selection = if opts.whitespace == WhitespaceMode::Selection {
+        selection_cols(state, row, chars.len())
+    } else {
+        None
+    };
+    mark_whitespace(chars, opts.whitespace, selection, &mut scratch.marks);
+
+    scratch.guides.clear();
+    if opts.indent_guides {
+        let indent = effective_indent(lines, row, tab_width);
+        let mut g = 0;
+        while g < indent {
+            scratch.guides.push(g);
+            g += iw;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

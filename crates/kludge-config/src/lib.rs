@@ -169,6 +169,25 @@ pub struct EditorConfig {
     /// the which-key sheet. `0` opens it at once; a chord typed faster
     /// than this never shows it. Default 300.
     pub which_key_delay_ms: u64,
+    /// Whitespace glyphs: `"none"` / `"boundary"` (default) /
+    /// `"trailing"` / `"selection"` / `"all"`.
+    pub render_whitespace: String,
+    /// Draw `│` indent guides in leading whitespace.
+    pub indent_guides: bool,
+    /// `"auto"` (first indented line decides) or a column count.
+    pub indent_width: String,
+    /// Band the cursor's row in the focused pane.
+    pub cursor_line: bool,
+    /// Flag trailing whitespace with a dark-red background.
+    pub trailing_whitespace: bool,
+    /// Colour `()[]{}` by nesting depth.
+    pub bracket_pairs: bool,
+    /// Columns to tint as ruler guides. Empty disables them.
+    pub rulers: Vec<u16>,
+    /// Cells a tab occupies. edtui's own default is 2; kludge uses 4.
+    pub tab_width: usize,
+    /// Wrap long lines instead of scrolling horizontally.
+    pub wrap: bool,
 }
 
 /// Fallback for `[editor] which_key_delay_ms`, in milliseconds.
@@ -180,6 +199,15 @@ impl Default for EditorConfig {
             leader: "space".into(),
             line_numbers: "absolute".into(),
             which_key_delay_ms: DEFAULT_WHICH_KEY_DELAY_MS,
+            render_whitespace: "boundary".into(),
+            indent_guides: true,
+            indent_width: "auto".into(),
+            cursor_line: true,
+            trailing_whitespace: true,
+            bracket_pairs: true,
+            rulers: vec![100],
+            tab_width: 4,
+            wrap: true,
         }
     }
 }
@@ -190,6 +218,31 @@ impl EditorConfig {
             "space" | "Space" | " " => ' ',
             s => s.chars().next().unwrap_or(' '),
         }
+    }
+
+    /// Complaints about values that parse as TOML but mean nothing.
+    /// The Editor tab falls back to the documented default for each.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        const MODES: [&str; 6] = ["none", "off", "boundary", "trailing", "selection", "all"];
+        let mode = self.render_whitespace.trim().to_ascii_lowercase();
+        if !MODES.contains(&mode.as_str()) {
+            out.push(format!(
+                "[editor] render_whitespace = \"{}\" is not one of none/boundary/trailing/selection/all — using boundary",
+                self.render_whitespace
+            ));
+        }
+        let iw = self.indent_width.trim();
+        if !iw.eq_ignore_ascii_case("auto") && iw.parse::<usize>().ok().filter(|n| *n > 0).is_none()
+        {
+            out.push(format!(
+                "[editor] indent_width = \"{iw}\" is not \"auto\" or a positive integer — using auto"
+            ));
+        }
+        if self.tab_width == 0 {
+            out.push("[editor] tab_width = 0 is not usable — using 4".into());
+        }
+        out
     }
 }
 
@@ -1021,6 +1074,28 @@ line_numbers  = "absolute"
 # Idle delay before a pending chord prefix (<leader>, <leader> D, ...)
 # opens the which-key sheet over the bottom of the tab. 0 = open at once.
 which_key_delay_ms = 300
+# Reading aids. The background tints below (cursor line, trailing
+# whitespace, rulers) are 256-colour indexes picked for a DARK
+# terminal; on a light theme set the ones you don't want to false.
+# Whitespace glyphs: "none" | "boundary" | "trailing" | "selection" | "all".
+render_whitespace  = "boundary"
+# Draw `│` guides in leading whitespace.
+indent_guides      = true
+# "auto" (first indented line decides) or a column count.
+indent_width       = "auto"
+# Band the cursor's row in the focused pane.
+cursor_line        = true
+# Flag trailing whitespace with a dark-red background.
+trailing_whitespace = true
+# Colour ()[]{} by nesting depth; the pair under the cursor is bold.
+bracket_pairs      = true
+# Ruler columns to tint. [] disables them.
+rulers             = [100]
+# Cells a tab occupies. edtui's own default is 2; 4 is what VS Code
+# and most editors assume.
+tab_width          = 4
+# Wrap long lines instead of scrolling horizontally (`:set nowrap`).
+wrap               = true
 
 # Files tab — three-pane yazi-style explorer.
 [explorer]
@@ -1134,6 +1209,7 @@ impl Config {
         let cfg: Config = value
             .try_into()
             .map_err(|e| LoadError::Parse(e.to_string()))?;
+        warnings.extend(cfg.editor.warnings());
         Ok(LoadOutcome { cfg, warnings })
     }
 
@@ -1345,6 +1421,53 @@ mod tests {
         assert_eq!(cfg.router.embeddings.backend, EmbeddingBackend::Ollama);
         assert_eq!(cfg.router.embeddings.model, "nomic-embed-text");
         assert!(cfg.router.embeddings.bundled.auto_fetch);
+    }
+
+    /// Every editor-decoration field defaults as documented, and
+    /// DEFAULT_TOML's `[editor]` block agrees with those defaults.
+    #[test]
+    fn editor_decoration_defaults() {
+        let d = EditorConfig::default();
+        assert_eq!(d.render_whitespace, "boundary");
+        assert!(d.indent_guides);
+        assert_eq!(d.indent_width, "auto");
+        assert!(d.cursor_line);
+        assert!(d.trailing_whitespace);
+        assert!(d.bracket_pairs);
+        assert_eq!(d.rulers, vec![100]);
+        assert_eq!(d.tab_width, 4);
+        assert!(d.wrap);
+        assert!(d.warnings().is_empty());
+
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML must parse");
+        assert_eq!(cfg.editor.render_whitespace, d.render_whitespace);
+        assert_eq!(cfg.editor.rulers, d.rulers);
+        assert_eq!(cfg.editor.tab_width, d.tab_width);
+        assert!(cfg.editor.warnings().is_empty());
+    }
+
+    #[test]
+    fn editor_invalid_render_whitespace_warns() {
+        let cfg: Config = toml::from_str(
+            "[editor]\nrender_whitespace = \"sideways\"\nindent_width = \"wat\"\n",
+        )
+        .unwrap();
+        let w = cfg.editor.warnings();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("render_whitespace"));
+        assert!(w[0].contains("boundary"));
+        assert!(w[1].contains("indent_width"));
+        // The rest of the block keeps its defaults.
+        assert!(cfg.editor.bracket_pairs);
+        assert_eq!(cfg.editor.tab_width, 4);
+    }
+
+    #[test]
+    fn editor_rulers_accept_an_integer_array() {
+        let cfg: Config = toml::from_str("[editor]\nrulers = [80, 120]\n").unwrap();
+        assert_eq!(cfg.editor.rulers, vec![80, 120]);
+        let cfg: Config = toml::from_str("[editor]\nrulers = []\n").unwrap();
+        assert!(cfg.editor.rulers.is_empty());
     }
 
     #[test]

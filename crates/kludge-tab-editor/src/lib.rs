@@ -34,7 +34,9 @@ use ratatui::{
 };
 use serde::{Deserialize, Serialize};
 
-use kludge_buffer::{Buffer, EditOutcome, StatusKind, shared::SharedDocs};
+use kludge_buffer::{
+    Buffer, EditOutcome, IndentWidth, RenderOpts, StatusKind, WhitespaceMode, shared::SharedDocs,
+};
 use kludge_config::Config;
 use kludge_lsp::LspManager;
 use kludge_dap::{
@@ -56,6 +58,12 @@ pub struct EditorTab {
     leader_char: char,
     leader_pending: bool,
     line_numbers: LineNumberMode,
+    /// Decorations applied to every buffer this tab renders. Built from
+    /// `[editor]` at construction, then edited live by `:set`.
+    render_opts: RenderOpts,
+    /// The configured whitespace mode, so `:set list` can restore it
+    /// after a `:set nolist`.
+    configured_whitespace: WhitespaceMode,
     pending_action: Option<TabAction>,
     /// Secondary slot for `IndexProject(root)`. Kept separate from
     /// `pending_action` so a workspace-switch tick that also emits
@@ -242,6 +250,116 @@ pub struct EditorTab {
     /// reads that blob to know which files to open, so letting it go
     /// stale means it opens the wrong set.
     workspace_dirty: bool,
+}
+
+/// What one `:set` argument did to the decoration options.
+#[derive(Debug, PartialEq, Eq)]
+enum SetOutcome {
+    /// Recognised and applied.
+    Applied,
+    /// Recognised but the value made no sense; the options are untouched.
+    Error(String),
+    /// Not a decoration option at all.
+    Unknown,
+}
+
+/// The `:set` state machine for decorations, as a pure function so it
+/// can be tested without standing up an `EditorTab`. Vim spellings plus
+/// the usual short forms; `list` restores the configured mode.
+fn apply_decoration_set(
+    opts: &mut RenderOpts,
+    configured: &mut WhitespaceMode,
+    arg: &str,
+) -> SetOutcome {
+    match arg {
+        // `list` covers both glyph families: the `·`/`→` marks and the
+        // guides that replace them inside leading whitespace. `ig` /
+        // `noig` still control the guides on their own.
+        "list" => {
+            opts.whitespace = *configured;
+            opts.indent_guides = true;
+        }
+        "nolist" => {
+            opts.whitespace = WhitespaceMode::None;
+            opts.indent_guides = false;
+        }
+        "cul" | "cursorline" => opts.cursor_line = true,
+        "nocul" | "nocursorline" => opts.cursor_line = false,
+        "wrap" => opts.wrap = true,
+        "nowrap" => opts.wrap = false,
+        "ig" | "indentguides" => opts.indent_guides = true,
+        "noig" | "noindentguides" => opts.indent_guides = false,
+        "tws" | "trailingwhitespace" => opts.trailing_whitespace = true,
+        "notws" | "notrailingwhitespace" => opts.trailing_whitespace = false,
+        "bp" | "bracketpairs" => opts.bracket_pairs = true,
+        "nobp" | "nobracketpairs" => opts.bracket_pairs = false,
+        _ => {
+            if let Some(v) = arg
+                .strip_prefix("cc=")
+                .or_else(|| arg.strip_prefix("colorcolumn="))
+            {
+                let v = v.trim();
+                if v.is_empty() {
+                    opts.rulers.clear();
+                    return SetOutcome::Applied;
+                }
+                let mut cols = Vec::new();
+                for part in v.split(',') {
+                    match part.trim().parse::<u16>() {
+                        Ok(n) => cols.push(n),
+                        Err(_) => return SetOutcome::Error(format!(":set {arg} — not a column list")),
+                    }
+                }
+                opts.rulers = cols;
+                return SetOutcome::Applied;
+            }
+            if let Some(v) = arg
+                .strip_prefix("ts=")
+                .or_else(|| arg.strip_prefix("tabstop="))
+            {
+                return match v.trim().parse::<usize>() {
+                    Ok(n) if n > 0 && n <= 16 => {
+                        opts.tab_width = n;
+                        SetOutcome::Applied
+                    }
+                    _ => SetOutcome::Error(format!(":set {arg} — tabstop must be 1..16")),
+                };
+            }
+            if let Some(v) = arg
+                .strip_prefix("ws=")
+                .or_else(|| arg.strip_prefix("renderwhitespace="))
+            {
+                return match WhitespaceMode::parse(v.trim()) {
+                    Some(m) => {
+                        *configured = m;
+                        opts.whitespace = m;
+                        SetOutcome::Applied
+                    }
+                    None => SetOutcome::Error(format!(":set {arg} — unknown whitespace mode")),
+                };
+            }
+            return SetOutcome::Unknown;
+        }
+    }
+    SetOutcome::Applied
+}
+
+/// Build the tab's decoration set from `[editor]`. Invalid values fall
+/// back to the documented default here; `EditorConfig::warnings` is what
+/// tells the user about them at load time.
+fn render_opts_from_config(config: &Config) -> RenderOpts {
+    let e = &config.editor;
+    RenderOpts {
+        whitespace: WhitespaceMode::parse_or_default(&e.render_whitespace),
+        indent_guides: e.indent_guides,
+        indent_width: IndentWidth::parse(&e.indent_width).unwrap_or(IndentWidth::Auto),
+        cursor_line: e.cursor_line,
+        trailing_whitespace: e.trailing_whitespace,
+        bracket_pairs: e.bracket_pairs,
+        rulers: e.rulers.clone(),
+        tab_width: if e.tab_width == 0 { 4 } else { e.tab_width },
+        wrap: e.wrap,
+    }
 }
 
 /// Per-breakpoint advanced fields. Plain breakpoints leave all
@@ -453,6 +571,10 @@ impl EditorTab {
             leader_char: config.editor.leader_char(),
             leader_pending: false,
             line_numbers: LineNumberMode::from_config(&config.editor.line_numbers),
+            render_opts: render_opts_from_config(&config),
+            configured_whitespace: WhitespaceMode::parse_or_default(
+                &config.editor.render_whitespace,
+            ),
             pending_action: None,
             pending_index_root: None,
             lsp,
@@ -535,6 +657,20 @@ impl EditorTab {
 
     fn set_status(&mut self, msg: String, kind: StatusKind) {
         self.status = Some((msg, kind));
+    }
+
+    /// Apply one `:set <arg>` against the decoration options. Returns
+    /// false when the argument isn't one of them, so the caller can fall
+    /// through to its own options.
+    fn set_decoration_option(&mut self, arg: &str) -> bool {
+        match apply_decoration_set(&mut self.render_opts, &mut self.configured_whitespace, arg) {
+            SetOutcome::Applied => true,
+            SetOutcome::Error(msg) => {
+                self.set_status(msg, StatusKind::Error);
+                true
+            }
+            SetOutcome::Unknown => false,
+        }
     }
 
     /// Append an empty unnamed scratch buffer and focus it. The label is
@@ -1224,7 +1360,11 @@ impl EditorTab {
                 "nu" | "number" => self.line_numbers = LineNumberMode::Absolute,
                 "nonu" | "nonumber" => self.line_numbers = LineNumberMode::Off,
                 "rnu" | "relativenumber" => self.line_numbers = LineNumberMode::Relative,
-                _ => self.set_status(format!(":set {arg} unknown"), StatusKind::Error),
+                _ => {
+                    if !self.set_decoration_option(arg) {
+                        self.set_status(format!(":set {arg} unknown"), StatusKind::Error);
+                    }
+                }
             }
             return;
         }
@@ -3103,7 +3243,8 @@ impl EditorTab {
                 None => return,
             };
             let line_mode = self.line_numbers;
-            self.render_leaf(frame, area, leaf.id, leaf.buf, true, line_mode);
+            let opts = self.render_opts.clone();
+            self.render_leaf(frame, area, leaf.buf, true, line_mode, &opts);
             return;
         }
 
@@ -3112,9 +3253,10 @@ impl EditorTab {
         let active = self.active_leaf;
         let leaves: Vec<(u32, usize)> = iter_leaves(layout).map(|l| (l.id, l.buf)).collect();
         let line_mode = self.line_numbers;
+        let opts = self.render_opts.clone();
         for (id, buf) in leaves {
             if let Some(r) = rects.get(&id).copied() {
-                self.render_leaf(frame, r, id, buf, id == active, line_mode);
+                self.render_leaf(frame, r, buf, id == active, line_mode, &opts);
             }
         }
     }
@@ -3123,12 +3265,11 @@ impl EditorTab {
         &mut self,
         frame: &mut Frame,
         area: Rect,
-        leaf_id: u32,
         buf_idx: usize,
         focused: bool,
         line_mode: LineNumberMode,
+        opts: &RenderOpts,
     ) {
-        let _ = leaf_id;
         let Some(buf) = self.buffers.get_mut(buf_idx) else { return };
 
         // No outer Block here. The Buffer's own `render_with_focus`
@@ -3151,7 +3292,7 @@ impl EditorTab {
         };
 
         buf.refresh_lsp();
-        buf.render_with_focus(frame, body, focused);
+        buf.render_with_opts(frame, body, focused, opts);
     }
 
     fn render_status(&self, frame: &mut Frame, area: Rect) {
@@ -6120,5 +6261,122 @@ mod which_key_tests {
             assert!(top.contains(&want), "`{want}` missing from LEADER_TREE");
         }
         assert!(LEADER_TREE.iter().all(|(_, d)| d.chars().count() <= 28));
+    }
+}
+
+#[cfg(test)]
+mod set_decoration_tests {
+    use super::*;
+
+    fn fixture() -> (RenderOpts, WhitespaceMode) {
+        let opts = RenderOpts {
+            whitespace: WhitespaceMode::Boundary,
+            indent_guides: true,
+            indent_width: IndentWidth::Auto,
+            cursor_line: true,
+            trailing_whitespace: true,
+            bracket_pairs: true,
+            rulers: vec![100],
+            tab_width: 4,
+            wrap: true,
+        };
+        (opts, WhitespaceMode::Boundary)
+    }
+
+    fn set(arg: &str) -> (RenderOpts, WhitespaceMode, SetOutcome) {
+        let (mut o, mut c) = fixture();
+        let r = apply_decoration_set(&mut o, &mut c, arg);
+        (o, c, r)
+    }
+
+    #[test]
+    fn list_and_nolist_toggle_whitespace() {
+        let (o, _, r) = set("nolist");
+        assert_eq!(r, SetOutcome::Applied);
+        assert_eq!(o.whitespace, WhitespaceMode::None);
+        assert!(!o.indent_guides, "nolist clears the guides too");
+        assert!(set("list").0.indent_guides);
+
+        // `list` restores the configured mode, not a hardcoded one.
+        let (mut o, _) = fixture();
+        let mut c = WhitespaceMode::All;
+        apply_decoration_set(&mut o, &mut c, "nolist");
+        apply_decoration_set(&mut o, &mut c, "list");
+        assert_eq!(o.whitespace, WhitespaceMode::All);
+    }
+
+    #[test]
+    fn cursorline_toggles() {
+        assert!(!set("nocul").0.cursor_line);
+        assert!(set("cul").0.cursor_line);
+        assert!(!set("nocursorline").0.cursor_line);
+    }
+
+    #[test]
+    fn wrap_toggles() {
+        assert!(!set("nowrap").0.wrap);
+        assert!(set("wrap").0.wrap);
+    }
+
+    #[test]
+    fn colorcolumn_sets_and_clears() {
+        let (o, _, r) = set("cc=80,120");
+        assert_eq!(r, SetOutcome::Applied);
+        assert_eq!(o.rulers, vec![80, 120]);
+        assert!(set("cc=").0.rulers.is_empty());
+        assert!(set("colorcolumn=").0.rulers.is_empty());
+    }
+
+    #[test]
+    fn tabstop_sets_width() {
+        assert_eq!(set("ts=8").0.tab_width, 8);
+        assert_eq!(set("tabstop=2").0.tab_width, 2);
+    }
+
+    #[test]
+    fn whitespace_mode_can_be_named() {
+        let (o, c, r) = set("ws=all");
+        assert_eq!(r, SetOutcome::Applied);
+        assert_eq!(o.whitespace, WhitespaceMode::All);
+        assert_eq!(c, WhitespaceMode::All, "`list` should restore this later");
+    }
+
+    /// A bad value reports an error and leaves the options untouched.
+    #[test]
+    fn invalid_values_report_and_change_nothing() {
+        for arg in ["cc=abc", "ts=0", "ts=99", "ws=sideways"] {
+            let (o, c, r) = set(arg);
+            assert!(matches!(r, SetOutcome::Error(_)), "{arg}");
+            let (base, base_c) = fixture();
+            assert_eq!(o, base, "{arg} must not change the options");
+            assert_eq!(c, base_c);
+        }
+    }
+
+    #[test]
+    fn unrelated_options_fall_through() {
+        assert_eq!(set("nu").2, SetOutcome::Unknown);
+        assert_eq!(set("wat").2, SetOutcome::Unknown);
+    }
+
+    #[test]
+    fn config_maps_onto_render_opts() {
+        let mut cfg = Config::default();
+        cfg.editor.render_whitespace = "all".into();
+        cfg.editor.indent_width = "8".into();
+        cfg.editor.rulers = vec![80];
+        cfg.editor.tab_width = 0;
+        let o = render_opts_from_config(&cfg);
+        assert_eq!(o.whitespace, WhitespaceMode::All);
+        assert_eq!(o.indent_width, IndentWidth::Fixed(8));
+        assert_eq!(o.rulers, vec![80]);
+        assert_eq!(o.tab_width, 4, "0 is unusable — fall back to 4");
+
+        // Garbage falls back to the documented defaults.
+        cfg.editor.render_whitespace = "sideways".into();
+        cfg.editor.indent_width = "wat".into();
+        let o = render_opts_from_config(&cfg);
+        assert_eq!(o.whitespace, WhitespaceMode::Boundary);
+        assert_eq!(o.indent_width, IndentWidth::Auto);
     }
 }

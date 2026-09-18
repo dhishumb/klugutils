@@ -1,0 +1,607 @@
+use super::*;
+use edtui::{EditorTheme, EditorView};
+use ratatui::widgets::Widget;
+
+fn state(text: &str) -> EditorState {
+    EditorState::new(Lines::from(text))
+}
+
+fn opts() -> RenderOpts {
+    RenderOpts {
+        whitespace: WhitespaceMode::All,
+        indent_guides: true,
+        indent_width: IndentWidth::Fixed(2),
+        cursor_line: true,
+        trailing_whitespace: true,
+        bracket_pairs: true,
+        rulers: vec![],
+        tab_width: 4,
+        wrap: true,
+    }
+}
+
+/// Render a fixture through the real `EditorView` and hand back the
+/// resulting cell buffer plus the viewport offset edtui settled on.
+fn render_edtui(st: &mut EditorState, area: Rect, wrap: bool, tab_width: usize) -> CellBuffer {
+    let mut buf = CellBuffer::empty(area);
+    let view = EditorView::new(st)
+        .theme(EditorTheme::default().base(Style::default()).hide_status_line())
+        .wrap(wrap)
+        .tab_width(tab_width);
+    Widget::render(view, area, &mut buf);
+    buf
+}
+
+// -------------------------------------------------------------------
+// ScreenMap ≡ EditorView
+// -------------------------------------------------------------------
+
+/// The only fragile piece: assert the map agrees with what edtui really
+/// painted, so an edtui upgrade fails loudly instead of drawing dots in
+/// the wrong column.
+fn assert_map_matches(name: &str, text: &str, cursor: Index2, area: Rect, wrap: bool, tw: usize) {
+    let mut st = state(text);
+    st.cursor = cursor;
+    let buf = render_edtui(&mut st, area, wrap, tw);
+    let map = ScreenMap::build(&st.lines, st.viewport_offset(), area, wrap, tw);
+
+    for y in 0..area.height as usize {
+        for x in 0..area.width as usize {
+            let cell = &buf[(area.x + x as u16, area.y + y as u16)];
+            match map.at(x, y) {
+                Some((row, col, true)) => {
+                    let ch = st.lines.get(RowIndex::new(row)).and_then(|l| l.get(col));
+                    let Some(&ch) = ch else { continue };
+                    if ch == ' ' || ch == '\t' {
+                        continue;
+                    }
+                    assert_eq!(
+                        cell.symbol(),
+                        ch.to_string(),
+                        "{name}: cell ({x},{y}) should show {ch:?} from ({row},{col})"
+                    );
+                }
+                // Continuation cells of a wide char / tab: ratatui
+                // blanks them, nothing to assert.
+                Some((_, _, false)) => {}
+                None => assert_eq!(
+                    cell.symbol(),
+                    " ",
+                    "{name}: cell ({x},{y}) is past end-of-line and should be blank"
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn screen_map_matches_edtui_plain_ascii() {
+    assert_map_matches(
+        "ascii",
+        "fn main() {\n    let x = 1;\n}\n",
+        Index2::new(0, 0),
+        Rect::new(0, 0, 20, 6),
+        true,
+        2,
+    );
+}
+
+#[test]
+fn screen_map_matches_edtui_tabs_width_2() {
+    assert_map_matches(
+        "tabs2",
+        "\tone\n\t\ttwo\nzero\n",
+        Index2::new(0, 0),
+        Rect::new(0, 0, 20, 5),
+        true,
+        2,
+    );
+}
+
+#[test]
+fn screen_map_matches_edtui_tabs_width_4() {
+    assert_map_matches(
+        "tabs4",
+        "\tone\n\t\ttwo\nzero\n",
+        Index2::new(0, 0),
+        Rect::new(0, 0, 20, 5),
+        true,
+        4,
+    );
+}
+
+#[test]
+fn screen_map_matches_edtui_wrapped_long_line() {
+    assert_map_matches(
+        "wrapped",
+        "abcdefghijklmnopqrstuvwxyz0123456789\nshort\n",
+        Index2::new(0, 0),
+        Rect::new(0, 0, 10, 8),
+        true,
+        2,
+    );
+}
+
+#[test]
+fn screen_map_matches_edtui_nowrap_scrolled() {
+    // Cursor far past the right edge: edtui scrolls horizontally and the
+    // map has to reproduce the `col_skips` char skip.
+    assert_map_matches(
+        "nowrap-scrolled",
+        "abcdefghijklmnopqrstuvwxyz0123456789\nshort\n",
+        Index2::new(0, 30),
+        Rect::new(0, 0, 10, 4),
+        false,
+        2,
+    );
+}
+
+#[test]
+fn screen_map_matches_edtui_wide_chars() {
+    assert_map_matches(
+        "wide",
+        "a🦀b é c\nplain\n",
+        Index2::new(0, 0),
+        Rect::new(0, 0, 12, 4),
+        true,
+        2,
+    );
+}
+
+#[test]
+fn screen_map_marks_tab_cells() {
+    let st = state("\tx\n");
+    let map = ScreenMap::build(&st.lines, (0, 0), Rect::new(0, 0, 10, 2), true, 4);
+    assert_eq!(map.at(0, 0), Some((0, 0, true)));
+    assert_eq!(map.at(1, 0), Some((0, 0, false)));
+    assert_eq!(map.at(3, 0), Some((0, 0, false)));
+    assert_eq!(map.at(4, 0), Some((0, 1, true)));
+    assert_eq!(map.at(5, 0), None);
+}
+
+// -------------------------------------------------------------------
+// Whitespace modes
+// -------------------------------------------------------------------
+
+fn marked(text: &str, mode: WhitespaceMode, selection: Option<(usize, usize)>) -> Vec<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    mark_whitespace(&chars, mode, selection, &mut out);
+    out.iter()
+        .enumerate()
+        .filter(|(_, m)| **m)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+#[test]
+fn whitespace_modes() {
+    let line = "  a b  ";
+    assert_eq!(marked(line, WhitespaceMode::Boundary, None), vec![0, 1, 5, 6]);
+    assert_eq!(marked(line, WhitespaceMode::All, None), vec![0, 1, 3, 5, 6]);
+    assert_eq!(marked(line, WhitespaceMode::Trailing, None), vec![5, 6]);
+    assert_eq!(marked(line, WhitespaceMode::None, None), Vec::<usize>::new());
+    assert_eq!(
+        marked(line, WhitespaceMode::Selection, Some((0, 3))),
+        vec![0, 1, 3]
+    );
+}
+
+#[test]
+fn whitespace_boundary_marks_inner_runs_of_two() {
+    assert_eq!(marked("a  b c", WhitespaceMode::Boundary, None), vec![1, 2]);
+    // A tab always shows, even alone between words.
+    assert_eq!(marked("a\tb", WhitespaceMode::Boundary, None), vec![1]);
+}
+
+// -------------------------------------------------------------------
+// Glyph painting
+// -------------------------------------------------------------------
+
+/// Run the full post-pass over a fixture and return the painted cells.
+fn paint(
+    text: &str,
+    cursor: Index2,
+    area: Rect,
+    o: &RenderOpts,
+    focused: bool,
+    iw: usize,
+) -> (CellBuffer, EditorState) {
+    let mut st = state(text);
+    st.cursor = cursor;
+    let mut buf = render_edtui(&mut st, area, o.wrap, o.tab_width);
+    let map = ScreenMap::build(&st.lines, st.viewport_offset(), area, o.wrap, o.tab_width);
+    paint_glyphs(&mut buf, area, &map, &st, o, focused, iw);
+    (buf, st)
+}
+
+fn row_symbols(buf: &CellBuffer, area: Rect, y: u16) -> String {
+    (0..area.width)
+        .map(|x| buf[(area.x + x, area.y + y)].symbol().to_string())
+        .collect()
+}
+
+#[test]
+fn tabs_draw_arrow_then_blanks() {
+    let mut o = opts();
+    o.tab_width = 4;
+    o.indent_guides = false;
+    let area = Rect::new(0, 0, 8, 2);
+    let (buf, _) = paint("\tx\n", Index2::new(1, 0), area, &o, false, 4);
+    assert_eq!(row_symbols(&buf, area, 0), "→   x   ");
+}
+
+#[test]
+fn spaces_draw_middle_dots() {
+    let mut o = opts();
+    o.indent_guides = false;
+    let area = Rect::new(0, 0, 8, 2);
+    let (buf, _) = paint("  a b\n", Index2::new(1, 0), area, &o, false, 2);
+    assert_eq!(row_symbols(&buf, area, 0), "··a·b   ");
+}
+
+/// A tab keeps its `→` even where a guide column lands on it; with
+/// whitespace glyphs off the guide takes the cell back, so tab-indented
+/// files still show guides.
+#[test]
+fn tab_arrow_wins_over_a_guide_unless_glyphs_are_off() {
+    let mut o = opts();
+    o.tab_width = 4;
+    let area = Rect::new(0, 0, 14, 3);
+    let (buf, _) = paint("a\n\t\tb\n", Index2::new(0, 0), area, &o, false, 4);
+    assert_eq!(row_symbols(&buf, area, 1), "\u{2192}   \u{2192}   b     ");
+
+    o.whitespace = WhitespaceMode::None;
+    let (buf, _) = paint("a\n\t\tb\n", Index2::new(0, 0), area, &o, false, 4);
+    assert_eq!(row_symbols(&buf, area, 1), "\u{2502}   \u{2502}   b     ");
+}
+
+#[test]
+fn indent_guides_at_multiples() {
+    let mut o = opts();
+    o.whitespace = WhitespaceMode::None;
+    let area = Rect::new(0, 0, 10, 3);
+    // Indent width 2 → guides at visual columns 0 and 2.
+    let (buf, _) = paint("a\n    b\n", Index2::new(0, 0), area, &o, false, 2);
+    assert_eq!(row_symbols(&buf, area, 1), "│ │ b     ");
+}
+
+#[test]
+fn indent_guides_partial_indent_still_draws_every_multiple() {
+    let mut o = opts();
+    o.whitespace = WhitespaceMode::None;
+    let area = Rect::new(0, 0, 10, 3);
+    // Indent 3 with width 2 → guides at visual columns 0 and 2.
+    let (buf, _) = paint("a\n   b\n", Index2::new(0, 0), area, &o, false, 2);
+    assert_eq!(row_symbols(&buf, area, 1), "\u{2502} \u{2502}b      ");
+}
+
+#[test]
+fn indent_guides_blank_line_inherits_deeper_neighbour() {
+    let mut o = opts();
+    o.whitespace = WhitespaceMode::None;
+    let area = Rect::new(0, 0, 10, 4);
+    // Line 1 is blank but sits between a 2-space and a 4-space line —
+    // it carries the deeper neighbour's guides.
+    let (buf, _) = paint("  a\n\n    b\n", Index2::new(0, 0), area, &o, false, 2);
+    assert_eq!(row_symbols(&buf, area, 1), "│ │       ");
+}
+
+#[test]
+fn indent_guides_active_block_is_brighter() {
+    let mut o = opts();
+    o.whitespace = WhitespaceMode::None;
+    let area = Rect::new(0, 0, 10, 3);
+    let (buf, _) = paint("a\n    b\n", Index2::new(1, 4), area, &o, true, 2);
+    // Cursor line indent is 4 → its block's guide is the one at col 2.
+    assert_eq!(buf[(0, 1)].fg, GLYPH_FG);
+    assert_eq!(buf[(2, 1)].fg, ACTIVE_GUIDE_FG);
+}
+
+#[test]
+fn indent_width_auto_detect() {
+    assert_eq!(detect_indent_width(&Lines::from("a\n  b\n"), 4), 2);
+    assert_eq!(detect_indent_width(&Lines::from("a\n    b\n"), 4), 4);
+    assert_eq!(detect_indent_width(&Lines::from("a\n\tb\n"), 8), 8);
+    assert_eq!(detect_indent_width(&Lines::from("a\nb\n"), 4), 4);
+}
+
+#[test]
+fn cursor_line_spans_full_row() {
+    let mut o = opts();
+    o.whitespace = WhitespaceMode::None;
+    o.indent_guides = false;
+    let area = Rect::new(0, 0, 12, 3);
+    let (buf, _) = paint("aa\nbb\n", Index2::new(1, 0), area, &o, true, 2);
+    for x in 0..area.width {
+        // x == 0 is the cursor cell, which edtui already painted with the
+        // cursor style — the band must not clobber it.
+        if x > 0 {
+            assert_eq!(buf[(x, 1)].bg, CURSOR_LINE_BG, "cell {x} of the cursor row");
+        }
+        assert_eq!(buf[(x, 0)].bg, Color::Reset, "cell {x} of a non-cursor row");
+    }
+
+    // Unfocused panes get no band.
+    let (buf, _) = paint("aa\nbb\n", Index2::new(1, 0), area, &o, false, 2);
+    for x in 1..area.width {
+        assert_eq!(buf[(x, 1)].bg, Color::Reset);
+    }
+}
+
+#[test]
+fn rulers_tint_column() {
+    let mut o = opts();
+    o.whitespace = WhitespaceMode::None;
+    o.indent_guides = false;
+    o.cursor_line = false;
+    o.rulers = vec![6];
+    o.wrap = true;
+    let area = Rect::new(0, 0, 12, 3);
+    let (buf, _) = paint("aa\nbb\n", Index2::new(0, 0), area, &o, false, 2);
+    for y in 0..area.height {
+        assert_eq!(buf[(6, y)].bg, RULER_BG);
+        assert_eq!(buf[(5, y)].bg, Color::Reset);
+    }
+}
+
+#[test]
+fn rulers_not_painted_when_scrolled_out() {
+    let mut o = opts();
+    o.whitespace = WhitespaceMode::None;
+    o.indent_guides = false;
+    o.cursor_line = false;
+    o.rulers = vec![2];
+    o.wrap = false;
+    let area = Rect::new(0, 0, 10, 2);
+    // Cursor past the right edge scrolls the pane; column 2 is off-screen.
+    let text = "abcdefghijklmnopqrstuvwxyz\n";
+    let (buf, st) = paint(text, Index2::new(0, 25), area, &o, false, 2);
+    assert!(st.viewport_offset().0 > 2, "fixture must scroll right");
+    let cursor = st.cursor_screen_position();
+    for y in 0..area.height {
+        for x in 0..area.width {
+            if cursor == Some(Position::new(x, y)) {
+                continue;
+            }
+            assert_eq!(buf[(x, y)].bg, Color::Reset, "cell ({x},{y})");
+        }
+    }
+}
+
+// -------------------------------------------------------------------
+// Highlights — trailing whitespace
+// -------------------------------------------------------------------
+
+fn decor(st: &EditorState, o: &RenderOpts, ext: Option<&str>, focused: bool) -> Vec<Highlight> {
+    let mut cache = BracketCache::new();
+    let rows = 0..st.lines.len();
+    decoration_highlights(st, o, focused, rows, ext, &mut cache, &[])
+}
+
+#[test]
+fn trailing_highlight_covers_exactly_the_run() {
+    let mut o = opts();
+    o.bracket_pairs = false;
+    let st = state("a  \nb\n  \n");
+    let hl = decor(&st, &o, None, true);
+    assert_eq!(hl.len(), 2);
+    assert_eq!(hl[0].start, Index2::new(0, 1));
+    assert_eq!(hl[0].end, Index2::new(0, 2));
+    // A whitespace-only line is all trailing.
+    assert_eq!(hl[1].start, Index2::new(2, 0));
+    assert_eq!(hl[1].end, Index2::new(2, 1));
+}
+
+#[test]
+fn trailing_highlight_skips_insert_mode_cursor_row() {
+    let mut o = opts();
+    o.bracket_pairs = false;
+    let mut st = state("a  \nb  \n");
+    st.mode = EditorMode::Insert;
+    st.cursor = Index2::new(0, 3);
+    let hl = decor(&st, &o, None, true);
+    assert_eq!(hl.len(), 1);
+    assert_eq!(hl[0].start.row, 1);
+
+    // Back in normal mode both rows are flagged.
+    st.mode = EditorMode::Normal;
+    assert_eq!(decor(&st, &o, None, true).len(), 2);
+}
+
+#[test]
+fn existing_highlights_keep_priority() {
+    let mut o = opts();
+    o.bracket_pairs = false;
+    let st = state("a  \n");
+    let diag = Highlight::new(
+        Index2::new(0, 0),
+        Index2::new(0, 2),
+        Style::default().fg(Color::LightRed),
+    );
+    let mut cache = BracketCache::new();
+    let hl = decoration_highlights(&st, &o, true, 0..1, None, &mut cache, &[diag]);
+    assert!(hl.is_empty(), "a diagnostic already covers the run");
+}
+
+// -------------------------------------------------------------------
+// Highlights — brackets
+// -------------------------------------------------------------------
+
+fn bracket_styles(text: &str, ext: Option<&str>, cursor: Index2, focused: bool) -> Vec<(usize, Style)> {
+    let mut o = opts();
+    o.trailing_whitespace = false;
+    let mut st = state(text);
+    st.cursor = cursor;
+    decor(&st, &o, ext, focused)
+        .into_iter()
+        .map(|h| (h.start.col, h.style))
+        .collect()
+}
+
+#[test]
+fn brackets_cycle_by_depth() {
+    let got = bracket_styles("((a)[b]{c})", None, Index2::new(9, 0), false);
+    let cols: Vec<usize> = got.iter().map(|(c, _)| *c).collect();
+    assert_eq!(cols, vec![0, 1, 3, 4, 6, 7, 9, 10]);
+    let fg: Vec<Option<Color>> = got.iter().map(|(_, s)| s.fg).collect();
+    assert_eq!(
+        fg,
+        vec![
+            Some(BRACKET_COLORS[0]),
+            Some(BRACKET_COLORS[1]),
+            Some(BRACKET_COLORS[1]),
+            Some(BRACKET_COLORS[1]),
+            Some(BRACKET_COLORS[1]),
+            Some(BRACKET_COLORS[1]),
+            Some(BRACKET_COLORS[1]),
+            Some(BRACKET_COLORS[0]),
+        ]
+    );
+}
+
+#[test]
+fn brackets_unmatched_closer_is_red() {
+    let got = bracket_styles("a)b", None, Index2::new(5, 0), false);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1.fg, Some(UNMATCHED_BRACKET));
+}
+
+#[test]
+fn brackets_skip_strings_and_comments() {
+    // `(` inside the string and after `//` are not brackets.
+    let got = bracket_styles("let s = \"(a)\"; // (b)\nx(1)\n", Some("rs"), Index2::new(9, 0), false);
+    let rows: Vec<usize> = {
+        let mut o = opts();
+        o.trailing_whitespace = false;
+        let st = state("let s = \"(a)\"; // (b)\nx(1)\n");
+        decor(&st, &o, Some("rs"), false)
+            .into_iter()
+            .map(|h| h.start.row)
+            .collect()
+    };
+    assert_eq!(got.len(), 2, "only the brackets on line 1 are real");
+    assert!(rows.iter().all(|r| *r == 1));
+}
+
+#[test]
+fn brackets_attribute_is_not_a_comment_in_rust() {
+    let got = bracket_styles("#[derive(Debug)]\n", Some("rs"), Index2::new(9, 0), false);
+    let cols: Vec<usize> = got.iter().map(|(c, _)| *c).collect();
+    assert_eq!(cols, vec![1, 8, 14, 15]);
+}
+
+#[test]
+fn brackets_hash_comment_in_python() {
+    let got = bracket_styles("x = 1 # (a)\n", Some("py"), Index2::new(9, 0), false);
+    assert!(got.is_empty());
+}
+
+#[test]
+fn brackets_cursor_pair_is_bold_underlined() {
+    let got = bracket_styles("foo(bar)\n", None, Index2::new(0, 3), true);
+    let bold: Vec<usize> = got
+        .iter()
+        .filter(|(_, s)| s.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED))
+        .map(|(c, _)| *c)
+        .collect();
+    assert_eq!(bold, vec![3, 7]);
+}
+
+#[test]
+fn brackets_cursor_pair_only_when_focused() {
+    let got = bracket_styles("foo(bar)\n", None, Index2::new(0, 3), false);
+    assert!(got.iter().all(|(_, s)| s.add_modifier.is_empty()));
+}
+
+#[test]
+fn bracket_prefix_table_gives_the_right_depth_deep_in_a_file() {
+    let mut text = String::from("fn a() {\n");
+    for i in 0..500 {
+        text.push_str(&format!("    let x{i} = 1;\n"));
+    }
+    text.push_str("    if b {\n        c();\n    }\n}\n");
+    let lines = Lines::from(text.as_str());
+    let mut cache = BracketCache::new();
+    cache.ensure(&lines, Some("rs"));
+    // Inside the fn body, one level deep.
+    assert_eq!(cache.depth_before(300), 1);
+    // Inside the `if` body, two levels deep.
+    assert_eq!(cache.depth_before(503), 2);
+}
+
+#[test]
+fn bracket_cache_does_not_rebuild_while_clean() {
+    let lines = Lines::from("fn a() {}\n");
+    let mut cache = BracketCache::new();
+    cache.ensure(&lines, Some("rs"));
+    assert_eq!(cache.rebuilds(), 1);
+    cache.ensure(&lines, Some("rs"));
+    cache.ensure(&lines, Some("rs"));
+    assert_eq!(cache.rebuilds(), 1);
+    cache.mark_dirty();
+    cache.ensure(&lines, Some("rs"));
+    assert_eq!(cache.rebuilds(), 2);
+}
+
+// -------------------------------------------------------------------
+// Config-facing parsing
+// -------------------------------------------------------------------
+
+#[test]
+fn whitespace_mode_parses() {
+    assert_eq!(WhitespaceMode::parse("all"), Some(WhitespaceMode::All));
+    assert_eq!(WhitespaceMode::parse("Boundary"), Some(WhitespaceMode::Boundary));
+    assert_eq!(WhitespaceMode::parse("bogus"), None);
+    assert_eq!(
+        WhitespaceMode::parse_or_default("bogus"),
+        WhitespaceMode::Boundary
+    );
+}
+
+#[test]
+fn indent_width_parses() {
+    assert_eq!(IndentWidth::parse("auto"), Some(IndentWidth::Auto));
+    assert_eq!(IndentWidth::parse("4"), Some(IndentWidth::Fixed(4)));
+    assert_eq!(IndentWidth::parse("0"), None);
+    assert_eq!(IndentWidth::parse("wat"), None);
+}
+
+#[test]
+fn default_render_opts_draw_nothing() {
+    let o = RenderOpts::default();
+    assert!(!o.glyph_pass_needed());
+    assert!(!o.highlight_pass_needed());
+    assert_eq!(o.tab_width, 2);
+    assert!(o.wrap);
+}
+
+// -------------------------------------------------------------------
+// Cost
+// -------------------------------------------------------------------
+
+/// Not an assertion — prints the microseconds one post-pass costs over a
+/// 200x60 pane. Run with `--nocapture` (and `--release` for a real
+/// number).
+#[test]
+fn bench_paint_glyphs() {
+    let mut text = String::new();
+    for i in 0..4000 {
+        text.push_str(&format!("        let x{i} = foo(bar[i], {{ baz }});  \n"));
+    }
+    let area = Rect::new(0, 0, 200, 60);
+    let mut o = opts();
+    o.rulers = vec![100];
+    let mut st = state(&text);
+    st.cursor = Index2::new(10, 0);
+    let mut buf = render_edtui(&mut st, area, o.wrap, o.tab_width);
+    let map = ScreenMap::build(&st.lines, st.viewport_offset(), area, o.wrap, o.tab_width);
+
+    let n = 200;
+    let t0 = std::time::Instant::now();
+    for _ in 0..n {
+        paint_glyphs(&mut buf, area, &map, &st, &o, true, 4);
+    }
+    let per = t0.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+    println!("bench_paint_glyphs: {per:.1} us per 200x60 post-pass");
+}

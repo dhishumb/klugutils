@@ -72,6 +72,64 @@ store is memory-only — unsaved work still dies with the server.
   storage (e.g. Notes upserts to LanceDB on `:wq`). Used by Notes,
   Git commit message, PR body.
 
+## Decorations (`src/decorations.rs`)
+
+Whitespace glyphs / indent guides / cursor line / trailing whitespace /
+rainbow brackets / rulers. Only the Editor tab asks for them:
+`Buffer::render_with_opts(frame, area, focused, opts)` takes a
+`RenderOpts`, and `Buffer::render` / `render_with_focus` pass
+`RenderOpts::default()`, which is every feature off plus edtui's own
+`tab_width: 2` / `wrap: true`. That default is what keeps the git
+commit / PR / notes editors pixel-identical —
+`host_render_matches_pre_decorations_snapshot` in `buffer.rs` pins it
+to a snapshot taken before decorations existed.
+
+**Two mechanisms, chosen by what the feature changes.**
+
+- **Style only → an `edtui::Highlight`** appended before the
+  `EditorView` render and truncated back off after (trailing
+  whitespace, bracket colours). Document coordinates are wrap-aware for
+  free, and edtui already splits syntax spans around highlights.
+- **A different symbol → a post-pass over the ratatui cells**
+  (`·`, `→`, guide `│`, the cursor band, the ruler tint). A
+  `Highlight` cannot change a symbol, so this needs a screen map:
+  which source `(row, col)` each cell shows.
+
+**The screen map replicates edtui's layout, and a test proves it.**
+`ScreenMap::build` re-implements `wrap_spans`' greedy break rule
+(break when `width + char_width(ch) > max_width`, `char_width` =
+`tab_width` for `\t`, else unicode width) and, for `wrap = false`, the
+`col_skips` *char* skip. `decorations::tests::screen_map_matches_edtui_*`
+renders each fixture through the real `EditorView` into a
+`ratatui::buffer::Buffer` and asserts every resolved cell's symbol —
+so an edtui upgrade fails loudly instead of drawing dots in the wrong
+column. Fixtures: plain ASCII, tabs at width 2 and 4, a wrapped long
+line, a `nowrap` line scrolled right, and one with `🦀` + `é`.
+
+The map assumes the `EditorView` is given the rect with **no** edtui
+block, status line or line-number gutter — kludge draws its own gutter,
+so `content_main == area` inside edtui. If that ever changes, the map
+has to subtract the gutter.
+
+Two edtui facts worth knowing before touching this:
+
+- With a syntax highlighter (kludge's normal case) a *later* highlight
+  overrides an earlier one, and it replaces the **whole** style, not
+  just the fields it sets. Without one, the *first* match wins. Because
+  of that, `decoration_highlights` takes the buffer's existing
+  highlights and skips any position they already cover, so LSP
+  diagnostics keep priority either way — and the cursor-line band is
+  done in the post-pass, not as a highlight, so it can't wipe out the
+  syntax foreground of the row it sits on.
+- The post-pass only writes a cell when the cell still holds the symbol
+  the map predicts, and only sets a background where the existing one
+  is `Color::Reset`. That is what keeps the cursor block, DAP line
+  tints and diagnostics intact.
+
+`decor_dirty` is set wherever `Buffer` mutates text; it's what makes
+the bracket-depth prefix table (`O(file)`) rescan. Over-setting is
+cheap — a missed set costs a stale colour, never a crash.
+
 ## Markdown formatter helpers
 
 Pure functions on `Buffer` for the four toggle commands:

@@ -191,6 +191,32 @@ Auto-detected from project markers when `command` is empty:
 | `max_retries_per_step` | int     | `3`     | Retries on test-failure feedback                    |
 | `fail_open`            | bool    | `true`  | Continue past a step that exhausts retries (logged) |
 
+## `[editor]`
+
+| Key                   | Type     | Default      | Effect                                                             |
+| --------------------- | -------- | ------------ | ------------------------------------------------------------------ |
+| `leader`              | string   | `"space"`    | Pane-navigation leader key                                          |
+| `line_numbers`        | string   | `"absolute"` | `"absolute"` / `"relative"` / `"off"`                               |
+| `render_whitespace`   | string   | `"boundary"` | `none` / `boundary` / `trailing` / `selection` / `all`              |
+| `indent_guides`       | bool     | `true`       | `│` guides in leading whitespace                                    |
+| `indent_width`        | string   | `"auto"`     | `"auto"` (first indented line decides) or a column count            |
+| `cursor_line`         | bool     | `true`       | Band the cursor's row in the focused pane                           |
+| `trailing_whitespace` | bool     | `true`       | Dark-red tint on trailing runs                                      |
+| `bracket_pairs`       | bool     | `true`       | Colour `()[]{}` by depth; the cursor's pair is bold + underlined    |
+| `rulers`              | int list | `[100]`      | Ruler columns to tint; `[]` disables                                |
+| `tab_width`           | int      | `4`          | Cells a tab occupies (edtui's own default is 2)                     |
+| `wrap`                | bool     | `true`       | Wrap long lines instead of scrolling horizontally                   |
+
+The background tints (cursor line `Indexed(236)`, trailing whitespace
+`Indexed(52)`, rulers `Indexed(235)`) are **picked for a dark
+terminal**. On a light theme, set the ones you don't want to `false`;
+a `[editor.colors]` table is a follow-up, not shipped here.
+
+`render_whitespace` and `indent_width` warn at load time when the value
+isn't recognised and fall back to `boundary` / `auto`. Every key has a
+runtime `:set` equivalent — see the [Editor tab
+guide](../../crates/kludge-tab-editor/CLAUDE.md).
+
 ## Rules files (`rules.toml`)
 
 Separate files, loaded together with project winning. See the

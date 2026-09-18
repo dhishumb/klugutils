@@ -4,8 +4,12 @@
 //! highlighting, and an LSP bridge for diagnostics.
 
 mod buffer;
+pub mod decorations;
 pub mod shared;
 
 pub use buffer::{Buffer, EditOutcome, PendingJump, StatusKind, editor_command};
+pub use decorations::{
+    BracketCache, IndentWidth, RenderOpts, ScreenMap, WhitespaceMode, detect_indent_width,
+};
 pub use shared::{DocEntry, DocStore, SharedDocs, new_shared_docs};
 

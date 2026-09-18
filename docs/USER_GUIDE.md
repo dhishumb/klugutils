@@ -74,6 +74,19 @@ Editor and DB tabs aren't covered in their own
 guide files yet — see the relevant sections in the top-level
 [`../README.md`](../README.md).
 
+### Editor decorations
+
+The Editor tab draws spaces as `·`, tabs as `→`, `│` indent guides,
+a band on the cursor's row, a dark-red tint on trailing whitespace,
+`()[]{}` coloured by nesting depth, and a ruler at column 100. Tune
+them under `[editor]` in `~/.kludge/config.toml` (see the
+[config guide](guides/config.md#editor)) or toggle them for the
+session with `:set list` / `nolist`, `:set cul` / `nocul`,
+`:set cc=80,120` / `cc=`, `:set ts=4`, `:set wrap` / `nowrap`.
+
+The background tints are picked for a **dark terminal**. On a light
+theme set `cursor_line`, `trailing_whitespace` and `rulers` off.
+
 ## Where things live on disk
 
 | Path                              | What                                            |
