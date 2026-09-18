@@ -52,6 +52,10 @@ pub enum Action {
     /// keymaps can bind this with `"palette"` so a remap to e.g.
     /// `Ctrl+Space` works without losing the default.
     Palette,
+    /// Pin the which-key sheet for the level that's pending (or the
+    /// `<leader>` sheet when nothing is). Pressing it again closes it.
+    /// Bound as `"which_key.pin"`; also the palette word `keys`.
+    WhichKey,
 }
 
 /// Loaded keymap. Lookups are by `(KeyCode, KeyModifiers)` — we strip
@@ -159,6 +163,7 @@ const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps — additive overlay on t
 #   tab.prev          — previous kludge tab
 #   tab.1 .. tab.9    — jump to tab N
 #   palette           — open the cross-app command palette (Alt+P built-in)
+#   which_key.pin     — pin the which-key chord sheet (palette word `keys`)
 #
 # Per-tab keys (vim motions, `:wq`, fold chords, the diff pane's `za`,
 # the editor's `<leader> e`, etc.) are NOT remappable from this file —
@@ -313,9 +318,10 @@ fn parse_action(s: &str) -> Result<Action, String> {
         "tab.next" => Action::TabNext,
         "tab.prev" => Action::TabPrev,
         "palette" => Action::Palette,
+        "which_key.pin" => Action::WhichKey,
         other => {
             return Err(format!(
-                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / palette)"
+                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / palette / which_key.pin)"
             ));
         }
     })

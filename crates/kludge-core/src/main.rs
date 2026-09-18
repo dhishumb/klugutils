@@ -15,6 +15,7 @@ mod runtime;
 mod server;
 mod sysmon;
 mod term;
+mod whichkey;
 
 use std::sync::Arc;
 

@@ -42,7 +42,10 @@ use kludge_dap::{
 };
 use std::sync::mpsc as std_mpsc;
 use kludge_storage::KvStore;
-use kludge_tab_api::{Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabAction, TabRole};
+use kludge_tab_api::{
+    Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabAction, TabRole, WhichKeySheet,
+    which_key_rows,
+};
 
 pub struct EditorTab {
     buffers: Vec<Buffer>,
@@ -2663,6 +2666,19 @@ impl Tab for EditorTab {
         ]
     }
 
+    /// The leader level this tab has pending, for the shell's which-key
+    /// sheet. The editor captures input, so the shell can't see this
+    /// state any other way.
+    fn which_key(&self) -> Option<WhichKeySheet> {
+        let path = leader_level(
+            self.leader_pending,
+            self.leader_w_pending,
+            self.leader_d_pending,
+            self.leader_t_pending,
+        )?;
+        Some(leader_sheet(self.leader_char, self.explorer_focused, path))
+    }
+
     fn chat_context(&self) -> Option<ChatContext> {
         let buf = self.buffers.get(self.active_buf_idx()?)?;
         let dirty_marker = if buf.dirty { " (dirty)" } else { "" };
@@ -2690,6 +2706,55 @@ impl Tab for EditorTab {
         })
     }
 }
+
+/// Every chord `handle_leader_key` acts on, as whitespace-separated
+/// tokens. This is the canonical table behind the which-key sheet —
+/// `?`'s help sections stay prose, this stays exact. Descriptions are
+/// kept under ~28 chars so a column still fits a narrow terminal.
+const LEADER_TREE: &[(&str, &str)] = &[
+    ("c", "cycle chat pane"),
+    ("s", "cycle inline terminal"),
+    ("i", "focus chat input"),
+    ("e", "toggle explorer sidebar"),
+    ("z", "maximize active pane"),
+    ("d", "go to definition"),
+    ("a", "code actions"),
+    ("n", "next pane"),
+    ("p", "previous pane"),
+    ("o", "toggle debug panel"),
+    ("Tab", "next pane"),
+    ("1-9", "jump to kludge tab"),
+    ("h/j/k/l", "focus pane in direction"),
+    ("w n", "next workspace"),
+    ("w p", "previous workspace"),
+    ("t s", "add tests + format"),
+    ("D b", "toggle breakpoint"),
+    ("D c", "continue / launch"),
+    ("D n", "step over"),
+    ("D i", "step into"),
+    ("D o", "step out"),
+    ("D s", "stop debugging"),
+    ("D p", "toggle debug panel"),
+    ("D v", "focus variables"),
+    ("D t", "focus trace output"),
+    ("D f", "focus call stack"),
+    ("D w", "focus watches"),
+    ("D x", "exception filters"),
+    ("D z", "zoom focused pane"),
+];
+
+/// The leader chords that mean something while the explorer sidebar has
+/// focus — a strict subset (`handle_leader_key_explorer`), so the sheet
+/// doesn't promise pane navigation that won't fire from there.
+const EXPLORER_LEADER_TREE: &[(&str, &str)] = &[
+    ("c", "cycle chat pane"),
+    ("s", "cycle inline terminal"),
+    ("l", "leave explorer → panes"),
+    ("e", "toggle explorer sidebar"),
+];
+
+/// Group names for the two-stage chords, keyed by the prefix path.
+const LEADER_GROUPS: &[(&str, &str)] = &[("w", "workspace"), ("D", "debug"), ("t", "test")];
 
 impl EditorTab {
     fn handle_leader_key(&mut self, code: KeyCode) -> bool {
@@ -5894,5 +5959,166 @@ impl SerializedTree {
                 second: Box::new(second.to_runtime(alloc)),
             }),
         }
+    }
+}
+
+/// Which level of the leader tree is pending, as a path into
+/// [`LEADER_TREE`]. `None` means nothing is pending.
+///
+/// Pure so the which-key level can be tested without a live
+/// `EditorTab` — building one needs an `LspManager`, a `KvStore` and a
+/// tokio handle, and CLAUDE.md's keychord rule says to unit-test the
+/// state machine rather than black-box it through a pty.
+fn leader_level(
+    pending: bool,
+    w_pending: bool,
+    d_pending: bool,
+    t_pending: bool,
+) -> Option<&'static [&'static str]> {
+    // Deepest pending flag wins: the two-stage chords are only ever set
+    // by a key that already consumed the bare leader.
+    if d_pending {
+        Some(&["D"])
+    } else if w_pending {
+        Some(&["w"])
+    } else if t_pending {
+        Some(&["t"])
+    } else if pending {
+        Some(&[])
+    } else {
+        None
+    }
+}
+
+/// Build the sheet for one leader level. `explorer_focused` swaps in the
+/// sidebar's smaller chord set at the top level.
+fn leader_sheet(leader_char: char, explorer_focused: bool, path: &[&str]) -> WhichKeySheet {
+    let tree = if explorer_focused && path.is_empty() {
+        EXPLORER_LEADER_TREE
+    } else {
+        LEADER_TREE
+    };
+    let mut level = String::from("leader");
+    let mut title = if leader_char == ' ' {
+        "Space".to_string()
+    } else {
+        leader_char.to_string()
+    };
+    for tok in path {
+        level.push('/');
+        level.push_str(tok);
+        title.push(' ');
+        title.push_str(tok);
+    }
+    let joined = path.join(" ");
+    if let Some((_, name)) = LEADER_GROUPS.iter().find(|(g, _)| *g == joined) {
+        title.push_str("  ");
+        title.push_str(name);
+    }
+    WhichKeySheet {
+        level,
+        title,
+        footer: "Esc  cancel".into(),
+        entries: which_key_rows(tree, LEADER_GROUPS, path),
+        pin: false,
+    }
+}
+
+#[cfg(test)]
+mod which_key_tests {
+    use super::*;
+
+    fn keys(sheet: &WhichKeySheet) -> Vec<&str> {
+        sheet.entries.iter().map(|e| e.key.as_str()).collect()
+    }
+
+    #[test]
+    fn no_level_at_rest() {
+        assert!(leader_level(false, false, false, false).is_none());
+    }
+
+    #[test]
+    fn leader_pending_is_the_top_level() {
+        let path = leader_level(true, false, false, false).expect("top level");
+        assert!(path.is_empty());
+        let sheet = leader_sheet(' ', false, path);
+        assert_eq!(sheet.level, "leader");
+        assert_eq!(sheet.title, "Space");
+        assert_eq!(sheet.footer, "Esc  cancel");
+        assert!(!sheet.pin);
+        let ks = keys(&sheet);
+        for want in ["c", "s", "i", "D", "w", "t", "1-9", "h/j/k/l"] {
+            assert!(ks.contains(&want), "missing `{want}` in {ks:?}");
+        }
+        // Group keys are prefix rows, spelled doom's way.
+        let d = sheet.entries.iter().find(|e| e.key == "D").unwrap();
+        assert!(d.prefix && d.desc == "+debug", "{d:?}");
+        let w = sheet.entries.iter().find(|e| e.key == "w").unwrap();
+        assert!(w.prefix && w.desc == "+workspace", "{w:?}");
+        let t = sheet.entries.iter().find(|e| e.key == "t").unwrap();
+        assert!(t.prefix && t.desc == "+test", "{t:?}");
+        // And an action key is not.
+        assert!(!sheet.entries.iter().find(|e| e.key == "c").unwrap().prefix);
+    }
+
+    #[test]
+    fn debug_level_has_its_own_rows_and_title() {
+        let path = leader_level(false, false, true, false).expect("debug level");
+        assert_eq!(path, ["D"]);
+        let sheet = leader_sheet(' ', false, path);
+        assert_eq!(sheet.level, "leader/D");
+        assert_eq!(sheet.title, "Space D  debug");
+        let ks = keys(&sheet);
+        assert!(ks.contains(&"b"), "{ks:?}");
+        assert!(ks.contains(&"z"), "{ks:?}");
+        // Nothing from the level above leaks in.
+        assert!(!ks.contains(&"1-9"), "{ks:?}");
+        assert!(sheet.entries.iter().all(|e| !e.prefix));
+    }
+
+    #[test]
+    fn workspace_and_test_levels() {
+        let sheet = leader_sheet(' ', false, leader_level(false, true, false, false).unwrap());
+        assert_eq!(sheet.level, "leader/w");
+        assert_eq!(sheet.title, "Space w  workspace");
+        assert_eq!(keys(&sheet), vec!["n", "p"]);
+        let sheet = leader_sheet(' ', false, leader_level(false, false, false, true).unwrap());
+        assert_eq!(sheet.level, "leader/t");
+        assert_eq!(keys(&sheet), vec!["s"]);
+    }
+
+    #[test]
+    fn the_level_goes_away_once_the_chord_resolves() {
+        // `<leader> D` is pending …
+        assert!(leader_level(false, false, true, false).is_some());
+        // … and `b` clears every flag, so nothing is pending.
+        assert!(leader_level(false, false, false, false).is_none());
+    }
+
+    #[test]
+    fn the_explorer_sidebar_shows_only_the_chords_it_handles() {
+        let sheet = leader_sheet(' ', true, &[]);
+        assert_eq!(keys(&sheet), vec!["c", "e", "l", "s"]);
+    }
+
+    #[test]
+    fn a_non_space_leader_spells_itself() {
+        let sheet = leader_sheet(',', false, &["D"]);
+        assert_eq!(sheet.title, ", D  debug");
+    }
+
+    #[test]
+    fn every_leader_chord_is_declared() {
+        // The tree is the sheet's source of truth, so a chord added to
+        // `handle_leader_key` without a row here would be invisible.
+        // Spot-check the ones that have no `?` help entry of their own.
+        let top: Vec<&str> = LEADER_TREE
+            .iter()
+            .map(|(c, _)| c.split_whitespace().next().unwrap())
+            .collect();
+        for want in ["c", "s", "i", "e", "z", "d", "a", "n", "p", "o", "Tab", "1-9", "h/j/k/l"] {
+            assert!(top.contains(&want), "`{want}` missing from LEADER_TREE");
+        }
+        assert!(LEADER_TREE.iter().all(|(_, d)| d.chars().count() <= 28));
     }
 }

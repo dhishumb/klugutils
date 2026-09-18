@@ -114,6 +114,25 @@ These work from any tab when no widget is capturing input.
 There are intentionally no `Ctrl-` shortcuts — kludge runs inside zellij
 and Ctrl combos collide with the multiplexer.
 
+### The which-key sheet
+
+Press a chord prefix — `<leader>` (Space by default), or one of the
+editor's `<leader> w` / `<leader> D` / `<leader> t` groups — and pause.
+After 300 ms a sheet opens over the bottom of the tab listing every key
+that means something from there, `key → what it does`, with keys that
+open another group spelled `D → +debug`. Walk deeper and the sheet
+follows; complete the chord and it closes. `Esc` closes it without
+doing anything. Type the chord at your usual speed and you never see
+it.
+
+- `[editor] which_key_delay_ms` in `~/.kludge/config.toml` sets the
+  pause; `0` opens the sheet immediately.
+- The palette word `keys` (`Alt+P`, then type `keys`) pins the sheet
+  open until you pick something or press `Esc`. Bindable from
+  `~/.kludge/keymaps.toml` as `which_key.pin`.
+- It doesn't replace `?`. `?` answers "I know what I want, not where
+  it is"; the sheet answers "I know the noun, not the letter."
+
 ## Reporting issues
 
 Open one at <https://github.com/dhishumb/kludge/issues>.

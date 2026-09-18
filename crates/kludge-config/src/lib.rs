@@ -165,13 +165,21 @@ pub struct EditorConfig {
     /// `"absolute"` (default), `"relative"`, or `"off"`. Controls the
     /// gutter shown next to each buffer.
     pub line_numbers: String,
+    /// Idle delay, in milliseconds, before a pending chord prefix opens
+    /// the which-key sheet. `0` opens it at once; a chord typed faster
+    /// than this never shows it. Default 300.
+    pub which_key_delay_ms: u64,
 }
+
+/// Fallback for `[editor] which_key_delay_ms`, in milliseconds.
+pub const DEFAULT_WHICH_KEY_DELAY_MS: u64 = 300;
 
 impl Default for EditorConfig {
     fn default() -> Self {
         Self {
             leader: "space".into(),
             line_numbers: "absolute".into(),
+            which_key_delay_ms: DEFAULT_WHICH_KEY_DELAY_MS,
         }
     }
 }
@@ -1010,6 +1018,9 @@ repos = []
 leader        = "space"
 # "absolute" (default), "relative", "off".
 line_numbers  = "absolute"
+# Idle delay before a pending chord prefix (<leader>, <leader> D, ...)
+# opens the which-key sheet over the bottom of the tab. 0 = open at once.
+which_key_delay_ms = 300
 
 # Files tab — three-pane yazi-style explorer.
 [explorer]
@@ -1118,6 +1129,8 @@ impl Config {
             }
         }
 
+        sanitize_which_key_delay(&mut value, &mut warnings);
+
         let cfg: Config = value
             .try_into()
             .map_err(|e| LoadError::Parse(e.to_string()))?;
@@ -1161,6 +1174,24 @@ impl Config {
         }
         self.agents.first().map(|a| a.name.clone())
     }
+}
+
+/// `[editor] which_key_delay_ms` must be a non-negative integer. A
+/// negative or non-integer value would abort the whole deserialize, so
+/// drop the key (the `EditorConfig` default then applies) and warn.
+fn sanitize_which_key_delay(value: &mut toml::Value, warnings: &mut Vec<String>) {
+    let Some(editor) = value.get_mut("editor").and_then(|e| e.as_table_mut()) else {
+        return;
+    };
+    let bad = match editor.get("which_key_delay_ms") {
+        None => return,
+        Some(toml::Value::Integer(n)) if *n >= 0 => return,
+        Some(v) => v.to_string(),
+    };
+    editor.remove("which_key_delay_ms");
+    warnings.push(format!(
+        "[editor] which_key_delay_ms must be a non-negative integer (got {bad}); using {DEFAULT_WHICH_KEY_DELAY_MS}"
+    ));
 }
 
 enum LoadError {
@@ -1212,6 +1243,56 @@ mod tests {
         assert!(s.contains("c = \"keep\""), "untouched scalar should remain: {s}");
         assert!(s.contains("e = false"), "nested override should win: {s}");
         assert!(s.contains("f = \"new\""), "new nested key should be added: {s}");
+    }
+
+    #[test]
+    fn which_key_delay_defaults_to_300() {
+        assert_eq!(
+            EditorConfig::default().which_key_delay_ms,
+            DEFAULT_WHICH_KEY_DELAY_MS
+        );
+        let cfg: Config = toml::from_str("[editor]\nleader = \"space\"\n").unwrap();
+        assert_eq!(cfg.editor.which_key_delay_ms, 300);
+    }
+
+    #[test]
+    fn which_key_delay_accepts_zero() {
+        let mut v: toml::Value =
+            toml::from_str("[editor]\nwhich_key_delay_ms = 0\n").unwrap();
+        let mut warnings = Vec::new();
+        sanitize_which_key_delay(&mut v, &mut warnings);
+        assert!(warnings.is_empty());
+        let cfg: Config = v.try_into().unwrap();
+        assert_eq!(cfg.editor.which_key_delay_ms, 0);
+    }
+
+    #[test]
+    fn which_key_delay_rejects_negative_and_keeps_the_default() {
+        let mut v: toml::Value =
+            toml::from_str("[editor]\nwhich_key_delay_ms = -1\n").unwrap();
+        let mut warnings = Vec::new();
+        sanitize_which_key_delay(&mut v, &mut warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("which_key_delay_ms"));
+        let cfg: Config = v.try_into().unwrap();
+        assert_eq!(cfg.editor.which_key_delay_ms, DEFAULT_WHICH_KEY_DELAY_MS);
+    }
+
+    #[test]
+    fn which_key_delay_rejects_a_non_integer() {
+        let mut v: toml::Value =
+            toml::from_str("[editor]\nwhich_key_delay_ms = \"fast\"\n").unwrap();
+        let mut warnings = Vec::new();
+        sanitize_which_key_delay(&mut v, &mut warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let cfg: Config = v.try_into().unwrap();
+        assert_eq!(cfg.editor.which_key_delay_ms, DEFAULT_WHICH_KEY_DELAY_MS);
+    }
+
+    #[test]
+    fn default_toml_parses_with_the_which_key_delay() {
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
+        assert_eq!(cfg.editor.which_key_delay_ms, 300);
     }
 
     #[test]

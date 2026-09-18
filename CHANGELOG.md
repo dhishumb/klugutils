@@ -4,6 +4,37 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Which-key sheet.** Pause with a chord prefix pending — `<leader>`
+  in the shell, or the editor's `<leader> w` / `<leader> D` /
+  `<leader> t` groups — and a sheet opens over the bottom of the tab
+  listing every key that means something from there, `key → what it
+  does`, with group keys spelled doom-style (`D → +debug`). It follows
+  you deeper, closes when the chord resolves, and nothing under it
+  relayouts. Typed at speed, it never appears. The `?` modal is
+  unchanged: `?` answers "I know what I want, not where it is", the
+  sheet answers "I know the noun, not the letter."
+  - `[editor] which_key_delay_ms` (default 300, `0` = open at once).
+  - Palette word `keys` / keymaps action `which_key.pin` pins the
+    sheet; `Esc` or `keys` again closes it.
+  - `Esc` while the sheet is up cancels the pending leader instead of
+    replaying it to the tab. With the sheet hidden (fast typing), the
+    old replay behaviour is unchanged.
+  - Idle cost is zero: the event loop only shortens its poll timeout
+    while a chord is actually pending.
+  - New `Tab::which_key` reports a tab's pending level; tabs that
+    capture input own `<leader>` themselves, so the shell can't see it
+    any other way.
+
+### Fixed
+
+- `CLAUDE.md` still documented `Tab::reserves_key`, removed in v3.0
+  when the leader became speculative. Replaced with the rule that
+  actually holds.
+
 ## [3.1.0] — 2026-09-17
 
 Fixes from testing the daemon on a real workload.

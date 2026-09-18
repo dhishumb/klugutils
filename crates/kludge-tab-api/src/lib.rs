@@ -17,6 +17,12 @@ use std::sync::Arc;
 use crossterm::event::Event;
 use ratatui::{Frame, layout::Rect};
 
+pub mod whichkey;
+pub use whichkey::{
+    WhichKeyEntry, WhichKeySheet, WkLayout, WkOp, WK_COL_GAP, sort_key, wk_transition,
+    which_key_layout, which_key_rows,
+};
+
 /// Per-session working context — the directory and shell a session was
 /// launched from.
 ///
@@ -260,6 +266,18 @@ pub trait Tab {
     /// Full keybind reference shown in the `?` help overlay.
     fn help_sections(&self) -> Vec<HelpSection> {
         Vec::new()
+    }
+
+    /// The chord level this tab currently has pending, if any.
+    ///
+    /// The shell owns the which-key clock and reads this after every
+    /// key event: `None` means nothing is pending, `Some(sheet)` names
+    /// the level (`"leader"`, `"leader/D"`) and carries the rows to
+    /// draw. Tabs that capture input own `<leader>` themselves, so
+    /// their pending state is invisible to the shell without this hook.
+    /// Build the rows with [`which_key_rows`]; do no I/O here.
+    fn which_key(&self) -> Option<WhichKeySheet> {
+        None
     }
 
     /// Snapshot of state the chat agent should know about when answering

@@ -181,6 +181,11 @@ pub fn build_entries(
             kind: PaletteKind::App(Action::TabPrev),
         },
         PaletteEntry {
+            label: "keys — pin the which-key sheet".into(),
+            hint: "chord sheet for the current level (Esc closes)".into(),
+            kind: PaletteKind::App(Action::WhichKey),
+        },
+        PaletteEntry {
             label: "Quit kludge".into(),
             hint: "q (also :q from editor empty state)".into(),
             kind: PaletteKind::App(Action::Quit),

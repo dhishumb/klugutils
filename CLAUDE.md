@@ -270,9 +270,19 @@ default). The shell owns it for tabs that don't capture input; the
 editor owns it when buffers are open and posts `TabAction::CycleChat` /
 `CycleTerminal` back, so the same chord works either way.
 
-One exception: a tab can claim the prefix key via `Tab::reserves_key`
-when it acts on the bare press. The Files tab does, because `Space`
-marks the entry under the cursor — so use `\` / `` ` `` there.
+The prefix is **speculative**: pressing it arms a pending state and the
+shell waits for the second key. `c`/`s` complete the chord; anything
+else means the leader was the tab's own binding, so the shell replays
+one leader keystroke to the tab and then handles the key. That is why
+`Space` still marks on the Files tab, and why tabs bind the bare key
+normally — no opt-out is needed.
+
+Pause with a prefix pending and the **which-key sheet** opens over the
+bottom of the tab after `[editor] which_key_delay_ms` (300 ms; `0`
+opens at once), listing every key that means something from here. Walk
+deeper and it follows; complete the chord and it closes. While it is
+up, `Esc` closes it *without* replaying the leader; typed fast, nothing
+changes. Tabs report their pending level via `Tab::which_key`.
 
 Chat and the inline terminal both start hidden; a fresh session is all
 tab.
@@ -291,6 +301,10 @@ category, or type to fuzzy-search every binding with matched characters
 highlighted; an embedding pass appends `~related` bindings the fuzzy
 match missed, when an embedding backend is reachable. `Tab::hints()`
 still feeds the modal — it becomes the "<Tab> — most used" category.
+What the bar used to be *good* at — "which key, from here?" — is the
+which-key sheet: a pending chord prefix opens it over the bottom of the
+tab after a short pause, costing nothing the rest of the time. The `?`
+modal is unchanged.
 
 ## Adding a new tab
 
@@ -323,11 +337,15 @@ them, generalised. Check these before claiming daemon code works.
   Putting `ctx_jobs` on the shared pane handed `!grep` output to
   whichever session ticked first; bootstrapping `Rules` from the
   server's cwd gave every repo the first repo's lints.
-- **Every tab that binds a bare key the shell uses as a chord prefix
-  must override `Tab::reserves_key`.** The prefix is speculative — the
-  shell can't know a second key is coming — so a tab acting on the bare
-  press never sees it. Files was caught; HTTP's six bare-Space bindings
-  were not. When touching chords: `grep -rn "Char(' ')" crates/*/src`.
+- **The chord prefix is speculative — don't reintroduce a reservation
+  opt-out.** `Tab::reserves_key` was removed in v3.0: the shell can't
+  know a second key is coming, so it arms a pending state, and on any
+  non-chord key replays one leader keystroke to the tab before handling
+  that key. Tabs bind the bare key normally (Files' `Space` marks, and
+  HTTP's six bare-Space bindings still fire). A tab that owns the
+  leader itself (the editor, in normal mode) must also report its
+  pending level from `Tab::which_key`, or the sheet goes blind there.
+  When touching chords: `grep -rn "Char(' ')" crates/*/src`.
 - **Never `.lock().unwrap()` on daemon-shared state.** Use
   `.lock().unwrap_or_else(|e| e.into_inner())`. `catch_unwind` keeps
   the daemon alive after a session panics, so a poisoned mutex would

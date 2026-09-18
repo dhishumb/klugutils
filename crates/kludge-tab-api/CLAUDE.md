@@ -25,6 +25,14 @@ tab crates don't have to learn the whole app shell to compile.
 - **`HelpSection`** — `(title, Vec<(key, desc)>)` rows surfaced in
   the `?` overlay and stitched into the chat agent's help system
   prompt.
+- **`whichkey`** — the which-key sheet's *content* layer:
+  `WhichKeySheet` / `WhichKeyEntry`, `which_key_rows` (one level of a
+  tab's chord tree), `wk_transition` (`Clear` / `Arm` / `Pin` /
+  `Keep`), and `which_key_layout` (column packing). All pure. A tab
+  with chords declares a `&[(chord, desc)]` tree plus group names and
+  reports its pending level from `Tab::which_key`; the shell owns the
+  clock and the drawing. Prose help strings are not parsed for this —
+  the tree is the exact source of truth.
 - **`SessionCtx`** — the directory and shell a session was launched
   from. Cheap to clone (`Arc` inside), immutable by design.
 

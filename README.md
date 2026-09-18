@@ -503,6 +503,12 @@ every category is fuzzy-ranked with the matched characters highlighted,
 and when an embedding backend is reachable, bindings that fuzzy missed
 but mean the same thing are appended as `~related`. `Esc` clears the
 query, then closes. There is no hint bar — the row belongs to the tab.
+Instead, pausing with a chord prefix pending (`<leader>`, or one of the
+editor's `<leader> w` / `D` / `t` groups) opens a **which-key sheet**
+over the bottom of the tab listing every key that means something from
+there; it follows you deeper, closes when the chord resolves, and costs
+nothing until you pause. Tune the delay with `[editor]
+which_key_delay_ms` (300 ms; `0` opens it at once).
 
 ## Global keybindings
 

@@ -263,6 +263,56 @@ ollama down, model missing) silently leaves the modal fuzzy-only.
 | `Esc`                | Clear the query; on an empty query, close     |
 | `?`                  | Close (empty query only — otherwise it's typed) |
 
+## Which-key sheet
+
+`crates/kludge-core/src/whichkey.rs` (the clock, a verbatim port of
+plyterm's), `kludge-tab-api`'s `whichkey` module (the rows, the level
+transition, the column packing), and `app.rs` (the wiring + the draw).
+Spec: `docs/WHICH_KEY.md`; design: `docs/plans/which-key-sheet.md`.
+
+Three separate pieces, on purpose:
+
+- **The clock** — `WhichKey { delay, due, visible, pinned }` with
+  `arm / clear / pin / tick / due`. A pending prefix arms it; when it
+  runs out the sheet opens. Arming an *open* sheet is a no-op (walking
+  deeper only changes content), so `<leader> D b` typed fast never
+  flashes.
+- **The rows** — each tab that has chords declares a canonical
+  `&[(chord, desc)]` tree with whitespace-separated tokens (`"D b"`)
+  plus a group-name table (`("D", "debug")`). `which_key_rows` returns
+  one level: direct children as action rows, deeper chords folded into
+  one `+name` prefix row, sorted doom's way. `?`'s help sections are
+  prose and are deliberately *not* parsed for this.
+- **The wiring** — `App::handle_event` reads `which_key_sheet()` before
+  and after the real handler and hands the pair to `wk_transition`
+  (`Clear` / `Arm` / `Pin` / `Keep`). The shell owns the one clock;
+  tabs only report their level through `Tab::which_key`, because a tab
+  that captures input owns `<leader>` itself and its pending state is
+  invisible from here.
+
+Rules worth keeping:
+
+- **No wake-ups when nothing is pending.** `poll_timeout` only shortens
+  the loop's 100 ms poll while `which_key.due()` is `Some`; `tick`
+  bumps `last_change` when it opens the sheet so the conditional
+  renderer actually draws it.
+- **Nothing relayouts.** The tab renders at full size and the sheet is
+  `Clear`ed + painted over the bottom of the tab-body chunk. The
+  maximized chat / terminal branch draws no sheet — there's no tab body
+  under it.
+- **`Esc` only changes meaning once the sheet is visible.** Then it
+  cancels the pending leader without replaying it
+  (`LeaderOutcome::CancelLeader`); before that, the old speculative
+  replay is unchanged, because nothing has changed for the user yet.
+- **Test it as a state machine, not through a pty** — `resolve_leader`
+  is the pattern. `which_key_rows`, `wk_transition`, `which_key_layout`,
+  `which_key_lines` and `poll_timeout` are all pure.
+
+Config: `[editor] which_key_delay_ms` (300; `0` opens at once). Pinning
+is the palette word `keys` / the `which_key.pin` keymap action; no tab
+produces a `pin: true` level yet, though `WhichKeySheet` carries the
+flag.
+
 ## System / process popup (`~`)
 
 A modal overlay available from any tab. CPU% and used-memory%

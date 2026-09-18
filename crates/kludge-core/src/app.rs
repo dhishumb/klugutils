@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use kludge_ipc::ClientOp;
@@ -19,7 +19,10 @@ use kludge_lsp::LspManager;
 use kludge_storage::{KvStore, VectorStore};
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
-use kludge_tab_api::{HelpSection, SessionCtx, Tab, TabAction, TabRole};
+use kludge_tab_api::{
+    HelpSection, SessionCtx, Tab, TabAction, TabRole, WhichKeySheet, WkLayout, WkOp, WK_COL_GAP,
+    which_key_layout, which_key_rows, wk_transition,
+};
 use kludge_tab_git::GitTab;
 #[cfg(feature = "tab-db")]
 use kludge_tab_db::DbTab;
@@ -37,6 +40,7 @@ use crate::{
     process_view::{ProcessOutcome, ProcessView},
     sysmon::SysMonitor,
     term::TerminalPane,
+    whichkey::WhichKey,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -107,7 +111,17 @@ pub struct App {
     /// set for tabs that don't capture input — inside an editor buffer
     /// the editor owns the chord and posts a `TabAction` instead.
     leader_pending: bool,
+    /// The which-key sheet's clock. The shell owns exactly one; tabs
+    /// only report *which level* they have pending (`Tab::which_key`),
+    /// because an input-capturing tab's chord state is otherwise
+    /// invisible from here.
+    which_key: WhichKey,
 }
+
+/// The chords the shell itself handles after a bare `<leader>`, as the
+/// canonical table behind the top-level which-key sheet. Tabs that
+/// capture input own the leader themselves and declare their own tree.
+const GLOBAL_LEADER_TREE: &[(&str, &str)] = &[("c", "cycle chat"), ("s", "cycle terminal")];
 
 /// Chat-pane visibility. `\` cycles Collapsed → Normal → Maximized.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -368,6 +382,9 @@ impl App {
             rt: rt_handle,
             leader,
             leader_pending: false,
+            which_key: WhichKey::new(Duration::from_millis(
+                config.editor.which_key_delay_ms,
+            )),
             ctx,
         }
     }
@@ -512,7 +529,15 @@ impl App {
                 fe.draw(self)?;
             }
 
-            if let Some(evt) = fe.next_event(Duration::from_millis(100))? {
+            // A pending chord is the only thing that ever wants a
+            // wake-up sooner than the base poll: the sheet must open on
+            // time even if the user never touches the keyboard again.
+            let timeout = poll_timeout(
+                Duration::from_millis(100),
+                self.which_key.due(),
+                Instant::now(),
+            );
+            if let Some(evt) = fe.next_event(timeout)? {
                 self.handle_event(&evt);
                 last_change = std::time::Instant::now();
                 if std::mem::take(&mut self.pending_shell) {
@@ -521,6 +546,11 @@ impl App {
                         cwd: self.ctx.cwd_buf(),
                     })?;
                 }
+            }
+            // The clock opening the sheet is a visible change nobody
+            // else reports, so it owns the settle window itself.
+            if self.which_key.tick(Instant::now()) {
+                last_change = std::time::Instant::now();
             }
             // Pending tab actions get drained every tick, NOT just
             // after a keystroke. Some are queued async — most
@@ -692,6 +722,11 @@ impl App {
             );
         }
 
+        // Over the tab body, under the modals. The tab was rendered at
+        // full size above and nothing relayouts — the sheet is painted
+        // on top of a cleared strip.
+        self.render_which_key(frame, chunks[1]);
+
         if let Some(help) = self.help.as_mut() {
             help.render(frame);
         }
@@ -703,7 +738,66 @@ impl App {
         }
     }
 
- 
+    /// The which-key sheet, when one is up. `body` is the tab-body
+    /// chunk; the sheet takes its bottom `1 + rows` rows.
+    fn render_which_key(&self, frame: &mut Frame, body: Rect) {
+        if !self.which_key.visible() || body.height == 0 || body.width == 0 {
+            return;
+        }
+        let Some(sheet) = self.which_key_sheet() else { return };
+        let max_rows = (body.height / 2).max(1) as usize;
+        let layout = which_key_layout(&sheet.entries, body.width, max_rows);
+        let h = ((1 + layout.nrows) as u16).min(body.height);
+        let rect = Rect {
+            x: body.x,
+            y: body.y + body.height - h,
+            width: body.width,
+            height: h,
+        };
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(which_key_lines(&sheet, &layout, rect.width)),
+            rect,
+        );
+    }
+
+    /// The level the sheet would show right now, or `None` when nothing
+    /// is pending. Modals win: a sheet under the help overlay would just
+    /// be noise the user can't act on.
+    fn which_key_sheet(&self) -> Option<WhichKeySheet> {
+        if self.help.is_some() || self.palette.is_some() || self.process_open {
+            return None;
+        }
+        if self.leader_pending {
+            let leader = leader_label(self.leader);
+            return Some(WhichKeySheet {
+                level: "leader".into(),
+                title: leader.clone(),
+                footer: format!("Esc  cancel · other key  replays {leader}"),
+                entries: which_key_rows(GLOBAL_LEADER_TREE, &[], &[]),
+                pin: false,
+            });
+        }
+        self.tabs[self.active].which_key()
+    }
+
+    /// `keys` (palette / `which_key.pin`): pin the current level's sheet,
+    /// or the `<leader>` sheet when nothing is pending. Pressing it again
+    /// while pinned closes it.
+    fn toggle_which_key(&mut self) {
+        if self.which_key.pinned() {
+            self.which_key.clear();
+            self.leader_pending = false;
+            return;
+        }
+        if self.which_key_sheet().is_none() {
+            // Nothing pending — arm the shell's own top level so there
+            // is something to show.
+            self.leader_pending = true;
+        }
+        self.which_key.pin();
+    }
+
     fn global_help(&self) -> Vec<HelpSection> {
         global_help_sections()
     }
@@ -744,7 +838,26 @@ impl App {
         }
     }
 
+    /// Key dispatch, wrapped in the which-key level check.
+    ///
+    /// The robust pattern from the spec: read the pending level before
+    /// the key, run the real handler, read it after, and let
+    /// [`wk_transition`] decide what happens to the clock. Doing it here
+    /// keeps one clock and one wake-up for both chord owners — the
+    /// shell's own `leader_pending` and whatever the active tab reports.
     fn handle_event(&mut self, evt: &Event) {
+        let before = self.which_key_sheet().map(|s| s.level);
+        self.handle_event_inner(evt);
+        let after = self.which_key_sheet();
+        match wk_transition(before.as_deref(), after.as_ref()) {
+            WkOp::Clear => self.which_key.clear(),
+            WkOp::Arm => self.which_key.arm(Instant::now()),
+            WkOp::Pin => self.which_key.pin(),
+            WkOp::Keep => {}
+        }
+    }
+
+    fn handle_event_inner(&mut self, evt: &Event) {
         let Event::Key(key) = evt else { return };
         if !key.is_press() {
             return;
@@ -865,7 +978,20 @@ impl App {
         // "mark" on the Files tab) and then let the key that followed
         // be handled normally. That's why a lone Space still selects —
         // it just resolves on your next keystroke, with no timeout.
-        match resolve_leader(self.leader_pending, self.leader, key.code, key.modifiers) {
+        match resolve_leader(
+            self.leader_pending,
+            self.leader,
+            key.code,
+            key.modifiers,
+            self.which_key.visible(),
+        ) {
+            LeaderOutcome::CancelLeader => {
+                // The sheet is up, so the user can see they're mid-chord
+                // and Esc means "back out" — not "replay the leader as
+                // the tab's own key".
+                self.leader_pending = false;
+                return;
+            }
             LeaderOutcome::CycleChat => {
                 self.leader_pending = false;
                 self.cycle_chat_state();
@@ -1000,6 +1126,7 @@ impl App {
                 }
             }
             Action::Palette => self.open_palette(),
+            Action::WhichKey => self.toggle_which_key(),
         }
     }
 
@@ -1168,6 +1295,98 @@ fn render_palette_overlay(frame: &mut Frame, state: &PaletteState) {
     );
 }
 
+
+/// How the leader key is spelled on the sheet — `Space` reads better
+/// than a blank.
+fn leader_label(leader: char) -> String {
+    if leader == ' ' {
+        "Space".into()
+    } else {
+        leader.to_string()
+    }
+}
+
+/// How long the event loop may block. `base` normally; less when a
+/// pending chord has the sheet due sooner, so it opens on time without
+/// the loop waking up any more often the rest of the time.
+fn poll_timeout(base: Duration, due: Option<Instant>, now: Instant) -> Duration {
+    match due {
+        Some(d) => d.saturating_duration_since(now).min(base),
+        None => base,
+    }
+}
+
+/// Fit `s` into `w` cells: pad with spaces, or truncate with `…`.
+fn fit(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n == w {
+        return s.to_string();
+    }
+    if n < w {
+        let mut out = s.to_string();
+        out.extend(std::iter::repeat_n(' ', w - n));
+        return out;
+    }
+    if w == 0 {
+        return String::new();
+    }
+    let mut out: String = s.chars().take(w - 1).collect();
+    out.push('…');
+    out
+}
+
+/// The sheet's text: a header (title left, way-out right) and the body
+/// cells, filled top to bottom then left to right so the alphabet reads
+/// down a column. Pure so the packing can be tested without a terminal.
+fn which_key_lines(sheet: &WhichKeySheet, layout: &WkLayout, width: u16) -> Vec<Line<'static>> {
+    let width = width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(1 + layout.nrows);
+
+    // ---- header: title (accent, bold) … footer (dim, right-aligned).
+    let footer: String = sheet.footer.chars().take(width).collect();
+    let foot_w = footer.chars().count();
+    let title_room = width.saturating_sub(foot_w + 2);
+    let title: String = if sheet.title.chars().count() > title_room {
+        fit(&sheet.title, title_room)
+    } else {
+        sheet.title.clone()
+    };
+    let gap = width.saturating_sub(title.chars().count() + foot_w);
+    lines.push(Line::from(vec![
+        Span::styled(title, Style::default().fg(Color::Cyan).bold()),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(footer, Style::default().fg(Color::DarkGray)),
+    ]));
+
+    // ---- body: entry `i` sits at column `i / nrows`, row `i % nrows`.
+    for row in 0..layout.nrows {
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(layout.ncols * 4);
+        for col in 0..layout.ncols {
+            let Some(entry) = sheet.entries.get(col * layout.nrows + row) else {
+                continue;
+            };
+            // Keys are right-aligned to the widest key in the level.
+            let n = entry.key.chars().count();
+            let key = if n >= layout.key_w {
+                fit(&entry.key, layout.key_w)
+            } else {
+                format!("{}{}", " ".repeat(layout.key_w - n), entry.key)
+            };
+            spans.push(Span::styled(key, Style::default().fg(Color::Cyan)));
+            spans.push(Span::styled(" → ", Style::default().fg(Color::DarkGray)));
+            let desc_style = if entry.prefix {
+                Style::default().fg(Color::Magenta)
+            } else {
+                Style::default()
+            };
+            spans.push(Span::styled(fit(&entry.desc, layout.desc_w), desc_style));
+            spans.push(Span::raw(" ".repeat(WK_COL_GAP)));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
 /// Static keymap reference shown in the `?` overlay. Pulled out of `App`
 /// so `build_help_text` can stitch it into the chat agent's system prompt
 /// without needing a constructed App.
@@ -1195,17 +1414,26 @@ enum LeaderOutcome {
     ReplayLeaderThenKey,
     /// Not leader-related; handle this key normally.
     PassThrough,
+    /// Esc with the which-key sheet up: drop the pending leader without
+    /// replaying it, and don't let the key reach the tab.
+    CancelLeader,
 }
 
+/// `sheet_visible` is the which-key sheet's state. It only changes Esc:
+/// once the sheet is up the user is looking at a chord menu, so Esc
+/// closes it and stops there. Before the sheet appears nothing has
+/// changed for the user, so Esc keeps the old replay behaviour.
 fn resolve_leader(
     pending: bool,
     leader: char,
     code: KeyCode,
     modifiers: KeyModifiers,
+    sheet_visible: bool,
 ) -> LeaderOutcome {
     let is_leader = code == KeyCode::Char(leader) && modifiers.is_empty();
     if pending {
         match code {
+            KeyCode::Esc if sheet_visible => LeaderOutcome::CancelLeader,
             KeyCode::Char('c') => LeaderOutcome::CycleChat,
             KeyCode::Char('s') => LeaderOutcome::CycleTerminal,
             _ if is_leader => LeaderOutcome::ReplayLeaderThenArm,
@@ -1232,20 +1460,20 @@ mod leader_tests {
 
     #[test]
     fn leader_then_c_cycles_chat() {
-        assert_eq!(resolve_leader(false, SP, ch(' '), none()), LeaderOutcome::Arm);
-        assert_eq!(resolve_leader(true, SP, ch('c'), none()), LeaderOutcome::CycleChat);
+        assert_eq!(resolve_leader(false, SP, ch(' '), none(), false), LeaderOutcome::Arm);
+        assert_eq!(resolve_leader(true, SP, ch('c'), none(), false), LeaderOutcome::CycleChat);
     }
 
     #[test]
     fn leader_then_s_cycles_terminal() {
-        assert_eq!(resolve_leader(true, SP, ch('s'), none()), LeaderOutcome::CycleTerminal);
+        assert_eq!(resolve_leader(true, SP, ch('s'), none(), false), LeaderOutcome::CycleTerminal);
     }
 
     #[test]
     fn bare_leader_then_other_replays_then_handles_the_key() {
         // Space then j on Files: mark (replayed space) + move (j).
         assert_eq!(
-            resolve_leader(true, SP, ch('j'), none()),
+            resolve_leader(true, SP, ch('j'), none(), false),
             LeaderOutcome::ReplayLeaderThenKey
         );
     }
@@ -1253,7 +1481,7 @@ mod leader_tests {
     #[test]
     fn leader_twice_replays_then_rearms() {
         assert_eq!(
-            resolve_leader(true, SP, ch(' '), none()),
+            resolve_leader(true, SP, ch(' '), none(), false),
             LeaderOutcome::ReplayLeaderThenArm
         );
     }
@@ -1261,22 +1489,54 @@ mod leader_tests {
     #[test]
     fn c_without_a_pending_leader_is_not_a_toggle() {
         // Pressing c on its own must reach the tab, not open chat.
-        assert_eq!(resolve_leader(false, SP, ch('c'), none()), LeaderOutcome::PassThrough);
+        assert_eq!(resolve_leader(false, SP, ch('c'), none(), false), LeaderOutcome::PassThrough);
     }
 
     #[test]
     fn leader_with_a_modifier_is_not_the_leader() {
         // Ctrl+Space is not a leader press.
         assert_eq!(
-            resolve_leader(false, SP, ch(' '), KeyModifiers::CONTROL),
+            resolve_leader(false, SP, ch(' '), KeyModifiers::CONTROL, false),
             LeaderOutcome::PassThrough
         );
     }
 
     #[test]
     fn a_non_space_leader_works_too() {
-        assert_eq!(resolve_leader(false, ',', ch(','), none()), LeaderOutcome::Arm);
-        assert_eq!(resolve_leader(true, ',', ch('c'), none()), LeaderOutcome::CycleChat);
+        assert_eq!(resolve_leader(false, ',', ch(','), none(), false), LeaderOutcome::Arm);
+        assert_eq!(resolve_leader(true, ',', ch('c'), none(), false), LeaderOutcome::CycleChat);
+    }
+
+    #[test]
+    fn esc_with_the_sheet_up_cancels_without_replaying_the_leader() {
+        // Sheet visible: Esc closes it and stops there.
+        assert_eq!(
+            resolve_leader(true, SP, KeyCode::Esc, none(), true),
+            LeaderOutcome::CancelLeader
+        );
+        // Sheet not up yet (fast typing): unchanged from today — the
+        // leader was the tab's own key, so replay it and handle Esc.
+        assert_eq!(
+            resolve_leader(true, SP, KeyCode::Esc, none(), false),
+            LeaderOutcome::ReplayLeaderThenKey
+        );
+        // Esc with nothing pending is not leader business either way.
+        assert_eq!(
+            resolve_leader(false, SP, KeyCode::Esc, none(), true),
+            LeaderOutcome::PassThrough
+        );
+    }
+
+    #[test]
+    fn a_visible_sheet_does_not_change_any_other_key() {
+        assert_eq!(
+            resolve_leader(true, SP, ch('c'), none(), true),
+            LeaderOutcome::CycleChat
+        );
+        assert_eq!(
+            resolve_leader(true, SP, ch('j'), none(), true),
+            LeaderOutcome::ReplayLeaderThenKey
+        );
     }
 }
 
@@ -1387,3 +1647,144 @@ fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
         .split(v)[0]
 }
 
+
+#[cfg(test)]
+mod which_key_tests {
+    use super::*;
+    use kludge_tab_api::WhichKeyEntry;
+
+    fn sheet(entries: Vec<(&str, &str, bool)>) -> WhichKeySheet {
+        WhichKeySheet {
+            level: "leader".into(),
+            title: "Space".into(),
+            footer: "Esc  cancel".into(),
+            entries: entries
+                .into_iter()
+                .map(|(k, d, p)| WhichKeyEntry {
+                    key: k.into(),
+                    desc: d.into(),
+                    prefix: p,
+                })
+                .collect(),
+            pin: false,
+        }
+    }
+
+    #[test]
+    fn idle_keeps_the_base_poll_timeout() {
+        let now = Instant::now();
+        let base = Duration::from_millis(100);
+        assert_eq!(poll_timeout(base, None, now), base);
+    }
+
+    #[test]
+    fn a_pending_chord_shortens_the_poll_and_never_lengthens_it() {
+        let now = Instant::now();
+        let base = Duration::from_millis(100);
+        assert_eq!(
+            poll_timeout(base, Some(now + Duration::from_millis(40)), now),
+            Duration::from_millis(40)
+        );
+        assert_eq!(
+            poll_timeout(base, Some(now + Duration::from_millis(400)), now),
+            base
+        );
+        // Already due → poll returns at once so `tick` can open it.
+        assert_eq!(
+            poll_timeout(base, Some(now - Duration::from_millis(5)), now),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn the_global_leader_tree_is_what_the_shell_handles() {
+        let rows = which_key_rows(GLOBAL_LEADER_TREE, &[], &[]);
+        let keys: Vec<&str> = rows.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, vec!["c", "s"]);
+        assert!(rows.iter().all(|e| !e.prefix));
+    }
+
+    #[test]
+    fn the_leader_is_spelled_space() {
+        assert_eq!(leader_label(' '), "Space");
+        assert_eq!(leader_label(','), ",");
+    }
+
+    #[test]
+    fn body_cells_are_filled_column_major() {
+        let s = sheet(vec![
+            ("a", "one", false),
+            ("b", "two", false),
+            ("c", "three", false),
+            ("d", "four", false),
+        ]);
+        let layout = WkLayout {
+            key_w: 1,
+            desc_w: 5,
+            ncols: 2,
+            nrows: 2,
+        };
+        let lines = which_key_lines(&s, &layout, 40);
+        assert_eq!(lines.len(), 3, "header + 2 rows");
+        let row = |i: usize| -> String { lines[i].spans.iter().map(|sp| sp.content.as_ref()).collect() };
+        // Top to bottom then left to right: a/b down column one, c/d down
+        // column two.
+        assert_eq!(row(1), "a → one    c → three  ");
+        assert_eq!(row(2), "b → two    d → four   ");
+    }
+
+    #[test]
+    fn prefix_rows_are_drawn_in_the_prefix_colour() {
+        let s = sheet(vec![("D", "+debug", true), ("c", "chat", false)]);
+        let layout = WkLayout {
+            key_w: 1,
+            desc_w: 6,
+            ncols: 1,
+            nrows: 2,
+        };
+        let lines = which_key_lines(&s, &layout, 40);
+        assert_eq!(lines[1].spans[2].style.fg, Some(Color::Magenta));
+        assert_ne!(lines[2].spans[2].style.fg, Some(Color::Magenta));
+    }
+
+    #[test]
+    fn the_header_truncates_the_title_before_it_meets_the_footer() {
+        let mut s = sheet(vec![("a", "one", false)]);
+        s.title = "Space D  a very long level title indeed".into();
+        s.footer = "Esc  cancel".into();
+        let layout = WkLayout {
+            key_w: 1,
+            desc_w: 3,
+            ncols: 1,
+            nrows: 1,
+        };
+        let lines = which_key_lines(&s, &layout, 30);
+        let header: String = lines[0].spans.iter().map(|sp| sp.content.as_ref()).collect();
+        assert_eq!(header.chars().count(), 30);
+        assert!(header.contains('…'), "{header:?}");
+        assert!(header.ends_with("Esc  cancel"), "{header:?}");
+    }
+
+    #[test]
+    fn a_short_header_keeps_the_footer_right_aligned() {
+        let s = sheet(vec![("a", "one", false)]);
+        let layout = WkLayout {
+            key_w: 1,
+            desc_w: 3,
+            ncols: 1,
+            nrows: 1,
+        };
+        let lines = which_key_lines(&s, &layout, 40);
+        let header: String = lines[0].spans.iter().map(|sp| sp.content.as_ref()).collect();
+        assert_eq!(header.chars().count(), 40);
+        assert!(header.starts_with("Space"));
+        assert!(header.ends_with("Esc  cancel"));
+    }
+
+    #[test]
+    fn fit_pads_and_truncates() {
+        assert_eq!(fit("ab", 4), "ab  ");
+        assert_eq!(fit("abcd", 4), "abcd");
+        assert_eq!(fit("abcde", 4), "abc…");
+    }
+}
