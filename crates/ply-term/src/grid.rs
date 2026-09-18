@@ -115,9 +115,7 @@ impl Grid {
         for c in &mut self.cells {
             c.reset();
         }
-        for w in &mut self.wrapped {
-            *w = false;
-        }
+        self.wrapped.fill(false);
         self.touch_range(0..self.rows as usize);
     }
 

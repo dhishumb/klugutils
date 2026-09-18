@@ -5412,7 +5412,7 @@ fn decode_kitty_image(
             // Expand RGB → RGBA so the renderer's textured-quad pipeline
             // only has to deal with one pixel format.
             let mut rgba = Vec::with_capacity(raw.len() / 3 * 4);
-            for triple in raw.chunks_exact(3) {
+            for triple in raw.as_chunks::<3>().0 {
                 rgba.extend_from_slice(triple);
                 rgba.push(0xff);
             }
