@@ -415,3 +415,27 @@ them, generalised. Check these before claiming daemon code works.
 [LanceDB]: https://lancedb.github.io/lancedb/
 [yazi]: https://github.com/sxyazi/yazi
 [Bruno]: https://github.com/usebruno/bruno
+
+## Agent roster
+
+The division of labour for this repo, so the expensive model spends its
+tokens on design, briefs, review and decisions:
+
+| Agent | Model | For |
+|---|---|---|
+| (the session itself) | Fable | design, task briefs, code review, measurement calls, gates, commits |
+| `builder` | Opus | code changes with tests |
+| `mechanic` | Sonnet | scripts, configs, docs, running benches and tests, service operations |
+| `scout` | Haiku | read-only lookups: files, logs, CI, status, document summaries |
+
+The session designs, writes the brief, reviews the report, decides, and
+commits. Agents do the work; they do not commit.
+
+A good brief names:
+
+- the files the change touches
+- the design to follow (and any constraints it must not violate)
+- the tests that must pass
+- what to report back
+
+Review the report, not the diff dump, before committing from the session.
