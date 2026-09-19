@@ -55,6 +55,25 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   PR body editor, the Notes editor — are untouched: they render with
   every decoration off, pinned by a snapshot test.
 
+### Changed
+
+- **The `?` help modal navigates like vim.** It used to key its mode off
+  whether the query was empty, so every letter typed itself into the
+  filter: `j`/`k`/`h`/`l` couldn't move and `q` couldn't close. It now
+  opens in **browse** mode — `j`/`k` (`↓`/`↑`) move, `h`/`l`
+  (`←`/`→`, `Tab`/`S-Tab`) switch category, `g`/`G` jump to the ends,
+  `q`/`Esc` close, and anything else is ignored rather than typed.
+  `/` opens the **search** prompt, which has moved from a permanent
+  header above both panes to the bottom line, where a prompt belongs.
+  `Enter` leaves search but keeps the query, so the hits stay up and
+  `j`/`k` walk them; `Esc` clears the query first, then closes on the
+  next press. (The palette went the other way in this release on
+  purpose: it's a launcher you type a name into, the help modal is a
+  reference you read.)
+- **`[editor] rulers` now defaults to `[]`** — no ruler columns unless
+  you ask for them. The column tint is opt-in; set e.g.
+  `rulers = [80, 100]` to get the old behaviour.
+
 ### Fixed
 
 - **The command palette no longer eats `j` and `k`.** They navigated

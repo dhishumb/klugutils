@@ -223,17 +223,33 @@ it — its list is short enough that the hand-rolled scorer is fine.
 `crates/kludge-core/src/help.rs`. Replaces both the old filter-only
 overlay and the bottom hint bar — the bar's row goes back to the tab.
 Shaped after plyterm's help: category sidebar with per-category counts
-on the left, rows on the right, query line on top.
+on the left, rows on the right, and the search prompt on the bottom
+line (it's a prompt, not a title — it belongs where you type).
 
-Two modes, switched by whether the query is empty:
+Two modes, on `HelpState::mode`, switched by the *user* and not by the
+query. Keying them off `query.is_empty()` meant every letter typed
+itself into the filter, so `j`/`k`/`q` were unreachable:
 
-- **Browse** — the sidebar picks a category; the body lists it in
-  definition order. `←`/`→` or `Tab`/`S-Tab` switch category.
-- **Search** — every binding in every category is fuzzy-ranked with
+- **Browse** (default) — `j`/`k` (`↓`/`↑`) move, `h`/`l`
+  (`←`/`→`, `Tab`/`S-Tab`) switch category, `g`/`G` jump to
+  the ends, `/` opens the prompt, `q` / `?` close, and `Esc` clears a
+  kept query before it closes. Anything else is ignored rather than
+  typed. The sidebar picks a category; the
+  body lists it in definition order.
+- **Search** — every printable key is query text (`j` included).
+  Every binding in every category is fuzzy-ranked with
   `nucleo-matcher` (the matcher plyterm uses), keeping matched
   character indices so the renderer can highlight them. The sidebar
   becomes a histogram of where the hits landed, and each row shows
-  its category.
+  its category. `Enter` returns to Browse **keeping** the query, so
+  the hits stay up and `j`/`k` walk them; `Esc` clears it first.
+
+The two questions stay separate on purpose: `rows()` keys on
+`query.is_empty()` ("what is shown"), `handle_key` keys on the mode
+("what does a letter mean"). `HelpState::handle_key` is the whole state
+machine and returns `HelpKeyOutcome::{Consumed, Close}` — pure, so it is
+unit-tested rather than driven through a pty; `app.rs` only drops the
+modal on `Close`.
 
 Contents are rebuilt on every open (`App::open_help`) from
 `global_help_sections()`, the active tab's `help_sections()`, and its
@@ -250,17 +266,22 @@ non-blocking: results are polled on render and only shown when they
 correspond to the *current* query, and a failed embed (backend off,
 ollama down, model missing) silently leaves the modal fuzzy-only.
 
-| Key                  | Action                                       |
-| -------------------- | -------------------------------------------- |
-| `?`                  | Open (also `Action::Help`, `:help` in the editor) |
-| type                 | Fuzzy-search across every category            |
-| `↑` / `↓`            | Move cursor                                   |
-| `PgUp` / `PgDn`      | Jump 10 rows                                  |
-| `←` / `→`            | Previous / next category (browse only)        |
-| `Tab` / `S-Tab`      | Same, works while searching too               |
-| `Backspace`          | Edit the query                                |
-| `Esc`                | Clear the query; on an empty query, close     |
-| `?`                  | Close (empty query only — otherwise it's typed) |
+| Key                  | Mode   | Action                               |
+| -------------------- | ------ | ------------------------------------ |
+| `?`                  | —      | Open (also `Action::Help`, `:help` in the editor) |
+| `j` / `k`, `↓` / `↑`   | browse | Move cursor                          |
+| `h` / `l`, `←` / `→`   | browse | Previous / next category             |
+| `Tab` / `S-Tab`      | browse | Same                                 |
+| `g` / `G`            | browse | First / last row                     |
+| `PgUp` / `PgDn`      | both   | Jump 10 rows                         |
+| `/`                  | browse | Open the search prompt (keeps any query, so `/` `Backspace` edits it) |
+| `q` / `?`            | browse | Close the modal                      |
+| `Esc`                | browse | Clear a kept query; close when there is none |
+| printable keys       | search | Extend the query                     |
+| `Backspace`          | search | Edit the query                       |
+| `↑` / `↓`            | search | Move cursor through the hits         |
+| `Enter`              | search | Back to browse, query kept           |
+| `Esc`                | search | Clear the query, back to browse      |
 
 ## Which-key sheet
 

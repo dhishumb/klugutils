@@ -3,17 +3,24 @@
 //! kludge has enough bindings that a hint bar along the bottom stopped
 //! being a reference and started being wallpaper. This replaces it with
 //! a searchable modal, shaped after plyterm's: a category sidebar with
-//! per-category hit counts on the left, rows on the right, and a query
-//! line on top.
+//! per-category hit counts on the left, rows on the right, and a prompt
+//! on the bottom line.
 //!
-//! Two modes, switched by whether the query is empty:
+//! Two modes, switched by the user rather than by the query, so vim
+//! keys navigate instead of typing themselves into the filter:
 //!
-//! - **Browse** — the sidebar picks a category; the body lists that
-//!   category's bindings in definition order.
-//! - **Search** — every binding in every category is fuzzy-ranked
-//!   (nucleo, fzf-style) with the matched character positions kept so
-//!   they can be highlighted. The sidebar becomes a histogram of where
-//!   the hits landed.
+//! - **Browse** (default) — `j`/`k` move, `h`/`l` switch category, `/`
+//!   opens the prompt, `q` closes. The sidebar picks a category; the
+//!   body lists that category's bindings in definition order.
+//! - **Search** — every keystroke is query text. Every binding in every
+//!   category is fuzzy-ranked (nucleo, fzf-style) with the matched
+//!   character positions kept so they can be highlighted. The sidebar
+//!   becomes a histogram of where the hits landed.
+//!
+//! `Enter` leaves Search but *keeps* the query, so the hit list stays up
+//! and `j`/`k` walk it. That's why the row list keys on
+//! `query.is_empty()` and the key handler keys on the mode — they answer
+//! different questions ("what is shown" vs "what does a letter mean").
 //!
 //! On top of fuzzy there's a **semantic** pass: binding text is
 //! embedded through the shared [`EmbeddingClient`], the query is
@@ -25,6 +32,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kludge_agents::embeddings::EmbeddingClient;
 use kludge_tab_api::HelpSection;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -83,8 +91,29 @@ pub struct SemanticState {
     running: bool,
 }
 
+/// Which keys the modal is listening for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HelpMode {
+    /// Vim navigation; letters are commands, not query text.
+    #[default]
+    Browse,
+    /// The prompt is up; printable keys extend the query.
+    Search,
+}
+
+/// What the shell should do after the modal has seen a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelpKeyOutcome {
+    /// The modal handled it (or deliberately ignored it); stay open.
+    Consumed,
+    /// Close the modal.
+    Close,
+}
+
 pub struct HelpState {
     pub query: String,
+    /// Browse or Search — see [`HelpMode`].
+    pub mode: HelpMode,
     /// Selected sidebar category, in browse mode.
     pub category: usize,
     /// Cursor within the visible rows.
@@ -155,6 +184,7 @@ impl HelpState {
 
         let state = Self {
             query: String::new(),
+            mode: HelpMode::Browse,
             category: 0,
             cursor: 0,
             categories,
@@ -388,6 +418,93 @@ impl HelpState {
         true
     }
 
+    /// Move the cursor to the first row.
+    pub fn jump_first(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// Move the cursor to the last row.
+    pub fn jump_last(&mut self) {
+        let n = self.rows().len();
+        self.cursor = n.saturating_sub(1);
+    }
+
+    /// The modal's whole key state machine, kept pure so it can be
+    /// tested without a tty. The shell closes the modal on [`Close`].
+    ///
+    /// [`Close`]: HelpKeyOutcome::Close
+    pub fn handle_key(&mut self, key: KeyEvent) -> HelpKeyOutcome {
+        // Modified keys are neither commands nor search text here; the
+        // modal swallows them rather than letting Ctrl-D close it or
+        // Alt-1 type a digit.
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return HelpKeyOutcome::Consumed;
+        }
+        match self.mode {
+            HelpMode::Browse => self.handle_browse_key(key),
+            HelpMode::Search => self.handle_search_key(key),
+        }
+    }
+
+    fn handle_browse_key(&mut self, key: KeyEvent) -> HelpKeyOutcome {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Char('?') => return HelpKeyOutcome::Close,
+            // A query kept by `Enter` is the only thing Esc can undo
+            // here; with nothing to clear it closes, so `Esc Esc` out
+            // of a search still lands where it always did.
+            KeyCode::Esc => {
+                if !self.clear_query() {
+                    return HelpKeyOutcome::Close;
+                }
+            }
+            KeyCode::Char('/') => self.mode = HelpMode::Search,
+            KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
+            KeyCode::PageDown => self.move_cursor(10),
+            KeyCode::PageUp => self.move_cursor(-10),
+            KeyCode::Char('g') | KeyCode::Home => self.jump_first(),
+            KeyCode::Char('G') | KeyCode::End => self.jump_last(),
+            // A kept query shows hits from every category, so the
+            // sidebar means nothing until it's gone.
+            KeyCode::Char('h') | KeyCode::Left | KeyCode::BackTab => {
+                self.clear_query();
+                self.move_category(-1);
+            }
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Tab => {
+                self.clear_query();
+                self.move_category(1);
+            }
+            // Anything else is ignored — it must not land in the query.
+            _ => {}
+        }
+        HelpKeyOutcome::Consumed
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) -> HelpKeyOutcome {
+        match key.code {
+            // Esc clears first and leaves the prompt; a second Esc, now
+            // in Browse, closes.
+            KeyCode::Esc => {
+                self.clear_query();
+                self.mode = HelpMode::Browse;
+            }
+            // Keep the hits up and hand the arrows back to vim.
+            KeyCode::Enter => self.mode = HelpMode::Browse,
+            KeyCode::Backspace => self.pop_query(),
+            KeyCode::Down => self.move_cursor(1),
+            KeyCode::Up => self.move_cursor(-1),
+            KeyCode::PageDown => self.move_cursor(10),
+            KeyCode::PageUp => self.move_cursor(-10),
+            // No j/k arm: they're ordinary search text in this mode.
+            KeyCode::Char(c) => self.push_query(c),
+            _ => {}
+        }
+        HelpKeyOutcome::Consumed
+    }
+
     pub fn render(&mut self, frame: &mut Frame) {
         // Poll for a semantic result that landed since the last frame.
         self.request_semantic();
@@ -414,33 +531,13 @@ impl HelpState {
         frame.render_widget(outer, area);
 
         let chunks = Layout::vertical([
-            Constraint::Length(1), // query
             Constraint::Fill(1),   // body
-            Constraint::Length(1), // footer
+            Constraint::Length(1), // prompt / hints
         ])
         .split(inner);
 
-        // Query line.
-        let q = Line::from(vec![
-            Span::styled("  search ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                if self.query.is_empty() {
-                    "type to search…".to_string()
-                } else {
-                    self.query.clone()
-                },
-                if self.query.is_empty() {
-                    Style::default().fg(Color::DarkGray)
-                } else {
-                    Style::default().fg(Color::White).bold()
-                },
-            ),
-            Span::styled("▏", Style::default().fg(Color::LightMagenta)),
-        ]);
-        frame.render_widget(Paragraph::new(q), chunks[0]);
-
         let body = Layout::horizontal([Constraint::Length(26), Constraint::Fill(1)])
-            .split(chunks[1]);
+            .split(chunks[0]);
 
         // Category sidebar.
         let side: Vec<Line> = self
@@ -449,7 +546,9 @@ impl HelpState {
             .zip(counts.iter())
             .enumerate()
             .map(|(i, (name, n))| {
-                let selected = !searching && i == self.category;
+                // Nothing is selected while a query is up: the rows
+                // then span every category, so highlighting one lies.
+                let selected = !searching && self.mode == HelpMode::Browse && i == self.category;
                 let dim = *n == 0;
                 let style = if selected {
                     Style::default().fg(Color::Black).bg(Color::LightMagenta)
@@ -533,18 +632,51 @@ impl HelpState {
             body[1],
         );
 
-        let footer = if searching {
-            "  ↑↓ move · Backspace edit · Esc clear · Esc Esc close"
+        // The bottom line is the prompt while searching, and the key
+        // hints otherwise — it's a prompt, not a title, so it lives
+        // where the user is typing rather than above the panes.
+        frame.render_widget(Paragraph::new(self.bottom_line(chunks[1].width)), chunks[1]);
+    }
+
+    /// The prompt (Search) or the hint text (Browse) for the bottom row.
+    fn bottom_line(&self, width: u16) -> Line<'static> {
+        let dim = Style::default().fg(Color::DarkGray);
+        if self.mode != HelpMode::Search {
+            let hint = if self.query.is_empty() {
+                "  h/l ←→ category · j/k ↑↓ move · / search · q close"
+            } else {
+                "  j/k ↑↓ move · / edit · Esc clear · q close"
+            };
+            return Line::from(Span::styled(hint, dim));
+        }
+
+        let shown = if self.query.is_empty() {
+            "type to search…".to_string()
         } else {
-            "  ←→ category · ↑↓ move · type to search · Esc close"
+            self.query.clone()
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                footer,
-                Style::default().fg(Color::DarkGray),
-            ))),
-            chunks[2],
-        );
+        let text_style = if self.query.is_empty() {
+            dim
+        } else {
+            Style::default().fg(Color::White).bold()
+        };
+        let mut spans = vec![
+            Span::styled(" / ", Style::default().fg(Color::LightMagenta)),
+            Span::styled(shown.clone(), text_style),
+            Span::styled("▏", Style::default().fg(Color::LightMagenta)),
+        ];
+        // Right-align the reminder when there's room; drop it when the
+        // query has grown into the space instead of wrapping the line.
+        let hint = "Enter keep · Esc clear  ";
+        let used = 4 + shown.chars().count();
+        let need = used + hint.chars().count() + 2;
+        if (width as usize) >= need {
+            spans.push(Span::raw(
+                " ".repeat(width as usize - used - hint.chars().count()),
+            ));
+            spans.push(Span::styled(hint, dim));
+        }
+        Line::from(spans)
     }
 }
 
@@ -690,6 +822,93 @@ mod tests {
         assert!(s.clear_query());
         assert!(!s.clear_query(), "already empty");
         assert!(s.query.is_empty());
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Feed a string of printable keys.
+    fn type_keys(s: &mut HelpState, keys: &str) -> HelpKeyOutcome {
+        let mut out = HelpKeyOutcome::Consumed;
+        for c in keys.chars() {
+            out = s.handle_key(key(KeyCode::Char(c)));
+        }
+        out
+    }
+
+    #[test]
+    fn browse_keys_navigate_and_do_not_type() {
+        let mut s = state();
+        // The "most used" category has a single row; move to one with
+        // more so `j` has somewhere to go.
+        let out = s.handle_key(key(KeyCode::Char('l')));
+        assert_eq!(out, HelpKeyOutcome::Consumed);
+        assert_eq!(s.categories[s.category], "Global");
+        let out = s.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(out, HelpKeyOutcome::Consumed);
+        assert_eq!(s.cursor, 1, "j moves the cursor");
+        assert!(s.query.is_empty(), "browse keys must never reach the query");
+        assert_eq!(s.handle_key(key(KeyCode::Char('q'))), HelpKeyOutcome::Close);
+    }
+
+    #[test]
+    fn slash_enters_search_and_letters_type() {
+        let mut s = state();
+        s.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(s.mode, HelpMode::Search);
+        type_keys(&mut s, "jk");
+        assert_eq!(s.query, "jk");
+        assert_eq!(s.mode, HelpMode::Search);
+    }
+
+    #[test]
+    fn enter_keeps_the_query_and_returns_to_browse() {
+        let mut s = state();
+        s.handle_key(key(KeyCode::Char('/')));
+        type_keys(&mut s, "ab");
+        s.handle_key(key(KeyCode::Enter));
+        assert_eq!(s.mode, HelpMode::Browse);
+        assert_eq!(s.query, "ab");
+        s.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(s.query, "ab", "j navigates the hits, it doesn't type");
+    }
+
+    #[test]
+    fn esc_clears_then_closes() {
+        let mut s = state();
+        s.handle_key(key(KeyCode::Char('/')));
+        type_keys(&mut s, "ab");
+        assert_eq!(s.handle_key(key(KeyCode::Esc)), HelpKeyOutcome::Consumed);
+        assert_eq!(s.mode, HelpMode::Browse);
+        assert!(s.query.is_empty());
+        assert_eq!(s.handle_key(key(KeyCode::Esc)), HelpKeyOutcome::Close);
+    }
+
+    /// `Enter` keeps the query, so the next `Esc` has something to undo
+    /// — it must clear it rather than close, which is what the footer
+    /// promises ("Esc clear · q close").
+    #[test]
+    fn esc_clears_a_kept_query_before_it_closes() {
+        let mut s = state();
+        s.handle_key(key(KeyCode::Char('/')));
+        type_keys(&mut s, "ab");
+        s.handle_key(key(KeyCode::Enter));
+        assert_eq!(s.handle_key(key(KeyCode::Esc)), HelpKeyOutcome::Consumed);
+        assert!(s.query.is_empty());
+        assert_eq!(s.handle_key(key(KeyCode::Esc)), HelpKeyOutcome::Close);
+    }
+
+    #[test]
+    fn h_or_l_with_a_kept_query_clears_it() {
+        let mut s = state();
+        s.handle_key(key(KeyCode::Char('/')));
+        type_keys(&mut s, "save");
+        s.handle_key(key(KeyCode::Enter));
+        assert_eq!(s.query, "save");
+        s.handle_key(key(KeyCode::Char('l')));
+        assert!(s.query.is_empty(), "sidebar means nothing searching");
+        assert_eq!(s.categories[s.category], "Global");
     }
 
     /// Without an embedding client the modal must still work — just

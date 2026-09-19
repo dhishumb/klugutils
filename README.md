@@ -390,7 +390,8 @@ You should land on the **Files** tab in the directory you launched from.
 Bottom of the screen has the chat pane. If the screen is blank, your
 terminal might be too narrow — kludge needs ~100 cols to be usable.
 
-Press **`?`**. The help overlay should pop up. Any key dismisses it.
+Press **`?`**. The help overlay should pop up. `j`/`k` and `h`/`l`
+move around it, `/` searches, `q` dismisses it.
 
 ### 1. Files tab — browse, preview, search
 
@@ -497,12 +498,14 @@ jump to [Troubleshooting](#troubleshooting).
 ```
 
 Press `?` at any time for the keybinding modal — it always knows the
-current bindings, including any chord/widget context. Browse one
-category at a time with `←`/`→`, or just start typing: every binding in
-every category is fuzzy-ranked with the matched characters highlighted,
-and when an embedding backend is reachable, bindings that fuzzy missed
-but mean the same thing are appended as `~related`. `Esc` clears the
-query, then closes. There is no hint bar — the row belongs to the tab.
+current bindings, including any chord/widget context. It opens in
+browse mode: `j`/`k` move, `h`/`l` (or `Tab`) switch category, `q`
+closes. Press `/` for the search prompt on the bottom line: every
+binding in every category is fuzzy-ranked with the matched characters
+highlighted, and when an embedding backend is reachable, bindings that
+fuzzy missed but mean the same thing are appended as `~related`.
+`Enter` keeps the hits up so you can `j`/`k` through them; `Esc` clears
+the query. There is no hint bar — the row belongs to the tab.
 Instead, pausing with a chord prefix pending (`<leader>`, or one of the
 editor's `<leader> w` / `D` / `t` groups) opens a **which-key sheet**
 over the bottom of the tab listing every key that means something from

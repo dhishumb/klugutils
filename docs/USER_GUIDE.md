@@ -42,7 +42,7 @@ First five keys to learn:
 
 | Key   | Does                                                 |
 | ----- | ---------------------------------------------------- |
-| `?`   | Searchable keybinding modal (browse by category, or type to search) |
+| `?`   | Searchable keybinding modal (`j`/`k`/`h`/`l` to browse, `/` to search, `q` to close) |
 | `Tab` | Cycle tabs (Files · HTTP · Editor · Git · DB · Notes) |
 | `1`–`9` | Jump straight to tab N                             |
 | `i`   | Focus the chat input · `Esc` to leave                |

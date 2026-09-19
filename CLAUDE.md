@@ -297,9 +297,10 @@ built-ins always win for plain letters/digits. Globals with a modifier
 in-line comments for the full action list.
 
 There is no hint bar. The full reference is the `?` modal: browse by
-category, or type to fuzzy-search every binding with matched characters
-highlighted; an embedding pass appends `~related` bindings the fuzzy
-match missed, when an embedding backend is reachable. `Tab::hints()`
+category with `j`/`k` and `h`/`l`, or press `/` to fuzzy-search every
+binding with matched characters highlighted; an embedding pass appends
+`~related` bindings the fuzzy match missed, when an embedding backend
+is reachable. `Tab::hints()`
 still feeds the modal — it becomes the "<Tab> — most used" category.
 What the bar used to be *good* at — "which key, from here?" — is the
 which-key sheet: a pending chord prefix opens it over the bottom of the

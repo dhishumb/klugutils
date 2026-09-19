@@ -33,8 +33,8 @@ use kludge_tab_notes::NotesTab;
 
 use crate::{
     chat::{ChatPane, ChatView},
-    help::HelpState,
     frontend::Frontend,
+    help::{HelpKeyOutcome, HelpState},
     keymaps::{Action, KeyMap},
     palette::{self, PaletteKind, PaletteState},
     process_view::{ProcessOutcome, ProcessView},
@@ -1113,13 +1113,6 @@ impl App {
         }
     }
 
-    /// Run a keymap action. Mirrors the built-in arms in `handle_event`
-    /// — keep the two in sync.
-    /// Key dispatch while the `?` overlay is open. `/` toggles
-    /// the filter-input mode; while active, plain chars extend
-    /// the query; Backspace truncates; Esc/Enter exits input
-    /// mode. Outside input mode, j/k scroll, Esc clears the
-    /// filter (or closes on the second tap), any other key
     /// Open the `?` modal, built fresh so it reflects the active tab.
     fn open_help(&mut self) {
         self.help = Some(HelpState::new(
@@ -1133,34 +1126,18 @@ impl App {
         ));
     }
 
-    /// Keys while the `?` modal is open. Typing filters; Esc clears the
-    /// query, then closes on a second press.
+    /// Keys while the `?` modal is open. The modal owns the whole state
+    /// machine ([`HelpState::handle_key`]) so it can be tested without a
+    /// tty; the shell only acts on its verdict.
     fn handle_help_key(&mut self, key: crossterm::event::KeyEvent) {
-        use crossterm::event::KeyCode;
         let Some(help) = self.help.as_mut() else { return };
-        match key.code {
-            KeyCode::Esc => {
-                if !help.clear_query() {
-                    self.help = None;
-                }
-            }
-            KeyCode::Char('?') if help.query.is_empty() => self.help = None,
-            KeyCode::Down => help.move_cursor(1),
-            KeyCode::Up => help.move_cursor(-1),
-            KeyCode::PageDown => help.move_cursor(10),
-            KeyCode::PageUp => help.move_cursor(-10),
-            // Categories are only navigable while browsing — with a
-            // query up, results span every category at once.
-            KeyCode::Left if help.query.is_empty() => help.move_category(-1),
-            KeyCode::Right if help.query.is_empty() => help.move_category(1),
-            KeyCode::Tab => help.move_category(1),
-            KeyCode::BackTab => help.move_category(-1),
-            KeyCode::Backspace => help.pop_query(),
-            KeyCode::Char(c) => help.push_query(c),
-            _ => {}
+        if help.handle_key(key) == HelpKeyOutcome::Close {
+            self.help = None;
         }
     }
 
+    /// Run a keymap action. Mirrors the built-in arms in `handle_event`
+    /// — keep the two in sync.
     fn dispatch_action(&mut self, action: Action) {
         match action {
             Action::Help => self.open_help(),

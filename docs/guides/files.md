@@ -140,9 +140,10 @@ protocols — kludge will show a fallback message in that case.
 ## Help modal
 
 Press `?` for the keybinding reference. The Files tab's most-used keys
-lead as their own category; `←`/`→` browses the rest, or type to
-fuzzy-search every binding with the matches highlighted. `Esc` clears
-the query, then closes. (There is no longer a hint bar — its row went
+lead as their own category; `j`/`k` moves and `h`/`l` browses the rest,
+or press `/` to fuzzy-search every binding with the matches
+highlighted. `Enter` keeps the hits so you can `j`/`k` through them,
+`Esc` clears the query, and `q` closes. (There is no longer a hint bar — its row went
 back to the file body.)
 
 [edtui]: https://github.com/preiter93/edtui
