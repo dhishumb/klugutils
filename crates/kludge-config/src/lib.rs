@@ -184,7 +184,7 @@ pub struct EditorConfig {
     pub bracket_pairs: bool,
     /// Columns to tint as ruler guides. Empty disables them.
     pub rulers: Vec<u16>,
-    /// Cells a tab occupies. edtui's own default is 2; kludge uses 4.
+    /// Cells a tab occupies. Matches edtui's own default of 2.
     pub tab_width: usize,
     /// Wrap long lines instead of scrolling horizontally.
     pub wrap: bool,
@@ -206,7 +206,7 @@ impl Default for EditorConfig {
             trailing_whitespace: true,
             bracket_pairs: true,
             rulers: vec![100],
-            tab_width: 4,
+            tab_width: 2,
             wrap: true,
         }
     }
@@ -240,7 +240,7 @@ impl EditorConfig {
             ));
         }
         if self.tab_width == 0 {
-            out.push("[editor] tab_width = 0 is not usable — using 4".into());
+            out.push("[editor] tab_width = 0 is not usable — using 2".into());
         }
         out
     }
@@ -1091,9 +1091,9 @@ trailing_whitespace = true
 bracket_pairs      = true
 # Ruler columns to tint. [] disables them.
 rulers             = [100]
-# Cells a tab occupies. edtui's own default is 2; 4 is what VS Code
-# and most editors assume.
-tab_width          = 4
+# Cells a tab occupies. Matches edtui's own default; VS Code users
+# may prefer 4.
+tab_width          = 2
 # Wrap long lines instead of scrolling horizontally (`:set nowrap`).
 wrap               = true
 
@@ -1435,7 +1435,7 @@ mod tests {
         assert!(d.trailing_whitespace);
         assert!(d.bracket_pairs);
         assert_eq!(d.rulers, vec![100]);
-        assert_eq!(d.tab_width, 4);
+        assert_eq!(d.tab_width, 2);
         assert!(d.wrap);
         assert!(d.warnings().is_empty());
 
@@ -1459,7 +1459,7 @@ mod tests {
         assert!(w[1].contains("indent_width"));
         // The rest of the block keeps its defaults.
         assert!(cfg.editor.bracket_pairs);
-        assert_eq!(cfg.editor.tab_width, 4);
+        assert_eq!(cfg.editor.tab_width, 2);
     }
 
     #[test]

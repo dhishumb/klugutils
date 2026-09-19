@@ -889,8 +889,7 @@ pub fn paint_glyphs(
                 // With whitespace glyphs off the guide takes the cell back,
                 // so tab-indented files still get guides.
                 let tab_arrow = ch == '\t' && marked;
-                let guide =
-                    opts.indent_guides && !tab_arrow && scratch.guides.contains(&visual);
+                let guide = opts.indent_guides && !tab_arrow && scratch.guides.contains(&visual);
                 if !guide && !marked {
                     continue;
                 }

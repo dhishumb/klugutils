@@ -25,7 +25,11 @@ fn opts() -> RenderOpts {
 fn render_edtui(st: &mut EditorState, area: Rect, wrap: bool, tab_width: usize) -> CellBuffer {
     let mut buf = CellBuffer::empty(area);
     let view = EditorView::new(st)
-        .theme(EditorTheme::default().base(Style::default()).hide_status_line())
+        .theme(
+            EditorTheme::default()
+                .base(Style::default())
+                .hide_status_line(),
+        )
         .wrap(wrap)
         .tab_width(tab_width);
     Widget::render(view, area, &mut buf);
@@ -177,10 +181,16 @@ fn marked(text: &str, mode: WhitespaceMode, selection: Option<(usize, usize)>) -
 #[test]
 fn whitespace_modes() {
     let line = "  a b  ";
-    assert_eq!(marked(line, WhitespaceMode::Boundary, None), vec![0, 1, 5, 6]);
+    assert_eq!(
+        marked(line, WhitespaceMode::Boundary, None),
+        vec![0, 1, 5, 6]
+    );
     assert_eq!(marked(line, WhitespaceMode::All, None), vec![0, 1, 3, 5, 6]);
     assert_eq!(marked(line, WhitespaceMode::Trailing, None), vec![5, 6]);
-    assert_eq!(marked(line, WhitespaceMode::None, None), Vec::<usize>::new());
+    assert_eq!(
+        marked(line, WhitespaceMode::None, None),
+        Vec::<usize>::new()
+    );
     assert_eq!(
         marked(line, WhitespaceMode::Selection, Some((0, 3))),
         vec![0, 1, 3]
@@ -428,7 +438,12 @@ fn existing_highlights_keep_priority() {
 // Highlights — brackets
 // -------------------------------------------------------------------
 
-fn bracket_styles(text: &str, ext: Option<&str>, cursor: Index2, focused: bool) -> Vec<(usize, Style)> {
+fn bracket_styles(
+    text: &str,
+    ext: Option<&str>,
+    cursor: Index2,
+    focused: bool,
+) -> Vec<(usize, Style)> {
     let mut o = opts();
     o.trailing_whitespace = false;
     let mut st = state(text);
@@ -470,7 +485,12 @@ fn brackets_unmatched_closer_is_red() {
 #[test]
 fn brackets_skip_strings_and_comments() {
     // `(` inside the string and after `//` are not brackets.
-    let got = bracket_styles("let s = \"(a)\"; // (b)\nx(1)\n", Some("rs"), Index2::new(9, 0), false);
+    let got = bracket_styles(
+        "let s = \"(a)\"; // (b)\nx(1)\n",
+        Some("rs"),
+        Index2::new(9, 0),
+        false,
+    );
     let rows: Vec<usize> = {
         let mut o = opts();
         o.trailing_whitespace = false;
@@ -502,7 +522,10 @@ fn brackets_cursor_pair_is_bold_underlined() {
     let got = bracket_styles("foo(bar)\n", None, Index2::new(0, 3), true);
     let bold: Vec<usize> = got
         .iter()
-        .filter(|(_, s)| s.add_modifier.contains(Modifier::BOLD | Modifier::UNDERLINED))
+        .filter(|(_, s)| {
+            s.add_modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        })
         .map(|(c, _)| *c)
         .collect();
     assert_eq!(bold, vec![3, 7]);
@@ -551,7 +574,10 @@ fn bracket_cache_does_not_rebuild_while_clean() {
 #[test]
 fn whitespace_mode_parses() {
     assert_eq!(WhitespaceMode::parse("all"), Some(WhitespaceMode::All));
-    assert_eq!(WhitespaceMode::parse("Boundary"), Some(WhitespaceMode::Boundary));
+    assert_eq!(
+        WhitespaceMode::parse("Boundary"),
+        Some(WhitespaceMode::Boundary)
+    );
     assert_eq!(WhitespaceMode::parse("bogus"), None);
     assert_eq!(
         WhitespaceMode::parse_or_default("bogus"),

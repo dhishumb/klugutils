@@ -204,7 +204,7 @@ Auto-detected from project markers when `command` is empty:
 | `trailing_whitespace` | bool     | `true`       | Dark-red tint on trailing runs                                      |
 | `bracket_pairs`       | bool     | `true`       | Colour `()[]{}` by depth; the cursor's pair is bold + underlined    |
 | `rulers`              | int list | `[100]`      | Ruler columns to tint; `[]` disables                                |
-| `tab_width`           | int      | `4`          | Cells a tab occupies (edtui's own default is 2)                     |
+| `tab_width`           | int      | `2`          | Cells a tab occupies (matches edtui's own default; VS Code users may prefer 4) |
 | `wrap`                | bool     | `true`       | Wrap long lines instead of scrolling horizontally                   |
 
 The background tints (cursor line `Indexed(236)`, trailing whitespace

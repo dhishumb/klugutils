@@ -96,8 +96,7 @@ pub fn which_key_rows(
 /// "Plain" is a single character, a folded range (`1-9`) or a folded
 /// alternation (`h/j/k/l`) — the spellings kludge's tables actually use.
 pub fn sort_key(key: &str) -> (u8, String, bool) {
-    let modified =
-        key.starts_with("Ctrl+") || key.starts_with("Alt+") || key.starts_with("S-");
+    let modified = key.starts_with("Ctrl+") || key.starts_with("Alt+") || key.starts_with("S-");
     let plain = key.chars().count() == 1 || key.ends_with("-9") || key.contains('/');
     let group = if modified {
         2

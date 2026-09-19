@@ -34,11 +34,12 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   modes, default `boundary`), `│` indent guides through leading
   whitespace with the cursor's own block brighter, a banded cursor
   line, a dark-red tint on trailing whitespace, `()[]{}` coloured by
-  nesting depth with the pair under the cursor bold + underlined, and
-  tinted ruler columns (default `[100]`). All configurable under
-  `[editor]` and toggleable at runtime with `:set list` / `nolist`,
-  `cul` / `nocul`, `ig` / `noig`, `tws` / `notws`, `bp` / `nobp`,
-  `cc=80,120`, `cc=`, `ts=N`, `ws=<mode>`, `wrap` / `nowrap`.
+  nesting depth with the pair under the cursor bold + underlined,
+  tinted ruler columns (default `[100]`), and a configurable tab width
+  (`tab_width`, default 2). All configurable under `[editor]` and
+  toggleable at runtime with `:set list` / `nolist`, `cul` / `nocul`,
+  `ig` / `noig`, `tws` / `notws`, `bp` / `nobp`, `cc=80,120`, `cc=`,
+  `ts=N`, `ws=<mode>`, `wrap` / `nowrap`.
 
   The background tints assume a **dark terminal**; a `[editor.colors]`
   table is a follow-up. Other `Buffer` hosts — the Git commit box, the
@@ -50,13 +51,6 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 - `CLAUDE.md` still documented `Tab::reserves_key`, removed in v3.0
   when the leader became speculative. Replaced with the rule that
   actually holds.
-
-### Changed
-
-- **`[editor] tab_width` now defaults to 4, was edtui's 2.** Files
-  indented with tabs will look different (wider) than in 3.1.0. Set
-  `tab_width = 2` under `[editor]`, or `:set ts=2` for the session, to
-  get the old rendering back.
 
 ## [3.1.0] — 2026-09-17
 

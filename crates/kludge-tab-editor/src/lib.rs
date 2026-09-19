@@ -357,7 +357,7 @@ fn render_opts_from_config(config: &Config) -> RenderOpts {
         trailing_whitespace: e.trailing_whitespace,
         bracket_pairs: e.bracket_pairs,
         rulers: e.rulers.clone(),
-        tab_width: if e.tab_width == 0 { 4 } else { e.tab_width },
+        tab_width: if e.tab_width == 0 { 2 } else { e.tab_width },
         wrap: e.wrap,
     }
 }
@@ -6370,7 +6370,7 @@ mod set_decoration_tests {
         assert_eq!(o.whitespace, WhitespaceMode::All);
         assert_eq!(o.indent_width, IndentWidth::Fixed(8));
         assert_eq!(o.rulers, vec![80]);
-        assert_eq!(o.tab_width, 4, "0 is unusable — fall back to 4");
+        assert_eq!(o.tab_width, 2, "0 is unusable — fall back to 2");
 
         // Garbage falls back to the documented defaults.
         cfg.editor.render_whitespace = "sideways".into();
