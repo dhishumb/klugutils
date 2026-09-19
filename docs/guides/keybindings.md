@@ -12,6 +12,8 @@ shows the same data, scoped to the current focused widget.
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
 | `?`            | Searchable keybinding modal — `j`/`k` move, `h`/`l` switch category, `/` fuzzy-searches with highlights (`Enter` keeps the hits, `Esc` clears), `q` closes |
+| `F1` / `Alt+?` | The same modal, from **anywhere** — a bare `?` is typed as text inside an editor buffer / HTTP field / notes editor (`Alt+/` is accepted too) |
+| `<leader> ?`   | The same modal — the shell and the editor both answer this chord |
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs (Files · HTTP · Editor · Git · DB · Notes) |
 | `1`–`9`        | Jump to tab N                                       |

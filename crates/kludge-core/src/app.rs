@@ -126,7 +126,11 @@ pub struct App {
 /// The chords the shell itself handles after a bare `<leader>`, as the
 /// canonical table behind the top-level which-key sheet. Tabs that
 /// capture input own the leader themselves and declare their own tree.
-const GLOBAL_LEADER_TREE: &[(&str, &str)] = &[("c", "cycle chat"), ("s", "cycle terminal")];
+const GLOBAL_LEADER_TREE: &[(&str, &str)] = &[
+    ("?", "keybinding help"),
+    ("c", "cycle chat"),
+    ("s", "cycle terminal"),
+];
 
 /// Chat-pane visibility. `\` cycles Collapsed → Normal → Maximized.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -956,6 +960,18 @@ impl App {
             return;
         }
 
+        // The `?` modal from anywhere. A bare `?` is typed, not
+        // dispatched, on any tab that captures input (an editor
+        // buffer, an HTTP field, the notes editor), so the reference
+        // was unreachable from exactly the places you need it. F-keys
+        // and Alt chords survive a text input — see
+        // [`is_global_help_key`]. Checked ahead of the user keymap,
+        // like every other built-in.
+        if is_global_help_key(key.code, key.modifiers) {
+            self.open_help();
+            return;
+        }
+
         // Tab navigation that works even when the active tab captures
         // input (editor with buffers open, HTTP with the body prompt,
         // notes editing modal, …). Alt-modified so edtui / text inputs
@@ -1048,6 +1064,11 @@ impl App {
             LeaderOutcome::CycleTerminal => {
                 self.leader_pending = false;
                 self.cycle_terminal_state();
+                return;
+            }
+            LeaderOutcome::Help => {
+                self.leader_pending = false;
+                self.open_help();
                 return;
             }
             LeaderOutcome::Arm => {
@@ -1468,6 +1489,8 @@ fn pin_target(pinned: bool, sheet_present: bool, captures: bool) -> PinTarget {
 enum LeaderOutcome {
     CycleChat,
     CycleTerminal,
+    /// `<leader> ?` — open the keybinding modal.
+    Help,
     /// Arm the pending state; wait for the next key.
     Arm,
     /// Replay the leader to the tab, then re-arm (leader pressed twice).
@@ -1483,6 +1506,21 @@ enum LeaderOutcome {
     /// Esc with the which-key sheet up: drop the pending leader without
     /// replaying it, and don't let the key reach the tab.
     CancelLeader,
+}
+
+/// Keys that open the `?` modal from anywhere, including tabs that
+/// capture input.
+///
+/// Only F-keys and Alt chords qualify: a plain `?` is swallowed by any
+/// text input, which is why the modal used to be unreachable from an
+/// open editor buffer. `Alt+/` counts too — `?` needs Shift on most
+/// layouts, and terminals differ on whether they report it.
+fn is_global_help_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    match code {
+        KeyCode::F(1) => true,
+        KeyCode::Char('?') | KeyCode::Char('/') => modifiers.contains(KeyModifiers::ALT),
+        _ => false,
+    }
 }
 
 /// `synthetic` marks a leader the `keys` action armed rather than the
@@ -1509,6 +1547,7 @@ fn resolve_leader(
             KeyCode::Esc if sheet_visible => LeaderOutcome::CancelLeader,
             KeyCode::Char('c') => LeaderOutcome::CycleChat,
             KeyCode::Char('s') => LeaderOutcome::CycleTerminal,
+            KeyCode::Char('?') => LeaderOutcome::Help,
             _ if is_leader => LeaderOutcome::ReplayLeaderThenArm,
             _ if synthetic => LeaderOutcome::DropLeaderThenKey,
             _ => LeaderOutcome::ReplayLeaderThenKey,
@@ -1654,6 +1693,47 @@ mod leader_tests {
     }
 
     #[test]
+    fn f1_and_alt_question_open_help() {
+        assert!(is_global_help_key(KeyCode::F(1), none()));
+        assert!(is_global_help_key(ch('?'), KeyModifiers::ALT));
+        // `?` is Shift+/ on most layouts, so terminals report either.
+        assert!(is_global_help_key(
+            ch('?'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT
+        ));
+        assert!(is_global_help_key(ch('/'), KeyModifiers::ALT));
+        // A bare `?` keeps going through the plain-key path — inside a
+        // capturing tab it is buffer text, which is what F1 fixes.
+        assert!(!is_global_help_key(ch('?'), none()));
+        assert!(!is_global_help_key(ch('/'), none()));
+        assert!(!is_global_help_key(KeyCode::F(2), none()));
+    }
+
+    #[test]
+    fn leader_question_opens_help() {
+        assert_eq!(
+            resolve_leader(true, SP, ch('?'), none(), false, false),
+            LeaderOutcome::Help
+        );
+        // Shift is how `?` usually arrives.
+        assert_eq!(
+            resolve_leader(true, SP, ch('?'), KeyModifiers::SHIFT, false, false),
+            LeaderOutcome::Help
+        );
+        // A synthetic leader (the `keys` action) still resolves it —
+        // the chord is real even if the leader was not typed.
+        assert_eq!(
+            resolve_leader(true, SP, ch('?'), none(), true, true),
+            LeaderOutcome::Help
+        );
+        // With nothing pending it is the plain `?` route, untouched.
+        assert_eq!(
+            resolve_leader(false, SP, ch('?'), none(), false, false),
+            LeaderOutcome::PassThrough
+        );
+    }
+
+    #[test]
     fn pin_target_routes_by_who_owns_the_prefix() {
         // Pinned wins over everything — `keys` again closes.
         assert_eq!(pin_target(true, true, true), PinTarget::Unpin);
@@ -1675,7 +1755,14 @@ fn global_help_sections() -> Vec<HelpSection> {
         HelpSection {
             title: "Global",
             bindings: vec![
-                ("?", "Toggle this help"),
+                (
+                    "? / F1 / Alt+?",
+                    "Toggle this help (F1 and Alt+? work from inside an editor buffer too)",
+                ),
+                (
+                    "<leader> ?",
+                    "Toggle this help (the chord the editor also answers)",
+                ),
                 ("~", "Toggle system / process popup"),
                 ("q", "Quit"),
                 ("i", "Focus chat input"),
@@ -1830,7 +1917,7 @@ mod which_key_tests {
     fn the_global_leader_tree_is_what_the_shell_handles() {
         let rows = which_key_rows(GLOBAL_LEADER_TREE, &[], &[]);
         let keys: Vec<&str> = rows.iter().map(|e| e.key.as_str()).collect();
-        assert_eq!(keys, vec!["c", "s"]);
+        assert_eq!(keys, vec!["?", "c", "s"]);
         assert!(rows.iter().all(|e| !e.prefix));
     }
 

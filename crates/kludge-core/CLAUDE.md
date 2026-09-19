@@ -251,6 +251,28 @@ machine and returns `HelpKeyOutcome::{Consumed, Close}` — pure, so it is
 unit-tested rather than driven through a pty; `app.rs` only drops the
 modal on `Close`.
 
+A bare `?` only reaches the shell from a tab that doesn't capture
+input — inside an editor buffer, an HTTP field or the notes editor it
+is text. `F1` and `Alt+?` (`Alt+/` too, since `?` is Shift-`/` on most
+layouts) are the routes that survive a text input; they're checked in
+`handle_event_inner` ahead of the `captures_input()` branch, by the
+pure `is_global_help_key`. `<leader> ?` is the third: the shell
+resolves it through `resolve_leader` → `LeaderOutcome::Help`, and the
+editor — which owns `<leader>` while a buffer is open — posts
+`TabAction::OpenHelp` for the same chord.
+
+**Row layout.** Rows are laid out by `HelpState::row_lines`, which is
+pure (no `Frame`) so the columns are unit-tested. The key column is
+sized from the rows actually on screen, clamped to `8..=24`, and an
+over-long key is truncated with `…` — a fixed 18 meant
+`<leader> o · <leader> D p` (25 chars) started its description at a
+different column from every other row. Descriptions word-wrap into a
+hanging indent at the description column, capped at three visual lines
+(`wrap_spans` works on `(char, Style)` pairs so a fuzzy highlight
+survives the wrap), and the `~related` / category tag rides the last
+visual line. Scrolling counts visual lines (`scroll_start`); the
+cursor, `move_cursor`, `jump_first` and `jump_last` still count rows.
+
 Contents are rebuilt on every open (`App::open_help`) from
 `global_help_sections()`, the active tab's `help_sections()`, and its
 `hints()` — the short list leads as "<Tab> — most used", which is what
@@ -269,6 +291,8 @@ ollama down, model missing) silently leaves the modal fuzzy-only.
 | Key                  | Mode   | Action                               |
 | -------------------- | ------ | ------------------------------------ |
 | `?`                  | —      | Open (also `Action::Help`, `:help` in the editor) |
+| `F1`, `Alt+?` / `Alt+/` | —    | Open from **anywhere**, including tabs that capture input |
+| `<leader> ?`         | —      | Open — shell chord; the editor posts `TabAction::OpenHelp` for the same chord |
 | `j` / `k`, `↓` / `↑`   | browse | Move cursor                          |
 | `h` / `l`, `←` / `→`   | browse | Previous / next category             |
 | `Tab` / `S-Tab`      | browse | Same                                 |

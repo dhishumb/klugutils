@@ -498,7 +498,10 @@ jump to [Troubleshooting](#troubleshooting).
 ```
 
 Press `?` at any time for the keybinding modal — it always knows the
-current bindings, including any chord/widget context. It opens in
+current bindings, including any chord/widget context. From a tab that
+captures input (an editor buffer, an HTTP field, the notes editor) a
+bare `?` is text, so use `F1`, `Alt+?` or `<leader> ?` instead — all
+three open the same modal. It opens in
 browse mode: `j`/`k` move, `h`/`l` (or `Tab`) switch category, `q`
 closes. Press `/` for the search prompt on the bottom line: every
 binding in every category is fuzzy-ranked with the matched characters
@@ -520,6 +523,8 @@ These work from any tab when no widget is capturing input.
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
 | `?`            | Searchable keybinding modal (categories · fuzzy · semantic) |
+| `F1` / `Alt+?` | Same modal, from anywhere — including inside an editor buffer |
+| `<leader> ?`   | Same modal — the chord the editor answers too |
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs                                          |
 | `1`–`9`        | Jump to tab N                                       |

@@ -251,6 +251,8 @@ collide with the multiplexer's keymap.
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
 | `?`            | Searchable keybinding modal (categories · fuzzy · semantic) |
+| `F1` / `Alt+?` | Same modal — works from input-capturing tabs, where a bare `?` is typed |
+| `<leader> ?`   | Same modal — the chord the editor answers too |
 | `q`            | Quit (when chat not focused)            |
 | `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input) |
 | `Alt+Tab` / `Alt+S-Tab` | Cycle tabs — works even from input-capturing tabs |

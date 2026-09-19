@@ -43,6 +43,7 @@ First five keys to learn:
 | Key   | Does                                                 |
 | ----- | ---------------------------------------------------- |
 | `?`   | Searchable keybinding modal (`j`/`k`/`h`/`l` to browse, `/` to search, `q` to close) |
+| `F1`  | The same modal from anywhere — `?` is text inside an editor buffer (`Alt+?` and `<leader> ?` work too) |
 | `Tab` | Cycle tabs (Files · HTTP · Editor · Git · DB · Notes) |
 | `1`–`9` | Jump straight to tab N                             |
 | `i`   | Focus the chat input · `Esc` to leave                |
@@ -114,6 +115,8 @@ These work from any tab when no widget is capturing input.
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
 | `?`            | Searchable keybinding modal                         |
+| `F1` / `Alt+?` | Same modal — works from input-capturing tabs too    |
+| `<leader> ?`   | Same modal — the editor answers this chord too      |
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs                                          |
 | `1`–`9`        | Jump to tab N                                       |

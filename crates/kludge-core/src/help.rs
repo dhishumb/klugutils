@@ -52,6 +52,25 @@ const SEMANTIC_MIN_QUERY: usize = 3;
 /// How many semantic suggestions to append.
 const SEMANTIC_LIMIT: usize = 6;
 
+/// Width of the cursor-marker gutter (`" ▌"` / `"  "`).
+const MARKER_W: usize = 2;
+
+/// Blank columns between the key column and the description column.
+const KEY_GAP: usize = 2;
+
+/// The key column never shrinks below this, so short-key categories
+/// still line their descriptions up at a readable column.
+const KEY_COL_MIN: usize = 8;
+
+/// ...and never grows past this, so one `<leader> o · <leader> D p`
+/// can't push every description off the right edge.
+const KEY_COL_MAX: usize = 24;
+
+/// How many visual lines one row may occupy once its description is
+/// wrapped. Past this the text is ellipsized — the modal is an index,
+/// not a manual.
+const MAX_ROW_LINES: usize = 3;
+
 /// One keybinding, flattened out of its [`HelpSection`].
 #[derive(Clone)]
 pub struct Entry {
@@ -579,55 +598,21 @@ impl HelpState {
             body[0],
         );
 
-        // Rows.
+        // Rows. A row can be several *visual* lines once its
+        // description is wrapped, so scrolling is computed over the
+        // visual-line list while the cursor keeps addressing rows.
         let height = body[1].height as usize;
-        let start = self.cursor.saturating_sub(height.saturating_sub(2));
-        let lines: Vec<Line> = rows
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(height)
-            .map(|(i, r)| {
-                let cursor = i == self.cursor;
-                let mut spans = vec![Span::styled(
-                    if cursor { " ▌" } else { "  " },
-                    Style::default().fg(Color::LightMagenta),
-                )];
-                spans.extend(highlight(
-                    &self.entries[r.entry].key,
-                    &r.key_hl,
-                    Style::default().fg(Color::LightCyan).bold(),
-                ));
-                let pad = 18usize.saturating_sub(self.entries[r.entry].key.chars().count());
-                spans.push(Span::raw(" ".repeat(pad + 2)));
-                spans.extend(highlight(
-                    &self.entries[r.entry].desc,
-                    &r.desc_hl,
-                    Style::default().fg(Color::White),
-                ));
-                if r.related {
-                    spans.push(Span::styled(
-                        "  ~related",
-                        Style::default().fg(Color::DarkGray).italic(),
-                    ));
-                } else if searching {
-                    spans.push(Span::styled(
-                        format!("  {}", self.categories[self.entries[r.entry].category]),
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                }
-                Line::from(spans)
-            })
-            .collect();
-        let empty = lines.is_empty();
+        let (lines, first_line) = self.row_lines(&rows, body[1].width as usize, searching);
+        let start = scroll_start(&first_line, lines.len(), self.cursor, height);
+        let visible: Vec<Line> = lines.into_iter().skip(start).take(height).collect();
         frame.render_widget(
-            Paragraph::new(if empty {
+            Paragraph::new(if visible.is_empty() {
                 vec![Line::from(Span::styled(
                     "  no bindings match",
                     Style::default().fg(Color::DarkGray),
                 ))]
             } else {
-                lines
+                visible
             }),
             body[1],
         );
@@ -636,6 +621,93 @@ impl HelpState {
         // hints otherwise — it's a prompt, not a title, so it lives
         // where the user is typing rather than above the panes.
         frame.render_widget(Paragraph::new(self.bottom_line(chunks[1].width)), chunks[1]);
+    }
+
+    /// Width of the key column for the rows currently on screen.
+    ///
+    /// Measured per render rather than fixed: a category of `:w` / `dd`
+    /// shouldn't indent its descriptions 18 columns, and a category
+    /// with `<leader> o · <leader> D p` in it needs more than 18 or the
+    /// columns stop lining up on exactly that row.
+    fn key_column_width(&self, rows: &[Row]) -> usize {
+        rows.iter()
+            .map(|r| self.entries[r.entry].key.chars().count())
+            .max()
+            .unwrap_or(KEY_COL_MIN)
+            .clamp(KEY_COL_MIN, KEY_COL_MAX)
+    }
+
+    /// Lay the rows out as visual lines, returning the lines plus a map
+    /// from row index to that row's *first* visual line.
+    ///
+    /// Kept separate from [`HelpState::render`] and free of any `Frame`
+    /// so the layout can be asserted on in unit tests.
+    fn row_lines(
+        &self,
+        rows: &[Row],
+        width: usize,
+        searching: bool,
+    ) -> (Vec<Line<'static>>, Vec<usize>) {
+        let key_w = self.key_column_width(rows);
+        let desc_col = MARKER_W + key_w + KEY_GAP;
+        let desc_w = width.saturating_sub(desc_col).max(1);
+
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut first_line: Vec<usize> = Vec::with_capacity(rows.len());
+
+        for (i, r) in rows.iter().enumerate() {
+            first_line.push(lines.len());
+            let entry = &self.entries[r.entry];
+
+            // Key column: truncated to fit, with the match highlights
+            // clipped to what survived the truncation.
+            let key = truncate_to(&entry.key, key_w);
+            let shown = key.chars().count();
+            let key_hl: Vec<usize> = r.key_hl.iter().copied().filter(|&p| p < shown).collect();
+            let mut head = vec![Span::styled(
+                if i == self.cursor { " ▌" } else { "  " },
+                Style::default().fg(Color::LightMagenta),
+            )];
+            head.extend(highlight(
+                &key,
+                &key_hl,
+                Style::default().fg(Color::LightCyan).bold(),
+            ));
+            head.push(Span::raw(" ".repeat(key_w - shown + KEY_GAP)));
+
+            // Description column, plus the trailing tag. The tag rides
+            // along inside the wrapped stream so it lands on the row's
+            // last visual line and can never overflow the pane.
+            let mut desc = highlight(&entry.desc, &r.desc_hl, Style::default().fg(Color::White));
+            if r.related {
+                desc.push(Span::styled(
+                    "  ~related",
+                    Style::default().fg(Color::DarkGray).italic(),
+                ));
+            } else if searching {
+                desc.push(Span::styled(
+                    format!("  {}", self.categories[entry.category]),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+
+            for (n, wrapped) in wrap_spans(&desc, desc_w, MAX_ROW_LINES)
+                .into_iter()
+                .enumerate()
+            {
+                // Hanging indent: continuation lines leave the marker
+                // and key columns blank, so a wrapped row still reads
+                // as one block.
+                let mut spans = if n == 0 {
+                    std::mem::take(&mut head)
+                } else {
+                    vec![Span::raw(" ".repeat(desc_col))]
+                };
+                spans.extend(wrapped);
+                lines.push(Line::from(spans));
+            }
+        }
+        (lines, first_line)
     }
 
     /// The prompt (Search) or the hint text (Browse) for the bottom row.
@@ -708,6 +780,128 @@ fn highlight(text: &str, hl: &[usize], base: Style) -> Vec<Span<'static>> {
     spans
 }
 
+/// Shorten `text` to `width` columns, marking the cut with an ellipsis.
+/// Same shape as the sidebar's category truncation.
+fn truncate_to(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    text.chars()
+        .take(width.saturating_sub(1))
+        .chain(std::iter::once('…'))
+        .collect()
+}
+
+/// Word-wrap a styled run into `width`-column lines, at most `max_lines`
+/// of them.
+///
+/// Works on `(char, Style)` pairs rather than whole spans so a word may
+/// straddle a span boundary: the fuzzy highlighter emits one span per
+/// run of matched/unmatched characters, and those runs must keep their
+/// style wherever the wrap puts them. Breaks on whitespace; a single
+/// word longer than the column is hard-broken. The final line gets an
+/// ellipsis when text was dropped.
+fn wrap_spans(spans: &[Span<'static>], width: usize, max_lines: usize) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(1);
+    let mut chars: Vec<(char, Style)> = Vec::new();
+    for s in spans {
+        for c in s.content.chars() {
+            chars.push((c, s.style));
+        }
+    }
+
+    let mut lines: Vec<Vec<(char, Style)>> = Vec::new();
+    let mut cur: Vec<(char, Style)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].0.is_whitespace() {
+            // Whitespace never starts a line: it is either padding
+            // inside one or the break itself.
+            if !cur.is_empty() {
+                if cur.len() < width {
+                    cur.push(chars[i]);
+                } else {
+                    lines.push(std::mem::take(&mut cur));
+                }
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && !chars[i].0.is_whitespace() {
+            i += 1;
+        }
+        let word = &chars[start..i];
+        if word.len() > width {
+            for &c in word {
+                if cur.len() == width {
+                    lines.push(std::mem::take(&mut cur));
+                }
+                cur.push(c);
+            }
+        } else {
+            if cur.len() + word.len() > width {
+                lines.push(std::mem::take(&mut cur));
+            }
+            cur.extend_from_slice(word);
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            if last.len() >= width {
+                last.truncate(width - 1);
+            }
+            let style = last.last().map(|(_, s)| *s).unwrap_or_default();
+            last.push(('…', style));
+        }
+    }
+
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut out: Vec<Span<'static>> = Vec::new();
+            let mut buf = String::new();
+            let mut style: Option<Style> = None;
+            for (c, st) in line {
+                if style != Some(st) {
+                    if !buf.is_empty() {
+                        out.push(Span::styled(
+                            std::mem::take(&mut buf),
+                            style.unwrap_or_default(),
+                        ));
+                    }
+                    style = Some(st);
+                }
+                buf.push(c);
+            }
+            if !buf.is_empty() {
+                out.push(Span::styled(buf, style.unwrap_or_default()));
+            }
+            out
+        })
+        .collect()
+}
+
+/// First visual line to draw, so the cursor's row is fully on screen.
+///
+/// `first_line[r]` is row `r`'s first visual line. Keeps the old
+/// "cursor sits near the bottom" feel: with one line per row this is
+/// exactly the previous `cursor - (height - 2)`.
+fn scroll_start(first_line: &[usize], total: usize, cursor: usize, height: usize) -> usize {
+    if height == 0 || first_line.is_empty() {
+        return 0;
+    }
+    let cursor = cursor.min(first_line.len() - 1);
+    let top = first_line[cursor];
+    let end = first_line.get(cursor + 1).copied().unwrap_or(total);
+    (end + 1).saturating_sub(height).min(top)
+}
+
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -744,6 +938,38 @@ mod tests {
         HelpSection {
             title,
             bindings: rows.to_vec(),
+        }
+    }
+
+    /// A state whose only category is `sections[0]` — no tab hints, so
+    /// browse mode starts on the rows the test declared.
+    fn state_from(sections: Vec<HelpSection>) -> HelpState {
+        HelpState::new(
+            sections,
+            Vec::new(),
+            "Editor",
+            Vec::new(),
+            None,
+            None,
+            Arc::new(Mutex::new(SemanticState::default())),
+        )
+    }
+
+    /// `HelpSection` holds `&'static str`; tests build their strings.
+    fn leak(s: String) -> &'static str {
+        Box::leak(s.into_boxed_str())
+    }
+
+    fn text(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn row(entry: usize, desc_hl: Vec<usize>) -> Row {
+        Row {
+            entry,
+            key_hl: Vec::new(),
+            desc_hl,
+            related: false,
         }
     }
 
@@ -920,5 +1146,126 @@ mod tests {
             s.push_query(c);
         }
         assert!(s.rows().iter().all(|r| !r.related));
+    }
+
+    #[test]
+    fn key_column_width_adapts_and_truncates() {
+        let long = "<leader> o · <leader> D p";
+        assert_eq!(long.chars().count(), 25, "the real binding this broke on");
+        let mut s = state_from(vec![section(
+            "Wide",
+            &[(long, "toggle debug-output panel"), ("q", "Quit")],
+        )]);
+        let rows = s.rows();
+        assert_eq!(s.key_column_width(&rows), KEY_COL_MAX);
+
+        let (lines, first) = s.row_lines(&rows, 80, false);
+        let head = text(&lines[first[0]]);
+        assert!(
+            head.contains('…'),
+            "an over-long key is truncated: {head:?}"
+        );
+
+        // Both rows start their description at the same column — the
+        // whole point: a wide key used to shove its own description
+        // left of every other row's.
+        let desc_col = MARKER_W + KEY_COL_MAX + KEY_GAP;
+        for (i, want) in [(0usize, "toggle"), (1, "Quit")] {
+            let chars: Vec<char> = text(&lines[first[i]]).chars().collect();
+            let got: String = chars[desc_col..].iter().collect();
+            assert!(got.starts_with(want), "row {i} description column: {got:?}");
+        }
+
+        // ...and a category of short keys does not indent to 18.
+        let mut narrow = state_from(vec![section(
+            "Narrow",
+            &[("Ctrl+A", "start of line"), ("q", "Quit")],
+        )]);
+        let rows = narrow.rows();
+        assert_eq!(narrow.key_column_width(&rows), KEY_COL_MIN);
+    }
+
+    #[test]
+    fn long_descriptions_wrap_with_a_hanging_indent() {
+        let desc = leak("word ".repeat(40));
+        assert_eq!(desc.chars().count(), 200);
+        let mut s = state_from(vec![section("Long", &[("q", desc)])]);
+        let rows = s.rows();
+        let width = 60;
+        let (lines, first) = s.row_lines(&rows, width, false);
+
+        assert!(lines.len() >= 2, "a 200-char description must wrap");
+        let desc_col = MARKER_W + KEY_COL_MIN + KEY_GAP;
+        for (n, line) in lines.iter().enumerate() {
+            let t = text(line);
+            assert!(t.chars().count() <= width, "line {n} overflows: {t:?}");
+            if n > first[0] {
+                assert!(
+                    t.chars().take(desc_col).all(|c| c == ' '),
+                    "continuation {n} must clear the key column: {t:?}"
+                );
+                assert_eq!(t.chars().nth(desc_col), Some('w'), "line {n}: {t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn wrapping_preserves_match_highlights() {
+        let owned = format!("{}zebra", "alpha ".repeat(10));
+        let idx = owned.chars().position(|c| c == 'z').unwrap();
+        let s = state_from(vec![section("Hl", &[("q", leak(owned))])]);
+        let (lines, _) = s.row_lines(&[row(0, vec![idx])], 40, false);
+        assert!(lines.len() >= 2);
+
+        let hot = lines
+            .iter()
+            .enumerate()
+            .flat_map(|(n, l)| l.spans.iter().map(move |sp| (n, sp)))
+            .find(|(_, sp)| sp.content.contains('z'))
+            .map(|(n, sp)| (n, sp.style))
+            .expect("the highlighted char survives the wrap");
+        assert!(hot.0 > 0, "it landed on a continuation line");
+        assert_eq!(hot.1.fg, Some(Color::LightYellow));
+        assert!(hot.1.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn a_row_is_capped_at_three_visual_lines() {
+        let desc = leak("word ".repeat(120));
+        assert_eq!(desc.chars().count(), 600);
+        let s = state_from(vec![section("Long", &[("q", desc)])]);
+        let (lines, _) = s.row_lines(&[row(0, Vec::new())], 40, false);
+        assert_eq!(lines.len(), MAX_ROW_LINES);
+        assert!(text(&lines[2]).ends_with('…'));
+    }
+
+    #[test]
+    fn the_cursor_marker_only_marks_the_first_visual_line() {
+        let desc = leak("word ".repeat(40));
+        let s = state_from(vec![section("Long", &[("q", desc)])]);
+        let (lines, _) = s.row_lines(&[row(0, Vec::new())], 40, false);
+        assert!(lines.len() > 1);
+        assert!(text(&lines[0]).starts_with(" ▌"));
+        for (n, l) in lines.iter().enumerate().skip(1) {
+            let t = text(l);
+            assert!(t.starts_with("  "), "line {n}: {t:?}");
+            assert!(!t.contains('▌'), "line {n} must not repeat the marker");
+        }
+    }
+
+    /// Scrolling counts visual lines now; the cursor's row must land
+    /// wholly on screen, and with one line per row the window must be
+    /// exactly where it always was.
+    #[test]
+    fn scrolling_keeps_the_cursor_row_fully_visible() {
+        let flat: Vec<usize> = (0..20).collect();
+        assert_eq!(scroll_start(&flat, 20, 0, 10), 0);
+        assert_eq!(scroll_start(&flat, 20, 15, 10), 15 + 2 - 10);
+
+        // Row 2 is three lines tall (lines 3,4,5) in a 4-line window:
+        // its last line plus one must fit, and its first must show.
+        let tall = vec![0, 1, 3, 6];
+        assert_eq!(scroll_start(&tall, 7, 2, 4), 3);
+        assert_eq!(scroll_start(&tall, 7, 0, 4), 0);
     }
 }

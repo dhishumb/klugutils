@@ -76,6 +76,26 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The `?` modal is reachable from a tab that captures input.** Inside
+  an editor buffer (or an HTTP field, or the notes editor) a bare `?`
+  is text, so the keybinding reference was unreachable from exactly the
+  places you need it. Three new routes open the same modal: **`F1`**
+  from anywhere, **`Alt+?`** (`Alt+/` too — `?` is Shift-`/` on most
+  layouts), and **`<leader> ?`**, which the shell and the editor both
+  answer. The which-key sheet lists the chord in both trees. Bare `?`
+  on a non-capturing tab is unchanged.
+- **The `?` modal's rows line up again, and long text wraps.** The key
+  column was a fixed 18 characters, so any wider key —
+  `<leader> o · <leader> D p`, `:tn / :tabn / :tabnext` — started its
+  description at a different column from every other row; and a long
+  description was clipped mid-word at the pane edge with nothing to say
+  it continued. The key column is now measured from the rows on screen
+  (clamped to 8–24, over-long keys truncated with `…`), and
+  descriptions word-wrap into a hanging indent under the description
+  column, up to three visual lines. Fuzzy-match highlights survive the
+  wrap, the `~related` / category tag stays on the row's last line, and
+  the cursor marker only marks the row's first line.
+
 - **The command palette no longer eats `j` and `k`.** They navigated
   instead of filtering while the query was empty — which is exactly
   when you type the first letter of `jump` or `keys`. Every printable

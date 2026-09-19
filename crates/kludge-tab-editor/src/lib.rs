@@ -2712,6 +2712,7 @@ impl Tab for EditorTab {
                 title: "Editor — leaving the editor",
                 bindings: vec![
                     ("<leader> 1..9", "Jump to top-level kludge tab N (state preserved)"),
+                    ("<leader> ? / F1", "Keybinding help — a bare `?` is buffer text in here"),
                     ("Esc → :q!", "Discard buffer first if you want a clean slate"),
                 ],
             },
@@ -2881,6 +2882,7 @@ impl Tab for EditorTab {
 /// `?`'s help sections stay prose, this stays exact. Descriptions are
 /// kept under ~28 chars so a column still fits a narrow terminal.
 const LEADER_TREE: &[(&str, &str)] = &[
+    ("?", "keybinding help"),
     ("c", "cycle chat pane"),
     ("s", "cycle inline terminal"),
     ("i", "focus chat input"),
@@ -2940,6 +2942,13 @@ impl EditorTab {
             }
             KeyCode::Char('s') => {
                 self.pending_action = Some(TabAction::CycleTerminal);
+                true
+            }
+            // `<leader> ?` — the keybinding modal. Same reason as the
+            // chords above: a buffer swallows a bare `?` as text, so
+            // the reference is unreachable without a chord of our own.
+            KeyCode::Char('?') => {
+                self.pending_action = Some(TabAction::OpenHelp);
                 true
             }
             // `<leader> o` — toggle the debug-output panel that
