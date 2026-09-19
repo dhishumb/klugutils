@@ -255,7 +255,7 @@ Windows, …), use the [build-from-source](#build-from-source) path
 
 ```sh
 # 1. Download + verify.
-VERSION=1.1.0
+VERSION=3.2.0
 TRIPLE=aarch64-apple-darwin
 curl -L -O https://github.com/dhishumb/kludge/releases/download/v${VERSION}/kludge-${VERSION}-${TRIPLE}.tar.gz
 curl -L -O https://github.com/dhishumb/kludge/releases/download/v${VERSION}/kludge-${VERSION}-${TRIPLE}.tar.gz.sha256
@@ -299,7 +299,7 @@ to `<path>.bak` first).
 ```sh
 git clone https://github.com/dhishumb/kludge
 cd kludge
-git checkout v1.1.0           # optional — pin to the latest tagged release
+git checkout v3.2.0           # optional — pin to the latest tagged release
 ./scripts/install.sh          # builds release + installs to ~/.local/bin
 ```
 
@@ -311,7 +311,7 @@ If you'd rather run without installing:
 
 ```sh
 cargo run --release           # builds + launches
-./target/release/kludge --version   # → kludge 1.1.0
+./target/release/kludge --version   # → kludge 3.2.0
 ```
 
 Override script behaviour:
