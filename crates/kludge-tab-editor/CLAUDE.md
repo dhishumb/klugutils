@@ -130,7 +130,7 @@ editor and the Notes editor keep the plain look.
   underlined. Brackets inside strings, char literals, line comments and
   block comments are skipped, per language and carried across lines —
   see `crates/kludge-buffer/CLAUDE.md`.
-- Ruler columns are tinted (default `[100]`).
+- Ruler columns are tinted (default `[]` — off; set `rulers` or `:set cc=N`).
 
 ### `:set`
 

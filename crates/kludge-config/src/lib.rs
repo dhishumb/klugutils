@@ -182,7 +182,7 @@ pub struct EditorConfig {
     pub trailing_whitespace: bool,
     /// Colour `()[]{}` by nesting depth.
     pub bracket_pairs: bool,
-    /// Columns to tint as ruler guides. Empty disables them.
+    /// Columns to tint as ruler guides. Empty (the default) disables them.
     pub rulers: Vec<u16>,
     /// Cells a tab occupies. Matches edtui's own default of 2.
     pub tab_width: usize,
@@ -205,7 +205,7 @@ impl Default for EditorConfig {
             cursor_line: true,
             trailing_whitespace: true,
             bracket_pairs: true,
-            rulers: vec![100],
+            rulers: Vec::new(),
             tab_width: 2,
             wrap: true,
         }
@@ -1089,8 +1089,8 @@ cursor_line        = true
 trailing_whitespace = true
 # Colour ()[]{} by nesting depth; the pair under the cursor is bold.
 bracket_pairs      = true
-# Ruler columns to tint. [] disables them.
-rulers             = [100]
+# Ruler columns to tint, e.g. [80, 100]. Empty = off.
+rulers             = []
 # Cells a tab occupies. Matches edtui's own default; VS Code users
 # may prefer 4.
 tab_width          = 2
@@ -1434,7 +1434,7 @@ mod tests {
         assert!(d.cursor_line);
         assert!(d.trailing_whitespace);
         assert!(d.bracket_pairs);
-        assert_eq!(d.rulers, vec![100]);
+        assert!(d.rulers.is_empty());
         assert_eq!(d.tab_width, 2);
         assert!(d.wrap);
         assert!(d.warnings().is_empty());
