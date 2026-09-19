@@ -206,7 +206,6 @@ addressable thing:
 | `Alt+P`              | Open the palette                         |
 | type                 | Filter (case-insensitive substring; label beats hint) |
 | `↑` / `↓`            | Navigate                                 |
-| `j` / `k`            | Same, but only while filter is empty (so typing them works) |
 | `PgUp` / `PgDn`      | Jump 10 rows                             |
 | `Home` / `End`       | First / last match                       |
 | `Enter`              | Dispatch the selected entry              |

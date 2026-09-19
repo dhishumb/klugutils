@@ -126,9 +126,50 @@ Two edtui facts worth knowing before touching this:
   is `Color::Reset`. That is what keeps the cursor block, DAP line
   tints and diagnostics intact.
 
-`decor_dirty` is set wherever `Buffer` mutates text; it's what makes
-the bracket-depth prefix table (`O(file)`) rescan. Over-setting is
-cheap — a missed set costs a stale colour, never a crash.
+**The bracket scanner carries state across lines.** `scan_line(chars,
+ScanState, Lang) -> (hits, ScanState)`, where `ScanState` is `{ depth,
+in_string: Option<Quote>, in_block_comment }`. Resetting it per line
+made a bracket inside a docstring, a block comment or a multi-line
+string count as code — and because the depth table is cumulative, one
+such bracket shifted every colour for the rest of the file and painted
+a spurious red closer. `BracketCache` stores the state *after* each
+line (`state_before(row)` reads it back); `decoration_highlights` seeds
+the visible window from it, and `cursor_bracket_pair` seeds every row
+it scans from it too, so the partner search doesn't match a `}` sitting
+inside a comment.
+
+`lang_for(ext) -> Lang` is the whole language table — what each
+extension skips:
+
+| Extensions | Line | Block | `'…'` | `"""…"""` |
+| ---------- | ---- | ----- | ----- | --------- |
+| `rs` `c` `cpp` `h` `js` `ts` `go` `java` `kt` `swift` `css` | `//` | `/* */` | char literal only | — |
+| `py` | `#` | — | string | yes |
+| `rb` `sh` `toml` `yaml` | `#` | — | string | — |
+| `lua` | `--` | `--[[ ]]` | string | — |
+| `sql` `hs` | `--` | — | — | — |
+| anything else | — | — | — | — |
+
+Two rules that are easy to get wrong: the **block** opener is checked
+before the line-comment leader (lua's `--[[` starts with its own `--`),
+and in a language *without* single-quoted strings `'` is not a string
+delimiter — Rust lifetimes would otherwise swallow the rest of the file.
+There, only a literal of the shape `'x'` / `'\x'` / `'\''` is stepped
+over and a bare `'` is an ordinary character.
+
+`decor_dirty` is set wherever `Buffer` mutates text. `render_with_opts`
+consumes it once at the top — *before* either pass, since which passes
+run depends on `RenderOpts` — and invalidates both the bracket prefix
+table (`O(file)`) and the auto-detected indent width (`O(file)` when
+nothing in the buffer is indented). The indent-width cache also keys on
+`tab_width`, because `:set ts=` changes the answer for a tab-indented
+file. Over-setting `decor_dirty` is cheap — a missed set costs a stale
+colour, never a crash.
+
+`decoration_highlights` narrows the buffer's own highlights to the
+visible window once (`overlapping`) before the per-candidate `covered`
+check. `existing` is the LSP diagnostic list and can run to hundreds of
+entries, none of them near the window.
 
 ## Markdown formatter helpers
 

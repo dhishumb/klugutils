@@ -81,7 +81,8 @@ a band on the cursor's row, a dark-red tint on trailing whitespace,
 `()[]{}` coloured by nesting depth, and a ruler at column 100. Tune
 them under `[editor]` in `~/.kludge/config.toml` (see the
 [config guide](guides/config.md#editor)) or toggle them for the
-session with `:set list` / `nolist`, `:set cul` / `nocul`,
+session with `:set list` / `nolist` (`list` restores what you
+configured, so `indent_guides = false` stays off), `:set cul` / `nocul`,
 `:set cc=80,120` / `cc=`, `:set ts=4`, `:set wrap` / `nowrap`.
 
 The background tints are picked for a **dark terminal**. On a light
@@ -142,7 +143,9 @@ it.
   pause; `0` opens the sheet immediately.
 - The palette word `keys` (`Alt+P`, then type `keys`) pins the sheet
   open until you pick something or press `Esc`. Bindable from
-  `~/.kludge/keymaps.toml` as `which_key.pin`.
+  `~/.kludge/keymaps.toml` as `which_key.pin`. Inside an editor buffer
+  it pins the *editor's* leader sheet; press any key that isn't on it
+  and the sheet just closes — nothing is replayed.
 - It doesn't replace `?`. `?` answers "I know what I want, not where
   it is"; the sheet answers "I know the noun, not the letter."
 

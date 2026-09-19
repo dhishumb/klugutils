@@ -111,6 +111,11 @@ pub struct App {
     /// set for tabs that don't capture input — inside an editor buffer
     /// the editor owns the chord and posts a `TabAction` instead.
     leader_pending: bool,
+    /// True when `leader_pending` was armed by the `keys` action rather
+    /// than by a real leader keystroke. A synthetic leader has nothing
+    /// to replay, so a non-chord key drops it instead of delivering a
+    /// phantom leader press to the tab.
+    leader_synthetic: bool,
     /// The which-key sheet's clock. The shell owns exactly one; tabs
     /// only report *which level* they have pending (`Tab::which_key`),
     /// because an input-capturing tab's chord state is otherwise
@@ -382,6 +387,7 @@ impl App {
             rt: rt_handle,
             leader,
             leader_pending: false,
+            leader_synthetic: false,
             which_key: WhichKey::new(Duration::from_millis(
                 config.editor.which_key_delay_ms,
             )),
@@ -447,8 +453,9 @@ impl App {
         }
     }
 
-    /// Key handling while the palette is open. Type to filter, j/k
-    /// (or arrows) to navigate, Enter to dispatch, Esc to close.
+    /// Key handling while the palette is open. Type to filter, arrows
+    /// (or PageUp/PageDown/Home/End) to navigate, Enter to dispatch,
+    /// Esc to close.
     fn handle_palette_key(&mut self, key: crossterm::event::KeyEvent) {
         let Some(state) = self.palette.as_mut() else { return };
         match key.code {
@@ -460,13 +467,11 @@ impl App {
             KeyCode::PageUp => state.move_cursor(-10),
             KeyCode::Home => state.jump_first(),
             KeyCode::End => state.jump_last(),
-            // Vim-style j/k navigation is only safe when the modifier
-            // matrix shows no Shift — bare 'j'/'k' would otherwise
-            // collide with the user typing those letters into the
-            // filter. We special-case the empty-query state so j/k
-            // navigate then; once typing starts, only arrows move.
-            KeyCode::Char('j') if state.query.is_empty() => state.move_cursor(1),
-            KeyCode::Char('k') if state.query.is_empty() => state.move_cursor(-1),
+            // Every printable key types into the filter — including
+            // `j`/`k`. There is no vim-style navigation here: an
+            // empty-query special case swallowed the first letter of
+            // `jump` and `keys`, which is exactly when you type it.
+            // Arrows / PageUp / PageDown / Home / End move the cursor.
             KeyCode::Char(c) => {
                 state.query.push(c);
                 state.update_filter();
@@ -761,19 +766,37 @@ impl App {
         );
     }
 
-    /// The level the sheet would show right now, or `None` when nothing
-    /// is pending. Modals win: a sheet under the help overlay would just
-    /// be noise the user can't act on.
+    /// The level the sheet would *show* right now, or `None`. Modals
+    /// win: a sheet under the help overlay would just be noise the user
+    /// can't act on.
     fn which_key_sheet(&self) -> Option<WhichKeySheet> {
         if self.help.is_some() || self.palette.is_some() || self.process_open {
             return None;
         }
+        self.which_key_pending()
+    }
+
+    /// The level that is actually pending, whether or not a modal is
+    /// covering it. This, not [`App::which_key_sheet`], is what the
+    /// clock transitions on: opening the palette *hides* a pinned sheet,
+    /// it does not resolve the chord underneath, and treating it as a
+    /// resolution meant `keys` from the palette re-pinned instead of
+    /// closing (the palette's own open had already dropped the pin).
+    fn which_key_pending(&self) -> Option<WhichKeySheet> {
         if self.leader_pending {
             let leader = leader_label(self.leader);
+            // A synthetic leader (the `keys` action) has no keystroke
+            // behind it, so a non-chord key drops it rather than
+            // replaying one — say so.
+            let footer = if self.leader_synthetic {
+                "Esc  cancel · other key  closes".to_string()
+            } else {
+                format!("Esc  cancel · other key  replays {leader}")
+            };
             return Some(WhichKeySheet {
                 level: "leader".into(),
                 title: leader.clone(),
-                footer: format!("Esc  cancel · other key  replays {leader}"),
+                footer,
                 entries: which_key_rows(GLOBAL_LEADER_TREE, &[], &[]),
                 pin: false,
             });
@@ -785,15 +808,34 @@ impl App {
     /// or the `<leader>` sheet when nothing is pending. Pressing it again
     /// while pinned closes it.
     fn toggle_which_key(&mut self) {
-        if self.which_key.pinned() {
-            self.which_key.clear();
-            self.leader_pending = false;
-            return;
-        }
-        if self.which_key_sheet().is_none() {
-            // Nothing pending — arm the shell's own top level so there
-            // is something to show.
-            self.leader_pending = true;
+        match pin_target(
+            self.which_key.pinned(),
+            self.which_key_pending().is_some(),
+            self.tabs[self.active].captures_input(),
+        ) {
+            PinTarget::Unpin => {
+                self.which_key.clear();
+                self.leader_pending = false;
+                self.leader_synthetic = false;
+                self.tabs[self.active].which_key_pin(false);
+                return;
+            }
+            PinTarget::Tab => {
+                // The tab captures input, so the shell's leader block
+                // never runs and `leader_pending` here could not
+                // resolve. Ask the tab to arm its own prefix; if it
+                // won't (mid-command, a picker up), show nothing.
+                if !self.tabs[self.active].which_key_pin(true) {
+                    return;
+                }
+            }
+            PinTarget::Shell => {
+                // Nothing pending — arm the shell's own top level so there
+                // is something to show.
+                self.leader_pending = true;
+                self.leader_synthetic = true;
+            }
+            PinTarget::Nothing => {}
         }
         self.which_key.pin();
     }
@@ -846,9 +888,9 @@ impl App {
     /// keeps one clock and one wake-up for both chord owners — the
     /// shell's own `leader_pending` and whatever the active tab reports.
     fn handle_event(&mut self, evt: &Event) {
-        let before = self.which_key_sheet().map(|s| s.level);
+        let before = self.which_key_pending().map(|s| s.level);
         self.handle_event_inner(evt);
-        let after = self.which_key_sheet();
+        let after = self.which_key_pending();
         match wk_transition(before.as_deref(), after.as_ref()) {
             WkOp::Clear => self.which_key.clear(),
             WkOp::Arm => self.which_key.arm(Instant::now()),
@@ -978,13 +1020,19 @@ impl App {
         // "mark" on the Files tab) and then let the key that followed
         // be handled normally. That's why a lone Space still selects —
         // it just resolves on your next keystroke, with no timeout.
-        match resolve_leader(
+        let outcome = resolve_leader(
             self.leader_pending,
             self.leader,
             key.code,
             key.modifiers,
             self.which_key.visible(),
-        ) {
+            self.leader_synthetic,
+        );
+        // Every outcome below either resolves the pending leader or
+        // re-arms it from a *real* keystroke, so the synthetic flag is
+        // spent either way.
+        self.leader_synthetic = false;
+        match outcome {
             LeaderOutcome::CancelLeader => {
                 // The sheet is up, so the user can see they're mid-chord
                 // and Esc means "back out" — not "replay the leader as
@@ -1013,6 +1061,13 @@ impl App {
                 self.replay_leader_to_tab();
                 self.leader_pending = true;
                 return;
+            }
+            LeaderOutcome::DropLeaderThenKey => {
+                // The leader was synthetic (the `keys` action), so there
+                // is no keystroke to replay — just drop it and let this
+                // key be handled normally.
+                self.leader_pending = false;
+                // fall through to normal handling of `key`
             }
             LeaderOutcome::ReplayLeaderThenKey => {
                 // Leader then a non-chord key: the leader was the tab's
@@ -1397,6 +1452,36 @@ fn which_key_lines(sheet: &WhichKeySheet, layout: &WkLayout, width: u16) -> Vec<
 /// bytes from the image-capability probe, event batching — that make
 /// black-box testing unreliable).
 ///
+/// What the `keys` action should do to arm a sheet, given the current
+/// state. Pure so the decision is testable without an `App` (which
+/// needs a runtime, a store and a live terminal to build).
+#[derive(Debug, PartialEq, Eq)]
+enum PinTarget {
+    /// A sheet is already pinned — close it.
+    Unpin,
+    /// The active tab captures input and owns its own chord prefix;
+    /// ask it to arm one.
+    Tab,
+    /// Nothing captures input — arm the shell's own `<leader>` level.
+    Shell,
+    /// A level is already pending; pin what is already there.
+    Nothing,
+}
+
+/// `sheet_present` is `which_key_sheet().is_some()`, `captures` is the
+/// active tab's `captures_input()`.
+fn pin_target(pinned: bool, sheet_present: bool, captures: bool) -> PinTarget {
+    if pinned {
+        PinTarget::Unpin
+    } else if sheet_present {
+        PinTarget::Nothing
+    } else if captures {
+        PinTarget::Tab
+    } else {
+        PinTarget::Shell
+    }
+}
+
 /// The contract, matching the way a vim leader behaves for a user:
 /// pressing the leader arms a pending state; the *next* key decides.
 /// `c`/`s` are the chord; the leader again means "the first press was
@@ -1412,6 +1497,10 @@ enum LeaderOutcome {
     ReplayLeaderThenArm,
     /// Replay the leader to the tab, then handle this key normally.
     ReplayLeaderThenKey,
+    /// Drop a *synthetic* pending leader (armed by `keys`, never typed)
+    /// and handle this key normally. Nothing is replayed — the user
+    /// never pressed a leader, so the tab must not see one.
+    DropLeaderThenKey,
     /// Not leader-related; handle this key normally.
     PassThrough,
     /// Esc with the which-key sheet up: drop the pending leader without
@@ -1419,6 +1508,12 @@ enum LeaderOutcome {
     CancelLeader,
 }
 
+/// `synthetic` marks a leader the `keys` action armed rather than the
+/// user typing it. Such a leader has no keystroke behind it, so any key
+/// that isn't a chord drops it silently instead of replaying a leader
+/// the user never pressed (which would e.g. mark the Files entry under
+/// the cursor).
+///
 /// `sheet_visible` is the which-key sheet's state. It only changes Esc:
 /// once the sheet is up the user is looking at a chord menu, so Esc
 /// closes it and stops there. Before the sheet appears nothing has
@@ -1429,6 +1524,7 @@ fn resolve_leader(
     code: KeyCode,
     modifiers: KeyModifiers,
     sheet_visible: bool,
+    synthetic: bool,
 ) -> LeaderOutcome {
     let is_leader = code == KeyCode::Char(leader) && modifiers.is_empty();
     if pending {
@@ -1437,6 +1533,7 @@ fn resolve_leader(
             KeyCode::Char('c') => LeaderOutcome::CycleChat,
             KeyCode::Char('s') => LeaderOutcome::CycleTerminal,
             _ if is_leader => LeaderOutcome::ReplayLeaderThenArm,
+            _ if synthetic => LeaderOutcome::DropLeaderThenKey,
             _ => LeaderOutcome::ReplayLeaderThenKey,
         }
     } else if is_leader {
@@ -1460,20 +1557,20 @@ mod leader_tests {
 
     #[test]
     fn leader_then_c_cycles_chat() {
-        assert_eq!(resolve_leader(false, SP, ch(' '), none(), false), LeaderOutcome::Arm);
-        assert_eq!(resolve_leader(true, SP, ch('c'), none(), false), LeaderOutcome::CycleChat);
+        assert_eq!(resolve_leader(false, SP, ch(' '), none(), false, false), LeaderOutcome::Arm);
+        assert_eq!(resolve_leader(true, SP, ch('c'), none(), false, false), LeaderOutcome::CycleChat);
     }
 
     #[test]
     fn leader_then_s_cycles_terminal() {
-        assert_eq!(resolve_leader(true, SP, ch('s'), none(), false), LeaderOutcome::CycleTerminal);
+        assert_eq!(resolve_leader(true, SP, ch('s'), none(), false, false), LeaderOutcome::CycleTerminal);
     }
 
     #[test]
     fn bare_leader_then_other_replays_then_handles_the_key() {
         // Space then j on Files: mark (replayed space) + move (j).
         assert_eq!(
-            resolve_leader(true, SP, ch('j'), none(), false),
+            resolve_leader(true, SP, ch('j'), none(), false, false),
             LeaderOutcome::ReplayLeaderThenKey
         );
     }
@@ -1481,7 +1578,7 @@ mod leader_tests {
     #[test]
     fn leader_twice_replays_then_rearms() {
         assert_eq!(
-            resolve_leader(true, SP, ch(' '), none(), false),
+            resolve_leader(true, SP, ch(' '), none(), false, false),
             LeaderOutcome::ReplayLeaderThenArm
         );
     }
@@ -1489,40 +1586,40 @@ mod leader_tests {
     #[test]
     fn c_without_a_pending_leader_is_not_a_toggle() {
         // Pressing c on its own must reach the tab, not open chat.
-        assert_eq!(resolve_leader(false, SP, ch('c'), none(), false), LeaderOutcome::PassThrough);
+        assert_eq!(resolve_leader(false, SP, ch('c'), none(), false, false), LeaderOutcome::PassThrough);
     }
 
     #[test]
     fn leader_with_a_modifier_is_not_the_leader() {
         // Ctrl+Space is not a leader press.
         assert_eq!(
-            resolve_leader(false, SP, ch(' '), KeyModifiers::CONTROL, false),
+            resolve_leader(false, SP, ch(' '), KeyModifiers::CONTROL, false, false),
             LeaderOutcome::PassThrough
         );
     }
 
     #[test]
     fn a_non_space_leader_works_too() {
-        assert_eq!(resolve_leader(false, ',', ch(','), none(), false), LeaderOutcome::Arm);
-        assert_eq!(resolve_leader(true, ',', ch('c'), none(), false), LeaderOutcome::CycleChat);
+        assert_eq!(resolve_leader(false, ',', ch(','), none(), false, false), LeaderOutcome::Arm);
+        assert_eq!(resolve_leader(true, ',', ch('c'), none(), false, false), LeaderOutcome::CycleChat);
     }
 
     #[test]
     fn esc_with_the_sheet_up_cancels_without_replaying_the_leader() {
         // Sheet visible: Esc closes it and stops there.
         assert_eq!(
-            resolve_leader(true, SP, KeyCode::Esc, none(), true),
+            resolve_leader(true, SP, KeyCode::Esc, none(), true, false),
             LeaderOutcome::CancelLeader
         );
         // Sheet not up yet (fast typing): unchanged from today — the
         // leader was the tab's own key, so replay it and handle Esc.
         assert_eq!(
-            resolve_leader(true, SP, KeyCode::Esc, none(), false),
+            resolve_leader(true, SP, KeyCode::Esc, none(), false, false),
             LeaderOutcome::ReplayLeaderThenKey
         );
         // Esc with nothing pending is not leader business either way.
         assert_eq!(
-            resolve_leader(false, SP, KeyCode::Esc, none(), true),
+            resolve_leader(false, SP, KeyCode::Esc, none(), true, false),
             LeaderOutcome::PassThrough
         );
     }
@@ -1530,13 +1627,69 @@ mod leader_tests {
     #[test]
     fn a_visible_sheet_does_not_change_any_other_key() {
         assert_eq!(
-            resolve_leader(true, SP, ch('c'), none(), true),
+            resolve_leader(true, SP, ch('c'), none(), true, false),
             LeaderOutcome::CycleChat
         );
         assert_eq!(
-            resolve_leader(true, SP, ch('j'), none(), true),
+            resolve_leader(true, SP, ch('j'), none(), true, false),
             LeaderOutcome::ReplayLeaderThenKey
         );
+    }
+
+    #[test]
+    fn a_synthetic_leader_drops_instead_of_replaying() {
+        // `keys` armed the leader — the user never pressed Space, so a
+        // non-chord key must not deliver one to the tab (which would
+        // mark the Files entry under the cursor).
+        assert_eq!(
+            resolve_leader(true, SP, ch('j'), none(), true, true),
+            LeaderOutcome::DropLeaderThenKey
+        );
+        // The chords still work from a pinned sheet.
+        assert_eq!(
+            resolve_leader(true, SP, ch('c'), none(), true, true),
+            LeaderOutcome::CycleChat
+        );
+        assert_eq!(
+            resolve_leader(true, SP, ch('s'), none(), true, true),
+            LeaderOutcome::CycleTerminal
+        );
+        // Esc closes the sheet, same as a typed leader.
+        assert_eq!(
+            resolve_leader(true, SP, KeyCode::Esc, none(), true, true),
+            LeaderOutcome::CancelLeader
+        );
+        // A real leader press on top of a synthetic one is a real
+        // keystroke: the tab gets it and we stay armed.
+        assert_eq!(
+            resolve_leader(true, SP, ch(' '), none(), true, true),
+            LeaderOutcome::ReplayLeaderThenArm
+        );
+    }
+
+    #[test]
+    fn a_typed_leader_still_replays() {
+        // The non-synthetic path is untouched.
+        assert_eq!(
+            resolve_leader(true, SP, ch('j'), none(), true, false),
+            LeaderOutcome::ReplayLeaderThenKey
+        );
+    }
+
+    #[test]
+    fn pin_target_routes_by_who_owns_the_prefix() {
+        // Pinned wins over everything — `keys` again closes.
+        assert_eq!(pin_target(true, true, true), PinTarget::Unpin);
+        assert_eq!(pin_target(true, false, false), PinTarget::Unpin);
+        // Something already pending: just pin it.
+        assert_eq!(pin_target(false, true, true), PinTarget::Nothing);
+        assert_eq!(pin_target(false, true, false), PinTarget::Nothing);
+        // Nothing pending on an input-capturing tab: the tab owns the
+        // prefix, so it must arm it — the shell's flag could never
+        // resolve there.
+        assert_eq!(pin_target(false, false, true), PinTarget::Tab);
+        // Nothing pending, shell owns the leader.
+        assert_eq!(pin_target(false, false, false), PinTarget::Shell);
     }
 }
 

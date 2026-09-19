@@ -27,14 +27,23 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
     while a chord is actually pending.
   - New `Tab::which_key` reports a tab's pending level; tabs that
     capture input own `<leader>` themselves, so the shell can't see it
-    any other way.
+    any other way. `Tab::which_key_pin` is the matching hook for the
+    `keys` action, so it arms the *tab's* prefix there rather than a
+    shell leader that could never resolve.
+  - A leader the `keys` action armed is dropped, not replayed, when the
+    next key isn't a chord — the user never pressed one, so pressing
+    `j` on the Files tab just moves the cursor.
 
 - **Editor decorations.** The Editor tab draws VS Code's reading aids:
   spaces as a faint `·` and tabs as `→` (VS Code's `renderWhitespace`
   modes, default `boundary`), `│` indent guides through leading
   whitespace with the cursor's own block brighter, a banded cursor
   line, a dark-red tint on trailing whitespace, `()[]{}` coloured by
-  nesting depth with the pair under the cursor bold + underlined,
+  nesting depth with the pair under the cursor bold + underlined
+  (the scanner skips strings, char literals, line comments, block
+  comments and Python docstrings, per language, carrying that state
+  across lines so a `(` in a docstring doesn't recolour the rest of
+  the file),
   tinted ruler columns (default `[100]`), and a configurable tab width
   (`tab_width`, default 2). All configurable under `[editor]` and
   toggleable at runtime with `:set list` / `nolist`, `cul` / `nocul`,
@@ -48,6 +57,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The command palette no longer eats `j` and `k`.** They navigated
+  instead of filtering while the query was empty — which is exactly
+  when you type the first letter of `jump` or `keys`. Every printable
+  key now filters; arrows / PageUp / PageDown / Home / End navigate.
 - `CLAUDE.md` still documented `Tab::reserves_key`, removed in v3.0
   when the leader became speculative. Replaced with the rule that
   actually holds.

@@ -61,9 +61,9 @@ pub struct EditorTab {
     /// Decorations applied to every buffer this tab renders. Built from
     /// `[editor]` at construction, then edited live by `:set`.
     render_opts: RenderOpts,
-    /// The configured whitespace mode, so `:set list` can restore it
-    /// after a `:set nolist`.
-    configured_whitespace: WhitespaceMode,
+    /// The config-derived options, kept so `:set list` restores what
+    /// `[editor]` asked for rather than a hardcoded "everything on".
+    configured: RenderOpts,
     pending_action: Option<TabAction>,
     /// Secondary slot for `IndexProject(root)`. Kept separate from
     /// `pending_action` so a workspace-switch tick that also emits
@@ -265,19 +265,25 @@ enum SetOutcome {
 
 /// The `:set` state machine for decorations, as a pure function so it
 /// can be tested without standing up an `EditorTab`. Vim spellings plus
-/// the usual short forms; `list` restores the configured mode.
+/// the usual short forms; `list` restores what `[editor]` configured.
+///
+/// `configured` is the config-derived options — `list` reads both
+/// `whitespace` and `indent_guides` back out of it, and `ws=` writes
+/// into it so a later `list` restores the new mode.
 fn apply_decoration_set(
     opts: &mut RenderOpts,
-    configured: &mut WhitespaceMode,
+    configured: &mut RenderOpts,
     arg: &str,
 ) -> SetOutcome {
     match arg {
         // `list` covers both glyph families: the `·`/`→` marks and the
         // guides that replace them inside leading whitespace. `ig` /
-        // `noig` still control the guides on their own.
+        // `noig` still control the guides on their own. Both come back
+        // from the config — turning the guides on unconditionally
+        // ignored `indent_guides = false`.
         "list" => {
-            opts.whitespace = *configured;
-            opts.indent_guides = true;
+            opts.whitespace = configured.whitespace;
+            opts.indent_guides = configured.indent_guides;
         }
         "nolist" => {
             opts.whitespace = WhitespaceMode::None;
@@ -331,7 +337,7 @@ fn apply_decoration_set(
             {
                 return match WhitespaceMode::parse(v.trim()) {
                     Some(m) => {
-                        *configured = m;
+                        configured.whitespace = m;
                         opts.whitespace = m;
                         SetOutcome::Applied
                     }
@@ -572,9 +578,7 @@ impl EditorTab {
             leader_pending: false,
             line_numbers: LineNumberMode::from_config(&config.editor.line_numbers),
             render_opts: render_opts_from_config(&config),
-            configured_whitespace: WhitespaceMode::parse_or_default(
-                &config.editor.render_whitespace,
-            ),
+            configured: render_opts_from_config(&config),
             pending_action: None,
             pending_index_root: None,
             lsp,
@@ -663,7 +667,7 @@ impl EditorTab {
     /// false when the argument isn't one of them, so the caller can fall
     /// through to its own options.
     fn set_decoration_option(&mut self, arg: &str) -> bool {
-        match apply_decoration_set(&mut self.render_opts, &mut self.configured_whitespace, arg) {
+        match apply_decoration_set(&mut self.render_opts, &mut self.configured, arg) {
             SetOutcome::Applied => true,
             SetOutcome::Error(msg) => {
                 self.set_status(msg, StatusKind::Error);
@@ -2817,6 +2821,31 @@ impl Tab for EditorTab {
             self.leader_t_pending,
         )?;
         Some(leader_sheet(self.leader_char, self.explorer_focused, path))
+    }
+
+    /// The shell's `keys` action. The editor captures input, so the
+    /// shell's own `leader_pending` could never resolve here — it owns
+    /// the leader itself, and arms/cancels its own flags instead.
+    fn which_key_pin(&mut self, on: bool) -> bool {
+        if !on {
+            let owned = self.layout.is_some();
+            self.leader_pending = false;
+            self.leader_w_pending = false;
+            self.leader_d_pending = false;
+            self.leader_t_pending = false;
+            return owned;
+        }
+        let buf = self.active_buf_idx().and_then(|i| self.buffers.get(i));
+        let mode = buf.map_or(edtui::EditorMode::Normal, |b| b.editor.mode);
+        let command_open = self.command.is_some() || buf.is_some_and(|b| b.command.is_some());
+        let pickers_open = self.dap_picker.is_some()
+            || self.dap_exception_picker.is_some()
+            || self.grep_overlay.is_some();
+        if !can_pin_leader(self.layout.is_some(), mode, command_open, pickers_open) {
+            return false;
+        }
+        self.leader_pending = true;
+        true
     }
 
     fn chat_context(&self) -> Option<ChatContext> {
@@ -6103,6 +6132,19 @@ impl SerializedTree {
     }
 }
 
+/// Whether `Tab::which_key_pin(true)` can arm the editor's own leader.
+///
+/// Pure for the same reason as [`leader_level`]: an `EditorTab` needs an
+/// `LspManager`, a `KvStore` and a tokio handle to build.
+fn can_pin_leader(
+    layout_open: bool,
+    mode: edtui::EditorMode,
+    command_open: bool,
+    pickers_open: bool,
+) -> bool {
+    layout_open && matches!(mode, edtui::EditorMode::Normal) && !command_open && !pickers_open
+}
+
 /// Which level of the leader tree is pending, as a path into
 /// [`LEADER_TREE`]. `None` means nothing is pending.
 ///
@@ -6168,6 +6210,21 @@ fn leader_sheet(leader_char: char, explorer_focused: bool, path: &[&str]) -> Whi
 #[cfg(test)]
 mod which_key_tests {
     use super::*;
+
+    #[test]
+    fn can_pin_leader_needs_a_layout_in_normal_mode() {
+        use edtui::EditorMode;
+        // The happy case: a buffer open, normal mode, nothing else up.
+        assert!(can_pin_leader(true, EditorMode::Normal, false, false));
+        // No layout: the empty tab has no leader tree to show.
+        assert!(!can_pin_leader(false, EditorMode::Normal, false, false));
+        // Insert / visual: Space is text, not a prefix.
+        assert!(!can_pin_leader(true, EditorMode::Insert, false, false));
+        assert!(!can_pin_leader(true, EditorMode::Visual, false, false));
+        // A `:` command line or a picker owns the keyboard.
+        assert!(!can_pin_leader(true, EditorMode::Normal, true, false));
+        assert!(!can_pin_leader(true, EditorMode::Normal, false, true));
+    }
 
     fn keys(sheet: &WhichKeySheet) -> Vec<&str> {
         sheet.entries.iter().map(|e| e.key.as_str()).collect()
@@ -6268,7 +6325,7 @@ mod which_key_tests {
 mod set_decoration_tests {
     use super::*;
 
-    fn fixture() -> (RenderOpts, WhitespaceMode) {
+    fn fixture() -> (RenderOpts, RenderOpts) {
         let opts = RenderOpts {
             whitespace: WhitespaceMode::Boundary,
             indent_guides: true,
@@ -6280,10 +6337,11 @@ mod set_decoration_tests {
             tab_width: 4,
             wrap: true,
         };
-        (opts, WhitespaceMode::Boundary)
+        let configured = opts.clone();
+        (opts, configured)
     }
 
-    fn set(arg: &str) -> (RenderOpts, WhitespaceMode, SetOutcome) {
+    fn set(arg: &str) -> (RenderOpts, RenderOpts, SetOutcome) {
         let (mut o, mut c) = fixture();
         let r = apply_decoration_set(&mut o, &mut c, arg);
         (o, c, r)
@@ -6298,11 +6356,29 @@ mod set_decoration_tests {
         assert!(set("list").0.indent_guides);
 
         // `list` restores the configured mode, not a hardcoded one.
-        let (mut o, _) = fixture();
-        let mut c = WhitespaceMode::All;
+        let (mut o, mut c) = fixture();
+        c.whitespace = WhitespaceMode::All;
         apply_decoration_set(&mut o, &mut c, "nolist");
         apply_decoration_set(&mut o, &mut c, "list");
         assert_eq!(o.whitespace, WhitespaceMode::All);
+    }
+
+    #[test]
+    fn list_restores_configured_guides_too() {
+        // `indent_guides = false` in the config: `nolist` then `list`
+        // must leave the guides off, not switch them on.
+        let (mut o, mut c) = fixture();
+        o.indent_guides = false;
+        c.indent_guides = false;
+        apply_decoration_set(&mut o, &mut c, "nolist");
+        assert!(!o.indent_guides);
+        apply_decoration_set(&mut o, &mut c, "list");
+        assert!(!o.indent_guides, "the config said no guides");
+        assert_eq!(o.whitespace, WhitespaceMode::Boundary);
+
+        // `ig` still turns them on explicitly, and survives `list`.
+        apply_decoration_set(&mut o, &mut c, "ig");
+        assert!(o.indent_guides);
     }
 
     #[test]
@@ -6338,7 +6414,11 @@ mod set_decoration_tests {
         let (o, c, r) = set("ws=all");
         assert_eq!(r, SetOutcome::Applied);
         assert_eq!(o.whitespace, WhitespaceMode::All);
-        assert_eq!(c, WhitespaceMode::All, "`list` should restore this later");
+        assert_eq!(
+            c.whitespace,
+            WhitespaceMode::All,
+            "`list` should restore this later"
+        );
     }
 
     /// A bad value reports an error and leaves the options untouched.

@@ -127,15 +127,16 @@ editor and the Notes editor keep the plain look.
   while in INSERT.
 - `()[]{}` are coloured by nesting depth (yellow → magenta → cyan);
   an unmatched closer is red; the pair under the cursor is bold +
-  underlined. Brackets inside `"strings"` and after the language's
-  line-comment leader are skipped.
+  underlined. Brackets inside strings, char literals, line comments and
+  block comments are skipped, per language and carried across lines —
+  see `crates/kludge-buffer/CLAUDE.md`.
 - Ruler columns are tinted (default `[100]`).
 
 ### `:set`
 
 | Argument                     | Effect                                            |
 | ---------------------------- | ------------------------------------------------- |
-| `list` / `nolist`            | All glyphs on (configured whitespace mode + guides) / off |
+| `list` / `nolist`            | Glyphs off, or back to what `[editor]` configured — **both** `render_whitespace` and `indent_guides`. With `indent_guides = false`, `list` leaves the guides off; `ig` is how you turn them on. |
 | `ws=<mode>` (`renderwhitespace=`) | `none`/`boundary`/`trailing`/`selection`/`all`, and this becomes what `list` restores |
 | `cul` / `nocul`              | Cursor-line band (`cursorline`)                   |
 | `ig` / `noig`                | Indent guides (`indentguides`)                    |

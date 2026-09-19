@@ -33,6 +33,19 @@ tab crates don't have to learn the whole app shell to compile.
   reports its pending level from `Tab::which_key`; the shell owns the
   clock and the drawing. Prose help strings are not parsed for this —
   the tree is the exact source of truth.
+- **`Tab::which_key_pin(on)`** — the other half of the same hook, for
+  the explicit `keys` action (palette word / `which_key.pin`). The
+  shell arms *its own* `<leader>` when nothing is pending — but on a
+  tab where `captures_input()` is true the shell's leader block never
+  runs, so that flag could never resolve: it would show the shell's
+  `c`/`s` rows instead of the tab's tree, the sheet would stick, and
+  the stale flag would replay a leader into the next tab. So for an
+  input-capturing tab the shell calls `which_key_pin(true)` instead and
+  the tab arms its own prefix, returning `false` if it can't right now
+  (mid-`:` command, a picker open, not in normal mode) — in which case
+  no sheet opens. `which_key_pin(false)` cancels, and is what closing a
+  pinned sheet calls. Default is `false` / no-op, which is correct for
+  every tab that doesn't capture input.
 - **`SessionCtx`** — the directory and shell a session was launched
   from. Cheap to clone (`Arc` inside), immutable by design.
 

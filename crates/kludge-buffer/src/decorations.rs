@@ -372,68 +372,240 @@ pub struct BracketHit {
     pub matched: bool,
 }
 
-/// The line-comment leader for a file extension, if the scanner knows
-/// one. Unknown extensions skip nothing, which is the safe default: a
-/// missed comment only mis-colours a bracket.
-#[must_use]
-pub fn comment_leader(ext: Option<&str>) -> Option<&'static str> {
-    let ext = ext?.to_ascii_lowercase();
-    match ext.as_str() {
-        "rs" | "c" | "cpp" | "h" | "js" | "ts" | "go" | "java" | "kt" | "swift" => Some("//"),
-        "py" | "rb" | "sh" | "toml" | "yaml" => Some("#"),
-        "lua" | "sql" | "hs" => Some("--"),
-        _ => None,
+/// Which quote the scanner is inside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quote {
+    Double,
+    Single,
+    TripleDouble,
+    TripleSingle,
+}
+
+impl Quote {
+    /// The closing delimiter.
+    fn closer(self) -> &'static str {
+        match self {
+            Quote::Double => "\"",
+            Quote::Single => "'",
+            Quote::TripleDouble => "\"\"\"",
+            Quote::TripleSingle => "'''",
+        }
     }
 }
 
-/// Scan one line for brackets, starting at nesting level `depth`.
-/// Double-quoted strings (with backslash escapes) and everything after
-/// `comment` are skipped. Returns the hits and the depth after the line.
+/// What the bracket scanner skips in a file, derived from its extension.
+///
+/// Unknown extensions skip nothing, which is the safe default: a missed
+/// comment only mis-colours a bracket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lang {
+    pub line_comment: Option<&'static str>,
+    pub block_comment: Option<(&'static str, &'static str)>,
+    /// `'…'` is a string. False for Rust and the C family, where `'`
+    /// opens a char literal (and, in Rust, a lifetime).
+    pub single_quote_strings: bool,
+    /// `"""…"""` / `'''…'''` docstrings.
+    pub triple_quotes: bool,
+}
+
+impl Lang {
+    /// Skip nothing — the fallback for an extension we don't know.
+    pub const NONE: Lang = Lang {
+        line_comment: None,
+        block_comment: None,
+        single_quote_strings: false,
+        triple_quotes: false,
+    };
+}
+
+/// The comment / string rules for a file extension.
 #[must_use]
-pub fn scan_line(chars: &[char], depth: u32, comment: Option<&str>) -> (Vec<BracketHit>, u32) {
+pub fn lang_for(ext: Option<&str>) -> Lang {
+    let Some(ext) = ext else { return Lang::NONE };
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" | "c" | "cpp" | "h" | "js" | "ts" | "go" | "java" | "kt" | "swift" | "css" => Lang {
+            line_comment: Some("//"),
+            block_comment: Some(("/*", "*/")),
+            single_quote_strings: false,
+            triple_quotes: false,
+        },
+        "py" => Lang {
+            line_comment: Some("#"),
+            block_comment: None,
+            single_quote_strings: true,
+            triple_quotes: true,
+        },
+        "rb" | "sh" | "toml" | "yaml" => Lang {
+            line_comment: Some("#"),
+            block_comment: None,
+            single_quote_strings: true,
+            triple_quotes: false,
+        },
+        "lua" => Lang {
+            line_comment: Some("--"),
+            block_comment: Some(("--[[", "]]")),
+            single_quote_strings: true,
+            triple_quotes: false,
+        },
+        "sql" | "hs" => Lang {
+            line_comment: Some("--"),
+            block_comment: None,
+            single_quote_strings: false,
+            triple_quotes: false,
+        },
+        _ => Lang::NONE,
+    }
+}
+
+/// The scanner's carried state: everything a line inherits from the one
+/// above it.
+///
+/// Resetting this per line is what made a bracket inside a docstring or
+/// a block comment count as code — and because the depth table is
+/// cumulative, one such bracket shifted every colour for the rest of the
+/// file and painted a spurious red closer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanState {
+    /// Nesting depth at this point.
+    pub depth: u32,
+    /// Inside a string literal, and which kind.
+    pub in_string: Option<Quote>,
+    /// Inside a `/* … */` (or lua `--[[ … ]]`) block comment.
+    pub in_block_comment: bool,
+}
+
+impl ScanState {
+    /// The state at the top of a file.
+    #[must_use]
+    pub fn start() -> Self {
+        Self::default()
+    }
+}
+
+/// `chars[i..]` starts with `pat`.
+fn starts_with_str(chars: &[char], i: usize, pat: &str) -> bool {
+    let mut k = i;
+    for want in pat.chars() {
+        match chars.get(k) {
+            Some(c) if *c == want => k += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Scan one line for brackets, carrying [`ScanState`] in from the line
+/// above and out to the line below.
+///
+/// Strings (double, and — per [`Lang`] — single and triple quoted, with
+/// backslash escapes), line comments and block comments are skipped.
+/// In a language without single-quoted strings a `'x'` / `'\x'` / `'\''`
+/// char literal is stepped over, while a bare `'` (a Rust lifetime) is
+/// left alone.
+#[must_use]
+pub fn scan_line(chars: &[char], state: ScanState, lang: Lang) -> (Vec<BracketHit>, ScanState) {
     let mut hits = Vec::new();
-    let mut depth = depth;
-    let mut in_string = false;
-    let mut escaped = false;
-    let leader: Option<Vec<char>> = comment.map(|c| c.chars().collect());
+    let mut st = state;
 
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
+
+        if st.in_block_comment {
+            if let Some((_, close)) = lang.block_comment
+                && starts_with_str(chars, i, close)
+            {
+                st.in_block_comment = false;
+                i += close.chars().count();
+            } else {
+                i += 1;
             }
-            i += 1;
             continue;
         }
-        if let Some(l) = leader.as_ref()
-            && chars[i..].starts_with(l.as_slice())
+
+        if let Some(q) = st.in_string {
+            if ch == '\\' {
+                // Escape: the next char is never a delimiter. A trailing
+                // backslash escapes the newline, and `i + 2` just runs
+                // off the end, which ends the line with the string open.
+                i += 2;
+                continue;
+            }
+            let closer = q.closer();
+            if starts_with_str(chars, i, closer) {
+                st.in_string = None;
+                i += closer.chars().count();
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Block comment before line comment: lua's `--[[` starts with
+        // its own line-comment leader.
+        if let Some((open, _)) = lang.block_comment
+            && starts_with_str(chars, i, open)
+        {
+            st.in_block_comment = true;
+            i += open.chars().count();
+            continue;
+        }
+        if let Some(leader) = lang.line_comment
+            && starts_with_str(chars, i, leader)
         {
             break;
         }
+
+        if lang.triple_quotes {
+            if starts_with_str(chars, i, "\"\"\"") {
+                st.in_string = Some(Quote::TripleDouble);
+                i += 3;
+                continue;
+            }
+            if starts_with_str(chars, i, "'''") {
+                st.in_string = Some(Quote::TripleSingle);
+                i += 3;
+                continue;
+            }
+        }
+
         match ch {
-            '"' => in_string = true,
+            '"' => {
+                st.in_string = Some(Quote::Double);
+                i += 1;
+                continue;
+            }
+            '\'' => {
+                if lang.single_quote_strings {
+                    st.in_string = Some(Quote::Single);
+                    i += 1;
+                } else if let Some(n) = char_literal_len(chars, i) {
+                    // Not a string language: `'` is either a char
+                    // literal or a Rust lifetime. Step over the literal
+                    // shapes and leave anything else an ordinary char,
+                    // so `fn f<'a>(x: &'a str)` still sees its brackets.
+                    i += n;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
             '(' | '[' | '{' => {
                 hits.push(BracketHit {
                     col: i,
                     kind: BracketKind::Open(ch),
-                    depth,
+                    depth: st.depth,
                     matched: true,
                 });
-                depth += 1;
+                st.depth += 1;
             }
             ')' | ']' | '}' => {
-                let matched = depth > 0;
-                depth = depth.saturating_sub(1);
+                let matched = st.depth > 0;
+                st.depth = st.depth.saturating_sub(1);
                 hits.push(BracketHit {
                     col: i,
                     kind: BracketKind::Close(ch),
-                    depth,
+                    depth: st.depth,
                     matched,
                 });
             }
@@ -441,15 +613,28 @@ pub fn scan_line(chars: &[char], depth: u32, comment: Option<&str>) -> (Vec<Brac
         }
         i += 1;
     }
-    (hits, depth)
+    (hits, st)
 }
 
-/// Per-buffer prefix table of the bracket nesting depth *after* each
-/// line. Rebuilt only when the buffer's text changed, because the scan
-/// is `O(file)` and must not run per render.
+/// Length in chars of a char literal starting at `i` (`'x'`, `'\x'`,
+/// `'\''`), or `None` when this `'` isn't one — a Rust lifetime, say.
+fn char_literal_len(chars: &[char], i: usize) -> Option<usize> {
+    match chars.get(i + 1)? {
+        // `'\n'`, `'\''`, `'\\'` — four chars.
+        '\\' => (chars.get(i + 3) == Some(&'\'')).then_some(4),
+        // `''` is not a literal.
+        '\'' => None,
+        // `'x'` — three chars.
+        _ => (chars.get(i + 2) == Some(&'\'')).then_some(3),
+    }
+}
+
+/// Per-buffer prefix table of the scanner state *after* each line.
+/// Rebuilt only when the buffer's text changed, because the scan is
+/// `O(file)` and must not run per render.
 #[derive(Clone, Debug, Default)]
 pub struct BracketCache {
-    depth_at_line: Vec<u32>,
+    state_after: Vec<ScanState>,
     dirty: bool,
     rebuilds: usize,
 }
@@ -459,7 +644,7 @@ impl BracketCache {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            depth_at_line: Vec::new(),
+            state_after: Vec::new(),
             dirty: true,
             rebuilds: 0,
         }
@@ -481,26 +666,29 @@ impl BracketCache {
         if !self.dirty {
             return;
         }
-        let comment = comment_leader(ext);
-        self.depth_at_line.clear();
-        self.depth_at_line.reserve(lines.len());
-        let mut depth = 0u32;
+        let lang = lang_for(ext);
+        self.state_after.clear();
+        self.state_after.reserve(lines.len());
+        let mut st = ScanState::start();
         for line in lines.iter_row() {
-            let (_, after) = scan_line(line, depth, comment);
-            depth = after;
-            self.depth_at_line.push(depth);
+            let (_, after) = scan_line(line, st, lang);
+            st = after;
+            self.state_after.push(st);
         }
         self.dirty = false;
         self.rebuilds += 1;
     }
 
-    /// Nesting depth at the *start* of `row`.
+    /// Scanner state at the *start* of `row`.
     #[must_use]
-    pub fn depth_before(&self, row: usize) -> u32 {
+    pub fn state_before(&self, row: usize) -> ScanState {
         if row == 0 {
-            return 0;
+            return ScanState::start();
         }
-        self.depth_at_line.get(row - 1).copied().unwrap_or(0)
+        self.state_after
+            .get(row - 1)
+            .copied()
+            .unwrap_or_else(ScanState::start)
     }
 }
 
@@ -523,9 +711,24 @@ fn trailing_start(chars: &[char]) -> Option<usize> {
     if start < end { Some(start) } else { None }
 }
 
-fn covered(existing: &[Highlight], row: usize, col: usize) -> bool {
+fn covered(existing: &[&Highlight], row: usize, col: usize) -> bool {
     let pos = Index2::new(row, col);
     existing.iter().any(|h| h.contains(&pos))
+}
+
+/// The highlights that could possibly cover a row in `rows`.
+///
+/// [`covered`] runs once per candidate decoration, and `existing` is the
+/// buffer's LSP diagnostic list — which can be hundreds of entries for a
+/// file with errors, none of them near the visible window. Filtering
+/// once up front turns `O(rows × existing)` into `O(existing + rows ×
+/// nearby)`.
+#[must_use]
+pub fn overlapping<'a>(existing: &'a [Highlight], rows: &Range<usize>) -> Vec<&'a Highlight> {
+    existing
+        .iter()
+        .filter(|h| h.start().row <= rows.end && h.end().row >= rows.start)
+        .collect()
 }
 
 /// Build the document-coordinate decorations for one render: the
@@ -549,6 +752,10 @@ pub fn decoration_highlights(
     let lines = &state.lines;
     let last_row = lines.len();
     let rows = visible_rows.start..visible_rows.end.min(last_row);
+    // Narrow the buffer's own highlights to the window once, rather
+    // than walking all of them per candidate decoration.
+    let existing = overlapping(existing, &rows);
+    let existing = existing.as_slice();
 
     if opts.trailing_whitespace {
         for row in rows.clone() {
@@ -577,10 +784,12 @@ pub fn decoration_highlights(
 
     if opts.bracket_pairs {
         cache.ensure(lines, ext);
-        let comment = comment_leader(ext);
-        let mut depth = cache.depth_before(rows.start);
+        let lang = lang_for(ext);
+        // Seed from the prefix table so a string / comment still open at
+        // the top of the window is carried in, not reset.
+        let mut st = cache.state_before(rows.start);
         let cursor_pair = if focused {
-            cursor_bracket_pair(lines, state.cursor, comment)
+            cursor_bracket_pair(lines, state.cursor, lang, cache)
         } else {
             None
         };
@@ -588,8 +797,8 @@ pub fn decoration_highlights(
             let Some(chars) = row_chars(lines, row) else {
                 continue;
             };
-            let (hits, after) = scan_line(chars, depth, comment);
-            depth = after;
+            let (hits, after) = scan_line(chars, st, lang);
+            st = after;
             for hit in hits {
                 if covered(existing, row, hit.col) {
                     continue;
@@ -640,13 +849,17 @@ fn hit_char(hit: &BracketHit) -> char {
 pub fn cursor_bracket_pair(
     lines: &Lines,
     cursor: Index2,
-    comment: Option<&str>,
+    lang: Lang,
+    cache: &BracketCache,
 ) -> Option<(Index2, Index2)> {
     let chars = row_chars(lines, cursor.row)?;
     let here = *chars.get(cursor.col)?;
     let (want, reverse) = bracket_partner(here)?;
     // A bracket inside a string or a comment isn't code — don't pair it.
-    let (hits, _) = scan_line(chars, 0, comment);
+    // Every row is seeded from the prefix table, so a `}` sitting below
+    // a `// }` comment line is still found, and one inside a docstring
+    // still isn't.
+    let (hits, _) = scan_line(chars, cache.state_before(cursor.row), lang);
     if !hits.iter().any(|h| h.col == cursor.col) {
         return None;
     }
@@ -663,7 +876,7 @@ pub fn cursor_bracket_pair(
         let Some(chars) = row_chars(lines, row) else {
             continue;
         };
-        let (hits, _) = scan_line(chars, 0, comment);
+        let (hits, _) = scan_line(chars, cache.state_before(row), lang);
         let ordered: Box<dyn Iterator<Item = &BracketHit>> = if reverse {
             Box::new(hits.iter().rev())
         } else {

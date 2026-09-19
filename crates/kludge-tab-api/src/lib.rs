@@ -280,6 +280,19 @@ pub trait Tab {
         None
     }
 
+    /// The `keys` action: `on = true` asks the tab to make its own top-level
+    /// chord prefix pending so the shell can pin its sheet; `on = false`
+    /// cancels that. Returns true when the tab owns the prefix and did it.
+    ///
+    /// Only tabs that [`Tab::captures_input`] need this: the shell's own
+    /// leader block never runs for them, so a `leader_pending` flag set on
+    /// the shell could not resolve — it would show the wrong rows and
+    /// then replay a stray leader into the next tab.
+    fn which_key_pin(&mut self, on: bool) -> bool {
+        let _ = on;
+        false
+    }
+
     /// Snapshot of state the chat agent should know about when answering
     /// the user. Returned by-value cheaply; do no I/O here.
     fn chat_context(&self) -> Option<ChatContext> {

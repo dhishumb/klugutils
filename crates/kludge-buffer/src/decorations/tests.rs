@@ -548,9 +548,9 @@ fn bracket_prefix_table_gives_the_right_depth_deep_in_a_file() {
     let mut cache = BracketCache::new();
     cache.ensure(&lines, Some("rs"));
     // Inside the fn body, one level deep.
-    assert_eq!(cache.depth_before(300), 1);
+    assert_eq!(cache.state_before(300).depth, 1);
     // Inside the `if` body, two levels deep.
-    assert_eq!(cache.depth_before(503), 2);
+    assert_eq!(cache.state_before(503).depth, 2);
 }
 
 #[test]
@@ -565,6 +565,179 @@ fn bracket_cache_does_not_rebuild_while_clean() {
     cache.mark_dirty();
     cache.ensure(&lines, Some("rs"));
     assert_eq!(cache.rebuilds(), 2);
+}
+
+// -------------------------------------------------------------------
+// Brackets — state carried across lines
+// -------------------------------------------------------------------
+
+/// Every bracket decoration as `(row, col, fg)`, unfocused so the
+/// cursor-pair modifier stays out of the way.
+fn bracket_hits(text: &str, ext: Option<&str>) -> Vec<(usize, usize, Option<Color>)> {
+    let mut o = opts();
+    o.trailing_whitespace = false;
+    let st = state(text);
+    decor(&st, &o, ext, false)
+        .into_iter()
+        .map(|h| (h.start.row, h.start.col, h.style.fg))
+        .collect()
+}
+
+#[test]
+fn brackets_skip_a_python_docstring_spanning_lines() {
+    // Row 1's `(` lives inside a `"""` docstring. Counting it would
+    // shift every colour below it and paint row 3's `)` red.
+    let got = bracket_hits("\"\"\"see\nfoo(bar)\n\"\"\"\ndef f(): pass\n", Some("py"));
+    assert_eq!(
+        got,
+        vec![
+            (3, 5, Some(BRACKET_COLORS[0])),
+            (3, 6, Some(BRACKET_COLORS[0])),
+        ]
+    );
+}
+
+#[test]
+fn brackets_skip_a_rust_block_comment_spanning_lines() {
+    let got = bracket_hits("/* (\n*/\nfn a() {}\n", Some("rs"));
+    assert_eq!(
+        got,
+        vec![
+            (2, 4, Some(BRACKET_COLORS[0])),
+            (2, 5, Some(BRACKET_COLORS[0])),
+            (2, 7, Some(BRACKET_COLORS[0])),
+            (2, 8, Some(BRACKET_COLORS[0])),
+        ]
+    );
+}
+
+#[test]
+fn brackets_skip_single_quoted_strings_where_the_language_has_them() {
+    // Python: `'('` is a string, `(1)` is code at depth 0.
+    let got = bracket_hits("x = '(' ; y = (1)\n", Some("py"));
+    assert_eq!(
+        got,
+        vec![
+            (0, 14, Some(BRACKET_COLORS[0])),
+            (0, 16, Some(BRACKET_COLORS[0])),
+        ]
+    );
+}
+
+#[test]
+fn rust_char_literals_are_skipped_but_lifetimes_are_not() {
+    // `'('` is a char literal to step over, not a string that would
+    // swallow the rest of the file.
+    let got = bracket_hits("let c = '('; let d = (1);\n", Some("rs"));
+    assert_eq!(
+        got,
+        vec![
+            (0, 21, Some(BRACKET_COLORS[0])),
+            (0, 23, Some(BRACKET_COLORS[0])),
+        ]
+    );
+
+    // A lifetime is a lone `'` — it must not open a string, or the
+    // parameter list's brackets would vanish.
+    let got = bracket_hits("fn f<'a>(x: &'a str) {}\n", Some("rs"));
+    let cols: Vec<usize> = got.iter().map(|(_, c, _)| *c).collect();
+    assert_eq!(cols, vec![8, 19, 21, 22]);
+    assert!(got.iter().all(|(_, _, fg)| *fg == Some(BRACKET_COLORS[0])));
+}
+
+#[test]
+fn cursor_pair_looks_past_commented_out_closers() {
+    // The `}` on rows 1..3 are all commented out; the partner is row 4.
+    let text = "fn a() {\n    // }\n    /* }\n       } */\n}\n";
+    let lines = Lines::from(text);
+    let mut cache = BracketCache::new();
+    cache.ensure(&lines, Some("rs"));
+    let got = cursor_bracket_pair(&lines, Index2::new(0, 7), lang_for(Some("rs")), &cache);
+    assert_eq!(got, Some((Index2::new(0, 7), Index2::new(4, 0))));
+}
+
+#[test]
+fn cursor_pair_inside_a_block_comment_is_not_a_pair() {
+    // Seeded from the cache, row 1's `(` is known to be inside the
+    // comment, so it pairs with nothing.
+    let text = "/*\n(\n*/\n";
+    let lines = Lines::from(text);
+    let mut cache = BracketCache::new();
+    cache.ensure(&lines, Some("rs"));
+    assert_eq!(
+        cursor_bracket_pair(&lines, Index2::new(1, 0), lang_for(Some("rs")), &cache),
+        None
+    );
+}
+
+#[test]
+fn lang_for_maps_the_extension_families() {
+    let rs = lang_for(Some("rs"));
+    assert_eq!(rs.line_comment, Some("//"));
+    assert_eq!(rs.block_comment, Some(("/*", "*/")));
+    assert!(!rs.single_quote_strings);
+    assert!(!rs.triple_quotes);
+
+    let py = lang_for(Some("py"));
+    assert_eq!(py.line_comment, Some("#"));
+    assert!(py.single_quote_strings && py.triple_quotes);
+
+    let lua = lang_for(Some("lua"));
+    assert_eq!(lua.block_comment, Some(("--[[", "]]")));
+    assert_eq!(lua.line_comment, Some("--"));
+
+    // Unknown extensions skip nothing.
+    assert_eq!(lang_for(Some("zzz")), Lang::NONE);
+    assert_eq!(lang_for(None), Lang::NONE);
+}
+
+#[test]
+fn lua_block_comment_wins_over_its_line_comment_leader() {
+    // `--[[` starts with `--`, so the block check has to come first.
+    let got = bracket_hits("--[[ (\n) ]]\nf()\n", Some("lua"));
+    assert_eq!(
+        got,
+        vec![
+            (2, 1, Some(BRACKET_COLORS[0])),
+            (2, 2, Some(BRACKET_COLORS[0])),
+        ]
+    );
+}
+
+// -------------------------------------------------------------------
+// Existing-highlight pre-filter
+// -------------------------------------------------------------------
+
+#[test]
+fn overlapping_drops_highlights_outside_the_window() {
+    let at = |row: usize| {
+        Highlight::new(
+            Index2::new(row, 0),
+            Index2::new(row, 3),
+            Style::default().fg(Color::LightRed),
+        )
+    };
+    let hs = vec![at(0), at(10), at(50), at(100), at(400)];
+    let got = overlapping(&hs, &(50..101));
+    let rows: Vec<usize> = got.iter().map(|h| h.start.row).collect();
+    assert_eq!(rows, vec![50, 100]);
+    // Nothing is dropped when the window covers everything.
+    assert_eq!(overlapping(&hs, &(0..1000)).len(), 5);
+}
+
+#[test]
+fn a_far_away_diagnostic_does_not_suppress_a_decoration() {
+    let mut o = opts();
+    o.bracket_pairs = false;
+    let st = state("a  \n");
+    let far = Highlight::new(
+        Index2::new(900, 0),
+        Index2::new(900, 2),
+        Style::default().fg(Color::LightRed),
+    );
+    let mut cache = BracketCache::new();
+    let hl = decoration_highlights(&st, &o, true, 0..1, None, &mut cache, &[far]);
+    assert_eq!(hl.len(), 1, "the trailing run is still flagged");
 }
 
 // -------------------------------------------------------------------

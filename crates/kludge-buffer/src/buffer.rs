@@ -97,6 +97,13 @@ pub struct Buffer {
     pub decor_dirty: bool,
     /// Bracket nesting depth per line, rebuilt only when `decor_dirty`.
     bracket_cache: crate::decorations::BracketCache,
+    /// Auto-detected indent width, as `(tab_width, width)`. Invalidated
+    /// by `decor_dirty` and by a `tab_width` change — `:set ts=` changes
+    /// the answer for a tab-indented file. Detection walks the whole
+    /// buffer when nothing is indented, so it must not run per render.
+    indent_width_cache: Option<(usize, usize)>,
+    /// How many times the indent width was actually computed. Test hook.
+    indent_width_computes: usize,
 }
 
 /// Selection state for the completion popup.
@@ -215,6 +222,8 @@ impl Buffer {
             doc_version,
             decor_dirty: true,
             bracket_cache: crate::decorations::BracketCache::new(),
+            indent_width_cache: None,
+            indent_width_computes: 0,
         })
     }
 
@@ -258,6 +267,8 @@ impl Buffer {
             doc_version: 0,
             decor_dirty: true,
             bracket_cache: crate::decorations::BracketCache::new(),
+            indent_width_cache: None,
+            indent_width_computes: 0,
         })
     }
 
@@ -426,6 +437,8 @@ impl Buffer {
             doc_version: 0,
             decor_dirty: true,
             bracket_cache: crate::decorations::BracketCache::new(),
+            indent_width_cache: None,
+            indent_width_computes: 0,
         }
     }
 
@@ -1220,6 +1233,26 @@ impl Buffer {
         self.render_with_opts(frame, area, focused, &RenderOpts::default());
     }
 
+    /// The auto-detected indent width, memoised on `(tab_width, width)`.
+    fn auto_indent_width(&mut self, tab_width: usize) -> usize {
+        if let Some((tw, w)) = self.indent_width_cache
+            && tw == tab_width
+        {
+            return w;
+        }
+        let w = decorations::detect_indent_width(&self.editor.lines, tab_width);
+        self.indent_width_cache = Some((tab_width, w));
+        self.indent_width_computes += 1;
+        w
+    }
+
+    /// How many times the indent width was recomputed. Test hook — it
+    /// is what makes "not once per render" checkable.
+    #[must_use]
+    pub fn indent_width_computes(&self) -> usize {
+        self.indent_width_computes
+    }
+
     /// Render with the Editor tab's decorations applied.
     ///
     /// Two passes: style-only decorations go in as `edtui` highlights
@@ -1260,12 +1293,17 @@ impl Buffer {
         // syntax spans around them for us. Appended after the buffer's own
         // highlights and truncated back off after the render, so nothing
         // leaks into the next frame.
+        // Consume the dirty flag once, before either pass: which passes
+        // run depends on `opts`, so clearing it inside one of them left
+        // the other's cache stale whenever that pass was switched off.
+        if self.decor_dirty {
+            self.bracket_cache.mark_dirty();
+            self.indent_width_cache = None;
+            self.decor_dirty = false;
+        }
+
         let base_highlights = self.editor.highlights.len();
         if opts.highlight_pass_needed() {
-            if self.decor_dirty {
-                self.bracket_cache.mark_dirty();
-                self.decor_dirty = false;
-            }
             // The viewport offset is last frame's; pad the window by a
             // screen so a scroll doesn't leave a row undecorated.
             let height = layout[0].height as usize;
@@ -1298,9 +1336,7 @@ impl Buffer {
         if opts.glyph_pass_needed() {
             let indent_width = match opts.indent_width {
                 IndentWidth::Fixed(n) => n,
-                IndentWidth::Auto => {
-                    decorations::detect_indent_width(&self.editor.lines, opts.tab_width)
-                }
+                IndentWidth::Auto => self.auto_indent_width(opts.tab_width),
             };
             let map = ScreenMap::build(
                 &self.editor.lines,
@@ -2401,5 +2437,47 @@ d Gray Reset NONE
         assert_eq!(dump_render(&mut b, 40, 8, false), SNAPSHOT_UNFOCUSED);
         let mut b = Buffer::scratch_host_persisted("[note]".into(), HOST_FIXTURE.into());
         assert_eq!(dump_render(&mut b, 40, 8, true), SNAPSHOT_FOCUSED);
+    }
+
+    /// `detect_indent_width` walks the whole buffer when no line is
+    /// indented, so running it per render is the expensive case. It must
+    /// run once per text change, not once per frame.
+    #[test]
+    fn indent_width_is_detected_once_per_text_change() {
+        let opts = RenderOpts {
+            indent_guides: true,
+            indent_width: IndentWidth::Auto,
+            ..RenderOpts::default()
+        };
+        let mut b = Buffer::scratch_host_persisted("[note]".into(), HOST_FIXTURE.into());
+
+        let render = |b: &mut Buffer, opts: &RenderOpts| {
+            let mut term = Terminal::new(TestBackend::new(40, 8)).unwrap();
+            term.draw(|f| {
+                let area = f.area();
+                b.render_with_opts(f, area, false, opts);
+            })
+            .unwrap();
+        };
+
+        render(&mut b, &opts);
+        assert_eq!(b.indent_width_computes(), 1);
+        render(&mut b, &opts);
+        render(&mut b, &opts);
+        assert_eq!(b.indent_width_computes(), 1, "no text change, no rescan");
+
+        // A text change invalidates it.
+        b.decor_dirty = true;
+        render(&mut b, &opts);
+        assert_eq!(b.indent_width_computes(), 2);
+
+        // So does a `:set ts=` — the answer differs for a tab-indented
+        // file, and the cache keys on `tab_width` for exactly that.
+        let mut wider = opts.clone();
+        wider.tab_width = 8;
+        render(&mut b, &wider);
+        assert_eq!(b.indent_width_computes(), 3);
+        render(&mut b, &wider);
+        assert_eq!(b.indent_width_computes(), 3);
     }
 }
