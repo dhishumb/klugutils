@@ -625,6 +625,47 @@ fn brackets_skip_single_quoted_strings_where_the_language_has_them() {
 }
 
 #[test]
+fn python_plain_quote_ends_at_the_end_of_the_line() {
+    // Half-typed `x = '(`: Python strings don't span lines, so the
+    // quote closes at EOL and `(1)` below is ordinary code at depth 0.
+    let got = bracket_hits("x = '(\n y = (1)\n", Some("py"));
+    assert_eq!(
+        got,
+        vec![
+            (1, 5, Some(BRACKET_COLORS[0])),
+            (1, 7, Some(BRACKET_COLORS[0])),
+        ]
+    );
+}
+
+#[test]
+fn rust_plain_quote_carries_across_lines() {
+    // Rust string literals do span lines, so row 1's `)` is still
+    // inside the string and only `(1)` on row 2 is code.
+    let got = bracket_hits("let s = \"(\n)\";\nlet t = (1);\n", Some("rs"));
+    assert_eq!(
+        got,
+        vec![
+            (2, 8, Some(BRACKET_COLORS[0])),
+            (2, 10, Some(BRACKET_COLORS[0])),
+        ]
+    );
+}
+
+#[test]
+fn python_triple_quote_still_carries_across_lines() {
+    // Only *plain* quotes end at EOL — a docstring keeps carrying.
+    let got = bracket_hits("\"\"\"(\n(\n\"\"\"\nz = (2)\n", Some("py"));
+    assert_eq!(
+        got,
+        vec![
+            (3, 4, Some(BRACKET_COLORS[0])),
+            (3, 6, Some(BRACKET_COLORS[0])),
+        ]
+    );
+}
+
+#[test]
 fn rust_char_literals_are_skipped_but_lifetimes_are_not() {
     // `'('` is a char literal to step over, not a string that would
     // swallow the rest of the file.
@@ -685,6 +726,25 @@ fn lang_for_maps_the_extension_families() {
     let lua = lang_for(Some("lua"));
     assert_eq!(lua.block_comment, Some(("--[[", "]]")));
     assert_eq!(lua.line_comment, Some("--"));
+
+    // A plain `"…"` / `'…'` carries to the next line only where the
+    // language really allows it.
+    for ext in ["rs", "rb", "sh", "sql", "hs"] {
+        assert!(
+            lang_for(Some(ext)).multiline_plain_strings,
+            "{ext} plain strings span lines"
+        );
+    }
+    for ext in [
+        "py", "js", "ts", "go", "java", "kt", "swift", "c", "cpp", "h", "css", "lua", "toml",
+        "yaml",
+    ] {
+        assert!(
+            !lang_for(Some(ext)).multiline_plain_strings,
+            "{ext} ends a plain quote at EOL"
+        );
+    }
+    const { assert!(Lang::NONE.multiline_plain_strings) };
 
     // Unknown extensions skip nothing.
     assert_eq!(lang_for(Some("zzz")), Lang::NONE);

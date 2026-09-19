@@ -406,6 +406,11 @@ pub struct Lang {
     pub single_quote_strings: bool,
     /// `"""…"""` / `'''…'''` docstrings.
     pub triple_quotes: bool,
+    /// A plain `"…"` / `'…'` string may run past the end of a line.
+    /// False for the languages where it can't, so an unterminated quote
+    /// ends at EOL instead of de-colouring every bracket below it while
+    /// the user is still typing the line.
+    pub multiline_plain_strings: bool,
 }
 
 impl Lang {
@@ -415,6 +420,7 @@ impl Lang {
         block_comment: None,
         single_quote_strings: false,
         triple_quotes: false,
+        multiline_plain_strings: true,
     };
 }
 
@@ -423,35 +429,54 @@ impl Lang {
 pub fn lang_for(ext: Option<&str>) -> Lang {
     let Some(ext) = ext else { return Lang::NONE };
     match ext.to_ascii_lowercase().as_str() {
-        "rs" | "c" | "cpp" | "h" | "js" | "ts" | "go" | "java" | "kt" | "swift" | "css" => Lang {
+        "rs" => Lang {
             line_comment: Some("//"),
             block_comment: Some(("/*", "*/")),
             single_quote_strings: false,
             triple_quotes: false,
+            multiline_plain_strings: true,
+        },
+        "c" | "cpp" | "h" | "js" | "ts" | "go" | "java" | "kt" | "swift" | "css" => Lang {
+            line_comment: Some("//"),
+            block_comment: Some(("/*", "*/")),
+            single_quote_strings: false,
+            triple_quotes: false,
+            multiline_plain_strings: false,
         },
         "py" => Lang {
             line_comment: Some("#"),
             block_comment: None,
             single_quote_strings: true,
             triple_quotes: true,
+            multiline_plain_strings: false,
         },
-        "rb" | "sh" | "toml" | "yaml" => Lang {
+        "rb" | "sh" => Lang {
             line_comment: Some("#"),
             block_comment: None,
             single_quote_strings: true,
             triple_quotes: false,
+            multiline_plain_strings: true,
+        },
+        "toml" | "yaml" => Lang {
+            line_comment: Some("#"),
+            block_comment: None,
+            single_quote_strings: true,
+            triple_quotes: false,
+            multiline_plain_strings: false,
         },
         "lua" => Lang {
             line_comment: Some("--"),
             block_comment: Some(("--[[", "]]")),
             single_quote_strings: true,
             triple_quotes: false,
+            multiline_plain_strings: false,
         },
         "sql" | "hs" => Lang {
             line_comment: Some("--"),
             block_comment: None,
             single_quote_strings: false,
             triple_quotes: false,
+            multiline_plain_strings: true,
         },
         _ => Lang::NONE,
     }
@@ -502,6 +527,11 @@ fn starts_with_str(chars: &[char], i: usize, pat: &str) -> bool {
 /// In a language without single-quoted strings a `'x'` / `'\x'` / `'\''`
 /// char literal is stepped over, while a bare `'` (a Rust lifetime) is
 /// left alone.
+///
+/// A plain quote still open at the end of the line only carries into the
+/// next one where [`Lang::multiline_plain_strings`] says it can. The
+/// depth is kept as scanned either way: brackets after the unterminated
+/// quote on *that* line stay skipped, because that line is mid-edit.
 #[must_use]
 pub fn scan_line(chars: &[char], state: ScanState, lang: Lang) -> (Vec<BracketHit>, ScanState) {
     let mut hits = Vec::new();
@@ -612,6 +642,12 @@ pub fn scan_line(chars: &[char], state: ScanState, lang: Lang) -> (Vec<BracketHi
             _ => {}
         }
         i += 1;
+    }
+    if !lang.multiline_plain_strings && matches!(st.in_string, Some(Quote::Double | Quote::Single))
+    {
+        // Half-typed `x = '` shouldn't de-colour the rest of the file.
+        // Triple quotes and block comments do carry.
+        st.in_string = None;
     }
     (hits, st)
 }

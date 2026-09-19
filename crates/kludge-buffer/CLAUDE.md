@@ -150,6 +150,14 @@ extension skips:
 | `sql` `hs` | `--` | — | — | — |
 | anything else | — | — | — | — |
 
+A plain `"…"` / `'…'` still open at end of line only carries into the
+next line where `Lang::multiline_plain_strings` says it can — true for
+`rs` / `rb` / `sh` / `sql` / `hs` and unknown extensions, false for
+`py` / `js` / `ts` / `go` / `java` / `kt` / `swift` / `c` / `cpp` / `h` /
+`css` / `lua` / `toml` / `yaml`, so that typing `x = '` in a Python file
+doesn't de-colour every bracket below it until the quote is closed
+(triple quotes and block comments still carry).
+
 Two rules that are easy to get wrong: the **block** opener is checked
 before the line-comment leader (lua's `--[[` starts with its own `--`),
 and in a language *without* single-quoted strings `'` is not a string
