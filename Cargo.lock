@@ -2434,6 +2434,7 @@ dependencies = [
  "ply-term",
  "pollster",
  "rayon",
+ "sys-locale",
  "tokio",
  "tracing",
  "tracing-subscriber",

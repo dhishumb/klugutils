@@ -29,6 +29,22 @@ All notable changes to plyterm will be documented here. Format adapted from
   unchanged. A daemon refusal, which used to show on the bar, now shows
   on the title strip for six seconds.
 
+### Fixed
+
+- **The window no longer holds gigabytes of fonts it never uses.** The
+  text shaper keeps one font system per core so rows reshape in
+  parallel, and each one fully loaded every monospaced face on the
+  machine the moment it was built — for the fallback path of a
+  `family`-less config, which a named family never takes. With a big
+  collection installed (Iosevka ships 162 faces a file) that was 2.4 GB
+  allocated at startup and never touched again; Activity Monitor showed
+  it as a slow climb as macOS compressed it. Every font system is now
+  cloned from one scan, and with a named `family` none of them loads
+  faces up front: the four the grid draws with are warmed on each core
+  instead, and fallback still picks the same font for every glyph. The
+  window drops to about 100 MB and opens in half the time (1.2 s → 0.5 s
+  to the first frame here); shaping speed is unchanged.
+
 ## [1.4.1] — 2026-09-17
 
 ### Changed

@@ -1,33 +1,150 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use glyphon::{
     Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, Resolution, Shaping, Style,
-    SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight,
+    SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, fontdb,
 };
 use rayon::prelude::*;
+
+/// The font database every `FontSystem` in the process is cloned from:
+/// the main thread's and each rayon worker's. System fonts are scanned
+/// once, and every system sees the same face IDs by construction.
+///
+/// cosmic-text 0.12's `FontSystem` fully loads every *monospaced* face
+/// the moment it's built (rustybuzz tables and all), to serve its
+/// `Family::Monospace` fallback. With a large collection installed (324
+/// Iosevka faces is ~220 MB) and one system per core, that was ~2.4 GB
+/// of heap allocated at startup and never read again. Those tables are
+/// only consulted when the family is `Monospace`, so for a named family
+/// `db` carries the same faces, in the same order, with `monospaced`
+/// cleared: nothing is loaded up front and shaping picks the same fonts.
+struct FontDb {
+    /// Bumped on every rebuild; a worker holding an older system rebuilds.
+    generation: u64,
+    named_family: bool,
+    locale: String,
+    /// The scan, flags untouched.
+    base: fontdb::Database,
+    db: fontdb::Database,
+}
+
+impl FontDb {
+    fn font_system(&self) -> FontSystem {
+        FontSystem::new_with_locale_and_db(self.locale.clone(), self.db.clone())
+    }
+}
+
+static FONT_DB: RwLock<Option<Arc<FontDb>>> = RwLock::new(None);
+static FONT_DB_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// An empty database with the generic families cosmic-text's
+/// `FontSystem::new` sets, so `Family::Monospace` etc. resolve alike.
+fn new_font_db() -> fontdb::Database {
+    let mut db = fontdb::Database::new();
+    db.set_monospace_family("Fira Mono");
+    db.set_sans_serif_family("Fira Sans");
+    db.set_serif_family("DejaVu Serif");
+    db
+}
+
+/// `base`'s faces re-pushed in order into a fresh database, so both
+/// variants assign identical IDs (glyph caches key on them). A named
+/// family drops the `monospaced` flag; see `FontDb`.
+fn font_db_variant(base: &fontdb::Database, named_family: bool) -> fontdb::Database {
+    let mut db = new_font_db();
+    for face in base.faces() {
+        let mut face = face.clone();
+        face.monospaced &= !named_family;
+        db.push_face_info(face);
+    }
+    db
+}
+
+/// The shared database for a configured family (`""` = `Monospace`),
+/// scanning system fonts on first use and re-deriving the variant when
+/// the family switches between named and generic.
+fn font_db(family: &str) -> Arc<FontDb> {
+    let named_family = !family.is_empty();
+    let mut slot = FONT_DB.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(cur) = slot.as_ref()
+        && cur.named_family == named_family
+    {
+        return cur.clone();
+    }
+    let (locale, base) = match slot.as_ref() {
+        Some(cur) => (cur.locale.clone(), cur.base.clone()),
+        None => {
+            let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".into());
+            let mut base = new_font_db();
+            base.load_system_fonts();
+            (locale, base)
+        }
+    };
+    let generation = FONT_DB_GENERATION.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+    let fonts = Arc::new(FontDb {
+        generation,
+        named_family,
+        locale,
+        db: font_db_variant(&base, named_family),
+        base,
+    });
+    *slot = Some(fonts.clone());
+    fonts
+}
 
 thread_local! {
     /// Per-rayon-worker `FontSystem`. cosmic-text's `FontSystem` isn't
     /// Sync — `set_rich_text` + `shape_until_scroll` both take it as
     /// `&mut`. So instead of serialising row reshape behind a Mutex (which
     /// defeats the point of parallelising), each rayon thread keeps its
-    /// own instance. First touch per thread scans system fonts (~100–
-    /// 500 ms); `prewarm_font_systems()` does that on every pool worker at
-    /// startup so the first heavy frame doesn't pay the init cost.
-    static THREAD_FONT_SYSTEM: RefCell<FontSystem> = RefCell::new(FontSystem::new());
+    /// own instance, cloned from `FONT_DB` and tagged with its generation.
+    static THREAD_FONT_SYSTEM: RefCell<Option<(u64, FontSystem)>> = const { RefCell::new(None) };
 }
 
-/// Touch the thread-local `FontSystem` on every rayon worker so the first
-/// real reshape frame doesn't pay font-scan latency on N cores.
-fn prewarm_font_systems() {
-    rayon::broadcast(|_| {
-        THREAD_FONT_SYSTEM.with(|fs| {
-            let _ = fs.borrow();
+/// Run `f` with this thread's `FontSystem`, (re)building it from the
+/// shared database if it's missing or from an older generation.
+fn with_thread_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
+    THREAD_FONT_SYSTEM.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let current = FONT_DB_GENERATION.load(AtomicOrdering::SeqCst);
+        if slot.as_ref().is_some_and(|(g, _)| *g != current) {
+            *slot = None;
+        }
+        let (_, fs) = slot.get_or_insert_with(|| {
+            let fonts = FONT_DB
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .expect("font_db() runs before any reshape");
+            (fonts.generation, fonts.font_system())
         });
-    });
+        f(fs)
+    })
+}
+
+/// Load the faces rows will be shaped with — regular, bold, italic,
+/// bold italic — so the first real frame doesn't pay for parsing them.
+fn warm_faces(fs: &mut FontSystem, family: &str) {
+    let mut probe = Buffer::new(fs, Metrics::new(14.0, 18.0));
+    let base = Attrs::new().family(fam(family));
+    let spans = [
+        ("M", base),
+        ("M", base.weight(Weight::BOLD)),
+        ("M", base.style(Style::Italic)),
+        ("M", base.weight(Weight::BOLD).style(Style::Italic)),
+    ];
+    probe.set_rich_text(fs, spans, base, Shaping::Advanced);
+    probe.shape_until_scroll(fs, false);
+}
+
+/// Build (or refresh) every rayon worker's `FontSystem` and warm the
+/// configured faces, so the first real reshape frame pays neither.
+fn prewarm_font_systems(family: &str) {
+    rayon::broadcast(|_| with_thread_font_system(|fs| warm_faces(fs, family)));
 }
 
 /// One row's deferred shape work, captured during the serial rect-build
@@ -534,11 +651,12 @@ impl Renderer {
         };
         surface.configure(&device, &config);
 
-        let mut font_system = FontSystem::new();
+        let mut font_system = font_db(&family).font_system();
+        warm_faces(&mut font_system, &family);
         // Pre-warm each rayon worker's thread-local FontSystem here so the
         // first reshape-heavy frame (often doom-emacs / lazyvim startup)
-        // doesn't stall while N workers scan system fonts in parallel.
-        prewarm_font_systems();
+        // doesn't stall while N workers build systems and parse faces.
+        prewarm_font_systems(&family);
         let swash_cache = SwashCache::new();
         let cache = Cache::new(&device);
         let viewport = Viewport::new(&device, &cache);
@@ -728,6 +846,14 @@ impl Renderer {
         family: &str,
     ) -> (f32, f32) {
         if &*self.family != family {
+            // Named ↔ generic changes which faces carry `monospaced`
+            // (see `FontDb`); rebuild ours, and workers follow the bumped
+            // generation. IDs are unchanged, so glyph caches stay valid.
+            if family.is_empty() != self.family.is_empty() {
+                self.font_system = font_db(family).font_system();
+            }
+            warm_faces(&mut self.font_system, family);
+            prewarm_font_systems(family);
             self.family = Arc::from(family);
             // Shaped rows bake in the face.
             for st in self.pane_state.values_mut() {
@@ -3386,8 +3512,7 @@ impl Renderer {
                     let Some(task) = tasks_by_row.get(&row_idx) else {
                         return;
                     };
-                    THREAD_FONT_SYSTEM.with(|fs_cell| {
-                        let mut fs = fs_cell.borrow_mut();
+                    with_thread_font_system(|fs| {
                         let default_attrs = Attrs::new().family(fam(&family)).color(Color::rgb(
                             default_color[0],
                             default_color[1],
@@ -3396,7 +3521,7 @@ impl Renderer {
                         if task.spans.is_empty() {
                             row_render
                                 .buffer
-                                .set_text(&mut fs, "", default_attrs, Shaping::Basic);
+                                .set_text(fs, "", default_attrs, Shaping::Basic);
                         } else {
                             let rich = task.spans.iter().map(|s| {
                                 let mut a = Attrs::new()
@@ -3411,14 +3536,14 @@ impl Renderer {
                                 (&task.text[s.range.clone()], a)
                             });
                             row_render.buffer.set_rich_text(
-                                &mut fs,
+                                fs,
                                 rich,
                                 default_attrs,
                                 shaping_for(&task.text),
                             );
                         }
                         let t_sh = std::time::Instant::now();
-                        row_render.buffer.shape_until_scroll(&mut fs, false);
+                        row_render.buffer.shape_until_scroll(fs, false);
                         if trace_reshape {
                             SHAPE_US.fetch_add(
                                 t_sh.elapsed().as_micros() as u64,
@@ -3866,6 +3991,71 @@ fn push_underline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The font each glyph of `text` lands on, per style, shaped the way
+    /// rows are (`Shaping::Advanced` so fallback runs per glyph).
+    fn glyph_fonts(fs: &mut FontSystem, family: &str, text: &str) -> Vec<(char, fontdb::ID)> {
+        let base = Attrs::new().family(fam(family));
+        let mut out = Vec::new();
+        for attrs in [base, base.weight(Weight::BOLD), base.style(Style::Italic)] {
+            let mut buf = Buffer::new(fs, Metrics::new(14.0, 18.0));
+            buf.set_size(fs, Some(4096.0), Some(18.0));
+            buf.set_text(fs, text, attrs, Shaping::Advanced);
+            buf.shape_until_scroll(fs, false);
+            for run in buf.layout_runs() {
+                for g in run.glyphs {
+                    out.push((text[g.start..].chars().next().unwrap_or(' '), g.font_id));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn named_family_db_clears_monospace_and_keeps_face_ids() {
+        // A named family must not make every FontSystem load every
+        // monospaced face (that was ~2.4 GB with Iosevka installed), and
+        // both variants must hand out identical IDs: glyph caches and the
+        // per-worker systems key on them.
+        let mut base = new_font_db();
+        base.load_system_fonts();
+        assert!(
+            base.faces().any(|f| f.monospaced),
+            "no monospaced faces to test with"
+        );
+        let named = font_db_variant(&base, true);
+        let generic = font_db_variant(&base, false);
+        assert!(!named.faces().any(|f| f.monospaced));
+        let ids = |db: &fontdb::Database| db.faces().map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(ids(&named), ids(&generic));
+        let flags = |db: &fontdb::Database| db.faces().map(|f| f.monospaced).collect::<Vec<_>>();
+        assert_eq!(flags(&generic), flags(&base));
+        let names = |db: &fontdb::Database| {
+            db.faces()
+                .map(|f| f.post_script_name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&named), names(&base));
+    }
+
+    #[test]
+    fn named_family_db_shapes_with_the_same_fonts() {
+        // Clearing `monospaced` is only safe because cosmic-text reads it
+        // for `Family::Monospace` fallback alone. Prove it: every glyph,
+        // fallback ones included, comes from the same face either way.
+        let mut base = new_font_db();
+        base.load_system_fonts();
+        let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".into());
+        let mut before =
+            FontSystem::new_with_locale_and_db(locale.clone(), font_db_variant(&base, false));
+        let mut after = FontSystem::new_with_locale_and_db(locale, font_db_variant(&base, true));
+        let text = "ls -la → ✓ ✗ λ≠∞ 漢字 かな 한글 😀 ⠿ ─│┼ ░▒▓ ";
+        let family = "Menlo";
+        let want = glyph_fonts(&mut before, family, text);
+        let faces: std::collections::HashSet<_> = want.iter().map(|(_, id)| *id).collect();
+        assert!(faces.len() > 2, "text should exercise fallback: {want:?}");
+        assert_eq!(glyph_fonts(&mut after, family, text), want);
+    }
 
     #[test]
     fn build_row_spans_assigns_each_basic_ansi_word_its_own_color() {
