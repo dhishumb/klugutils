@@ -816,6 +816,11 @@ impl Tab for ExplorerTab {
         self.edit.is_some() || self.prompt.is_some()
     }
 
+    /// Keep the inline edit on the shared document: adopt another
+    /// session's edits (and its dirty flag) without waiting for a key.
+    fn poll(&mut self) -> bool {
+        self.edit.as_mut().is_some_and(Buffer::sync_shared)
+    }
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
         self.pending_action.take()
@@ -843,7 +848,7 @@ impl Tab for ExplorerTab {
         if self.edit.is_some() {
             vec![
                 (":w", "save"),
-                (":q", "quit editor"),
+                (":q / Esc", "quit editor"),
                 (":wq", "save+quit"),
                 (":open", "$EDITOR"),
                 ("ZZ", "save+quit"),
@@ -952,7 +957,10 @@ impl Tab for ExplorerTab {
                 bindings: vec![
                     ("h j k l w b 0 $ gg G", "vim motions via edtui"),
                     ("i / a / o", "Enter insert mode"),
-                    ("Esc", "Insert/visual → normal"),
+                    (
+                        "Esc",
+                        "Insert/visual → normal; in normal mode, close if clean (as :q)",
+                    ),
                     (":w", "Write file"),
                     (":q / :q!", "Quit (refuses if dirty / force)"),
                     (":wq / :x", "Write + quit"),
@@ -965,7 +973,10 @@ impl Tab for ExplorerTab {
 
     fn handle_event(&mut self, event: &Event) {
         if let Some(edit) = self.edit.as_mut() {
-            match edit.handle_event(event) {
+            // Decide on current shared state: another session's unsaved
+            // work in this file must make `:q` / `Esc` refuse here too.
+            edit.sync_shared();
+            match edit.handle_event_closing_on_esc(event) {
                 EditOutcome::Continue => {}
                 EditOutcome::Quit { .. } => {
                     self.edit = None;
@@ -1661,5 +1672,129 @@ fn ansi_color(n: u16) -> Color {
         14 => Color::LightCyan,
         15 => Color::White,
         n => Color::Indexed(n as u8),
+    }
+}
+
+#[cfg(test)]
+mod inline_edit_esc_tests {
+    use super::*;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    use kludge_buffer::{ESC_DIRTY_MSG, new_shared_docs};
+
+    struct Fixture {
+        tab: ExplorerTab,
+        dir: PathBuf,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn fixture(name: &str, docs: SharedDocs) -> Fixture {
+        let dir =
+            std::env::temp_dir().join(format!("kludge-explorer-esc-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let lsp = Arc::new(LspManager::new(rt.handle().clone()));
+        let ctx = SessionCtx::new(dir.clone(), "sh".into());
+        let tab = ExplorerTab::new(Picker::halfblocks(), lsp, ctx, docs);
+        Fixture { tab, dir, _rt: rt }
+    }
+
+    fn press(tab: &mut ExplorerTab, code: KeyCode) {
+        tab.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn open_inline(f: &mut Fixture) {
+        press(&mut f.tab, KeyCode::Char('I'));
+        assert!(f.tab.captures_input(), "`I` opens the inline edit");
+    }
+
+    fn edit(f: &Fixture) -> &Buffer {
+        f.tab.edit.as_ref().expect("inline edit open")
+    }
+
+    #[test]
+    fn clean_esc_closes() {
+        let mut f = fixture("clean", new_shared_docs());
+        open_inline(&mut f);
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(!f.tab.captures_input());
+    }
+
+    #[test]
+    fn esc_from_insert_returns_to_normal_and_stays_open() {
+        let mut f = fixture("insert", new_shared_docs());
+        open_inline(&mut f);
+        press(&mut f.tab, KeyCode::Char('i'));
+        press(&mut f.tab, KeyCode::Char('x'));
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(f.tab.captures_input());
+        assert!(edit(&f).is_normal_mode());
+    }
+
+    #[test]
+    fn undo_back_to_unchanged_is_clean() {
+        let mut f = fixture("undo", new_shared_docs());
+        open_inline(&mut f);
+        press(&mut f.tab, KeyCode::Char('x'));
+        assert!(edit(&f).has_unsaved_changes());
+        press(&mut f.tab, KeyCode::Char('u'));
+        assert!(!edit(&f).has_unsaved_changes(), "`:q` would accept this");
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(!f.tab.captures_input());
+    }
+
+    #[test]
+    fn dirty_esc_warns_and_stays_open() {
+        let mut f = fixture("dirty", new_shared_docs());
+        open_inline(&mut f);
+        press(&mut f.tab, KeyCode::Char('x'));
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(f.tab.captures_input());
+        assert_eq!(
+            edit(&f).status.as_ref().map(|s| s.0.as_str()),
+            Some(ESC_DIRTY_MSG)
+        );
+        assert_eq!(edit(&f).text(), "ello\n");
+        assert_eq!(fs::read_to_string(f.dir.join("a.txt")).unwrap(), "hello\n");
+    }
+
+    #[test]
+    fn esc_after_operator_cancels_it_and_stays_open() {
+        let mut f = fixture("chord", new_shared_docs());
+        open_inline(&mut f);
+        press(&mut f.tab, KeyCode::Char('d'));
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(f.tab.captures_input());
+        assert_eq!(edit(&f).text(), "hello\n");
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(!f.tab.captures_input(), "second Esc closes");
+    }
+
+    #[test]
+    fn another_sessions_unsaved_work_blocks_esc() {
+        let docs = new_shared_docs();
+        let mut f = fixture("shared", docs.clone());
+        open_inline(&mut f);
+        // Another session edits the same file without saving.
+        let path = f.dir.join("a.txt");
+        docs.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .publish(&path, "other\n", true);
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(f.tab.captures_input());
+        assert_eq!(
+            edit(&f).status.as_ref().map(|s| s.0.as_str()),
+            Some(ESC_DIRTY_MSG)
+        );
+        assert_eq!(edit(&f).text(), "other\n");
     }
 }

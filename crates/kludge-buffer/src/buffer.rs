@@ -162,6 +162,33 @@ pub enum EditOutcome {
     Command(String),
 }
 
+/// What a plain `Esc` means in a host modal that closes on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscOutcome {
+    /// Nothing else wants the key and the buffer is clean — close, as `:q`.
+    Close,
+    /// Nothing else wants the key but there's unsaved work — stay open, warn.
+    WarnDirty,
+    /// Esc keeps its vim meaning (leave insert/visual, cancel a chord or prompt).
+    PassThrough,
+}
+
+/// Status shown when `Esc` would have closed a dirty buffer.
+pub const ESC_DIRTY_MSG: &str = "unsaved changes · :wq to save, :q! to discard";
+
+/// Decide a plain `Esc` for a host modal that closes on it. Only a buffer
+/// that was already in normal mode, with nothing pending, may close — and
+/// only when clean.
+pub fn esc_closes(mode_was_normal: bool, pending: bool, clean: bool) -> EscOutcome {
+    if !mode_was_normal || pending {
+        EscOutcome::PassThrough
+    } else if clean {
+        EscOutcome::Close
+    } else {
+        EscOutcome::WarnDirty
+    }
+}
+
 impl Buffer {
     /// Open `path` in a fresh buffer, kicking off an LSP `didOpen` if a
     /// language server is registered for the extension. If the file does
@@ -482,6 +509,70 @@ impl Buffer {
         self.signature_help = None;
         self.code_actions = None;
         self.pending_jump = None;
+    }
+
+    /// True when `:q` would refuse — the single definition of "not clean".
+    /// For a shared document this is the store's dirty flag once
+    /// `sync_shared` has run, so another session's unsaved work counts.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.dirty
+    }
+
+    /// True in vim normal mode (not insert, visual, or the `/` search prompt).
+    pub fn is_normal_mode(&self) -> bool {
+        matches!(self.editor.mode, EditorMode::Normal)
+    }
+
+    /// True when a key would be consumed by something in flight: an ex
+    /// prompt, a `Z` / edtui operator chord (`d`, `g`, `c`…), or a popup.
+    pub fn has_pending_input(&self) -> bool {
+        self.command.is_some()
+            || self.z_pending
+            || self.completion.is_some()
+            || self.hover.is_some()
+            || self.signature_help.is_some()
+            || self.code_actions.is_some()
+            || self.edtui_chord_pending()
+    }
+
+    /// edtui keeps its partial key sequence private, so ask it: a cloned
+    /// handler fed `i` on a scratch state switches to insert only if no
+    /// sequence was pending (`d` + `i` waits for `diw`, `g` + `i` resets).
+    /// Clones the keymap, so it runs only on the Esc path.
+    fn edtui_chord_pending(&self) -> bool {
+        if !self.is_normal_mode() {
+            return false;
+        }
+        let mut handler = self.handler.clone();
+        let mut probe = EditorState::default();
+        handler.on_key_event(
+            crossterm::event::KeyEvent::from(KeyCode::Char('i')),
+            &mut probe,
+        );
+        !matches!(probe.mode, EditorMode::Insert)
+    }
+
+    /// `handle_event` for host modals where `Esc` in settled normal mode
+    /// closes the buffer (Files `I` inline edit, Notes editing). A clean
+    /// close runs `:q` itself, so it is exactly `:q`; a dirty one warns.
+    pub fn handle_event_closing_on_esc(&mut self, event: &Event) -> EditOutcome {
+        if let Event::Key(key) = event
+            && key.is_press()
+            && key.code == KeyCode::Esc
+            && key.modifiers == KeyModifiers::NONE
+        {
+            let normal = self.is_normal_mode();
+            let pending = normal && self.has_pending_input();
+            match esc_closes(normal, pending, !self.has_unsaved_changes()) {
+                EscOutcome::Close => return self.execute_command(":q"),
+                EscOutcome::WarnDirty => {
+                    self.status = Some((ESC_DIRTY_MSG.into(), StatusKind::Error));
+                    return EditOutcome::Continue;
+                }
+                EscOutcome::PassThrough => {}
+            }
+        }
+        self.handle_event(event)
     }
 
     pub fn handle_event(&mut self, event: &Event) -> EditOutcome {
@@ -1010,7 +1101,7 @@ impl Buffer {
                     return EditOutcome::Quit { force: false };
                 }
                 ":q" => {
-                    if self.dirty {
+                    if self.has_unsaved_changes() {
                         self.status = Some((
                             "no write since last change (use :q! to discard)".into(),
                             StatusKind::Error,
@@ -1051,7 +1142,7 @@ impl Buffer {
         }
         match cmd {
             ":q" => {
-                if self.dirty {
+                if self.has_unsaved_changes() {
                     self.status = Some((
                         "no write since last change (use :q! to override)".into(),
                         StatusKind::Error,
@@ -2676,5 +2767,99 @@ d Gray Reset NONE
         let buf = render_cells(&mut b, 40, 10);
         // ` ` between `x` and `=` is plain source text.
         assert_eq!(cell(&buf, 0, 1).fg, Color::Reset);
+    }
+}
+
+#[cfg(test)]
+mod esc_close_tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn esc(b: &mut Buffer) -> EditOutcome {
+        b.handle_event_closing_on_esc(&key(KeyCode::Esc))
+    }
+
+    fn host(text: &str) -> Buffer {
+        Buffer::scratch_host_persisted("[t]".into(), text.into())
+    }
+
+    #[test]
+    fn esc_closes_truth_table() {
+        use EscOutcome::*;
+        for pending in [false, true] {
+            for clean in [false, true] {
+                assert_eq!(esc_closes(false, pending, clean), PassThrough);
+            }
+        }
+        assert_eq!(esc_closes(true, true, true), PassThrough);
+        assert_eq!(esc_closes(true, true, false), PassThrough);
+        assert_eq!(esc_closes(true, false, true), Close);
+        assert_eq!(esc_closes(true, false, false), WarnDirty);
+    }
+
+    #[test]
+    fn edtui_chord_probe_tracks_operator_pending() {
+        let mut b = host("one two\n");
+        assert!(!b.has_pending_input());
+        b.handle_event(&key(KeyCode::Char('d')));
+        assert!(b.has_pending_input(), "`d` waits for a motion");
+        b.handle_event(&key(KeyCode::Esc));
+        assert!(!b.has_pending_input(), "Esc cancels the chord");
+        b.handle_event(&key(KeyCode::Char('g')));
+        assert!(b.has_pending_input(), "`g` waits for `gg`");
+        b.handle_event(&key(KeyCode::Char('g')));
+        assert!(!b.has_pending_input());
+        b.handle_event(&key(KeyCode::Char('Z')));
+        assert!(b.has_pending_input(), "`Z` waits for `ZZ` / `ZQ`");
+    }
+
+    #[test]
+    fn clean_normal_esc_is_quit() {
+        let mut b = host("hello\n");
+        assert!(matches!(esc(&mut b), EditOutcome::Quit { force: false }));
+    }
+
+    #[test]
+    fn esc_from_insert_only_leaves_insert() {
+        let mut b = host("hello\n");
+        b.handle_event(&key(KeyCode::Char('i')));
+        b.handle_event(&key(KeyCode::Char('x')));
+        assert!(matches!(esc(&mut b), EditOutcome::Continue));
+        assert!(matches!(b.editor.mode, EditorMode::Normal));
+    }
+
+    #[test]
+    fn dirty_normal_esc_warns_and_keeps_text() {
+        let mut b = host("hello\n");
+        b.handle_event(&key(KeyCode::Char('x')));
+        assert!(b.has_unsaved_changes());
+        assert!(matches!(esc(&mut b), EditOutcome::Continue));
+        assert_eq!(b.status.as_ref().map(|s| s.0.as_str()), Some(ESC_DIRTY_MSG));
+        assert_eq!(b.text(), "ello\n");
+    }
+
+    #[test]
+    fn esc_cancels_prompt_and_chord_before_closing() {
+        let mut b = host("hello\n");
+        b.handle_event(&key(KeyCode::Char(':')));
+        assert!(matches!(esc(&mut b), EditOutcome::Continue));
+        assert!(b.command.is_none());
+        b.handle_event(&key(KeyCode::Char('d')));
+        assert!(matches!(esc(&mut b), EditOutcome::Continue));
+        // Chord gone — the next Esc closes.
+        assert!(matches!(esc(&mut b), EditOutcome::Quit { force: false }));
+    }
+
+    #[test]
+    fn esc_from_search_prompt_does_not_close() {
+        let mut b = host("hello\n");
+        b.handle_event(&key(KeyCode::Char('/')));
+        assert!(matches!(b.editor.mode, EditorMode::Search));
+        assert!(matches!(esc(&mut b), EditOutcome::Continue));
+        assert!(matches!(b.editor.mode, EditorMode::Normal));
     }
 }

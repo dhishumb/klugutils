@@ -41,15 +41,22 @@ sibling files without leaving the editor works.
 
 While `I`-style inline editing is active the tab "captures input":
 global shortcuts (`q`, `i`, `Tab`, `1`..`9`) are all forwarded to
-the editor. Leave it with `:q` (`:wq` / `ZZ` to save, `:q!` / `ZQ` to
-discard); then the digits work again. `F1` / `F3` / `F4` still fire
+the editor. Leave it with `:q` or `Esc` (`:wq` / `ZZ` to save, `:q!` /
+`ZQ` to discard); then the digits work again. `Esc` closes only from
+normal mode with nothing pending — from insert/visual it returns to
+normal, after `d` / `g` / `Z` it cancels the chord, and it clears a
+`:` or `/` prompt first — and only when `:q` would (`Buffer::
+has_unsaved_changes`, which counts another session's unsaved work in
+the shared document: the inline edit `sync_shared`s before each key and
+in `poll`). Dirty, it stays open with `unsaved changes · :wq to save,
+:q! to discard`. `F1` / `F3` / `F4` still fire
 from inside it. (There are no Alt escapes — AeroSpace owns Alt.)
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
 | vim motions    | `h j k l w b 0 $ gg G` etc. via edtui   |
 | `i` / `a` / `o`| Enter insert mode                       |
-| `Esc`          | Insert/visual → normal mode             |
+| `Esc`          | Insert/visual → normal; in normal mode, close if clean (as `:q`), else warn |
 | `:w`           | Write file                              |
 | `:q`           | Quit editor (refuses if dirty)          |
 | `:q!`          | Quit, discard changes                   |

@@ -9,7 +9,10 @@ pub mod shared;
 pub mod syntax;
 mod syntax_overlay;
 
-pub use buffer::{Buffer, EditOutcome, PendingJump, StatusKind, editor_command};
+pub use buffer::{
+    Buffer, ESC_DIRTY_MSG, EditOutcome, EscOutcome, PendingJump, StatusKind, editor_command,
+    esc_closes,
+};
 pub use decorations::{
     BracketCache, IndentWidth, RenderOpts, ScreenMap, WhitespaceMode, detect_indent_width,
 };

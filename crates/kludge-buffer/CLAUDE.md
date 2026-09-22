@@ -27,6 +27,25 @@ parsing, status line.
   `col`). Drained by the host so it can `open_or_focus` the
   target before placing the cursor.
 
+## Esc-to-close (host modals)
+
+`Buffer::handle_event_closing_on_esc` is `handle_event` for modals where
+a plain `Esc` closes (Files `I` inline edit, Notes editor — *not* the
+git commit / PR boxes, where Esc would have to pick commit vs abort).
+The decision is the pure `esc_closes(mode_was_normal, pending, clean) ->
+EscOutcome`: not normal or anything pending → `PassThrough` (Esc keeps
+its vim meaning); clean → `Close`, which runs `:q` itself; dirty →
+`WarnDirty` (status `ESC_DIRTY_MSG`, nothing discarded).
+
+- **Clean** is `has_unsaved_changes()`, the same check both `:q`
+  branches use — one definition.
+- **Pending** is `has_pending_input()`: `:` prompt, `Z` chord, any LSP
+  popup, or an edtui operator chord. edtui keeps its partial key
+  sequence private, so `edtui_chord_pending` probes a *clone* of the
+  handler with `i` on a scratch `EditorState` — insert means nothing
+  was pending. `edtui_chord_probe_tracks_operator_pending` pins that
+  against the real keymap, so an edtui upgrade fails loudly.
+
 ## Shared documents (daemon)
 
 Under the daemon the same file can be open in several sessions.

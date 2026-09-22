@@ -19,3 +19,7 @@ edtui = "0.11.3"
 ignore = "0.4"
 arboard = "3"
 shell-words = "1"
+
+[dev-dependencies]
+# Already in the tree via kludge-lsp — only to build an `LspManager` in tests.
+tokio = { version = "1.52.1", features = ["rt"] }

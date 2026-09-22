@@ -253,7 +253,9 @@ none of those either. The shell's from-anywhere keys are the
 `GLOBAL_KEYS` table in `kludge-core/src/app.rs`; a test there enforces
 all of this. With the Alt escapes gone, you leave an input-capturing
 tab with `Esc` (twice from editor insert mode), then a digit or
-`<leader> N`.
+`<leader> N`. The Files `I` inline edit and the Notes editor close the
+same way: `Esc` in normal mode on a clean buffer is `:q`; on a dirty
+one it stays open and says so (`kludge_buffer::esc_closes`).
 
 What stays Alt-aware on purpose: the inline terminal encodes Alt+key
 as an ESC prefix for the user's shell (`term.rs`), the `kludge-ipc`

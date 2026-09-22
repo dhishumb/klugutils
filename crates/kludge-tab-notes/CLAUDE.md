@@ -17,7 +17,16 @@ the tab reads `Buffer::text()`, parses `# Title` out of the first
 line, embeds the combined text, and upserts directly via
 `vec.upsert`. No on-disk scratchpad.
 
-`force: true` discards.
+`force: true` discards. A clean quit whose text still equals what was
+opened (`:q`, `Esc`, or `:wq` on an untouched note) saves nothing — no
+re-embed, no `updated_at` bump, and a bare `n` doesn't leave an
+"Untitled" note behind.
+
+`Esc` in normal mode on a clean buffer closes back to Browse, exactly
+as `:q` (it runs `:q`, via `Buffer::handle_event_closing_on_esc`). From
+insert/visual it returns to normal, after an operator (`d`, `g`, `Z`)
+it cancels the chord, and it clears a `:` / `/` prompt first. Dirty,
+it stays open with `unsaved changes · :wq to save, :q! to discard`.
 
 ## Caching
 

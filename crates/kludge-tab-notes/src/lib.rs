@@ -418,6 +418,13 @@ impl NotesTab {
             return;
         }
         let raw = state.buffer.text();
+        // `:q` / `Esc` on an untouched note reach here as a clean quit.
+        // Nothing to persist: don't re-embed, bump `updated_at`, or save
+        // an untouched `n` template as an "Untitled" note.
+        if raw == state.buffer.original_text {
+            self.last_status = Some("note: unchanged".into());
+            return;
+        }
         // Pull front-matter off the top first (if any). Whatever
         // remains goes through `split_title_and_body` so the
         // `# Title` line continues to win as a fallback.
@@ -1581,7 +1588,7 @@ impl Tab for NotesTab {
     fn handle_event(&mut self, event: &Event) {
         // Editing mode: the Buffer takes every key.
         if let Mode::Editing(state) = &mut self.mode {
-            let outcome = state.buffer.handle_event(event);
+            let outcome = state.buffer.handle_event_closing_on_esc(event);
             match outcome {
                 EditOutcome::Continue => return,
                 EditOutcome::Command(cmd) => {
@@ -1666,6 +1673,7 @@ impl Tab for NotesTab {
         match self.mode {
             Mode::Editing(_) => vec![
                 (":wq", "save & close"),
+                ("Esc", "close if clean"),
                 (":q!", "discard"),
                 (":export", "write .md"),
             ],
@@ -1719,6 +1727,7 @@ impl Tab for NotesTab {
                 bindings: vec![
                     ("vim motions", "edtui inside the popup"),
                     (":wq", "Save and close"),
+                    ("Esc", "Insert/visual → normal; in normal mode, close if clean (as :q)"),
                     (":q!", "Discard"),
                 ],
             },
@@ -2558,3 +2567,206 @@ mod notes_v3_tests {
     }
 }
 
+#[cfg(test)]
+mod editing_esc_tests {
+    use super::*;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    use kludge_buffer::ESC_DIRTY_MSG;
+    use kludge_storage::{SearchHit, StorageResult};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct FakeVec {
+        rows: Mutex<Vec<(String, serde_json::Value)>>,
+        upserts: Mutex<usize>,
+    }
+
+    impl VectorStore for FakeVec {
+        fn ensure_vector_table(&self, _: &str, _: usize) -> StorageResult<()> {
+            Ok(())
+        }
+        fn upsert(&self, _: &str, _: &[VectorRow]) -> StorageResult<()> {
+            *self.upserts.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            Ok(())
+        }
+        fn delete(&self, _: &str, _: &[String]) -> StorageResult<()> {
+            Ok(())
+        }
+        fn search(&self, _: &str, _: &[f32], _: usize) -> StorageResult<Vec<SearchHit>> {
+            Ok(Vec::new())
+        }
+        fn list(&self, _: &str, _: usize) -> StorageResult<Vec<(String, serde_json::Value)>> {
+            Ok(self.rows.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        }
+        fn count(&self, _: &str) -> StorageResult<usize> {
+            Ok(self.rows.lock().unwrap_or_else(|e| e.into_inner()).len())
+        }
+        fn clear(&self, _: &str) -> StorageResult<()> {
+            Ok(())
+        }
+    }
+
+    struct FakeKv;
+
+    impl KvStore for FakeKv {
+        fn get(&self, _: &str, _: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn put(&self, _: &str, _: &[u8], _: &[u8]) -> StorageResult<()> {
+            Ok(())
+        }
+        fn delete(&self, _: &str, _: &[u8]) -> StorageResult<()> {
+            Ok(())
+        }
+        fn iter(&self, _: &str, _: usize, _: usize) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+            Ok(Vec::new())
+        }
+        fn iter_keys(&self, _: &str, _: usize, _: usize) -> StorageResult<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+        fn len(&self, _: &str) -> StorageResult<usize> {
+            Ok(0)
+        }
+        fn clear(&self, _: &str) -> StorageResult<()> {
+            Ok(())
+        }
+        fn tables(&self) -> StorageResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn flush(&self) -> StorageResult<()> {
+            Ok(())
+        }
+    }
+
+    struct Fixture {
+        tab: NotesTab,
+        vec: Arc<FakeVec>,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    fn fixture() -> Fixture {
+        let vec = Arc::new(FakeVec::default());
+        let payload = NotePayload {
+            title: "Groceries".into(),
+            body_md: "milk\n".into(),
+            tags: Vec::new(),
+            pinned: false,
+            attachments: Vec::new(),
+            category: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        vec.rows
+            .lock()
+            .unwrap()
+            .push(("n1".into(), serde_json::to_value(&payload).unwrap()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let embedder = Arc::new(EmbeddingClient::new(
+            kludge_config::EmbeddingsConfig::default(),
+        ));
+        let tab = NotesTab::new(
+            Arc::new(FakeKv),
+            vec.clone(),
+            embedder,
+            rt.handle().clone(),
+            ratatui_image::picker::Picker::halfblocks(),
+        );
+        Fixture { tab, vec, _rt: rt }
+    }
+
+    fn press(tab: &mut NotesTab, code: KeyCode) {
+        tab.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn open_note(f: &mut Fixture) {
+        press(&mut f.tab, KeyCode::Char('e'));
+        assert!(
+            matches!(f.tab.mode, Mode::Editing(_)),
+            "`e` opens the editor"
+        );
+    }
+
+    fn buffer(f: &Fixture) -> &Buffer {
+        match &f.tab.mode {
+            Mode::Editing(s) => &s.buffer,
+            _ => panic!("not editing"),
+        }
+    }
+
+    fn upserts(f: &Fixture) -> usize {
+        *f.vec.upserts.lock().unwrap()
+    }
+
+    #[test]
+    fn clean_esc_returns_to_browse_without_saving() {
+        let mut f = fixture();
+        open_note(&mut f);
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(matches!(f.tab.mode, Mode::Browse));
+        assert_eq!(upserts(&f), 0, "an untouched note isn't re-embedded");
+    }
+
+    #[test]
+    fn untouched_new_note_esc_saves_nothing() {
+        let mut f = fixture();
+        press(&mut f.tab, KeyCode::Char('n'));
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(matches!(f.tab.mode, Mode::Browse));
+        assert_eq!(upserts(&f), 0, "no `Untitled` note from a bare `n` + Esc");
+    }
+
+    #[test]
+    fn esc_from_insert_returns_to_normal_and_stays_open() {
+        let mut f = fixture();
+        open_note(&mut f);
+        press(&mut f.tab, KeyCode::Char('i'));
+        press(&mut f.tab, KeyCode::Char('x'));
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(matches!(f.tab.mode, Mode::Editing(_)));
+        assert!(buffer(&f).is_normal_mode());
+    }
+
+    #[test]
+    fn undo_back_to_unchanged_is_clean() {
+        let mut f = fixture();
+        open_note(&mut f);
+        press(&mut f.tab, KeyCode::Char('x'));
+        assert!(buffer(&f).has_unsaved_changes());
+        press(&mut f.tab, KeyCode::Char('u'));
+        assert!(!buffer(&f).has_unsaved_changes(), "`:q` would accept this");
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(matches!(f.tab.mode, Mode::Browse));
+        assert_eq!(upserts(&f), 0);
+    }
+
+    #[test]
+    fn dirty_esc_warns_and_stays_open() {
+        let mut f = fixture();
+        open_note(&mut f);
+        let before = buffer(&f).text();
+        press(&mut f.tab, KeyCode::Char('x'));
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(matches!(f.tab.mode, Mode::Editing(_)));
+        assert_eq!(
+            buffer(&f).status.as_ref().map(|s| s.0.as_str()),
+            Some(ESC_DIRTY_MSG)
+        );
+        assert_ne!(buffer(&f).text(), before, "nothing discarded");
+        assert_eq!(upserts(&f), 0);
+    }
+
+    #[test]
+    fn esc_after_operator_cancels_it_and_stays_open() {
+        let mut f = fixture();
+        open_note(&mut f);
+        let before = buffer(&f).text();
+        press(&mut f.tab, KeyCode::Char('d'));
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(matches!(f.tab.mode, Mode::Editing(_)));
+        assert_eq!(buffer(&f).text(), before);
+        press(&mut f.tab, KeyCode::Esc);
+        assert!(matches!(f.tab.mode, Mode::Browse), "second Esc closes");
+    }
+}
