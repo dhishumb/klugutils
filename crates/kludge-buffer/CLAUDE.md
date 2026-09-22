@@ -113,14 +113,20 @@ has to subtract the gutter.
 
 Two edtui facts worth knowing before touching this:
 
-- With a syntax highlighter (kludge's normal case) a *later* highlight
-  overrides an earlier one, and it replaces the **whole** style, not
-  just the fields it sets. Without one, the *first* match wins. Because
-  of that, `decoration_highlights` takes the buffer's existing
-  highlights and skips any position they already cover, so LSP
-  diagnostics keep priority either way — and the cursor-line band is
-  done in the post-pass, not as a highlight, so it can't wipe out the
-  syntax foreground of the row it sits on.
+- edtui applies a highlight by replacing the **whole** style, and its
+  own syntect path re-parses each line with fresh state (docstrings,
+  block comments and fenced code lose their colour). So kludge does not
+  hand edtui a real highlighter. `syntax.rs` owns the syntax set
+  (two-face / bat grammars) and a per-buffer `SyntaxCache` of parser
+  state; `syntax_overlay::flatten` merges syntax spans with the
+  buffer's highlights and `decoration_highlights` into one **disjoint**
+  set for the visible window, each run `.patch()`ed in order, and
+  swaps it into `editor.highlights` only for the render. Overlays
+  therefore layer on the token colour instead of wiping it. Don't
+  re-add `EditorView::syntax_highlighter` with a real grammar, and
+  don't parse from row 0 per render — `syntax_parses()` is the check.
+  `decoration_highlights` still skips positions the buffer's own
+  highlights cover, and the cursor-line band stays in the post-pass.
 - The post-pass only writes a cell when the cell still holds the symbol
   the map predicts, and only sets a background where the existing one
   is `Color::Reset`. That is what keeps the cursor block, DAP line

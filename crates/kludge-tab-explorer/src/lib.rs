@@ -8,7 +8,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use crossterm::event::{Event, KeyCode};
@@ -24,12 +24,6 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
 use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
-use syntect::{
-    easy::HighlightLines,
-    highlighting::{FontStyle, ThemeSet},
-    parsing::SyntaxSet,
-    util::LinesWithEndings,
-};
 
 const PREVIEW_BYTE_LIMIT: u64 = 256 * 1024;
 const PREVIEW_LINE_LIMIT: usize = 500;
@@ -211,7 +205,7 @@ impl ExplorerTab {
                             .take(PREVIEW_LINE_LIMIT)
                             .collect::<Vec<_>>()
                             .join("\n");
-                        self.preview = Preview::Text(highlight(&truncated, ext.as_deref()));
+                        self.preview = Preview::Text(highlight(&truncated, &path));
                     }
                     Err(e) => self.preview = Preview::Error(e.to_string()),
                 }
@@ -1482,50 +1476,20 @@ fn render_preview(frame: &mut Frame, area: Rect, preview: &mut Preview) {
     }
 }
 
-fn highlight(text: &str, ext: Option<&str>) -> Vec<Line<'static>> {
-    let ss = syntax_set();
-    let theme = &theme_set().themes["base16-ocean.dark"];
-    let syntax = ext
-        .and_then(|e| ss.find_syntax_by_extension(e))
-        .or_else(|| ss.find_syntax_by_first_line(text))
-        .unwrap_or_else(|| ss.find_syntax_plain_text());
-    let mut h = HighlightLines::new(syntax, theme);
-    let mut out: Vec<Line<'static>> = Vec::new();
-    for line in LinesWithEndings::from(text) {
-        let ranges = h.highlight_line(line, ss).unwrap_or_default();
-        let spans: Vec<Span<'static>> = ranges
-            .iter()
-            .map(|(style, t)| {
-                let mut s = Style::default().fg(Color::Rgb(
-                    style.foreground.r,
-                    style.foreground.g,
-                    style.foreground.b,
-                ));
-                if style.font_style.contains(FontStyle::BOLD) {
-                    s = s.add_modifier(Modifier::BOLD);
-                }
-                if style.font_style.contains(FontStyle::ITALIC) {
-                    s = s.add_modifier(Modifier::ITALIC);
-                }
-                if style.font_style.contains(FontStyle::UNDERLINE) {
-                    s = s.add_modifier(Modifier::UNDERLINED);
-                }
-                Span::styled(t.trim_end_matches('\n').to_string(), s)
-            })
-            .collect();
-        out.push(Line::from(spans));
-    }
-    out
-}
-
-fn syntax_set() -> &'static SyntaxSet {
-    static S: OnceLock<SyntaxSet> = OnceLock::new();
-    S.get_or_init(SyntaxSet::load_defaults_newlines)
-}
-
-fn theme_set() -> &'static ThemeSet {
-    static T: OnceLock<ThemeSet> = OnceLock::new();
-    T.get_or_init(ThemeSet::load_defaults)
+fn highlight(text: &str, path: &Path) -> Vec<Line<'static>> {
+    use kludge_buffer::syntax;
+    let first_line = text.lines().next().unwrap_or("");
+    let grammar = syntax::syntax_for(path, first_line);
+    syntax::highlight_text(text, grammar)
+        .into_iter()
+        .map(|runs| {
+            Line::from(
+                runs.into_iter()
+                    .map(|(t, s)| Span::styled(t, s))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
 }
 
 /// Is the `chafa` binary on `$PATH`? Checked once at startup via

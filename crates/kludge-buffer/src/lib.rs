@@ -6,6 +6,8 @@
 mod buffer;
 pub mod decorations;
 pub mod shared;
+pub mod syntax;
+mod syntax_overlay;
 
 pub use buffer::{Buffer, EditOutcome, PendingJump, StatusKind, editor_command};
 pub use decorations::{

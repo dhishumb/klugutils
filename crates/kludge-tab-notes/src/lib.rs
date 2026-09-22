@@ -377,7 +377,10 @@ impl NotesTab {
 
     fn start_new(&mut self) {
         let template = "# Untitled\n\n".to_string();
-        let buffer = Buffer::scratch_host_persisted("[new note]".into(), template);
+        let mut buffer = Buffer::scratch_host_persisted("[new note]".into(), template);
+        // Notes are markdown; the `[new note]` label has no extension to
+        // resolve a grammar from.
+        buffer.syntax_ext = Some("md".into());
         self.mode = Mode::Editing(EditState {
             note_id: None,
             buffer,
@@ -398,10 +401,11 @@ impl NotesTab {
             detail.pinned,
             detail.category.as_deref(),
         );
-        let buffer = Buffer::scratch_host_persisted(
+        let mut buffer = Buffer::scratch_host_persisted(
             format!("[note: {}]", short_label(&detail.title)),
             composed,
         );
+        buffer.syntax_ext = Some("md".into());
         self.mode = Mode::Editing(EditState {
             note_id: Some(summary.id),
             buffer,

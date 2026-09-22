@@ -5,8 +5,7 @@ use std::{
 
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use edtui::{
-    EditorEventHandler, EditorMode, EditorState, EditorTheme, EditorView, Highlight, Index2,
-    Lines, SyntaxHighlighter,
+    EditorEventHandler, EditorMode, EditorState, EditorTheme, EditorView, Highlight, Index2, Lines,
 };
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionTextEdit, Diagnostic, DiagnosticSeverity, Hover,
@@ -104,6 +103,11 @@ pub struct Buffer {
     indent_width_cache: Option<(usize, usize)>,
     /// How many times the indent width was actually computed. Test hook.
     indent_width_computes: usize,
+    /// Syntax spans with parser state carried across lines. Invalidated
+    /// from the first changed row when `decor_dirty` is consumed.
+    syntax_cache: crate::syntax::SyntaxCache,
+    /// The `(syntax_ext, path)` the cache's grammar was resolved for.
+    syntax_resolved_for: Option<(Option<String>, PathBuf)>,
 }
 
 /// Selection state for the completion popup.
@@ -224,6 +228,8 @@ impl Buffer {
             bracket_cache: crate::decorations::BracketCache::new(),
             indent_width_cache: None,
             indent_width_computes: 0,
+            syntax_cache: crate::syntax::SyntaxCache::new(),
+            syntax_resolved_for: None,
         })
     }
 
@@ -269,6 +275,8 @@ impl Buffer {
             bracket_cache: crate::decorations::BracketCache::new(),
             indent_width_cache: None,
             indent_width_computes: 0,
+            syntax_cache: crate::syntax::SyntaxCache::new(),
+            syntax_resolved_for: None,
         })
     }
 
@@ -439,6 +447,8 @@ impl Buffer {
             bracket_cache: crate::decorations::BracketCache::new(),
             indent_width_cache: None,
             indent_width_computes: 0,
+            syntax_cache: crate::syntax::SyntaxCache::new(),
+            syntax_resolved_for: None,
         }
     }
 
@@ -1253,6 +1263,43 @@ impl Buffer {
         self.indent_width_computes
     }
 
+    /// Re-resolve the grammar when the path / extension hint changed, or
+    /// the text did (a shebang can appear on line 1), and drop cached
+    /// syntax from the first row that no longer matches.
+    fn refresh_syntax(&mut self, text_dirty: bool) {
+        let same_key = matches!(
+            &self.syntax_resolved_for,
+            Some((ext, path)) if *ext == self.syntax_ext && *path == self.path
+        );
+        if text_dirty || !same_key {
+            let first_line: String = self
+                .editor
+                .lines
+                .get(edtui::RowIndex::new(0))
+                .map(|r| r.iter().collect())
+                .unwrap_or_default();
+            let syntax = self
+                .syntax_ext
+                .as_deref()
+                .and_then(crate::syntax::syntax_for_ext)
+                .or_else(|| crate::syntax::syntax_for(&self.path, &first_line));
+            self.syntax_cache.set_syntax(syntax);
+            if !same_key {
+                self.syntax_resolved_for = Some((self.syntax_ext.clone(), self.path.clone()));
+            }
+        }
+        if text_dirty {
+            self.syntax_cache.invalidate_changed(&self.editor.lines);
+        }
+    }
+
+    /// Lines parsed by the syntax cache so far. Test hook — it is what
+    /// makes "a cursor move re-parses nothing" checkable.
+    #[must_use]
+    pub fn syntax_parses(&self) -> usize {
+        self.syntax_cache.parses()
+    }
+
     /// Render with the Editor tab's decorations applied.
     ///
     /// Two passes: style-only decorations go in as `edtui` highlights
@@ -1277,10 +1324,6 @@ impl Buffer {
 
         let layout = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
 
-        let highlighter = self
-            .syntax_ext
-            .as_deref()
-            .and_then(|e| SyntaxHighlighter::new("dracula", e).ok());
         // Disable edtui's built-in status line — the kludge modeline below
         // is the single source of mode/path/git info, so the duplicate "--
         // INSERT --" overlay would just add noise.
@@ -1289,46 +1332,75 @@ impl Buffer {
             .line_numbers_style(Style::default().fg(Color::DarkGray))
             .hide_status_line();
 
-        // Style-only decorations ride in as highlights so edtui splits the
-        // syntax spans around them for us. Appended after the buffer's own
-        // highlights and truncated back off after the render, so nothing
-        // leaks into the next frame.
         // Consume the dirty flag once, before either pass: which passes
         // run depends on `opts`, so clearing it inside one of them left
         // the other's cache stale whenever that pass was switched off.
+        let text_dirty = self.decor_dirty;
         if self.decor_dirty {
             self.bracket_cache.mark_dirty();
             self.indent_width_cache = None;
             self.decor_dirty = false;
         }
+        self.refresh_syntax(text_dirty);
 
-        let base_highlights = self.editor.highlights.len();
-        if opts.highlight_pass_needed() {
-            // The viewport offset is last frame's; pad the window by a
-            // screen so a scroll doesn't leave a row undecorated.
-            let height = layout[0].height as usize;
-            let top = self.editor.viewport_offset().1;
-            let rows = top.saturating_sub(height)..top.saturating_add(height * 2);
+        // The viewport offset is last frame's; pad the window by a
+        // screen so a scroll doesn't leave a row undecorated.
+        let height = layout[0].height as usize;
+        let top = self.editor.viewport_offset().1;
+        let rows = top.saturating_sub(height)..top.saturating_add(height * 2);
+
+        // Style-only decorations ride in as highlights. Built against the
+        // buffer's own highlights (diagnostics, DAP) so those keep
+        // priority.
+        let extra = if opts.highlight_pass_needed() {
             let ext = self.syntax_ext.clone();
-            let extra = decorations::decoration_highlights(
+            decorations::decoration_highlights(
                 &self.editor,
                 opts,
                 focused,
-                rows,
+                rows.clone(),
                 ext.as_deref(),
                 &mut self.bracket_cache,
                 &self.editor.highlights,
-            );
-            self.editor.highlights.extend(extra);
-        }
+            )
+        } else {
+            Vec::new()
+        };
 
+        // Syntax spans + overlays flattened into one disjoint set for the
+        // window, swapped in for the render and swapped back out after so
+        // nothing leaks into the next frame. The window also covers the
+        // cursor: edtui scrolls to it during this render, and last frame's
+        // offset alone would leave a `G` jump uncoloured for a frame.
+        let windows = crate::syntax_overlay::syntax_windows(
+            &rows,
+            self.editor.cursor.row,
+            height,
+            self.editor.lines.len(),
+        );
+        let flat = crate::syntax_overlay::flatten(
+            &self.editor.lines,
+            &windows,
+            &mut self.syntax_cache,
+            &self.editor.highlights,
+            &extra,
+        );
+        let saved = flat.map(|f| std::mem::replace(&mut self.editor.highlights, f));
+        // With `flat` in place every visible char is covered by a
+        // highlight, so this plain-text highlighter only switches edtui to
+        // its span-splitting path; its own Rgb foreground never shows.
+        let highlighter = saved
+            .as_ref()
+            .map(|_| crate::syntax_overlay::splitting_highlighter());
         let view = EditorView::new(&mut self.editor)
             .theme(theme)
             .syntax_highlighter(highlighter)
             .tab_width(opts.tab_width)
             .wrap(opts.wrap);
         frame.render_widget(view, layout[0]);
-        self.editor.highlights.truncate(base_highlights);
+        if let Some(saved) = saved {
+            self.editor.highlights = saved;
+        }
 
         // Glyph decorations: a post-pass over the cells edtui just drew.
         // `viewport_offset()` is read *after* the render because edtui
@@ -2479,5 +2551,130 @@ d Gray Reset NONE
         assert_eq!(b.indent_width_computes(), 3);
         render(&mut b, &wider);
         assert_eq!(b.indent_width_computes(), 3);
+    }
+
+    /// Render `b` at `w`×`h` with default opts and return the cells.
+    fn render_cells(b: &mut Buffer, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            b.render_with_opts(f, area, false, &RenderOpts::default());
+        })
+        .unwrap();
+        term.backend().buffer().clone()
+    }
+
+    /// Cell for document `(row, col)`: the pane border takes one cell.
+    fn cell(buf: &ratatui::buffer::Buffer, row: u16, col: u16) -> &ratatui::buffer::Cell {
+        &buf[(col + 1, row + 1)]
+    }
+
+    fn code_buffer(name: &str, text: &str) -> Buffer {
+        let mut b = Buffer::scratch("[scratch]".into());
+        b.replace(name, text.to_string(), None);
+        b
+    }
+
+    const PY_DOCSTRING: &str = "x = 1\n\"\"\"doc\nmiddle\nend\"\"\"\ny = 2\n";
+
+    #[test]
+    fn python_docstring_keeps_string_style_across_lines() {
+        let mut b = code_buffer("m.py", PY_DOCSTRING);
+        let buf = render_cells(&mut b, 40, 10);
+        let doc_fg = cell(&buf, 1, 3).fg; // `d` of `"""doc`
+        assert!(
+            matches!(doc_fg, Color::Rgb(..)),
+            "docstring is coloured: {doc_fg:?}"
+        );
+        assert_eq!(
+            cell(&buf, 2, 0).fg,
+            doc_fg,
+            "middle line is still the docstring"
+        );
+        assert_eq!(cell(&buf, 3, 0).fg, doc_fg, "closing line too");
+        assert_ne!(
+            cell(&buf, 4, 0).fg,
+            doc_fg,
+            "code after the docstring is code"
+        );
+    }
+
+    #[test]
+    fn rust_block_comment_keeps_comment_style_across_lines() {
+        let mut b = code_buffer("m.rs", "fn a() {}\n/* start\nmid\nend */\nfn b() {}\n");
+        let buf = render_cells(&mut b, 40, 10);
+        let comment_fg = cell(&buf, 1, 3).fg;
+        assert!(matches!(comment_fg, Color::Rgb(..)));
+        assert_eq!(cell(&buf, 2, 0).fg, comment_fg);
+        assert_eq!(cell(&buf, 3, 0).fg, comment_fg);
+        assert_ne!(
+            cell(&buf, 4, 0).fg,
+            comment_fg,
+            "`fn` after the comment is a keyword"
+        );
+    }
+
+    #[test]
+    fn editing_inside_a_docstring_restyles_following_lines() {
+        let mut b = code_buffer("m.py", PY_DOCSTRING);
+        let buf = render_cells(&mut b, 40, 10);
+        let doc_fg = cell(&buf, 1, 3).fg;
+        assert_ne!(cell(&buf, 4, 0).fg, doc_fg);
+        // Drop the closing quotes: everything below is now inside it.
+        b.editor.lines = Lines::from("x = 1\n\"\"\"doc\nmiddle\nend\ny = 2\n");
+        b.decor_dirty = true;
+        let buf = render_cells(&mut b, 40, 10);
+        assert_eq!(
+            cell(&buf, 4, 0).fg,
+            doc_fg,
+            "unterminated docstring swallows `y = 2`"
+        );
+    }
+
+    #[test]
+    fn cursor_only_rerender_does_not_reparse() {
+        let text: String = (0..200)
+            .map(|i| format!("let x{i} = {i}; // c\n"))
+            .collect();
+        let mut b = code_buffer("m.rs", &text);
+        render_cells(&mut b, 40, 10);
+        let parsed = b.syntax_parses();
+        assert!(parsed > 0);
+        assert!(
+            parsed < 60,
+            "only the window is parsed, not the file: {parsed}"
+        );
+        b.editor.cursor.row = 3;
+        // The key handler over-sets this on every event, cursor moves
+        // included — same text must still hit the cache.
+        b.decor_dirty = true;
+        render_cells(&mut b, 40, 10);
+        render_cells(&mut b, 40, 10);
+        assert_eq!(b.syntax_parses(), parsed, "no text change, no re-parse");
+    }
+
+    #[test]
+    fn overlay_patches_token_foreground_instead_of_replacing_it() {
+        let mut b = code_buffer("m.py", PY_DOCSTRING);
+        let buf = render_cells(&mut b, 40, 10);
+        let doc_fg = cell(&buf, 1, 3).fg;
+        let bg = Color::Rgb(1, 2, 3);
+        b.editor.highlights.push(Highlight::new(
+            Index2::new(1, 0),
+            Index2::new(1, 5),
+            Style::default().bg(bg),
+        ));
+        let buf = render_cells(&mut b, 40, 10);
+        assert_eq!(cell(&buf, 1, 3).bg, bg);
+        assert_eq!(cell(&buf, 1, 3).fg, doc_fg, "token fg survives the overlay");
+        assert_eq!(b.editor.highlights.len(), 1, "nothing leaks across frames");
+    }
+
+    #[test]
+    fn unstyled_text_keeps_the_terminal_foreground() {
+        let mut b = code_buffer("m.py", PY_DOCSTRING);
+        let buf = render_cells(&mut b, 40, 10);
+        // ` ` between `x` and `=` is plain source text.
+        assert_eq!(cell(&buf, 0, 1).fg, Color::Reset);
     }
 }
