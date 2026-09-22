@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-09-22
+
 ### Changed
 
 - **The which-key sheet replaces the hint bar.** The bottom strip cost
