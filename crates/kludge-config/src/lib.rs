@@ -39,6 +39,16 @@ pub struct Config {
     pub git: GitConfig,
     pub editor: EditorConfig,
     pub explorer: ExplorerConfig,
+    pub search: SearchConfig,
+}
+
+/// `[search]` — the shell's workspace search modal.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchConfig {
+    /// Agent (an `[[agents]]` name) that answers the modal's Ask mode.
+    /// Empty = `Config::default_agent()`.
+    pub ask_agent: String,
 }
 
 /// Role-keyed routing overrides. `[policy.roles.<role>]` pins both
@@ -773,6 +783,7 @@ impl Default for Config {
             git: GitConfig::default(),
             editor: EditorConfig::default(),
             explorer: ExplorerConfig::default(),
+            search: SearchConfig::default(),
         }
     }
 }
@@ -1112,6 +1123,12 @@ wrap               = true
 #   "halfblocks" — universal colored-block fallback
 image_protocol = "auto"
 
+# Workspace search modal (<leader> f · <leader> / · F3).
+[search]
+# Agent that answers Ask mode — one-shot, off the chat transcript.
+# Must name an [[agents]] entry. Empty = the chat's default agent.
+ask_agent = ""
+
 "#;
 
 impl Config {
@@ -1234,6 +1251,16 @@ impl Config {
         self.agents
             .iter()
             .find(|a| a.roles.iter().any(|r| r == role))
+    }
+
+    /// The agent config Ask mode should use: `[search] ask_agent` when it
+    /// names a configured agent, else [`Config::default_agent`].
+    pub fn search_ask_agent(&self) -> Option<&AgentConfig> {
+        let want = self.search.ask_agent.trim();
+        if !want.is_empty() {
+            return self.agent(want);
+        }
+        self.default_agent().and_then(|n| self.agent(&n))
     }
 
     /// Return the name of the agent the chat should default to when no
@@ -1369,6 +1396,20 @@ mod tests {
     fn default_toml_parses_with_the_which_key_delay() {
         let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
         assert_eq!(cfg.editor.which_key_delay_ms, 300);
+    }
+
+    #[test]
+    fn search_ask_agent_defaults_and_overrides() {
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
+        assert_eq!(cfg.search.ask_agent, "");
+        // Empty falls back to the chat's default agent.
+        let mut cfg = Config::default();
+        assert_eq!(cfg.search_ask_agent().map(|a| a.name.as_str()), Some("echo"));
+        // A configured name wins; an unknown one resolves to nothing.
+        cfg.search.ask_agent = "echo".into();
+        assert_eq!(cfg.search_ask_agent().map(|a| a.name.as_str()), Some("echo"));
+        cfg.search.ask_agent = "nope".into();
+        assert!(cfg.search_ask_agent().is_none());
     }
 
     #[test]

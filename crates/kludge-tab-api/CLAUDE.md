@@ -46,6 +46,14 @@ tab crates don't have to learn the whole app shell to compile.
   no sheet opens. `which_key_pin(false)` cancels, and is what closing a
   pinned sheet calls. Default is `false` / no-op, which is correct for
   every tab that doesn't capture input.
+- **`SearchMode` + `Tab::search_root` / `Tab::open_path_at`** — the
+  workspace search modal's hooks. `search_root()` says which directory
+  "the workspace" is while the tab is in front (default `None` → the
+  shell uses the repo root of the session cwd). `TabAction::OpenSearch
+  { mode, query }` opens the modal from an input-capturing tab;
+  `TabAction::OpenAt { path, line, col }` (1-based) is routed to the
+  `Editor`-role tab's `open_path_at`, whose default ignores the position
+  and calls `open_path`.
 - **`SessionCtx`** — the directory and shell a session was launched
   from. Cheap to clone (`Arc` inside), immutable by design.
 

@@ -181,6 +181,11 @@ pub fn build_entries(
             kind: PaletteKind::App(Action::TabPrev),
         },
         PaletteEntry {
+            label: "Search workspace — files · text · semantic · ask".into(),
+            hint: "<leader> f · <leader> / · F3".into(),
+            kind: PaletteKind::App(Action::Search),
+        },
+        PaletteEntry {
             label: "keys — pin the which-key sheet".into(),
             hint: "chord sheet for the current level (Esc closes)".into(),
             kind: PaletteKind::App(Action::WhichKey),

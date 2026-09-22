@@ -12,6 +12,7 @@ mod paths;
 mod process_view;
 mod rules;
 mod runtime;
+mod search;
 mod server;
 mod sysmon;
 mod term;

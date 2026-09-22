@@ -215,32 +215,21 @@ itself — choose whichever fits the moment.
 
 ## Project search (`:grep`)
 
-`:grep <pattern>` walks the project root and opens an overlay with
-every hit. Search root is the current auto-workspace root (or, if
-none yet, the active buffer's project root, falling back to cwd).
+Search lives in the shell's workspace search modal now — see
+"Workspace search" in [`kludge-core`](../kludge-core/CLAUDE.md). The
+editor only opens it:
 
 | Key                 | Action                                   |
 | ------------------- | ---------------------------------------- |
-| `:grep <pattern>`   | Start a search; pattern is a regex       |
-| `j` / `k` · Down/Up | Move cursor in results                   |
-| `g` / `G`           | Top / bottom                              |
-| `PgUp` / `PgDn`     | Jump 10 rows                              |
-| `Enter`             | Open the hit, jump cursor to (line, col) |
-| `Esc` / `q`         | Close the overlay (cancels in-flight search) |
+| `<leader> f`        | Search modal, Files mode (fuzzy path)    |
+| `<leader> /`        | Search modal, Text mode (grep)           |
+| `:grep <pattern>`   | Search modal, Text mode, pre-filled (bare `:grep` opens it empty) |
 
-Backend is hybrid: `rg` (ripgrep) is preferred when it's on `$PATH`
-— honors `.gitignore`, fast, parses well. When missing, the
-in-process fallback uses the `ignore` crate to walk the tree and
-`regex` to scan each file. The overlay header shows which backend
-ran (`rg` or `in-proc`). The fallback is gitignore-aware too but
-single-threaded; either way results stream into the overlay as
-they're found and are capped at 500 hits.
-
-Pattern is passed through unchanged, so rg-flavored regexes
-(`--regexp` default) and Rust-`regex`-flavored regexes are both
-fine for the common cases (literal text, character classes,
-`a|b`). Backslashes inside a `:`-prompt may need doubling depending
-on shell-level quoting.
+All three post `TabAction::OpenSearch`. The modal's root is the
+editor's current project root (`Tab::search_root`), and Enter comes
+back through `TabAction::OpenAt` → `open_path_at`, which opens the file
+(switching auto-workspace like `open_path`) and puts the cursor on the
+hit.
 
 ## Debugger
 

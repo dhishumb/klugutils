@@ -246,7 +246,10 @@ single-controller, so two clients launching one would collide.
 ## Global keybindings
 
 Avoid `Ctrl-*` shortcuts — kludge runs inside zellij and Ctrl combos
-collide with the multiplexer's keymap.
+collide with the multiplexer's keymap. Don't add new `Alt-*` shortcuts
+either — they collide with the AeroSpace window manager (the existing
+Alt bindings below are left alone for now). Reach for an F-key or a
+`<leader>` chord instead.
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
@@ -259,6 +262,8 @@ collide with the multiplexer's keymap.
 | `1`..`9`       | Jump to tab N (when active tab doesn't capture input) |
 | `Alt+1`..`Alt+9` | Jump to tab N from anywhere                |
 | `Alt+P`        | Open the cross-app command palette (works from anywhere) |
+| `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere) |
+| `<leader> /`   | Workspace search modal, Text (grep) mode |
 | `i`            | Focus chat input                        |
 | `<leader> i` (editor) | Focus chat input from inside a buffer    |
 | `Esc`          | Defocus chat input → return to tab      |

@@ -2171,6 +2171,11 @@ impl Tab for GitTab {
         TabRole::Git
     }
 
+    /// The selected repo is the workspace to search.
+    fn search_root(&self) -> Option<std::path::PathBuf> {
+        self.current_repo().map(|r| r.path.clone())
+    }
+
     fn render(&mut self, frame: &mut Frame, area: Rect) {
         self.drain();
 

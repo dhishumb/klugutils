@@ -3642,7 +3642,6 @@ dependencies = [
  "crossterm",
  "dirs 5.0.1",
  "edtui",
- "ignore",
  "kludge-buffer",
  "kludge-config",
  "kludge-dap",
@@ -3650,7 +3649,6 @@ dependencies = [
  "kludge-storage",
  "kludge-tab-api",
  "ratatui",
- "regex",
  "serde",
  "serde_json",
 ]

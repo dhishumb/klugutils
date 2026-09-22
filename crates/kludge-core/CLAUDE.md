@@ -307,6 +307,87 @@ ollama down, model missing) silently leaves the modal fuzzy-only.
 | `Enter`              | search | Back to browse, query kept           |
 | `Esc`                | search | Clear the query, back to browse      |
 
+## Workspace search (`<leader> f` · `<leader> /` · `F3`)
+
+`crates/kludge-core/src/search/`. One shell overlay, reachable from
+every tab, that searches the workspace four ways. It's `App::search:
+Option<SearchModal>` beside `palette` / `help` — **per session**, never
+on `ChatPane` / `Services`: every result answers "for whom?".
+
+**Opening.** `<leader> f` (Files) and `<leader> /` (Text) — the shell
+resolves them in `resolve_leader`; the editor, which owns the leader
+with a buffer open, posts `TabAction::OpenSearch` for the same chords.
+`F3` opens Files from anywhere (`is_global_search_key`, checked next to
+F1 — an F-key because Ctrl collides with zellij and Alt with
+AeroSpace). Also the palette entry and the `search` keymap action.
+`:grep <pat>` opens Text mode pre-filled.
+
+**The root** is fixed at open and shown top-right: the active tab's
+`Tab::search_root()` (editor → project root, Files → its cwd, Git → the
+selected repo), else `find_repo_root(ctx.cwd())`. Never the process cwd.
+
+| Mode | Backend | Fires |
+| --- | --- | --- |
+| Files | `ignore` walk (gitignore-aware, files only, `.git` skipped, cap 200k), streamed in batches from a std thread at open; `nucleo-matcher` ranks top 200 with match indices | every keystroke, in-process |
+| Text | `search/grep.rs` (moved from the editor): `rg` if on `$PATH`, else `ignore` + `regex`. A query that isn't a valid regex is a literal (`rg -F` / `regex::escape`). Cap 500 hits | debounced 150 ms |
+| Semantic | `Index::search(q, 120)` on a std thread, filtered to hits whose `repo_root` is the (canonical) root, top 30, cosine score shown. Cached by query for the modal's lifetime | debounced 400 ms, ≥ 3 chars |
+| Ask | `search_multihop` (or `search`, per `[coder] multihop_retrieval`) filtered to root, top 8 → `build_ask_prompt` (`[n] path:start-end` snippets, ≤ 60 lines each) → a one-shot `Session` from the shared `Services::agents_registry` (`[search] ask_agent`, else the default agent) | Enter only |
+
+| Key | Action |
+| --- | --- |
+| printable keys, `Backspace` | Edit the query (`j`/`k`/`q`/digits/Space included) |
+| `Tab` / `S-Tab` | Cycle Files · Text · Semantic · Ask, keeping the query |
+| `↑` / `↓` · `PgUp` / `PgDn` | Move the selection |
+| `S-↑` / `S-↓` | Scroll the preview |
+| `Enter` | Open in the Editor at the line (`TabAction::OpenAt` semantics). In Ask: submit when the question changed (`should_submit`), else open the selected source |
+| `Esc` | Close |
+
+The modal owns **every** key while open (checked in
+`handle_event_inner` right after the palette), so `q`, digits, the
+leader, F1 and Alt chords don't leak to the shell or the tab. There are
+no Ctrl bindings.
+
+**Threading — rules worth keeping:**
+
+- Every backend runs on a std thread and reports over
+  `std::sync::mpsc`. `Index::search` `block_on`s internally, so it must
+  never run on the UI thread or a tokio worker.
+- `SearchModal::poll` is called from `App::run`'s tick, drains every
+  channel, fires due debounces and requests the selection's preview; it
+  returns true while anything is in flight so the settle window keeps
+  painting. `search/render.rs` is pure — it drains nothing and reads no
+  file. An idle modal returns false and costs zero redraws.
+- Text results carry a generation `u64`; stale ones are dropped
+  (`is_current`). Each new query drops the previous receiver.
+- Previews are read + highlighted (`kludge_buffer::syntax`) on a worker,
+  cached by `(path, window start)` for the modal's lifetime.
+- Closing the modal drops every receiver (workers stop on their next
+  send) and the `AskJob`, whose `Drop` cancels the agent turn.
+- **Ask never touches `ChatPane` or its lock** — going through chat
+  would put one terminal's question into every attached transcript.
+  It uses `AgentRegistry::spawn`, not `kludge_agents::spawn_session`,
+  which only knows the built-in kinds.
+
+**Degraded states** are one-line messages in the results pane: no
+embedding backend ("semantic search unavailable · …"), no chunks for
+this root ("no index for <root> · run !index in chat"), no agent ("no
+agent for Ask · set [search] ask_agent"). A missing `rg` silently falls
+back and the footer says `in-proc`.
+
+**Layout.** 90% × 80% centred, `Clear`ed. Row 1: mode chips (active
+reversed) and the root; row 2: the query; body: results 45% left,
+preview 55% right — stacked (preview 40% below) when the panel is
+under 100 columns; footer: count · backend (`nucleo` / `rg` / `in-proc`
+/ `index` / agent name) · elapsed or a spinner.
+
+Tests: the pure helpers (`Ranker::rank`, `text_pattern`, `due` /
+`should_fire`, `is_current`, `filter_to_root`, `build_ask_prompt`,
+`should_submit`, `resolve_leader`) are unit-tested; `app.rs`'s
+`search_tests` drive a real `App` over `test_support::test_services()`
+(an isolated LanceDB in a temp dir) for key routing, `OpenAt` and
+two-session isolation. `measure_idle_redraws_with_the_modal_open`
+(`#[ignore]`) runs the real session loop against a counting frontend.
+
 ## Which-key sheet
 
 `crates/kludge-core/src/whichkey.rs` (the clock, a verbatim port of

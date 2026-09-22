@@ -21,8 +21,3 @@ serde_json = "1.0.149"
 # System clipboard for Y/P (yank-to-clipboard / paste-from-clipboard).
 arboard = "3"
 dirs = "5"
-# `:grep` project-wide search — hybrid backend (rg if on PATH, in-process
-# fallback). Both deps are already in the workspace via kludge-core /
-# kludge-agents so they add nothing to the binary.
-ignore = "0.4"
-regex = "1"

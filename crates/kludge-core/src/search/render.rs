@@ -1,0 +1,549 @@
+//! Drawing the workspace search modal. Pure: reads [`SearchModal`] and
+//! paints — no channel is drained and no file is read here.
+
+use kludge_tab_api::SearchMode;
+use ratatui::{
+    Frame,
+    layout::{Constraint, Flex, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+};
+
+use super::{SearchModal, semantic::SemOutcome};
+
+const ACCENT: Color = Color::LightCyan;
+const HIT_BG: Color = Color::Indexed(237);
+const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// Below this panel width the preview stacks under the results.
+pub const STACK_BELOW: u16 = 100;
+
+/// The panel: 90% × 80%, centred.
+pub fn panel_rect(area: Rect) -> Rect {
+    let v = Layout::vertical([Constraint::Percentage(80)])
+        .flex(Flex::Center)
+        .split(area)[0];
+    Layout::horizontal([Constraint::Percentage(90)])
+        .flex(Flex::Center)
+        .split(v)[0]
+}
+
+/// Results and preview rects for a body rect: side by side (45/55), or
+/// stacked with the preview at 40% below when the panel is narrow.
+pub fn body_split(body: Rect, panel_width: u16) -> (Rect, Rect) {
+    if panel_width < STACK_BELOW {
+        let v =
+            Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).split(body);
+        (v[0], v[1])
+    } else {
+        let h = Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(body);
+        (h[0], h[1])
+    }
+}
+
+/// Paint the modal over `frame`.
+pub fn render(m: &SearchModal, frame: &mut Frame) {
+    let area = panel_rect(frame.area());
+    if area.width < 10 || area.height < 6 {
+        return;
+    }
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(Span::styled(" search ", Style::default().fg(ACCENT).bold()))
+        .border_style(Style::default().fg(ACCENT));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    frame.render_widget(Paragraph::new(chips_line(m, rows[0].width)), rows[0]);
+    frame.render_widget(Paragraph::new(query_line(m)), rows[1]);
+
+    // One rule under the query, then results | preview (or stacked).
+    let body = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(rows[2]);
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(Color::DarkGray)),
+        body[0],
+    );
+    let (results, preview) = body_split(body[1], area.width);
+    let stacked = area.width < STACK_BELOW;
+    let res_block = if stacked {
+        Block::default()
+    } else {
+        Block::default()
+            .borders(Borders::RIGHT)
+            .border_style(Style::default().fg(Color::DarkGray))
+    };
+    let res_inner = res_block.inner(results);
+    frame.render_widget(res_block, results);
+    render_results(m, frame, res_inner);
+
+    let pv_block = if stacked {
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(Color::DarkGray))
+    } else {
+        Block::default()
+    };
+    let pv_inner = pv_block.inner(preview);
+    frame.render_widget(pv_block, preview);
+    render_preview(m, frame, pv_inner);
+
+    frame.render_widget(Paragraph::new(footer_line(m, rows[3].width)), rows[3]);
+}
+
+fn chips_line(m: &SearchModal, width: u16) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, (mode, label)) in [
+        (SearchMode::Files, "Files"),
+        (SearchMode::Text, "Text"),
+        (SearchMode::Semantic, "Semantic"),
+        (SearchMode::Ask, "Ask"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i > 0 {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        }
+        let st = if mode == m.mode {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        spans.push(Span::styled(format!(" {label} "), st));
+    }
+    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let root = m.root.display().to_string();
+    let room = (width as usize).saturating_sub(used + 2);
+    if room > 3 {
+        let root = tail_fit(&root, room);
+        let gap = (width as usize).saturating_sub(used + root.chars().count());
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(root, Style::default().fg(Color::DarkGray)));
+    }
+    Line::from(spans)
+}
+
+fn query_line(m: &SearchModal) -> Line<'static> {
+    let prompt = match m.mode {
+        SearchMode::Ask => " ? ",
+        _ => " › ",
+    };
+    Line::from(vec![
+        Span::styled(prompt, Style::default().fg(ACCENT).bold()),
+        Span::styled(m.query.clone(), Style::default().bold()),
+        Span::styled("▏", Style::default().fg(ACCENT)),
+    ])
+}
+
+fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
+    let spin = || {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        SPINNER[(ms / 80) as usize % SPINNER.len()]
+    };
+    let ms = |d: std::time::Duration| format!("{} ms", d.as_millis());
+    let (count, timing) = match m.mode {
+        SearchMode::Files => {
+            let n = m.files.paths.len();
+            let count = format!(
+                "{} / {}{} paths",
+                m.files.ranked.len(),
+                n,
+                if m.files.capped { "+ (capped)" } else { "" }
+            );
+            let timing = match (m.files.walk_rx.is_some(), m.files.walk_elapsed) {
+                (true, _) => format!("{} walking", spin()),
+                (false, Some(d)) => format!(
+                    "walk {} · rank {:.1} ms",
+                    ms(d),
+                    m.files.last_rank.as_secs_f64() * 1e3
+                ),
+                _ => String::new(),
+            };
+            (count, timing)
+        }
+        SearchMode::Text => {
+            let n = m.text.hits.len();
+            let count = if n >= super::grep::MAX_HITS {
+                format!("{n}+ hits (capped)")
+            } else {
+                format!("{n} hits")
+            };
+            let timing = if m.text.rx.is_some() {
+                format!("{} searching", spin())
+            } else {
+                m.text.elapsed.map(ms).unwrap_or_default()
+            };
+            (count, timing)
+        }
+        SearchMode::Semantic => {
+            let count = format!("{} hits", m.sem_hits().len());
+            let timing = if m.sem.rx.is_some() {
+                format!("{} embedding", spin())
+            } else {
+                m.sem.elapsed.map(ms).unwrap_or_default()
+            };
+            (count, timing)
+        }
+        SearchMode::Ask => {
+            let count = format!("{} sources", m.ask.sources.len());
+            let timing = if m.ask.spinning() {
+                format!("{} answering", spin())
+            } else {
+                m.ask.elapsed.map(ms).unwrap_or_default()
+            };
+            (count, timing)
+        }
+    };
+    let left = format!(" {count} · {} · {timing}", m.backend());
+    let keys = "Tab mode · ↑↓ select · S-↑↓ scroll · ⏎ open · Esc close ";
+    let gap = (width as usize).saturating_sub(left.chars().count() + keys.chars().count());
+    let mut spans = vec![Span::styled(left, Style::default().fg(Color::Gray))];
+    if gap > 0 {
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(keys, Style::default().fg(Color::DarkGray)));
+    }
+    Line::from(spans)
+}
+
+fn message(frame: &mut Frame, area: Rect, text: &str) {
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(" {text}"),
+            Style::default().fg(Color::DarkGray).italic(),
+        )))
+        .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn rel(m: &SearchModal, p: &std::path::Path) -> String {
+    p.strip_prefix(&m.root).unwrap_or(p).display().to_string()
+}
+
+fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let w = area.width as usize;
+    let rows: Vec<Line<'static>> = match m.mode {
+        SearchMode::Files => {
+            if m.files.ranked.is_empty() {
+                let msg = if m.files.walk_rx.is_some() {
+                    "walking…"
+                } else if m.files.paths.is_empty() {
+                    "no files under this root"
+                } else {
+                    "no matches"
+                };
+                return message(frame, area, msg);
+            }
+            m.files
+                .ranked
+                .iter()
+                .map(|r| {
+                    let path = &m.files.paths[r.idx];
+                    let mut spans = Vec::new();
+                    let mut hl = r.indices.iter().peekable();
+                    for (i, ch) in path.chars().enumerate().take(w.saturating_sub(2)) {
+                        let on = hl.peek().is_some_and(|&&x| x == i);
+                        if on {
+                            hl.next();
+                        }
+                        let st = if on {
+                            Style::default().fg(Color::LightMagenta).bold()
+                        } else {
+                            Style::default()
+                        };
+                        spans.push(Span::styled(ch.to_string(), st));
+                    }
+                    Line::from(spans)
+                })
+                .collect()
+        }
+        SearchMode::Text => {
+            if m.text.hits.is_empty() {
+                let msg = if let Some(e) = &m.text.error {
+                    e.clone()
+                } else if m.query.is_empty() {
+                    "type to grep this workspace (regex, or literal if it isn't one)".into()
+                } else if m.text.rx.is_some()
+                    || m.text.fired_for.as_deref() != Some(m.query.as_str())
+                {
+                    "searching…".into()
+                } else {
+                    "no matches".into()
+                };
+                return message(frame, area, &msg);
+            }
+            m.text
+                .hits
+                .iter()
+                .map(|h| {
+                    let loc = format!("{}:{}:{}", rel(m, &h.path), h.line, h.col);
+                    let room = w.saturating_sub(loc.chars().count() + 2);
+                    Line::from(vec![
+                        Span::styled(loc, Style::default().fg(ACCENT)),
+                        Span::raw("  "),
+                        Span::styled(
+                            fit(h.preview.trim_start(), room),
+                            Style::default().fg(Color::Gray),
+                        ),
+                    ])
+                })
+                .collect()
+        }
+        SearchMode::Semantic => match &m.sem.shown {
+            _ if m.query.trim().chars().count() < super::semantic::MIN_CHARS => {
+                return message(frame, area, "type 3+ characters for a semantic search");
+            }
+            Some(SemOutcome::NoIndex(msg)) | Some(SemOutcome::Error(msg)) => {
+                return message(frame, area, msg);
+            }
+            Some(SemOutcome::Hits(hits)) => hits
+                .iter()
+                .map(|h| {
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{:.2} ", h.score),
+                            Style::default().fg(Color::Yellow),
+                        ),
+                        Span::styled(
+                            fit(
+                                &format!("{}:{}-{}", h.path, h.start_line, h.end_line),
+                                w.saturating_sub(5),
+                            ),
+                            Style::default().fg(ACCENT),
+                        ),
+                    ])
+                })
+                .collect(),
+            None => return message(frame, area, "embedding…"),
+        },
+        SearchMode::Ask => {
+            if let Some(msg) = &m.ask.message {
+                return message(frame, area, msg);
+            }
+            if m.ask.sources.is_empty() {
+                let msg = if m.ask.spinning() {
+                    "retrieving sources…"
+                } else if m.ask_agent.is_none() {
+                    super::ask::NO_AGENT
+                } else {
+                    "type a question, then Enter"
+                };
+                return message(frame, area, msg);
+            }
+            m.ask
+                .sources
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    Line::from(vec![
+                        Span::styled(format!("[{}] ", i + 1), Style::default().fg(Color::Yellow)),
+                        Span::styled(
+                            fit(
+                                &format!("{}:{}-{}", h.path, h.start_line, h.end_line),
+                                w.saturating_sub(5),
+                            ),
+                            Style::default().fg(ACCENT),
+                        ),
+                    ])
+                })
+                .collect()
+        }
+    };
+    let h = area.height as usize;
+    let top = scroll_top(m.selected, rows.len(), h);
+    let lines: Vec<Line<'static>> = rows
+        .into_iter()
+        .enumerate()
+        .skip(top)
+        .take(h)
+        .map(|(i, l)| {
+            if i == m.selected {
+                l.patch_style(Style::default().add_modifier(Modifier::REVERSED))
+            } else {
+                l
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// First visible row so `selected` stays on screen, centred when it can.
+pub fn scroll_top(selected: usize, total: usize, height: usize) -> usize {
+    if total <= height || height == 0 {
+        return 0;
+    }
+    selected.saturating_sub(height / 2).min(total - height)
+}
+
+fn render_preview(m: &SearchModal, frame: &mut Frame, area: Rect) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    if m.mode == SearchMode::Ask {
+        return render_ask_preview(m, frame, area);
+    }
+    let Some(target) = m.selection() else { return };
+    let Some((pv, line)) = m.current_preview() else {
+        return message(frame, area, "loading preview…");
+    };
+    let header = Line::from(Span::styled(
+        fit(&rel(m, &target.path), area.width as usize),
+        Style::default().fg(ACCENT).bold(),
+    ));
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+    frame.render_widget(Paragraph::new(header), rows[0]);
+    if let Some(n) = &pv.note {
+        return message(frame, rows[1], n);
+    }
+    let body_h = rows[1].height as usize;
+    // Put a hit a third of the way down; a file shows its head.
+    let hit_idx = line.map(|l| (l as usize).saturating_sub(1).saturating_sub(pv.start));
+    let base = hit_idx.map(|i| i.saturating_sub(body_h / 3)).unwrap_or(0);
+    let first = (base + m.preview_scroll as usize).min(pv.lines.len().saturating_sub(1));
+    let gutter = (pv.start + pv.lines.len()).to_string().len();
+    let lines: Vec<Line<'static>> = pv
+        .lines
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(body_h)
+        .map(|(i, runs)| {
+            let is_hit = hit_idx == Some(i);
+            let mut spans = vec![Span::styled(
+                format!("{:>gutter$} ", pv.start + i + 1),
+                Style::default().fg(Color::DarkGray),
+            )];
+            spans.extend(runs.iter().map(|(t, st)| Span::styled(t.clone(), *st)));
+            let l = Line::from(spans);
+            if is_hit {
+                l.style(Style::default().bg(HIT_BG))
+            } else {
+                l
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), rows[1]);
+}
+
+fn render_ask_preview(m: &SearchModal, frame: &mut Frame, area: Rect) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let super::ask::AskStatus::Failed(e) = &m.ask.status {
+        lines.push(Line::from(Span::styled(
+            format!("error: {e}"),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    if m.ask.answer.is_empty() {
+        if m.ask.spinning() {
+            lines.push(Line::from(Span::styled(
+                "…",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    } else {
+        for l in m.ask.answer.lines() {
+            lines.push(Line::from(l.to_string()));
+        }
+    }
+    if let Some(h) = m.ask.sources.get(m.selected) {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "── [{}] {}:{}-{}",
+                m.selected + 1,
+                h.path,
+                h.start_line,
+                h.end_line
+            ),
+            Style::default().fg(ACCENT).bold(),
+        )));
+        for l in h.snippet.lines() {
+            lines.push(Line::from(Span::styled(
+                l.to_string(),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((m.preview_scroll, 0)),
+        area,
+    );
+}
+
+/// Keep the end of `s` (the interesting part of a path) within `w` cells.
+fn tail_fit(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n <= w {
+        return s.to_string();
+    }
+    let keep: String = s.chars().skip(n - (w - 1)).collect();
+    format!("…{keep}")
+}
+
+/// Truncate `s` to `w` cells with `…`.
+fn fit(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n <= w {
+        return s.to_string();
+    }
+    if w == 0 {
+        return String::new();
+    }
+    let mut out: String = s.chars().take(w - 1).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_panels_stack_the_preview_below() {
+        let body = Rect::new(0, 0, 80, 30);
+        let (r, p) = body_split(body, 80);
+        assert_eq!(r.width, 80);
+        assert_eq!(p.width, 80);
+        assert!(p.y > r.y);
+        assert_eq!(p.height, 12);
+        let body = Rect::new(0, 0, 200, 30);
+        let (r, p) = body_split(body, 200);
+        assert_eq!(r.width, 90);
+        assert_eq!(p.width, 110);
+        assert_eq!(r.y, p.y);
+    }
+
+    #[test]
+    fn the_selection_stays_on_screen() {
+        assert_eq!(scroll_top(0, 5, 10), 0);
+        assert_eq!(scroll_top(50, 100, 10), 45);
+        assert_eq!(scroll_top(99, 100, 10), 90);
+    }
+
+    #[test]
+    fn long_roots_keep_their_tail() {
+        assert_eq!(tail_fit("/a/b/c/kludge", 7), "…kludge");
+        assert_eq!(tail_fit("/x", 7), "/x");
+    }
+}

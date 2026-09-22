@@ -471,19 +471,11 @@ impl ChatPane {
         // session's `ChatView::ctx` instead, since this pane is shared
         // by every attached client.
         ctx: SessionCtx,
+        // The server's one agent registry (built-ins + addon kinds),
+        // built by `Services::new` and shared with the search modal's
+        // Ask mode so both resolve the same kinds.
+        registry: Arc<kludge_agents::AgentRegistry>,
     ) -> Self {
-        // Build the agent registry: every kind that ships in
-        // `kludge-agents` (echo / acp / ollama), plus addon kinds gated
-        // by their cargo features. New addons follow the `agent-azure`
-        // pattern below — register a single factory; everything else
-        // (config schema, chat dispatch) flows through it.
-        #[allow(unused_mut)]
-        let mut registry = kludge_agents::AgentRegistry::with_builtins();
-        #[cfg(feature = "agent-azure")]
-        {
-            registry.register(Box::new(kludge_agent_azure_oauth::AzureOAuthFactory));
-        }
-        let registry = Arc::new(registry);
         let agents = AgentManager::with_registry(
             config.clone(),
             rt.clone(),
@@ -563,6 +555,13 @@ impl ChatPane {
     /// keymap as its system prompt.
     pub fn set_help_text(&mut self, text: Arc<String>) {
         self.agents.set_help_text(text);
+    }
+
+    /// Transcript length — lets tests prove a flow never wrote to the
+    /// shared conversation.
+    #[cfg(test)]
+    pub fn transcript_len(&self) -> usize {
+        self.transcript.len()
     }
 
     /// Append a one-line startup warning to the chat transcript. Used

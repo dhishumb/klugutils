@@ -121,6 +121,20 @@ pub struct HelpSection {
     pub bindings: Vec<(&'static str, &'static str)>,
 }
 
+/// Which backend the workspace search modal opens in. `Tab` / `S-Tab`
+/// inside the modal cycle through them in declaration order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SearchMode {
+    /// Fuzzy path match over the workspace's (gitignore-aware) file list.
+    Files,
+    /// Grep: `rg` when on `$PATH`, the in-process walker otherwise.
+    Text,
+    /// Vector search over the coder index, filtered to the workspace.
+    Semantic,
+    /// A one-shot RAG answer with numbered, cited sources.
+    Ask,
+}
+
 /// Action a tab can request the app shell to perform between events.
 pub enum TabAction {
     /// Tear down the TUI, run a child process synchronously, then restore it.
@@ -180,6 +194,20 @@ pub enum TabAction {
     /// editor's `<leader> t s` chord (Phase 1 emits `agent …`;
     /// Phase 2 swaps to `ship <path>`).
     RunChatCommand(String),
+    /// Open the shell's workspace search modal in `mode`, optionally
+    /// pre-filled with `query`. Posted by the editor for `<leader> f`,
+    /// `<leader> /` and `:grep <pat>`.
+    OpenSearch {
+        mode: SearchMode,
+        query: Option<String>,
+    },
+    /// Open `path` in the [`TabRole::Editor`] tab with the cursor at the
+    /// 1-based `line` / `col` (either may be `None`), then activate it.
+    OpenAt {
+        path: PathBuf,
+        line: Option<u32>,
+        col: Option<u32>,
+    },
 }
 
 /// Stable identity for "role" tabs the app shell needs to find by name
@@ -256,6 +284,20 @@ pub trait Tab {
     /// response to `TabAction::OpenInEditorTab` — only the Editor tab has a
     /// non-trivial impl. Default is a no-op so other tabs ignore it.
     fn open_path(&mut self, _path: &Path) {}
+
+    /// Open `path` with the cursor at the 1-based `line` / `col`. Called
+    /// for `TabAction::OpenAt`; the default ignores the position.
+    fn open_path_at(&mut self, path: &Path, line: Option<u32>, col: Option<u32>) {
+        let _ = (line, col);
+        self.open_path(path);
+    }
+
+    /// The directory the workspace search modal should search when this
+    /// tab is in front. `None` lets the shell fall back to the repo root
+    /// of the session's cwd. No I/O here.
+    fn search_root(&self) -> Option<PathBuf> {
+        None
+    }
 
     /// Short context hints rendered in the persistent hint bar at the bottom
     /// of the tab body. Order matters — most useful first. Keep it tight.

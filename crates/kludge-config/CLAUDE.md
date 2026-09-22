@@ -45,6 +45,10 @@ no-op.
   table. Each carries `models[]`, `policy`, `roles`, weight.
 - `[coder]` — index + RAG + run / ship config.
 - `[explorer]`, `[notes]` — per-tab.
+- `[search]` — the shell's workspace search modal. `ask_agent`
+  names the `[[agents]]` entry that answers Ask mode (one-shot, off
+  the chat transcript); empty = `Config::default_agent()`.
+  `Config::search_ask_agent()` does the resolution.
 - `[network]` — proxy / ca_bundle / extra_headers shared across
   every HTTP-style call (overridable per embedder / per agent).
 

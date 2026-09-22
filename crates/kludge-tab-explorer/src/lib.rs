@@ -755,6 +755,11 @@ impl Tab for ExplorerTab {
         TabRole::Explorer
     }
 
+    /// The directory being browsed is the workspace to search.
+    fn search_root(&self) -> Option<PathBuf> {
+        Some(self.cwd.clone())
+    }
+
     fn render(&mut self, frame: &mut Frame, area: Rect) {
         let footer_visible = self.prompt.is_some() || self.status.is_some();
         let (body, footer) = if footer_visible {

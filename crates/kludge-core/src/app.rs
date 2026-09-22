@@ -20,8 +20,8 @@ use kludge_storage::{KvStore, VectorStore};
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
 use kludge_tab_api::{
-    HelpSection, SessionCtx, Tab, TabAction, TabRole, WhichKeySheet, WkLayout, WkOp, WK_COL_GAP,
-    which_key_layout, which_key_rows, wk_transition,
+    HelpSection, SearchMode, SessionCtx, Tab, TabAction, TabRole, WhichKeySheet, WkLayout, WkOp,
+    WK_COL_GAP, which_key_layout, which_key_rows, wk_transition,
 };
 use kludge_tab_git::GitTab;
 #[cfg(feature = "tab-db")]
@@ -38,6 +38,7 @@ use crate::{
     keymaps::{Action, KeyMap},
     palette::{self, PaletteKind, PaletteState},
     process_view::{ProcessOutcome, ProcessView},
+    search::{OpenTarget, SearchDeps, SearchKeyOutcome, SearchModal},
     sysmon::SysMonitor,
     term::TerminalPane,
     whichkey::WhichKey,
@@ -121,6 +122,14 @@ pub struct App {
     /// because an input-capturing tab's chord state is otherwise
     /// invisible from here.
     which_key: WhichKey,
+    /// The workspace search modal. `Some` while open; per session, like
+    /// every other overlay — results answer "for whom?".
+    search: Option<SearchModal>,
+    /// Shared handles the search modal is built from, with this
+    /// session's `ctx`.
+    search_deps: SearchDeps,
+    /// Frames drawn by this session — the idle-cost measurement reads it.
+    pub(crate) draws: u64,
 }
 
 /// The chords the shell itself handles after a bare `<leader>`, as the
@@ -128,7 +137,9 @@ pub struct App {
 /// capture input own the leader themselves and declare their own tree.
 const GLOBAL_LEADER_TREE: &[(&str, &str)] = &[
     ("?", "keybinding help"),
+    ("/", "search text"),
     ("c", "cycle chat"),
+    ("f", "search files"),
     ("s", "cycle terminal"),
 ];
 
@@ -182,6 +193,38 @@ pub struct Services {
     /// them. Each session keeps its own [`ChatView`] (input line,
     /// scroll position, queued context) alongside this.
     pub chat: Arc<Mutex<ChatPane>>,
+    /// Every agent kind this build can spawn — the built-ins plus addon
+    /// kinds behind cargo features (azure at work). Built once; the chat's
+    /// `AgentManager` and the search modal's Ask mode share this `Arc`, so
+    /// a kind that resolves in chat resolves in Ask too.
+    pub agents_registry: Arc<kludge_agents::AgentRegistry>,
+}
+
+/// Build the agent registry: every kind that ships in `kludge-agents`
+/// (echo / acp / ollama), plus addon kinds gated by their cargo
+/// features. New addons follow the `agent-azure` pattern — register a
+/// single factory; everything else (config schema, dispatch) flows
+/// through it.
+fn build_agent_registry() -> kludge_agents::AgentRegistry {
+    #[allow(unused_mut)]
+    let mut registry = kludge_agents::AgentRegistry::with_builtins();
+    #[cfg(feature = "agent-azure")]
+    {
+        registry.register(Box::new(kludge_agent_azure_oauth::AzureOAuthFactory));
+    }
+    registry
+}
+
+/// The shared handles a session's search modal needs, with the
+/// session's own `ctx` (agents run where *this* terminal is).
+pub(crate) fn search_deps(s: &Services, ctx: SessionCtx) -> SearchDeps {
+    SearchDeps {
+        index: s.index.clone(),
+        registry: s.agents_registry.clone(),
+        config: s.config.clone(),
+        rt: s.rt.clone(),
+        ctx,
+    }
 }
 
 impl Services {
@@ -218,6 +261,7 @@ impl Services {
         let sysmon = SysMonitor::spawn(&rt);
         let docs = kludge_buffer::new_shared_docs();
 
+        let agents_registry = Arc::new(build_agent_registry());
         // Built here rather than per session so the transcript, the
         // agent sessions and the startup warnings exist exactly once.
         let mut chat = ChatPane::new(
@@ -230,6 +274,7 @@ impl Services {
             index.clone(),
             embed.clone(),
             SessionCtx::from_process_env(),
+            agents_registry.clone(),
         );
         for w in &keymap_warnings {
             chat.push_startup_warning(format!("keymaps: {w}"));
@@ -252,6 +297,7 @@ impl Services {
             keymap,
             docs,
             chat,
+            agents_registry,
         })
     }
 }
@@ -363,6 +409,7 @@ impl App {
         // (seeded in their constructors). Open a file or `:wload` a
         // workspace to establish a project for *this* terminal.
         let active = 0;
+        let search_deps = search_deps(&services, ctx.clone());
 
         Self {
             tabs,
@@ -396,6 +443,42 @@ impl App {
                 config.editor.which_key_delay_ms,
             )),
             ctx,
+            search: None,
+            search_deps,
+            draws: 0,
+        }
+    }
+
+    /// Open the workspace search modal over the active tab's workspace:
+    /// its `search_root()`, else the repo root of this session's cwd —
+    /// never the process cwd.
+    pub(crate) fn open_search(&mut self, mode: SearchMode, query: Option<String>) {
+        let root = self.tabs[self.active]
+            .search_root()
+            .unwrap_or_else(|| kludge_agents::coder::find_repo_root(self.ctx.cwd()));
+        self.search = Some(SearchModal::new(self.search_deps.clone(), root, mode, query));
+    }
+
+    /// Keys while the search modal is open. It owns every key — nothing
+    /// reaches the shell or the tab underneath.
+    fn handle_search_key(&mut self, key: crossterm::event::KeyEvent) {
+        let Some(m) = self.search.as_mut() else { return };
+        match m.handle_key(key) {
+            SearchKeyOutcome::Consumed => {}
+            SearchKeyOutcome::Close => self.search = None,
+            SearchKeyOutcome::Open(t) => {
+                self.search = None;
+                self.open_at(t);
+            }
+        }
+    }
+
+    /// `TabAction::OpenAt`: open in the Editor tab (by role, so feature
+    /// builds stay safe) at the position, and bring it forward.
+    fn open_at(&mut self, t: OpenTarget) {
+        if let Some(&idx) = self.roles.get(&TabRole::Editor) {
+            self.tabs[idx].open_path_at(&t.path, t.line, t.col);
+            self.active = idx;
         }
     }
 
@@ -523,7 +606,9 @@ impl App {
                 chat.has_activity()
             };
             let tab_active = self.tabs[self.active].poll();
-            if chat_active || tab_active {
+            // The search modal's workers report here, never in render.
+            let search_active = self.search.as_mut().is_some_and(|s| s.poll());
+            if chat_active || tab_active || search_active {
                 last_change = std::time::Instant::now();
             }
 
@@ -621,6 +706,12 @@ impl App {
                     TabAction::IndexProject(root) => {
                         self.chat.lock().unwrap_or_else(|e| e.into_inner()).start_background_index(root);
                     }
+                    TabAction::OpenSearch { mode, query } => {
+                        self.open_search(mode, query);
+                    }
+                    TabAction::OpenAt { path, line, col } => {
+                        self.open_at(OpenTarget { path, line, col });
+                    }
                     TabAction::RunChatCommand(cmd) => {
                         // Auto-expand chat so the user sees the
                         // resulting transcript without having to
@@ -651,6 +742,7 @@ impl App {
     }
 
     pub(crate) fn render(&mut self, frame: &mut Frame) {
+        self.draws += 1;
         let term_visible = self.terminal.is_some() && self.terminal_state != TerminalState::Hidden;
         let term_max = term_visible && self.terminal_state == TerminalState::Maximized;
         let chat_max = !term_max && self.chat_state == ChatState::Maximized;
@@ -670,6 +762,9 @@ impl App {
                     self.chat_focused,
                     &mut self.chat_view,
                 );
+            }
+            if let Some(m) = self.search.as_ref() {
+                crate::search::render::render(m, frame);
             }
             if let Some(help) = self.help.as_mut() {
                 help.render(frame);
@@ -736,6 +831,9 @@ impl App {
         // on top of a cleared strip.
         self.render_which_key(frame, chunks[1]);
 
+        if let Some(m) = self.search.as_ref() {
+            crate::search::render::render(m, frame);
+        }
         if let Some(help) = self.help.as_mut() {
             help.render(frame);
         }
@@ -774,7 +872,8 @@ impl App {
     /// win: a sheet under the help overlay would just be noise the user
     /// can't act on.
     fn which_key_sheet(&self) -> Option<WhichKeySheet> {
-        if self.help.is_some() || self.palette.is_some() || self.process_open {
+        if self.help.is_some() || self.palette.is_some() || self.process_open || self.search.is_some()
+        {
             return None;
         }
         self.which_key_pending()
@@ -927,6 +1026,13 @@ impl App {
             return;
         }
 
+        // The search modal owns every key while open — `q`, digits,
+        // Alt+digit and the leader included.
+        if self.search.is_some() {
+            self.handle_search_key(*key);
+            return;
+        }
+
         if self.term_focused {
             // Esc is the single-key escape hatch: hide the terminal
             // entirely and return focus to whatever tab/chat the user
@@ -969,6 +1075,12 @@ impl App {
         // like every other built-in.
         if is_global_help_key(key.code, key.modifiers) {
             self.open_help();
+            return;
+        }
+        // Workspace search from anywhere — an F-key for the same reason
+        // as F1 (and not Alt: that collides with the window manager).
+        if is_global_search_key(key.code, key.modifiers) {
+            self.open_search(SearchMode::Files, None);
             return;
         }
 
@@ -1069,6 +1181,16 @@ impl App {
             LeaderOutcome::Help => {
                 self.leader_pending = false;
                 self.open_help();
+                return;
+            }
+            LeaderOutcome::SearchFiles => {
+                self.leader_pending = false;
+                self.open_search(SearchMode::Files, None);
+                return;
+            }
+            LeaderOutcome::SearchText => {
+                self.leader_pending = false;
+                self.open_search(SearchMode::Text, None);
                 return;
             }
             LeaderOutcome::Arm => {
@@ -1180,6 +1302,7 @@ impl App {
             }
             Action::Palette => self.open_palette(),
             Action::WhichKey => self.toggle_which_key(),
+            Action::Search => self.open_search(SearchMode::Files, None),
         }
     }
 
@@ -1491,6 +1614,10 @@ enum LeaderOutcome {
     CycleTerminal,
     /// `<leader> ?` — open the keybinding modal.
     Help,
+    /// `<leader> f` — workspace search, Files mode.
+    SearchFiles,
+    /// `<leader> /` — workspace search, Text mode.
+    SearchText,
     /// Arm the pending state; wait for the next key.
     Arm,
     /// Replay the leader to the tab, then re-arm (leader pressed twice).
@@ -1523,6 +1650,13 @@ fn is_global_help_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
     }
 }
 
+/// The key that opens the workspace search modal (Files mode) from
+/// anywhere, including tabs that capture input: `F3`. An F-key survives
+/// a text input; Ctrl collides with zellij and Alt with AeroSpace.
+fn is_global_search_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    code == KeyCode::F(3) && modifiers.is_empty()
+}
+
 /// `synthetic` marks a leader the `keys` action armed rather than the
 /// user typing it. Such a leader has no keystroke behind it, so any key
 /// that isn't a chord drops it silently instead of replaying a leader
@@ -1548,6 +1682,8 @@ fn resolve_leader(
             KeyCode::Char('c') => LeaderOutcome::CycleChat,
             KeyCode::Char('s') => LeaderOutcome::CycleTerminal,
             KeyCode::Char('?') => LeaderOutcome::Help,
+            KeyCode::Char('f') => LeaderOutcome::SearchFiles,
+            KeyCode::Char('/') => LeaderOutcome::SearchText,
             _ if is_leader => LeaderOutcome::ReplayLeaderThenArm,
             _ if synthetic => LeaderOutcome::DropLeaderThenKey,
             _ => LeaderOutcome::ReplayLeaderThenKey,
@@ -1779,6 +1915,20 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ("Tab / S-Tab", "Cycle tabs"),
                 ("1..9", "Jump to tab N"),
                 ("Alt+P", "Open the cross-app command palette (works from anywhere)"),
+                ("<leader> f / F3", "Workspace search — Files mode (F3 works from anywhere)"),
+                ("<leader> /", "Workspace search — Text (grep) mode"),
+            ],
+        },
+        HelpSection {
+            title: "Workspace search",
+            bindings: vec![
+                ("type", "Edit the query (every printable key, j/k included)"),
+                ("Tab / S-Tab", "Cycle Files · Text · Semantic · Ask, keeping the query"),
+                ("↑ / ↓ · PgUp / PgDn", "Move the selection"),
+                ("S-↑ / S-↓", "Scroll the preview"),
+                ("Enter", "Open the selection in the Editor at its line"),
+                ("Enter (Ask)", "Ask a new question; again with the same one opens the selected source"),
+                ("Esc", "Close the modal"),
             ],
         },
         HelpSection {
@@ -1916,9 +2066,42 @@ mod which_key_tests {
     #[test]
     fn the_global_leader_tree_is_what_the_shell_handles() {
         let rows = which_key_rows(GLOBAL_LEADER_TREE, &[], &[]);
-        let keys: Vec<&str> = rows.iter().map(|e| e.key.as_str()).collect();
-        assert_eq!(keys, vec!["?", "c", "s"]);
+        let mut keys: Vec<&str> = rows.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["/", "?", "c", "f", "s"]);
         assert!(rows.iter().all(|e| !e.prefix));
+    }
+
+    /// Plan test 12 (shell half): `<leader> f` / `<leader> /` are on the
+    /// global sheet and resolve to the search modal.
+    #[test]
+    fn leader_f_and_slash_open_search() {
+        let rows = which_key_rows(GLOBAL_LEADER_TREE, &[], &[]);
+        let row = |k: &str| rows.iter().find(|e| e.key == k).map(|e| e.desc.clone());
+        assert_eq!(row("f").as_deref(), Some("search files"));
+        assert_eq!(row("/").as_deref(), Some("search text"));
+        let none = KeyModifiers::NONE;
+        assert_eq!(
+            resolve_leader(true, ' ', KeyCode::Char('f'), none, false, false),
+            LeaderOutcome::SearchFiles
+        );
+        assert_eq!(
+            resolve_leader(true, ' ', KeyCode::Char('/'), none, false, false),
+            LeaderOutcome::SearchText
+        );
+        // Not pending: a bare `f` / `/` is the tab's own key.
+        assert_eq!(
+            resolve_leader(false, ' ', KeyCode::Char('f'), none, false, false),
+            LeaderOutcome::PassThrough
+        );
+    }
+
+    #[test]
+    fn f3_is_the_global_search_key() {
+        assert!(is_global_search_key(KeyCode::F(3), KeyModifiers::NONE));
+        assert!(!is_global_search_key(KeyCode::F(3), KeyModifiers::SHIFT));
+        assert!(!is_global_search_key(KeyCode::F(1), KeyModifiers::NONE));
+        assert!(!is_global_search_key(KeyCode::Char('f'), KeyModifiers::ALT));
     }
 
     #[test]
@@ -2003,5 +2186,275 @@ mod which_key_tests {
         assert_eq!(fit("ab", 4), "ab  ");
         assert_eq!(fit("abcd", 4), "abcd");
         assert_eq!(fit("abcde", 4), "abc…");
+    }
+}
+
+
+/// Fixtures for tests that need a real `Services` / `App`: a LanceDB in
+/// a fresh temp dir, one process-wide runtime, default config.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::sync::OnceLock;
+
+    fn runtime() -> tokio::runtime::Handle {
+        static RT: OnceLock<crate::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(crate::runtime::Runtime::spawn).handle().clone()
+    }
+
+    /// A fresh, isolated `Services`.
+    pub(crate) fn test_services() -> Arc<Services> {
+        let rt = runtime();
+        let dir = crate::search::test_dir("lance");
+        let lance = Arc::new(kludge_storage::LanceStore::open(dir, rt.clone()).expect("lance"));
+        let kv: Arc<dyn KvStore> = lance.clone();
+        let vec: Arc<dyn VectorStore> = lance;
+        Arc::new(
+            Services::new(
+                Arc::new(LspManager::new(rt.clone())),
+                kv,
+                vec,
+                rt,
+                Arc::new(Config::default()),
+                None,
+                KeyMap::default(),
+                Vec::new(),
+            )
+            .expect("services"),
+        )
+    }
+
+    /// One session over `services`, launched from `cwd`.
+    pub(crate) fn test_app(services: Arc<Services>, cwd: std::path::PathBuf) -> App {
+        App::new_session(services, Picker::halfblocks(), SessionCtx::new(cwd, "sh".into()))
+    }
+
+    pub(crate) fn press(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+        app.handle_event(&Event::Key(crossterm::event::KeyEvent::new(code, mods)));
+    }
+
+    /// Render `app` into a fresh `w`×`h` test buffer.
+    pub(crate) fn snapshot(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        term.backend().buffer().clone()
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::test_support::*;
+    use super::*;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+
+    /// Plan test 10: with the modal open nothing leaks to the shell or
+    /// the tab; `Tab` cycles the mode keeping the query; `Esc` closes.
+    #[test]
+    fn the_open_modal_owns_every_key() {
+        let dir = crate::search::test_dir("keys");
+        let mut app = test_app(test_services(), dir.clone());
+        app.active = 1;
+        // F3 opens it from the shell.
+        press(&mut app, KeyCode::F(3), NONE);
+        let m = app.search.as_ref().expect("F3 opens the modal");
+        assert_eq!(m.mode, SearchMode::Files);
+        assert_eq!(m.root, kludge_agents::coder::find_repo_root(&dir));
+
+        press(&mut app, KeyCode::Char('q'), NONE);
+        assert!(!app.quit, "q must not quit");
+        press(&mut app, KeyCode::Char('1'), NONE);
+        assert_eq!(app.active, 1, "1 must not switch tabs");
+        press(&mut app, KeyCode::Char(' '), NONE);
+        assert!(!app.leader_pending, "Space must not arm the leader");
+        press(&mut app, KeyCode::Char('?'), NONE);
+        assert!(app.help.is_none(), "? is query text here");
+        press(&mut app, KeyCode::F(1), NONE);
+        assert!(app.help.is_none(), "F1 doesn't reach the shell either");
+        press(&mut app, KeyCode::Char('i'), NONE);
+        assert!(!app.chat_focused, "i must not focus chat");
+        assert_eq!(app.search.as_ref().unwrap().query, "q1 ?i");
+
+        press(&mut app, KeyCode::Tab, NONE);
+        let m = app.search.as_ref().unwrap();
+        assert_eq!(m.mode, SearchMode::Text);
+        assert_eq!(m.query, "q1 ?i");
+        assert_eq!(app.active, 1, "Tab cycles the mode, not the tabs");
+
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(app.search.is_none());
+        assert_eq!(app.active, 1);
+        assert!(!app.quit);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_editor_chord_actions_open_the_modal() {
+        let dir = crate::search::test_dir("chord");
+        let mut app = test_app(test_services(), dir.clone());
+        // Shell leader on a non-capturing tab.
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char('/'), NONE);
+        assert_eq!(app.search.as_ref().map(|m| m.mode), Some(SearchMode::Text));
+        press(&mut app, KeyCode::Esc, NONE);
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char('f'), NONE);
+        assert_eq!(app.search.as_ref().map(|m| m.mode), Some(SearchMode::Files));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Plan test 11: `open_path_at(path, 12, 5)` puts the Editor's cursor
+    /// at `(11, 4)`, via the shell's `OpenAt` route.
+    #[test]
+    fn open_at_lands_in_the_editor_at_the_line() {
+        let dir = crate::search::test_dir("openat");
+        let file = dir.join("notes.txt");
+        let body: String = (1..=20).map(|i| format!("line {i} with some text\n")).collect();
+        std::fs::write(&file, body).unwrap();
+        let mut app = test_app(test_services(), dir.clone());
+        let ed = *app.roles.get(&TabRole::Editor).expect("editor tab");
+        assert_ne!(app.active, ed);
+        app.open_at(OpenTarget {
+            path: file.clone(),
+            line: Some(12),
+            col: Some(5),
+        });
+        assert_eq!(app.active, ed, "OpenAt activates the editor");
+        let editor = app.tabs[ed]
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<EditorTab>())
+            .unwrap();
+        assert_eq!(editor.cursor(), Some((11, 4)));
+        // And the trait method directly, on another line.
+        editor.open_path_at(&file, Some(3), None);
+        assert_eq!(editor.cursor(), Some((2, 0)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Plan test 13: a modal open in session A has no effect on session
+    /// B over the same `Services` — B's `search` stays `None`, its frame
+    /// is unchanged, and an Ask in A writes nothing to the shared chat.
+    #[test]
+    fn a_modal_in_one_session_leaves_another_untouched() {
+        let dir = crate::search::test_dir("iso");
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        let s = test_services();
+        let mut a = test_app(s.clone(), dir.clone());
+        let mut b = test_app(s.clone(), dir.clone());
+        let before = snapshot(&mut b, 120, 40);
+        let transcript = s.chat.lock().unwrap_or_else(|e| e.into_inner()).transcript_len();
+
+        press(&mut a, KeyCode::F(3), NONE);
+        for c in "hel".chars() {
+            press(&mut a, KeyCode::Char(c), NONE);
+        }
+        // Ask in A.
+        press(&mut a, KeyCode::Tab, NONE);
+        press(&mut a, KeyCode::Tab, NONE);
+        press(&mut a, KeyCode::Tab, NONE);
+        assert_eq!(a.search.as_ref().unwrap().mode, SearchMode::Ask);
+        press(&mut a, KeyCode::Enter, NONE);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while a.search.as_ref().unwrap().in_flight() && Instant::now() < deadline {
+            a.search.as_mut().unwrap().poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let a_frame = snapshot(&mut a, 120, 40);
+
+        assert!(a.search.is_some());
+        assert!(b.search.is_none(), "B has no modal");
+        let after = snapshot(&mut b, 120, 40);
+        assert_eq!(before, after, "B's screen is unchanged");
+        assert_ne!(a_frame, after, "A shows its modal");
+        let now = s.chat.lock().unwrap_or_else(|e| e.into_inner()).transcript_len();
+        assert_eq!(now, transcript, "Ask wrote nothing to the shared chat");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Not a gate: the idle-cost measurement. Runs the real session loop
+    /// against a counting frontend, opens the modal, types, then goes
+    /// quiet for 10 s and counts frames drawn in that quiet stretch.
+    /// `KLUDGE_BENCH_ROOT` picks the workspace (default: this repo).
+    #[test]
+    #[ignore]
+    fn measure_idle_redraws_with_the_modal_open() {
+        let root = std::env::var("KLUDGE_BENCH_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        for open in [false, true] {
+            let mut app = test_app(test_services(), root.clone());
+            let mut script = Vec::new();
+            if open {
+                script.push((Duration::from_millis(100), KeyCode::F(3)));
+                for (i, c) in "app".chars().enumerate() {
+                    script.push((Duration::from_millis(300 + 100 * i as u64), KeyCode::Char(c)));
+                }
+            } else {
+                script.push((Duration::from_millis(100), KeyCode::Char('j')));
+            }
+            let mut fe = CountingFrontend::new(script, Duration::from_secs(13));
+            app.run(&mut fe).unwrap();
+            // Quiet stretch: from 3 s (last key + the 1.5 s settle window
+            // + slack for the walk) to the end.
+            let quiet = fe.draws.iter().filter(|t| **t >= Duration::from_secs(3)).count();
+            eprintln!(
+                "modal_open={open} total_draws={} draws_in_quiet_10s={quiet} files={}",
+                fe.draws.len(),
+                app.search.as_ref().map_or(0, |m| m.files.paths.len())
+            );
+            if open {
+                assert_eq!(quiet, 0, "an idle modal must not redraw");
+            }
+        }
+    }
+
+    struct CountingFrontend {
+        term: ratatui::Terminal<ratatui::backend::TestBackend>,
+        script: std::collections::VecDeque<(Duration, KeyCode)>,
+        start: Instant,
+        until: Duration,
+        draws: Vec<Duration>,
+    }
+
+    impl CountingFrontend {
+        fn new(script: Vec<(Duration, KeyCode)>, until: Duration) -> Self {
+            Self {
+                term: ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap(),
+                script: script.into(),
+                start: Instant::now(),
+                until,
+                draws: Vec::new(),
+            }
+        }
+    }
+
+    impl Frontend for CountingFrontend {
+        fn draw(&mut self, app: &mut App) -> std::io::Result<()> {
+            self.draws.push(self.start.elapsed());
+            let _ = self.term.draw(|f| app.render(f));
+            Ok(())
+        }
+        fn next_event(&mut self, timeout: Duration) -> std::io::Result<Option<Event>> {
+            let now = self.start.elapsed();
+            if let Some(&(at, code)) = self.script.front() {
+                if at <= now {
+                    self.script.pop_front();
+                    return Ok(Some(Event::Key(crossterm::event::KeyEvent::new(
+                        code,
+                        KeyModifiers::NONE,
+                    ))));
+                }
+                std::thread::sleep(timeout.min(at - now));
+            } else {
+                std::thread::sleep(timeout);
+            }
+            Ok(None)
+        }
+        fn run_op(&mut self, _op: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
+            Ok(Default::default())
+        }
+        fn finished(&self) -> bool {
+            self.start.elapsed() >= self.until
+        }
     }
 }

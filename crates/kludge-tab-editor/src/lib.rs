@@ -12,10 +12,8 @@
 //!     nearest matching ancestor split's ratio by 5%.
 //!   * `Y` yank current line to system clipboard, `P` paste from clipboard.
 //!   * Line numbers gutter — absolute, relative, or off.
-//!   * `:grep <pattern>` — project-wide search overlay (rg if present,
-//!     in-process `ignore` + `regex` fallback).
-
-mod grep;
+//!   * `:grep <pattern>` — hands off to the shell's workspace search
+//!     modal (Text mode) via `TabAction::OpenSearch`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -45,8 +43,8 @@ use kludge_dap::{
 use std::sync::mpsc as std_mpsc;
 use kludge_storage::KvStore;
 use kludge_tab_api::{
-    Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabAction, TabRole, WhichKeySheet,
-    which_key_rows,
+    Attachment, ChatContext, HelpSection, SearchMode, SessionCtx, Tab, TabAction, TabRole,
+    WhichKeySheet, which_key_rows,
 };
 
 pub struct EditorTab {
@@ -226,19 +224,8 @@ pub struct EditorTab {
     /// `Vec<PersistedBreakpoint>` so older `Vec<u32>` data still
     /// reads cleanly via a serde-untagged fallback.
     breakpoints: BTreeMap<PathBuf, BTreeMap<u32, BreakpointMeta>>,
-    /// `:grep` overlay. None when closed. Construction lives in
-    /// `start_grep`; key handling intercepts at the top of
-    /// `handle_event` when `grep_overlay.is_some()`.
-    grep_overlay: Option<GrepState>,
-    /// Streaming receiver for the in-flight `:grep` search. Drained
-    /// at the top of `render`; messages append to `grep_overlay.hits`.
-    grep_rx: Option<std_mpsc::Receiver<grep::GrepMsg>>,
-    /// Cached `rg`-on-PATH probe result. Lazy — populated on the
-    /// first `:grep`. `None` = not probed yet, `Some(b)` = probed.
-    grep_rg_available: Option<bool>,
     /// The directory / shell this session was launched from. Used
-    /// wherever the tab needs a "where am I" fallback — `:grep` root,
-    /// explorer root, DAP launch cwd — instead of the process cwd,
+    /// wherever the tab needs a "where am I" fallback — explorer root, DAP launch cwd — instead of the process cwd,
     /// which under the daemon belongs to the server.
     ctx: SessionCtx,
     /// Shared document text, so a file open in several sessions shows
@@ -445,25 +432,6 @@ struct WatchPrompt {
     editing: Option<usize>,
 }
 
-/// `:grep` overlay state. None while the overlay is closed.
-struct GrepState {
-    pattern: String,
-    root: PathBuf,
-    hits: Vec<grep::GrepHit>,
-    cursor: usize,
-    status: GrepStatus,
-    /// True when the search task is using rg; False = in-process. Shown
-    /// in the overlay footer so the user knows which backend ran.
-    used_rg: bool,
-}
-
-#[derive(Clone, Debug)]
-enum GrepStatus {
-    Searching,
-    Done,
-    Error(String),
-}
-
 /// Modal popup state for the exception-filter toggle UI. Opened
 /// via `<leader> D x`; lists every filter the adapter announced,
 /// with Space / Enter toggling and `Esc` / `q` closing.
@@ -624,9 +592,6 @@ impl EditorTab {
             dap_active_exception_filters: BTreeSet::new(),
             dap_exception_picker: None,
             breakpoints,
-            grep_overlay: None,
-            grep_rx: None,
-            grep_rg_available: None,
             ctx,
             docs,
             workspace_dirty: false,
@@ -1372,16 +1337,14 @@ impl EditorTab {
             }
             return;
         }
-        // `:grep <pattern>` — project-wide search overlay. Empty
-        // pattern is rejected; the overlay reuses the global popup
-        // style and intercepts j/k/Enter/Esc.
-        if let Some(rest) = strip_prefix_word(cmd, ":grep") {
-            let pattern = rest.trim();
-            if pattern.is_empty() {
-                self.set_status(":grep needs a pattern".into(), StatusKind::Error);
-            } else {
-                self.start_grep(pattern.to_string());
-            }
+        // `:grep <pattern>` — the shell's workspace search modal, in
+        // Text mode, pre-filled. Bare `:grep` opens it empty.
+        if cmd == ":grep" || strip_prefix_word(cmd, ":grep").is_some() {
+            let pattern = strip_prefix_word(cmd, ":grep").unwrap_or("").trim();
+            self.pending_action = Some(TabAction::OpenSearch {
+                mode: SearchMode::Text,
+                query: (!pattern.is_empty()).then(|| pattern.to_string()),
+            });
             return;
         }
         // Phase C — explorer
@@ -1842,219 +1805,10 @@ impl EditorTab {
         self.workspace_save_silent(&name);
     }
 
-    /// Kick off a `:grep` search and open the overlay. Root is the
-    /// current project root if known, else the active buffer's
-    /// project root, else the cwd. Subsequent hits stream into the
-    /// overlay through `grep_rx`, drained at the top of `render`.
-    fn start_grep(&mut self, pattern: String) {
-        let root = self
-            .current_project_root
-            .clone()
-            .or_else(|| {
-                self.active_buffer()
-                    .map(|b| project_root_for_detail(&b.path).root)
-            })
-            .unwrap_or_else(|| self.ctx.cwd_buf());
-
-        let use_rg = *self
-            .grep_rg_available
-            .get_or_insert_with(grep::detect_rg);
-
-        let rx = grep::spawn_search(pattern.clone(), root.clone(), use_rg);
-        self.grep_rx = Some(rx);
-        self.grep_overlay = Some(GrepState {
-            pattern,
-            root,
-            hits: Vec::new(),
-            cursor: 0,
-            status: GrepStatus::Searching,
-            used_rg: use_rg,
-        });
-    }
-
-    /// Drain any pending search messages onto the open overlay.
-    /// No-op when there's no live search. Called from the top of
-    /// `render`, alongside DAP / LSP drains.
-    fn drain_grep(&mut self) {
-        let Some(rx) = self.grep_rx.as_ref() else { return };
-        let Some(overlay) = self.grep_overlay.as_mut() else {
-            // Receiver outlived the overlay (overlay closed while
-            // search was still running). Drop it.
-            self.grep_rx = None;
-            return;
-        };
-        let mut finished = false;
-        loop {
-            match rx.try_recv() {
-                Ok(grep::GrepMsg::Hit(h)) => overlay.hits.push(h),
-                Ok(grep::GrepMsg::Done) => {
-                    overlay.status = GrepStatus::Done;
-                    finished = true;
-                    break;
-                }
-                Ok(grep::GrepMsg::Error(e)) => {
-                    overlay.status = GrepStatus::Error(e);
-                    finished = true;
-                    break;
-                }
-                Err(std_mpsc::TryRecvError::Empty) => break,
-                Err(std_mpsc::TryRecvError::Disconnected) => {
-                    if matches!(overlay.status, GrepStatus::Searching) {
-                        overlay.status = GrepStatus::Done;
-                    }
-                    finished = true;
-                    break;
-                }
-            }
-        }
-        if finished {
-            self.grep_rx = None;
-        }
-    }
-
-    /// Handle one keypress while the `:grep` overlay is open. Returns
-    /// `true` if the event was consumed (called from the top of
-    /// `handle_event`).
-    fn handle_grep_key(&mut self, key: &KeyEvent) -> bool {
-        let Some(overlay) = self.grep_overlay.as_mut() else {
-            return false;
-        };
-        let n = overlay.hits.len();
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.grep_overlay = None;
-                self.grep_rx = None;
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                if n > 0 {
-                    overlay.cursor = (overlay.cursor + 1).min(n - 1);
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                overlay.cursor = overlay.cursor.saturating_sub(1);
-            }
-            KeyCode::Char('g') | KeyCode::Home => overlay.cursor = 0,
-            KeyCode::Char('G') | KeyCode::End => {
-                if n > 0 {
-                    overlay.cursor = n - 1;
-                }
-            }
-            KeyCode::PageDown => {
-                if n > 0 {
-                    overlay.cursor = (overlay.cursor + 10).min(n - 1);
-                }
-            }
-            KeyCode::PageUp => {
-                overlay.cursor = overlay.cursor.saturating_sub(10);
-            }
-            KeyCode::Enter => {
-                if let Some(hit) = overlay.hits.get(overlay.cursor).cloned() {
-                    self.grep_overlay = None;
-                    self.grep_rx = None;
-                    self.open_or_focus(hit.path);
-                    if let Some(buf) = self.active_buffer_mut() {
-                        let row = (hit.line as usize).saturating_sub(1);
-                        let col = (hit.col as usize).saturating_sub(1);
-                        buf.editor.cursor = edtui::Index2::new(row, col);
-                    }
-                }
-            }
-            _ => {}
-        }
-        true
-    }
-
-    fn render_grep_overlay(&self, frame: &mut Frame, area: Rect) {
-        let Some(overlay) = self.grep_overlay.as_ref() else { return };
-        let popup = centered(area, 80, 70);
-        frame.render_widget(ratatui::widgets::Clear, popup);
-        let backend_tag = if overlay.used_rg { "rg" } else { "in-proc" };
-        let title = format!(" :grep `{}` · {backend_tag} ", overlay.pattern);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(Style::default().fg(Color::LightCyan));
-        let inner = block.inner(popup);
-        frame.render_widget(block, popup);
-
-        let header_text = match &overlay.status {
-            GrepStatus::Searching => format!(
-                " {} hits so far · root {}",
-                overlay.hits.len(),
-                overlay.root.display()
-            ),
-            GrepStatus::Done => format!(
-                " {} hits · root {}",
-                overlay.hits.len(),
-                overlay.root.display()
-            ),
-            GrepStatus::Error(e) => format!(" error: {e}"),
-        };
-
-        let items: Vec<ListItem> = overlay
-            .hits
-            .iter()
-            .map(|h| {
-                let rel = h
-                    .path
-                    .strip_prefix(&overlay.root)
-                    .unwrap_or(&h.path)
-                    .display()
-                    .to_string();
-                let preview = truncate_preview(&h.preview, 80);
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!("{rel}:{}:{}", h.line, h.col),
-                        Style::default().fg(Color::LightCyan),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(preview, Style::default().fg(Color::Gray)),
-                ]))
-            })
-            .collect();
-
-        let layout = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Fill(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                header_text,
-                Style::default().fg(Color::DarkGray),
-            ))),
-            layout[0],
-        );
-        let mut state = ListState::default();
-        if !overlay.hits.is_empty() {
-            state.select(Some(overlay.cursor));
-        }
-        let list = List::new(items).highlight_style(
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::LightCyan)
-                .add_modifier(Modifier::BOLD),
-        );
-        frame.render_stateful_widget(list, layout[1], &mut state);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " j/k move · g/G top/bot · PgUp/PgDn · Enter open · Esc cancel ",
-                Style::default().fg(Color::DarkGray),
-            ))),
-            layout[2],
-        );
-    }
-}
-
-fn truncate_preview(s: &str, max: usize) -> String {
-    let trimmed = s.trim_start();
-    if trimmed.chars().count() <= max {
-        trimmed.to_string()
-    } else {
-        let mut out: String = trimmed.chars().take(max - 1).collect();
-        out.push('…');
-        out
+    /// The cursor of the active buffer, 0-based `(row, col)`.
+    pub fn cursor(&self) -> Option<(usize, usize)> {
+        let b = self.active_buffer()?;
+        Some((b.editor.cursor.row, b.editor.cursor.col))
     }
 }
 
@@ -2093,18 +1847,16 @@ impl Tab for EditorTab {
     fn poll(&mut self) -> bool {
         let jumped = self.consume_pending_jumps();
         self.drain_dap_events();
-        self.drain_grep();
         let synced = self.sync_shared_docs();
         if std::mem::take(&mut self.workspace_dirty) {
             self.flush_auto_workspace();
         }
         // Redraw if a jump or a cross-session edit landed, or while
-        // async work is live: a running debug session and an open grep
-        // overlay both stream results that need repainting, so keep
-        // drawing while either is active. An idle editor (static file,
-        // no debugger, no search) returns false → the shell skips its
-        // render, which is the whole point.
-        jumped || synced || self.dap_session.is_some() || self.grep_overlay.is_some()
+        // async work is live: a running debug session streams events
+        // that need repainting, so keep drawing while it's active. An
+        // idle editor (static file, no debugger) returns false → the
+        // shell skips its render, which is the whole point.
+        jumped || synced || self.dap_session.is_some()
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
@@ -2135,9 +1887,6 @@ impl Tab for EditorTab {
                 .split(body_area);
             self.render_empty(frame, v[0]);
             self.render_status(frame, v[1]);
-            if self.grep_overlay.is_some() {
-                self.render_grep_overlay(frame, area);
-            }
             return;
         }
 
@@ -2198,9 +1947,6 @@ impl Tab for EditorTab {
         if self.dap_exception_picker.is_some() {
             self.render_exception_picker(frame, area);
         }
-        if self.grep_overlay.is_some() {
-            self.render_grep_overlay(frame, area);
-        }
     }
 
     fn captures_input(&self) -> bool {
@@ -2213,19 +1959,11 @@ impl Tab for EditorTab {
             || self.explorer_focused
             || self.dap_picker.is_some()
             || self.dap_exception_picker.is_some()
-            || self.grep_overlay.is_some()
     }
 
     fn handle_event(&mut self, event: &Event) {
         let Event::Key(key) = event else { return };
         if !key.is_press() {
-            return;
-        }
-
-        // `:grep` overlay swallows every key while open (j/k navigate,
-        // Enter opens, Esc/q closes). Must come before any other chord
-        // dispatch so global / leader keys don't fire underneath.
-        if self.grep_overlay.is_some() && self.handle_grep_key(key) {
             return;
         }
 
@@ -2584,6 +2322,24 @@ impl Tab for EditorTab {
         self.open_or_focus(path.to_path_buf());
     }
 
+    /// Open `path` (switching auto-workspace like `open_path`) and put
+    /// the cursor at the 1-based `line` / `col`.
+    fn open_path_at(&mut self, path: &Path, line: Option<u32>, col: Option<u32>) {
+        self.open_path(path);
+        if let Some(line) = line
+            && let Some(buf) = self.active_buffer_mut()
+        {
+            let row = (line as usize).saturating_sub(1);
+            let col = col.map_or(0, |c| (c as usize).saturating_sub(1));
+            buf.editor.cursor = edtui::Index2::new(row, col);
+        }
+    }
+
+    /// The editor's project root is the workspace to search.
+    fn search_root(&self) -> Option<PathBuf> {
+        self.current_project_root.clone()
+    }
+
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
         if let Some(action) = self.pending_action.take() {
@@ -2733,14 +2489,11 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
-                title: "Editor — project search (:grep)",
+                title: "Editor — workspace search",
                 bindings: vec![
-                    (":grep <pattern>", "Search every file under the project root. Uses ripgrep when on PATH, in-process `ignore` + `regex` otherwise."),
-                    ("j / k · Down/Up", "Move cursor in the results overlay"),
-                    ("g / G", "Top / bottom of results"),
-                    ("PgUp / PgDn", "Jump 10 rows"),
-                    ("Enter", "Open the selected hit and jump the cursor"),
-                    ("Esc / q", "Close the overlay (cancels an in-flight search)"),
+                    ("<leader> f", "Workspace search modal — Files mode (fuzzy path)"),
+                    ("<leader> /", "Workspace search modal — Text mode (grep)"),
+                    (":grep <pattern>", "Workspace search modal in Text mode, pre-filled with <pattern>"),
                 ],
             },
             HelpSection {
@@ -2839,9 +2592,7 @@ impl Tab for EditorTab {
         let buf = self.active_buf_idx().and_then(|i| self.buffers.get(i));
         let mode = buf.map_or(edtui::EditorMode::Normal, |b| b.editor.mode);
         let command_open = self.command.is_some() || buf.is_some_and(|b| b.command.is_some());
-        let pickers_open = self.dap_picker.is_some()
-            || self.dap_exception_picker.is_some()
-            || self.grep_overlay.is_some();
+        let pickers_open = self.dap_picker.is_some() || self.dap_exception_picker.is_some();
         if !can_pin_leader(self.layout.is_some(), mode, command_open, pickers_open) {
             return false;
         }
@@ -2883,6 +2634,8 @@ impl Tab for EditorTab {
 /// kept under ~28 chars so a column still fits a narrow terminal.
 const LEADER_TREE: &[(&str, &str)] = &[
     ("?", "keybinding help"),
+    ("f", "search files"),
+    ("/", "search text"),
     ("c", "cycle chat pane"),
     ("s", "cycle inline terminal"),
     ("i", "focus chat input"),
@@ -2949,6 +2702,22 @@ impl EditorTab {
             // the reference is unreachable without a chord of our own.
             KeyCode::Char('?') => {
                 self.pending_action = Some(TabAction::OpenHelp);
+                true
+            }
+            // `<leader> f` / `<leader> /` — the shell's workspace search
+            // modal (Files / Text). Same chords as the shell's own.
+            KeyCode::Char('f') => {
+                self.pending_action = Some(TabAction::OpenSearch {
+                    mode: SearchMode::Files,
+                    query: None,
+                });
+                true
+            }
+            KeyCode::Char('/') => {
+                self.pending_action = Some(TabAction::OpenSearch {
+                    mode: SearchMode::Text,
+                    query: None,
+                });
                 true
             }
             // `<leader> o` — toggle the debug-output panel that
@@ -6314,6 +6083,15 @@ mod which_key_tests {
         assert_eq!(sheet.title, ", D  debug");
     }
 
+    /// Plan test 12 (editor half): the search chords are on the sheet.
+    #[test]
+    fn leader_f_and_slash_are_on_the_editor_sheet() {
+        let sheet = leader_sheet(' ', false, &[]);
+        let row = |k: &str| sheet.entries.iter().find(|e| e.key == k).map(|e| e.desc.clone());
+        assert_eq!(row("f").as_deref(), Some("search files"));
+        assert_eq!(row("/").as_deref(), Some("search text"));
+    }
+
     #[test]
     fn every_leader_chord_is_declared() {
         // The tree is the sheet's source of truth, so a chord added to
@@ -6323,7 +6101,7 @@ mod which_key_tests {
             .iter()
             .map(|(c, _)| c.split_whitespace().next().unwrap())
             .collect();
-        for want in ["c", "s", "i", "e", "z", "d", "a", "n", "p", "o", "Tab", "1-9", "h/j/k/l"] {
+        for want in ["c", "s", "i", "e", "z", "d", "a", "n", "p", "o", "f", "/", "Tab", "1-9", "h/j/k/l"] {
             assert!(top.contains(&want), "`{want}` missing from LEADER_TREE");
         }
         assert!(LEADER_TREE.iter().all(|(_, d)| d.chars().count() <= 28));

@@ -56,6 +56,9 @@ pub enum Action {
     /// `<leader>` sheet when nothing is). Pressing it again closes it.
     /// Bound as `"which_key.pin"`; also the palette word `keys`.
     WhichKey,
+    /// Open the workspace search modal in Files mode (F3 built-in).
+    /// Bound as `"search"`.
+    Search,
 }
 
 /// Loaded keymap. Lookups are by `(KeyCode, KeyModifiers)` — we strip
@@ -164,6 +167,7 @@ const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps — additive overlay on t
 #   tab.1 .. tab.9    — jump to tab N
 #   palette           — open the cross-app command palette (Alt+P built-in)
 #   which_key.pin     — pin the which-key chord sheet (palette word `keys`)
+#   search            — workspace search modal, Files mode (F3 built-in)
 #
 # Per-tab keys (vim motions, `:wq`, fold chords, the diff pane's `za`,
 # the editor's `<leader> e`, etc.) are NOT remappable from this file —
@@ -319,9 +323,10 @@ fn parse_action(s: &str) -> Result<Action, String> {
         "tab.prev" => Action::TabPrev,
         "palette" => Action::Palette,
         "which_key.pin" => Action::WhichKey,
+        "search" => Action::Search,
         other => {
             return Err(format!(
-                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / palette / which_key.pin)"
+                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / palette / which_key.pin / search)"
             ));
         }
     })
