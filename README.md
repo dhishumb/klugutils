@@ -231,6 +231,11 @@ reviewer = "ollama"
 
 ### Install from a release
 
+> **The supported way to install and upgrade is to [build from
+> source](#build-from-source)** — clone, check out a tag, run
+> `./scripts/install.sh`. Prebuilt tarballs stopped at v2.0.1; later
+> versions are tags only.
+
 Prebuilt binary, no Rust toolchain needed. Tarballs are attached to
 each tagged release at
 <https://github.com/dhishumb/kludge/releases> — built **locally by
@@ -255,7 +260,7 @@ Windows, …), use the [build-from-source](#build-from-source) path
 
 ```sh
 # 1. Download + verify.
-VERSION=3.2.0
+VERSION=2.0.1   # last release with prebuilt tarballs
 TRIPLE=aarch64-apple-darwin
 curl -L -O https://github.com/dhishumb/kludge/releases/download/v${VERSION}/kludge-${VERSION}-${TRIPLE}.tar.gz
 curl -L -O https://github.com/dhishumb/kludge/releases/download/v${VERSION}/kludge-${VERSION}-${TRIPLE}.tar.gz.sha256
@@ -277,7 +282,7 @@ Confirm:
 
 ```sh
 kludge --version
-# → kludge 2.0.0
+# → kludge 2.0.1
 ```
 
 For a guided first-run setup (profile name, embedding backend,
@@ -299,7 +304,7 @@ to `<path>.bak` first).
 ```sh
 git clone https://github.com/dhishumb/kludge
 cd kludge
-git checkout v3.2.0           # optional — pin to the latest tagged release
+git checkout v3.3.0           # optional — pin to the latest tagged release
 ./scripts/install.sh          # builds release + installs to ~/.local/bin
 ```
 
@@ -311,7 +316,7 @@ If you'd rather run without installing:
 
 ```sh
 cargo run --release           # builds + launches
-./target/release/kludge --version   # → kludge 3.2.0
+./target/release/kludge --version   # → kludge 3.3.0
 ```
 
 Override script behaviour:
@@ -500,8 +505,8 @@ jump to [Troubleshooting](#troubleshooting).
 Press `?` at any time for the keybinding modal — it always knows the
 current bindings, including any chord/widget context. From a tab that
 captures input (an editor buffer, an HTTP field, the notes editor) a
-bare `?` is text, so use `F1`, `Alt+?` or `<leader> ?` instead — all
-three open the same modal. It opens in
+bare `?` is text, so use `F1` or `<leader> ?` instead — both
+open the same modal. It opens in
 browse mode: `j`/`k` move, `h`/`l` (or `Tab`) switch category, `q`
 closes. Press `/` for the search prompt on the bottom line: every
 binding in every category is fuzzy-ranked with the matched characters
@@ -523,14 +528,15 @@ These work from any tab when no widget is capturing input.
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
 | `?`            | Searchable keybinding modal (categories · fuzzy · semantic) |
-| `F1` / `Alt+?` | Same modal, from anywhere — including inside an editor buffer |
+| `F1`           | Same modal, from anywhere — including inside an editor buffer |
 | `<leader> ?`   | Same modal — the chord the editor answers too |
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs                                          |
 | `1`–`9`        | Jump to tab N                                       |
-| `Alt+1`–`Alt+9`| Jump to tab N — works even from inside an editor buffer |
-| `Alt+Tab` / `Alt+S-Tab` | Cycle tabs from anywhere                    |
-| `Alt+P`        | Open the cross-app command palette (works from anywhere) |
+| `<leader> 1`–`9` | Jump to tab N — the editor answers it from inside a buffer too |
+| `F3` / `<leader> f` | Workspace search, Files mode (`F3` works from anywhere) |
+| `<leader> /`   | Workspace search, Text mode                         |
+| `F4`           | Open the cross-app command palette (works from anywhere) |
 | `i`            | Focus chat input                                    |
 | `Esc`          | Leave chat / modal / focused widget                 |
 | `\`            | Cycle chat pane: collapsed → normal → maximized     |
@@ -538,13 +544,15 @@ These work from any tab when no widget is capturing input.
 | `!`            | Suspend kludge to `$SHELL`; exit shell to return    |
 | `~`            | Toggle the system / process popup                   |
 
-There are intentionally **no `Ctrl-*` shortcuts** — kludge is meant to
-run inside a terminal multiplexer, and Ctrl combos collide with the
-multiplexer's own keymap.
+There are intentionally **no `Ctrl-*` or `Alt-*` shortcuts** — Ctrl
+combos collide with a terminal multiplexer's keymap and Alt combos with
+tiling window managers (AeroSpace). Global keys are F-keys or
+`<leader>` chords; the debugger owns `F5` and `F8`–`F11`. To leave a
+tab that is capturing input, press `Esc` first.
 
 ### Command palette
 
-`Alt+P` opens a fuzzy palette listing every app action (help,
+`F4` opens a fuzzy palette listing every app action (help,
 focus chat, cycle terminal, quit, …), every tab (jump to N),
 and every chat slash-command (`!index`, `!agent`, `!ship`, …).
 Type to filter (case-insensitive substring; matches on the

@@ -4,6 +4,70 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] — 2026-09-22
+
+### Added
+
+- **Workspace search.** One panel over any tab — `F3`, `<leader> f`,
+  `<leader> /`, the palette, or `:grep <pat>` — searching the active
+  tab's workspace (the editor's project, the Files tab's directory,
+  the Git tab's repo). `Tab` / `S-Tab` cycle four modes and keep the
+  query:
+  - **Files** — fuzzy path match on every keystroke, matched
+    characters highlighted.
+  - **Text** — `rg` when on `$PATH`, in-process otherwise; a query
+    that isn't a valid regex is searched literally.
+  - **Semantic** — the coder index, filtered to this workspace.
+  - **Ask** — retrieves snippets and asks your agent
+    (`[search] ask_agent`, else the chat default). The answer streams
+    into the preview, cited sources fill the list, and it never enters
+    the shared chat unless you press `F2`, which queues question,
+    answer and sources as context for your next chat message.
+
+  Results on the left, a highlighted preview on the right (stacked
+  in narrow windows); `Enter` opens the selection in the Editor at its
+  line. Everything runs off the render path; an idle panel draws
+  nothing.
+- **Syntax highlighting for many more languages.** bat's grammar set
+  (via `two-face`) adds TOML, TypeScript, Dockerfile and more, and
+  files without an extension resolve by name or shebang (`Makefile`,
+  `.bashrc`, `#!/usr/bin/env bash`). Notes highlight as Markdown.
+- `<leader> 1`–`9` jumps to a tab from every tab, not just the editor.
+- `Esc` in normal mode closes a clean buffer in the Files tab's inline
+  editor and the Notes editor; with unsaved changes it stays open and
+  says `:wq` / `:q!`.
+
+### Changed
+
+- **Highlighting keeps state across lines**, so Python docstrings,
+  block comments, multi-line strings and fenced Markdown code no
+  longer lose their colour after the first line. `**bold**` and
+  `*italic*` render as such.
+- Diagnostic, breakpoint and decoration highlights now layer over the
+  token colour instead of replacing it.
+- The Files tab preview uses the editor's dracula theme.
+- `:grep` opens the workspace search in Text mode; the editor's old
+  grep overlay is gone.
+- Command palette moves to `F4`.
+- Leaving an untouched note (`Esc`, `:q` or `:wq`) no longer re-saves
+  it, so it keeps its place in the list and `n` then `Esc` doesn't
+  create an "Untitled" note.
+- `Space` followed by `f`, `/` or a digit on the Files tab is now the
+  leader chord (search / jump tab) rather than "mark, then key".
+
+### Removed
+
+- **All built-in Alt shortcuts** — `Alt+?`, `Alt+/`, `Alt+P`,
+  `Alt+1`–`9`, `Alt+Tab`, `Alt+S-Tab` — because Alt combos collide
+  with tiling window managers (AeroSpace). Use `F1`, `F4`,
+  `<leader> 1`–`9`, or `Esc` then `Tab` / a digit. Alt keys typed into
+  the inline terminal still reach your shell, and `alt+` bindings in
+  `~/.kludge/keymaps.toml` still work.
+
+### Upgrading
+
+Pull, check out `v3.3.0`, and run `./scripts/install.sh --upgrade`.
+
 ## [3.2.0] — 2026-09-19
 
 ### Added
