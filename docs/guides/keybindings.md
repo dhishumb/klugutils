@@ -12,14 +12,14 @@ shows the same data, scoped to the current focused widget.
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
 | `?`            | Searchable keybinding modal — `j`/`k` move, `h`/`l` switch category, `/` fuzzy-searches with highlights (`Enter` keeps the hits, `Esc` clears), `q` closes |
-| `F1` / `Alt+?` | The same modal, from **anywhere** — a bare `?` is typed as text inside an editor buffer / HTTP field / notes editor (`Alt+/` is accepted too) |
+| `F1`           | The same modal, from **anywhere** — a bare `?` is typed as text inside an editor buffer / HTTP field / notes editor |
 | `<leader> ?`   | The same modal — the shell and the editor both answer this chord |
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs (Files · HTTP · Editor · Git · DB · Notes) |
 | `1`–`9`        | Jump to tab N                                       |
-| `Alt+1`–`Alt+9`| Jump to tab N — works even from inside an editor buffer |
-| `Alt+Tab` / `Alt+S-Tab` | Cycle tabs from anywhere                    |
-| `Alt+P`        | Cross-app command palette (App / Tab / Chat entries) |
+| `<leader> 1`–`9` | Jump to tab N — also from an editor buffer in normal mode |
+| `F3`           | Workspace search modal, from anywhere               |
+| `F4`           | Cross-app command palette (App / Tab / Chat entries), from anywhere |
 | `i`            | Focus chat input                                    |
 | `Esc`          | Leave chat / terminal focus                         |
 | `<leader> c`   | Cycle chat pane: collapsed → normal → maximized (alias: `\`) |

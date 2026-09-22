@@ -11,11 +11,15 @@
 //!
 //! ```toml
 //! [global]
-//! "F1"      = "help"
-//! "Alt+1"   = "tab.1"
-//! "Ctrl+P"  = "tab.1"
-//! "Ctrl+\\" = "chat.cycle"
+//! "F2"      = "chat.focus"
+//! "F6"      = "tab.prev"
+//! "F7"      = "tab.next"
 //! ```
+//!
+//! kludge itself ships no Ctrl or Alt bindings (zellij and the window
+//! manager own those) and the parser still accepts `Ctrl+` / `Alt+` for
+//! *your* bindings. Prefer F-keys: they fire even from input-capturing
+//! tabs. Avoid F5 and F8–F11 — the editor's debugger owns them.
 //!
 //! Keys: `A-Z`, `0-9`, `F1`-`F12`, `Enter`/`Tab`/`Esc`/`Space`/`Backspace`,
 //! `Up`/`Down`/`Left`/`Right`, `Home`/`End`, `PgUp`/`PgDn`, `Insert`/`Delete`,
@@ -48,9 +52,9 @@ pub enum Action {
     TabNext,
     TabPrev,
     Tab(u8),
-    /// Open the cross-app command palette (Alt+P built-in). User
-    /// keymaps can bind this with `"palette"` so a remap to e.g.
-    /// `Ctrl+Space` works without losing the default.
+    /// Open the cross-app command palette (F4 built-in). User
+    /// keymaps can bind this with `"palette"` so a remap to another
+    /// F-key works without losing the default.
     Palette,
     /// Pin the which-key sheet for the level that's pending (or the
     /// `<leader>` sheet when nothing is). Pressing it again closes it.
@@ -154,6 +158,11 @@ const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps — additive overlay on t
 #   plus any single punctuation char (/, \, ,, ;, ., etc.)
 # Modifiers joined with `+`: Ctrl, Alt, Shift  (any order, any case)
 #
+# kludge ships no Ctrl / Alt bindings — zellij owns Ctrl and the window
+# manager (AeroSpace) owns Alt. Prefer F-keys: they fire even from tabs
+# that capture input (an editor buffer, an HTTP field). Avoid F5 and
+# F8-F11: the editor's debugger owns them.
+#
 # Actions:
 #   help              — toggle the `?` help overlay
 #   process           — toggle the `~` system / process popup
@@ -165,7 +174,7 @@ const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps — additive overlay on t
 #   tab.next          — next kludge tab
 #   tab.prev          — previous kludge tab
 #   tab.1 .. tab.9    — jump to tab N
-#   palette           — open the cross-app command palette (Alt+P built-in)
+#   palette           — open the cross-app command palette (F4 built-in)
 #   which_key.pin     — pin the which-key chord sheet (palette word `keys`)
 #   search            — workspace search modal, Files mode (F3 built-in)
 #
@@ -193,23 +202,24 @@ const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps — additive overlay on t
 # "7"         = "tab.7"
 # "8"         = "tab.8"
 # "9"         = "tab.9"
+# "F1"        = "help"
+# "F3"        = "search"
+# "F4"        = "palette"
+#
+# Not remappable here, but built in: `<leader> 1..9` jumps to tab N,
+# `<leader> c` / `<leader> s` cycle chat / terminal, `<leader> ?` help.
 
 # ── Common additions (uncomment / edit to enable) ──
 #
-# F1 as a help shortcut on terminals where `?` is awkward:
-# "F1"     = "help"
+# F2 to focus chat from anywhere, even inside an editor buffer:
+# "F2"     = "chat.focus"
 #
-# Alt+number for tab nav alongside the plain digits:
-# "Alt+1"  = "tab.1"
-# "Alt+2"  = "tab.2"
-# "Alt+3"  = "tab.3"
-# "Alt+4"  = "tab.4"
-# "Alt+5"  = "tab.5"
+# F6 / F7 to step through tabs from anywhere:
+# "F6"     = "tab.prev"
+# "F7"     = "tab.next"
 #
-# Ctrl+P / Ctrl+N to step through tabs (note: many terminals send
-# Ctrl+P as plain Char('p') with CONTROL — should still match):
-# "Ctrl+N" = "tab.next"
-# "Ctrl+P" = "tab.prev"
+# F12 for the system / process popup:
+# "F12"    = "process"
 
 [global]
 "#;

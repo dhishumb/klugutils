@@ -133,6 +133,18 @@ impl ChatView {
             ..Default::default()
         }
     }
+
+    /// Queue `a` as context for this session's next turn. Per view, so
+    /// nothing reaches the shared transcript until the user sends.
+    pub fn queue_attachment(&mut self, a: Attachment) {
+        self.pending_attachments.push(a);
+    }
+
+    /// Context queued for this session's next turn.
+    #[cfg(test)]
+    pub fn pending_attachments(&self) -> &[Attachment] {
+        &self.pending_attachments
+    }
 }
 
 pub struct ChatPane {

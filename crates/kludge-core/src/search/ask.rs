@@ -364,6 +364,44 @@ impl AskState {
     }
 }
 
+/// True when F2 may send the Ask to chat: the answer is finished
+/// (`Done` — not streaming, not failed), is a real answer rather than a
+/// degraded-state line, and has text.
+pub fn can_send_to_chat(st: &AskState) -> bool {
+    st.status == AskStatus::Done
+        && st.message.is_none()
+        && st.last_asked.is_some()
+        && !st.answer.trim().is_empty()
+}
+
+/// The context F2 queues for this session's next chat turn: the
+/// question, the answer, and each cited source as `[n] path:start-end`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskContext {
+    pub label: String,
+    pub body: String,
+}
+
+/// Build the [`AskContext`] for a finished Ask, or `None` when
+/// [`can_send_to_chat`] says no.
+pub fn chat_context(st: &AskState) -> Option<AskContext> {
+    if !can_send_to_chat(st) {
+        return None;
+    }
+    let q = st.last_asked.as_deref().unwrap_or_default();
+    let mut body = format!("Question: {q}\n\nAnswer:\n{}\n", st.answer.trim_end());
+    if !st.sources.is_empty() {
+        body.push_str("\nSources:\n");
+        for (i, h) in st.sources.iter().enumerate() {
+            body.push_str(&format!("[{}] {}:{}-{}\n", i + 1, h.path, h.start_line, h.end_line));
+        }
+    }
+    Some(AskContext {
+        label: format!("search ask: {q}"),
+        body,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +451,48 @@ mod tests {
         assert!(!should_submit("how", Some("how")));
         assert!(!should_submit("how ", Some("how")));
         assert!(should_submit("how now", Some("how")));
+    }
+
+    fn done(answer: &str, sources: Vec<Hit>) -> AskState {
+        AskState {
+            last_asked: Some("where is it?".into()),
+            answer: answer.into(),
+            sources,
+            status: AskStatus::Done,
+            ..AskState::default()
+        }
+    }
+
+    #[test]
+    fn send_to_chat_only_once_a_real_answer_is_done() {
+        assert!(can_send_to_chat(&done("in app.rs [1]", vec![hit(0, 3)])));
+        // Idle / streaming / failed: no.
+        assert!(!can_send_to_chat(&AskState::default()));
+        let mut st = done("partial", vec![]);
+        st.status = AskStatus::Working;
+        assert!(!can_send_to_chat(&st));
+        st.status = AskStatus::Failed("boom".into());
+        assert!(!can_send_to_chat(&st));
+        // Done but degraded (no index / no agent), or empty: no.
+        let mut st = done("", vec![]);
+        assert!(!can_send_to_chat(&st));
+        st.answer = "x".into();
+        st.message = Some("no index".into());
+        assert!(!can_send_to_chat(&st));
+    }
+
+    #[test]
+    fn the_chat_context_carries_question_answer_and_source_refs() {
+        let st = done("It is in f0 [1] and f1 [2].", vec![hit(0, 3), hit(1, 5)]);
+        let c = chat_context(&st).expect("sendable");
+        assert_eq!(c.label, "search ask: where is it?");
+        assert!(c.body.contains("Question: where is it?"), "{}", c.body);
+        assert!(c.body.contains("It is in f0 [1] and f1 [2]."), "{}", c.body);
+        assert!(c.body.contains("[1] src/f0.rs:10-12\n"), "{}", c.body);
+        assert!(c.body.contains("[2] src/f1.rs:10-14\n"), "{}", c.body);
+        let mut st = st;
+        st.status = AskStatus::Working;
+        assert!(chat_context(&st).is_none());
     }
 
     /// Plan test 9: an echo agent's tokens stream into the answer and

@@ -230,14 +230,14 @@ mod tests {
     #[test]
     fn lowercase_sorts_before_its_shifted_twin_then_named_then_modified() {
         let tree: &[(&str, &str)] = &[
-            ("Alt+p", "palette"),
+            ("S-Tab", "previous pane"),
             ("Tab", "next pane"),
             ("D", "debug"),
             ("d", "definition"),
             ("h/j/k/l", "focus pane"),
         ];
         let rows = which_key_rows(tree, &[], &[]);
-        assert_eq!(keys(&rows), vec!["d", "D", "h/j/k/l", "Tab", "Alt+p"]);
+        assert_eq!(keys(&rows), vec!["d", "D", "h/j/k/l", "Tab", "S-Tab"]);
     }
 
     #[test]

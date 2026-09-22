@@ -41,7 +41,9 @@ sibling files without leaving the editor works.
 
 While `I`-style inline editing is active the tab "captures input":
 global shortcuts (`q`, `i`, `Tab`, `1`..`9`) are all forwarded to
-the editor. Use `Alt+N` to escape.
+the editor. Leave it with `:q` (`:wq` / `ZZ` to save, `:q!` / `ZQ` to
+discard); then the digits work again. `F1` / `F3` / `F4` still fire
+from inside it. (There are no Alt escapes — AeroSpace owns Alt.)
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |

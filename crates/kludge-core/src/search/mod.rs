@@ -29,6 +29,7 @@ use kludge_tab_api::SearchMode;
 use ratatui::style::Style;
 
 pub use ask::AskDeps as SearchDeps;
+pub use ask::AskContext;
 use ask::{AskState, should_submit};
 use files::{Ranked, Ranker, WalkMsg};
 use grep::{GrepHit, GrepMsg};
@@ -52,6 +53,9 @@ pub enum SearchKeyOutcome {
     Close,
     /// Close the modal and open this in the Editor tab.
     Open(OpenTarget),
+    /// Close the modal, focus chat, and queue this Ask as context for
+    /// the session's next turn (`F2` on a finished answer).
+    SendToChat(AskContext),
 }
 
 /// A selection to open: an absolute path and a 1-based position.
@@ -593,13 +597,23 @@ impl SearchModal {
                     None => SearchKeyOutcome::Consumed,
                 };
             }
+            // F2 on a finished Ask hands it to chat. Anywhere else it is
+            // swallowed, so the user's own F2 mapping doesn't fire under
+            // the modal.
+            KeyCode::F(2) => {
+                if self.mode == SearchMode::Ask
+                    && let Some(c) = ask::chat_context(&self.ask)
+                {
+                    return SearchKeyOutcome::SendToChat(c);
+                }
+            }
             KeyCode::Backspace => {
                 if self.query.pop().is_some() {
                     self.on_edit(now);
                 }
             }
-            // No Ctrl / Alt bindings (zellij), and Alt+digit is swallowed
-            // rather than typed or passed on.
+            // No Ctrl / Alt bindings (zellij / AeroSpace): a modified
+            // character is swallowed rather than typed or passed on.
             KeyCode::Char(_)
                 if key
                     .modifiers
@@ -611,6 +625,11 @@ impl SearchModal {
             _ => {}
         }
         SearchKeyOutcome::Consumed
+    }
+
+    /// True when `F2` would send the Ask to chat — drives the footer hint.
+    pub fn can_send_to_chat(&self) -> bool {
+        self.mode == SearchMode::Ask && ask::can_send_to_chat(&self.ask)
     }
 
     fn submit_ask(&mut self) {

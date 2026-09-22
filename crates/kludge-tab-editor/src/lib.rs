@@ -1156,8 +1156,7 @@ impl EditorTab {
         }
         // Top-level kludge tab navigation. Mirrors vim's
         // `:tabnext` / `:tabprev` so the user can switch tabs from
-        // inside an open buffer without learning Alt+N or the
-        // leader chord. `:tab N` jumps to tab N (1-indexed).
+        // inside an open buffer without learning the leader chord. `:tab N` jumps to tab N (1-indexed).
         if cmd == ":tn" || cmd == ":tabn" || cmd == ":tabnext" {
             self.pending_action = Some(TabAction::CycleTab(1));
             return;
@@ -2415,7 +2414,6 @@ impl Tab for EditorTab {
             ];
         }
         let mut h = vec![
-            ("Alt+N", "tab N"),
             ("<ldr>N", "tab N"),
             ("Tab", "cycle buf"),
             ("<ldr>hjkl", "focus pane"),
@@ -2514,9 +2512,8 @@ impl Tab for EditorTab {
             HelpSection {
                 title: "Editor — top-level tab nav",
                 bindings: vec![
-                    ("Alt+1..Alt+9", "Jump to top-level kludge tab N (works from inside a buffer)"),
-                    ("Alt+Tab / Alt+S-Tab", "Cycle top-level tabs"),
-                    ("<leader> 1..9", "Same — vim-flavoured alternative if Alt is unbound in your terminal"),
+                    ("<leader> 1..9", "Jump to top-level kludge tab N (works from inside a buffer, normal mode)"),
+                    ("F4", "Cross-app command palette (works from insert mode too)"),
                     (":tab N", "Jump to top-level tab N (1-indexed) via ex command"),
                     (":tn / :tabn / :tabnext", "Next top-level tab"),
                     (":tp / :tabp / :tabprev", "Previous top-level tab"),

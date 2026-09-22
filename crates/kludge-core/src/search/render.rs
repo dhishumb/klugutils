@@ -211,7 +211,11 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
         }
     };
     let left = format!(" {count} · {} · {timing}", m.backend());
-    let keys = "Tab mode · ↑↓ select · S-↑↓ scroll · ⏎ open · Esc close ";
+    let keys = if m.can_send_to_chat() {
+        "F2 send to chat · Tab mode · ↑↓ select · S-↑↓ scroll · ⏎ open · Esc close "
+    } else {
+        "Tab mode · ↑↓ select · S-↑↓ scroll · ⏎ open · Esc close "
+    };
     let gap = (width as usize).saturating_sub(left.chars().count() + keys.chars().count());
     let mut spans = vec![Span::styled(left, Style::default().fg(Color::Gray))];
     if gap > 0 {

@@ -1,4 +1,4 @@
-//! Cross-app command palette (Alt+P).
+//! Cross-app command palette (F4).
 //!
 //! Single overlay listing every globally-addressable action so users
 //! can launch things without remembering tab-specific chords. Three
@@ -172,12 +172,12 @@ pub fn build_entries(
         },
         PaletteEntry {
             label: "Tab — next".into(),
-            hint: "Tab / Alt+Tab".into(),
+            hint: "Tab (Esc first from an input-capturing tab)".into(),
             kind: PaletteKind::App(Action::TabNext),
         },
         PaletteEntry {
             label: "Tab — previous".into(),
-            hint: "Shift+Tab / Alt+Shift+Tab".into(),
+            hint: "Shift+Tab".into(),
             kind: PaletteKind::App(Action::TabPrev),
         },
         PaletteEntry {
@@ -202,7 +202,7 @@ pub fn build_entries(
     for (i, name) in tab_names.iter().enumerate() {
         out.push(PaletteEntry {
             label: format!("Tab {}: {name}", i + 1),
-            hint: format!("Alt+{}", i + 1),
+            hint: format!("{n} / <leader> {n}", n = i + 1),
             kind: PaletteKind::Tab(i),
         });
     }

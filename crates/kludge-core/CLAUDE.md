@@ -184,12 +184,13 @@ auto-workspace before snapshotting the project root, closing the
 "open project, edit a file, quit without project-switching" gap
 that pre-v2 lost.
 
-## Command palette (`Alt+P`)
+## Command palette (`F4`)
 
 Cross-app launcher overlay. Available from anywhere (including
-inside an editor buffer — Alt-modified keys bypass the
-`captures_input` check, same as Alt+1..9). Lists every globally
-addressable thing:
+inside an editor buffer — `F4` is in the shell's `GLOBAL_KEYS` table,
+checked ahead of the `captures_input` branch, same as F1 / F3). There
+are no Alt or Ctrl built-ins: AeroSpace owns Alt, zellij owns Ctrl.
+Lists every globally addressable thing:
 
 - **App actions** — the `Action` enum in `keymaps.rs`: help,
   process popup, focus chat, cycle chat/terminal, suspend to shell,
@@ -203,7 +204,7 @@ addressable thing:
 
 | Key                  | Action                                  |
 | -------------------- | --------------------------------------- |
-| `Alt+P`              | Open the palette                         |
+| `F4`                 | Open the palette                         |
 | type                 | Filter (case-insensitive substring; label beats hint) |
 | `↑` / `↓`            | Navigate                                 |
 | `PgUp` / `PgDn`      | Jump 10 rows                             |
@@ -253,10 +254,11 @@ modal on `Close`.
 
 A bare `?` only reaches the shell from a tab that doesn't capture
 input — inside an editor buffer, an HTTP field or the notes editor it
-is text. `F1` and `Alt+?` (`Alt+/` too, since `?` is Shift-`/` on most
-layouts) are the routes that survive a text input; they're checked in
-`handle_event_inner` ahead of the `captures_input()` branch, by the
-pure `is_global_help_key`. `<leader> ?` is the third: the shell
+is text. `F1` is the route that survives a text input; it's checked in
+`handle_event_inner` ahead of the `captures_input()` branch, through
+the `GLOBAL_KEYS` table (`global_key`). The old `Alt+?` / `Alt+/`
+routes are gone — Alt belongs to the window manager. `<leader> ?` is
+the second: the shell
 resolves it through `resolve_leader` → `LeaderOutcome::Help`, and the
 editor — which owns `<leader>` while a buffer is open — posts
 `TabAction::OpenHelp` for the same chord.
@@ -291,7 +293,7 @@ ollama down, model missing) silently leaves the modal fuzzy-only.
 | Key                  | Mode   | Action                               |
 | -------------------- | ------ | ------------------------------------ |
 | `?`                  | —      | Open (also `Action::Help`, `:help` in the editor) |
-| `F1`, `Alt+?` / `Alt+/` | —    | Open from **anywhere**, including tabs that capture input |
+| `F1`                 | —      | Open from **anywhere**, including tabs that capture input |
 | `<leader> ?`         | —      | Open — shell chord; the editor posts `TabAction::OpenHelp` for the same chord |
 | `j` / `k`, `↓` / `↑`   | browse | Move cursor                          |
 | `h` / `l`, `←` / `→`   | browse | Previous / next category             |
@@ -317,9 +319,8 @@ on `ChatPane` / `Services`: every result answers "for whom?".
 **Opening.** `<leader> f` (Files) and `<leader> /` (Text) — the shell
 resolves them in `resolve_leader`; the editor, which owns the leader
 with a buffer open, posts `TabAction::OpenSearch` for the same chords.
-`F3` opens Files from anywhere (`is_global_search_key`, checked next to
-F1 — an F-key because Ctrl collides with zellij and Alt with
-AeroSpace). Also the palette entry and the `search` keymap action.
+`F3` opens Files from anywhere (`GLOBAL_KEYS`, next to F1 and F4 — an
+F-key because Ctrl collides with zellij and Alt with AeroSpace). Also the palette entry and the `search` keymap action.
 `:grep <pat>` opens Text mode pre-filled.
 
 **The root** is fixed at open and shown top-right: the active tab's
@@ -340,12 +341,28 @@ selected repo), else `find_repo_root(ctx.cwd())`. Never the process cwd.
 | `↑` / `↓` · `PgUp` / `PgDn` | Move the selection |
 | `S-↑` / `S-↓` | Scroll the preview |
 | `Enter` | Open in the Editor at the line (`TabAction::OpenAt` semantics). In Ask: submit when the question changed (`should_submit`), else open the selected source |
+| `F2` (Ask) | Once the answer is `Done`: close, focus chat, and queue the question, answer and sources as context for this session's next turn |
 | `Esc` | Close |
 
 The modal owns **every** key while open (checked in
 `handle_event_inner` right after the palette), so `q`, digits, the
-leader, F1 and Alt chords don't leak to the shell or the tab. There are
-no Ctrl bindings.
+leader, F-keys and modified keys don't leak to the shell or the tab.
+There are no Ctrl or Alt bindings.
+
+**Ask → chat (`F2`).** `ask::can_send_to_chat` is true only for a
+finished answer: status `Done` (not `Working`, not `Failed`), not a
+degraded-state line, non-empty. Then `F2` returns
+`SearchKeyOutcome::SendToChat(AskContext)` — label `search ask: <q>`,
+body `Question: …` / `Answer: …` / `Sources:` with one `[n]
+path:start-end` per cited hit — and the shell closes the modal, pushes
+it as an `Attachment::Text` onto **this session's** `ChatView` queue
+(`ChatView::queue_attachment`, the `@`-picker's queue) and focuses the
+chat input, which shows `[1 attachment(s) queued …]`. It never touches
+`ChatPane` or its lock: nothing enters the shared transcript until the
+user sends, and other sessions see nothing queued. Anywhere else (other
+modes, still streaming, failed) `F2` is swallowed, so the user's own
+`F2 = chat.focus` mapping never fires under the modal. The footer shows
+`F2 send to chat` while it's available.
 
 **Threading — rules worth keeping:**
 
@@ -382,10 +399,11 @@ under 100 columns; footer: count · backend (`nucleo` / `rg` / `in-proc`
 
 Tests: the pure helpers (`Ranker::rank`, `text_pattern`, `due` /
 `should_fire`, `is_current`, `filter_to_root`, `build_ask_prompt`,
-`should_submit`, `resolve_leader`) are unit-tested; `app.rs`'s
+`should_submit`, `can_send_to_chat`, `chat_context`, `resolve_leader`)
+are unit-tested; `app.rs`'s
 `search_tests` drive a real `App` over `test_support::test_services()`
-(an isolated LanceDB in a temp dir) for key routing, `OpenAt` and
-two-session isolation. `measure_idle_redraws_with_the_modal_open`
+(an isolated LanceDB in a temp dir) for key routing, `OpenAt`,
+two-session isolation, and Ask → `F2` → chat (queued on this view only). `measure_idle_redraws_with_the_modal_open`
 (`#[ignore]`) runs the real session loop against a counting frontend.
 
 ## Which-key sheet

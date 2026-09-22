@@ -245,23 +245,31 @@ single-controller, so two clients launching one would collide.
 
 ## Global keybindings
 
-Avoid `Ctrl-*` shortcuts — kludge runs inside zellij and Ctrl combos
-collide with the multiplexer's keymap. Don't add new `Alt-*` shortcuts
-either — they collide with the AeroSpace window manager (the existing
-Alt bindings below are left alone for now). Reach for an F-key or a
-`<leader>` chord instead.
+**No Alt or Ctrl built-ins.** kludge runs inside zellij, which owns
+Ctrl, under the AeroSpace window manager, which owns Alt. Use F-keys or
+`<leader>` chords. The editor's debugger owns F5 / S-F5 / F8 / S-F8 /
+F9 / F10 / F11 / S-F11, and users commonly map F2 (`chat.focus`) — so
+none of those either. The shell's from-anywhere keys are the
+`GLOBAL_KEYS` table in `kludge-core/src/app.rs`; a test there enforces
+all of this. With the Alt escapes gone, you leave an input-capturing
+tab with `Esc` (twice from editor insert mode), then a digit or
+`<leader> N`.
+
+What stays Alt-aware on purpose: the inline terminal encodes Alt+key
+as an ESC prefix for the user's shell (`term.rs`), the `kludge-ipc`
+codec carries every modifier, and `keymaps.toml` accepts `alt+` /
+`ctrl+` for the *user's* own bindings.
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
 | `?`            | Searchable keybinding modal (categories · fuzzy · semantic) |
-| `F1` / `Alt+?` | Same modal — works from input-capturing tabs, where a bare `?` is typed |
+| `F1`           | Same modal — works from input-capturing tabs, where a bare `?` is typed |
 | `<leader> ?`   | Same modal — the chord the editor answers too |
 | `q`            | Quit (when chat not focused)            |
 | `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input) |
-| `Alt+Tab` / `Alt+S-Tab` | Cycle tabs — works even from input-capturing tabs |
 | `1`..`9`       | Jump to tab N (when active tab doesn't capture input) |
-| `Alt+1`..`Alt+9` | Jump to tab N from anywhere                |
-| `Alt+P`        | Open the cross-app command palette (works from anywhere) |
+| `<leader> 1`..`9` | Jump to tab N — the shell's leader, or the editor's in normal mode |
+| `F4`           | Open the cross-app command palette (works from anywhere) |
 | `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere) |
 | `<leader> /`   | Workspace search modal, Text (grep) mode |
 | `i`            | Focus chat input                        |
@@ -298,8 +306,9 @@ Per-tab keys (vim motions, ex commands, fold chords, …) live in each
 tab's `CLAUDE.md` and source.
 
 User-keymap additions go in `~/.kludge/keymaps.toml` — additive only;
-built-ins always win for plain letters/digits. Globals with a modifier
-(Alt/Ctrl) or F-key fire even from input-capturing tabs, so F2 →
+built-ins always win for plain letters/digits. User globals on an
+F-key (or a Ctrl/Alt chord, if you want one) fire even from
+input-capturing tabs, so F2 →
 `chat.focus` works from inside an editor buffer. See the file's
 in-line comments for the full action list.
 

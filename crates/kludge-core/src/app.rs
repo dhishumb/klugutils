@@ -20,7 +20,7 @@ use kludge_storage::{KvStore, VectorStore};
 use kludge_tab_editor::EditorTab;
 use kludge_tab_explorer::ExplorerTab;
 use kludge_tab_api::{
-    HelpSection, SearchMode, SessionCtx, Tab, TabAction, TabRole, WhichKeySheet, WkLayout, WkOp,
+    Attachment, HelpSection, SearchMode, SessionCtx, Tab, TabAction, TabRole, WhichKeySheet, WkLayout, WkOp,
     WK_COL_GAP, which_key_layout, which_key_rows, wk_transition,
 };
 use kludge_tab_git::GitTab;
@@ -93,7 +93,7 @@ pub struct App {
     /// kludge defaults always win, the user file just adds aliases.
     keymap: KeyMap,
     /// Cross-app command palette. `Some(state)` while the overlay is
-    /// open; opening with `Alt+P` builds a fresh state each time so
+    /// open; opening with `F4` builds a fresh state each time so
     /// new tabs / commands appear immediately.
     palette: Option<PaletteState>,
     /// Directory / shell this session was launched from. Seeded from
@@ -138,6 +138,7 @@ pub struct App {
 const GLOBAL_LEADER_TREE: &[(&str, &str)] = &[
     ("?", "keybinding help"),
     ("/", "search text"),
+    ("1-9", "jump to tab"),
     ("c", "cycle chat"),
     ("f", "search files"),
     ("s", "cycle terminal"),
@@ -469,6 +470,16 @@ impl App {
             SearchKeyOutcome::Open(t) => {
                 self.search = None;
                 self.open_at(t);
+            }
+            SearchKeyOutcome::SendToChat(c) => {
+                // Per-session queue on the view — no chat lock, nothing
+                // in the shared transcript until the user sends.
+                self.search = None;
+                self.chat_view.queue_attachment(Attachment::Text {
+                    label: c.label,
+                    body: c.body,
+                });
+                self.focus_chat();
             }
         }
     }
@@ -1027,7 +1038,7 @@ impl App {
         }
 
         // The search modal owns every key while open — `q`, digits,
-        // Alt+digit and the leader included.
+        // F-keys and the leader included.
         if self.search.is_some() {
             self.handle_search_key(*key);
             return;
@@ -1066,53 +1077,20 @@ impl App {
             return;
         }
 
-        // The `?` modal from anywhere. A bare `?` is typed, not
-        // dispatched, on any tab that captures input (an editor
-        // buffer, an HTTP field, the notes editor), so the reference
-        // was unreachable from exactly the places you need it. F-keys
-        // and Alt chords survive a text input — see
-        // [`is_global_help_key`]. Checked ahead of the user keymap,
-        // like every other built-in.
-        if is_global_help_key(key.code, key.modifiers) {
-            self.open_help();
-            return;
-        }
-        // Workspace search from anywhere — an F-key for the same reason
-        // as F1 (and not Alt: that collides with the window manager).
-        if is_global_search_key(key.code, key.modifiers) {
-            self.open_search(SearchMode::Files, None);
-            return;
-        }
-
-        // Tab navigation that works even when the active tab captures
-        // input (editor with buffers open, HTTP with the body prompt,
-        // notes editing modal, …). Alt-modified so edtui / text inputs
-        // don't eat them. Without this the only way out of a buffer-
-        // open editor is `<leader> 1..9` which is hard to discover.
-        if matches!(key.modifiers, KeyModifiers::ALT) {
-            match key.code {
-                KeyCode::Char(c @ '1'..='9') => {
-                    let idx = (c as usize) - ('1' as usize);
-                    if idx < self.tabs.len() {
-                        self.active = idx;
-                    }
-                    return;
-                }
-                KeyCode::Char('p') | KeyCode::Char('P') => {
-                    self.open_palette();
-                    return;
-                }
-                KeyCode::Tab => {
-                    self.active = (self.active + 1) % self.tabs.len();
-                    return;
-                }
-                KeyCode::BackTab => {
-                    self.active =
-                        (self.active + self.tabs.len() - 1) % self.tabs.len();
-                    return;
-                }
-                _ => {}
+        // Built-ins that work from anywhere, input-capturing tabs
+        // included: F-keys only. A bare `?` is typed, not dispatched, in
+        // an editor buffer or an HTTP field, so the help and palette
+        // need a key that survives a text input — and Alt belongs to
+        // the window manager (AeroSpace), Ctrl to zellij. The table is
+        // [`GLOBAL_KEYS`]; checked ahead of the user keymap, like every
+        // other built-in.
+        if let Some(g) = global_key(key.code, key.modifiers) {
+            match g {
+                GlobalKey::Help => self.open_help(),
+                GlobalKey::Search => self.open_search(SearchMode::Files, None),
+                GlobalKey::Palette => self.open_palette(),
             }
+            return;
         }
 
         // Let user-keymap globals fire even when the active tab
@@ -1120,7 +1098,8 @@ impl App {
         // don't eat (F-keys, Ctrl/Alt chords). Plain letters /
         // digits are reserved for the tab's own dispatch even if
         // the user mapped them, so a remap of `a → help` doesn't
-        // break typing inside an editor buffer.
+        // break typing inside an editor buffer. (Ctrl/Alt here are the
+        // *user's* own bindings — kludge ships none.)
         if self.tabs[self.active].captures_input() {
             let is_safe_global = matches!(key.code, KeyCode::F(_))
                 || key
@@ -1193,6 +1172,13 @@ impl App {
                 self.open_search(SearchMode::Text, None);
                 return;
             }
+            LeaderOutcome::JumpTab(idx) => {
+                self.leader_pending = false;
+                if idx < self.tabs.len() {
+                    self.active = idx;
+                }
+                return;
+            }
             LeaderOutcome::Arm => {
                 self.leader_pending = true;
                 return;
@@ -1225,7 +1211,14 @@ impl App {
             }
         }
 
+        // The plain-key built-ins below are *plain*: with Ctrl or Alt
+        // held they are not kludge's (AeroSpace / zellij own those), so
+        // a modified key goes to the user keymap and then the tab.
+        let modified = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
+            _ if modified => self.keymap_or_tab(key, evt),
             KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('~') => self.process_open = true,
             KeyCode::Char('q') => self.quit = true,
@@ -1243,16 +1236,18 @@ impl App {
                     self.active = idx;
                 }
             }
-            _ => {
-                // No built-in matched. Try the user keymap (additive
-                // only — built-ins always run first). Anything still
-                // unhandled goes to the active tab.
-                if let Some(action) = self.keymap.lookup_global(key) {
-                    self.dispatch_action(action);
-                } else {
-                    self.tabs[self.active].handle_event(evt);
-                }
-            }
+            _ => self.keymap_or_tab(key, evt),
+        }
+    }
+
+    /// No built-in matched. Try the user keymap (additive only —
+    /// built-ins always run first). Anything still unhandled goes to the
+    /// active tab.
+    fn keymap_or_tab(&mut self, key: &crossterm::event::KeyEvent, evt: &Event) {
+        if let Some(action) = self.keymap.lookup_global(key) {
+            self.dispatch_action(action);
+        } else {
+            self.tabs[self.active].handle_event(evt);
         }
     }
 
@@ -1618,6 +1613,8 @@ enum LeaderOutcome {
     SearchFiles,
     /// `<leader> /` — workspace search, Text mode.
     SearchText,
+    /// `<leader> 1..9` — jump to tab N (0-based index here).
+    JumpTab(usize),
     /// Arm the pending state; wait for the next key.
     Arm,
     /// Replay the leader to the tab, then re-arm (leader pressed twice).
@@ -1635,26 +1632,53 @@ enum LeaderOutcome {
     CancelLeader,
 }
 
-/// Keys that open the `?` modal from anywhere, including tabs that
-/// capture input.
-///
-/// Only F-keys and Alt chords qualify: a plain `?` is swallowed by any
-/// text input, which is why the modal used to be unreachable from an
-/// open editor buffer. `Alt+/` counts too — `?` needs Shift on most
-/// layouts, and terminals differ on whether they report it.
-fn is_global_help_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
-    match code {
-        KeyCode::F(1) => true,
-        KeyCode::Char('?') | KeyCode::Char('/') => modifiers.contains(KeyModifiers::ALT),
-        _ => false,
-    }
+/// What a [`GLOBAL_KEYS`] entry does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlobalKey {
+    /// The `?` keybinding modal.
+    Help,
+    /// The workspace search modal, Files mode.
+    Search,
+    /// The cross-app command palette.
+    Palette,
 }
 
-/// The key that opens the workspace search modal (Files mode) from
-/// anywhere, including tabs that capture input: `F3`. An F-key survives
-/// a text input; Ctrl collides with zellij and Alt with AeroSpace.
+/// The shell's built-in keys that fire from anywhere, including tabs
+/// that capture input — the one table [`global_key`] dispatches from.
+///
+/// Rules (enforced by a test): F-keys only, no Alt or Ctrl (AeroSpace
+/// and zellij own those), none of the debugger's F5 / F8–F11, and not
+/// F2 (the user maps it to `chat.focus`).
+const GLOBAL_KEYS: &[(KeyCode, KeyModifiers, GlobalKey)] = &[
+    (KeyCode::F(1), KeyModifiers::NONE, GlobalKey::Help),
+    (KeyCode::F(3), KeyModifiers::NONE, GlobalKey::Search),
+    (KeyCode::F(4), KeyModifiers::NONE, GlobalKey::Palette),
+];
+
+/// Look `code` + `modifiers` up in [`GLOBAL_KEYS`] (exact match).
+fn global_key(code: KeyCode, modifiers: KeyModifiers) -> Option<GlobalKey> {
+    GLOBAL_KEYS
+        .iter()
+        .find(|(c, m, _)| *c == code && *m == modifiers)
+        .map(|(_, _, g)| *g)
+}
+
+/// `F1` — the `?` modal from anywhere.
+#[cfg(test)]
+fn is_global_help_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    global_key(code, modifiers) == Some(GlobalKey::Help)
+}
+
+/// `F3` — workspace search (Files mode) from anywhere.
+#[cfg(test)]
 fn is_global_search_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
-    code == KeyCode::F(3) && modifiers.is_empty()
+    global_key(code, modifiers) == Some(GlobalKey::Search)
+}
+
+/// `F4` — the command palette from anywhere.
+#[cfg(test)]
+fn is_global_palette_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    global_key(code, modifiers) == Some(GlobalKey::Palette)
 }
 
 /// `synthetic` marks a leader the `keys` action armed rather than the
@@ -1684,6 +1708,7 @@ fn resolve_leader(
             KeyCode::Char('?') => LeaderOutcome::Help,
             KeyCode::Char('f') => LeaderOutcome::SearchFiles,
             KeyCode::Char('/') => LeaderOutcome::SearchText,
+            KeyCode::Char(c @ '1'..='9') => LeaderOutcome::JumpTab(c as usize - '1' as usize),
             _ if is_leader => LeaderOutcome::ReplayLeaderThenArm,
             _ if synthetic => LeaderOutcome::DropLeaderThenKey,
             _ => LeaderOutcome::ReplayLeaderThenKey,
@@ -1829,20 +1854,71 @@ mod leader_tests {
     }
 
     #[test]
-    fn f1_and_alt_question_open_help() {
+    fn f1_opens_help_and_alt_does_not() {
         assert!(is_global_help_key(KeyCode::F(1), none()));
-        assert!(is_global_help_key(ch('?'), KeyModifiers::ALT));
-        // `?` is Shift+/ on most layouts, so terminals report either.
-        assert!(is_global_help_key(
-            ch('?'),
-            KeyModifiers::ALT | KeyModifiers::SHIFT
-        ));
-        assert!(is_global_help_key(ch('/'), KeyModifiers::ALT));
+        // Alt belongs to AeroSpace: no Alt+? / Alt+/ any more.
+        assert!(!is_global_help_key(ch('?'), KeyModifiers::ALT));
+        assert!(!is_global_help_key(ch('/'), KeyModifiers::ALT));
         // A bare `?` keeps going through the plain-key path — inside a
         // capturing tab it is buffer text, which is what F1 fixes.
         assert!(!is_global_help_key(ch('?'), none()));
         assert!(!is_global_help_key(ch('/'), none()));
         assert!(!is_global_help_key(KeyCode::F(2), none()));
+    }
+
+    #[test]
+    fn f4_is_the_global_palette_key() {
+        assert!(is_global_palette_key(KeyCode::F(4), none()));
+        assert!(!is_global_palette_key(KeyCode::F(4), KeyModifiers::SHIFT));
+        assert!(!is_global_palette_key(ch('p'), KeyModifiers::ALT));
+        assert!(!is_global_palette_key(ch('P'), KeyModifiers::ALT));
+    }
+
+    /// The guard: every built-in global is a bare F-key that neither the
+    /// window manager (Alt), zellij (Ctrl), the debugger (F5, F8–F11) nor
+    /// the user's own `F2 = chat.focus` owns. `GLOBAL_KEYS` is what the
+    /// dispatch reads, so this can't drift from it.
+    #[test]
+    fn global_keys_avoid_alt_ctrl_and_the_debugger() {
+        assert!(!GLOBAL_KEYS.is_empty());
+        for (code, mods, what) in GLOBAL_KEYS {
+            assert!(
+                !mods.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL),
+                "{what:?} uses Alt/Ctrl"
+            );
+            let KeyCode::F(n) = code else {
+                panic!("{what:?} is not an F-key: {code:?}");
+            };
+            assert!(
+                !matches!(n, 2 | 5 | 8 | 9 | 10 | 11),
+                "{what:?} is on F{n}, which the debugger or the user's keymap owns"
+            );
+            assert_eq!(global_key(*code, *mods), Some(*what));
+        }
+    }
+
+    #[test]
+    fn leader_digit_jumps_to_the_tab() {
+        for (c, idx) in [('1', 0), ('3', 2), ('9', 8)] {
+            assert_eq!(
+                resolve_leader(true, SP, ch(c), none(), false, false),
+                LeaderOutcome::JumpTab(idx)
+            );
+            // From a pinned synthetic sheet too.
+            assert_eq!(
+                resolve_leader(true, SP, ch(c), none(), true, true),
+                LeaderOutcome::JumpTab(idx)
+            );
+        }
+        // `0` isn't a tab; with nothing pending a digit is the plain route.
+        assert_eq!(
+            resolve_leader(true, SP, ch('0'), none(), false, false),
+            LeaderOutcome::ReplayLeaderThenKey
+        );
+        assert_eq!(
+            resolve_leader(false, SP, ch('3'), none(), false, false),
+            LeaderOutcome::PassThrough
+        );
     }
 
     #[test]
@@ -1892,8 +1968,8 @@ fn global_help_sections() -> Vec<HelpSection> {
             title: "Global",
             bindings: vec![
                 (
-                    "? / F1 / Alt+?",
-                    "Toggle this help (F1 and Alt+? work from inside an editor buffer too)",
+                    "? / F1",
+                    "Toggle this help (F1 works from inside an editor buffer too)",
                 ),
                 (
                     "<leader> ?",
@@ -1913,8 +1989,8 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ),
                 ("!", "Suspend to $SHELL (exit shell to return)"),
                 ("Tab / S-Tab", "Cycle tabs"),
-                ("1..9", "Jump to tab N"),
-                ("Alt+P", "Open the cross-app command palette (works from anywhere)"),
+                ("1..9 / <leader> 1..9", "Jump to tab N (leave an input-capturing tab with Esc first)"),
+                ("F4", "Open the cross-app command palette (works from anywhere)"),
                 ("<leader> f / F3", "Workspace search — Files mode (F3 works from anywhere)"),
                 ("<leader> /", "Workspace search — Text (grep) mode"),
             ],
@@ -1928,6 +2004,7 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ("S-↑ / S-↓", "Scroll the preview"),
                 ("Enter", "Open the selection in the Editor at its line"),
                 ("Enter (Ask)", "Ask a new question; again with the same one opens the selected source"),
+                ("F2 (Ask)", "Send the finished answer + sources to chat as context for your next turn"),
                 ("Esc", "Close the modal"),
             ],
         },
@@ -2068,7 +2145,7 @@ mod which_key_tests {
         let rows = which_key_rows(GLOBAL_LEADER_TREE, &[], &[]);
         let mut keys: Vec<&str> = rows.iter().map(|e| e.key.as_str()).collect();
         keys.sort_unstable();
-        assert_eq!(keys, vec!["/", "?", "c", "f", "s"]);
+        assert_eq!(keys, vec!["/", "1-9", "?", "c", "f", "s"]);
         assert!(rows.iter().all(|e| !e.prefix));
     }
 
@@ -2101,7 +2178,7 @@ mod which_key_tests {
         assert!(is_global_search_key(KeyCode::F(3), KeyModifiers::NONE));
         assert!(!is_global_search_key(KeyCode::F(3), KeyModifiers::SHIFT));
         assert!(!is_global_search_key(KeyCode::F(1), KeyModifiers::NONE));
-        assert!(!is_global_search_key(KeyCode::Char('f'), KeyModifiers::ALT));
+        assert!(!is_global_search_key(KeyCode::F(4), KeyModifiers::NONE));
     }
 
     #[test]
@@ -2368,6 +2445,118 @@ mod search_tests {
         assert_ne!(a_frame, after, "A shows its modal");
         let now = s.chat.lock().unwrap_or_else(|e| e.into_inner()).transcript_len();
         assert_eq!(now, transcript, "Ask wrote nothing to the shared chat");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn finished_ask(app: &mut App, status: crate::search::ask::AskStatus) {
+        press(app, KeyCode::F(3), NONE);
+        let m = app.search.as_mut().expect("modal");
+        while m.mode != SearchMode::Ask {
+            m.handle_key(crossterm::event::KeyEvent::new(KeyCode::Tab, NONE));
+        }
+        m.ask.last_asked = Some("where is the leader?".into());
+        m.ask.answer = "In resolve_leader [1].".into();
+        m.ask.sources = vec![kludge_agents::index::Hit {
+            repo_root: "/r".into(),
+            path: "src/app.rs".into(),
+            start_line: 40,
+            end_line: 72,
+            score: 0.9,
+            snippet: "fn resolve_leader() {}".into(),
+        }];
+        m.ask.status = status;
+    }
+
+    /// F2 on a finished Ask: modal closed, chat focused, one queued
+    /// context on *this* view with question + answer + source refs, and
+    /// nothing in the shared transcript or in another session's view.
+    #[test]
+    fn f2_sends_a_finished_ask_to_this_sessions_chat() {
+        let dir = crate::search::test_dir("f2");
+        let s = test_services();
+        let mut a = test_app(s.clone(), dir.clone());
+        let b = test_app(s.clone(), dir.clone());
+        let transcript = s.chat.lock().unwrap_or_else(|e| e.into_inner()).transcript_len();
+        finished_ask(&mut a, crate::search::ask::AskStatus::Done);
+        assert!(a.search.as_ref().unwrap().can_send_to_chat());
+
+        press(&mut a, KeyCode::F(2), NONE);
+        assert!(a.search.is_none(), "F2 closes the modal");
+        assert!(a.chat_focused, "F2 focuses the chat input");
+        let q = a.chat_view.pending_attachments();
+        assert_eq!(q.len(), 1);
+        let Attachment::Text { label, body } = &q[0] else {
+            panic!("expected a text attachment");
+        };
+        assert!(label.contains("where is the leader?"), "{label}");
+        assert!(body.contains("Question: where is the leader?"), "{body}");
+        assert!(body.contains("In resolve_leader [1]."), "{body}");
+        assert!(body.contains("[1] src/app.rs:40-72"), "{body}");
+
+        assert!(b.chat_view.pending_attachments().is_empty(), "B sees nothing queued");
+        let now = s.chat.lock().unwrap_or_else(|e| e.into_inner()).transcript_len();
+        assert_eq!(now, transcript, "nothing enters the shared transcript");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn f2_before_the_answer_is_done_is_a_no_op() {
+        let dir = crate::search::test_dir("f2wait");
+        let mut app = test_app(test_services(), dir.clone());
+        for st in [
+            crate::search::ask::AskStatus::Working,
+            crate::search::ask::AskStatus::Failed("boom".into()),
+        ] {
+            finished_ask(&mut app, st);
+            press(&mut app, KeyCode::F(2), NONE);
+            assert!(app.search.is_some(), "the modal stays open");
+            assert!(!app.chat_focused);
+            assert!(app.chat_view.pending_attachments().is_empty());
+            press(&mut app, KeyCode::Esc, NONE);
+        }
+        // F2 in another mode: swallowed, never reaches the shell.
+        press(&mut app, KeyCode::F(3), NONE);
+        press(&mut app, KeyCode::F(2), NONE);
+        assert!(app.search.is_some());
+        assert!(!app.chat_focused);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// F4 opens the palette even from an input-capturing editor buffer.
+    #[test]
+    fn f4_opens_the_palette_from_inside_an_editor_buffer() {
+        let dir = crate::search::test_dir("f4");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+        let mut app = test_app(test_services(), dir.clone());
+        app.open_at(OpenTarget {
+            path: file,
+            line: Some(1),
+            col: None,
+        });
+        assert!(app.tabs[app.active].captures_input(), "a buffer captures input");
+        press(&mut app, KeyCode::F(4), NONE);
+        assert!(app.palette.is_some(), "F4 opens the palette");
+        // Alt+P no longer does anything at the shell level.
+        app.palette = None;
+        press(&mut app, KeyCode::Char('p'), KeyModifiers::ALT);
+        assert!(app.palette.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `<leader> 3` from the Files tab jumps to tab 3; Alt+3 doesn't.
+    #[test]
+    fn leader_digit_jumps_tabs_from_the_files_tab() {
+        let dir = crate::search::test_dir("ldigit");
+        let mut app = test_app(test_services(), dir.clone());
+        app.active = 0;
+        assert!(!app.tabs[0].captures_input());
+        press(&mut app, KeyCode::Char('3'), KeyModifiers::ALT);
+        assert_eq!(app.active, 0, "Alt+3 is not a kludge binding");
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char('3'), NONE);
+        assert_eq!(app.active, 2);
+        assert!(!app.leader_pending);
         let _ = std::fs::remove_dir_all(dir);
     }
 

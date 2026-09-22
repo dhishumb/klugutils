@@ -43,7 +43,7 @@ First five keys to learn:
 | Key   | Does                                                 |
 | ----- | ---------------------------------------------------- |
 | `?`   | Searchable keybinding modal (`j`/`k`/`h`/`l` to browse, `/` to search, `q` to close) |
-| `F1`  | The same modal from anywhere — `?` is text inside an editor buffer (`Alt+?` and `<leader> ?` work too) |
+| `F1`  | The same modal from anywhere — `?` is text inside an editor buffer (`<leader> ?` works too) |
 | `Tab` | Cycle tabs (Files · HTTP · Editor · Git · DB · Notes) |
 | `1`–`9` | Jump straight to tab N                             |
 | `i`   | Focus the chat input · `Esc` to leave                |
@@ -115,21 +115,26 @@ These work from any tab when no widget is capturing input.
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
 | `?`            | Searchable keybinding modal                         |
-| `F1` / `Alt+?` | Same modal — works from input-capturing tabs too    |
+| `F1`           | Same modal — works from input-capturing tabs too    |
 | `<leader> ?`   | Same modal — the editor answers this chord too      |
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs                                          |
 | `1`–`9`        | Jump to tab N                                       |
-| `Alt+1`–`Alt+9`| Jump to tab N — works even from inside an editor buffer |
-| `Alt+P`        | Cross-app command palette (App / Tab / Chat entries) |
+| `<leader> 1`–`9` | Jump to tab N — also from an editor buffer in normal mode (`Esc` out of insert first) |
+| `F4`           | Cross-app command palette (App / Tab / Chat entries) — works from anywhere |
+| `F3`           | Workspace search (Files · Text · Semantic · Ask) — works from anywhere |
 | `i`            | Focus chat input                                    |
 | `Esc`          | Leave chat / terminal focus                         |
 | `\`            | Cycle chat pane: collapsed → normal → maximized     |
 | `` ` ``        | Cycle inline pty terminal: hidden → normal → maximized (state preserved) |
 | `!`            | Suspend kludge to `$SHELL`; exit shell to come back |
 
-There are intentionally no `Ctrl-` shortcuts — kludge runs inside zellij
-and Ctrl combos collide with the multiplexer.
+There are intentionally no `Ctrl-` or `Alt-` shortcuts — kludge runs
+inside zellij, which owns Ctrl, and under window managers like AeroSpace,
+which own Alt. From-anywhere keys are F-keys (`F1` help, `F3` search,
+`F4` palette); the editor's debugger owns `F5` and `F8`–`F11`. To leave
+an input-capturing tab, press `Esc` (twice from insert mode), then a
+digit or `<leader>` + digit.
 
 ### The which-key sheet
 
@@ -144,7 +149,7 @@ it.
 
 - `[editor] which_key_delay_ms` in `~/.kludge/config.toml` sets the
   pause; `0` opens the sheet immediately.
-- The palette word `keys` (`Alt+P`, then type `keys`) pins the sheet
+- The palette word `keys` (`F4`, then type `keys`) pins the sheet
   open until you pick something or press `Esc`. Bindable from
   `~/.kludge/keymaps.toml` as `which_key.pin`. Inside an editor buffer
   it pins the *editor's* leader sheet; press any key that isn't on it
