@@ -9,7 +9,7 @@ running.
 ## Buffers (top bar)
 
 The strip across the top lists every open buffer with its index,
-file name, and a `●` dirty marker. The active pane's buffer is
+file name, and a `+` dirty marker. The active pane's buffer is
 highlighted.
 
 | Key                       | Action                                  |

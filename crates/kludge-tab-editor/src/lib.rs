@@ -1836,27 +1836,27 @@ impl Tab for EditorTab {
         // calls every loop iteration — not here — so it keeps working
         // even on the frames the shell skips rendering an idle tab.
 
-        // Compute the body area, optionally splitting off the explorer.
-        let (explorer_area, body_area) = match self.explorer.as_ref() {
-            Some(ex) => {
-                let cols = Layout::horizontal([
-                    Constraint::Length(ex.width),
-                    Constraint::Fill(1),
-                ])
-                .split(area);
-                (Some(cols[0]), cols[1])
-            }
-            None => (None, area),
+        // Rows are laid out full width; the explorer sidebar takes the
+        // left columns of the middle rows only, so its borders line up
+        // with the panes' and the buffer bar / status line span both.
+        let explorer_w = self.explorer.as_ref().map(|ex| ex.width.min(area.width));
+        let right_of_explorer = |r: Rect| match explorer_w {
+            Some(w) => Rect { x: r.x + w, width: r.width - w, ..r },
+            None => r,
         };
-
-        if let (Some(rect), Some(ex)) = (explorer_area, self.explorer.as_ref()) {
-            ex.render(frame, rect, self.explorer_focused);
-        }
+        let explorer_focused = self.explorer_focused;
+        let render_explorer = |this: &Self, frame: &mut Frame, top: Rect, bottom: Rect| {
+            if let (Some(w), Some(ex)) = (explorer_w, this.explorer.as_ref()) {
+                let height = (bottom.y + bottom.height).saturating_sub(top.y);
+                ex.render(frame, Rect { x: area.x, y: top.y, width: w, height }, explorer_focused);
+            }
+        };
 
         if self.layout.is_none() {
             let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)])
-                .split(body_area);
-            self.render_empty(frame, v[0]);
+                .split(area);
+            render_explorer(self, frame, v[0], v[0]);
+            self.render_empty(frame, right_of_explorer(v[0]));
             self.render_status(frame, v[1]);
             return;
         }
@@ -1891,24 +1891,29 @@ impl Tab for EditorTab {
         }
         constraints.push(Constraint::Length(1)); // status
 
-        let v = Layout::vertical(constraints).split(body_area);
+        let v = Layout::vertical(constraints).split(area);
         let mut idx = 0;
         if show_dap_banner {
             self.render_dap_banner(frame, v[idx]);
             idx += 1;
         }
         if dap_panel_max {
-            self.render_dap_panel(frame, v[idx]);
+            render_explorer(self, frame, v[idx], v[idx]);
+            self.render_dap_panel(frame, right_of_explorer(v[idx]));
             idx += 1;
         } else {
             self.render_buffer_bar(frame, v[idx]);
             idx += 1;
-            self.render_layout(frame, v[idx]);
+            let middle_top = v[idx];
+            self.render_layout(frame, right_of_explorer(v[idx]));
             idx += 1;
+            let mut middle_bottom = middle_top;
             if show_dap_panel {
-                self.render_dap_panel(frame, v[idx]);
+                self.render_dap_panel(frame, right_of_explorer(v[idx]));
+                middle_bottom = v[idx];
                 idx += 1;
             }
+            render_explorer(self, frame, middle_top, middle_bottom);
         }
         self.render_status(frame, v[idx]);
 
@@ -3874,8 +3879,8 @@ impl Explorer {
         // Dim footer with truncated root path — moves the "where am I?"
         // info out of the visually-dominant title position.
         let foot = format!(
-            "📁 {}",
-            short_path(&self.root, body[1].width.saturating_sub(3) as usize)
+            " {}",
+            short_path(&self.root, body[1].width.saturating_sub(1) as usize)
         );
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(

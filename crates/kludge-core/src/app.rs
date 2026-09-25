@@ -793,7 +793,9 @@ impl App {
             16
         } else {
             match self.chat_state {
-                ChatState::Collapsed => 1,
+                // Collapsed chat takes no row: `i` / `<leader> c` bring
+                // it back, and the `?` modal documents both.
+                ChatState::Collapsed => 0,
                 ChatState::Normal => self.chat.lock().unwrap_or_else(|e| e.into_inner()).height(),
                 ChatState::Maximized => unreachable!(),
             }
@@ -815,19 +817,7 @@ impl App {
                 t.render(frame, chunks[2], self.term_focused);
             }
         } else if self.chat_state == ChatState::Collapsed {
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        " chat collapsed ",
-                        Style::default().fg(Color::DarkGray).italic(),
-                    ),
-                    Span::styled(
-                        "— <leader>c cycles · <leader>s terminal · i to focus chat",
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ])),
-                chunks[2],
-            );
+            // Nothing to draw: the collapsed chat has no row.
         } else {
             self.chat.lock().unwrap_or_else(|e| e.into_inner()).render(
                 frame,

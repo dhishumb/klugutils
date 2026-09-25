@@ -18,6 +18,17 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   a dirty buffer in the buffer list, and plain `RUNNING` / `STOPPED`
   / `bp N` in the modeline.
 
+- **Explorer sidebar lines up with the editor.** Its top and bottom
+  borders now sit level with the panes; the buffer bar and status line
+  span the full width above and below it. The sidebar footer drops its
+  `📁` emoji (two cells wide, it pushed the border out).
+
+### Removed
+
+- The `chat collapsed — <leader>c cycles …` hint line at the bottom of
+  every tab. Collapsed chat now takes no row; `i` / `<leader> c` still
+  bring it back, and the `?` modal lists both.
+
 ## [3.4.0] — 2026-09-24
 
 ### Added
