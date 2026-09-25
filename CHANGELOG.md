@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.4.0] — 2026-09-24
 
 ### Added
 
@@ -72,6 +72,12 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   at the top of the pane however far it had scrolled.
 - A host editor's first keystroke (Notes, commit box) no longer counts
   as a text change on its own.
+
+### Upgrading
+
+Pull, check out `v3.4.0`, and run `./scripts/install.sh --upgrade`
+(build a fresh `cargo build --release` first — the script reuses an
+existing `target/release/kludge`).
 
 ## [3.3.0] — 2026-09-22
 
