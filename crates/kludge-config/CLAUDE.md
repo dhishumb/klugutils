@@ -47,7 +47,7 @@ no-op.
 - `[editor]` — leader, line numbers, which-key delay, the reading-aid
   decorations (`render_whitespace`, `indent_guides`, `cursor_line`,
   `trailing_whitespace`, `bracket_pairs`, `rulers`, `tab_width`,
-  `wrap`) and `fold_gutter` (default `true`: `▸` / `▾` fold markers
+  `wrap`) and `fold_gutter` (default `true`: `+` / `-` fold markers
   left of the line numbers; folding keys work either way). New keys
   go in `EditorConfig`, its `Default`, `DEFAULT_TOML`'s `[editor]`
   block, and `editor_decoration_defaults` — that test keeps the three

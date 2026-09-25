@@ -56,7 +56,7 @@ pub struct EditorTab {
     leader_char: char,
     leader_pending: bool,
     line_numbers: LineNumberMode,
-    /// `[editor] fold_gutter`: `▸` / `▾` markers left of the numbers.
+    /// `[editor] fold_gutter`: `+` / `-` markers left of the numbers.
     fold_gutter: bool,
     /// Decorations applied to every buffer this tab renders. Built from
     /// `[editor]` at construction, then edited live by `:set`.
@@ -2483,7 +2483,7 @@ impl Tab for EditorTab {
                     ),
                     (
                         "[editor] fold_gutter",
-                        "`▸` closed / `▾` open markers left of the line numbers (default on)",
+                        "`+` closed / `-` open markers left of the line numbers (default on)",
                     ),
                     (
                         "modeline fold:…",
@@ -3088,7 +3088,7 @@ impl EditorTab {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| b.path.display().to_string());
-            let dirty = if b.dirty { " ●" } else { "" };
+            let dirty = if b.dirty { " +" } else { "" };
             let label = format!(" {} {}{} ", i, name, dirty);
             let style = if Some(i) == active {
                 Style::default()
@@ -3164,8 +3164,8 @@ impl EditorTab {
             (None, area)
         } else {
             let total_lines = buf.editor.lines.len().max(1);
-            // One column for the DAP glyph (●/▶), one for the fold
-            // marker (▸/▾) when `fold_gutter` is on, then the number.
+            // One column for the DAP glyph (*/>), one for the fold
+            // marker (+/-) when `fold_gutter` is on, then the number.
             // Capped so huge files don't eat the pane.
             let digits = if matches!(line_mode, LineNumberMode::Off) {
                 0
@@ -3251,16 +3251,16 @@ fn render_gutter(
         let mut spans: Vec<Span<'static>> = Vec::with_capacity(3);
         let file_line = (row + 1) as u32;
         spans.push(if buf.dap_exec_line == Some(file_line) {
-            Span::styled("▶", exec_style)
+            Span::styled(">", exec_style)
         } else if buf.dap_breakpoints.contains(&file_line) {
-            Span::styled("●", bp_style)
+            Span::styled("*", bp_style)
         } else {
             Span::raw(" ")
         });
         if fold_gutter {
             spans.push(match folds.at_header(row) {
-                Some(f) if folds.is_closed(f.start) => Span::styled("▸", dim),
-                Some(_) => Span::styled("▾", dim),
+                Some(f) if folds.is_closed(f.start) => Span::styled("+", dim),
+                Some(_) => Span::styled("-", dim),
                 None => Span::raw(" "),
             });
         }
@@ -3848,7 +3848,7 @@ impl Explorer {
             .map(|e| {
                 let indent: String = "  ".repeat(e.depth);
                 let glyph = if e.is_dir {
-                    if e.is_open { "▾ " } else { "▸ " }
+                    if e.is_open { "- " } else { "+ " }
                 } else {
                     "  "
                 };
@@ -4449,7 +4449,7 @@ impl EditorTab {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let mark = if i == picker.cursor { "▶" } else { " " };
+                let mark = if i == picker.cursor { ">" } else { " " };
                 let shortcut = if i < 9 {
                     format!(" [{}]", i + 1)
                 } else {
@@ -4499,7 +4499,7 @@ impl EditorTab {
                 "waiting for adapter…".to_string(),
             ),
             DapState::Running => (
-                "▶ RUNNING".to_string(),
+                "RUNNING".to_string(),
                 Color::LightGreen,
                 Color::Black,
                 "<space>Ds = stop · F9 (or <space>Db) to set breakpoint".to_string(),
@@ -4516,7 +4516,7 @@ impl EditorTab {
                     _ => String::new(),
                 };
                 (
-                    format!("⏸ STOPPED ({reason:?}) {loc}").trim().to_string(),
+                    format!("STOPPED ({reason:?}) {loc}").trim().to_string(),
                     Color::LightYellow,
                     Color::Black,
                     "<space>Dn = next · <space>Di = into · <space>Do = out · <space>Dc = continue".to_string(),
@@ -5459,9 +5459,9 @@ impl EditorTab {
         let label: Option<String> = match &self.dap_state {
             DapState::Idle => None,
             DapState::Initializing => Some("⟳ INIT".into()),
-            DapState::Running => Some("▶ RUNNING".into()),
+            DapState::Running => Some("RUNNING".into()),
             DapState::Stopped { file, line, .. } => {
-                // Format: ⏸ STOPPED <basename>:<line>
+                // Format: STOPPED <basename>:<line>
                 // — fits in a modeline far better than a full path,
                 // and still tells the user which file holds the
                 // current frame at a glance. Reason is intentionally
@@ -5478,7 +5478,7 @@ impl EditorTab {
                     (None, Some(l)) => format!(" :{l}"),
                     _ => String::new(),
                 };
-                Some(format!("⏸ STOPPED{where_}"))
+                Some(format!("STOPPED{where_}"))
             }
         };
         for buf in self.buffers.iter_mut() {
@@ -5902,14 +5902,14 @@ impl EditorTab {
                 let row = (line as usize).saturating_sub(1);
                 buf.jump_to(row, 0);
                 buf.set_dap_exec_line(Some(line));
-                buf.set_status_info(&format!("⏸ stopped at line {line}"));
+                buf.set_status_info(&format!("stopped at line {line}"));
             }
             // Surface a tab-level status with the location so it
             // shows in the bottom status bar too — the buffer
             // status is per-pane.
             let path = file.to_path_buf();
             self.set_status(
-                format!("⏸ DEBUGGER STOPPED at {}:{line}", path.display()),
+                format!("DEBUGGER STOPPED at {}:{line}", path.display()),
                 StatusKind::Info,
             );
         }

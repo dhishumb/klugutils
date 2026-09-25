@@ -4,6 +4,21 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Editor borders and line numbers no longer shift.** The gutter's
+  fold and debugger markers (`▸` `▾` `●` `▶`) are "ambiguous width"
+  in Unicode: kludge drew them one column wide, but many terminals,
+  fonts and multiplexers (zellij) draw them two wide, pushing the
+  number, the pane border and the text right on every marked row. The
+  Editor now uses ASCII: `+` / `-` for closed / open folds, `*` for a
+  breakpoint, `>` for the debugger's current line, `... N lines` for a
+  closed fold's tail, `+` / `-` in the explorer sidebar tree, ` +` for
+  a dirty buffer in the buffer list, and plain `RUNNING` / `STOPPED`
+  / `bp N` in the modeline.
+
 ## [3.4.0] — 2026-09-24
 
 ### Added

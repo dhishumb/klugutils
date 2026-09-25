@@ -211,7 +211,7 @@ The response pane is replaced with a streaming transcript.
 hits and debugger stops that land inside one open it, and so does any
 edit touching it. Folds come from the LSP (`fold:lsp`), indentation
 (`fold:indent`) or Markdown headings (`fold:md`) — the modeline shows
-which. `[editor] fold_gutter` (default on) draws `▸` / `▾` left of the
+which. `[editor] fold_gutter` (default on) draws `+` / `-` left of the
 line numbers.
 
 ### Vim motions

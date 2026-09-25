@@ -81,7 +81,7 @@ pub struct Buffer {
     pub dap_exec_line: Option<u32>,
     /// Optional debug-state badge appended to the modeline. Set by
     /// `EditorTab` per render tick from `DapState`. Example:
-    /// `"▶ RUNNING"` / `"⏸ STOPPED 42"` / `None`.
+    /// `"RUNNING"` / `"STOPPED 42"` / `None`.
     pub dap_state_label: Option<String>,
     /// Shared text for this path, when the buffer is backed by one.
     ///
@@ -2198,11 +2198,10 @@ impl Buffer {
         // through editor / vcs / diagnostics / debugger.
         if let Some(label) = &self.dap_state_label {
             spans.push(Span::raw("  "));
-            let color = if label.starts_with("⏸")
-                || label.contains("STOPPED")
+            let color = if label.contains("STOPPED")
             {
                 Color::LightYellow
-            } else if label.contains("RUNNING") || label.starts_with("▶") {
+            } else if label.contains("RUNNING") {
                 Color::LightGreen
             } else {
                 Color::LightMagenta
@@ -2215,7 +2214,7 @@ impl Buffer {
         if !self.dap_breakpoints.is_empty() {
             spans.push(Span::raw("  "));
             spans.push(Span::styled(
-                format!("● {}", self.dap_breakpoints.len()),
+                format!("bp {}", self.dap_breakpoints.len()),
                 Style::default().fg(Color::LightRed),
             ));
         }
@@ -3710,7 +3709,7 @@ mod vim_fold_tests {
             before,
             "the other view is untouched"
         );
-        assert!(screen(&render(&mut one, &opts))[2].contains("··· 2 lines"));
+        assert!(screen(&render(&mut one, &opts))[2].contains("... 2 lines"));
     }
 
     #[test]
@@ -3719,7 +3718,7 @@ mod vim_fold_tests {
         at(&mut b, 1, 0);
         feed(&mut b, "zc");
         let rows = screen(&render(&mut b, &RenderOpts::default()));
-        assert!(rows[2].starts_with("│a:  ··· 2 lines"), "{:?}", rows[2]);
+        assert!(rows[2].starts_with("│a:  ... 2 lines"), "{:?}", rows[2]);
         assert!(
             rows[3].starts_with("│c:"),
             "the body rows are gone: {:?}",

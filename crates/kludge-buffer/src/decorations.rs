@@ -1259,11 +1259,11 @@ pub fn paint_glyphs(
 /// Dim text drawn after a closed fold's header.
 pub const FOLD_TAIL_FG: Color = Color::DarkGray;
 
-/// The `  ··· N lines` tail after a closed fold's header.
+/// The `  ... N lines` tail after a closed fold's header.
 #[must_use]
 pub fn fold_tail(hidden: usize) -> String {
     let unit = if hidden == 1 { "line" } else { "lines" };
-    format!("  ··· {hidden} {unit}")
+    format!("  ... {hidden} {unit}")
 }
 
 /// Paint the fold tail after each closed header on screen. `tails` is

@@ -198,7 +198,7 @@ pub struct EditorConfig {
     pub tab_width: usize,
     /// Wrap long lines instead of scrolling horizontally.
     pub wrap: bool,
-    /// Show `▸` / `▾` fold markers in the gutter, left of the line
+    /// Show `+` / `-` fold markers in the gutter, left of the line
     /// numbers. Folding itself (`za` / `zo` / `zc` …) works either way.
     pub fold_gutter: bool,
 }
@@ -1111,7 +1111,7 @@ rulers             = []
 tab_width          = 2
 # Wrap long lines instead of scrolling horizontally (`:set nowrap`).
 wrap               = true
-# `▸` (closed) / `▾` (open) fold markers left of the line numbers.
+# `+` (closed) / `-` (open) fold markers left of the line numbers.
 # Folding (za zo zc zR zM zj zk) works either way.
 fold_gutter        = true
 

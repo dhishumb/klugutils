@@ -206,7 +206,7 @@ Auto-detected from project markers when `command` is empty:
 | `rulers`              | int list | `[]`         | Ruler columns to tint; `[]` disables                                |
 | `tab_width`           | int      | `2`          | Cells a tab occupies (matches edtui's own default; VS Code users may prefer 4) |
 | `wrap`                | bool     | `true`       | Wrap long lines instead of scrolling horizontally                   |
-| `fold_gutter`         | bool     | `true`       | `▸` closed / `▾` open fold markers left of the line numbers (folding keys work either way) |
+| `fold_gutter`         | bool     | `true`       | `+` closed / `-` open fold markers left of the line numbers (folding keys work either way) |
 
 The background tints (cursor line `Indexed(236)`, trailing whitespace
 `Indexed(52)`, rulers `Indexed(235)`) are **picked for a dark

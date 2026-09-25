@@ -693,7 +693,7 @@ buffer, or the explorer sidebar.
 `za` toggles the fold at the cursor, `zo` / `zc` open / close it,
 `zR` / `zM` open / close every fold, and `zj` / `zk` move to the next
 fold's start / the previous one's end. A closed fold shows as its first
-line plus a dim `··· N lines`, and a `▸` (closed) or `▾` (open) marker
+line plus a dim `... N lines`, and a `+` (closed) or `-` (open) marker
 sits left of the line numbers (`[editor] fold_gutter = false` hides the
 markers).
 
@@ -794,7 +794,7 @@ code units (LSP) on every boundary, so source with non-BMP characters
 - [ ] `<space> 1` from inside the editor — flips to Files tab, Editor
       state preserved when you come back.
 - [ ] Open a `.rs` file, `zM` — every function collapses to one line
-      with `··· N lines`; `j` walks header to header; `/` for a word
+      with `... N lines`; `j` walks header to header; `/` for a word
       inside one opens it.
 - [ ] `ciwfoo<Esc>`, then `w.` — the next word becomes `foo`; `u` twice
       undoes both.

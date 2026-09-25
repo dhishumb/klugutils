@@ -110,7 +110,7 @@ The gutter is drawn **after** the buffer, from `Buffer::screen_rows()`
 the render just drew, at `Buffer::text_area()`'s y. It used to number
 rows `1..height` from the top of the pane regardless of scroll, which
 was wrong once edtui scrolled and would be wrong under every fold.
-Columns: DAP glyph (`●` / `▶`), fold marker (`▸` closed / `▾` open,
+Columns: DAP glyph (`*` breakpoint / `>` exec line), fold marker (`+` closed / `-` open,
 when `[editor] fold_gutter`), number.
 
 ## Folding
@@ -146,7 +146,7 @@ sheet from `Tab::which_key` (`z_sheet`, rows in `Z_TREE`, kept equal to
   `Buffer::jump_to`, which opens any fold hiding the target. A new
   jump site must use it too, or the cursor lands on a hidden row and
   gets shown on the fold's header instead.
-- A closed header draws a dim `  ··· N lines` tail after its text.
+- A closed header draws a dim `  ... N lines` tail after its text.
 
 ## Vim motions
 
@@ -238,7 +238,7 @@ tree elsewhere.
 | `.`                 | Toggle hidden files                     |
 | `Shift + ←/→`       | Resize sidebar (12..80 columns)         |
 
-The tree expands inline (▸ closed, ▾ open). Multiple directories
+The tree expands inline (`+` closed, `-` open). Multiple directories
 can be open at once; collapse with `h` or `Enter` on an open dir.
 
 ## Workspaces (sessions)

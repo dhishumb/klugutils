@@ -93,7 +93,7 @@ theme set `cursor_line`, `trailing_whitespace` and `rulers` off.
 
 `za` folds the block under the cursor (`zo` / `zc` open / close,
 `zR` / `zM` all of them, `zj` / `zk` next / previous fold). A closed
-fold is one line with a dim `··· N lines`; `j` / `k` step over it, and
+fold is one line with a dim `... N lines`; `j` / `k` step over it, and
 a search, `:N`, go-to-definition or debugger stop that lands inside
 opens it. Folds come from your language server when it offers them,
 otherwise from indentation (and headings, in Markdown) — the modeline

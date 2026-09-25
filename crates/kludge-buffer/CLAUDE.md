@@ -131,7 +131,7 @@ where they get undo capture and the yank register for free.
   DAP stops, `:N`).
 - Rendering: `ScreenMap::build_with_hidden` skips hidden rows exactly
   as the patched `EditorView` does (`screen_map_matches_edtui_closed_fold`
-  pins it); the post-pass paints `  ··· N lines` after each closed
+  pins it); the post-pass paints `  ... N lines` after each closed
   header (`paint_fold_tails`); `screen_rows()` / `text_area()` hand the
   Editor's gutter the rows actually drawn.
 

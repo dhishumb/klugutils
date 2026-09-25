@@ -433,6 +433,15 @@ them, generalised. Check these before claiming daemon code works.
   binary — `cargo check`/`cargo test` won't refresh `target/debug` in
   a way you can rely on for a manual run, and a stale binary invents
   failures.
+- **Glyphs drawn on many rows must be ASCII (or Unicode "narrow").**
+  `▸ ▾ ● ▶ ⏸ ·` and friends are East-Asian *ambiguous* width: ratatui
+  counts them as one column, but zellij / some fonts draw them as two,
+  so every row carrying one shifts right and the pane border, numbers
+  and text break apart. The v3.4.0 editor gutter did exactly this.
+  Gutters, markers, tails and list prefixes use ASCII (`+ - * > ...`);
+  check a candidate with Python's `unicodedata.east_asian_width(c)`
+  — only `N`/`Na` is safe. Box-drawing borders (`│ ─`) are the one
+  accepted exception: every terminal draws them narrow.
 - **Don't re-do expensive work per open.** The help modal re-embedded
   its whole corpus on every `?` — ~65 remote calls. Cache across opens
   and key the cache to its inputs.
