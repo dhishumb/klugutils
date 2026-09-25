@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.4.1] — 2026-09-25
 
 ### Fixed
 
@@ -32,6 +32,11 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 - The `chat collapsed — <leader>c cycles …` hint line at the bottom of
   every tab. Collapsed chat now takes no row; `i` / `<leader> c` still
   bring it back, and the `?` modal lists both.
+
+### Upgrading
+
+Pull, check out `v3.4.1`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`.
 
 ## [3.4.0] — 2026-09-24
 

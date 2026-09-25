@@ -450,6 +450,14 @@ them, generalised. Check these before claiming daemon code works.
   and key the cache to its inputs.
 
 
+- **Every change ships as a version bump.** Size it: small change /
+  fix → patch (`3.4.0 → 3.4.1`), medium change / feature → minor
+  (`3.4 → 3.5`), big change → major (`3 → 4`). Bump
+  `[workspace.package] version` (+ `cargo update -w`), date the
+  `CHANGELOG.md` `[Unreleased]` section with an Upgrading line, update
+  the README's `git checkout vX.Y.Z` / `--version` pins, commit
+  `release: vX.Y.Z — …`, annotated-tag it, push `main` and the tag.
+  Users install by cloning and building, so there's no tarball upload.
 - Prefer small, focused PRs that touch one crate at a time.
 - Don't add a dependency without flagging it in the PR description.
 - When adding a dep that the LanceDB-via-arrow stack already pulls in
