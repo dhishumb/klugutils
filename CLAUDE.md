@@ -433,15 +433,16 @@ them, generalised. Check these before claiming daemon code works.
   binary — `cargo check`/`cargo test` won't refresh `target/debug` in
   a way you can rely on for a manual run, and a stale binary invents
   failures.
-- **Glyphs drawn on many rows must be ASCII (or Unicode "narrow").**
-  `▸ ▾ ● ▶ ⏸ ·` and friends are East-Asian *ambiguous* width: ratatui
-  counts them as one column, but zellij / some fonts draw them as two,
-  so every row carrying one shifts right and the pane border, numbers
-  and text break apart. The v3.4.0 editor gutter did exactly this.
-  Gutters, markers, tails and list prefixes use ASCII (`+ - * > ...`);
-  check a candidate with Python's `unicodedata.east_asian_width(c)`
-  — only `N`/`Na` is safe. Box-drawing borders (`│ ─`) are the one
-  accepted exception: every terminal draws them narrow.
+- **Glyphs drawn on many rows must be ASCII.** A symbol outside ASCII
+  can render wider than the one cell ratatui gives it, depending on the
+  user's terminal, font fallback and zellij — and the Unicode width
+  class doesn't predict it (`▸ ▾` are "narrow" and still shifted). The
+  v3.4.0 editor gutter put `▾` on every block's first row, and each such
+  row pushed its number, the pane border and the text one cell right.
+  Gutters, markers and tails use ASCII (`+ - * > ...`). Box-drawing
+  borders (`│ ─`) are the accepted exception. Before changing glyphs
+  elsewhere, render old vs new into a `TestBackend` and diff — only
+  change what's shown to be new or broken.
 - **Don't re-do expensive work per open.** The help modal re-embedded
   its whole corpus on every `?` — ~65 remote calls. Cache across opens
   and key the cache to its inputs.

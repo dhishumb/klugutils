@@ -8,12 +8,11 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- **Editor borders and line numbers no longer shift.** The gutter's
-  fold and debugger markers (`▸` `▾` `●` `▶`) are "ambiguous width"
-  in Unicode: kludge drew them one column wide, but many terminals,
-  fonts and multiplexers (zellij) draw them two wide, pushing the
-  number, the pane border and the text right on every marked row. The
-  Editor now uses ASCII: `+` / `-` for closed / open folds, `*` for a
+- **Editor borders and line numbers no longer shift.** 3.4.0's fold
+  markers (`▸` / `▾`) and debugger markers (`●` / `▶`) could render wider
+  than one cell in some terminals and fonts (under zellij too), pushing
+  the number, the pane border and the text right on every marked row.
+  The Editor now uses ASCII: `+` / `-` for closed / open folds, `*` for a
   breakpoint, `>` for the debugger's current line, `... N lines` for a
   closed fold's tail, `+` / `-` in the explorer sidebar tree, ` +` for
   a dirty buffer in the buffer list, and plain `RUNNING` / `STOPPED`
