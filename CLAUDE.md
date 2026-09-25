@@ -439,7 +439,9 @@ them, generalised. Check these before claiming daemon code works.
   class doesn't predict it (`▸ ▾` are "narrow" and still shifted). The
   v3.4.0 editor gutter put `▾` on every block's first row, and each such
   row pushed its number, the pane border and the text one cell right.
-  Gutters, markers and tails use ASCII (`+ - * > ...`). Box-drawing
+  Gutters, markers, tails and truncation ellipses use ASCII
+  (`+ - * > ...`) — a leading `…` on a shortened path shifted the
+  explorer sidebar's border the same way. Box-drawing
   borders (`│ ─`) are the accepted exception. Before changing glyphs
   elsewhere, render old vs new into a `TestBackend` and diff — only
   change what's shown to be new or broken.
