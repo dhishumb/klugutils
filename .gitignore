@@ -39,3 +39,6 @@ __debug_bin*
 work/config.toml
 work/keymaps.toml
 work/azure-oauth-integration.instructions.md
+
+# macOS Finder metadata
+.DS_Store
