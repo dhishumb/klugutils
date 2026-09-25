@@ -3941,11 +3941,15 @@ fn expand_recursive(
 }
 
 fn short_path(p: &Path, max: usize) -> String {
+    // ASCII `...`, not `…`: some terminals draw the ellipsis two cells
+    // wide and push the sidebar's border out. Cut on chars, not bytes.
     let s = p.display().to_string();
-    if s.len() <= max {
+    let n = s.chars().count();
+    if n <= max {
         s
     } else {
-        format!("…{}", &s[s.len().saturating_sub(max - 1)..])
+        let keep = max.saturating_sub(3);
+        format!("...{}", s.chars().skip(n - keep).collect::<String>())
     }
 }
 
@@ -6358,5 +6362,22 @@ mod set_decoration_tests {
         let o = render_opts_from_config(&cfg);
         assert_eq!(o.whitespace, WhitespaceMode::Boundary);
         assert_eq!(o.indent_width, IndentWidth::Auto);
+    }
+}
+
+#[cfg(test)]
+mod short_path_tests {
+    use super::short_path;
+    use std::path::Path;
+
+    #[test]
+    fn long_paths_shorten_with_ascii_dots_on_char_boundaries() {
+        let long = format!("/Users/é/{}/kludge", "x".repeat(40));
+        let s = short_path(Path::new(&long), 25);
+        assert!(s.starts_with("...") && s.ends_with("/kludge"), "{s}");
+        assert_eq!(s.chars().count(), 25);
+        assert_eq!(short_path(Path::new("/a/b"), 25), "/a/b");
+        // Cutting through a multi-byte char must not panic.
+        let _ = short_path(Path::new("/ééééééééééééééé"), 6);
     }
 }

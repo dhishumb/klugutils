@@ -22,6 +22,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   borders now sit level with the panes; the buffer bar and status line
   span the full width above and below it. The sidebar footer drops its
   `📁` emoji (two cells wide, it pushed the border out).
+- Shortened paths (the editor sidebar footer, the Files tab's pane
+  titles) start with `...` instead of `…`, which some terminals draw two
+  cells wide; they're also cut on character boundaries now, so a long
+  path with non-ASCII folder names can't crash the tab.
 
 ### Removed
 

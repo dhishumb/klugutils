@@ -1320,9 +1320,11 @@ fn clipboard_label(paths: &[PathBuf]) -> String {
 fn short_title(path: Option<&Path>) -> String {
     match path {
         Some(p) => {
+            // ASCII `...` (see the editor's `short_path`); cut on chars.
             let s = p.display().to_string();
-            if s.len() > 40 {
-                format!("…{}", &s[s.len() - 39..])
+            let n = s.chars().count();
+            if n > 40 {
+                format!("...{}", s.chars().skip(n - 37).collect::<String>())
             } else {
                 s
             }
@@ -1799,5 +1801,20 @@ mod inline_edit_esc_tests {
             Some(ESC_DIRTY_MSG)
         );
         assert_eq!(edit(&f).text(), "other\n");
+    }
+}
+
+#[cfg(test)]
+mod short_title_tests {
+    use super::short_title;
+    use std::path::Path;
+
+    #[test]
+    fn long_paths_shorten_with_ascii_dots_on_char_boundaries() {
+        let long = format!("/{}/é/{}", "a".repeat(30), "b".repeat(20));
+        let t = short_title(Some(Path::new(&long)));
+        assert!(t.starts_with("...") && t.ends_with(&"b".repeat(20)), "{t}");
+        assert_eq!(t.chars().count(), 40);
+        assert_eq!(short_title(Some(Path::new("/short"))), "/short");
     }
 }
