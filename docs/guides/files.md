@@ -100,7 +100,7 @@ global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded to the editor.
 
 | Key                  | Action                                                |
 | -------------------- | ----------------------------------------------------- |
-| vim motions          | `h j k l w b 0 $ gg G` etc.                           |
+| vim motions          | `h j k l w b e 0 $ gg G`, counts, `d`/`c`/`y` + motion, text objects, `.` — see [keybindings](keybindings.md#vim-motions) |
 | `i` / `a` / `o`      | Insert mode                                           |
 | `Esc`                | Insert/visual → normal mode                           |
 | `:w`                 | Write file                                            |

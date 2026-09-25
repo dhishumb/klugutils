@@ -27,7 +27,7 @@ one consistent interface:
   request params/headers/body/auth, and a response pane underneath showing
   status/headers/body. Collections, history, and environments persisted in
   the embedded [LanceDB].
-- **Tab 3 — Editor.** Vim-modal text editor (powered by `edtui`) with
+- **Tab 3 — Editor.** Vim-modal text editor (powered by a vendored `edtui`) with code folding,
   syntect highlighting, an LSP bridge for diagnostics, and a DAP bridge
   for step-debugging. Multi-buffer with arbitrary recursive splits.
   Inherits the host terminal's palette — no painted background.
@@ -60,7 +60,7 @@ one consistent interface:
 | Syntax highlighting  | `syntect` 5                 | Files-tab text preview                  |
 | Inline images        | `ratatui-image` 10 + `image`| Files-tab image preview                 |
 | SVG rasterization    | `resvg` 0.47                | Files-tab SVG preview                   |
-| Modal text editor    | `edtui` 0.11                | Editor tab + Git commit / PR / Notes inline editors |
+| Modal text editor    | `edtui` 0.11.3, **vendored** in `vendor/edtui` | Editor tab + Git commit / PR / Notes inline editors. Patched in-tree (`[patch.crates-io]` in the root `Cargo.toml`): hidden rows for folding, extra vim actions. Every hunk is tagged `KLUDGE-PATCH:`; upgrade by rebasing those hunks — see `crates/kludge-buffer/CLAUDE.md` |
 | LSP client           | `async-lsp` 0.2 + `lsp-types` 0.95 + `tower` 0.5 + `tokio-util` | Editor LSP integration + tokio↔futures bridge |
 | DAP client           | hand-rolled (`kludge-dap`)  | Same `Content-Length:` framing as LSP, but JSON-RPC-style messages with `type:` discriminator |
 | Inline pty terminal  | `portable-pty` 0.9 + `vt100` 0.16 + `tui-term` 0.3 | Backtick-toggle terminal in chat slot |
@@ -97,6 +97,7 @@ kludge-tab-http/         # addon, feature `tab-http` (default-on)
 kludge-tab-db/           # addon, feature `tab-db` (default-on)
 kludge-tab-notes/        # addon, feature `tab-notes` (default-on)
 kludge-agent-azure-oauth/ # addon, feature `agent-azure` (default-OFF) — Azure OpenAI via APIM + OAuth
+vendor/edtui/            # edtui 0.11.3 (MIT) with KLUDGE-PATCH hunks — a workspace member, so its tests run too
 ```
 
 Addon tab crates are pulled in via `optional = true` deps on `kludge-core`,
@@ -256,6 +257,12 @@ tab with `Esc` (twice from editor insert mode), then a digit or
 `<leader> N`. The Files `I` inline edit and the Notes editor close the
 same way: `Esc` in normal mode on a clean buffer is `:q`; on a dirty
 one it stays open and says so (`kludge_buffer::esc_closes`).
+
+vim's own Ctrl keys have bare-key equivalents in every vim-style box:
+`U` is redo (`Ctrl+R`), and `PgUp` / `PgDn` (or `zz`) stand in for
+`Ctrl+U` / `Ctrl+D`. New vim keys go in `kludge-buffer/src/vim.rs` or
+the `KLUDGE-PATCH: motions` registrations in edtui — both plain keys
+only; `no_ctrl_or_alt_in_added_keys` enforces it.
 
 What stays Alt-aware on purpose: the inline terminal encodes Alt+key
 as an ESC prefix for the user's shell (`term.rs`), the `kludge-ipc`

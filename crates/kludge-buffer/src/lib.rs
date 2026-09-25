@@ -5,9 +5,11 @@
 
 mod buffer;
 pub mod decorations;
+pub mod folds;
 pub mod shared;
 pub mod syntax;
 mod syntax_overlay;
+pub mod vim;
 
 pub use buffer::{
     Buffer, ESC_DIRTY_MSG, EditOutcome, EscOutcome, PendingJump, StatusKind, editor_command,

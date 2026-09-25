@@ -3,7 +3,11 @@ use std::{
     ops::ControlFlow,
     path::PathBuf,
     process::Stdio,
-    sync::{Arc, Mutex, mpsc as std_mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+        mpsc as std_mpsc,
+    },
 };
 
 use async_lsp::{
@@ -17,9 +21,10 @@ use lsp_types::{
     ClientCapabilities, CodeActionClientCapabilities, CodeActionContext, CodeActionParams,
     CodeActionResponse, CompletionClientCapabilities, CompletionParams, CompletionResponse,
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    GotoCapability, GotoDefinitionParams, GotoDefinitionResponse, Hover,
-    HoverClientCapabilities, HoverParams, InitializeParams, InitializedParams, MarkupKind,
-    PartialResultParams, Position, PublishDiagnosticsParams, Range,
+    FoldingRange, FoldingRangeClientCapabilities, FoldingRangeParams,
+    FoldingRangeProviderCapability, GotoCapability, GotoDefinitionParams, GotoDefinitionResponse,
+    Hover, HoverClientCapabilities, HoverParams, InitializeParams, InitializedParams, MarkupKind,
+    PartialResultParams, Position, PublishDiagnosticsParams, Range, ServerCapabilities,
     SignatureHelp, SignatureHelpClientCapabilities, SignatureHelpContext, SignatureHelpParams,
     SignatureHelpTriggerKind, TextDocumentClientCapabilities, TextDocumentContentChangeEvent,
     TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, Url,
@@ -82,6 +87,25 @@ pub enum ServerCmd {
         range: Range,
         response_tx: std_mpsc::Sender<Option<CodeActionResponse>>,
     },
+    /// `textDocument/foldingRange`. Answered with `None` straight away
+    /// when the server didn't advertise `foldingRangeProvider`.
+    FoldingRange {
+        uri: Url,
+        response_tx: std_mpsc::Sender<Option<Vec<FoldingRange>>>,
+    },
+}
+
+/// What the server told us about folding at `initialize`.
+const FOLD_UNKNOWN: u8 = 0;
+const FOLD_YES: u8 = 1;
+const FOLD_NO: u8 = 2;
+
+/// Whether a server's capabilities include `textDocument/foldingRange`.
+pub fn advertises_folding(caps: &ServerCapabilities) -> bool {
+    match &caps.folding_range_provider {
+        None | Some(FoldingRangeProviderCapability::Simple(false)) => false,
+        Some(_) => true,
+    }
 }
 
 /// Subscriber map: per-URI sink for diagnostics.
@@ -94,12 +118,28 @@ type DiagSubs = Arc<Mutex<HashMap<Url, Vec<std_mpsc::Sender<Vec<lsp_types::Diagn
 #[derive(Clone)]
 pub struct ServerHandle {
     pub cmd_tx: mpsc::UnboundedSender<ServerCmd>,
+    /// `FOLD_*`: unknown until `initialize` answers.
+    folding: Arc<AtomicU8>,
+}
+
+impl ServerHandle {
+    /// `Some(false)` once the server said it can't fold; `None` while
+    /// it's still starting.
+    pub fn supports_folding(&self) -> Option<bool> {
+        match self.folding.load(Ordering::Relaxed) {
+            FOLD_YES => Some(true),
+            FOLD_NO => Some(false),
+            _ => None,
+        }
+    }
 }
 
 /// Spawn an LSP server actor on the runtime. The returned handle is sync-safe.
 pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ServerCmd>();
     let subs: DiagSubs = Arc::new(Mutex::new(HashMap::new()));
+    let folding = Arc::new(AtomicU8::new(FOLD_UNKNOWN));
+    let folding_for_actor = folding.clone();
 
     let subs_for_router = subs.clone();
     rt.spawn(async move {
@@ -189,13 +229,24 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
             let _ = fut.catch_unwind().await;
         });
 
-        if init_server(&mut server, &root).await.is_err() {
-            return;
+        match init_server(&mut server, &root).await {
+            Ok(caps) => {
+                let v = if advertises_folding(&caps) {
+                    FOLD_YES
+                } else {
+                    FOLD_NO
+                };
+                folding_for_actor.store(v, Ordering::Relaxed);
+            }
+            Err(_) => {
+                folding_for_actor.store(FOLD_NO, Ordering::Relaxed);
+                return;
+            }
         }
-        run_actor(server, &mut cmd_rx, subs).await;
+        run_actor(server, &mut cmd_rx, subs, folding_for_actor).await;
     });
 
-    ServerHandle { cmd_tx }
+    ServerHandle { cmd_tx, folding }
 }
 
 fn stdin_to_async_write(stdin: tokio::process::ChildStdin) -> impl futures::io::AsyncWrite {
@@ -205,7 +256,7 @@ fn stdin_to_async_write(stdin: tokio::process::ChildStdin) -> impl futures::io::
 async fn init_server(
     server: &mut ServerSocket,
     root: &std::path::Path,
-) -> Result<(), async_lsp::Error> {
+) -> Result<ServerCapabilities, async_lsp::Error> {
     let uri = Url::from_file_path(root).map_err(|()| async_lsp::Error::Protocol("bad root".into()))?;
     let caps = ClientCapabilities {
         text_document: Some(TextDocumentClientCapabilities {
@@ -232,11 +283,15 @@ async fn init_server(
                 resolve_support: None,
                 honors_change_annotations: Some(false),
             }),
+            folding_range: Some(FoldingRangeClientCapabilities {
+                line_folding_only: Some(true),
+                ..FoldingRangeClientCapabilities::default()
+            }),
             ..Default::default()
         }),
         ..ClientCapabilities::default()
     };
-    server
+    let result = server
         .initialize(InitializeParams {
             workspace_folders: Some(vec![WorkspaceFolder {
                 uri: uri.clone(),
@@ -251,13 +306,14 @@ async fn init_server(
         })
         .await?;
     server.initialized(InitializedParams {})?;
-    Ok(())
+    Ok(result.capabilities)
 }
 
 async fn run_actor(
     mut server: ServerSocket,
     cmd_rx: &mut mpsc::UnboundedReceiver<ServerCmd>,
     subs: DiagSubs,
+    folding: Arc<AtomicU8>,
 ) {
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -405,6 +461,40 @@ async fn run_actor(
                     let _ = response_tx.send(result);
                 });
             }
+            ServerCmd::FoldingRange { uri, response_tx } => {
+                if folding.load(Ordering::Relaxed) != FOLD_YES {
+                    let _ = response_tx.send(None);
+                    continue;
+                }
+                let mut s = server.clone();
+                tokio::spawn(async move {
+                    let params = FoldingRangeParams {
+                        text_document: TextDocumentIdentifier { uri },
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        partial_result_params: PartialResultParams::default(),
+                    };
+                    let result = s.folding_range(params).await.ok().flatten();
+                    let _ = response_tx.send(result);
+                });
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The capability check behind `request_folding_ranges`. rust-analyzer,
+    /// pyright, gopls and typescript-language-server all answer
+    /// `"foldingRangeProvider": true` to `initialize`.
+    #[test]
+    fn folding_capability_is_read_from_initialize() {
+        let mut caps = ServerCapabilities::default();
+        assert!(!advertises_folding(&caps), "absent means no");
+        caps.folding_range_provider = Some(FoldingRangeProviderCapability::Simple(false));
+        assert!(!advertises_folding(&caps));
+        caps.folding_range_provider = Some(FoldingRangeProviderCapability::Simple(true));
+        assert!(advertises_folding(&caps));
     }
 }

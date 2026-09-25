@@ -198,6 +198,9 @@ pub struct EditorConfig {
     pub tab_width: usize,
     /// Wrap long lines instead of scrolling horizontally.
     pub wrap: bool,
+    /// Show `▸` / `▾` fold markers in the gutter, left of the line
+    /// numbers. Folding itself (`za` / `zo` / `zc` …) works either way.
+    pub fold_gutter: bool,
 }
 
 /// Fallback for `[editor] which_key_delay_ms`, in milliseconds.
@@ -218,6 +221,7 @@ impl Default for EditorConfig {
             rulers: Vec::new(),
             tab_width: 2,
             wrap: true,
+            fold_gutter: true,
         }
     }
 }
@@ -1107,6 +1111,9 @@ rulers             = []
 tab_width          = 2
 # Wrap long lines instead of scrolling horizontally (`:set nowrap`).
 wrap               = true
+# `▸` (closed) / `▾` (open) fold markers left of the line numbers.
+# Folding (za zo zc zR zM zj zk) works either way.
+fold_gutter        = true
 
 # Files tab — three-pane yazi-style explorer.
 [explorer]
@@ -1478,12 +1485,14 @@ mod tests {
         assert!(d.rulers.is_empty());
         assert_eq!(d.tab_width, 2);
         assert!(d.wrap);
+        assert!(d.fold_gutter);
         assert!(d.warnings().is_empty());
 
         let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML must parse");
         assert_eq!(cfg.editor.render_whitespace, d.render_whitespace);
         assert_eq!(cfg.editor.rulers, d.rulers);
         assert_eq!(cfg.editor.tab_width, d.tab_width);
+        assert_eq!(cfg.editor.fold_gutter, d.fold_gutter);
         assert!(cfg.editor.warnings().is_empty());
     }
 

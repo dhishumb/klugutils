@@ -5,7 +5,8 @@ shows the same data, scoped to the current focused widget.
 
 > kludge runs inside zellij, so there are intentionally no `Ctrl-`
 > shortcuts at the kludge level — they would collide with zellij's
-> keymap.
+> keymap. vim's Ctrl keys have bare-key equivalents in the editors:
+> `U` redoes (`Ctrl+R`), `PgUp` / `PgDn` page (`Ctrl+U` / `Ctrl+D`).
 
 ## Global (any tab, no widget capturing input)
 
@@ -72,7 +73,7 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 
 | Key                          | Action                                  |
 | ---------------------------- | --------------------------------------- |
-| vim motions                  | `h j k l w b 0 $ gg G` etc.             |
+| vim motions                  | `h j k l w b e 0 $ gg G`, counts, operators, `.` — the [editor's vim table](#vim-motions) applies here too (folding is Editor-only) |
 | `i` / `a` / `o`              | Insert mode                             |
 | `Esc`                        | Insert/visual → normal mode             |
 | `:w`                         | Write file                              |
@@ -180,7 +181,7 @@ The response pane is replaced with a streaming transcript.
 
 | Key                                  | Action                                  |
 | ------------------------------------ | --------------------------------------- |
-| vim motions                          | `h j k l w b 0 $ gg G` etc.             |
+| vim motions                          | `h j k l w b e W B E ^ 0 $ gg G H M L` + counts — see [Vim motions](#vim-motions) |
 | `i` / `a` / `o`                      | Insert mode                             |
 | `Esc`                                | Insert/visual → normal                  |
 | `:e <path>` / `:enew`                | Open / scratch buffer                   |
@@ -189,11 +190,48 @@ The response pane is replaced with a streaming transcript.
 | `:bn` / `:bp` / `Tab` / `S-Tab`      | Cycle the active pane through the buffer list |
 | `:bd[!]` / `:bdl` / `:bdr` / `:bdo`  | Close buffer / left / right / others    |
 | `:close[!]`                          | Close active pane (buffer kept hidden)  |
-| `Y` / `P`                            | Yank line to / paste from system clipboard |
+| `Y` / `p` / `P`                      | Yank the line / put after / put before (the register is the system clipboard) |
 | `:set nu` / `:set rnu` / `:set nonu` | Line numbers absolute / relative / off  |
 | `:wsave <name>` / `:wload <name>`    | Save / load a named workspace           |
 | `:grep <pattern>`                    | Project-wide search overlay — `rg` if present, in-process `ignore` + `regex` fallback. `j`/`k` move, `Enter` opens + seeks, `Esc`/`q` close |
 | `:help` / `:h`                       | Pop the global `?` help overlay         |
+
+### Folding
+
+| Key              | Action                                                        |
+| ---------------- | ------------------------------------------------------------- |
+| `za`             | Toggle the innermost fold at the cursor                       |
+| `zo` / `zc`      | Open / close it (`zc` outside any fold says so)               |
+| `zR` / `zM`      | Open all / close all folds                                    |
+| `zj` / `zk`      | Next fold's start / previous fold's end                       |
+| `zz` / `zt` / `zb` | Scroll the cursor line to centre / top / bottom             |
+
+`z` then any other key (or `Esc`) cancels. A closed fold is one line to
+`j` / `k` and counts; search, `:N`, go-to-definition, workspace-search
+hits and debugger stops that land inside one open it, and so does any
+edit touching it. Folds come from the LSP (`fold:lsp`), indentation
+(`fold:indent`) or Markdown headings (`fold:md`) — the modeline shows
+which. `[editor] fold_gutter` (default on) draws `▸` / `▾` left of the
+line numbers.
+
+### Vim motions
+
+Every vim-style text box (Editor, Files inline edit, Git commit / PR,
+Notes). Bare keys only.
+
+| Group        | Keys |
+| ------------ | ---- |
+| Counts       | `{n}` before a motion or operator: `5j` `3w` `2dd` `4x` `3>>`; `{n}G` / `{n}gg` go to line n; one `u` undoes the lot |
+| Find in line | `f` `t` `F` `T` + char; `;` / `,` repeat / reverse; after an operator: `dt)` `cf,` |
+| WORD / end   | `W` `B` `E`, `ge`, `^` |
+| Screen       | `H` `M` `L`; `zz` `zt` `zb` |
+| Operators    | `d` / `c` / `y` + motion (`dw` `de` `db` `d$` `d0` `dG` `dgg` `dj` `dk`); `dd` `cc` `yy`; `C` `s` `S` `Y` `D` |
+| Text objects | `i` / `a` + `w` `W` `"` `'` `` ` `` `(` `)` `b` `{` `}` `B` `[` `]` `<` `>`, after `d` / `c` / `y` or in visual mode |
+| Repeat       | `.` (inserted text included); `3.` overrides the count |
+| Search word  | `*` / `#`, then `n` / `N` |
+| Indent       | `>>` / `<<`, `3>>`, `>j`, visual `>` / `<` |
+| Small edits  | `r{c}`, `~`, `P`, `J` / `gJ` |
+| Redo         | `U` (`Ctrl+R` too, if it reaches kludge) |
 
 ### Splits + leader chords
 

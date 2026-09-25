@@ -54,7 +54,7 @@ from inside it. (There are no Alt escapes — AeroSpace owns Alt.)
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
-| vim motions    | `h j k l w b 0 $ gg G` etc. via edtui   |
+| vim motions    | `h j k l w b 0 $ gg G`, counts, operators, text objects, `.` — the shared `kludge-buffer` grammar (no folding here) |
 | `i` / `a` / `o`| Enter insert mode                       |
 | `Esc`          | Insert/visual → normal; in normal mode, close if clean (as `:q`), else warn |
 | `:w`           | Write file                              |

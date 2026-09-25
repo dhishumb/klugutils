@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crossterm::event::{Event, KeyCode, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use edtui::{
     EditorEventHandler, EditorMode, EditorState, EditorTheme, EditorView, Highlight, Index2, Lines,
 };
@@ -20,7 +20,9 @@ use ratatui::{
 };
 
 use crate::decorations::{self, IndentWidth, RenderOpts, ScreenMap};
+use crate::folds::{FoldSource, FoldView};
 use crate::shared::SharedDocs;
+use crate::vim::{Command, KeyState, Outcome, normalize, plain_char};
 use kludge_lsp::LspDoc;
 use kludge_tab_api::TabAction;
 
@@ -108,6 +110,19 @@ pub struct Buffer {
     syntax_cache: crate::syntax::SyntaxCache,
     /// The `(syntax_ext, path)` the cache's grammar was resolved for.
     syntax_resolved_for: Option<(Option<String>, PathBuf)>,
+    /// Code folds for this view. Off unless the host turns it on
+    /// (`set_folding`) — only the Editor tab does.
+    pub fold: FoldView,
+    /// Counts, operator-pending, find-char and `.` (see `crate::vim`).
+    keys: KeyState,
+    /// Bumped on every real text change. Folds and `.` key on it — the
+    /// over-set `decor_dirty` would recompute on cursor moves.
+    text_rev: u64,
+    /// Text rows the last render drew into, and which document row (and
+    /// whether its first wrapped segment) each screen row shows. Filled
+    /// only when folding is on; the Editor's gutter reads it.
+    screen_rows: Vec<Option<(usize, bool)>>,
+    text_area: Rect,
 }
 
 /// Selection state for the completion popup.
@@ -257,6 +272,11 @@ impl Buffer {
             indent_width_computes: 0,
             syntax_cache: crate::syntax::SyntaxCache::new(),
             syntax_resolved_for: None,
+            fold: FoldView::default(),
+            keys: KeyState::default(),
+            text_rev: 0,
+            screen_rows: Vec::new(),
+            text_area: Rect::default(),
         })
     }
 
@@ -304,6 +324,11 @@ impl Buffer {
             indent_width_computes: 0,
             syntax_cache: crate::syntax::SyntaxCache::new(),
             syntax_resolved_for: None,
+            fold: FoldView::default(),
+            keys: KeyState::default(),
+            text_rev: 0,
+            screen_rows: Vec::new(),
+            text_area: Rect::default(),
         })
     }
 
@@ -322,6 +347,9 @@ impl Buffer {
         b.host_persistence = true;
         b.editor = EditorState::new(Lines::from(initial_text.as_str()));
         b.decor_dirty = true;
+        // What the text is now — otherwise the first key of any kind
+        // reads as a text change.
+        b.last_sent_text = initial_text.clone();
         b.original_text = initial_text;
         b
     }
@@ -385,13 +413,22 @@ impl Buffer {
     /// the current vim mode; the cursor is then clamped, since the new
     /// text may be shorter than where this view was sitting.
     fn adopt_text(&mut self, text: &str) {
+        // An edit landing on rows this view has folded away would change
+        // text nobody here can see: open those folds first.
+        if self.fold.enabled
+            && let Some((from, to)) = changed_rows(&self.last_sent_text, text)
+        {
+            self.open_folds_touching(from, to);
+        }
         self.editor.lines = Lines::from(text);
+        self.text_rev += 1;
         self.decor_dirty = true;
         self.last_sent_text = text.to_string();
         clamp_cursor_to(&mut self.editor, text);
         if let Some(doc) = self.lsp.as_mut() {
             doc.did_change(text.to_string());
         }
+        self.refresh_folds();
     }
 
     /// Drop this document's shared entry, discarding any unsaved text
@@ -476,6 +513,11 @@ impl Buffer {
             indent_width_computes: 0,
             syntax_cache: crate::syntax::SyntaxCache::new(),
             syntax_resolved_for: None,
+            fold: FoldView::default(),
+            keys: KeyState::default(),
+            text_rev: 0,
+            screen_rows: Vec::new(),
+            text_area: Rect::default(),
         }
     }
 
@@ -496,6 +538,11 @@ impl Buffer {
         self.path = label_path;
         self.editor = EditorState::new(Lines::from(text.as_str()));
         self.decor_dirty = true;
+        self.text_rev += 1;
+        let enabled = self.fold.enabled;
+        self.fold = FoldView::default();
+        self.fold.enabled = enabled;
+        self.keys = KeyState::default();
         self.last_sent_text = text.clone();
         self.original_text = text;
         self.dirty = false;
@@ -528,6 +575,7 @@ impl Buffer {
     pub fn has_pending_input(&self) -> bool {
         self.command.is_some()
             || self.z_pending
+            || self.keys.vim.is_pending()
             || self.completion.is_some()
             || self.hover.is_some()
             || self.signature_help.is_some()
@@ -576,6 +624,39 @@ impl Buffer {
     }
 
     pub fn handle_event(&mut self, event: &Event) -> EditOutcome {
+        // `.` records the keys of each change: from a key that arrives
+        // with the buffer settled in normal mode, to the next time it's
+        // settled again.
+        let record = !self.keys.replaying && matches!(event, Event::Key(k) if k.is_press());
+        if record {
+            if self.settled() {
+                self.keys.dot.start(self.text_rev);
+                self.keys.recording = true;
+            }
+            if self.keys.recording
+                && let Event::Key(k) = event
+            {
+                self.keys.dot.push(normalize(k));
+            }
+        }
+        let out = self.handle_event_inner(event);
+        if record && self.keys.recording && self.settled() {
+            self.keys.dot.finish(self.text_rev);
+            self.keys.recording = false;
+        }
+        out
+    }
+
+    /// Normal mode with nothing in flight — where a `.` recording starts
+    /// and ends.
+    fn settled(&self) -> bool {
+        self.is_normal_mode()
+            && !self.keys.vim.is_pending()
+            && self.command.is_none()
+            && !self.z_pending
+    }
+
+    fn handle_event_inner(&mut self, event: &Event) -> EditOutcome {
         // Bracketed-paste: the terminal hands us the whole pasted
         // string at once instead of a keystroke burst. Only honour
         // it in insert mode (vim convention — pasting in normal
@@ -599,6 +680,8 @@ impl Buffer {
                 }
             }
             self.dirty = true;
+            self.text_rev += 1;
+            self.decor_dirty = true;
             return EditOutcome::Continue;
         }
         let Event::Key(key) = event else {
@@ -607,6 +690,7 @@ impl Buffer {
         if !key.is_press() {
             return EditOutcome::Continue;
         }
+        let key = &normalize(key);
         self.status = None;
 
         // Hover is ephemeral — any keystroke clears it before doing anything
@@ -693,6 +777,7 @@ impl Buffer {
 
         // Normal-mode `K` (Shift+k) requests hover at the cursor.
         if matches!(self.editor.mode, EditorMode::Normal)
+            && !self.keys.vim.is_pending()
             && key.modifiers == KeyModifiers::SHIFT
             && matches!(key.code, KeyCode::Char('K'))
         {
@@ -729,7 +814,9 @@ impl Buffer {
             return EditOutcome::Continue;
         }
 
-        if matches!(self.editor.mode, EditorMode::Normal) {
+        // A pending vim sequence owns the next key: `f:` finds a colon,
+        // it doesn't open the command line.
+        if matches!(self.editor.mode, EditorMode::Normal) && !self.keys.vim.is_pending() {
             match key.code {
                 KeyCode::Char(':') => {
                     self.command = Some(":".into());
@@ -750,9 +837,10 @@ impl Buffer {
                 }
                 // Block keys that switch out of Normal mode in a read-only
                 // buffer — i/I/a/A/o/O/c/s and friends. Motions go through.
-                KeyCode::Char('i' | 'I' | 'a' | 'A' | 'o' | 'O' | 'c' | 's' | 'C' | 'S' | 'r' | 'R' | 'x' | 'D' | 'p' | 'P')
-                    if self.readonly =>
-                {
+                KeyCode::Char(
+                    'i' | 'I' | 'a' | 'A' | 'o' | 'O' | 'c' | 's' | 'C' | 'S' | 'r' | 'R' | 'x'
+                    | 'D' | 'p' | 'P' | 'd' | '>' | '<' | '~' | 'J' | '.',
+                ) if self.readonly => {
                     self.z_pending = false;
                     return EditOutcome::Continue;
                 }
@@ -763,11 +851,14 @@ impl Buffer {
         }
 
         let mode_before = self.editor.mode;
-        self.handler.on_event(event.clone(), &mut self.editor);
+        self.dispatch_key(key);
         // Cheap to over-set; the cost of a missed set is a stale colour.
         self.decor_dirty = true;
         let new_text = String::from(self.editor.lines.clone());
         let text_changed = new_text != self.last_sent_text;
+        if text_changed {
+            self.text_rev += 1;
+        }
         if !self.readonly {
             self.dirty = new_text != self.original_text;
             if text_changed {
@@ -778,6 +869,7 @@ impl Buffer {
                 self.last_sent_text = new_text;
             }
         }
+        self.after_dispatch();
 
         // Auto-trigger completion: in INSERT mode, after a keystroke that
         // mutated the text (typing a char, backspace). Anything else
@@ -826,6 +918,433 @@ impl Buffer {
         }
 
         EditOutcome::Continue
+    }
+
+    // -----------------------------------------------------------------
+    // Key dispatch: the vim grammar (`crate::vim`) in front of edtui
+    // -----------------------------------------------------------------
+
+    /// Run one key through the vim grammar and edtui. Shared by live keys
+    /// and `.` replays; the caller does the text-change bookkeeping.
+    fn dispatch_key(&mut self, key: &KeyEvent) {
+        match self.editor.mode {
+            EditorMode::Normal | EditorMode::Visual => {
+                let visual = self.editor.mode == EditorMode::Visual;
+                match self.keys.vim.feed(key, visual) {
+                    Outcome::Pending | Outcome::Cancelled => {}
+                    Outcome::Run(cmd) => self.run_command(cmd, key),
+                }
+            }
+            EditorMode::Insert => {
+                if self.fold.enabled {
+                    let r = self.editor.cursor.row;
+                    let span = match key.code {
+                        KeyCode::Backspace if self.editor.cursor.col == 0 => {
+                            Some((r.saturating_sub(1), r))
+                        }
+                        KeyCode::Delete => Some((r, r + 1)),
+                        KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace => {
+                            Some((r, r))
+                        }
+                        _ => None,
+                    };
+                    if let Some((a, b)) = span {
+                        self.open_folds_touching(a, b);
+                    }
+                }
+                self.handler.on_key_event(*key, &mut self.editor);
+            }
+            EditorMode::Search => {
+                if key.code == KeyCode::Enter {
+                    self.keys.jumped = true;
+                }
+                self.handler.on_key_event(*key, &mut self.editor);
+            }
+        }
+    }
+
+    fn run_command(&mut self, cmd: Command, key: &KeyEvent) {
+        use edtui::actions::kludge::{
+            JoinLines, Motion, MoveBy, Operate, Operator, ReplaceChars, operator_span,
+        };
+        let row = self.editor.cursor.row;
+        match cmd {
+            Command::PassThrough { count } => {
+                let normal = self.is_normal_mode();
+                if normal && mutating_key(key) {
+                    if self.readonly {
+                        return;
+                    }
+                    self.open_folds_touching(row, row);
+                }
+                // A visual operator over a closed fold opens it first,
+                // like any other edit touching one.
+                if self.editor.mode == EditorMode::Visual
+                    && mutating_key(key)
+                    && let Some(sel) = self.editor.selection.as_ref()
+                {
+                    let (a, b) = (sel.start().row, sel.end().row);
+                    self.open_folds_touching(a, b);
+                }
+                if matches!(plain_char(key), Some('n' | 'N' | '*' | '#')) {
+                    self.keys.jumped = true;
+                }
+                // A visual `i` / `a` starts an edtui text-object chord;
+                // replaying it would eat the object key.
+                let count = if !normal && matches!(plain_char(key), Some('i' | 'a')) {
+                    1
+                } else {
+                    count
+                };
+                self.feed_edtui(key, count);
+            }
+            Command::Move { motion, count } => {
+                if matches!(
+                    motion,
+                    Motion::GotoLine(_) | Motion::SearchNext | Motion::SearchPrevious
+                ) {
+                    self.keys.jumped = true;
+                }
+                self.editor.execute(MoveBy(motion, count));
+            }
+            Command::Operate { op, target, count } => {
+                if self.readonly && op != Operator::Yank {
+                    return;
+                }
+                if op != Operator::Yank
+                    && let Some(span) = operator_span(&mut self.editor, op, target, count)
+                {
+                    self.open_folds_touching(span.start.row, span.end.row);
+                }
+                self.editor.execute(Operate { op, target, count });
+            }
+            Command::Replace { ch, count } => {
+                if self.readonly {
+                    return;
+                }
+                self.open_folds_touching(row, row);
+                self.editor.execute(ReplaceChars { ch, count });
+            }
+            Command::Join { spaces, count } => {
+                if self.readonly {
+                    return;
+                }
+                self.open_folds_touching(row, row + count.max(2) - 1);
+                self.editor.execute(JoinLines { spaces, count });
+            }
+            Command::Z(c) => self.z_command(c),
+            Command::Dot { count } => self.repeat_last_change(count),
+        }
+    }
+
+    /// Feed a key to edtui `count` times, as one undo group. Stops early
+    /// once the key switched to insert or search (`3i` inserts once).
+    fn feed_edtui(&mut self, key: &KeyEvent, count: usize) {
+        let opened = count > 1 && self.editor.begin_undo_group();
+        for _ in 0..count.max(1) {
+            let before = self.editor.mode;
+            self.handler.on_key_event(*key, &mut self.editor);
+            let now = self.editor.mode;
+            if now != before && matches!(now, EditorMode::Insert | EditorMode::Search) {
+                break;
+            }
+        }
+        if opened {
+            self.editor.end_undo_group();
+        }
+    }
+
+    /// `.`: replay the last change's keys, as one undo group.
+    fn repeat_last_change(&mut self, count: Option<usize>) {
+        if self.keys.replaying || self.keys.dot.last().is_empty() {
+            return;
+        }
+        let keys = crate::vim::with_count(self.keys.dot.last(), count);
+        self.keys.replaying = true;
+        let opened = self.editor.begin_undo_group();
+        for k in &keys {
+            self.dispatch_key(k);
+        }
+        // A replayed insert that never saw its Esc (it always does, as
+        // recorded) would leave the grammar mid-sequence.
+        self.keys.vim.reset();
+        if opened {
+            self.editor.end_undo_group();
+        }
+        self.keys.replaying = false;
+    }
+
+    // -----------------------------------------------------------------
+    // Folding
+    // -----------------------------------------------------------------
+
+    /// Turn code folding on for this view (the Editor tab does; host
+    /// editors don't). Requests LSP ranges straight away when attached.
+    pub fn set_folding(&mut self, on: bool) {
+        self.fold.enabled = on;
+        self.fold.computed_rev = None;
+        if on {
+            self.fold.lsp_due = self.lsp.is_some().then(std::time::Instant::now);
+            self.refresh_folds();
+        } else {
+            self.fold.state = crate::folds::FoldState::default();
+            self.editor.hidden = edtui::HiddenRows::default();
+        }
+    }
+
+    /// Whether folding is on for this view.
+    #[must_use]
+    pub fn folding(&self) -> bool {
+        self.fold.enabled
+    }
+
+    /// The current folds (ranges, closed headers, source).
+    #[must_use]
+    pub fn folds(&self) -> &crate::folds::FoldState {
+        &self.fold.state
+    }
+
+    /// How many times fold ranges were recomputed. Test hook — it is
+    /// what makes "not on a cursor move" checkable.
+    #[must_use]
+    pub fn fold_computes(&self) -> usize {
+        self.fold.computes
+    }
+
+    /// True while `z` waits for its second key (which-key level).
+    #[must_use]
+    pub fn z_chord_pending(&self) -> bool {
+        self.keys.vim.z_pending()
+    }
+
+    /// True when the next key belongs to something in flight here — a
+    /// count, operator, find-char, `z` / `Z` chord or the `:` prompt —
+    /// so a host must not take it as its own (`f<Space>` finds a space;
+    /// it doesn't arm the leader). Cheap; no edtui probe.
+    #[must_use]
+    pub fn awaiting_key(&self) -> bool {
+        self.keys.vim.is_pending() || self.z_pending || self.command.is_some()
+    }
+
+    /// Screen rows of the last render: `Some((doc_row, first_segment))`
+    /// per text row, `None` past the end. Filled when folding is on.
+    #[must_use]
+    pub fn screen_rows(&self) -> &[Option<(usize, bool)>] {
+        &self.screen_rows
+    }
+
+    /// The rect the text was drawn into last render (inside the border).
+    #[must_use]
+    pub fn text_area(&self) -> Rect {
+        self.text_area
+    }
+
+    fn sync_hidden(&mut self) {
+        self.editor.hidden = self.fold.state.hidden_rows();
+    }
+
+    /// Open closed folds whose rows intersect `from..=to`.
+    fn open_folds_touching(&mut self, from: usize, to: usize) {
+        if self.fold.enabled && self.fold.state.open_touching(from, to) {
+            self.sync_hidden();
+        }
+    }
+
+    /// Open the folds hiding `row`, if any.
+    pub fn reveal_row(&mut self, row: usize) {
+        if self.fold.enabled && self.fold.state.open_containing(row) {
+            self.sync_hidden();
+        }
+    }
+
+    /// Open the folds hiding the cursor.
+    pub fn reveal_cursor(&mut self) {
+        self.reveal_row(self.editor.cursor.row);
+    }
+
+    /// Put the cursor on `(row, col)` (clamped) and open any fold hiding
+    /// it. Every jump — `:N`, search results, go-to-definition,
+    /// workspace-search hits, DAP stops — lands through here.
+    pub fn jump_to(&mut self, row: usize, col: usize) {
+        let last = self.editor.lines.len().saturating_sub(1);
+        let row = row.min(last);
+        let len = self.editor.lines.len_col(row).unwrap_or(0);
+        self.editor.cursor = Index2::new(row, col.min(len.saturating_sub(1)));
+        self.reveal_cursor();
+    }
+
+    /// After a key: fold ranges follow the text, and a cursor that ended
+    /// up inside a closed fold either opens it (a jump) or is shown on
+    /// the fold's header (a motion).
+    fn after_dispatch(&mut self) {
+        self.refresh_folds();
+        let jumped = std::mem::take(&mut self.keys.jumped);
+        let row = self.editor.cursor.row;
+        if self.editor.hidden.is_hidden(row) {
+            if jumped {
+                self.reveal_row(row);
+            } else {
+                let r = self.editor.hidden.snap(row);
+                let len = self.editor.lines.len_col(r).unwrap_or(0);
+                self.editor.cursor =
+                    Index2::new(r, self.editor.cursor.col.min(len.saturating_sub(1)));
+            }
+        }
+    }
+
+    /// Recompute fold ranges if the text changed since the last compute:
+    /// shift closed headers across the edit, recompute, keep the headers
+    /// a range still starts at. Once per change — never per render.
+    pub(crate) fn refresh_folds(&mut self) {
+        if !self.fold.enabled || self.fold.computed_rev == Some(self.text_rev) {
+            return;
+        }
+        let hashes = crate::folds::line_hashes(&self.editor.lines);
+        if self.fold.computed_rev.is_some() && hashes != self.fold.hashes {
+            let (first, delta) = crate::folds::first_change(&self.fold.hashes, &hashes);
+            self.fold.state.shift_for_edit(first, delta);
+            if self.fold.lsp_ranges.is_some() {
+                // Stale until the next answer; keep them aligned.
+                self.fold.lsp_ranges = Some(self.fold.state.ranges.clone());
+            }
+            if self.lsp.is_some() {
+                self.fold.lsp_due =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+            }
+        }
+        self.fold.hashes = hashes;
+        let tab_width = if self.fold.tab_width == 0 {
+            4
+        } else {
+            self.fold.tab_width
+        };
+        let (ranges, source) = match &self.fold.lsp_ranges {
+            Some(r) => (r.clone(), FoldSource::Lsp),
+            None if matches!(self.syntax_ext.as_deref(), Some("md" | "markdown")) => (
+                crate::folds::markdown_folds(&self.editor.lines),
+                FoldSource::Markdown,
+            ),
+            None => (
+                crate::folds::indent_folds(&self.editor.lines, tab_width),
+                FoldSource::Indent,
+            ),
+        };
+        self.fold.state.set_ranges(ranges, source);
+        self.fold.computes += 1;
+        self.fold.computed_rev = Some(self.text_rev);
+        self.sync_hidden();
+    }
+
+    /// Drain LSP folding-range answers and fire the debounced request.
+    /// Called from the host's `Tab::poll`, never from `render`. Returns
+    /// whether the folds changed (so the host redraws).
+    pub fn poll_folds(&mut self) -> bool {
+        if !self.fold.enabled {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(doc) = self.lsp.as_mut() {
+            let answer = doc.poll_folding_ranges();
+            if self
+                .fold
+                .lsp_due
+                .is_some_and(|t| std::time::Instant::now() >= t)
+            {
+                self.fold.lsp_due = None;
+                doc.request_folding_ranges();
+            }
+            if let Some(answer) = answer {
+                self.apply_lsp_folds(answer);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Take an LSP `foldingRange` answer. `None` (the server doesn't
+    /// fold, or the request failed) falls back to indent / markdown.
+    fn apply_lsp_folds(&mut self, answer: Option<Vec<lsp_types::FoldingRange>>) {
+        self.fold.lsp_ranges = answer.map(|r| crate::folds::from_lsp(&r));
+        self.fold.computed_rev = None;
+        self.refresh_folds();
+    }
+
+    /// `z` + key: folds, and the `zz` / `zt` / `zb` scrolls.
+    fn z_command(&mut self, c: char) {
+        let row = self.editor.cursor.row;
+        match c {
+            'z' | 't' | 'b' => {
+                let height = self.text_area.height.max(1) as usize;
+                let len = self.editor.lines.len();
+                let hidden = &self.editor.hidden;
+                let row = hidden.snap(row);
+                let top = match c {
+                    't' => row,
+                    'b' => hidden.step(row, height - 1, true, len),
+                    _ => hidden.step(row, (height - 1) / 2, true, len),
+                };
+                let x = self.editor.viewport_offset().0;
+                self.editor.set_viewport_offset(x, top);
+                return;
+            }
+            'a' | 'o' | 'c' | 'R' | 'M' | 'j' | 'k' if !self.fold.enabled => {
+                self.set_status_info("folding is off in this editor");
+                return;
+            }
+            _ => {}
+        }
+        let st = &mut self.fold.state;
+        match c {
+            'a' => match st.innermost_closed_containing(row) {
+                Some(f) => {
+                    st.closed.remove(&f.start);
+                }
+                None => match st.innermost_open_containing(row) {
+                    Some(f) => {
+                        st.closed.insert(f.start);
+                    }
+                    None => self.status = Some(("no fold at cursor".into(), StatusKind::Info)),
+                },
+            },
+            'o' => match st.innermost_closed_containing(row) {
+                Some(f) => {
+                    st.closed.remove(&f.start);
+                }
+                None if st.innermost_containing(row).is_none() => {
+                    self.status = Some(("no fold at cursor".into(), StatusKind::Info));
+                }
+                None => {}
+            },
+            'c' => match st.innermost_open_containing(row) {
+                Some(f) => {
+                    st.closed.insert(f.start);
+                }
+                None if st.innermost_containing(row).is_none() => {
+                    self.status = Some(("no fold at cursor".into(), StatusKind::Info));
+                }
+                None => {}
+            },
+            'R' => st.open_all(),
+            'M' => st.close_all(),
+            'j' => {
+                if let Some(r) = st.next_start(row) {
+                    self.editor.cursor = Index2::new(r, 0);
+                }
+            }
+            'k' => {
+                if let Some(r) = st.prev_end(row) {
+                    self.editor.cursor = Index2::new(r, 0);
+                }
+            }
+            // Anything else just cancels the chord.
+            _ => return,
+        }
+        self.sync_hidden();
+        // Closing a fold around the cursor puts it on the header.
+        let r = self.editor.cursor.row;
+        if self.editor.hidden.is_hidden(r) {
+            self.editor.cursor = Index2::new(self.editor.hidden.snap(r), 0);
+        }
     }
 
     pub fn refresh_lsp(&mut self) {
@@ -976,6 +1495,8 @@ impl Buffer {
         }
 
         if applied > 0 {
+            self.text_rev += 1;
+            self.refresh_folds();
             let new_text = String::from(self.editor.lines.clone());
             self.dirty = new_text != self.original_text;
             self.publish_shared(&new_text);
@@ -1043,7 +1564,9 @@ impl Buffer {
 
         let new_cursor = replace_range_in_lines(&mut self.editor.lines, range, &new_text);
         self.decor_dirty = true;
+        self.text_rev += 1;
         self.editor.cursor = new_cursor;
+        self.refresh_folds();
 
         let new_text_str = String::from(self.editor.lines.clone());
         self.dirty = new_text_str != self.original_text;
@@ -1071,8 +1594,7 @@ impl Buffer {
                 None
             };
             if let Some(row) = target_row {
-                self.editor.cursor.row = row;
-                self.editor.cursor.col = 0;
+                self.jump_to(row, 0);
                 return EditOutcome::Continue;
             }
         }
@@ -1249,6 +1771,8 @@ impl Buffer {
         self.editor.cursor.row = row;
         self.editor.cursor.col = new_col.min(new_text.chars().count());
         self.dirty = true;
+        self.text_rev += 1;
+        self.refresh_folds();
     }
 
     /// Insert `[text](url)` at the cursor and seek the caret onto
@@ -1281,6 +1805,8 @@ impl Buffer {
         // Land the cursor on the `t` of `text` — one past `[`.
         self.editor.cursor.col = col + 1;
         self.dirty = true;
+        self.text_rev += 1;
+        self.refresh_folds();
     }
 
     fn save(&mut self) -> bool {
@@ -1433,6 +1959,15 @@ impl Buffer {
             self.decor_dirty = false;
         }
         self.refresh_syntax(text_dirty);
+        if self.fold.enabled {
+            // The indent fallback measures tabs at the pane's tab width.
+            if self.fold.tab_width != opts.tab_width {
+                self.fold.tab_width = opts.tab_width;
+                self.fold.computed_rev = None;
+            }
+            self.refresh_folds();
+        }
+        self.text_area = layout[0];
 
         // The viewport offset is last frame's; pad the window by a
         // screen so a scroll doesn't leave a row undecorated.
@@ -1496,27 +2031,54 @@ impl Buffer {
         // Glyph decorations: a post-pass over the cells edtui just drew.
         // `viewport_offset()` is read *after* the render because edtui
         // updates the viewport while rendering.
-        if opts.glyph_pass_needed() {
-            let indent_width = match opts.indent_width {
-                IndentWidth::Fixed(n) => n,
-                IndentWidth::Auto => self.auto_indent_width(opts.tab_width),
-            };
-            let map = ScreenMap::build(
+        let map = (opts.glyph_pass_needed() || self.fold.enabled).then(|| {
+            ScreenMap::build_with_hidden(
                 &self.editor.lines,
                 self.editor.viewport_offset(),
                 layout[0],
                 opts.wrap,
                 opts.tab_width,
-            );
+                &self.editor.hidden,
+            )
+        });
+        if let Some(map) = map.as_ref()
+            && opts.glyph_pass_needed()
+        {
+            let indent_width = match opts.indent_width {
+                IndentWidth::Fixed(n) => n,
+                IndentWidth::Auto => self.auto_indent_width(opts.tab_width),
+            };
             decorations::paint_glyphs(
                 frame.buffer_mut(),
                 layout[0],
-                &map,
+                map,
                 &self.editor,
                 opts,
                 focused,
                 indent_width,
             );
+        }
+        if let Some(map) = map.as_ref()
+            && self.fold.enabled
+        {
+            let visible = map.visible_rows();
+            let tails: Vec<(usize, usize)> = self
+                .fold
+                .state
+                .ranges
+                .iter()
+                .filter(|r| visible.contains(&r.start) && self.editor.hidden.is_hidden(r.start + 1))
+                .filter(|r| self.fold.state.is_closed(r.start))
+                .map(|r| (r.start, r.hidden_len()))
+                .collect();
+            decorations::paint_fold_tails(frame.buffer_mut(), layout[0], map, &tails);
+            self.screen_rows = (0..layout[0].height as usize)
+                .map(|y| {
+                    let row = map.row(y)?;
+                    let first = y == 0 || map.row(y - 1).is_none_or(|p| p.src_row != row.src_row);
+                    Some((row.src_row, first))
+                })
+                .collect();
         }
 
         frame.render_widget(
@@ -1593,6 +2155,16 @@ impl Buffer {
             spans.push(Span::styled(
                 format!("⎇ {branch}"),
                 Style::default().fg(Color::LightMagenta),
+            ));
+        }
+
+        // Where the fold ranges came from (Editor only — folding is off
+        // in the host editors, which keep their exact look).
+        if self.fold.enabled && !self.fold.state.ranges.is_empty() {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                self.fold.state.source.label(),
+                Style::default().fg(Color::DarkGray),
             ));
         }
 
@@ -1693,6 +2265,44 @@ impl Buffer {
 /// this view was sitting, and edtui will happily index out of bounds.
 /// Derived from the text rather than the `Jagged` API so it doesn't
 /// depend on edtui internals.
+/// Whether a normal-mode key that edtui handles may change the text —
+/// such a key must first open a closed fold under the cursor. Motions,
+/// mode switches into visual/search, undo/redo and yanks don't.
+fn mutating_key(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Delete => true,
+        KeyCode::Char(c) if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+            !"hjklwbeWBE0^$_HML%{}nN*#vV/?uUY".contains(c)
+        }
+        _ => false,
+    }
+}
+
+/// The first and last row (in `new`) where `old` and `new` differ, or
+/// `None` when they're equal.
+fn changed_rows(old: &str, new: &str) -> Option<(usize, usize)> {
+    if old == new {
+        return None;
+    }
+    let a: Vec<&str> = old.split('\n').collect();
+    let b: Vec<&str> = new.split('\n').collect();
+    let first = a
+        .iter()
+        .zip(&b)
+        .position(|(x, y)| x != y)
+        .unwrap_or(a.len().min(b.len()));
+    let common_tail = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
+        .min(a.len().min(b.len()) - first);
+    // Rows in the old text that changed: a fold there must open.
+    let last_old = a.len().saturating_sub(common_tail + 1).max(first);
+    Some((first, last_old))
+}
+
 fn clamp_cursor_to(editor: &mut EditorState, text: &str) {
     let lines: Vec<&str> = text.split('\n').collect();
     let max_row = lines.len().saturating_sub(1);
@@ -2861,5 +3471,762 @@ mod esc_close_tests {
         assert!(matches!(b.editor.mode, EditorMode::Search));
         assert!(matches!(esc(&mut b), EditOutcome::Continue));
         assert!(matches!(b.editor.mode, EditorMode::Normal));
+    }
+}
+
+#[cfg(test)]
+mod vim_fold_tests {
+    //! Plan tests 6–9, 13–24: folds and the vim grammar, driven through
+    //! `Buffer::handle_event` the way a host drives it.
+    use super::*;
+    use crossterm::event::KeyEvent;
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::{cell::RefCell, rc::Rc};
+
+    /// A register the test can read back (edtui's own is crate-private).
+    #[derive(Clone, Default)]
+    struct Reg(Rc<RefCell<String>>);
+    impl edtui::clipboard::ClipboardTrait for Reg {
+        fn set_text(&mut self, text: String) {
+            *self.0.borrow_mut() = text;
+        }
+        fn get_text(&mut self) -> String {
+            self.0.borrow().clone()
+        }
+    }
+
+    fn buf(text: &str) -> (Buffer, Reg) {
+        let mut b = Buffer::scratch_host_persisted("[t]".into(), text.into());
+        let reg = Reg::default();
+        b.editor.set_clipboard(reg.clone());
+        (b, reg)
+    }
+
+    fn folded(text: &str) -> (Buffer, Reg) {
+        let (mut b, r) = buf(text);
+        b.set_folding(true);
+        (b, r)
+    }
+
+    fn ev(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// Feed keys; `<Esc>` and `<CR>` are the only named keys needed.
+    fn feed(b: &mut Buffer, keys: &str) {
+        let mut rest = keys;
+        while !rest.is_empty() {
+            if let Some(r) = rest.strip_prefix("<Esc>") {
+                b.handle_event(&ev(KeyCode::Esc));
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("<CR>") {
+                b.handle_event(&ev(KeyCode::Enter));
+                rest = r;
+            } else {
+                let c = rest.chars().next().unwrap();
+                let m = if c.is_uppercase() {
+                    KeyModifiers::SHIFT
+                } else {
+                    KeyModifiers::NONE
+                };
+                b.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(c), m)));
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+
+    fn at(b: &mut Buffer, row: usize, col: usize) {
+        b.editor.cursor = Index2::new(row, col);
+    }
+
+    fn cur(b: &Buffer) -> (usize, usize) {
+        (b.editor.cursor.row, b.editor.cursor.col)
+    }
+
+    fn render(b: &mut Buffer, opts: &RenderOpts) -> ratatui::buffer::Buffer {
+        let mut term = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        term.draw(|f| {
+            let a = f.area();
+            b.render_with_opts(f, a, true, opts);
+        })
+        .unwrap();
+        term.backend().buffer().clone()
+    }
+
+    fn screen(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    const BLOCKS: &str = "top\na:\n  b1\n  b2\nc:\n  d1\nend";
+
+    // ---- Part A --------------------------------------------------------
+
+    /// Plan test 6.
+    #[test]
+    fn z_keys_toggle_open_close_and_cancel() {
+        let (mut b, _) = folded(BLOCKS);
+        at(&mut b, 1, 0);
+        feed(&mut b, "za");
+        assert!(b.folds().is_closed(1));
+        assert!(b.editor.hidden.is_hidden(2));
+        feed(&mut b, "za");
+        assert!(!b.folds().is_closed(1));
+        feed(&mut b, "zM");
+        assert_eq!(b.folds().closed.len(), 2);
+        feed(&mut b, "zR");
+        assert!(b.folds().closed.is_empty());
+
+        at(&mut b, 0, 0);
+        feed(&mut b, "zc");
+        assert!(b.folds().closed.is_empty(), "no fold on `top`");
+        assert_eq!(
+            b.status.as_ref().map(|s| s.0.as_str()),
+            Some("no fold at cursor")
+        );
+
+        feed(&mut b, "zx");
+        assert_eq!(b.text(), BLOCKS, "`z` then `x` deletes nothing");
+        assert!(!b.has_pending_input());
+
+        feed(&mut b, "z");
+        assert!(b.has_pending_input(), "a pending `z` is pending input");
+        let out = b.handle_event_closing_on_esc(&ev(KeyCode::Esc));
+        assert!(
+            matches!(out, EditOutcome::Continue),
+            "Esc cancels `z`, doesn't close"
+        );
+        assert!(!b.has_pending_input());
+    }
+
+    /// Plan test 7.
+    #[test]
+    fn closed_folds_survive_and_open_for_edits() {
+        let (mut b, _) = folded(BLOCKS);
+        at(&mut b, 1, 0);
+        feed(&mut b, "zc");
+        at(&mut b, 0, 0);
+        feed(&mut b, "yy3p");
+        assert!(
+            b.folds().is_closed(4),
+            "header shifted 1 → 4: {:?}",
+            b.folds().closed
+        );
+        assert!(b.editor.hidden.is_hidden(5) && b.editor.hidden.is_hidden(6));
+
+        // `dd` on the closed header opens it, then deletes one line.
+        at(&mut b, 4, 0);
+        feed(&mut b, "dd");
+        assert!(b.folds().closed.is_empty());
+        assert_eq!(b.text(), "top\ntop\ntop\ntop\n  b1\n  b2\nc:\n  d1\nend");
+
+        // A remote change inside a closed fold opens it.
+        let (mut b, _) = folded(BLOCKS);
+        at(&mut b, 4, 0);
+        feed(&mut b, "zc");
+        at(&mut b, 1, 0);
+        feed(&mut b, "zc");
+        b.adopt_text("top\na:\n  b1\n  b2\nc:\n  CHANGED\nend");
+        assert!(!b.folds().is_closed(4), "the touched fold opened");
+        assert!(b.folds().is_closed(1), "an untouched fold stays closed");
+    }
+
+    /// Plan test 8.
+    #[test]
+    fn jumps_into_a_closed_fold_open_it() {
+        let (mut b, _) = folded("x\na:\n  hay\n  needle\nz");
+        at(&mut b, 1, 0);
+        feed(&mut b, "zc");
+        at(&mut b, 0, 0);
+        feed(&mut b, "/needle<CR>");
+        assert_eq!(cur(&b), (3, 2), "cursor on the match");
+        assert!(b.folds().closed.is_empty(), "the fold opened");
+
+        // `open_path_at` / go-to-def / DAP stops land through `jump_to`.
+        at(&mut b, 1, 0);
+        feed(&mut b, "zc");
+        b.jump_to(3, 2);
+        assert_eq!(cur(&b), (3, 2));
+        assert!(b.folds().closed.is_empty());
+
+        // A plain motion into a fold is shown on the header instead.
+        feed(&mut b, "zc");
+        assert_eq!(cur(&b), (1, 0));
+    }
+
+    /// Plan test 9.
+    #[test]
+    fn folds_recompute_once_per_edit_not_per_move() {
+        let text: String = (0..60).map(|i| format!("f{i}:\n  body {i}\n")).collect();
+        let (mut b, _) = folded(&text);
+        let opts = RenderOpts::default();
+        render(&mut b, &opts);
+        let base = b.fold_computes();
+        for i in 0..50 {
+            feed(&mut b, if i % 2 == 0 { "j" } else { "k" });
+            render(&mut b, &opts);
+        }
+        assert_eq!(
+            b.fold_computes(),
+            base,
+            "cursor moves and renders recompute nothing"
+        );
+        feed(&mut b, "x");
+        render(&mut b, &opts);
+        assert_eq!(b.fold_computes(), base + 1);
+    }
+
+    /// Plan test 13.
+    #[test]
+    fn two_views_of_one_document_fold_independently() {
+        let docs = crate::shared::new_shared_docs();
+        let path = PathBuf::from("/tmp/kludge-fold-iso.txt");
+        let mk = || {
+            let mut b = Buffer::scratch("[x]".into());
+            b.path = path.clone();
+            let entry = docs.lock().unwrap().open(&path, BLOCKS.into());
+            b.editor = EditorState::new(Lines::from(entry.text.as_str()));
+            b.last_sent_text = entry.text;
+            b.doc_version = entry.version;
+            b.docs = Some(docs.clone());
+            b.set_folding(true);
+            b
+        };
+        let (mut one, mut two) = (mk(), mk());
+        let opts = RenderOpts::default();
+        let before = screen(&render(&mut two, &opts));
+        at(&mut one, 1, 0);
+        feed(&mut one, "zc");
+        assert!(one.folds().is_closed(1));
+        assert!(!two.folds().is_closed(1));
+        two.sync_shared();
+        assert_eq!(
+            screen(&render(&mut two, &opts)),
+            before,
+            "the other view is untouched"
+        );
+        assert!(screen(&render(&mut one, &opts))[2].contains("··· 2 lines"));
+    }
+
+    #[test]
+    fn closed_header_shows_its_tail_and_modeline_its_source() {
+        let (mut b, _) = folded(BLOCKS);
+        at(&mut b, 1, 0);
+        feed(&mut b, "zc");
+        let rows = screen(&render(&mut b, &RenderOpts::default()));
+        assert!(rows[2].starts_with("│a:  ··· 2 lines"), "{:?}", rows[2]);
+        assert!(
+            rows[3].starts_with("│c:"),
+            "the body rows are gone: {:?}",
+            rows[3]
+        );
+        assert!(rows.iter().any(|r| r.contains("fold:indent")));
+        assert_eq!(b.screen_rows()[1], Some((1, true)));
+        assert_eq!(b.screen_rows()[2], Some((4, true)));
+    }
+
+    /// Plan test 11 (buffer half): LSP ranges win while present; a
+    /// server that can't fold leaves the indent fallback in charge.
+    #[test]
+    fn lsp_folds_replace_indent_and_fall_back() {
+        let (mut b, _) = folded(BLOCKS);
+        assert_eq!(b.folds().source, crate::folds::FoldSource::Indent);
+        let r = lsp_types::FoldingRange {
+            start_line: 0,
+            end_line: 6,
+            ..Default::default()
+        };
+        b.apply_lsp_folds(Some(vec![r]));
+        assert_eq!(b.folds().source, crate::folds::FoldSource::Lsp);
+        assert_eq!(
+            b.folds().ranges,
+            vec![crate::folds::FoldRange { start: 0, end: 6 }]
+        );
+        b.apply_lsp_folds(None);
+        assert_eq!(b.folds().source, crate::folds::FoldSource::Indent);
+        assert_eq!(b.folds().ranges.len(), 2);
+    }
+
+    // ---- Part B --------------------------------------------------------
+
+    /// Plan test 14.
+    #[test]
+    fn counts() {
+        let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+        let (mut b, _) = buf(&text);
+        feed(&mut b, "5j");
+        assert_eq!(cur(&b).0, 5);
+        feed(&mut b, "3dd");
+        assert!(
+            b.text()
+                .starts_with("line 0\nline 1\nline 2\nline 3\nline 4\nline 8\n")
+        );
+        feed(&mut b, "u");
+        assert_eq!(b.text(), text, "one `u` restores all three");
+        feed(&mut b, "10G");
+        assert_eq!(cur(&b).0, 9);
+        feed(&mut b, "$0");
+        assert_eq!(cur(&b), (9, 0), "a lone `0` is still start-of-line");
+
+        let (mut b, _) = buf("one two three four");
+        feed(&mut b, "2dw");
+        assert_eq!(b.text(), "three four");
+        feed(&mut b, "3x");
+        assert_eq!(b.text(), "ee four");
+        feed(&mut b, "u");
+        assert_eq!(b.text(), "three four", "`3x` undoes as one change");
+    }
+
+    /// Plan test 15.
+    #[test]
+    fn find_in_line() {
+        let (mut b, _) = buf("foo(bar, baz, qux)");
+        feed(&mut b, "f,");
+        assert_eq!(cur(&b).1, 7);
+        feed(&mut b, ";");
+        assert_eq!(cur(&b).1, 12);
+        feed(&mut b, ",");
+        assert_eq!(cur(&b).1, 7);
+        feed(&mut b, "$F,");
+        assert_eq!(cur(&b).1, 12);
+        feed(&mut b, "T(");
+        assert_eq!(cur(&b).1, 4);
+        feed(&mut b, "0t(");
+        assert_eq!(cur(&b).1, 2);
+
+        let (mut b, _) = buf("foo(bar, baz)");
+        at(&mut b, 0, 4);
+        feed(&mut b, "dt)");
+        assert_eq!(b.text(), "foo()");
+        let (mut b, _) = buf("a, b, c");
+        feed(&mut b, "cf,X<Esc>");
+        assert_eq!(b.text(), "X b, c");
+    }
+
+    /// Plan test 16: each operator + motion against vim's result.
+    #[test]
+    fn operator_motion_table() {
+        const T: &str = "one two three\nfour five\nsix";
+        // keys, cursor, text after, register after
+        let cases: &[(&str, (usize, usize), &str, &str)] = &[
+            ("dw", (0, 4), "one three\nfour five\nsix", "two "),
+            ("de", (0, 4), "one  three\nfour five\nsix", "two"),
+            ("db", (0, 4), "two three\nfour five\nsix", "one "),
+            ("d$", (0, 4), "one \nfour five\nsix", "two three"),
+            ("d0", (0, 4), "two three\nfour five\nsix", "one "),
+            ("cw<Esc>", (0, 4), "one  three\nfour five\nsix", "two"),
+            ("ce<Esc>", (0, 4), "one  three\nfour five\nsix", "two"),
+            ("c$<Esc>", (0, 4), "one \nfour five\nsix", "two three"),
+            ("yw", (0, 4), T, "two "),
+            ("y$", (0, 4), T, "two three"),
+            ("dG", (0, 4), "", "\none two three\nfour five\nsix"),
+            ("dgg", (1, 0), "six", "\none two three\nfour five"),
+            ("dj", (0, 4), "six", "\none two three\nfour five"),
+            ("dk", (1, 2), "six", "\none two three\nfour five"),
+            ("dw", (0, 8), "one two \nfour five\nsix", "three"),
+        ];
+        for (keys, (r, c), want, reg_want) in cases {
+            let (mut b, reg) = buf(T);
+            at(&mut b, *r, *c);
+            feed(&mut b, keys);
+            assert_eq!(b.text(), *want, "{keys} text");
+            assert_eq!(reg.0.borrow().as_str(), *reg_want, "{keys} register");
+        }
+    }
+
+    /// Plan test 17.
+    #[test]
+    fn text_objects() {
+        let run = |text: &str, col: usize, keys: &str| {
+            let (mut b, reg) = buf(text);
+            at(&mut b, 0, col);
+            feed(&mut b, keys);
+            let r = reg.0.borrow().clone();
+            (b.text(), r, b.editor.mode)
+        };
+        assert_eq!(run("foo bar baz", 5, "diw").0, "foo  baz");
+        assert_eq!(run("foo bar baz", 5, "daw").0, "foo baz");
+        assert_eq!(run("f(a, b)", 3, "di(").0, "f()");
+        assert_eq!(run("f(a, b)", 1, "di(").0, "f()", "cursor on the opener");
+        assert_eq!(run("f(a, b)", 6, "di)").0, "f()", "cursor on the closer");
+        assert_eq!(run("f(a, b)", 3, "da(").0, "f");
+        let (t, _, mode) = run("x = \"hi\" y", 6, "ci\"");
+        assert_eq!(t, "x = \"\" y");
+        assert_eq!(mode, EditorMode::Insert);
+        assert_eq!(
+            run("x = \"hi\" y", 4, "ci\"").0,
+            "x = \"\" y",
+            "on the quote"
+        );
+        assert_eq!(run("x = \"hi\" y", 6, "ca\"").0, "x = y");
+        assert_eq!(run("{ a }", 2, "yi{").1, " a ");
+        assert_eq!(run("f(a) g", 2, "dib").0, "f() g");
+        assert_eq!(run("x {a} y", 3, "daB").0, "x  y");
+        assert_eq!(run("f(a, b)", 3, "va(d").0, "f");
+        assert_eq!(run("a.b c", 1, "diW").0, " c");
+        assert_eq!(run("a.b c", 1, "daW").0, "c");
+        // Multi-line block: vim deletes the lines between, whole.
+        let (mut b, _) = buf("fn a() {\n    x;\n    y;\n}");
+        at(&mut b, 1, 4);
+        feed(&mut b, "di{");
+        assert_eq!(b.text(), "fn a() {\n}");
+    }
+
+    /// Plan test 18.
+    #[test]
+    fn dot_repeats_the_last_change() {
+        let (mut b, _) = buf("one two three");
+        feed(&mut b, "ciwfoo<Esc>w.");
+        assert_eq!(b.text(), "foo foo three");
+
+        let text: String = (0..8).map(|i| format!("l{i}\n")).collect();
+        let (mut b, _) = buf(&text);
+        feed(&mut b, "dd3.");
+        assert!(b.text().starts_with("l4\n"), "{}", b.text());
+        feed(&mut b, "u");
+        assert!(b.text().starts_with("l1\n"), "`3.` undoes in one step");
+
+        let (mut b, _) = buf("x\ny");
+        feed(&mut b, ">>.");
+        assert_eq!(b.text(), "    x\ny");
+    }
+
+    /// Plan test 19.
+    #[test]
+    fn star_and_hash_search_whole_words() {
+        let (mut b, _) = buf("alpha beta alphabet alpha");
+        feed(&mut b, "*");
+        assert_eq!(cur(&b).1, 20, "skips `alphabet`");
+        feed(&mut b, "n");
+        assert_eq!(cur(&b).1, 0, "`n` wraps to the first");
+        feed(&mut b, "$#");
+        assert_eq!(cur(&b).1, 0, "`#` searches backward");
+        feed(&mut b, "n");
+        assert_eq!(
+            cur(&b).1,
+            20,
+            "after `#`, `n` keeps going backward (wrapping)"
+        );
+    }
+
+    /// Plan test 20.
+    #[test]
+    fn indent_and_outdent() {
+        let opts = RenderOpts {
+            tab_width: 4,
+            ..RenderOpts::default()
+        };
+        let (mut b, _) = buf("a\nb\nc\nd");
+        render(&mut b, &opts);
+        feed(&mut b, ">>");
+        assert_eq!(b.text(), "    a\nb\nc\nd");
+        feed(&mut b, "j3>>");
+        assert_eq!(b.text(), "    a\n    b\n    c\n    d");
+        feed(&mut b, "Vj<");
+        assert_eq!(b.text(), "    a\nb\nc\n    d");
+        let (mut b, _) = buf("\tx\ny");
+        render(&mut b, &opts);
+        feed(&mut b, "j>>");
+        assert_eq!(
+            b.text(),
+            "\tx\n\ty",
+            "a tab-indented file indents with tabs"
+        );
+    }
+
+    /// Plan test 21.
+    #[test]
+    fn small_edits() {
+        let (mut b, _) = buf("abcd");
+        feed(&mut b, "rx");
+        assert_eq!(b.text(), "xbcd");
+        feed(&mut b, "03~");
+        assert_eq!(b.text(), "XBCd");
+        let (mut b, _) = buf("one two");
+        feed(&mut b, "ywwP");
+        assert_eq!(b.text(), "one one two");
+        let (mut b, _) = buf("foo\n  bar");
+        feed(&mut b, "gJ");
+        assert_eq!(b.text(), "foo  bar");
+        feed(&mut b, "u");
+        assert_eq!(b.text(), "foo\n  bar");
+        feed(&mut b, "U");
+        assert_eq!(b.text(), "foo  bar", "`U` redoes");
+        let (mut b, _) = buf("foo\n  bar");
+        feed(&mut b, "J");
+        assert_eq!(b.text(), "foo bar");
+    }
+
+    /// Plan test 22: no key kludge added uses Ctrl or Alt.
+    #[test]
+    fn no_ctrl_or_alt_in_added_keys() {
+        use edtui::events::KeyInput;
+        let plain = [KeyInput::new('a').modifiers, KeyInput::shift('A').modifiers];
+        let seqs = edtui::events::kludge_key_sequences();
+        assert!(
+            seqs.len() > 40,
+            "the registrations are there: {}",
+            seqs.len()
+        );
+        for (keys, mode) in &seqs {
+            for k in keys {
+                assert!(
+                    plain.contains(&k.modifiers),
+                    "{keys:?} in {mode:?} uses a modifier"
+                );
+            }
+        }
+        // The kludge-buffer grammar only ever matches plain characters:
+        // with Ctrl or Alt, every key it knows falls through untouched.
+        for c in "0123456789gzfFtT;,GrdcyJ.YSCsD<>".chars() {
+            for m in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                let mut v = crate::vim::VimKeys::default();
+                let got = v.feed(&KeyEvent::new(KeyCode::Char(c), m), false);
+                assert_eq!(
+                    got,
+                    Outcome::Run(Command::PassThrough { count: 1 }),
+                    "{c} with {m:?}"
+                );
+                assert!(!v.is_pending());
+            }
+        }
+        for token in crate::vim::Z_KEYS {
+            assert!(token.chars().all(|c| c.is_ascii_graphic()), "{token}");
+        }
+    }
+
+    /// Plan test 23.
+    #[test]
+    fn pending_sequences_block_esc_to_close() {
+        for keys in ["3", "d", "f", "g", "z", "di"] {
+            let (mut b, _) = buf("hello");
+            feed(&mut b, keys);
+            assert!(b.has_pending_input(), "{keys} is pending");
+            let out = b.handle_event_closing_on_esc(&ev(KeyCode::Esc));
+            assert!(
+                matches!(out, EditOutcome::Continue),
+                "{keys}: Esc cancels, doesn't close"
+            );
+            assert!(!b.has_pending_input(), "{keys}: cancelled");
+            assert_eq!(b.text(), "hello");
+        }
+    }
+
+    #[test]
+    fn visual_delete_over_a_closed_fold_opens_it_first() {
+        let (mut b, _) = folded(BLOCKS);
+        at(&mut b, 1, 0);
+        feed(&mut b, "zcVd");
+        assert!(b.folds().closed.is_empty());
+        assert_eq!(
+            b.text(),
+            "top\n  b1\n  b2\nc:\n  d1\nend",
+            "only the visible line went"
+        );
+    }
+
+    /// Plan test 24.
+    #[test]
+    fn counted_motion_and_operator_across_a_fold() {
+        let (mut b, _) = folded(BLOCKS);
+        at(&mut b, 1, 0);
+        feed(&mut b, "zc");
+        at(&mut b, 0, 0);
+        feed(&mut b, "3j");
+        assert_eq!(cur(&b).0, 5, "top → a: (fold) → c: → d1");
+        at(&mut b, 1, 0);
+        feed(&mut b, "dj");
+        assert!(
+            !b.folds().is_closed(1),
+            "`dj` from the header opened the fold"
+        );
+        assert_eq!(b.text(), "top\n  b2\nc:\n  d1\nend");
+    }
+}
+
+#[cfg(test)]
+mod fold_probes {
+    //! Measurement probes for the folding / motions plan. `#[ignore]`d:
+    //! run with `CARGO_TARGET_DIR=target/probe cargo test --release -p
+    //! kludge-buffer fold_probe -- --ignored --nocapture`. Pane 120×50,
+    //! the Editor's default decorations, no LSP.
+    use super::*;
+    use crate::decorations::WhitespaceMode;
+    use crossterm::event::KeyEvent;
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::time::{Duration, Instant};
+
+    fn rust_file(fns: usize) -> String {
+        (0..fns)
+            .map(|i| {
+                format!(
+                    "fn f{i}(x: u32) -> u32 {{\n    let mut y = x;\n    if y > 1 {{\n        y += {i};\n    }}\n    y\n}}\n\n"
+                )
+            })
+            .collect()
+    }
+
+    fn editor_opts() -> RenderOpts {
+        RenderOpts {
+            whitespace: WhitespaceMode::Boundary,
+            indent_guides: true,
+            indent_width: IndentWidth::Auto,
+            cursor_line: true,
+            trailing_whitespace: true,
+            bracket_pairs: true,
+            rulers: Vec::new(),
+            tab_width: 2,
+            wrap: true,
+        }
+    }
+
+    fn editor_buffer(text: &str) -> Buffer {
+        let mut b = Buffer::scratch("[probe]".into());
+        b.replace("probe.rs", text.to_string(), Some("rs".into()));
+        b.editor
+            .set_clipboard(edtui::clipboard::InternalClipboard::default());
+        b.set_folding(true);
+        b
+    }
+
+    fn key(c: char) -> Event {
+        let m = if c.is_uppercase() {
+            KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::NONE
+        };
+        Event::Key(KeyEvent::new(KeyCode::Char(c), m))
+    }
+
+    fn feed(b: &mut Buffer, s: &str) {
+        for c in s.chars() {
+            b.handle_event(&key(c));
+        }
+    }
+
+    fn frame(term: &mut Terminal<TestBackend>, b: &mut Buffer, opts: &RenderOpts) -> Duration {
+        let t = Instant::now();
+        term.draw(|f| {
+            let a = f.area();
+            b.render_with_opts(f, a, true, opts);
+        })
+        .unwrap();
+        t.elapsed()
+    }
+
+    fn median(mut v: Vec<Duration>) -> Duration {
+        v.sort();
+        v[v.len() / 2]
+    }
+
+    fn cached_render(b: &mut Buffer, opts: &RenderOpts) -> Duration {
+        let mut term = Terminal::new(TestBackend::new(120, 50)).unwrap();
+        for _ in 0..5 {
+            frame(&mut term, b, opts);
+        }
+        median((0..101).map(|_| frame(&mut term, b, opts)).collect())
+    }
+
+    #[test]
+    #[ignore]
+    fn fold_probe_render_cost() {
+        let text = rust_file(1250);
+        let opts = editor_opts();
+        let mut off = editor_buffer(&text);
+        off.set_folding(false);
+        let mut open = editor_buffer(&text);
+        let mut closed = editor_buffer(&text);
+        feed(&mut closed, "zM");
+        assert!(closed.editor.hidden.ranges().len() >= 1250);
+        let (a, b, c) = (
+            cached_render(&mut off, &opts),
+            cached_render(&mut open, &opts),
+            cached_render(&mut closed, &opts),
+        );
+        println!(
+            "PROBE render 10k lines 120x50: folding off {a:?}, on no folds closed {b:?}, zM {c:?} (lines={})",
+            off.editor.lines.len()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn fold_probe_recompute() {
+        let text = rust_file(1250);
+        let mut b = editor_buffer(&text);
+        let t = Instant::now();
+        let n = 50;
+        for _ in 0..n {
+            let _ = crate::folds::indent_folds(&b.editor.lines, 2);
+        }
+        let indent_only = t.elapsed() / n;
+        let mut full = Vec::new();
+        for _ in 0..n {
+            b.text_rev += 1;
+            let t = Instant::now();
+            b.refresh_folds();
+            full.push(t.elapsed());
+        }
+        println!(
+            "PROBE recompute 10k lines: indent_folds {indent_only:?}, full refresh (hash + ranges + hidden) median {:?} max {:?}",
+            median(full.clone()),
+            full.iter().max().unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn fold_probe_j_across_200_closed_folds() {
+        let text = rust_file(200);
+        let opts = editor_opts();
+        let mut b = editor_buffer(&text);
+        feed(&mut b, "zMgg");
+        assert_eq!(b.editor.hidden.ranges().len(), 200);
+        let mut term = Terminal::new(TestBackend::new(120, 50)).unwrap();
+        frame(&mut term, &mut b, &opts);
+        let mut frames = Vec::new();
+        for _ in 0..450 {
+            let t = Instant::now();
+            b.handle_event(&key('j'));
+            term.draw(|f| {
+                let a = f.area();
+                b.render_with_opts(f, a, true, &opts);
+            })
+            .unwrap();
+            frames.push(t.elapsed());
+        }
+        let max = *frames.iter().max().unwrap();
+        println!(
+            "PROBE j x450 over 200 closed folds (key + frame): median {:?} max {max:?} (cursor row {})",
+            median(frames),
+            b.editor.cursor.row
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn fold_probe_counted_motion_and_dot() {
+        let text = rust_file(1250);
+        let mut b = editor_buffer(&text);
+        b.set_folding(false);
+        let t = Instant::now();
+        feed(&mut b, "100j");
+        let j = t.elapsed();
+        assert_eq!(b.editor.cursor.row, 100);
+        feed(&mut b, "gg");
+        feed(&mut b, "dd");
+        let before = b.text();
+        let t = Instant::now();
+        feed(&mut b, "100.");
+        let dot = t.elapsed();
+        assert_eq!(b.editor.lines.len(), text.split('\n').count() - 101);
+        feed(&mut b, "u");
+        assert_eq!(b.text(), before, "one undo reverts `100.`");
+        println!("PROBE 10k lines: `100j` {j:?}, `100.` after dd {dot:?} (one `u` reverts it)");
     }
 }

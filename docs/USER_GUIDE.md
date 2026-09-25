@@ -89,6 +89,22 @@ configured, so `indent_guides = false` stays off), `:set cul` / `nocul`,
 The background tints are picked for a **dark terminal**. On a light
 theme set `cursor_line`, `trailing_whitespace` and `rulers` off.
 
+### Folding and vim motions
+
+`za` folds the block under the cursor (`zo` / `zc` open / close,
+`zR` / `zM` all of them, `zj` / `zk` next / previous fold). A closed
+fold is one line with a dim `··· N lines`; `j` / `k` step over it, and
+a search, `:N`, go-to-definition or debugger stop that lands inside
+opens it. Folds come from your language server when it offers them,
+otherwise from indentation (and headings, in Markdown) — the modeline
+says `fold:lsp`, `fold:indent` or `fold:md`.
+
+Every vim-style box also speaks the everyday vim keys: counts (`5j`,
+`3dd`), `f` / `t` finds with `;` / `,`, `d` / `c` / `y` with any motion
+or text object (`dw`, `ci"`, `da(`), `.` to repeat, `*` / `#`, `>>` /
+`<<`, `r`, `~`, `J` / `gJ`, and `U` to redo. The full table is in the
+[keybinding cheatsheet](guides/keybindings.md#vim-motions).
+
 ## Where things live on disk
 
 | Path                              | What                                            |
@@ -132,14 +148,17 @@ These work from any tab when no widget is capturing input.
 There are intentionally no `Ctrl-` or `Alt-` shortcuts — kludge runs
 inside zellij, which owns Ctrl, and under window managers like AeroSpace,
 which own Alt. From-anywhere keys are F-keys (`F1` help, `F3` search,
-`F4` palette); the editor's debugger owns `F5` and `F8`–`F11`. To leave
+`F4` palette); the editor's debugger owns `F5` and `F8`–`F11`. vim's
+Ctrl keys have bare-key stand-ins in the editors: `U` redoes, and
+`PgUp` / `PgDn` page. To leave
 an input-capturing tab, press `Esc` (twice from insert mode), then a
 digit or `<leader>` + digit.
 
 ### The which-key sheet
 
 Press a chord prefix — `<leader>` (Space by default), or one of the
-editor's `<leader> w` / `<leader> D` / `<leader> t` groups — and pause.
+editor's `<leader> w` / `<leader> D` / `<leader> t` groups, or `z` in
+an editor buffer (folds and scrolling) — and pause.
 After 300 ms a sheet opens over the bottom of the tab listing every key
 that means something from there, `key → what it does`, with keys that
 open another group spelled `D → +debug`. Walk deeper and the sheet

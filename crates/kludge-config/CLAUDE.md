@@ -44,6 +44,14 @@ no-op.
 - `[[agents]]` — ollama / claude / copilot / aider / azure-oauth
   table. Each carries `models[]`, `policy`, `roles`, weight.
 - `[coder]` — index + RAG + run / ship config.
+- `[editor]` — leader, line numbers, which-key delay, the reading-aid
+  decorations (`render_whitespace`, `indent_guides`, `cursor_line`,
+  `trailing_whitespace`, `bracket_pairs`, `rulers`, `tab_width`,
+  `wrap`) and `fold_gutter` (default `true`: `▸` / `▾` fold markers
+  left of the line numbers; folding keys work either way). New keys
+  go in `EditorConfig`, its `Default`, `DEFAULT_TOML`'s `[editor]`
+  block, and `editor_decoration_defaults` — that test keeps the three
+  in agreement.
 - `[explorer]`, `[notes]` — per-tab.
 - `[search]` — the shell's workspace search modal. `ask_agent`
   names the `[[agents]]` entry that answers Ask mode (one-shot, off

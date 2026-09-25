@@ -6,10 +6,12 @@ body editors, the Notes inline editor, and the HTTP tab's
 freeform body / scripts (where its parsing helpers are used even
 though those panes don't pop the modal `Buffer` itself).
 
-Wraps [`edtui`](https://crates.io/crates/edtui) with kludge-side
+Wraps [`edtui`](https://crates.io/crates/edtui) — **vendored** in
+`vendor/edtui` with kludge patches, see below — with kludge-side
 plumbing: file open / save, dirty tracking, LSP-attached
 diagnostics + completion, DAP exec-line marker, ex-command
-parsing, status line.
+parsing, status line, the vim grammar edtui lacks (`src/vim.rs`) and
+code folding (`src/folds.rs`).
 
 ## Types
 
@@ -39,12 +41,156 @@ its vim meaning); clean → `Close`, which runs `:q` itself; dirty →
 
 - **Clean** is `has_unsaved_changes()`, the same check both `:q`
   branches use — one definition.
-- **Pending** is `has_pending_input()`: `:` prompt, `Z` chord, any LSP
-  popup, or an edtui operator chord. edtui keeps its partial key
-  sequence private, so `edtui_chord_pending` probes a *clone* of the
-  handler with `i` on a scratch `EditorState` — insert means nothing
-  was pending. `edtui_chord_probe_tracks_operator_pending` pins that
+- **Pending** is `has_pending_input()`: `:` prompt, `Z` chord, a
+  pending vim sequence (count, operator, find-char, `r`, `g`, `z` —
+  `VimKeys::is_pending`), any LSP popup, or an edtui operator chord.
+  edtui keeps its partial key sequence private, so `edtui_chord_pending`
+  probes a *clone* of the handler with `i` on a scratch `EditorState` —
+  insert means nothing was pending. (In normal mode kludge now owns
+  every multi-key prefix — `d c y g z` — so the probe rarely fires.) `edtui_chord_probe_tracks_operator_pending` pins that
   against the real keymap, so an edtui upgrade fails loudly.
+
+## Vim grammar (`src/vim.rs`)
+
+edtui's keymap is an exact-sequence lookup: no count slot, no "any
+character" slot, and a sequence that is also a prefix of a longer one
+never fires. So the key-level grammar lives here, in front of edtui,
+and the *actions* live in edtui (`vendor/edtui/src/actions/kludge.rs`)
+where they get undo capture and the yank register for free.
+
+- `VimKeys::feed(key, visual) -> Outcome` is a pure state machine:
+  counts (a leading `0` stays a motion; `2d3w` multiplies), operators
+  `d c y > <` + motion / text object / find / doubled form, `f t F T`
+  + `; ,`, `r{c}`, the `g` prefix (`gg`, `ge`, `gJ`, `{n}gg`), the `z`
+  prefix, `.`, and the aliases `Y S C s D J` (parsed here so their
+  counts are native). Anything else is `PassThrough { count }`: fed to
+  edtui `count` times inside one undo group, stopping once it enters
+  insert / search (`3i` inserts once).
+- `Buffer::dispatch_key` runs one key through it; `handle_event` wraps
+  that with the text-change bookkeeping. `.` replays through
+  `dispatch_key` too, so a replay is exactly the recorded keys.
+- `DotRecorder`: a recording starts when a key arrives with the buffer
+  *settled* (normal mode, nothing pending, no `:` prompt, no `Z`) and
+  ends when it is settled again; if `text_rev` moved, those keys are
+  the last change. An insert is recorded whole because the buffer isn't
+  settled until `Esc`. `u` / `U` / `Ctrl+R` / `.` / `:` don't count.
+  `with_count` swaps the leading count for `3.`.
+- **Undo groups**: `EditorState::begin_undo_group` makes only the
+  *first* `capture()` in the group push a snapshot, so `3dd`, `4x`
+  and `100.` undo in one step, and a group that enters insert still
+  keeps the snapshot `SwitchMode(Insert)` took. Nested begins are
+  no-ops (it returns false; only the opener ends it).
+- `normalize` fixes Shift on character keys (uppercase letters get it,
+  everything else loses it) because edtui's keymap needs `G` with Shift
+  and `$` without, and terminals disagree.
+- A pending sequence owns the next key: the `:` / `Z` / `K` / read-only
+  prelude only runs when `VimKeys` is idle (`f:` finds a colon), and
+  `Buffer::awaiting_key()` tells the Editor not to take `Space` as the
+  leader mid-sequence.
+- New keys: plain characters only. `no_ctrl_or_alt_in_added_keys`
+  walks edtui's `kludge_key_sequences()` and feeds the grammar's keys
+  with Ctrl / Alt to prove they fall through.
+
+## Folds (`src/folds.rs`)
+
+- `FoldRange { start, end }` — inclusive, 0-based; `start` is the
+  header, which stays visible. `FoldState { ranges, closed, source }`:
+  closed folds are keyed by header row.
+- **Per view, not per document.** `Buffer::fold` (`FoldView`) sits next
+  to the cursor; the shared text never carries it (the "for whom?"
+  rule). edtui only learns `EditorState::hidden`, rebuilt by
+  `sync_hidden` from `FoldState::hidden_rows()` (outermost closed
+  folds, `start+1..=end`).
+- **Off unless the host turns it on** (`set_folding(true)` — only the
+  Editor tab). Host editors keep the exact pre-folding render and
+  modeline.
+- **Sources**: LSP ranges when present (`poll_folds`, from the host's
+  `Tab::poll`; requested on `set_folding` and 500 ms after an edit),
+  else `markdown_folds` for `md`, else `indent_folds`. `from_lsp` drops
+  ranges that hide nothing and `comment` / `imports` ranges that hide
+  fewer than two lines; LSP lines are 0-based like ours.
+- **Recompute once per text change**, keyed on `text_rev` (bumped at
+  every mutation point: key handling, paste, `adopt_text`, completion,
+  code actions, the markdown helpers, `replace`) — *not* on the
+  over-set `decor_dirty`. `fold_computes()` is the test hook. A full
+  pass (line hashes + ranges + hidden rows) is ~0.6 ms on 10k lines in
+  release; it is not incremental.
+- **Closed folds survive edits**: `first_change(old_hashes, new)` gives
+  the first changed row and the line delta; `shift_for_edit` moves
+  headers at or below it (dropping ones inside a deletion), then
+  `set_ranges` keeps a header only if a range still starts there.
+- **Edits open folds first.** Before any mutating key / operator span /
+  `r` / `J` / insert-mode key touches a closed fold's rows,
+  `open_folds_touching` opens it; `adopt_text` does the same for the
+  rows a remote change touched (`changed_rows`). Nothing edits text the
+  view can't see.
+- **Jumps open, motions snap.** `after_dispatch`: a cursor inside a
+  hidden row opens the fold when the command was a jump (search Enter,
+  `n N * #`, `{n}G`), otherwise it's moved to the fold's header.
+  `jump_to(row, col)` is the host-facing jump (go-to-def, search hits,
+  DAP stops, `:N`).
+- Rendering: `ScreenMap::build_with_hidden` skips hidden rows exactly
+  as the patched `EditorView` does (`screen_map_matches_edtui_closed_fold`
+  pins it); the post-pass paints `  ··· N lines` after each closed
+  header (`paint_fold_tails`); `screen_rows()` / `text_area()` hand the
+  Editor's gutter the rows actually drawn.
+
+## The vendored edtui patch (`vendor/edtui`)
+
+edtui 0.11.3, copied from crates.io with its LICENSE (MIT), wired in by
+`[patch.crates-io] edtui = { path = "vendor/edtui" }` in the root
+`Cargo.toml`, and a workspace member so `cargo test --workspace` runs
+its tests. Not vendored: `examples/`, `resources/`, `.github/`,
+`Cargo.lock` (the `[[example]]` entries are dropped from its
+`Cargo.toml`). Every change carries a `KLUDGE-PATCH: folding` or
+`KLUDGE-PATCH: motions` comment.
+
+**Folding** — hidden rows, nothing else:
+
+| Where | What |
+| ----- | ---- |
+| `state/hidden.rs` (new) | `HiddenRows`: sorted disjoint ranges; `is_hidden`, `next_visible`, `snap`, `visible_between`, `step`. Tests for plan items 3–5 live here. |
+| `state.rs` | `pub hidden: HiddenRows` on `EditorState` |
+| `view.rs` | render loop skips hidden rows; the cursor of a hidden row is drawn on its header |
+| `state/view.rs` | `update_viewport_vertical` / `_wrap` take `&HiddenRows` and measure in visible rows; `scroll_down_hidden` |
+| `actions/motion.rs` | `MoveUp` / `MoveDown` step with `next_visible` |
+| `events/mouse.rs` | click-to-row and wheel scroll count visible rows |
+| `lib.rs` | `pub use state::hidden::HiddenRows` |
+
+**Motions** — additive:
+
+| Where | What |
+| ----- | ---- |
+| `actions/kludge.rs` (new) | `Motion` / `MoveBy`, `Operate` + `operator_span`, `TextObject` / `SelectObject`, `ReplaceChars`, `ToggleCase`, `PasteBefore`, `JoinLines`, `ShiftSelection`, `SearchWord`; vim's `fwd_word` / `bck_word` / `end_word` / `bckend_word` ported; `begin_undo_group` / `end_undo_group` / `undo_depth` |
+| `actions.rs` | `pub mod kludge`, re-exports, the new `Action` variants |
+| `events/key.rs` | `kludge_keybindings()` merged into `vim_keybindings()`; `kludge_key_sequences()` for the no-modifier test |
+| `events/mod.rs` | re-export `kludge_key_sequences` |
+| `state.rs`, `state/undo.rs` | `undo_group` field; `capture()` honours it; `Stack::depth` |
+| `state/search.rs`, `actions/search.rs` | `reverse` flag set by `#`, so `n` / `N` swap direction |
+
+Behaviour changes to edtui keys, all in the registrations: `w` / `b` /
+`e` use vim's word classes (`_` and non-ASCII letters are word
+characters; edtui treated `_` as punctuation); `J` joins with one space
+and drops the next line's indent (edtui concatenated); visual `i…`
+objects are the multi-line kludge ones.
+
+**Rebasing onto a new edtui:**
+
+1. `cp -R ~/.cargo/registry/src/index.crates.io-*/edtui-<new>/src` into
+   a scratch dir; diff `vendor/edtui/src` against the *old* upstream
+   (`edtui-0.11.3`) to get the kludge hunks: `diff -ru <old>/src
+   vendor/edtui/src`. Every hunk should contain `KLUDGE-PATCH`.
+2. Replace `vendor/edtui` with the new release (keep its LICENSE, drop
+   `examples/` / `resources/` and the `[[example]]` tables), then
+   re-apply the hunks. `hidden.rs` and `kludge.rs` copy over whole.
+3. Re-check what the hunks lean on: the render loop in `view.rs`, the
+   viewport maths in `state/view.rs`, `MoveUp` / `MoveDown`, the keymap
+   builder, `capture()`, `SearchState`. If upstream grew a new vertical
+   motion or a new viewport path, it needs the same `hidden` treatment.
+4. `cargo test -p edtui -p kludge-buffer` — the hidden-row tests, the
+   `screen_map_matches_edtui_*` fixtures (including the closed fold),
+   `host_render_matches_pre_decorations_snapshot` and the vim tests
+   fail loudly if anything drifted.
 
 ## Shared documents (daemon)
 

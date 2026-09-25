@@ -16,7 +16,7 @@ use std::{
 
 use lsp_types::{
     CodeActionOrCommand, CodeActionResponse, CompletionItem, CompletionResponse, Diagnostic,
-    GotoDefinitionResponse, Hover, Location, Position, Range, SignatureHelp, Url,
+    FoldingRange, GotoDefinitionResponse, Hover, Location, Position, Range, SignatureHelp, Url,
 };
 use tokio::runtime::Handle;
 
@@ -122,6 +122,7 @@ impl LspManager {
             definition_rx: None,
             sig_help_rx: None,
             code_action_rx: None,
+            folding_rx: None,
         })
     }
 }
@@ -141,6 +142,7 @@ pub struct LspDoc {
     definition_rx: Option<std_mpsc::Receiver<Option<GotoDefinitionResponse>>>,
     sig_help_rx: Option<std_mpsc::Receiver<Option<SignatureHelp>>>,
     code_action_rx: Option<std_mpsc::Receiver<Option<CodeActionResponse>>>,
+    folding_rx: Option<std_mpsc::Receiver<Option<Vec<FoldingRange>>>>,
 }
 
 impl LspDoc {
@@ -368,6 +370,40 @@ impl LspDoc {
             })
             .collect::<Vec<_>>();
         Some(actions)
+    }
+}
+
+impl LspDoc {
+    /// Fire `textDocument/foldingRange`. Returns false — and sends
+    /// nothing — once the server has said it can't fold; the caller then
+    /// keeps its own (indent / markdown) folds.
+    pub fn request_folding_ranges(&mut self) -> bool {
+        if self.handle.supports_folding() == Some(false) {
+            return false;
+        }
+        let (tx, rx) = std_mpsc::channel();
+        if self
+            .handle
+            .cmd_tx
+            .send(ServerCmd::FoldingRange {
+                uri: self.uri.clone(),
+                response_tx: tx,
+            })
+            .is_ok()
+        {
+            self.folding_rx = Some(rx);
+            return true;
+        }
+        false
+    }
+
+    /// Non-blocking poll. `Some(None)` is an answer of "no ranges"
+    /// (unsupported, or the request failed); `None` means still waiting.
+    pub fn poll_folding_ranges(&mut self) -> Option<Option<Vec<FoldingRange>>> {
+        let rx = self.folding_rx.as_ref()?;
+        let resp = rx.try_recv().ok()?;
+        self.folding_rx = None;
+        Some(resp)
     }
 }
 

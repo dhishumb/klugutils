@@ -10,7 +10,7 @@
 //!     `<leader> z` for maximize/restore, `Tab` / `S-Tab` to depth-first
 //!     cycle leaves (works in maximized too), `Shift+arrow` to resize the
 //!     nearest matching ancestor split's ratio by 5%.
-//!   * `Y` yank current line to system clipboard, `P` paste from clipboard.
+//!   * `za` / `zo` / `zc` / `zR` / `zM` code folding (state on `Buffer`).
 //!   * Line numbers gutter — absolute, relative, or off.
 //!   * `:grep <pattern>` — hands off to the shell's workspace search
 //!     modal (Text mode) via `TabAction::OpenSearch`.
@@ -56,6 +56,8 @@ pub struct EditorTab {
     leader_char: char,
     leader_pending: bool,
     line_numbers: LineNumberMode,
+    /// `[editor] fold_gutter`: `▸` / `▾` markers left of the numbers.
+    fold_gutter: bool,
     /// Decorations applied to every buffer this tab renders. Built from
     /// `[editor]` at construction, then edited live by `:set`.
     render_opts: RenderOpts,
@@ -545,6 +547,7 @@ impl EditorTab {
             leader_char: config.editor.leader_char(),
             leader_pending: false,
             line_numbers: LineNumberMode::from_config(&config.editor.line_numbers),
+            fold_gutter: config.editor.fold_gutter,
             render_opts: render_opts_from_config(&config),
             configured: render_opts_from_config(&config),
             pending_action: None,
@@ -612,7 +615,9 @@ impl EditorTab {
             return Some(i);
         }
         match Buffer::open(&self.lsp, path, Some(self.docs.clone())) {
-            Ok(buf) => {
+            Ok(mut buf) => {
+                // Folding is an Editor feature; host editors leave it off.
+                buf.set_folding(true);
                 self.buffers.push(buf);
                 self.workspace_dirty = true;
                 Some(self.buffers.len() - 1)
@@ -658,7 +663,9 @@ impl EditorTab {
         } else {
             format!("[scratch {}]", n + 1)
         };
-        self.buffers.push(Buffer::scratch(label));
+        let mut buf = Buffer::scratch(label);
+        buf.set_folding(true);
+        self.buffers.push(buf);
         self.workspace_dirty = true;
         let buf_idx = self.buffers.len() - 1;
         match self.layout.take() {
@@ -747,7 +754,7 @@ impl EditorTab {
         for j in jumps {
             self.open_or_focus(j.path);
             if let Some(buf) = self.active_buffer_mut() {
-                buf.editor.cursor = edtui::Index2::new(j.line as usize, j.col as usize);
+                buf.jump_to(j.line as usize, j.col as usize);
             }
         }
         jumped
@@ -1083,47 +1090,6 @@ impl EditorTab {
         let result = adjust_split(&mut tree, &path, dir);
         self.layout = Some(tree);
         result
-    }
-
-    fn yank_line_to_clipboard(&mut self) {
-        let Some(buf) = self.active_buffer_mut() else { return };
-        let row = buf.editor.cursor.row;
-        let text = String::from(buf.editor.lines.clone());
-        let line = text.lines().nth(row).unwrap_or("").to_string();
-        match arboard::Clipboard::new().and_then(|mut c| c.set_text(line.clone())) {
-            Ok(()) => {
-                let preview: String = line.chars().take(40).collect();
-                self.set_status(format!("yanked: {preview}"), StatusKind::Info);
-            }
-            Err(e) => self.set_status(format!("clipboard: {e}"), StatusKind::Error),
-        }
-    }
-
-    fn paste_clipboard(&mut self) {
-        let text = match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-            Ok(t) => t,
-            Err(e) => {
-                self.set_status(format!("clipboard: {e}"), StatusKind::Error);
-                return;
-            }
-        };
-        let Some(buf) = self.active_buffer_mut() else { return };
-        if buf.readonly {
-            self.set_status("read-only buffer".into(), StatusKind::Error);
-            return;
-        }
-        // Insert at cursor: switch to insert, type chars one by one through
-        // edtui's handler. Simpler: rebuild the buffer text and reload.
-        let mut current = String::from(buf.editor.lines.clone());
-        let row = buf.editor.cursor.row;
-        let col = buf.editor.cursor.col;
-        let byte_offset = char_offset(&current, row, col);
-        current.insert_str(byte_offset, &text);
-        buf.replace(buf.path.clone(), current, buf.syntax_ext.clone());
-        buf.readonly = false;
-        buf.dirty = true;
-        let n = text.lines().count();
-        self.set_status(format!("pasted {n} line(s)"), StatusKind::Info);
     }
 
     fn handle_command(&mut self, raw: &str) {
@@ -1847,6 +1813,12 @@ impl Tab for EditorTab {
         let jumped = self.consume_pending_jumps();
         self.drain_dap_events();
         let synced = self.sync_shared_docs();
+        // LSP folding ranges: drained (and the debounced request fired)
+        // here, never in `render`.
+        let mut folds = false;
+        for buf in self.buffers.iter_mut() {
+            folds |= buf.poll_folds();
+        }
         if std::mem::take(&mut self.workspace_dirty) {
             self.flush_auto_workspace();
         }
@@ -1855,7 +1827,7 @@ impl Tab for EditorTab {
         // that need repainting, so keep drawing while it's active. An
         // idle editor (static file, no debugger) returns false → the
         // shell skips its render, which is the whole point.
-        jumped || synced || self.dap_session.is_some()
+        jumped || synced || folds || self.dap_session.is_some()
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
@@ -2219,19 +2191,8 @@ impl Tab for EditorTab {
             }
         }
 
-        // Capital Y / P clipboard hotkeys (normal mode only).
-        if self.is_normal_mode() && key.modifiers == KeyModifiers::SHIFT {
-            if let KeyCode::Char(c) = key.code {
-                if c == 'Y' {
-                    self.yank_line_to_clipboard();
-                    return;
-                }
-                if c == 'P' {
-                    self.paste_clipboard();
-                    return;
-                }
-            }
-        }
+        // `Y` / `P` are plain vim now (`yy` / paste-before) — edtui's
+        // register is the system clipboard already.
 
         // Forward to the active buffer.
         let Some(buf) = self.active_buffer_mut() else { return };
@@ -2330,7 +2291,8 @@ impl Tab for EditorTab {
         {
             let row = (line as usize).saturating_sub(1);
             let col = col.map_or(0, |c| (c as usize).saturating_sub(1));
-            buf.editor.cursor = edtui::Index2::new(row, col);
+            // Opens a fold hiding the hit, like every other jump.
+            buf.jump_to(row, col);
         }
     }
 
@@ -2425,7 +2387,8 @@ impl Tab for EditorTab {
             (":vsp/:sp", "split"),
             (":q/:bd", "close buf"),
             (":close", "close pane"),
-            ("Y/P", "clip"),
+            ("za/zM/zR", "fold"),
+            ("U", "redo"),
         ];
         if self.maximized {
             h.insert(0, ("MAX", "maximized"));
@@ -2479,11 +2442,116 @@ impl Tab for EditorTab {
             HelpSection {
                 title: "Editor — clipboard / display",
                 bindings: vec![
-                    ("Y", "Yank current line to system clipboard"),
-                    ("P", "Paste clipboard at cursor"),
+                    (
+                        "Y",
+                        "Yank the line (`yy`) — the register is the system clipboard",
+                    ),
+                    (
+                        "p / P",
+                        "Put after / before the cursor (below / above for whole lines)",
+                    ),
                     (":set nu", "Absolute line numbers (default)"),
                     (":set rnu", "Relative line numbers"),
                     (":set nonu", "Hide line numbers"),
+                ],
+            },
+            HelpSection {
+                title: "Editor — folding",
+                bindings: vec![
+                    ("za", "Toggle the innermost fold at the cursor"),
+                    ("zo / zc", "Open / close it (`zc` outside any fold says so)"),
+                    ("zR / zM", "Open all / close all folds"),
+                    (
+                        "zj / zk",
+                        "Move to the start of the next fold / end of the previous one",
+                    ),
+                    (
+                        "zz / zt / zb",
+                        "Scroll the cursor line to centre / top / bottom",
+                    ),
+                    (
+                        "j / k over a fold",
+                        "A closed fold counts as one line (`3j` too)",
+                    ),
+                    (
+                        "/  n  N  *  #  :N",
+                        "Landing inside a closed fold opens it (so do go-to-def, search hits, DAP stops)",
+                    ),
+                    (
+                        "edit on a fold",
+                        "Typing, `dd`, paste or a remote change on a closed fold opens it first",
+                    ),
+                    (
+                        "[editor] fold_gutter",
+                        "`▸` closed / `▾` open markers left of the line numbers (default on)",
+                    ),
+                    (
+                        "modeline fold:…",
+                        "Where folds come from: `fold:lsp`, `fold:indent` or `fold:md`",
+                    ),
+                ],
+            },
+            HelpSection {
+                title: "Vim — counts, find, WORD, screen",
+                bindings: vec![
+                    (
+                        "{n} before a command",
+                        "Repeat it: `5j` `3w` `2dd` `4x` `3>>`; one `u` undoes it",
+                    ),
+                    ("{n}G / {n}gg", "Go to line n"),
+                    ("f / t {c}", "To / just before the next `c` on the line"),
+                    ("F / T {c}", "Same, backwards"),
+                    ("; / ,", "Repeat the last find / in reverse"),
+                    ("W / B / E", "WORD motions (whitespace-separated)"),
+                    ("ge", "Back to the end of the previous word"),
+                    ("^", "First non-blank character"),
+                    ("H / M / L", "Top / middle / bottom line of the screen"),
+                ],
+            },
+            HelpSection {
+                title: "Vim — operators and text objects",
+                bindings: vec![
+                    (
+                        "d / c / y {motion}",
+                        "Delete / change / yank over a motion: `dw` `de` `db` `d$` `d0` `dG` `dgg` `dj` `dk` `dt)` `cf,`",
+                    ),
+                    ("dd / cc / yy", "Whole lines (`3dd`)"),
+                    ("C / s / S / Y / D", "`c$` / `cl` / `cc` / `yy` / `d$`"),
+                    (
+                        "i… / a…",
+                        "Inside / around: `w` `W` `\"` `'` `` ` `` `(` `b` `{` `B` `[` `<` — `diw` `ci\"` `da(`, and in visual mode",
+                    ),
+                    (
+                        "> / < {motion}",
+                        "Indent / outdent lines: `>>` `<<` `3>>`, visual `>` `<`",
+                    ),
+                ],
+            },
+            HelpSection {
+                title: "Vim — repeat, search word, small edits",
+                bindings: vec![
+                    (
+                        ".",
+                        "Repeat the last change, inserted text included (`3.` overrides the count)",
+                    ),
+                    (
+                        "* / #",
+                        "Search the word under the cursor forward / backward; `n` / `N` continue",
+                    ),
+                    (
+                        "r{c}",
+                        "Replace the character under the cursor (`3rx` replaces three)",
+                    ),
+                    ("~", "Toggle case and step right (`3~`)"),
+                    ("J / gJ", "Join lines with / without a space"),
+                    (
+                        "U",
+                        "Redo — no Ctrl needed (`Ctrl+R` still works where it gets through)",
+                    ),
+                    (
+                        "PgUp / PgDn",
+                        "Page up / down — the Ctrl-free stand-in for `Ctrl+U` / `Ctrl+D`",
+                    ),
                 ],
             },
             HelpSection {
@@ -2565,6 +2633,14 @@ impl Tab for EditorTab {
     /// sheet. The editor captures input, so the shell can't see this
     /// state any other way.
     fn which_key(&self) -> Option<WhichKeySheet> {
+        if !self.explorer_focused
+            && self
+                .active_buf_idx()
+                .and_then(|i| self.buffers.get(i))
+                .is_some_and(Buffer::z_chord_pending)
+        {
+            return Some(z_sheet());
+        }
         let path = leader_level(
             self.leader_pending,
             self.leader_w_pending,
@@ -2952,7 +3028,9 @@ impl EditorTab {
     fn is_normal_mode(&self) -> bool {
         self.active_buf_idx()
             .and_then(|i| self.buffers.get(i))
-            .map(|b| matches!(b.editor.mode, edtui::EditorMode::Normal) && b.command.is_none())
+            // A pending count / operator / find owns the next key:
+            // `f<Space>` finds a space, it doesn't arm the leader.
+            .map(|b| matches!(b.editor.mode, edtui::EditorMode::Normal) && !b.awaiting_key())
             .unwrap_or(true)
     }
 
@@ -3081,22 +3159,32 @@ impl EditorTab {
         // dirty / branch / LSP / focus indication — wrapping it in a
         // second titled Block produced a double border + duplicate
         // path. Pane focus is shown by the modeline's mode badge color.
-        let body = if matches!(line_mode, LineNumberMode::Off) {
-            area
+        let fold_col = u16::from(self.fold_gutter);
+        let (gutter, body) = if matches!(line_mode, LineNumberMode::Off) && fold_col == 0 {
+            (None, area)
         } else {
-            let total_lines = String::from(buf.editor.lines.clone()).lines().count().max(1);
-            // +3 (was +2): one extra column for the DAP glyph
-            // (●/▶) painted left of the line number. Capped at 9 so
-            // huge files don't eat too much horizontal real estate.
-            let width = (total_lines.to_string().len() as u16 + 3).min(9);
+            let total_lines = buf.editor.lines.len().max(1);
+            // One column for the DAP glyph (●/▶), one for the fold
+            // marker (▸/▾) when `fold_gutter` is on, then the number.
+            // Capped so huge files don't eat the pane.
+            let digits = if matches!(line_mode, LineNumberMode::Off) {
+                0
+            } else {
+                total_lines.to_string().len() as u16 + 1
+            };
+            let width = (digits + 2 + fold_col).min(10);
             let parts = Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)])
                 .split(area);
-            render_gutter(frame, parts[0], buf, line_mode, focused);
-            parts[1]
+            (Some(parts[0]), parts[1])
         };
 
         buf.refresh_lsp();
         buf.render_with_opts(frame, body, focused, opts);
+        // After the buffer: the gutter reads the rows it actually drew
+        // (scroll, wrap and closed folds included).
+        if let Some(g) = gutter {
+            render_gutter(frame, g, buf, line_mode, focused, self.fold_gutter);
+        }
     }
 
     fn render_status(&self, frame: &mut Frame, area: Rect) {
@@ -3134,9 +3222,8 @@ fn render_gutter(
     buf: &Buffer,
     mode: LineNumberMode,
     focused: bool,
+    fold_gutter: bool,
 ) {
-    let total_lines = String::from(buf.editor.lines.clone()).lines().count().max(1);
-    let width = area.width as usize;
     let cursor_row = buf.editor.cursor.row;
     let dim = Style::default().fg(Color::DarkGray);
     let active = if focused {
@@ -3144,48 +3231,81 @@ fn render_gutter(
     } else {
         Style::default().fg(Color::Gray)
     };
-
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(area.height as usize);
-    let visible = area.height as usize;
-    // Reserve 1 col on the left for the DAP glyph (●/▶). Line
-    // numbers fill the rest. Best-effort: assume top of viewport is
-    // line 0 — edtui handles its own scroll internally; relative
-    // numbers are measured from the cursor and remain accurate on
-    // the visible window even when scrolled. The glyph column is
-    // affected by the same caveat: a stopped frame whose source
-    // line is below the viewport won't show its `▶` until edtui
-    // scrolls it back in. Phase-5d work to plumb the actual
-    // top-row from edtui can fix both together.
     let bp_style = Style::default().fg(Color::LightRed).bold();
     let exec_style = Style::default().fg(Color::LightYellow).bold();
-    let number_width = width.saturating_sub(1);
-    for row in 0..visible.min(total_lines) {
-        let n = match mode {
-            LineNumberMode::Absolute => row + 1,
-            LineNumberMode::Relative => {
-                if row == cursor_row {
-                    row + 1
-                } else {
-                    row.abs_diff(cursor_row)
-                }
-            }
-            LineNumberMode::Off => break,
-        };
-        let style = if row == cursor_row { active } else { dim };
+    let text = buf.text_area();
+    // Columns: DAP glyph, fold marker (optional), number + one space.
+    let fixed = 1 + usize::from(fold_gutter);
+    let number_width = (area.width as usize).saturating_sub(fixed + 1);
+    let folds = buf.folds();
+    let hidden = &buf.editor.hidden;
+    for (i, slot) in buf.screen_rows().iter().enumerate() {
+        let y = text.y + i as u16;
+        if y >= area.y + area.height {
+            break;
+        }
+        let Some((row, first)) = *slot else { continue };
+        if !first {
+            continue;
+        }
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(3);
         let file_line = (row + 1) as u32;
-        let is_bp = buf.dap_breakpoints.contains(&file_line);
-        let is_exec = buf.dap_exec_line == Some(file_line);
-        let glyph = if is_exec {
+        spans.push(if buf.dap_exec_line == Some(file_line) {
             Span::styled("▶", exec_style)
-        } else if is_bp {
+        } else if buf.dap_breakpoints.contains(&file_line) {
             Span::styled("●", bp_style)
         } else {
             Span::raw(" ")
+        });
+        if fold_gutter {
+            spans.push(match folds.at_header(row) {
+                Some(f) if folds.is_closed(f.start) => Span::styled("▸", dim),
+                Some(_) => Span::styled("▾", dim),
+                None => Span::raw(" "),
+            });
+        }
+        let n = match mode {
+            LineNumberMode::Absolute => Some(row + 1),
+            // Relative counts what's on screen: a closed fold is one line.
+            LineNumberMode::Relative if row == cursor_row => Some(row + 1),
+            LineNumberMode::Relative => {
+                let (a, b) = (row.min(cursor_row), row.max(cursor_row));
+                Some(hidden.visible_between(a, b))
+            }
+            LineNumberMode::Off => None,
         };
-        let s = format!("{:>w$} ", n, w = number_width.saturating_sub(1));
-        lines.push(Line::from(vec![glyph, Span::styled(s, style)]));
+        if let Some(n) = n {
+            let style = if row == cursor_row { active } else { dim };
+            spans.push(Span::styled(format!("{:>w$} ", n, w = number_width), style));
+        }
+        let rect = Rect::new(area.x, y, area.width, 1);
+        frame.render_widget(Paragraph::new(Line::from(spans)), rect);
     }
-    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// The `z` chord's rows for the which-key sheet (`Buffer` owns the
+/// chord; the sheet just lists it).
+const Z_TREE: &[(&str, &str)] = &[
+    ("a", "toggle fold"),
+    ("o", "open fold"),
+    ("c", "close fold"),
+    ("R", "open all folds"),
+    ("M", "close all folds"),
+    ("j", "next fold start"),
+    ("k", "previous fold end"),
+    ("z", "scroll cursor to centre"),
+    ("t", "scroll cursor to top"),
+    ("b", "scroll cursor to bottom"),
+];
+
+fn z_sheet() -> WhichKeySheet {
+    WhichKeySheet {
+        level: "z".into(),
+        title: "z  fold / scroll".into(),
+        footer: "Esc  cancel".into(),
+        entries: which_key_rows(Z_TREE, &[], &[]),
+        pin: false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3526,25 +3646,6 @@ fn strip_prefix_word<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-fn char_offset(text: &str, row: usize, col: usize) -> usize {
-    let mut byte = 0;
-    let mut cur_row = 0;
-    for line in text.split_inclusive('\n') {
-        if cur_row == row {
-            let max_col = line.trim_end_matches('\n').chars().count();
-            let take = col.min(max_col);
-            byte += line
-                .chars()
-                .take(take)
-                .map(char::len_utf8)
-                .sum::<usize>();
-            return byte;
-        }
-        byte += line.len();
-        cur_row += 1;
-    }
-    byte.min(text.len())
-}
 
 /// Stylise one DAP trace line for the debug-output panel. Picks
 /// a per-prefix color so `>>` / `<<` / `!! stderr` / `!! note`
@@ -5799,8 +5900,7 @@ impl EditorTab {
             }
             if let Some(buf) = self.buffers.get_mut(idx) {
                 let row = (line as usize).saturating_sub(1);
-                buf.editor.cursor.row = row;
-                buf.editor.cursor.col = 0;
+                buf.jump_to(row, 0);
                 buf.set_dap_exec_line(Some(line));
                 buf.set_status_info(&format!("⏸ stopped at line {line}"));
             }
@@ -6003,6 +6103,17 @@ mod which_key_tests {
 
     fn keys(sheet: &WhichKeySheet) -> Vec<&str> {
         sheet.entries.iter().map(|e| e.key.as_str()).collect()
+    }
+
+    #[test]
+    fn z_level_lists_fold_and_scroll_keys() {
+        let sheet = z_sheet();
+        assert_eq!(sheet.level, "z");
+        let mut got: Vec<&str> = keys(&sheet);
+        got.sort_unstable();
+        let mut want: Vec<&str> = kludge_buffer::vim::Z_KEYS.to_vec();
+        want.sort_unstable();
+        assert_eq!(got, want, "the sheet and the buffer's z chord agree");
     }
 
     #[test]

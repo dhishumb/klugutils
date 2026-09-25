@@ -40,6 +40,16 @@ language-specific markers (e.g. `Cargo.toml`, `package.json`, `.git`).
   Inline popup above the cursor with the active parameter underlined.
   Dismissed by `)`, leaving insert mode, or any non-text-changing
   keystroke.
+- **Folding ranges**: `LspDoc::request_folding_ranges()` /
+  `poll_folding_ranges()`, same actor / channel pattern as hover. The
+  client advertises `foldingRange` with `lineFoldingOnly`; the actor
+  keeps what the server answered to `initialize`
+  (`advertises_folding(&ServerCapabilities)`, stored on the
+  `ServerHandle`) and answers `None` at once when it can't fold, so the
+  editor falls back to indent / Markdown folds. rust-analyzer,
+  pyright, gopls and typescript-language-server all advertise
+  `foldingRangeProvider: true`. The Editor requests on open and 500 ms
+  after edits, and drains in `Tab::poll`.
 - **UTF-16 ↔ char**: `char_col_to_utf16` / `utf16_col_to_char` /
   `lsp_range_to_char_range` round-trip between edtui's char-based
   cursor and the LSP spec's UTF-16 positions. Applied at every

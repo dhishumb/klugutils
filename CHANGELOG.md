@@ -4,6 +4,75 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Code folding in the Editor.** `za` toggles the fold at the cursor,
+  `zo` / `zc` open / close it, `zR` / `zM` open / close them all, and
+  `zj` / `zk` jump to the next fold's start / the previous one's end.
+  A closed fold is one line ending in a dim `··· N lines`, `j` / `k`
+  (and counts) step over it as one line, and `▸` / `▾` markers sit
+  left of the line numbers (`[editor] fold_gutter = false` hides
+  them).
+  - Folds come from the language server when it offers
+    `textDocument/foldingRange` (rust-analyzer, pyright, gopls,
+    typescript-language-server), otherwise from indentation, and from
+    headings in Markdown. The modeline shows which: `fold:lsp`,
+    `fold:indent`, `fold:md`.
+  - Landing inside a closed fold opens it: `/` search, `n` / `N`,
+    `*` / `#`, `:N`, go-to-definition, workspace-search hits and
+    debugger stops. Any edit that touches a closed fold — typing on its
+    first line, `dd`, a paste, another terminal changing that text —
+    opens it first, so nothing changes out of sight.
+  - Folds are per terminal, like the cursor: two terminals on one file
+    fold independently. The Git, Notes and Files inline editors don't
+    fold.
+- **Everyday vim motions**, in every vim-style box (Editor, Files
+  inline edit, Git commit / PR, Notes), all bare keys — no Ctrl, no
+  Alt:
+  - counts on any motion or operator (`5j`, `3w`, `2dd`, `4x`, `3>>`),
+    `{n}G` / `{n}gg` to go to a line; a counted command undoes in one
+    step;
+  - `f` / `t` / `F` / `T` + a character, with `;` / `,`;
+  - `W` / `B` / `E`, `ge`, `^`, and `H` / `M` / `L`; `zz` / `zt` /
+    `zb` scroll the cursor line to the centre / top / bottom;
+  - `d` / `c` / `y` with any motion (`dw`, `de`, `db`, `d$`, `d0`,
+    `dG`, `dgg`, `dj`, `dk`, `dt)`, `cf,` …), `cc`, and `C` / `s` /
+    `S` / `Y` / `D`;
+  - text objects `i` / `a` + `w` `W` `"` `'` `` ` `` `(` `)` `b` `{` `}` `B`
+    `[` `]` `<` `>` after an operator or in visual mode (`diw`, `ci"`, `da(`, `yi{`),
+    multi-line blocks included;
+  - `.` repeats the last change, inserted text included (`3.` sets a
+    new count);
+  - `*` / `#` search the whole word under the cursor, `n` / `N`
+    continue;
+  - `>>` / `<<`, visual `>` / `<` (a tab in tab-indented files);
+  - `r{c}`, `~`, `P` (put before), `J` / `gJ`.
+- **`U` redoes** — the Ctrl-free redo (Helix-style). `Ctrl+R` still
+  works where the terminal passes it through.
+
+### Changed
+
+- **edtui is vendored** in `vendor/edtui` (0.11.3, MIT) with small,
+  tagged `KLUDGE-PATCH` hunks: hidden rows for folding, and the new vim
+  actions. It builds from the repo like every other crate.
+- `w` / `b` / `e` treat `_` and non-ASCII letters as word characters,
+  as vim does (edtui stopped at `_`). `J` joins with a single space and
+  drops the next line's indent, as vim does; `gJ` joins without.
+- `Y` is vim's `yy` and `P` is put-before. The Editor's old `Y`
+  (newline-less copy) and `P` (paste at cursor) are gone — the yank
+  register is the system clipboard already, so `yy` / `p` cover them.
+- `f<Space>`, `r<Space>` and the like no longer arm the leader: a
+  pending count, operator or find owns the next key.
+
+### Fixed
+
+- The Editor's line numbers follow the view: they used to count from 1
+  at the top of the pane however far it had scrolled.
+- A host editor's first keystroke (Notes, commit box) no longer counts
+  as a text change on its own.
+
 ## [3.3.0] — 2026-09-22
 
 ### Added

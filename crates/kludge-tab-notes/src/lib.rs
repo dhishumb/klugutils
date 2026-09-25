@@ -1725,7 +1725,10 @@ impl Tab for NotesTab {
             HelpSection {
                 title: "Notes tab — edit",
                 bindings: vec![
-                    ("vim motions", "edtui inside the popup"),
+                    (
+                        "vim motions",
+                        "edtui inside the popup — counts, operators, text objects, `.`, `U` redo (the Editor help lists them)",
+                    ),
                     (":wq", "Save and close"),
                     ("Esc", "Insert/visual → normal; in normal mode, close if clean (as :q)"),
                     (":q!", "Discard"),

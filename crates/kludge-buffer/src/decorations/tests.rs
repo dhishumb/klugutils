@@ -44,10 +44,24 @@ fn render_edtui(st: &mut EditorState, area: Rect, wrap: bool, tab_width: usize) 
 /// painted, so an edtui upgrade fails loudly instead of drawing dots in
 /// the wrong column.
 fn assert_map_matches(name: &str, text: &str, cursor: Index2, area: Rect, wrap: bool, tw: usize) {
+    assert_map_matches_hidden(name, text, cursor, area, wrap, tw, HiddenRows::default());
+}
+
+fn assert_map_matches_hidden(
+    name: &str,
+    text: &str,
+    cursor: Index2,
+    area: Rect,
+    wrap: bool,
+    tw: usize,
+    hidden: HiddenRows,
+) {
     let mut st = state(text);
     st.cursor = cursor;
+    st.hidden = hidden;
     let buf = render_edtui(&mut st, area, wrap, tw);
-    let map = ScreenMap::build(&st.lines, st.viewport_offset(), area, wrap, tw);
+    let map =
+        ScreenMap::build_with_hidden(&st.lines, st.viewport_offset(), area, wrap, tw, &st.hidden);
 
     for y in 0..area.height as usize {
         for x in 0..area.width as usize {
@@ -149,6 +163,37 @@ fn screen_map_matches_edtui_wide_chars() {
         Rect::new(0, 0, 12, 4),
         true,
         2,
+    );
+}
+
+/// Plan test 10: a closed fold (rows 2..=5 hidden) must drop out of the
+/// map exactly as it drops out of the patched `EditorView`, wrapped or
+/// not, scrolled or not.
+#[test]
+fn screen_map_matches_edtui_closed_fold() {
+    let text =
+        "fn a() {\n    one\n    two two two two two\n    three\n    four\n}\nfn b() {\n    x\n}\n";
+    for wrap in [true, false] {
+        assert_map_matches_hidden(
+            "fold",
+            text,
+            Index2::new(6, 0),
+            Rect::new(0, 0, 12, 5),
+            wrap,
+            4,
+            HiddenRows::new(std::iter::once(1..5)),
+        );
+    }
+    // Cursor far below, so the viewport has scrolled past the fold.
+    let long: String = (0..40).map(|i| format!("row {i}\n")).collect();
+    assert_map_matches_hidden(
+        "fold-scrolled",
+        &long,
+        Index2::new(30, 0),
+        Rect::new(0, 0, 12, 6),
+        true,
+        4,
+        HiddenRows::new([3..20, 24..27]),
     );
 }
 

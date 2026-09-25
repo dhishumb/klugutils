@@ -515,7 +515,8 @@ fuzzy missed but mean the same thing are appended as `~related`.
 `Enter` keeps the hits up so you can `j`/`k` through them; `Esc` clears
 the query. There is no hint bar — the row belongs to the tab.
 Instead, pausing with a chord prefix pending (`<leader>`, or one of the
-editor's `<leader> w` / `D` / `t` groups) opens a **which-key sheet**
+editor's `<leader> w` / `D` / `t` groups, or its `z` fold / scroll
+chord) opens a **which-key sheet**
 over the bottom of the tab listing every key that means something from
 there; it follows you deeper, closes when the chord resolves, and costs
 nothing until you pause. Tune the delay with `[editor]
@@ -655,8 +656,9 @@ buffer, or the explorer sidebar.
 
 | Key                                  | Action                                  |
 | ------------------------------------ | --------------------------------------- |
-| modal motions                        | `h j k l w b 0 $ gg G` etc.             |
+| modal motions                        | `h j k l w b e W B E ^ 0 $ gg G H M L` + counts — see [Vim motions](#vim-motions) |
 | `i` / `a` / `o`                      | Enter insert mode                       |
+| `za` / `zo` / `zc` / `zR` / `zM`     | Toggle / open / close / open all / close all folds — see [Folding](#folding) |
 | `Esc`                                | Back to normal mode                     |
 | `:e <path>` / `:enew`                | Open / create scratch buffer            |
 | `:w` / `:q` / `:wq` / `:x`           | Save / close / save+close active buffer |
@@ -672,7 +674,7 @@ buffer, or the explorer sidebar.
 | `<leader> 1..9`                      | Jump to top-level kludge tab N (state preserved) |
 | `Shift + ←/→/↑/↓`                    | Resize the nearest matching divider     |
 | `<leader> e`                         | Toggle the explorer sidebar             |
-| `Y` / `P`                            | Yank line to / paste from system clipboard |
+| `Y` / `p` / `P`                      | Yank the line / put after / put before — the register is the system clipboard |
 | `:set nu` / `:set rnu` / `:set nonu` | Line numbers: absolute / relative / off |
 | `:wsave <name>` / `:wload <name>`    | Save / load a named workspace           |
 | `<leader> w n` / `<leader> w p`      | Cycle workspaces                        |
@@ -685,6 +687,51 @@ buffer, or the explorer sidebar.
 | `Esc` (popup open)                   | Dismiss the popup                       |
 | `(` and `,` (insert mode)            | Auto-trigger LSP signature help         |
 | `:help`                              | Pop the `?` overlay (`?` is search-back in normal mode) |
+
+### Folding
+
+`za` toggles the fold at the cursor, `zo` / `zc` open / close it,
+`zR` / `zM` open / close every fold, and `zj` / `zk` move to the next
+fold's start / the previous one's end. A closed fold shows as its first
+line plus a dim `··· N lines`, and a `▸` (closed) or `▾` (open) marker
+sits left of the line numbers (`[editor] fold_gutter = false` hides the
+markers).
+
+Folds come from the language server when it offers them
+(`textDocument/foldingRange` — rust-analyzer, pyright, gopls and
+typescript-language-server do), otherwise from indentation, and from
+headings in Markdown. The modeline says which: `fold:lsp`,
+`fold:indent` or `fold:md`.
+
+`j` / `k` step over a closed fold as one line. Searching (`/`, `n`,
+`*`), `:N`, go-to-definition, a workspace-search hit or a debugger stop
+that lands inside a fold opens it, and so does any edit that touches
+one — typing on its first line, `dd`, a paste, or another terminal
+changing that text. Which folds are closed is per terminal, like the
+cursor: two terminals on one file fold independently.
+
+### Vim motions
+
+Everything is a bare key or a sequence of bare keys — no `Ctrl`, no
+`Alt`. These work in every vim-style text box (Editor, Files inline
+edit, Git commit / PR, Notes); folding is Editor-only.
+
+| Group        | Keys |
+| ------------ | ---- |
+| Counts       | `{n}` before a motion or operator: `5j` `3w` `2dd` `4x` `3>>`; `{n}G` / `{n}gg` go to line n. A counted command undoes with one `u`. |
+| Find in line | `f` `t` `F` `T` + a character, `;` / `,` to repeat / reverse; also after an operator (`dt)`, `cf,`) |
+| WORD / end   | `W` `B` `E` (whitespace-separated words), `ge` (end of the previous word), `^` |
+| Screen       | `H` `M` `L` (top / middle / bottom line); `zz` `zt` `zb` scroll the cursor line to centre / top / bottom |
+| Operators    | `d` / `c` / `y` + any motion: `dw` `de` `db` `d$` `d0` `dG` `dgg` `dj` `dk` `dt)`; `dd` `cc` `yy`; `C` = `c$`, `s` = `cl`, `S` = `cc`, `Y` = `yy`, `D` = `d$` |
+| Text objects | `i` / `a` + `w` `W` `"` `'` `` ` `` `(` `)` `b` `{` `}` `B` `[` `]` `<` `>` after `d` / `c` / `y` or in visual mode: `diw` `ci"` `da(` `yi{` |
+| Repeat       | `.` repeats the last change, inserted text and count included; `3.` sets a new count |
+| Search word  | `*` / `#` search the whole word under the cursor forward / backward; `n` / `N` continue |
+| Indent       | `>>` / `<<` (with a count), `>j`, visual `>` / `<` — one `tab_width` of spaces, or a tab in a tab-indented file |
+| Small edits  | `r{c}` replace a character, `~` toggle case, `P` put before, `J` / `gJ` join with / without a space |
+| Redo         | `U` — no Ctrl needed (`Ctrl+R` still works where the terminal passes it) |
+
+For vim's Ctrl-only keys: `U` is redo, and `PgUp` / `PgDn` (or `zz`)
+stand in for `Ctrl+U` / `Ctrl+D`.
 
 Workspaces bundle the open buffers + split layout + explorer state +
 line-number mode under a name, persisted across restarts. `:wlist`
@@ -746,6 +793,11 @@ code units (LSP) on every boundary, so source with non-BMP characters
       press `K`. A hover popup with type info / docs appears.
 - [ ] `<space> 1` from inside the editor — flips to Files tab, Editor
       state preserved when you come back.
+- [ ] Open a `.rs` file, `zM` — every function collapses to one line
+      with `··· N lines`; `j` walks header to header; `/` for a word
+      inside one opens it.
+- [ ] `ciwfoo<Esc>`, then `w.` — the next word becomes `foo`; `u` twice
+      undoes both.
 
 ## Tab 4 — Git
 

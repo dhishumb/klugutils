@@ -955,7 +955,10 @@ impl Tab for ExplorerTab {
             HelpSection {
                 title: "Files — editor (vim-modal)",
                 bindings: vec![
-                    ("h j k l w b 0 $ gg G", "vim motions via edtui"),
+                    (
+                        "h j k l w b e 0 $ gg G",
+                        "vim motions; counts, `d`/`c`/`y` + motion, text objects, `.`, `U` redo too — the Editor help lists them",
+                    ),
                     ("i / a / o", "Enter insert mode"),
                     (
                         "Esc",

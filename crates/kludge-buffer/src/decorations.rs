@@ -20,7 +20,7 @@
 
 use std::ops::Range;
 
-use edtui::{EditorMode, EditorState, Highlight, Index2, Lines, RowIndex};
+use edtui::{EditorMode, EditorState, HiddenRows, Highlight, Index2, Lines, RowIndex};
 use ratatui::{
     buffer::Buffer as CellBuffer,
     layout::{Position, Rect},
@@ -210,6 +210,20 @@ impl ScreenMap {
         wrap: bool,
         tab_width: usize,
     ) -> Self {
+        Self::build_with_hidden(lines, offset, area, wrap, tab_width, &HiddenRows::default())
+    }
+
+    /// [`ScreenMap::build`], skipping the rows a closed fold hides —
+    /// exactly as the (patched) `EditorView` does.
+    #[must_use]
+    pub fn build_with_hidden(
+        lines: &Lines,
+        offset: (usize, usize),
+        area: Rect,
+        wrap: bool,
+        tab_width: usize,
+        hidden: &HiddenRows,
+    ) -> Self {
         let width = area.width as usize;
         let height = area.height as usize;
         let mut map = Self {
@@ -224,6 +238,9 @@ impl ScreenMap {
         for (src_row, line) in (offset.1..).zip(lines.iter_row().skip(offset.1)) {
             if map.rows.len() >= height {
                 break;
+            }
+            if hidden.is_hidden(src_row) {
+                continue;
             }
             if wrap {
                 let mut seg_width = 0usize;
@@ -1235,6 +1252,58 @@ pub fn paint_glyphs(
                     cell.bg = RULER_BG;
                 }
             }
+        }
+    }
+}
+
+/// Dim text drawn after a closed fold's header.
+pub const FOLD_TAIL_FG: Color = Color::DarkGray;
+
+/// The `  ··· N lines` tail after a closed fold's header.
+#[must_use]
+pub fn fold_tail(hidden: usize) -> String {
+    let unit = if hidden == 1 { "line" } else { "lines" };
+    format!("  ··· {hidden} {unit}")
+}
+
+/// Paint the fold tail after each closed header on screen. `tails` is
+/// `(header row, rows hidden)`. Writes only past the header's last
+/// drawn cell, and only over blank cells.
+pub fn paint_fold_tails(
+    buf: &mut CellBuffer,
+    area: Rect,
+    map: &ScreenMap,
+    tails: &[(usize, usize)],
+) {
+    for &(header, hidden) in tails {
+        // The header's last wrapped segment.
+        let Some(y) = (0..map.len())
+            .rev()
+            .find(|&y| map.row(y).is_some_and(|r| r.src_row == header))
+        else {
+            continue;
+        };
+        let Some(row) = map.row(y) else { continue };
+        let x0 = row
+            .cells
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |i| i + 1);
+        let sy = area.y + y as u16;
+        for (i, ch) in fold_tail(hidden).chars().enumerate() {
+            let x = x0 + i;
+            if x >= area.width as usize {
+                break;
+            }
+            let Some(cell) = buf.cell_mut(Position::new(area.x + x as u16, sy)) else {
+                break;
+            };
+            if cell.symbol() != " " {
+                continue;
+            }
+            let mut tmp = [0u8; 4];
+            cell.set_symbol(ch.encode_utf8(&mut tmp));
+            cell.fg = FOLD_TAIL_FG;
         }
     }
 }

@@ -14,7 +14,7 @@ highlighted.
 
 | Key                       | Action                                  |
 | ------------------------- | --------------------------------------- |
-| vim motions               | `h j k l w b 0 $ gg G` etc. via edtui   |
+| vim motions               | `h j k l w b e 0 $ gg G` via edtui, plus counts / operators / text objects / `.` — see "Vim motions" below |
 | `i` / `a` / `o`           | Enter insert mode                       |
 | `Esc`                     | Insert/visual → normal                  |
 | `:w` / `:q` / `:wq` / `:x`| Save / close / save+close               |
@@ -93,20 +93,87 @@ line_numbers = "absolute" # "absolute" | "relative" | "off"
 
 ## Clipboard
 
-| Key  | Action                                            |
-| ---- | ------------------------------------------------- |
-| `Y`  | Yank current line to the system clipboard         |
-| `P`  | Paste from the system clipboard at the cursor     |
-
-These bypass edtui's internal yank register so the system clipboard
-(macOS/Linux/Windows via `arboard`) wins, which lines up with how
-non-editor tabs (Files `Y`) already use it.
+edtui's yank register *is* the system clipboard (`arboard`), so plain
+vim covers it: `yy` / `Y` yank the line, `y{motion}` a span, `p` / `P`
+put after / before (below / above for a linewise yank). The tab used to
+intercept `Y` / `P` for a newline-less yank and a charwise paste; that
+shadowed vim's `Y` = `yy` and `P` = put-before, so it's gone.
 
 ## Line numbers
 
 Defaults to absolute. `:set nu` (absolute), `:set rnu` (relative —
-counts distance from cursor), `:set nonu` to hide. Width auto-sizes
-to the file's line count.
+counts distance from cursor, a closed fold counting as one line),
+`:set nonu` to hide. Width auto-sizes to the file's line count.
+
+The gutter is drawn **after** the buffer, from `Buffer::screen_rows()`
+— the document row (and first-wrapped-segment flag) of every text row
+the render just drew, at `Buffer::text_area()`'s y. It used to number
+rows `1..height` from the top of the pane regardless of scroll, which
+was wrong once edtui scrolled and would be wrong under every fold.
+Columns: DAP glyph (`●` / `▶`), fold marker (`▸` closed / `▾` open,
+when `[editor] fold_gutter`), number.
+
+## Folding
+
+| Key         | Action                                                       |
+| ----------- | ------------------------------------------------------------ |
+| `za`        | Toggle the innermost fold at the cursor                      |
+| `zo` / `zc` | Open / close it; `zc` on a line in no fold sets a status note |
+| `zR` / `zM` | Open all / close all                                         |
+| `zj` / `zk` | Start of the next fold / end of the previous one             |
+| `zz` / `zt` / `zb` | Scroll the cursor line to centre / top / bottom (every buffer, not just this tab) |
+
+`z` then anything else cancels; `Esc` too. The chord lives in
+`kludge-buffer` (`vim.rs`), and the tab reports it to the which-key
+sheet from `Tab::which_key` (`z_sheet`, rows in `Z_TREE`, kept equal to
+`kludge_buffer::vim::Z_KEYS` by `z_level_lists_fold_and_scroll_keys`).
+
+- **Only this tab folds.** `open_buffer` / `open_scratch` call
+  `Buffer::set_folding(true)`; the Git commit / PR, Notes and Files
+  inline editors keep it off, which keeps their render pixel-identical
+  (`host_render_matches_pre_decorations_snapshot`).
+- **Sources**, shown in the modeline: `fold:lsp`
+  (`textDocument/foldingRange`, requested on open and 500 ms after
+  edits, drained in `Tab::poll` via `Buffer::poll_folds` — never in
+  `render`), `fold:indent` (vim `foldmethod=indent`) and `fold:md`
+  (headings, fence-aware). A server that doesn't advertise
+  `foldingRangeProvider` leaves the fallback in charge.
+- **Per view.** Closed folds live on the `Buffer`, not in the shared
+  document: two terminals on one file fold independently.
+- **Jumps open folds.** Every place that moves the cursor for the user
+  — go-to-definition (`consume_pending_jumps`), workspace-search hits
+  (`open_path_at`), DAP stops (`seek_to_stopped`), `:N` — calls
+  `Buffer::jump_to`, which opens any fold hiding the target. A new
+  jump site must use it too, or the cursor lands on a hidden row and
+  gets shown on the fold's header instead.
+- A closed header draws a dim `  ··· N lines` tail after its text.
+
+## Vim motions
+
+All bare keys (no Ctrl / Alt; `no_ctrl_or_alt_in_added_keys` checks).
+Implemented in `kludge-buffer` (`vim.rs` grammar) over edtui actions
+(`vendor/edtui/src/actions/kludge.rs`), so every vim-style box gets
+them, not just this tab.
+
+| Group        | Keys |
+| ------------ | ---- |
+| Counts       | `{n}` before any motion or operator (`5j` `3w` `2dd` `4x` `3>>`); `{n}G` / `{n}gg` go to line n. One undo step. |
+| Find in line | `f` `t` `F` `T` + char, `;` / `,`; as an operator target too (`dt)`, `cf,`) |
+| WORD motions | `W` `B` `E`, `ge` (and `gE`), `^` |
+| Screen       | `H` `M` `L`; `zz` `zt` `zb` |
+| Operators    | `d` / `c` / `y` / `>` / `<` + motion (`dw` `de` `db` `d$` `d0` `dG` `dgg` `dj` `dk` …); `dd` `cc` `yy` `>>` `<<`; `C` = `c$`, `s` = `cl`, `S` = `cc`, `Y` = `yy`, `D` = `d$` |
+| Text objects | `i` / `a` + `w` `W` `"` `'` `` ` `` `(` `)` `b` `{` `}` `B` `[` `]` `<` `>` after `d` / `c` / `y` and in visual mode |
+| Repeat       | `.` — the last change's keys, inserted text included; `3.` overrides the count |
+| Search word  | `*` / `#` (whole word); `n` / `N` continue, backward after `#` |
+| Indent       | `>>` / `<<` with a count, visual `>` / `<`; one `tab_width` of spaces, a tab in a tab-indented file |
+| Small edits  | `r{c}` (`3rx`), `~` (`3~`), `P`, `J` (vim join, one space) / `gJ` (no space) |
+| Redo         | `U` (Helix-style; vim's line-undo `U` is dropped). `Ctrl+R` still works if it gets through. |
+
+`K` (hover), `:`, `Z` (`ZZ` / `ZQ`) and the leader chords are
+unchanged. While a count / operator / find is pending the tab doesn't
+take the next key as its own (`Buffer::awaiting_key` gates
+`is_normal_mode`), so `f<Space>` finds a space instead of arming the
+leader.
 
 ## Decorations
 
