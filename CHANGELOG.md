@@ -4,6 +4,49 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.2] — 2026-09-25
+
+### Fixed
+
+- **The right-hand border no longer shifts on rows with symbols.** Some
+  terminals draw `⎇ — · … › ▶ → ↑↓ ⏎ ▾ ▲` wider than one cell, which
+  pushed the pane border out on any row carrying one — most visibly the
+  Editor modeline's branch (`⎇ main`). Rendered UI text now uses ASCII:
+  the branch reads `git:main`; `—` is `-`; `·` separators are `|`
+  (`Files | Text | Semantic | Ask`); `…` is `...`; the `›` prompts and
+  the palette's `▶` are `>`; `→` is `->`; key hints spell `Left/Right`,
+  `Up/Down` and `Enter`; the HTTP method dropdown shows `v` and the Git
+  tab's warning `!`. The Git tab's status columns show `.` for a blank
+  and `*` for the change count. Covered by the HTTP, Editor, Git and
+  Notes empty states, the `?` help modal, the palette, the search and
+  process popups and the chat pane.
+- The same fix for row markers and truncation outside the audited
+  screens: the which-key sheet's `key → action` is `key - action`, the
+  Git diff's hunk fold markers are `+` / `-`, the HTTP sidebar tree uses
+  `+` / `-` and `*` / `>` for the current request, HTTP row cursors are
+  `>`, masked secrets show `*`, and every truncation marker is `...`
+  (cut on character boundaries).
+- **The buffer bar sits above the editor panes again**, not across the
+  explorer sidebar; the cell above the sidebar stays blank and the
+  status line still spans the full width.
+
+### Changed
+
+- **The Git tab follows the repo you came from.** Switching to it (by
+  digit, `<leader> N`, `Tab` / `S-Tab`, the palette or a tab action)
+  selects the git work tree of the previous tab's workspace — the
+  Editor's project root, or the Files tab's directory — adding it for
+  this session when it isn't in `[git] repos` (the config is not
+  written). Outside a repo nothing changes.
+- The search popup's footer drops its `S-Up/Down scroll` hint when the
+  spelled-out hints don't fit beside the stats, rather than hiding all
+  of them.
+
+### Upgrading
+
+Pull, check out `v3.4.2`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`.
+
 ## [3.4.1] — 2026-09-25
 
 ### Fixed
