@@ -54,6 +54,13 @@ tab crates don't have to learn the whole app shell to compile.
   `TabAction::OpenAt { path, line, col }` (1-based) is routed to the
   `Editor`-role tab's `open_path_at`, whose default ignores the position
   and calls `open_path`.
+- **`Tab::follow_root(&Path)`** — called by the shell when it brings a
+  `TabRole::Git` tab forward, with the previous tab's `search_root()`
+  (skipped when that is `None`). Every switch path goes through one
+  helper, `App::activate`, so digits, `<leader> N`, `Tab` / `S-Tab`,
+  the palette and `TabAction::SwitchTab` / `CycleTab` all follow.
+  Default is a no-op; keep implementations to cheap stats — it runs on
+  the key path.
 - **`SessionCtx`** — the directory and shell a session was launched
   from. Cheap to clone (`Arc` inside), immutable by design.
 

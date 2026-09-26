@@ -141,8 +141,8 @@ pub fn build_entries(
     // App actions — anything the user can also bind in keymaps.toml.
     out.extend([
         PaletteEntry {
-            label: "Help — show keybindings overlay".into(),
-            hint: "global ? · also F1 if you've remapped".into(),
+            label: "Help - show keybindings overlay".into(),
+            hint: "global ? | also F1 if you've remapped".into(),
             kind: PaletteKind::App(Action::Help),
         },
         PaletteEntry {
@@ -157,12 +157,12 @@ pub fn build_entries(
         },
         PaletteEntry {
             label: "Cycle chat pane size".into(),
-            hint: "Collapsed → Normal → Maximized".into(),
+            hint: "Collapsed -> Normal -> Maximized".into(),
             kind: PaletteKind::App(Action::ChatCycle),
         },
         PaletteEntry {
             label: "Cycle inline terminal".into(),
-            hint: "Hidden → Normal → Maximized".into(),
+            hint: "Hidden -> Normal -> Maximized".into(),
             kind: PaletteKind::App(Action::TerminalCycle),
         },
         PaletteEntry {
@@ -171,22 +171,22 @@ pub fn build_entries(
             kind: PaletteKind::App(Action::ShellSuspend),
         },
         PaletteEntry {
-            label: "Tab — next".into(),
+            label: "Tab - next".into(),
             hint: "Tab (Esc first from an input-capturing tab)".into(),
             kind: PaletteKind::App(Action::TabNext),
         },
         PaletteEntry {
-            label: "Tab — previous".into(),
+            label: "Tab - previous".into(),
             hint: "Shift+Tab".into(),
             kind: PaletteKind::App(Action::TabPrev),
         },
         PaletteEntry {
-            label: "Search workspace — files · text · semantic · ask".into(),
-            hint: "<leader> f · <leader> / · F3".into(),
+            label: "Search workspace - files | text | semantic | ask".into(),
+            hint: "<leader> f | <leader> / | F3".into(),
             kind: PaletteKind::App(Action::Search),
         },
         PaletteEntry {
-            label: "keys — pin the which-key sheet".into(),
+            label: "keys - pin the which-key sheet".into(),
             hint: "chord sheet for the current level (Esc closes)".into(),
             kind: PaletteKind::App(Action::WhichKey),
         },

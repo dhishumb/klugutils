@@ -277,7 +277,7 @@ cursor, `move_cursor`, `jump_first` and `jump_last` still count rows.
 
 Contents are rebuilt on every open (`App::open_help`) from
 `global_help_sections()`, the active tab's `help_sections()`, and its
-`hints()` — the short list leads as "<Tab> — most used", which is what
+`hints()` — the short list leads as "<Tab> - most used", which is what
 the hint bar used to put in front of you.
 
 **Semantic pass.** On open, a background task embeds every binding's
@@ -337,9 +337,9 @@ selected repo), else `find_repo_root(ctx.cwd())`. Never the process cwd.
 | Key | Action |
 | --- | --- |
 | printable keys, `Backspace` | Edit the query (`j`/`k`/`q`/digits/Space included) |
-| `Tab` / `S-Tab` | Cycle Files · Text · Semantic · Ask, keeping the query |
-| `↑` / `↓` · `PgUp` / `PgDn` | Move the selection |
-| `S-↑` / `S-↓` | Scroll the preview |
+| `Tab` / `S-Tab` | Cycle Files \| Text \| Semantic \| Ask, keeping the query |
+| `Up` / `Down` \| `PgUp` / `PgDn` | Move the selection |
+| `S-Up` / `S-Down` | Scroll the preview |
 | `Enter` | Open in the Editor at the line (`TabAction::OpenAt` semantics). In Ask: submit when the question changed (`should_submit`), else open the selected source |
 | `F2` (Ask) | Once the answer is `Done`: close, focus chat, and queue the question, answer and sources as context for this session's next turn |
 | `Esc` | Close |

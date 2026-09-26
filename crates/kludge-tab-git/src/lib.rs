@@ -1507,6 +1507,27 @@ impl GitTab {
         let _ = std::fs::remove_file(&action.body_file);
     }
 
+    /// `Tab::follow_root`: select the work tree containing `root`,
+    /// adding it for this session if it isn't in `repos`. A path
+    /// outside any repo changes nothing. Only stats `.git` on the way
+    /// up; the refresh goes through `dispatch` like any other.
+    fn follow_repo_of(&mut self, root: &std::path::Path) {
+        let Some(top) = git::repo_root_for(root) else {
+            return;
+        };
+        let idx = match self.repos.iter().position(|r| git::same_dir(&r.path, &top)) {
+            Some(i) => i,
+            None => {
+                self.repos.push(git::repo_at(top));
+                self.repos.len() - 1
+            }
+        };
+        self.error = None;
+        if self.repo_idx != Some(idx) {
+            self.select_repo(idx);
+        }
+    }
+
     fn select_repo(&mut self, idx: usize) {
         if idx >= self.repos.len() {
             return;
@@ -1518,7 +1539,7 @@ impl GitTab {
         self.branch_cursor = 0;
         self.status_cursor = 0;
         self.log_cursor = 0;
-        self.diff.set("(diff)", "Loading…");
+        self.diff.set("(diff)", "Loading...");
         self.last_status_msg = None;
         self.dispatch(GitOp::Refresh);
     }
@@ -2152,7 +2173,7 @@ fn build_repo_error(config: &Config, repos: &[Repo]) -> Option<String> {
     }
     if config.git.repos.is_empty() {
         return Some(
-            "No repos configured. Set [git] repos = [\"~/source\", …] in ~/.kludge/config.toml."
+            "No repos configured. Set [git] repos = [\"~/source\", ...] in ~/.kludge/config.toml."
                 .into(),
         );
     }
@@ -2174,6 +2195,12 @@ impl Tab for GitTab {
     /// The selected repo is the workspace to search.
     fn search_root(&self) -> Option<std::path::PathBuf> {
         self.current_repo().map(|r| r.path.clone())
+    }
+
+    /// Show the repo the user came from: select it, adding it to this
+    /// session's list (not the config) when it isn't configured.
+    fn follow_root(&mut self, root: &std::path::Path) {
+        self.follow_repo_of(root);
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
@@ -2782,7 +2809,7 @@ impl GitTab {
         let mut spans: Vec<Span<'static>> = Vec::new();
         let label = self
             .current_repo()
-            .map(|r| format!(" repo: {} ▾ ", r.name))
+            .map(|r| format!(" repo: {} v ", r.name))
             .unwrap_or_else(|| " (no repo) ".to_string());
         spans.push(Span::styled(
             label,
@@ -2807,14 +2834,14 @@ impl GitTab {
         spans.push(Span::raw("  "));
         if !self.status.is_empty() {
             spans.push(Span::styled(
-                format!("● {}", self.status.len()),
+                format!("* {}", self.status.len()),
                 Style::default().fg(Color::LightYellow),
             ));
         }
         if self.in_flight > 0 {
             spans.push(Span::raw("  "));
             spans.push(Span::styled(
-                "loading…",
+                "loading...",
                 Style::default()
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::ITALIC),
@@ -2871,7 +2898,7 @@ impl GitTab {
         let focused = self.focus == Pane::Status;
         let staged = self.status.iter().filter(|f| f.is_staged()).count();
         let unstaged = self.status.iter().filter(|f| f.is_unstaged()).count();
-        let title = format!(" Status  staged {staged} · unstaged {unstaged} ");
+        let title = format!(" Status  staged {staged} | unstaged {unstaged} ");
         let items: Vec<Row> = self
             .status
             .iter()
@@ -4357,7 +4384,7 @@ fn render_error(frame: &mut Frame, area: Rect, msg: &str) {
     let lines = vec![
         Line::raw(""),
         Line::from(Span::styled(
-            "▲ Git tab unavailable",
+            "! Git tab unavailable",
             Style::default().fg(Color::LightRed).bold(),
         )),
         Line::raw(""),
@@ -4410,9 +4437,9 @@ fn highlight(focused: bool) -> Style {
 /// you what `git commit` would actually pick up.
 fn staged_glyph(c: char) -> (char, Color) {
     match c {
-        ' ' | '.' => ('·', Color::DarkGray),
-        '?' => ('·', Color::DarkGray),
-        '!' => ('·', Color::DarkGray),
+        ' ' | '.' => ('.', Color::DarkGray),
+        '?' => ('.', Color::DarkGray),
+        '!' => ('.', Color::DarkGray),
         'M' => ('M', Color::LightGreen),
         'A' => ('A', Color::LightGreen),
         'D' => ('D', Color::LightGreen),
@@ -4427,7 +4454,7 @@ fn staged_glyph(c: char) -> (char, Color) {
 /// uncommitted noise is visible. Untracked uses `?` magenta.
 fn unstaged_glyph(c: char) -> (char, Color) {
     match c {
-        ' ' | '.' => ('·', Color::DarkGray),
+        ' ' | '.' => ('.', Color::DarkGray),
         'M' => ('M', Color::LightYellow),
         'D' => ('D', Color::LightRed),
         'A' => ('A', Color::LightCyan),
@@ -4450,7 +4477,7 @@ fn state_label(f: &FileStatus) -> (String, Color) {
         (true, true, _) => ("staged+mod".to_string(), Color::LightYellow),
         (true, false, _) => ("staged".to_string(), Color::LightGreen),
         (false, true, _) => ("unstaged".to_string(), Color::Gray),
-        (false, false, _) => ("·".to_string(), Color::DarkGray),
+        (false, false, _) => (".".to_string(), Color::DarkGray),
     }
 }
 
@@ -4971,7 +4998,7 @@ impl DiffView {
         if line.kind == DiffKind::HunkHeader {
             if let Some(h) = self.hunks.iter().position(|&p| p == idx) {
                 let (added, deleted) = self.hunk_counts[h];
-                let marker = if self.folded.contains(&h) { "▸" } else { "▾" };
+                let marker = if self.folded.contains(&h) { "+" } else { "-" };
                 spans.push(Span::styled(
                     format!(
                         "  {marker} +{added} -{deleted}"
@@ -6247,3 +6274,93 @@ index ccc..ddd 100644
     }
 }
 
+#[cfg(test)]
+mod follow_root_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    fn rt() -> tokio::runtime::Handle {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
+            .handle()
+            .clone()
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let d = std::env::temp_dir().join(format!("kludge-git-follow-{tag}-{nanos}"));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A repo `discover_repos` accepts: `.git/HEAD` plus one ref.
+    fn fake_repo(at: &Path) {
+        let refs = at.join(".git").join("refs").join("heads");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(at.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(refs.join("main"), "abc1234\n").unwrap();
+    }
+
+    fn tab(repos: &[&Path]) -> GitTab {
+        let mut config = Config::default();
+        config.git.repos = repos.iter().map(|p| p.display().to_string()).collect();
+        GitTab::new(
+            rt(),
+            Arc::new(config),
+            SessionCtx::new(std::env::temp_dir(), "sh".into()),
+        )
+    }
+
+    fn selected(t: &GitTab) -> Option<PathBuf> {
+        t.current_repo().map(|r| r.path.clone())
+    }
+
+    #[test]
+    fn follow_selects_a_configured_repo() {
+        let d = scratch("existing");
+        let (a, b) = (d.join("a"), d.join("b"));
+        fake_repo(&a);
+        fake_repo(&b);
+        let mut t = tab(&[&a, &b]);
+        assert_eq!(selected(&t), Some(a.clone()));
+        t.follow_root(&b.join("src"));
+        assert_eq!(selected(&t), Some(b.clone()));
+        assert_eq!(t.repos.len(), 2, "no duplicate added");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn follow_adds_and_selects_an_unknown_repo_and_clears_the_error() {
+        let d = scratch("unknown");
+        let c = d.join("c");
+        fake_repo(&c);
+        let mut t = tab(&[]);
+        assert!(t.error.is_some(), "no repos configured");
+        t.follow_root(&c);
+        assert_eq!(selected(&t), Some(c.clone()));
+        assert!(t.error.is_none());
+        assert_eq!(t.repos.len(), 1);
+        // Following it again changes nothing.
+        t.follow_root(&c);
+        assert_eq!(t.repos.len(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn follow_outside_a_repo_leaves_the_selection_alone() {
+        let d = scratch("outside");
+        let a = d.join("a");
+        fake_repo(&a);
+        let plain = d.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let mut t = tab(&[&a]);
+        t.follow_root(&plain);
+        assert_eq!(selected(&t), Some(a.clone()));
+        assert_eq!(t.repos.len(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

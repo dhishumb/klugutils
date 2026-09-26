@@ -3943,21 +3943,21 @@ impl HttpTab {
                     Color::LightCyan,
                     None,
                     input,
-                    "  (Enter save · Esc cancel)",
+                    "  (Enter save | Esc cancel)",
                 ),
                 Prompt::NewCollection(input) => prompt_line(
                     " new collection ",
                     Color::LightCyan,
                     None,
                     input,
-                    "  (Enter save · Esc cancel)",
+                    "  (Enter save | Esc cancel)",
                 ),
                 Prompt::NewEnv(input) => prompt_line(
                     " new env ",
                     Color::LightCyan,
                     None,
                     input,
-                    "  (Enter save · Esc cancel)",
+                    "  (Enter save | Esc cancel)",
                 ),
                 Prompt::Rename { input, target } => prompt_line(
                     " rename ",
@@ -3992,7 +3992,7 @@ impl HttpTab {
             let line = match value {
                 Some(v) => {
                     let preview: String = v.chars().take(120).collect();
-                    let suffix = if v.chars().count() > 120 { "…" } else { "" };
+                    let suffix = if v.chars().count() > 120 { "..." } else { "" };
                     Line::from(vec![
                         Span::styled(
                             format!(" {{{{{name}}}}} = "),
@@ -4507,9 +4507,9 @@ impl HttpTab {
             SidebarRow::Collection { col } => {
                 let c = &self.collections[col];
                 let arrow = if self.expanded.get(col).copied().unwrap_or(false) {
-                    "▾ "
+                    "- "
                 } else {
-                    "▸ "
+                    "+ "
                 };
                 Line::from(vec![
                     Span::styled(arrow, Style::default().fg(Color::LightMagenta)),
@@ -4527,7 +4527,7 @@ impl HttpTab {
                 let r = &self.collections[col].requests[req];
                 let is_current =
                     self.current == Some(SidebarRef::Request { col, req });
-                let prefix = if is_current { "  ● " } else { "  ▸ " };
+                let prefix = if is_current { "  * " } else { "  > " };
                 let prefix_color = if is_current {
                     Color::LightGreen
                 } else {
@@ -4579,7 +4579,7 @@ impl HttpTab {
                 let path_part = after_scheme.split_once('/').map(|t| format!("/{}", t.1)).unwrap_or_else(|| after_scheme.to_string());
                 let mut cap: String = path_part.chars().take(28).collect();
                 if path_part.chars().count() > 28 {
-                    cap.push('…');
+                    cap.push_str("...");
                 }
                 cap
             };
@@ -4598,7 +4598,7 @@ impl HttpTab {
         }
         // Trailing hint so users know the chips are interactive.
         spans.push(Span::styled(
-            "[ ] cycle · x close · o new",
+            "[ ] cycle | x close | o new",
             Style::default().fg(Color::DarkGray),
         ));
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -4629,11 +4629,11 @@ impl HttpTab {
 
         let mut spans = vec![
             Span::styled(format!(" {} ", method), method_style),
-            Span::styled(" ▾  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(" v  ", Style::default().fg(Color::DarkGray)),
         ];
         if self.url.is_empty() && !editing_url {
             spans.push(Span::styled(
-                "(no url — Enter to edit)",
+                "(no url - Enter to edit)",
                 Style::default().fg(Color::DarkGray).italic(),
             ));
         } else if editing_url {
@@ -4720,7 +4720,7 @@ impl HttpTab {
                 Some(i) if i < self.collections.len() => &self.collections[i].vars,
                 _ => {
                     let lines = vec![Line::from(Span::styled(
-                        "(no collection · load a request or select one in the sidebar)",
+                        "(no collection | load a request or select one in the sidebar)",
                         Style::default().fg(Color::DarkGray).italic(),
                     ))];
                     frame.render_widget(Paragraph::new(lines), area);
@@ -4743,7 +4743,7 @@ impl HttpTab {
                 ]),
                 Line::raw(""),
                 Line::from(Span::styled(
-                    "(empty — press 'a' to add a row)",
+                    "(empty - press 'a' to add a row)",
                     Style::default().fg(Color::DarkGray).italic(),
                 )),
             ]);
@@ -4783,7 +4783,7 @@ impl HttpTab {
             } else {
                 Color::DarkGray
             };
-            let cursor_prefix = if selected { "▶ " } else { "  " };
+            let cursor_prefix = if selected { "> " } else { "  " };
             let key_style = if editing_key {
                 Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
             } else if !p.enabled {
@@ -4855,7 +4855,7 @@ impl HttpTab {
                 ]),
                 Line::raw(""),
                 Line::from(Span::styled(
-                    "(empty — press 'a' to add a part · 'f' on a row toggles file/text)",
+                    "(empty - press 'a' to add a part | 'f' on a row toggles file/text)",
                     Style::default().fg(Color::DarkGray).italic(),
                 )),
             ]);
@@ -4911,7 +4911,7 @@ impl HttpTab {
             } else {
                 Color::LightCyan
             };
-            let cursor_prefix = if selected { "▶ " } else { "  " };
+            let cursor_prefix = if selected { "> " } else { "  " };
             let dim = !r.enabled;
             let edit_bg = Style::default().fg(Color::Black).bg(Color::LightGreen).bold();
             let name_style = if editing_name {
@@ -4972,7 +4972,7 @@ impl HttpTab {
 
     fn render_no_active_env(&self, frame: &mut Frame, area: Rect) {
         let lines = vec![Line::from(Span::styled(
-            "(no active env — press 'v' to create, 'E' to cycle)",
+            "(no active env - press 'v' to create, 'E' to cycle)",
             Style::default().fg(Color::DarkGray).italic(),
         ))];
         frame.render_widget(Paragraph::new(lines), area);
@@ -5030,7 +5030,7 @@ impl HttpTab {
                 Style::default().fg(Color::LightYellow).bold(),
             ),
             Span::styled(
-                "    (env vars · persisted on every commit)",
+                "    (env vars | persisted on every commit)",
                 Style::default().fg(Color::DarkGray).italic(),
             ),
         ]);
@@ -5041,7 +5041,7 @@ impl HttpTab {
     fn render_collection_vars(&self, frame: &mut Frame, area: Rect) {
         let Some(idx) = self.active_collection_idx() else {
             let lines = vec![Line::from(Span::styled(
-                "(no collection · load a request or select one in the sidebar)",
+                "(no collection | load a request or select one in the sidebar)",
                 Style::default().fg(Color::DarkGray).italic(),
             ))];
             frame.render_widget(Paragraph::new(lines), area);
@@ -5058,7 +5058,7 @@ impl HttpTab {
                 Style::default().fg(Color::Cyan).bold(),
             ),
             Span::styled(
-                "    (collection vars · env vars override on conflict)",
+                "    (collection vars | env vars override on conflict)",
                 Style::default().fg(Color::DarkGray).italic(),
             ),
         ]);
@@ -5069,7 +5069,7 @@ impl HttpTab {
     fn render_settings(&self, frame: &mut Frame, area: Rect) {
         let cur = self.settings_cursor;
         let editing = self.edit_target;
-        let mark = |i: usize| if cur == i { "▶ " } else { "  " };
+        let mark = |i: usize| if cur == i { "> " } else { "  " };
         let mut lines: Vec<Line<'static>> = Vec::new();
 
         let timeout_editing = editing == Some(EditTarget::SettingsTimeout);
@@ -5165,7 +5165,7 @@ impl HttpTab {
             BodyKind::None => {
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
-                        "(no body) · press `t` to cycle: None → Raw → JSON → Form → Multipart → GraphQL",
+                        "(no body) | press `t` to cycle: None -> Raw -> JSON -> Form -> Multipart -> GraphQL",
                         Style::default().fg(Color::DarkGray).italic(),
                     ))),
                     inner,
@@ -5214,7 +5214,7 @@ impl HttpTab {
 
         let query_lines: Vec<Line<'static>> = if self.body.is_empty() && !editing_q {
             vec![Line::from(Span::styled(
-                "(empty — `q` to edit; type `query { ... }` or `mutation { ... }`)",
+                "(empty - `q` to edit; type `query { ... }` or `mutation { ... }`)",
                 Style::default().fg(Color::DarkGray).italic(),
             ))]
         } else {
@@ -5254,7 +5254,7 @@ impl HttpTab {
 
         let var_lines: Vec<Line<'static>> = if self.body_variables.is_empty() && !editing_v {
             vec![Line::from(Span::styled(
-                "(empty — `v` to edit; e.g. {\"name\": \"world\"})",
+                "(empty - `v` to edit; e.g. {\"name\": \"world\"})",
                 Style::default().fg(Color::DarkGray).italic(),
             ))]
         } else {
@@ -5282,7 +5282,7 @@ impl HttpTab {
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
         let editing_ct = self.edit_target == Some(EditTarget::BodyContentType);
         let ct_label = if self.body_content_type.is_empty() && !editing_ct {
-            "(none — `c` to set Content-Type)".to_string()
+            "(none - `c` to set Content-Type)".to_string()
         } else {
             self.body_content_type.clone()
         };
@@ -5314,10 +5314,10 @@ impl HttpTab {
         let editing = self.edit_target == Some(EditTarget::Body);
         let mut lines: Vec<Line<'static>> = if self.body.is_empty() && !editing {
             let placeholder = if hint.is_empty() {
-                "(empty — Enter to edit, Enter inside inserts newline, Esc to stop)".to_string()
+                "(empty - Enter to edit, Enter inside inserts newline, Esc to stop)".to_string()
             } else {
                 format!(
-                    "(empty {hint} body — Enter to edit, Enter inside inserts newline)"
+                    "(empty {hint} body - Enter to edit, Enter inside inserts newline)"
                 )
             };
             vec![Line::from(Span::styled(
@@ -5357,7 +5357,7 @@ impl HttpTab {
         let editing = self.edit_target;
         let lines: Vec<Line<'static>> = match self.auth.kind {
             AuthKind::None => vec![Line::from(Span::styled(
-                "(no auth) · press `t` to cycle: None → Bearer → Basic → API key",
+                "(no auth) | press `t` to cycle: None -> Bearer -> Basic -> API key",
                 Style::default().fg(Color::DarkGray).italic(),
             ))],
             AuthKind::Bearer => vec![auth_field_line(
@@ -5400,7 +5400,7 @@ impl HttpTab {
                 ),
                 Line::from(vec![
                     Span::styled(
-                        if cursor == 2 { "▶ " } else { "  " },
+                        if cursor == 2 { "> " } else { "  " },
                         Style::default().fg(Color::LightMagenta).bold(),
                     ),
                     Span::styled("Send in    ", Style::default().fg(Color::DarkGray)),
@@ -5425,7 +5425,7 @@ impl HttpTab {
         let mut lines: Vec<Line<'static>> = Vec::new();
         for (i, f) in fields.iter().copied().enumerate() {
             let selected = i == cur;
-            let prefix = if selected { "▶ " } else { "  " };
+            let prefix = if selected { "> " } else { "  " };
             let prefix_style = Style::default().fg(Color::LightMagenta).bold();
             let label_style = Style::default().fg(Color::DarkGray);
             let label = format!("{:<14}", f.label());
@@ -5525,7 +5525,7 @@ impl HttpTab {
         }
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
-            "f fetch token · g generate auth URL (AuthCode) · o clear tokens",
+            "f fetch token | g generate auth URL (AuthCode) | o clear tokens",
             Style::default().fg(Color::DarkGray).italic(),
         )));
         lines
@@ -5564,7 +5564,7 @@ impl HttpTab {
     fn render_response_status(&self, frame: &mut Frame, area: Rect) {
         let line = match &self.response {
             ResponseState::None => Line::from(Span::styled(
-                " — no response yet — ",
+                " - no response yet - ",
                 Style::default().fg(Color::DarkGray),
             )),
             ResponseState::Pending { method, url } => Line::from(vec![
@@ -5635,14 +5635,14 @@ impl HttpTab {
                     Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled(
-                    "j/k nav · Enter load · d delete · '/Esc close ",
+                    "j/k nav | Enter load | d delete | '/Esc close ",
                     Style::default().fg(Color::DarkGray).italic(),
                 ),
             ]));
 
         if self.history_cache.is_empty() {
             let p = Paragraph::new(Line::from(Span::styled(
-                "(no requests in history yet — send one to populate)",
+                "(no requests in history yet - send one to populate)",
                 Style::default().fg(Color::DarkGray).italic(),
             )))
             .block(block);
@@ -5715,7 +5715,7 @@ impl HttpTab {
         let env = self.active_env.and_then(|i| self.envs.get(i));
         let Some(env) = env else {
             return vec![Line::from(Span::styled(
-                "(no active env — press 'v' to create one)",
+                "(no active env - press 'v' to create one)",
                 Style::default().fg(Color::DarkGray).italic(),
             ))];
         };
@@ -5820,11 +5820,11 @@ impl HttpTab {
         ) {
             (_, "Logs", logs) => render_logs_lines(logs),
             (ResponseState::None, _, _) => vec![Line::from(Span::styled(
-                "(no response — press 's' to send)",
+                "(no response - press 's' to send)",
                 Style::default().fg(Color::DarkGray).italic(),
             ))],
             (ResponseState::Pending { .. }, _, _) => vec![Line::from(Span::styled(
-                "(waiting for response…)",
+                "(waiting for response...)",
                 Style::default().fg(Color::DarkGray).italic(),
             ))],
             (ResponseState::Error(e), _, _) => vec![Line::from(Span::styled(
@@ -5952,7 +5952,7 @@ impl HttpTab {
         let footer_spans = if session.editing {
             vec![
                 Span::styled(
-                    " › ",
+                    " > ",
                     Style::default().fg(Color::LightCyan).bold(),
                 ),
                 Span::styled(
@@ -5964,9 +5964,9 @@ impl HttpTab {
         } else {
             let live = matches!(session.status, WsStatus::Open);
             let hint = if live {
-                "press `i` to type a message · Enter to send · `x` to close socket"
+                "press `i` to type a message | Enter to send | `x` to close socket"
             } else {
-                "session not open · `x` to dismiss · `s` (on URL) to reconnect"
+                "session not open | `x` to dismiss | `s` (on URL) to reconnect"
             };
             vec![Span::styled(hint, Style::default().fg(Color::DarkGray))]
         };
@@ -6075,7 +6075,7 @@ fn render_script_block(
 
     let mut lines: Vec<Line<'static>> = if text.is_empty() && !editing {
         vec![Line::from(Span::styled(
-            "(empty — Enter to edit)",
+            "(empty - Enter to edit)",
             Style::default().fg(Color::DarkGray).italic(),
         ))]
     } else {
@@ -6115,7 +6115,7 @@ fn body_kind_selector_line(active: BodyKind, kinds: &[BodyKind]) -> Line<'static
         spans.push(Span::styled(format!(" {} ", k.label()), style));
     }
     spans.push(Span::styled(
-        "    (`t` next · `T` prev)",
+        "    (`t` next | `T` prev)",
         Style::default().fg(Color::DarkGray).italic(),
     ));
     Line::from(spans)
@@ -6138,7 +6138,7 @@ fn auth_kind_selector_line(active: AuthKind, kinds: &[AuthKind]) -> Line<'static
         spans.push(Span::styled(format!(" {} ", k.label()), style));
     }
     spans.push(Span::styled(
-        "    (`t` next · `T` prev)",
+        "    (`t` next | `T` prev)",
         Style::default().fg(Color::DarkGray).italic(),
     ));
     Line::from(spans)
@@ -6151,7 +6151,7 @@ fn auth_field_line(
     editing: bool,
     mask: bool,
 ) -> Line<'static> {
-    let cursor_prefix = if selected { "▶ " } else { "  " };
+    let cursor_prefix = if selected { "> " } else { "  " };
     let label_str = format!("{:<10}", label);
     let display = if mask && !value.is_empty() {
         "•".repeat(value.chars().count())
@@ -6264,20 +6264,23 @@ fn mask_token(t: &str) -> String {
     }
     let cs: Vec<char> = t.chars().collect();
     if cs.len() <= 12 {
-        return "•".repeat(cs.len());
+        return "*".repeat(cs.len());
     }
     let head: String = cs.iter().take(4).collect();
     let tail: String = cs.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
-    format!("{}…{}", head, tail)
+    format!("{}...{}", head, tail)
 }
 
-/// Truncate `s` to at most `max` chars, appending `…` if truncated.
+/// Truncate `s` to at most `max` chars, appending `...` if truncated.
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
+    if max <= 3 {
+        return s.chars().take(max).collect();
+    }
+    let mut out: String = s.chars().take(max - 3).collect();
+    out.push_str("...");
     out
 }
 
@@ -6672,8 +6675,8 @@ fn shorten_for_status(s: &str) -> String {
     if s.chars().count() <= MAX {
         return s.to_string();
     }
-    let truncated: String = s.chars().take(MAX - 1).collect();
-    format!("{truncated}…")
+    let truncated: String = s.chars().take(MAX - 3).collect();
+    format!("{truncated}...")
 }
 
 fn parse_curl(input: &str) -> Option<ParsedCurl> {

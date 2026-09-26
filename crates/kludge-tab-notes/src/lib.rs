@@ -1496,7 +1496,7 @@ impl NotesTab {
             .title("Notes")
             .border_style(border_style(focused));
         let body = if self.notes.is_empty() {
-            "No notes yet — press n to create one."
+            "No notes yet - press n to create one."
         } else {
             "Select a note on the left."
         };

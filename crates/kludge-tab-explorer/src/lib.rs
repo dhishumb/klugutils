@@ -860,7 +860,7 @@ impl Tab for ExplorerTab {
         } else {
             vec![
                 ("j/k", "nav"),
-                ("⏎/l", "open in Editor"),
+                ("Enter/l", "open in Editor"),
                 ("I", "inline edit"),
                 ("e", "$EDITOR"),
                 ("o", "OS open"),
@@ -920,17 +920,17 @@ impl Tab for ExplorerTab {
     fn help_sections(&self) -> Vec<HelpSection> {
         vec![
             HelpSection {
-                title: "Files — browse",
+                title: "Files - browse",
                 bindings: vec![
-                    ("j / ↓", "Cursor down"),
-                    ("k / ↑", "Cursor up"),
-                    ("h / ←", "Up to parent directory"),
-                    ("l / → / ⏎", "Enter directory, or open file in the kludge Editor tab"),
+                    ("j / Down", "Cursor down"),
+                    ("k / Up", "Cursor up"),
+                    ("h / Left", "Up to parent directory"),
+                    ("l / Right / Enter", "Enter directory, or open file in the kludge Editor tab"),
                     ("g / Home", "Top of listing"),
                     ("G / End", "Bottom of listing"),
                     (".", "Toggle hidden files"),
                     ("R", "Refresh listing"),
-                    ("E", "Same as Enter — open in kludge Editor tab (alias)"),
+                    ("E", "Same as Enter - open in kludge Editor tab (alias)"),
                     ("I", "Inline preview-edit (yazi-style three-pane edit, in this tab)"),
                     ("e", "Open highlighted file in $EDITOR (your nvim / vim / etc.)"),
                     ("o", "Open in OS default app (PDF, MS docs, anything)"),
@@ -940,7 +940,7 @@ impl Tab for ExplorerTab {
                 ],
             },
             HelpSection {
-                title: "Files — file ops",
+                title: "Files - file ops",
                 bindings: vec![
                     ("Space", "Toggle mark on entry (advances cursor)"),
                     ("u", "Clear all marks"),
@@ -953,16 +953,16 @@ impl Tab for ExplorerTab {
                 ],
             },
             HelpSection {
-                title: "Files — editor (vim-modal)",
+                title: "Files - editor (vim-modal)",
                 bindings: vec![
                     (
                         "h j k l w b e 0 $ gg G",
-                        "vim motions; counts, `d`/`c`/`y` + motion, text objects, `.`, `U` redo too — the Editor help lists them",
+                        "vim motions; counts, `d`/`c`/`y` + motion, text objects, `.`, `U` redo too - the Editor help lists them",
                     ),
                     ("i / a / o", "Enter insert mode"),
                     (
                         "Esc",
-                        "Insert/visual → normal; in normal mode, close if clean (as :q)",
+                        "Insert/visual -> normal; in normal mode, close if clean (as :q)",
                     ),
                     (":w", "Write file"),
                     (":q / :q!", "Quit (refuses if dirty / force)"),

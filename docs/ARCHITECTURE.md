@@ -87,7 +87,7 @@ expanded / `Length(1)` when collapsed, tab area = `Fill(1)`.
 
 ```
 ┌──────────────┬───────────────────────────────────────────┐
-│ Collections  │ GET ▾  https://api.example.com/users   ⏎ │
+│ Collections  │ GET v  https://api.example.com/users   ⏎ │
 │              ├───────────────────────────────────────────┤
 │ ▾ users      │ [Params] [Headers] [Body] [Auth] [Vars]   │
 │   ▸ list     │                                           │
@@ -128,7 +128,7 @@ Header with active repo + branch; three columns stacking
 Branches + Log on the left, Status in the middle, Diff on the right
 (read-only `editor::Buffer`). Stage/unstage/discard/commit on the
 Status pane; `A` / `U` for stage-all / unstage-all; the Status title
-shows live `staged N · unstaged M` counts and the rows render an
+shows live `staged N | unstaged M` counts and the rows render an
 explicit `XY` glyph pair (left = index, right = working tree). `H`
 opens a modal PR popup that shells out to `gh` (list / view / approve
 / comment / open-in-browser).

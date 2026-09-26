@@ -145,12 +145,38 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<Repo>) {
     }
 }
 
-fn push_repo(out: &mut Vec<Repo>, path: PathBuf) {
+/// The git work-tree root containing `path` (a file or directory):
+/// the nearest ancestor with a `.git` directory or gitlink file. Only
+/// stats the ancestors — no `git` process. `None` outside a repo.
+pub fn repo_root_for(path: &Path) -> Option<PathBuf> {
+    let start = if path.is_dir() { path } else { path.parent()? };
+    start
+        .ancestors()
+        .find(|dir| dir.join(".git").exists() && resolve_gitdir(dir).is_some())
+        .map(Path::to_path_buf)
+}
+
+/// True when `a` and `b` name the same directory, allowing for
+/// symlinked spellings (`/var` vs `/private/var` on macOS).
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (fs::canonicalize(a), fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
+/// A `Repo` for `path`, named after its last component.
+pub fn repo_at(path: PathBuf) -> Repo {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    out.push(Repo { path, name });
+    Repo { path, name }
+}
+
+fn push_repo(out: &mut Vec<Repo>, path: PathBuf) {
+    out.push(repo_at(path));
 }
 
 fn expand_tilde(s: &str) -> PathBuf {
@@ -326,6 +352,45 @@ mod tests {
         let found = discover_repos(&[root.display().to_string()]);
         let names: Vec<&str> = found.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["real"], "found {found:?}");
+    }
+
+    #[test]
+    fn repo_root_for_walks_up_to_the_work_tree() {
+        let t = Tmp::new("rootfor");
+        let repo = t.path().join("proj");
+        make_normal_repo(&repo, false);
+        let deep = repo.join("src").join("nested");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("main.rs"), "fn main() {}\n").unwrap();
+        assert_eq!(repo_root_for(&repo), Some(repo.clone()));
+        assert_eq!(repo_root_for(&deep), Some(repo.clone()));
+        assert_eq!(repo_root_for(&deep.join("main.rs")), Some(repo.clone()));
+        // A gitlink file (linked worktree / submodule) counts too.
+        let wt = t.path().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(repo_root_for(&wt), Some(wt.clone()));
+        // Outside any repo (the temp dir itself has no .git above it
+        // in a sane environment, so use a stale `.git` to prove the
+        // HEAD check): an empty `.git` dir is not a repo.
+        let stale = t.path().join("stale");
+        fs::create_dir_all(stale.join(".git")).unwrap();
+        assert_ne!(repo_root_for(&stale), Some(stale.clone()));
+    }
+
+    #[test]
+    fn same_dir_sees_through_symlinked_spellings() {
+        let t = Tmp::new("samedir");
+        let real = t.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(t.path().join("x")).unwrap();
+        assert!(same_dir(&real, &real));
+        assert!(same_dir(&real, &t.path().join("x").join("..").join("real")));
+        assert!(!same_dir(&real, t.path()));
     }
 }
 

@@ -304,7 +304,7 @@ to `<path>.bak` first).
 ```sh
 git clone https://github.com/dhishumb/kludge
 cd kludge
-git checkout v3.4.1           # optional — pin to the latest tagged release
+git checkout v3.4.2           # optional — pin to the latest tagged release
 ./scripts/install.sh          # builds release + installs to ~/.local/bin
 ```
 
@@ -316,7 +316,7 @@ If you'd rather run without installing:
 
 ```sh
 cargo run --release           # builds + launches
-./target/release/kludge --version   # → kludge 3.4.1
+./target/release/kludge --version   # → kludge 3.4.2
 ```
 
 Override script behaviour:
@@ -857,11 +857,11 @@ The Status pane uses a two-glyph `XY` column — left is the **index**
 the title bar tells you exactly what `git commit` would pick up:
 
 ```
- Status  staged 2 · unstaged 4
- ▌  M·  staged       src/main.rs        ← left M = green = staged
-    ·M  unstaged     src/lib.rs         ← right M = yellow = unstaged
+ Status  staged 2 | unstaged 4
+ ▌  M.  staged       src/main.rs        ← left M = green = staged
+    .M  unstaged     src/lib.rs         ← right M = yellow = unstaged
     MM  staged+mod   src/app.rs         ← partial: staged AND new edits
-    ··  ??           untracked          examples/agents/foo.toml
+    ..  ??           untracked          examples/agents/foo.toml
 ```
 
 Hit `A` to stage everything in one shot (`git add -A`); `U` to unstage
@@ -902,7 +902,7 @@ templating inside replies, hosted-issue browsing.
 - [ ] `Enter` on a branch you're not on to check out; `y/N` confirm
       should appear if you have uncommitted changes.
 - [ ] With several files modified, `A` should stage them all; the title
-      bar should read `staged N · unstaged 0`.
+      bar should read `staged N | unstaged 0`.
 - [ ] In a repo with open PRs on GitHub, `H` should populate the popup;
       `Enter` shows the detail; `c` opens `$EDITOR`, save → comment
       lands on the PR.
@@ -1024,7 +1024,7 @@ The agent can answer questions, or dispatch commands to whichever tab
 is focused (e.g. *"GET this URL"*, *"open the parent directory"*).
 
 The pane title shows the current routing decision and running token
-total: `chat (focused) · route: auto→<agent> · ∑12.3k in / 4.2k out`.
+total: `chat (focused) | route: auto-><agent> | ∑12.3k in / 4.2k out`.
 
 ### Transcript navigation
 

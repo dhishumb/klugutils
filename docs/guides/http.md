@@ -9,7 +9,7 @@ pre/post scripts persist in the LanceDB store under
 
 ```
 ┌──────────────┬───────────────────────────────────────────┐
-│ Collections  │ GET ▾  https://api.example.com/users   ⏎ │
+│ Collections  │ GET v  https://api.example.com/users   ⏎ │
 │              ├───────────────────────────────────────────┤
 │ ▾ users      │ [Params] [Headers] [Body] [Auth]          │
 │   ● list     │         [Vars] [Scripts]                  │

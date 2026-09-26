@@ -1838,7 +1838,9 @@ impl Tab for EditorTab {
 
         // Rows are laid out full width; the explorer sidebar takes the
         // left columns of the middle rows only, so its borders line up
-        // with the panes' and the buffer bar / status line span both.
+        // with the panes'. The buffer bar sits over the panes alone
+        // (the cell above the sidebar stays blank); the status line
+        // spans both.
         let explorer_w = self.explorer.as_ref().map(|ex| ex.width.min(area.width));
         let right_of_explorer = |r: Rect| match explorer_w {
             Some(w) => Rect { x: r.x + w, width: r.width - w, ..r },
@@ -1902,7 +1904,7 @@ impl Tab for EditorTab {
             self.render_dap_panel(frame, right_of_explorer(v[idx]));
             idx += 1;
         } else {
-            self.render_buffer_bar(frame, v[idx]);
+            self.render_buffer_bar(frame, right_of_explorer(v[idx]));
             idx += 1;
             let middle_top = v[idx];
             self.render_layout(frame, right_of_explorer(v[idx]));
@@ -2257,7 +2259,7 @@ impl Tab for EditorTab {
                 ProjectRootReason::Fallback => "no VCS root found".into(),
             };
             self.set_status(
-                format!("workspace: {basename} ({via}) · {}", new_root.display()),
+                format!("workspace: {basename} ({via}) | {}", new_root.display()),
                 StatusKind::Info,
             );
         }
@@ -3055,15 +3057,15 @@ impl EditorTab {
             )),
             Line::raw(""),
             Line::from(Span::styled(
-                "  E (Files tab) — promote highlighted file",
+                "  E (Files tab) - promote highlighted file",
                 Style::default().fg(Color::DarkGray),
             )),
             Line::from(Span::styled(
-                "  :e <path>     — open from any buffer",
+                "  :e <path>     - open from any buffer",
                 Style::default().fg(Color::DarkGray),
             )),
             Line::from(Span::styled(
-                "  :vsp / :sp    — open with a split",
+                "  :vsp / :sp    - open with a split",
                 Style::default().fg(Color::DarkGray),
             )),
         ];
@@ -3206,12 +3208,12 @@ impl EditorTab {
             Line::from(Span::styled(format!(" {msg}"), Style::default().fg(color)))
         } else if self.leader_pending {
             Line::from(Span::styled(
-                " leader pending… h/j/k/l focus · z max",
+                " leader pending... h/j/k/l focus | z max",
                 Style::default().fg(Color::LightCyan),
             ))
         } else if self.layout.is_none() {
             Line::from(Span::styled(
-                " press `:` to open the command line — try `:e Cargo.toml`",
+                " press `:` to open the command line - try `:e Cargo.toml`",
                 Style::default().fg(Color::DarkGray),
             ))
         } else {

@@ -2153,7 +2153,7 @@ impl Buffer {
         if let Some(branch) = &self.git_branch {
             spans.push(Span::raw("  "));
             spans.push(Span::styled(
-                format!("⎇ {branch}"),
+                format!("git:{branch}"),
                 Style::default().fg(Color::LightMagenta),
             ));
         }

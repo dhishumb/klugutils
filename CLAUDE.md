@@ -326,7 +326,7 @@ category with `j`/`k` and `h`/`l`, or press `/` to fuzzy-search every
 binding with matched characters highlighted; an embedding pass appends
 `~related` bindings the fuzzy match missed, when an embedding backend
 is reachable. `Tab::hints()`
-still feeds the modal — it becomes the "<Tab> — most used" category.
+still feeds the modal — it becomes the "<Tab> - most used" category.
 What the bar used to be *good* at — "which key, from here?" — is the
 which-key sheet: a pending chord prefix opens it over the bottom of the
 tab after a short pause, costing nothing the rest of the time. The `?`
@@ -444,7 +444,13 @@ them, generalised. Check these before claiming daemon code works.
   explorer sidebar's border the same way. Box-drawing
   borders (`│ ─`) are the accepted exception. Before changing glyphs
   elsewhere, render old vs new into a `TestBackend` and diff — only
-  change what's shown to be new or broken.
+  change what's shown to be new or broken. The guard is
+  `app::glyph_guard_tests::every_screen_draws_only_ascii_and_box_drawing`
+  (kludge-core): it renders every tab and overlay at 120x40 and fails
+  on any cell outside ASCII + U+2500..U+259F, listing `screen y x
+  char`. Only the Editor's approved whitespace decorations are left out
+  (it renders with `render_whitespace = "none"`, `indent_guides =
+  false`). A new screen or overlay gets a line in its `screens()`.
 - **Don't re-do expensive work per open.** The help modal re-embedded
   its whole corpus on every `?` — ~65 remote calls. Cache across opens
   and key the cache to its inputs.

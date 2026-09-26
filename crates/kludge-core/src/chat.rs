@@ -510,7 +510,7 @@ impl ChatPane {
             .default_agent()
             .unwrap_or_else(|| "(none configured)".into());
         transcript.push(Entry::System(format!(
-            "{} chat ready · default agent: {default} · type !help for commands",
+            "{} chat ready | default agent: {default} | type !help for commands",
             crate::app::WORDMARK
         )));
         let mut chat = Self {
@@ -637,14 +637,14 @@ impl ChatPane {
             Style::default().fg(Color::DarkGray)
         };
         let route_label = if let Some(n) = &view.route_override {
-            format!("pin→{n}")
+            format!("pin->{n}")
         } else if view.broadcast_next
             || self.config.chat.default_routing.eq_ignore_ascii_case("broadcast")
         {
             "broadcast".into()
         } else {
             match self.config.default_agent() {
-                Some(n) => format!("auto→{n}"),
+                Some(n) => format!("auto->{n}"),
                 None => "(no agents)".into(),
             }
         };
@@ -652,19 +652,19 @@ impl ChatPane {
             String::new()
         } else {
             format!(
-                " · ∑{} in / {} out",
+                " | ∑{} in / {} out",
                 fmt_tokens(self.session_usage.input_tokens),
                 fmt_tokens(self.session_usage.output_tokens)
             )
         };
         let title = if focused {
             Span::styled(
-                format!(" chat (focused) · route: {route_label}{usage_label} "),
+                format!(" chat (focused) | route: {route_label}{usage_label} "),
                 Style::default().fg(Color::LightMagenta).bold(),
             )
         } else {
             Span::styled(
-                format!(" chat (i) · route: {route_label}{usage_label} "),
+                format!(" chat (i) | route: {route_label}{usage_label} "),
                 Style::default().fg(Color::DarkGray),
             )
         };
@@ -768,7 +768,7 @@ impl ChatPane {
             1
         };
         let prompt = Line::from(vec![
-            Span::styled("› ", Style::default().fg(arrow_color).bold()),
+            Span::styled("> ", Style::default().fg(arrow_color).bold()),
             view.input.clone().into(),
             if focused {
                 Span::styled("▏", Style::default().fg(Color::LightMagenta))

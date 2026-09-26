@@ -347,7 +347,7 @@ fn footer_hint() -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     for (i, (k, d)) in pieces.iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
         }
         spans.push(Span::styled(
             format!(" {k}"),
@@ -380,8 +380,8 @@ fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
+        let mut out: String = s.chars().take(max.saturating_sub(3)).collect();
+        out.push_str(&"..."[..max.min(3)]);
         out
     }
 }
@@ -416,4 +416,20 @@ fn centered(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 #[allow(dead_code)]
 fn _touch(snap: &Snapshot) -> usize {
     snap.processes.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn long_names_are_cut_with_an_ascii_marker_on_char_boundaries() {
+        assert_eq!(truncate("short", 32), "short");
+        let cut = truncate("com.apple.accessibility.mediaaccessibilityd", 32);
+        assert_eq!(cut, "com.apple.accessibility.media...");
+        assert_eq!(cut.chars().count(), 32);
+        // Multi-byte names are cut on chars, not bytes.
+        assert_eq!(truncate("ééééé", 4), "é...");
+        assert_eq!(truncate("abcdef", 2), "..");
+    }
 }

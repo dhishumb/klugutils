@@ -299,6 +299,9 @@ pub trait Tab {
         None
     }
 
+    /// Called when the shell brings this tab forward, with the previous tab's `search_root()`; default no-op.
+    fn follow_root(&mut self, _root: &Path) {}
+
     /// Short context hints rendered in the persistent hint bar at the bottom
     /// of the tab body. Order matters — most useful first. Keep it tight.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {

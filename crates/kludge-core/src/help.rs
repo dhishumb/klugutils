@@ -177,7 +177,7 @@ impl HelpState {
         // The active tab's most-used keys lead, since that's what the
         // hint bar used to put in front of you.
         if !tab_hints.is_empty() {
-            categories.push(format!("{tab_name} — most used"));
+            categories.push(format!("{tab_name} - most used"));
             let ci = categories.len() - 1;
             for (k, d) in tab_hints {
                 entries.push(Entry {
@@ -538,9 +538,9 @@ impl HelpState {
         let hits = rows.len();
 
         let title = if searching {
-            format!(" keybindings — {hits} of {total} match ")
+            format!(" keybindings - {hits} of {total} match ")
         } else {
-            format!(" keybindings — {total} across {} categories ", counts.len())
+            format!(" keybindings - {total} across {} categories ", counts.len())
         };
         let outer = Block::default()
             .borders(Borders::ALL)
@@ -579,7 +579,7 @@ impl HelpState {
                 // Truncate rather than pad-only: a long category name
                 // would otherwise push its count off the sidebar.
                 let label: String = if name.chars().count() > 20 {
-                    name.chars().take(19).chain(std::iter::once('…')).collect()
+                    name.chars().take(17).chain("...".chars()).collect()
                 } else {
                     name.clone()
                 };
@@ -715,15 +715,15 @@ impl HelpState {
         let dim = Style::default().fg(Color::DarkGray);
         if self.mode != HelpMode::Search {
             let hint = if self.query.is_empty() {
-                "  h/l ←→ category · j/k ↑↓ move · / search · q close"
+                "  h/l Left/Right category | j/k Up/Down move | / search | q close"
             } else {
-                "  j/k ↑↓ move · / edit · Esc clear · q close"
+                "  j/k Up/Down move | / edit | Esc clear | q close"
             };
             return Line::from(Span::styled(hint, dim));
         }
 
         let shown = if self.query.is_empty() {
-            "type to search…".to_string()
+            "type to search...".to_string()
         } else {
             self.query.clone()
         };
@@ -739,7 +739,7 @@ impl HelpState {
         ];
         // Right-align the reminder when there's room; drop it when the
         // query has grown into the space instead of wrapping the line.
-        let hint = "Enter keep · Esc clear  ";
+        let hint = "Enter keep | Esc clear  ";
         let used = 4 + shown.chars().count();
         let need = used + hint.chars().count() + 2;
         if (width as usize) >= need {
@@ -786,10 +786,10 @@ fn truncate_to(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_string();
     }
-    text.chars()
-        .take(width.saturating_sub(1))
-        .chain(std::iter::once('…'))
-        .collect()
+    if width < 3 {
+        return text.chars().take(width).collect();
+    }
+    text.chars().take(width - 3).chain("...".chars()).collect()
 }
 
 /// Word-wrap a styled run into `width`-column lines, at most `max_lines`
@@ -853,11 +853,9 @@ fn wrap_spans(spans: &[Span<'static>], width: usize, max_lines: usize) -> Vec<Ve
     if lines.len() > max_lines {
         lines.truncate(max_lines);
         if let Some(last) = lines.last_mut() {
-            if last.len() >= width {
-                last.truncate(width - 1);
-            }
+            last.truncate(width.saturating_sub(3));
             let style = last.last().map(|(_, s)| *s).unwrap_or_default();
-            last.push(('…', style));
+            last.extend(std::iter::repeat_n(('.', style), 3.min(width)));
         }
     }
 
@@ -1162,7 +1160,7 @@ mod tests {
         let (lines, first) = s.row_lines(&rows, 80, false);
         let head = text(&lines[first[0]]);
         assert!(
-            head.contains('…'),
+            head.contains("..."),
             "an over-long key is truncated: {head:?}"
         );
 
@@ -1236,7 +1234,7 @@ mod tests {
         let s = state_from(vec![section("Long", &[("q", desc)])]);
         let (lines, _) = s.row_lines(&[row(0, Vec::new())], 40, false);
         assert_eq!(lines.len(), MAX_ROW_LINES);
-        assert!(text(&lines[2]).ends_with('…'));
+        assert!(text(&lines[2]).ends_with("..."));
     }
 
     #[test]

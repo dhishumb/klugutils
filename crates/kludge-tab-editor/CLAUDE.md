@@ -45,7 +45,7 @@ highlighted.
 Each pane has a vim/emacs-style modeline at its bottom:
 
 ```
-[ NORMAL ]  src/app.rs [+]  42:7  ⎇ phase4  E:0 W:1
+[ NORMAL ]  src/app.rs [+]  42:7  git:phase4  E:0 W:1
 ```
 
 - **Mode badge** colored by mode (NORMAL/INSERT/VISUAL/SEARCH).
@@ -54,7 +54,7 @@ Each pane has a vim/emacs-style modeline at its bottom:
 - `[+]` dirty marker, `[RO]` for read-only buffers.
 - **Cursor position** (1-based row:col).
 - **Git branch** when the file lives under a `.git` repo (walks up
-  looking for `.git/HEAD`; shows `⎇ <branch>` or a 7-char SHA in
+  looking for `.git/HEAD`; shows `git:<branch>` or a 7-char SHA in
   detached HEAD).
 - **LSP** error/warning counts, or `LSP ✓` when clean.
 

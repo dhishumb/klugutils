@@ -17,7 +17,7 @@ section below.
   disappears while terminal is open).
 
 The pane title shows the current routing decision and running token
-total: `chat (focused) · route: auto→claude · ∑12.3k in / 4.2k out`.
+total: `chat (focused) | route: auto->claude | ∑12.3k in / 4.2k out`.
 
 ## Browsing the transcript
 

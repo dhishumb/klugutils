@@ -115,7 +115,7 @@ fn chips_line(m: &SearchModal, width: u16) -> Line<'static> {
     .enumerate()
     {
         if i > 0 {
-            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
         }
         let st = if mode == m.mode {
             Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
@@ -139,7 +139,7 @@ fn chips_line(m: &SearchModal, width: u16) -> Line<'static> {
 fn query_line(m: &SearchModal) -> Line<'static> {
     let prompt = match m.mode {
         SearchMode::Ask => " ? ",
-        _ => " › ",
+        _ => " > ",
     };
     Line::from(vec![
         Span::styled(prompt, Style::default().fg(ACCENT).bold()),
@@ -169,7 +169,7 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
             let timing = match (m.files.walk_rx.is_some(), m.files.walk_elapsed) {
                 (true, _) => format!("{} walking", spin()),
                 (false, Some(d)) => format!(
-                    "walk {} · rank {:.1} ms",
+                    "walk {} | rank {:.1} ms",
                     ms(d),
                     m.files.last_rank.as_secs_f64() * 1e3
                 ),
@@ -210,19 +210,32 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
             (count, timing)
         }
     };
-    let left = format!(" {count} · {} · {timing}", m.backend());
+    let left = format!(" {count} | {} | {timing}", m.backend());
     let keys = if m.can_send_to_chat() {
-        "F2 send to chat · Tab mode · ↑↓ select · S-↑↓ scroll · ⏎ open · Esc close "
+        "F2 send to chat | Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close "
     } else {
-        "Tab mode · ↑↓ select · S-↑↓ scroll · ⏎ open · Esc close "
+        "Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close "
     };
-    let gap = (width as usize).saturating_sub(left.chars().count() + keys.chars().count());
+    Line::from(footer_spans(left, keys, width as usize))
+}
+
+/// The footer's stats on the left and key hints on the right. The
+/// spelled-out hints run longer than the old arrow glyphs did, so when
+/// they don't fit the scroll hint goes first, then all of them.
+fn footer_spans(left: String, keys: &'static str, width: usize) -> Vec<Span<'static>> {
+    const SCROLL: &str = "S-Up/Down scroll | ";
+    let used = left.chars().count();
+    let short = keys.replace(SCROLL, "");
+    let keys = [keys.to_string(), short]
+        .into_iter()
+        .find(|k| used + k.chars().count() < width);
     let mut spans = vec![Span::styled(left, Style::default().fg(Color::Gray))];
-    if gap > 0 {
+    if let Some(keys) = keys {
+        let gap = width - used - keys.chars().count();
         spans.push(Span::raw(" ".repeat(gap)));
         spans.push(Span::styled(keys, Style::default().fg(Color::DarkGray)));
     }
-    Line::from(spans)
+    spans
 }
 
 fn message(frame: &mut Frame, area: Rect, text: &str) {
@@ -249,7 +262,7 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
         SearchMode::Files => {
             if m.files.ranked.is_empty() {
                 let msg = if m.files.walk_rx.is_some() {
-                    "walking…"
+                    "walking..."
                 } else if m.files.paths.is_empty() {
                     "no files under this root"
                 } else {
@@ -289,7 +302,7 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
                 } else if m.text.rx.is_some()
                     || m.text.fired_for.as_deref() != Some(m.query.as_str())
                 {
-                    "searching…".into()
+                    "searching...".into()
                 } else {
                     "no matches".into()
                 };
@@ -337,7 +350,7 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
                     ])
                 })
                 .collect(),
-            None => return message(frame, area, "embedding…"),
+            None => return message(frame, area, "embedding..."),
         },
         SearchMode::Ask => {
             if let Some(msg) = &m.ask.message {
@@ -345,7 +358,7 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
             }
             if m.ask.sources.is_empty() {
                 let msg = if m.ask.spinning() {
-                    "retrieving sources…"
+                    "retrieving sources..."
                 } else if m.ask_agent.is_none() {
                     super::ask::NO_AGENT
                 } else {
@@ -407,7 +420,7 @@ fn render_preview(m: &SearchModal, frame: &mut Frame, area: Rect) {
     }
     let Some(target) = m.selection() else { return };
     let Some((pv, line)) = m.current_preview() else {
-        return message(frame, area, "loading preview…");
+        return message(frame, area, "loading preview...");
     };
     let header = Line::from(Span::styled(
         fit(&rel(m, &target.path), area.width as usize),
@@ -459,7 +472,7 @@ fn render_ask_preview(m: &SearchModal, frame: &mut Frame, area: Rect) {
     if m.ask.answer.is_empty() {
         if m.ask.spinning() {
             lines.push(Line::from(Span::styled(
-                "…",
+                "...",
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -501,21 +514,24 @@ fn tail_fit(s: &str, w: usize) -> String {
     if n <= w {
         return s.to_string();
     }
-    let keep: String = s.chars().skip(n - (w - 1)).collect();
-    format!("…{keep}")
+    if w < 3 {
+        return s.chars().skip(n - w).collect();
+    }
+    let keep: String = s.chars().skip(n - (w - 3)).collect();
+    format!("...{keep}")
 }
 
-/// Truncate `s` to `w` cells with `…`.
+/// Truncate `s` to `w` cells with `...`.
 fn fit(s: &str, w: usize) -> String {
     let n = s.chars().count();
     if n <= w {
         return s.to_string();
     }
-    if w == 0 {
-        return String::new();
+    if w < 3 {
+        return s.chars().take(w).collect();
     }
-    let mut out: String = s.chars().take(w - 1).collect();
-    out.push('…');
+    let mut out: String = s.chars().take(w - 3).collect();
+    out.push_str("...");
     out
 }
 
@@ -546,8 +562,29 @@ mod tests {
     }
 
     #[test]
+    fn footer_hints_drop_the_scroll_entry_before_vanishing() {
+        let text =
+            |sp: Vec<Span<'static>>| sp.iter().map(|s| s.content.to_string()).collect::<String>();
+        let keys = "Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close ";
+        let left = " 2 / 2 paths | nucleo | walk 2 ms | rank 0.0 ms".to_string();
+        let wide = text(footer_spans(left.clone(), keys, 130));
+        assert!(wide.ends_with(keys) && wide.chars().count() == 130);
+        // 108 is the modal's inner width in a 120-column terminal.
+        let mid = text(footer_spans(left.clone(), keys, 108));
+        assert!(
+            mid.ends_with("Tab mode | Up/Down select | Enter open | Esc close "),
+            "{mid:?}"
+        );
+        assert_eq!(mid.chars().count(), 108);
+        assert_eq!(text(footer_spans(left.clone(), keys, 60)), left);
+    }
+
+    #[test]
     fn long_roots_keep_their_tail() {
-        assert_eq!(tail_fit("/a/b/c/kludge", 7), "…kludge");
+        assert_eq!(tail_fit("/a/b/c/kludge", 9), "...kludge");
+        assert_eq!(tail_fit("/a/b/c/kludge", 2), "ge");
+        assert_eq!(fit("abcdef", 5), "ab...");
+        assert_eq!(fit("abcdef", 2), "ab");
         assert_eq!(tail_fit("/x", 7), "/x");
     }
 }

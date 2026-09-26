@@ -484,12 +484,28 @@ impl App {
         }
     }
 
+    /// Bring tab `idx` forward. Every tab switch goes through here, so a
+    /// Git tab reached from anywhere follows the repo of the tab the
+    /// user came from (`Tab::follow_root` with its `search_root()`).
+    fn activate(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || idx == self.active {
+            return;
+        }
+        let prev = self.active;
+        self.active = idx;
+        if self.tabs[idx].role() == TabRole::Git
+            && let Some(root) = self.tabs[prev].search_root()
+        {
+            self.tabs[idx].follow_root(&root);
+        }
+    }
+
     /// `TabAction::OpenAt`: open in the Editor tab (by role, so feature
     /// builds stay safe) at the position, and bring it forward.
     fn open_at(&mut self, t: OpenTarget) {
         if let Some(&idx) = self.roles.get(&TabRole::Editor) {
             self.tabs[idx].open_path_at(&t.path, t.line, t.col);
-            self.active = idx;
+            self.activate(idx);
         }
     }
 
@@ -538,7 +554,7 @@ impl App {
             PaletteKind::App(action) => self.dispatch_action(action),
             PaletteKind::Tab(idx) => {
                 if idx < self.tabs.len() {
-                    self.active = idx;
+                    self.activate(idx);
                 }
             }
             PaletteKind::Chat(cmd) => {
@@ -687,7 +703,7 @@ impl App {
                     TabAction::OpenInEditorTab(path) => {
                         if let Some(&idx) = self.roles.get(&TabRole::Editor) {
                             self.tabs[idx].open_path(&path);
-                            self.active = idx;
+                            self.activate(idx);
                         }
                     }
                     TabAction::OpenHelp => {
@@ -695,14 +711,14 @@ impl App {
                     }
                     TabAction::SwitchTab(idx) => {
                         if idx < self.tabs.len() {
-                            self.active = idx;
+                            self.activate(idx);
                         }
                     }
                     TabAction::CycleTab(delta) => {
                         let n = self.tabs.len() as i32;
                         if n > 0 {
                             let next = (self.active as i32 + delta).rem_euclid(n) as usize;
-                            self.active = next;
+                            self.activate(next);
                         }
                     }
                     TabAction::FocusChat => {
@@ -1165,7 +1181,7 @@ impl App {
             LeaderOutcome::JumpTab(idx) => {
                 self.leader_pending = false;
                 if idx < self.tabs.len() {
-                    self.active = idx;
+                    self.activate(idx);
                 }
                 return;
             }
@@ -1216,14 +1232,14 @@ impl App {
             KeyCode::Char('\\') => self.cycle_chat_state(),
             KeyCode::Char('`') => self.cycle_terminal_state(),
             KeyCode::Char('!') => self.pending_shell = true,
-            KeyCode::Tab => self.active = (self.active + 1) % self.tabs.len(),
+            KeyCode::Tab => self.activate((self.active + 1) % self.tabs.len()),
             KeyCode::BackTab => {
-                self.active = (self.active + self.tabs.len() - 1) % self.tabs.len()
+                self.activate((self.active + self.tabs.len() - 1) % self.tabs.len())
             }
             KeyCode::Char(c @ '1'..='9') => {
                 let idx = (c as usize) - ('1' as usize);
                 if idx < self.tabs.len() {
-                    self.active = idx;
+                    self.activate(idx);
                 }
             }
             _ => self.keymap_or_tab(key, evt),
@@ -1275,14 +1291,14 @@ impl App {
             Action::ChatCycle => self.cycle_chat_state(),
             Action::TerminalCycle => self.cycle_terminal_state(),
             Action::ShellSuspend => self.pending_shell = true,
-            Action::TabNext => self.active = (self.active + 1) % self.tabs.len(),
+            Action::TabNext => self.activate((self.active + 1) % self.tabs.len()),
             Action::TabPrev => {
-                self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+                self.activate((self.active + self.tabs.len() - 1) % self.tabs.len());
             }
             Action::Tab(n) => {
                 let idx = (n as usize).saturating_sub(1);
                 if idx < self.tabs.len() {
-                    self.active = idx;
+                    self.activate(idx);
                 }
             }
             Action::Palette => self.open_palette(),
@@ -1375,7 +1391,7 @@ fn render_palette_overlay(frame: &mut Frame, state: &PaletteState) {
     let area = centered_rect(frame.area(), 70, 70);
     frame.render_widget(Clear, area);
 
-    let title = format!(" command palette · {} matches ", state.filtered.len());
+    let title = format!(" command palette | {} matches ", state.filtered.len());
     let block = Block::default()
         .borders(Borders::ALL)
         .title(Span::styled(
@@ -1394,7 +1410,7 @@ fn render_palette_overlay(frame: &mut Frame, state: &PaletteState) {
     .split(inner);
 
     let prompt = Line::from(vec![
-        Span::styled(" › ", Style::default().fg(Color::LightCyan).bold()),
+        Span::styled(" > ", Style::default().fg(Color::LightCyan).bold()),
         Span::styled(state.query.clone(), Style::default().fg(Color::White).bold()),
         Span::styled("_", Style::default().fg(Color::LightCyan).bold()),
     ]);
@@ -1415,7 +1431,7 @@ fn render_palette_overlay(frame: &mut Frame, state: &PaletteState) {
     for (fil_idx, &idx) in state.filtered.iter().enumerate().skip(scroll).take(body_h) {
         let Some(entry) = state.entries.get(idx) else { continue };
         let selected = fil_idx == state.cursor;
-        let arrow = if selected { "▶ " } else { "  " };
+        let arrow = if selected { "> " } else { "  " };
         let label_style = if selected {
             Style::default().fg(Color::Black).bg(Color::LightCyan).bold()
         } else {
@@ -1449,7 +1465,7 @@ fn render_palette_overlay(frame: &mut Frame, state: &PaletteState) {
 
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            " type to filter · ↑↓ navigate · Enter run · Esc cancel ",
+            " type to filter | Up/Down navigate | Enter run | Esc cancel ",
             Style::default().fg(Color::DarkGray),
         ))),
         chunks[2],
@@ -1477,7 +1493,7 @@ fn poll_timeout(base: Duration, due: Option<Instant>, now: Instant) -> Duration 
     }
 }
 
-/// Fit `s` into `w` cells: pad with spaces, or truncate with `…`.
+/// Fit `s` into `w` cells: pad with spaces, or truncate with `...`.
 fn fit(s: &str, w: usize) -> String {
     let n = s.chars().count();
     if n == w {
@@ -1491,8 +1507,11 @@ fn fit(s: &str, w: usize) -> String {
     if w == 0 {
         return String::new();
     }
-    let mut out: String = s.chars().take(w - 1).collect();
-    out.push('…');
+    if w <= 3 {
+        return s.chars().take(w).collect();
+    }
+    let mut out: String = s.chars().take(w - 3).collect();
+    out.push_str("...");
     out
 }
 
@@ -1534,7 +1553,7 @@ fn which_key_lines(sheet: &WhichKeySheet, layout: &WkLayout, width: u16) -> Vec<
                 format!("{}{}", " ".repeat(layout.key_w - n), entry.key)
             };
             spans.push(Span::styled(key, Style::default().fg(Color::Cyan)));
-            spans.push(Span::styled(" → ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(" - ", Style::default().fg(Color::DarkGray)));
             let desc_style = if entry.prefix {
                 Style::default().fg(Color::Magenta)
             } else {
@@ -1968,30 +1987,30 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ("~", "Toggle system / process popup"),
                 ("q", "Quit"),
                 ("i", "Focus chat input"),
-                ("Esc", "Defocus chat or terminal → return to tab"),
+                ("Esc", "Defocus chat or terminal -> return to tab"),
                 (
                     "<leader> c",
-                    "Cycle chat: collapsed → normal → maximized (also `\\`)",
+                    "Cycle chat: collapsed -> normal -> maximized (also `\\`)",
                 ),
                 (
                     "<leader> s",
-                    "Cycle terminal: hidden → normal → maximized, state preserved (also `` ` ``)",
+                    "Cycle terminal: hidden -> normal -> maximized, state preserved (also `` ` ``)",
                 ),
                 ("!", "Suspend to $SHELL (exit shell to return)"),
                 ("Tab / S-Tab", "Cycle tabs"),
                 ("1..9 / <leader> 1..9", "Jump to tab N (leave an input-capturing tab with Esc first)"),
                 ("F4", "Open the cross-app command palette (works from anywhere)"),
-                ("<leader> f / F3", "Workspace search — Files mode (F3 works from anywhere)"),
-                ("<leader> /", "Workspace search — Text (grep) mode"),
+                ("<leader> f / F3", "Workspace search - Files mode (F3 works from anywhere)"),
+                ("<leader> /", "Workspace search - Text (grep) mode"),
             ],
         },
         HelpSection {
             title: "Workspace search",
             bindings: vec![
                 ("type", "Edit the query (every printable key, j/k included)"),
-                ("Tab / S-Tab", "Cycle Files · Text · Semantic · Ask, keeping the query"),
-                ("↑ / ↓ · PgUp / PgDn", "Move the selection"),
-                ("S-↑ / S-↓", "Scroll the preview"),
+                ("Tab / S-Tab", "Cycle Files | Text | Semantic | Ask, keeping the query"),
+                ("Up / Down | PgUp / PgDn", "Move the selection"),
+                ("S-Up / S-Down", "Scroll the preview"),
                 ("Enter", "Open the selection in the Editor at its line"),
                 ("Enter (Ask)", "Ask a new question; again with the same one opens the selected source"),
                 ("F2 (Ask)", "Send the finished answer + sources to chat as context for your next turn"),
@@ -2196,8 +2215,8 @@ mod which_key_tests {
         let row = |i: usize| -> String { lines[i].spans.iter().map(|sp| sp.content.as_ref()).collect() };
         // Top to bottom then left to right: a/b down column one, c/d down
         // column two.
-        assert_eq!(row(1), "a → one    c → three  ");
-        assert_eq!(row(2), "b → two    d → four   ");
+        assert_eq!(row(1), "a - one    c - three  ");
+        assert_eq!(row(2), "b - two    d - four   ");
     }
 
     #[test]
@@ -2228,7 +2247,7 @@ mod which_key_tests {
         let lines = which_key_lines(&s, &layout, 30);
         let header: String = lines[0].spans.iter().map(|sp| sp.content.as_ref()).collect();
         assert_eq!(header.chars().count(), 30);
-        assert!(header.contains('…'), "{header:?}");
+        assert!(header.contains("..."), "{header:?}");
         assert!(header.ends_with("Esc  cancel"), "{header:?}");
     }
 
@@ -2252,7 +2271,7 @@ mod which_key_tests {
     fn fit_pads_and_truncates() {
         assert_eq!(fit("ab", 4), "ab  ");
         assert_eq!(fit("abcd", 4), "abcd");
-        assert_eq!(fit("abcde", 4), "abc…");
+        assert_eq!(fit("abcde", 4), "a...");
     }
 }
 
@@ -2271,6 +2290,11 @@ pub(crate) mod test_support {
 
     /// A fresh, isolated `Services`.
     pub(crate) fn test_services() -> Arc<Services> {
+        test_services_with(Config::default())
+    }
+
+    /// A fresh, isolated `Services` over `config`.
+    pub(crate) fn test_services_with(config: Config) -> Arc<Services> {
         let rt = runtime();
         let dir = crate::search::test_dir("lance");
         let lance = Arc::new(kludge_storage::LanceStore::open(dir, rt.clone()).expect("lance"));
@@ -2282,7 +2306,7 @@ pub(crate) mod test_support {
                 kv,
                 vec,
                 rt,
-                Arc::new(Config::default()),
+                Arc::new(config),
                 None,
                 KeyMap::default(),
                 Vec::new(),
@@ -2635,5 +2659,288 @@ mod search_tests {
         fn finished(&self) -> bool {
             self.start.elapsed() >= self.until
         }
+    }
+}
+
+/// The glyph guard: every screen and overlay, rendered into a
+/// `TestBackend`, may draw only ASCII and box-drawing / block elements
+/// (U+2500–U+259F). Anything else can render wider than its one cell in
+/// the user's terminal and push that row's right-hand border out.
+#[cfg(test)]
+mod glyph_guard_tests {
+    use super::test_support::*;
+    use super::*;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const W: u16 = 120;
+    const H: u16 = 40;
+
+    fn allowed(c: char) -> bool {
+        c.is_ascii() || ('\u{2500}'..='\u{259F}').contains(&c)
+    }
+
+    fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    /// A small hermetic workspace: a Rust file and a README, plus a
+    /// `git init` when `git` is on PATH (the Git tab and the modeline's
+    /// branch need one). Returns whether the repo was created.
+    fn workspace(dir: &std::path::Path) -> bool {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "fn main() {\n    let x = 1;\n    if x > 0 {\n        println!(\"hi\");\n    }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("README.md"), "# guard\n").unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=guard",
+                    "-c",
+                    "user.email=guard@example.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        // One empty commit so `git log` has something to show.
+        git(&["init", "-q"]) && git(&["commit", "-q", "--allow-empty", "-m", "init"])
+    }
+
+    /// Render every screen the guard covers, in order, as
+    /// `(name, buffer)`. Editor whitespace decorations are off (config
+    /// `render_whitespace = "none"`, `indent_guides = false`): their
+    /// `·` / `→` / `│` marks are approved and live inside the text area.
+    fn screens(dir: &std::path::Path) -> Vec<(String, ratatui::buffer::Buffer)> {
+        let has_git = workspace(dir);
+        let mut config = Config::default();
+        config.editor.render_whitespace = "none".into();
+        config.editor.indent_guides = false;
+        let mut app = test_app(test_services_with(config), dir.to_path_buf());
+        let mut out = Vec::new();
+
+        for i in 0..app.tabs.len() {
+            app.active = i;
+            let name = format!("tab{}:{}", i + 1, app.tabs[i].name());
+            out.push((name, snapshot(&mut app, W, H)));
+        }
+
+        // The Git tab reached from the Files tab, the way a user does.
+        if has_git && let Some(&git) = app.roles.get(&TabRole::Git) {
+            app.active = 0;
+            press(&mut app, KeyCode::Char(char::from(b'1' + git as u8)), NONE);
+            // Let the async refresh land so the panes show real
+            // branches / status, not the loading placeholders.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut last = snapshot(&mut app, W, H);
+            while Instant::now() < deadline {
+                let text: String = (0..H).map(|y| row_text(&last, y)).collect();
+                if !text.to_lowercase().contains("loading") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                last = snapshot(&mut app, W, H);
+            }
+            out.push(("git:from-files".into(), last));
+        }
+
+        app.open_at(OpenTarget {
+            path: dir.join("src/main.rs"),
+            line: Some(3),
+            col: None,
+        });
+        out.push(("editor+file".into(), snapshot(&mut app, W, H)));
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char('e'), NONE);
+        out.push(("editor+sidebar".into(), snapshot(&mut app, W, H)));
+        press(&mut app, KeyCode::Esc, NONE);
+
+        app.active = 0;
+        press(&mut app, KeyCode::F(1), NONE);
+        assert!(app.help.is_some(), "F1 opens help");
+        out.push(("help".into(), snapshot(&mut app, W, H)));
+        app.help = None;
+
+        press(&mut app, KeyCode::F(4), NONE);
+        assert!(app.palette.is_some(), "F4 opens the palette");
+        out.push(("palette".into(), snapshot(&mut app, W, H)));
+        app.palette = None;
+
+        press(&mut app, KeyCode::F(3), NONE);
+        assert!(app.search.is_some(), "F3 opens search");
+        // Wait out the walk (its spinner is a transient, not a layout),
+        // then give the preview a moment to load.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut settle = 20;
+        while let Some(m) = app.search.as_mut() {
+            m.poll();
+            if m.files.walk_rx.is_none() {
+                settle -= 1;
+            }
+            if settle == 0 || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        out.push(("search".into(), snapshot(&mut app, W, H)));
+        app.search = None;
+
+        // Process popup, filtered to nothing: process names are the
+        // system's data, not our strings (truncation has its own test).
+        press(&mut app, KeyCode::Char('~'), NONE);
+        assert!(app.process_open, "~ opens the process popup");
+        for c in "/zz-no-such-process".chars() {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        press(&mut app, KeyCode::Enter, NONE);
+        out.push(("process".into(), snapshot(&mut app, W, H)));
+        app.process_open = false;
+
+        press(&mut app, KeyCode::Char('\\'), NONE);
+        out.push(("chat".into(), snapshot(&mut app, W, H)));
+        out
+    }
+
+    /// Every flagged cell as `screen y x U+XXXX char | row`.
+    fn offenders(screens: &[(String, ratatui::buffer::Buffer)]) -> Vec<String> {
+        let mut bad = Vec::new();
+        for (name, buf) in screens {
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    for c in buf[(x, y)].symbol().chars().filter(|&c| !allowed(c)) {
+                        bad.push(format!(
+                            "{name}\t{y}\t{x}\tU+{:04X}\t{c}\t{}",
+                            c as u32,
+                            row_text(buf, y).trim_end()
+                        ));
+                    }
+                }
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn every_screen_draws_only_ascii_and_box_drawing() {
+        let dir = crate::search::test_dir("glyphs");
+        let screens = screens(&dir);
+        let bad = offenders(&screens);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            bad.is_empty(),
+            "{} cell(s) outside ASCII + U+2500..U+259F:\n{}",
+            bad.len(),
+            bad.join("\n")
+        );
+    }
+
+    /// Not a gate: writes every guarded screen as text to
+    /// `$KLUDGE_GLYPH_DUMP` for before/after diffs.
+    #[test]
+    #[ignore]
+    fn dump_guarded_screens() {
+        let Ok(path) = std::env::var("KLUDGE_GLYPH_DUMP") else {
+            return;
+        };
+        let dir = crate::search::test_dir("glyphs");
+        let screens = screens(&dir);
+        let mut text = String::new();
+        for (name, buf) in &screens {
+            text.push_str(&format!("=== {name}\n"));
+            for y in 0..buf.area.height {
+                text.push_str(row_text(buf, y).trim_end());
+                text.push('\n');
+            }
+        }
+        std::fs::write(&path, text).unwrap();
+        std::fs::write(format!("{path}.tsv"), offenders(&screens).join("\n")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod follow_root_tests {
+    use super::test_support::*;
+    use super::*;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+
+    /// A `.git` the editor and the Git tab both recognise, without
+    /// needing the `git` binary.
+    fn fake_repo(at: &std::path::Path) {
+        let refs = at.join(".git/refs/heads");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(at.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(refs.join("main"), "abc1234\n").unwrap();
+    }
+
+    fn git_root(app: &App) -> Option<std::path::PathBuf> {
+        let git = *app.roles.get(&TabRole::Git).expect("git tab");
+        app.tabs[git].search_root()
+    }
+
+    /// From the Editor (a buffer captures input, so via the palette):
+    /// the Git tab comes up on the edited file's repo, not the config's.
+    #[test]
+    fn switching_to_git_from_the_editor_follows_its_project_root() {
+        let dir = crate::search::test_dir("follow-ed");
+        let (home, proj) = (dir.join("home"), dir.join("proj"));
+        std::fs::create_dir_all(&home).unwrap();
+        fake_repo(&proj);
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        let file = proj.join("src/lib.rs");
+        std::fs::write(&file, "pub fn f() {}\n").unwrap();
+
+        let mut app = test_app(test_services(), home);
+        assert_eq!(git_root(&app), None, "no repos configured");
+        app.open_at(OpenTarget {
+            path: file,
+            line: Some(1),
+            col: None,
+        });
+        let ed = *app.roles.get(&TabRole::Editor).unwrap();
+        assert_eq!(app.active, ed);
+        let root = app.tabs[ed]
+            .search_root()
+            .expect("editor has a project root");
+
+        press(&mut app, KeyCode::F(4), NONE);
+        let git = *app.roles.get(&TabRole::Git).unwrap();
+        for c in format!("Tab {}: Git", git + 1).chars() {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        press(&mut app, KeyCode::Enter, NONE);
+        assert_eq!(app.active, git, "the palette switched to Git");
+        let followed = git_root(&app).expect("Git follows the editor");
+        assert!(same_dir(&followed, &root), "{followed:?} vs {root:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// From the Files tab by digit: Git follows the browsed directory's
+    /// repo; from a directory outside any repo it's left alone.
+    #[test]
+    fn switching_to_git_from_files_follows_the_cwd() {
+        let dir = crate::search::test_dir("follow-fs");
+        fake_repo(&dir);
+        let mut app = test_app(test_services(), dir.clone());
+        let git = *app.roles.get(&TabRole::Git).unwrap();
+        app.active = 0;
+        press(&mut app, KeyCode::Char(char::from(b'1' + git as u8)), NONE);
+        assert_eq!(app.active, git);
+        let followed = git_root(&app).expect("Git follows the Files cwd");
+        assert!(same_dir(&followed, &dir), "{followed:?} vs {dir:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+        a == b || std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok()
     }
 }

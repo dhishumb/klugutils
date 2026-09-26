@@ -6,6 +6,18 @@ columns stack Branches + Log on the left, Status in the middle, and
 a Diff pane on the right (a colored `DiffView` with vim-style hunk
 folding).
 
+## Following the previous tab's repo
+
+Switching to the Git tab calls `Tab::follow_root` with the previous
+tab's `search_root()` (the Editor's project root, the Files tab's cwd).
+`git::repo_root_for` walks up to the nearest `.git` directory or
+gitlink file (stats only, no `git` process). If that work tree is in
+`repos` it is selected (unless it already is); otherwise it is appended
+for this session only — never written to config — and selected. Either
+way the "unavailable / no repos" error clears. A path outside any repo
+changes nothing. Selection goes through `select_repo`, so the refresh
+runs on the usual async `dispatch` path.
+
 ## Navigation
 
 | Key            | Action                                  |
@@ -51,7 +63,7 @@ summaries — and the user expands what's interesting.
 
 Status pane uses a two-glyph `XY` column (left = staged / index,
 right = unstaged / working tree) backed by `FileStatus.xy`. The
-title bar shows live counts (`staged N · unstaged M`) so the user
+title bar shows live counts (`staged N | unstaged M`) so the user
 can verify what `git commit` would pick up at a glance.
 
 ## Branches & remote
