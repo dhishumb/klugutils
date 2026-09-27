@@ -184,6 +184,11 @@ pub struct EditorConfig {
     pub render_whitespace: String,
     /// Draw `│` indent guides in leading whitespace.
     pub indent_guides: bool,
+    /// Draw whitespace as `·` / `→` rather than ASCII `.` / `>`. Off by
+    /// default: those are ambiguous-width and shift the pane border in
+    /// terminals that give them two cells.
+    #[serde(default)]
+    pub unicode_whitespace_glyphs: bool,
     /// `"auto"` (first indented line decides) or a column count.
     pub indent_width: String,
     /// Band the cursor's row in the focused pane.
@@ -214,6 +219,7 @@ impl Default for EditorConfig {
             which_key_delay_ms: DEFAULT_WHICH_KEY_DELAY_MS,
             render_whitespace: "boundary".into(),
             indent_guides: true,
+            unicode_whitespace_glyphs: false,
             indent_width: "auto".into(),
             cursor_line: true,
             trailing_whitespace: true,
@@ -1096,6 +1102,10 @@ which_key_delay_ms = 300
 render_whitespace  = "boundary"
 # Draw `│` guides in leading whitespace.
 indent_guides      = true
+# Whitespace as `·` / `→` instead of ASCII `.` / `>`. Prettier, but those
+# two are ambiguous-width: if your terminal gives them two cells the pane
+# borders shift right on every indented row. Try it and see.
+unicode_whitespace_glyphs = false
 # "auto" (first indented line decides) or a column count.
 indent_width       = "auto"
 # Band the cursor's row in the focused pane.

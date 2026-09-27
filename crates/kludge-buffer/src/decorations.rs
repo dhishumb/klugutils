@@ -39,8 +39,17 @@ const ACTIVE_GUIDE_FG: Color = Color::Gray;
 const BRACKET_COLORS: [Color; 3] = [Color::Yellow, Color::Magenta, Color::Cyan];
 const UNMATCHED_BRACKET: Color = Color::Red;
 
-const SPACE_GLYPH: &str = "·";
-const TAB_GLYPH: &str = "→";
+// ASCII on purpose. `·` (U+00B7) and `→` (U+2192) are East-Asian
+// *ambiguous* width: a terminal may advance the cursor two cells for
+// them while ratatui budgeted one, and these are painted on every
+// indented row of every loaded file — so an open buffer pushed its
+// pane's right border out while an empty one looked fine. `│` is
+// box-drawing (U+2500 block), which every terminal draws narrow.
+// `[editor] unicode_whitespace_glyphs = true` opts back in.
+const SPACE_GLYPH: &str = ".";
+const TAB_GLYPH: &str = ">";
+const SPACE_GLYPH_UNICODE: &str = "·";
+const TAB_GLYPH_UNICODE: &str = "→";
 const GUIDE_GLYPH: &str = "│";
 
 /// How far out of the visible window the blank-line guide rule and the
@@ -124,6 +133,10 @@ pub struct RenderOpts {
     pub rulers: Vec<u16>,
     pub tab_width: usize,
     pub wrap: bool,
+    /// Draw whitespace with `·` / `→` instead of the ASCII `.` / `>`.
+    /// Off by default: those two are ambiguous-width (see the glyph
+    /// constants above).
+    pub unicode_glyphs: bool,
 }
 
 impl Default for RenderOpts {
@@ -138,6 +151,7 @@ impl Default for RenderOpts {
             rulers: Vec::new(),
             tab_width: 2,
             wrap: true,
+            unicode_glyphs: false,
         }
     }
 }
@@ -1169,9 +1183,9 @@ pub fn paint_glyphs(
                         },
                     )
                 } else if ch == '\t' {
-                    (TAB_GLYPH, GLYPH_FG)
+                    (if opts.unicode_glyphs { TAB_GLYPH_UNICODE } else { TAB_GLYPH }, GLYPH_FG)
                 } else {
-                    (SPACE_GLYPH, GLYPH_FG)
+                    (if opts.unicode_glyphs { SPACE_GLYPH_UNICODE } else { SPACE_GLYPH }, GLYPH_FG)
                 };
                 let pos = Position::new(area.x + x as u16, sy);
                 let Some(cell) = buf.cell_mut(pos) else {

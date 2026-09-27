@@ -8,6 +8,16 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Loaded files no longer push the editor's right border out.** The
+  whitespace glyphs `·` (space) and `→` (tab) — drawn on every indented
+  row of every open file — are ambiguous-width, and terminals that give
+  them two cells shifted each such row one column right, so an empty
+  pane looked fine and a loaded one didn't. They're ASCII now (`.` /
+  `>`); `[editor] unicode_whitespace_glyphs = true` restores the old
+  look for terminals that draw them narrow.
+- `scripts/termprobe.py` measures how *your* terminal advances the
+  cursor for each glyph kludge draws, so a width disagreement can be
+  seen rather than guessed at.
 - **Git diff / status no longer sticks on Loading... until a keypress.**
   The Git tab merged its async results only while rendering, so one
   that arrived after the idle-window settle period was never shown. DB,

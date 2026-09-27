@@ -347,6 +347,7 @@ fn render_opts_from_config(config: &Config) -> RenderOpts {
     RenderOpts {
         whitespace: WhitespaceMode::parse_or_default(&e.render_whitespace),
         indent_guides: e.indent_guides,
+        unicode_glyphs: e.unicode_whitespace_glyphs,
         indent_width: IndentWidth::parse(&e.indent_width).unwrap_or(IndentWidth::Auto),
         cursor_line: e.cursor_line,
         trailing_whitespace: e.trailing_whitespace,
@@ -6242,6 +6243,7 @@ mod set_decoration_tests {
             rulers: vec![100],
             tab_width: 4,
             wrap: true,
+            unicode_glyphs: false,
         };
         let configured = opts.clone();
         (opts, configured)

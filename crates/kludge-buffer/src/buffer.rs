@@ -4081,6 +4081,7 @@ mod fold_probes {
             rulers: Vec::new(),
             tab_width: 2,
             wrap: true,
+            unicode_glyphs: false,
         }
     }
 

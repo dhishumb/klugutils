@@ -199,6 +199,7 @@ Auto-detected from project markers when `command` is empty:
 | `line_numbers`        | string   | `"absolute"` | `"absolute"` / `"relative"` / `"off"`                               |
 | `render_whitespace`   | string   | `"boundary"` | `none` / `boundary` / `trailing` / `selection` / `all`              |
 | `indent_guides`       | bool     | `true`       | `│` guides in leading whitespace                                    |
+| `unicode_whitespace_glyphs` | bool | `false`  | `·` / `→` for whitespace instead of ASCII `.` / `>` — off because they are ambiguous-width and shift borders in some terminals |
 | `indent_width`        | string   | `"auto"`     | `"auto"` (first indented line decides) or a column count            |
 | `cursor_line`         | bool     | `true`       | Band the cursor's row in the focused pane                           |
 | `trailing_whitespace` | bool     | `true`       | Dark-red tint on trailing runs                                      |

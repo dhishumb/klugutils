@@ -77,7 +77,9 @@ guide files yet — see the relevant sections in the top-level
 
 ### Editor decorations
 
-The Editor tab draws spaces as `·`, tabs as `→`, `│` indent guides,
+The Editor tab draws spaces as `.`, tabs as `>` (`·` / `→` with
+`unicode_whitespace_glyphs = true`, if your terminal draws them one cell
+wide), `│` indent guides,
 a band on the cursor's row, a dark-red tint on trailing whitespace,
 `()[]{}` coloured by nesting depth, and a ruler at column 100. Tune
 them under `[editor]` in `~/.kludge/config.toml` (see the

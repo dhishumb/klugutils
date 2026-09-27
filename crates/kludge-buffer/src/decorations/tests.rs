@@ -17,6 +17,7 @@ fn opts() -> RenderOpts {
         rulers: vec![],
         tab_width: 4,
         wrap: true,
+        unicode_glyphs: false,
     }
 }
 
@@ -277,25 +278,25 @@ fn row_symbols(buf: &CellBuffer, area: Rect, y: u16) -> String {
 }
 
 #[test]
-fn tabs_draw_arrow_then_blanks() {
+fn tabs_draw_ascii_arrow_then_blanks() {
     let mut o = opts();
     o.tab_width = 4;
     o.indent_guides = false;
     let area = Rect::new(0, 0, 8, 2);
     let (buf, _) = paint("\tx\n", Index2::new(1, 0), area, &o, false, 4);
-    assert_eq!(row_symbols(&buf, area, 0), "→   x   ");
+    assert_eq!(row_symbols(&buf, area, 0), ">   x   ");
 }
 
 #[test]
-fn spaces_draw_middle_dots() {
+fn spaces_draw_ascii_dots() {
     let mut o = opts();
     o.indent_guides = false;
     let area = Rect::new(0, 0, 8, 2);
     let (buf, _) = paint("  a b\n", Index2::new(1, 0), area, &o, false, 2);
-    assert_eq!(row_symbols(&buf, area, 0), "··a·b   ");
+    assert_eq!(row_symbols(&buf, area, 0), "..a.b   ");
 }
 
-/// A tab keeps its `→` even where a guide column lands on it; with
+/// A tab keeps its arrow even where a guide column lands on it; with
 /// whitespace glyphs off the guide takes the cell back, so tab-indented
 /// files still show guides.
 #[test]
@@ -304,7 +305,7 @@ fn tab_arrow_wins_over_a_guide_unless_glyphs_are_off() {
     o.tab_width = 4;
     let area = Rect::new(0, 0, 14, 3);
     let (buf, _) = paint("a\n\t\tb\n", Index2::new(0, 0), area, &o, false, 4);
-    assert_eq!(row_symbols(&buf, area, 1), "\u{2192}   \u{2192}   b     ");
+    assert_eq!(row_symbols(&buf, area, 1), ">   >   b     ");
 
     o.whitespace = WhitespaceMode::None;
     let (buf, _) = paint("a\n\t\tb\n", Index2::new(0, 0), area, &o, false, 4);
@@ -908,4 +909,26 @@ fn bench_paint_glyphs() {
     }
     let per = t0.elapsed().as_secs_f64() * 1e6 / f64::from(n);
     println!("bench_paint_glyphs: {per:.1} us per 200x60 post-pass");
+}
+
+/// The whitespace glyphs are ASCII by default: `·` and `→` are
+/// ambiguous-width, so a terminal that gives them two cells pushes the
+/// pane's right border out on every indented row of a loaded file.
+/// `[editor] unicode_whitespace_glyphs` opts back in.
+#[test]
+fn whitespace_glyphs_are_ascii_unless_opted_in() {
+    let mut o = opts();
+    o.indent_guides = false;
+    o.tab_width = 4;
+    let area = Rect::new(0, 0, 8, 2);
+
+    let (buf, _) = paint("  a\n", Index2::new(1, 0), area, &o, false, 2);
+    let row = row_symbols(&buf, area, 0);
+    assert!(row.is_ascii(), "default row must be ASCII: {row:?}");
+
+    o.unicode_glyphs = true;
+    let (buf, _) = paint("  a\n", Index2::new(1, 0), area, &o, false, 2);
+    assert_eq!(row_symbols(&buf, area, 0), "\u{b7}\u{b7}a     ");
+    let (buf, _) = paint("\tx\n", Index2::new(1, 0), area, &o, false, 4);
+    assert_eq!(row_symbols(&buf, area, 0), "\u{2192}   x   ");
 }

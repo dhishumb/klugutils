@@ -45,7 +45,8 @@ no-op.
   table. Each carries `models[]`, `policy`, `roles`, weight.
 - `[coder]` — index + RAG + run / ship config.
 - `[editor]` — leader, line numbers, which-key delay, the reading-aid
-  decorations (`render_whitespace`, `indent_guides`, `cursor_line`,
+  decorations (`render_whitespace`, `indent_guides`,
+  `unicode_whitespace_glyphs`, `cursor_line`,
   `trailing_whitespace`, `bracket_pairs`, `rulers`, `tab_width`,
   `wrap`) and `fold_gutter` (default `true`: `+` / `-` fold markers
   left of the line numbers; folding keys work either way). New keys

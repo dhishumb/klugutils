@@ -184,7 +184,10 @@ VS Code's reading aids, all inheriting the terminal palette. Built from
 **only** the Editor tab passes it, so the Git commit box, the PR body
 editor and the Notes editor keep the plain look.
 
-- Spaces `·`, tabs `→ `, in VS Code's `renderWhitespace` modes.
+- Spaces `.`, tabs `> `, in VS Code's `renderWhitespace` modes. ASCII on
+  purpose: `·` / `→` are ambiguous-width and shifted the pane border on
+  every indented row in terminals that draw them two cells wide.
+  `[editor] unicode_whitespace_glyphs = true` brings them back.
 - `│` indent guides in leading whitespace; a blank line inside a block
   carries the deeper neighbour's guides; the cursor's own block is
   brighter.
