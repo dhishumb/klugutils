@@ -377,7 +377,7 @@ pub fn ensure_server_running() -> color_eyre::Result<()> {
             "the kludge server failed to start:\n  {reason}\n\nFull log: {log}"
         ),
         None => color_eyre::eyre::eyre!(
-            "timed out waiting for the kludge server to start — see {log}"
+            "timed out waiting for the kludge server to start - see {log}"
         ),
     })
 }
@@ -487,7 +487,7 @@ pub fn stop_server() -> color_eyre::Result<()> {
     // Belt and braces: the pid must actually be a kludge process.
     if !pid_is_kludge(meta.pid) {
         return Err(color_eyre::eyre::eyre!(
-            "server.json names pid {} but that isn't a kludge process — not sending SIGTERM. \
+            "server.json names pid {} but that isn't a kludge process - not sending SIGTERM. \
              Remove {} if the daemon is gone.",
             meta.pid,
             paths::server_meta_path()
@@ -501,7 +501,7 @@ pub fn stop_server() -> color_eyre::Result<()> {
         // socket down on the way out.
         libc::kill(meta.pid as libc::pid_t, libc::SIGTERM);
     }
-    outln!("stopping kludge server (pid {})…", meta.pid);
+    outln!("stopping kludge server (pid {})...", meta.pid);
     if wait_for_server_stopped(Duration::from_secs(10)) {
         outln!("kludge server stopped");
         Ok(())

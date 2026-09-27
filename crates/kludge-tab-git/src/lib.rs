@@ -538,7 +538,7 @@ impl GitTab {
                                     let n = commits.len();
                                     ui.base_subject = if n == 0 {
                                         format!(
-                                            "no commits ahead of {} — nothing to rebase",
+                                            "no commits ahead of {} - nothing to rebase",
                                             ui.base_sha
                                         )
                                     } else {
@@ -612,7 +612,7 @@ impl GitTab {
                             // back to a plain read so users still see content.
                             match tokio::fs::read_to_string(repo.path.join(&path)).await {
                                 Ok(t) => format!("// untracked\n{t}"),
-                                Err(_) => String::from("(no diff — file is empty or removed)"),
+                                Err(_) => String::from("(no diff - file is empty or removed)"),
                             }
                         }
                         Ok(s) => s,
@@ -964,7 +964,7 @@ impl GitTab {
             .count();
         if hunk_count == 0 {
             self.last_status_msg = Some(format!(
-                "resolve: no conflict markers in {} — was it already resolved? Run `git add` or refresh.",
+                "resolve: no conflict markers in {} - was it already resolved? Run `git add` or refresh.",
                 entry.path
             ));
             return;
@@ -998,7 +998,7 @@ impl GitTab {
         let base = commit.sha_short;
         self.rebase = Some(RebaseUi {
             base_sha: base.clone(),
-            base_subject: format!("loading commits after {base}…"),
+            base_subject: format!("loading commits after {base}..."),
             rows: Vec::new(),
             cursor: 0,
             loading: true,
@@ -1028,7 +1028,7 @@ impl GitTab {
         }
         if matches!(ui.rows.first().map(|r| r.action), Some(RebaseAction::Squash | RebaseAction::Fixup)) {
             self.last_status_msg = Some(
-                "rebase: the first commit cannot be squash/fixup — pick something else"
+                "rebase: the first commit cannot be squash/fixup - pick something else"
                     .into(),
             );
             return;
@@ -1052,7 +1052,7 @@ impl GitTab {
         }
         if kept == 0 {
             self.last_status_msg =
-                Some("rebase: every row is `drop` — pick or undo at least one".into());
+                Some("rebase: every row is `drop` - pick or undo at least one".into());
             return;
         }
         let base = ui.base_sha.clone();
@@ -1061,7 +1061,7 @@ impl GitTab {
             base_sha: base,
             todo,
         });
-        self.last_status_msg = Some("rebasing…".into());
+        self.last_status_msg = Some("rebasing...".into());
     }
 
     /// `Y` (continue) / `N` (abort) work globally — useful when the
@@ -1070,12 +1070,12 @@ impl GitTab {
     /// error if so, routed to the status line).
     fn rebase_continue(&mut self) {
         self.dispatch(GitOp::RebaseContinue);
-        self.last_status_msg = Some("rebase --continue…".into());
+        self.last_status_msg = Some("rebase --continue...".into());
     }
 
     fn rebase_abort(&mut self) {
         self.dispatch(GitOp::RebaseAbort);
-        self.last_status_msg = Some("rebase --abort…".into());
+        self.last_status_msg = Some("rebase --abort...".into());
     }
 
     /// Rebuild the file from the resolve UI's per-hunk choices and
@@ -1093,7 +1093,7 @@ impl GitTab {
             )
         }) {
             ui.pending_msg = Some(
-                "some hunks still pending — pick o/t/b for each (or q to cancel)".into(),
+                "some hunks still pending - pick o/t/b for each (or q to cancel)".into(),
             );
             return;
         }
@@ -1145,7 +1145,7 @@ impl GitTab {
             file,
             content: out,
         });
-        self.last_status_msg = Some("resolving…".into());
+        self.last_status_msg = Some("resolving...".into());
     }
 
     fn open_stashes(&mut self) {
@@ -1239,8 +1239,8 @@ impl GitTab {
             in_reply_to_id: None,
         };
         let title = match kind {
-            PrActionKind::Approve => format!("PR #{number} · approve"),
-            PrActionKind::Comment => format!("PR #{number} · comment"),
+            PrActionKind::Approve => format!("PR #{number} | approve"),
+            PrActionKind::Comment => format!("PR #{number} | comment"),
             PrActionKind::Create => unreachable!(),
             PrActionKind::Reply => unreachable!(),
         };
@@ -1304,7 +1304,7 @@ impl GitTab {
         };
         self.open_body_modal(
             body_file,
-            format!("PR #{number} · reply · {parent_path}"),
+            format!("PR #{number} | reply | {parent_path}"),
             BodyKind::Pr(action),
         );
     }
@@ -1341,7 +1341,7 @@ impl GitTab {
         };
         self.open_body_modal(
             body_file,
-            "PR · create".to_string(),
+            "PR | create".to_string(),
             BodyKind::Pr(action),
         );
         // LLM draft: title + body, with the Base/Head preamble preserved.
@@ -1427,7 +1427,7 @@ impl GitTab {
                     body_file: action.body_file.clone(),
                 });
                 self.last_status_msg =
-                    Some(format!("PR #{}: posting reply…", action.number));
+                    Some(format!("PR #{}: posting reply...", action.number));
                 // Re-fetch threads after the reply lands so the user
                 // sees their post immediately.
                 if let Some(ui) = self.prs.as_mut() {
@@ -1567,7 +1567,7 @@ impl GitTab {
                     };
                     // Show "loading…" immediately so the user gets
                     // feedback while the async git command runs.
-                    self.diff.set(label, "loading…");
+                    self.diff.set(label, "loading...");
                     self.dispatch(GitOp::LoadDiff {
                         path: f.path,
                         staged,
@@ -1577,7 +1577,7 @@ impl GitTab {
             Pane::Log => {
                 if let Some(c) = self.commits.get(self.log_cursor).cloned() {
                     let label = format!("show: {}", c.sha_short);
-                    self.diff.set(label, "loading…");
+                    self.diff.set(label, "loading...");
                     self.dispatch(GitOp::LoadShow {
                         sha: c.sha_short,
                     });
@@ -1651,7 +1651,7 @@ impl GitTab {
             .find(|b| b.current)
             .map(|b| b.name.as_str())
             .unwrap_or("(detached)");
-        let title = format!("commit · {branch}");
+        let title = format!("commit | {branch}");
         self.open_body_modal(
             msg_path.clone(),
             title,
@@ -1688,12 +1688,12 @@ impl GitTab {
             let label = match &primary {
                 Some(c) => {
                     if c.name == c.kind {
-                        format!("drafting via {}…", c.name)
+                        format!("drafting via {}...", c.name)
                     } else {
-                        format!("drafting via {} ({})…", c.name, c.kind)
+                        format!("drafting via {} ({})...", c.name, c.kind)
                     }
                 }
-                None => format!("drafting via ollama ({fallback_model})…"),
+                None => format!("drafting via ollama ({fallback_model})..."),
             };
             modal.buffer.set_status_info(&label);
         }
@@ -1747,12 +1747,12 @@ impl GitTab {
             let label = match &primary {
                 Some(c) => {
                     if c.name == c.kind {
-                        format!("drafting via {}…", c.name)
+                        format!("drafting via {}...", c.name)
                     } else {
-                        format!("drafting via {} ({})…", c.name, c.kind)
+                        format!("drafting via {} ({})...", c.name, c.kind)
                     }
                 }
-                None => format!("drafting via ollama ({fallback_model})…"),
+                None => format!("drafting via ollama ({fallback_model})..."),
             };
             modal.buffer.set_status_info(&label);
         }
@@ -1822,12 +1822,12 @@ impl GitTab {
             let label = match &primary {
                 Some(c) => {
                     if c.name == c.kind {
-                        format!("drafting via {}…", c.name)
+                        format!("drafting via {}...", c.name)
                     } else {
-                        format!("drafting via {} ({})…", c.name, c.kind)
+                        format!("drafting via {} ({})...", c.name, c.kind)
                     }
                 }
-                None => format!("drafting via ollama ({fallback_model})…"),
+                None => format!("drafting via ollama ({fallback_model})..."),
             };
             modal.buffer.set_status_info(&label);
         }
@@ -1841,7 +1841,7 @@ impl GitTab {
         let ctx = self.ctx.clone();
         rt.spawn(async move {
             dlog("pr.create.task", "task started");
-            let _ = tx.send(DraftMsg::Notice("reading branch state…".into()));
+            let _ = tx.send(DraftMsg::Notice("reading branch state...".into()));
             let user_prompt = match build_pr_create_prompt(&repo, &base, &head).await {
                 Ok(p) => {
                     dlog("pr.create.task", format!("prompt built: {} bytes", p.len()));
@@ -1854,7 +1854,7 @@ impl GitTab {
                 }
             };
             dlog("pr.create.task", "sending to run_body_draft");
-            let _ = tx.send(DraftMsg::Notice("sending prompt to llm…".into()));
+            let _ = tx.send(DraftMsg::Notice("sending prompt to llm...".into()));
             run_body_draft(
                 user_prompt,
                 PR_CREATE_SYSTEM_PROMPT,
@@ -2104,7 +2104,7 @@ fn pr_body_template(kind: PrActionKind, detail: &PrDetail) -> String {
     let mut out = String::new();
     out.push('\n');
     out.push_str(&format!(
-        "<!-- {header} for PR #{} — {} -->\n",
+        "<!-- {header} for PR #{} - {} -->\n",
         detail.number, detail.title
     ));
     out.push_str(
@@ -2413,7 +2413,7 @@ impl Tab for GitTab {
                 }
                 KeyCode::Char('R') => {
                     self.dispatch(GitOp::Refresh);
-                    self.last_status_msg = Some("refreshing…".into());
+                    self.last_status_msg = Some("refreshing...".into());
                     return;
                 }
                 KeyCode::Char('r') => {
@@ -2445,7 +2445,7 @@ impl Tab for GitTab {
                     match self.diff.current_hunk_patch() {
                         Some(patch) => {
                             self.dispatch(GitOp::ApplyPatch { patch, reverse: false });
-                            self.last_status_msg = Some("staging hunk…".into());
+                            self.last_status_msg = Some("staging hunk...".into());
                         }
                         None => {
                             self.last_status_msg =
@@ -2458,7 +2458,7 @@ impl Tab for GitTab {
                     match self.diff.current_hunk_patch() {
                         Some(patch) => {
                             self.dispatch(GitOp::ApplyPatch { patch, reverse: true });
-                            self.last_status_msg = Some("unstaging hunk…".into());
+                            self.last_status_msg = Some("unstaging hunk...".into());
                         }
                         None => {
                             self.last_status_msg =
@@ -2490,7 +2490,7 @@ impl Tab for GitTab {
             }
             KeyCode::Char('R') => {
                 self.dispatch(GitOp::Refresh);
-                self.last_status_msg = Some("refreshing…".into());
+                self.last_status_msg = Some("refreshing...".into());
             }
             KeyCode::Char('h') | KeyCode::Left => self.focus_left(),
             KeyCode::Char('l') | KeyCode::Right => self.focus_right(),
@@ -2504,21 +2504,21 @@ impl Tab for GitTab {
             KeyCode::Char('u') => self.unstage_at_cursor(),
             KeyCode::Char('A') => {
                 self.dispatch(GitOp::StageAll);
-                self.last_status_msg = Some("staging all…".into());
+                self.last_status_msg = Some("staging all...".into());
             }
             KeyCode::Char('U') => {
                 self.dispatch(GitOp::UnstageAll);
-                self.last_status_msg = Some("unstaging all…".into());
+                self.last_status_msg = Some("unstaging all...".into());
             }
             KeyCode::Char('d') => self.discard_at_cursor(),
             KeyCode::Char('c') => self.start_commit(),
             KeyCode::Char('P') => {
                 self.dispatch(GitOp::Push);
-                self.last_status_msg = Some("pushing…".into());
+                self.last_status_msg = Some("pushing...".into());
             }
             KeyCode::Char('p') => {
                 self.dispatch(GitOp::Pull);
-                self.last_status_msg = Some("pulling…".into());
+                self.last_status_msg = Some("pulling...".into());
             }
             KeyCode::Char('H') => self.open_prs(),
             KeyCode::Char('T') => self.open_stashes(),
@@ -2586,7 +2586,7 @@ impl Tab for GitTab {
                 ("j/k ]/[", "hunk"),
                 ("o/t/b", "ours / theirs / both"),
                 ("u", "undo choice"),
-                ("w / ⏎", "write & stage"),
+                ("w / Enter", "write & stage"),
                 ("q/Esc", "cancel"),
             ];
         }
@@ -2595,7 +2595,7 @@ impl Tab for GitTab {
                 ("j/k", "row"),
                 ("J/K", "reorder"),
                 ("p/s/f/d", "pick/squash/fixup/drop"),
-                ("x / ⏎", "execute"),
+                ("x / Enter", "execute"),
                 ("q/Esc", "cancel"),
             ];
         }
@@ -2628,7 +2628,7 @@ impl Tab for GitTab {
         }
         match self.focus {
             Pane::Status => vec![
-                ("h/l ←/→", "panes"),
+                ("h/l Left/Right", "panes"),
                 ("j/k", "cursor"),
                 ("s/u/d", "stage/unstage/discard"),
                 ("A/U", "stage all / unstage all"),
@@ -2640,20 +2640,20 @@ impl Tab for GitTab {
                 ("r/R", "repo/refresh"),
             ],
             Pane::Branches => vec![
-                ("h/l ←/→", "panes"),
+                ("h/l Left/Right", "panes"),
                 ("j/k", "cursor"),
                 ("Enter", "checkout"),
-                ("L", "→ Log"),
+                ("L", "-> Log"),
                 ("c", "commit"),
                 ("P/p", "push/pull"),
                 ("H", "PRs (list/create)"),
                 ("r/R", "repo/refresh"),
             ],
             Pane::Log => vec![
-                ("h/l ←/→", "panes"),
+                ("h/l Left/Right", "panes"),
                 ("j/k", "cursor"),
                 ("Enter", "git show"),
-                ("B", "→ Branches"),
+                ("B", "-> Branches"),
                 ("c", "commit"),
                 ("I", "interactive rebase"),
                 ("Y/N", "rebase --continue / --abort"),
@@ -2662,12 +2662,12 @@ impl Tab for GitTab {
                 ("r/R", "repo/refresh"),
             ],
             Pane::Diff => vec![
-                ("j/k g/G ⌃d/⌃u", "scroll"),
+                ("j/k g/G PgDn/PgUp", "scroll"),
                 ("]/[", "next/prev hunk"),
                 ("s/u", "stage/unstage hunk"),
                 ("za zM zR", "fold one / all / none"),
                 ("gb", "blame"),
-                ("h ←", "leave diff"),
+                ("h Left", "leave diff"),
                 ("r/R", "repo/refresh"),
             ],
         }
@@ -2676,30 +2676,30 @@ impl Tab for GitTab {
     fn help_sections(&self) -> Vec<HelpSection> {
         vec![
             HelpSection {
-                title: "Git tab — navigation",
+                title: "Git tab - navigation",
                 bindings: vec![
                     ("r", "Open the repo dropdown (j/k/Enter/Esc inside)"),
                     ("R", "Refresh status / branches / log for the active repo"),
-                    ("h / l (← / →)", "Move pane focus geometrically (Branches/Log ↔ Status ↔ Diff). `h` from Status restores whichever left-column pane was last active."),
+                    ("h / l (Left / Right)", "Move pane focus geometrically (Branches/Log <-> Status <-> Diff). `h` from Status restores whichever left-column pane was last active."),
                     ("B / S / L / D", "Direct shortcut: focus Branches, Status, Log, Diff"),
-                    ("j / k (↓ / ↑)", "Move cursor within the focused pane"),
+                    ("j / k (Down / Up)", "Move cursor within the focused pane"),
                     ("Enter (Status)", "Show diff in the Diff pane (auto-focuses it)"),
                     ("Enter (Log)", "Run `git show` for the selected commit (auto-focuses Diff)"),
                 ],
             },
             HelpSection {
-                title: "Git tab — staging & commit",
+                title: "Git tab - staging & commit",
                 bindings: vec![
                     ("s", "Stage the file at the cursor (Status pane)"),
                     ("u", "Unstage"),
                     ("A", "Stage everything (`git add -A`)"),
                     ("U", "Unstage everything (`git restore --staged .`)"),
                     ("d", "Discard (y/N confirm)"),
-                    ("c", "Commit — inline kludge editor on .git/COMMIT_EDITMSG; :wq runs `git commit -F`, :q! aborts"),
+                    ("c", "Commit - inline kludge editor on .git/COMMIT_EDITMSG; :wq runs `git commit -F`, :q! aborts"),
                 ],
             },
             HelpSection {
-                title: "Git tab — branches & remote",
+                title: "Git tab - branches & remote",
                 bindings: vec![
                     ("Enter (Branches)", "Check out the selected branch (y/N confirm if working tree is dirty)"),
                     ("P", "Push (`git push`)"),
@@ -2707,16 +2707,16 @@ impl Tab for GitTab {
                 ],
             },
             HelpSection {
-                title: "Git tab — pull requests (requires `gh`)",
+                title: "Git tab - pull requests (requires `gh`)",
                 bindings: vec![
                     ("H", "Open the PR popup (`gh pr list`)"),
-                    ("n (in list)", "Create a PR — inline editor for Base / Head / title / body, then `gh pr create`. Edit `# Base:` / `# Head:` lines to retarget."),
+                    ("n (in list)", "Create a PR - inline editor for Base / Head / title / body, then `gh pr create`. Edit `# Base:` / `# Head:` lines to retarget."),
                     ("Enter (in list)", "View detail (`gh pr view`)"),
-                    ("a (in detail)", "Approve — inline kludge editor for the body"),
-                    ("c (in detail)", "Comment — inline kludge editor for the body"),
-                    ("t (in detail)", "Review threads sub-view (`gh api … /comments`)"),
+                    ("a (in detail)", "Approve - inline kludge editor for the body"),
+                    ("c (in detail)", "Comment - inline kludge editor for the body"),
+                    ("t (in detail)", "Review threads sub-view (`gh api ... /comments`)"),
                     ("j / k (in threads)", "Select thread"),
-                    ("r / Enter (in threads)", "Reply to the selected thread — inline editor; posts via `gh api`"),
+                    ("r / Enter (in threads)", "Reply to the selected thread - inline editor; posts via `gh api`"),
                     ("D (in detail)", "Show PR's full diff in the Diff pane (folds + scrolls)"),
                     ("o (in detail)", "Open in browser (`gh pr view --web`)"),
                     ("h / Backspace", "Back from detail to list"),
@@ -2724,7 +2724,7 @@ impl Tab for GitTab {
                 ],
             },
             HelpSection {
-                title: "Git tab — diff pane",
+                title: "Git tab - diff pane",
                 bindings: vec![
                     ("] / [", "Next / previous hunk"),
                     ("s / u (Diff)", "Stage / unstage the hunk under the cursor (`git apply --cached [--reverse]`)"),
@@ -2734,7 +2734,7 @@ impl Tab for GitTab {
                 ],
             },
             HelpSection {
-                title: "Git tab — stash",
+                title: "Git tab - stash",
                 bindings: vec![
                     ("T", "Open the stash popup"),
                     ("n (in popup)", "Create a stash from current changes (inline message prompt)"),
@@ -2745,20 +2745,20 @@ impl Tab for GitTab {
                 ],
             },
             HelpSection {
-                title: "Git tab — interactive rebase",
+                title: "Git tab - interactive rebase",
                 bindings: vec![
                     ("I (Log)", "Open the rebase planner using the cursor commit as the base (rebase = commits after it)"),
                     ("j/k", "Move row cursor"),
                     ("J / K", "Reorder: move the current row down / up"),
                     ("p / s / f / d", "Pick / squash / fixup / drop the current commit"),
                     ("x or Enter", "Execute: writes the todo + runs `git rebase --interactive <base>` (auto-accepts combined messages; reword via the editor tab after)"),
-                    ("Y", "`git rebase --continue` — call after resolving conflicts with `M`"),
-                    ("N", "`git rebase --abort` — bail out of the in-progress rebase"),
+                    ("Y", "`git rebase --continue` - call after resolving conflicts with `M`"),
+                    ("N", "`git rebase --abort` - bail out of the in-progress rebase"),
                     ("q / Esc", "Cancel the planner (no rebase started)"),
                 ],
             },
             HelpSection {
-                title: "Git tab — conflict resolution",
+                title: "Git tab - conflict resolution",
                 bindings: vec![
                     ("M (Status, on a U/U file)", "Open the resolve popup"),
                     ("j/k or ]/[ (in popup)", "Next / previous hunk"),
@@ -2780,7 +2780,7 @@ impl Tab for GitTab {
             .map(|b| b.name.as_str())
             .unwrap_or("(detached)");
         let summary = format!(
-            "git: {} · branch {} · {} changed",
+            "git: {} | branch {} | {} changed",
             repo.name,
             branch,
             self.status.len()
@@ -2800,7 +2800,7 @@ impl Tab for GitTab {
                     attachments.push(Attachment::Text {
                         label: format!("commit {}: {}", c.sha_short, c.subject),
                         body: format!(
-                            "{} · {} · {}\n{}",
+                            "{} | {} | {}\n{}",
                             c.sha_short, c.author, c.date, c.subject
                         ),
                     });
@@ -3058,7 +3058,7 @@ impl GitTab {
                 // point of this modal is to keep editing in-app, so
                 // reject it.
                 modal.buffer.set_status_info(
-                    ":open isn't supported in the inline modal — use :wq to finish",
+                    ":open isn't supported in the inline modal - use :wq to finish",
                 );
             }
             EditOutcome::Quit { force } => {
@@ -3116,11 +3116,11 @@ impl GitTab {
         modal.buffer.render_with_focus(frame, v[0], true);
         let footer = Paragraph::new(Line::from(vec![
             Span::styled(":wq", Style::default().fg(Color::LightMagenta)),
-            Span::styled(" save+finish · ", Style::default().fg(Color::DarkGray)),
+            Span::styled(" save+finish | ", Style::default().fg(Color::DarkGray)),
             Span::styled("ZZ", Style::default().fg(Color::LightMagenta)),
-            Span::styled(" same · ", Style::default().fg(Color::DarkGray)),
+            Span::styled(" same | ", Style::default().fg(Color::DarkGray)),
             Span::styled(":q!", Style::default().fg(Color::LightMagenta)),
-            Span::styled(" abort · ", Style::default().fg(Color::DarkGray)),
+            Span::styled(" abort | ", Style::default().fg(Color::DarkGray)),
             Span::styled("i", Style::default().fg(Color::LightMagenta)),
             Span::styled(" insert (vim modes)", Style::default().fg(Color::DarkGray)),
         ]));
@@ -3239,10 +3239,10 @@ impl GitTab {
                         // while `gh pr diff` runs, which looks like the
                         // border / content is half-stale.
                         self.diff
-                            .set(format!("PR #{n}"), "loading PR diff…");
+                            .set(format!("PR #{n}"), "loading PR diff...");
                         self.dispatch(GitOp::LoadPrDiff(n));
                         self.last_status_msg =
-                            Some(format!("PR #{n}: loading diff into Diff pane…"));
+                            Some(format!("PR #{n}: loading diff into Diff pane..."));
                         self.close_prs();
                         self.set_focus(Pane::Diff);
                     }
@@ -3368,10 +3368,10 @@ impl GitTab {
             KeyCode::Enter | KeyCode::Char('l') | KeyCode::Char('D') => {
                 if let Some(idx) = selected_idx {
                     self.diff
-                        .set(format!("stash@{{{idx}}}"), "loading stash diff…");
+                        .set(format!("stash@{{{idx}}}"), "loading stash diff...");
                     self.dispatch(GitOp::StashShow(idx));
                     self.last_status_msg =
-                        Some(format!("stash@{{{idx}}}: loading diff into Diff pane…"));
+                        Some(format!("stash@{{{idx}}}: loading diff into Diff pane..."));
                     self.close_stashes();
                     self.set_focus(Pane::Diff);
                 }
@@ -3448,10 +3448,10 @@ impl GitTab {
         let area = centered(full, 90, 80);
         frame.render_widget(Clear, area);
         let title = if ui.loading {
-            format!(" Blame · {} · loading… ", ui.file)
+            format!(" Blame | {} | loading... ", ui.file)
         } else {
             format!(
-                " Blame · {} ({} lines) · j/k · gG · q close ",
+                " Blame | {} ({} lines) | j/k | gG | q close ",
                 ui.file,
                 ui.lines.len()
             )
@@ -3465,7 +3465,7 @@ impl GitTab {
 
         if ui.loading {
             let p = Paragraph::new(Span::styled(
-                "running `git blame`…",
+                "running `git blame`...",
                 Style::default().fg(Color::DarkGray),
             ));
             frame.render_widget(p, inner);
@@ -3473,7 +3473,7 @@ impl GitTab {
         }
         if ui.lines.is_empty() {
             let p = Paragraph::new(Span::styled(
-                "(no blame output — file may be untracked or empty)",
+                "(no blame output - file may be untracked or empty)",
                 Style::default().fg(Color::DarkGray),
             ));
             frame.render_widget(p, inner);
@@ -3628,7 +3628,7 @@ impl GitTab {
             })
             .count();
         let title = format!(
-            " Resolve · {} · hunk {}/{} · {} pending · o/t/b · u undo · w write & stage · q close ",
+            " Resolve | {} | hunk {}/{} | {} pending | o/t/b | u undo | w write & stage | q close ",
             ui.file,
             (ui.hunk_cursor + 1).min(hunk_count.max(1)),
             hunk_count,
@@ -3646,7 +3646,7 @@ impl GitTab {
         let toast = match &ui.pending_msg {
             Some(m) => Span::styled(m.clone(), Style::default().fg(Color::LightYellow).bold()),
             None => Span::styled(
-                "j/k or ]/[ next/prev hunk · o = ours, t = theirs, b = both · u undo · w write & stage",
+                "j/k or ]/[ next/prev hunk | o = ours, t = theirs, b = both | u undo | w write & stage",
                 Style::default().fg(Color::DarkGray),
             ),
         };
@@ -3676,13 +3676,13 @@ impl GitTab {
         }) = active
         {
             let ours_title = match choice {
-                ResolveChoice::Ours => format!(" ✓ ours ({ours_label}) "),
-                ResolveChoice::Both => format!(" ✓ ours (kept first) ({ours_label}) "),
+                ResolveChoice::Ours => format!(" [x] ours ({ours_label}) "),
+                ResolveChoice::Both => format!(" [x] ours (kept first) ({ours_label}) "),
                 _ => format!(" ours ({ours_label}) "),
             };
             let theirs_title = match choice {
-                ResolveChoice::Theirs => format!(" ✓ theirs ({theirs_label}) "),
-                ResolveChoice::Both => format!(" ✓ theirs (kept second) ({theirs_label}) "),
+                ResolveChoice::Theirs => format!(" [x] theirs ({theirs_label}) "),
+                ResolveChoice::Both => format!(" [x] theirs (kept second) ({theirs_label}) "),
                 _ => format!(" theirs ({theirs_label}) "),
             };
             let ours_color = match choice {
@@ -3812,7 +3812,7 @@ impl GitTab {
         let area = centered(full, 88, 80);
         frame.render_widget(Clear, area);
         let title = format!(
-            " Rebase · base {} · {} · p/s/f/d · J/K reorder · x execute · q close ",
+            " Rebase | base {} | {} | p/s/f/d | J/K reorder | x execute | q close ",
             ui.base_sha, ui.base_subject,
         );
         let block = Block::default()
@@ -3826,11 +3826,11 @@ impl GitTab {
         let toast = match &ui.last_error {
             Some(e) => Span::styled(e.clone(), Style::default().fg(Color::LightRed).bold()),
             None if ui.loading => Span::styled(
-                "loading commits…",
+                "loading commits...",
                 Style::default().fg(Color::DarkGray),
             ),
             None => Span::styled(
-                "p pick · s squash · f fixup · d drop · J/K reorder · x or ⏎ execute · note: combined messages auto-accept; reword via editor after",
+                "p pick | s squash | f fixup | d drop | J/K reorder | x or Enter execute | note: combined messages auto-accept; reword via editor after",
                 Style::default().fg(Color::DarkGray),
             ),
         };
@@ -3841,7 +3841,7 @@ impl GitTab {
         }
         if ui.rows.is_empty() {
             let p = Paragraph::new(Span::styled(
-                "no commits ahead of the selected base — q to close",
+                "no commits ahead of the selected base - q to close",
                 Style::default().fg(Color::DarkGray),
             ));
             frame.render_widget(p, v[1]);
@@ -3883,10 +3883,10 @@ impl GitTab {
         let area = centered(full, 70, 70);
         frame.render_widget(Clear, area);
         let title = match &ui.mode {
-            StashMode::Loading => " Stashes · loading… ".to_string(),
-            StashMode::List => format!(" Stashes ({}) · j/k · ⏎ diff · n new · a apply · p pop · d drop · R refresh · q close ", ui.list.len()),
+            StashMode::Loading => " Stashes | loading... ".to_string(),
+            StashMode::List => format!(" Stashes ({}) | j/k | Enter diff | n new | a apply | p pop | d drop | R refresh | q close ", ui.list.len()),
             StashMode::EnterMessage { .. } => {
-                " New stash · type message · ⏎ save · Esc cancel ".to_string()
+                " New stash | type message | Enter save | Esc cancel ".to_string()
             }
         };
         let block = Block::default()
@@ -3899,7 +3899,7 @@ impl GitTab {
         match &ui.mode {
             StashMode::Loading => {
                 let p = Paragraph::new(Span::styled(
-                    "fetching stash list…",
+                    "fetching stash list...",
                     Style::default().fg(Color::DarkGray),
                 ));
                 frame.render_widget(p, inner);
@@ -3907,7 +3907,7 @@ impl GitTab {
             StashMode::List => {
                 if ui.list.is_empty() {
                     let p = Paragraph::new(Span::styled(
-                        "no stashes — press `n` to create one from current changes",
+                        "no stashes - press `n` to create one from current changes",
                         Style::default().fg(Color::DarkGray),
                     ));
                     frame.render_widget(p, inner);
@@ -3957,16 +3957,16 @@ impl GitTab {
         let area = centered(full, 80, 80);
         frame.render_widget(Clear, area);
         let title = match &ui.mode {
-            PrMode::Loading => " PRs · loading… ".to_string(),
-            PrMode::List => format!(" PRs · {} open ", ui.list.len()),
-            PrMode::DetailLoading(n) => format!(" PR #{n} · loading… "),
+            PrMode::Loading => " PRs | loading... ".to_string(),
+            PrMode::List => format!(" PRs | {} open ", ui.list.len()),
+            PrMode::DetailLoading(n) => format!(" PR #{n} | loading... "),
             PrMode::Detail => match ui.detail.as_ref() {
-                Some(d) => format!(" PR #{} · {} ", d.number, d.title),
+                Some(d) => format!(" PR #{} | {} ", d.number, d.title),
                 None => " PR ".to_string(),
             },
-            PrMode::ThreadsLoading(n) => format!(" PR #{n} · threads · loading… "),
+            PrMode::ThreadsLoading(n) => format!(" PR #{n} | threads | loading... "),
             PrMode::Threads(st) => format!(
-                " PR #{} · {} review thread{} ",
+                " PR #{} | {} review thread{} ",
                 st.number,
                 st.threads.len(),
                 if st.threads.len() == 1 { "" } else { "s" }
@@ -3987,24 +3987,24 @@ impl GitTab {
                 "Esc closes"
             }
             PrMode::List => {
-                "j/k select · Enter open · n new (gh pr create) · R refresh · q/Esc close"
+                "j/k select | Enter open | n new (gh pr create) | R refresh | q/Esc close"
             }
             PrMode::Detail => {
-                "a approve · c comment · t threads · D view diff · o browser · h/Esc back"
+                "a approve | c comment | t threads | D view diff | o browser | h/Esc back"
             }
             PrMode::Threads(_) => {
-                "j/k thread · r reply · h/Esc back · q close"
+                "j/k thread | r reply | h/Esc back | q close"
             }
         };
         let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
         match &ui.mode {
             PrMode::Loading => {
-                let p = Paragraph::new("running `gh pr list`…")
+                let p = Paragraph::new("running `gh pr list`...")
                     .style(Style::default().fg(Color::DarkGray));
                 frame.render_widget(p, v[0]);
             }
             PrMode::DetailLoading(n) => {
-                let p = Paragraph::new(format!("running `gh pr view {n}`…"))
+                let p = Paragraph::new(format!("running `gh pr view {n}`..."))
                     .style(Style::default().fg(Color::DarkGray));
                 frame.render_widget(p, v[0]);
             }
@@ -4066,7 +4066,7 @@ impl GitTab {
                 if let Some(d) = ui.detail.as_ref() {
                     let mut text = String::new();
                     text.push_str(&format!(
-                        "#{} · {} · @{} · {}\n",
+                        "#{} | {} | @{} | {}\n",
                         d.number, d.state, d.author.login, d.head_ref
                     ));
                     text.push('\n');
@@ -4086,7 +4086,7 @@ impl GitTab {
             }
             PrMode::ThreadsLoading(n) => {
                 let p = Paragraph::new(format!(
-                    "fetching review comments for #{n}…"
+                    "fetching review comments for #{n}..."
                 ))
                 .style(Style::default().fg(Color::DarkGray));
                 frame.render_widget(p, v[0]);
@@ -4094,7 +4094,7 @@ impl GitTab {
             PrMode::Threads(st) => {
                 if st.threads.is_empty() {
                     let p = Paragraph::new(
-                        "no review comments yet — `c` to leave a top-level comment instead",
+                        "no review comments yet - `c` to leave a top-level comment instead",
                     )
                     .style(Style::default().fg(Color::DarkGray));
                     frame.render_widget(p, v[0]);
@@ -4157,9 +4157,9 @@ impl GitTab {
                         }
                         for (i, c) in thread.chain.iter().enumerate() {
                             let header = if i == 0 {
-                                format!("@{} · {}", c.user.login, c.created_at)
+                                format!("@{} | {}", c.user.login, c.created_at)
                             } else {
-                                format!("  ↳ @{} · {}", c.user.login, c.created_at)
+                                format!("  -> @{} | {}", c.user.login, c.created_at)
                             };
                             lines.push(Line::from(Span::styled(
                                 header,
@@ -5045,13 +5045,13 @@ enum DraftMsg {
 /// in front of the user prompt (see `acp::run_acp_loop`).
 const COMMIT_SYSTEM_PROMPT: &str =
     "You write git commit messages. Output ONLY the commit \
-     message itself — nothing else. Never write \"Here is\", \
+     message itself - nothing else. Never write \"Here is\", \
      \"Below is\", \"The body could be\", \"Subject:\", \
      \"Body:\", or any explanation about what you're \
      writing. Never wrap the message in backticks or code \
      fences. Never use markdown. Never quote the diff back.\n\n\
      Format exactly:\n\
-     - Line 1: subject ≤72 chars, imperative mood, \
+     - Line 1: subject <=72 chars, imperative mood, \
      lowercase first word unless a proper noun, no trailing period.\n\
      - Line 2: blank.\n\
      - Line 3+: body wrapping at 72 columns, explaining *what* \
@@ -5061,11 +5061,11 @@ const COMMIT_SYSTEM_PROMPT: &str =
      - If a new feature or non-trivial behaviour change \
      landed, you MUST include a body.\n\
      - The body should summarise the change as a short \
-     paragraph or 3–6 bullet lines starting with `- `, \
-     each naming the area that changed (e.g. `- git tab: …`, \
-     `- chat: …`). Use the file list at the top of the \
+     paragraph or 3-6 bullet lines starting with `- `, \
+     each naming the area that changed (e.g. `- git tab: ...`, \
+     `- chat: ...`). Use the file list at the top of the \
      user message to make sure you cover every significant \
-     area — don't fixate on whichever file appears first \
+     area - don't fixate on whichever file appears first \
      in the diff slice.\n\
      - Skip the body ONLY for genuinely trivial single-file \
      changes (typo fixes, dependency bumps).";
@@ -5075,16 +5075,16 @@ const COMMIT_SYSTEM_PROMPT: &str =
 /// reads like a GitHub PR body.
 const PR_CREATE_SYSTEM_PROMPT: &str =
     "You write GitHub pull-request descriptions. Output ONLY the PR \
-     description itself — nothing else. Never write \"Here is\", \"Below \
+     description itself - nothing else. Never write \"Here is\", \"Below \
      is\", \"The body could be\", \"Title:\", or any meta-explanation. \
      Never wrap the message in backticks or code fences. Never use \
      markdown headings (no `#` titles).\n\n\
      Format exactly:\n\
-     - Line 1: PR title ≤72 chars, imperative mood, no trailing period.\n\
+     - Line 1: PR title <=72 chars, imperative mood, no trailing period.\n\
      - Line 2: blank.\n\
-     - Line 3+: PR body — a brief summary paragraph followed by 3–6 \
+     - Line 3+: PR body - a brief summary paragraph followed by 3-6 \
      bullet lines starting with `- ` describing the key changes by \
-     area (e.g. `- git tab: …`, `- chat: …`).\n\n\
+     area (e.g. `- git tab: ...`, `- chat: ...`).\n\n\
      The body should answer: what does this change? why? what should \
      reviewers focus on? Use the file list and commit log at the top of \
      the user message to cover every significant area.";
@@ -5093,20 +5093,20 @@ const PR_CREATE_SYSTEM_PROMPT: &str =
 /// claim to be approving anything.
 const PR_COMMENT_SYSTEM_PROMPT: &str =
     "You write a brief PR review comment based on the staged diff. \
-     Output ONLY the comment text — no preamble, no \"Here is\", no \
+     Output ONLY the comment text - no preamble, no \"Here is\", no \
      markdown headings, no backticks around the whole comment. Keep it \
-     SHORT (1 short paragraph or 3–5 bullets max). Tone: constructive, \
+     SHORT (1 short paragraph or 3-5 bullets max). Tone: constructive, \
      specific, observational. Highlight one or two notable areas; don't \
      summarise every file. If you spot something genuinely concerning, \
-     say so — otherwise note what looks good.";
+     say so - otherwise note what looks good.";
 
 /// PR approval comment. Should be terse — usually 1–3 sentences with
 /// what's being approved. Never invents concerns.
 const PR_APPROVE_SYSTEM_PROMPT: &str =
     "You write a brief PR approval comment. Output ONLY the approval \
-     text — no preamble, no \"Here is\", no markdown headings, no \
+     text - no preamble, no \"Here is\", no markdown headings, no \
      backticks around the whole comment. Tone: positive but specific. \
-     Keep it TERSE: 1–3 sentences. Start by acknowledging what the PR \
+     Keep it TERSE: 1-3 sentences. Start by acknowledging what the PR \
      does (one line), then optionally add one sentence about \
      what was done well. Don't invent concerns; this is an approval.";
 
@@ -5167,7 +5167,7 @@ async fn run_body_draft(
                     format!("primary {name} failed: {reason}"),
                 );
                 let _ = tx.send(DraftMsg::Notice(format!(
-                    "{name} failed ({reason}) — falling back to ollama"
+                    "{name} failed ({reason}) - falling back to ollama"
                 )));
                 // Fall through to the rescue path.
             }
@@ -5669,7 +5669,7 @@ async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
     let trunc_note = if kept_lines < total_lines {
         format!(
             "\n\n(diff truncated: {kept_lines} of {total_lines} lines shown, \
-             ~first 50 lines from each of {file_count} files — the file list \
+             ~first 50 lines from each of {file_count} files - the file list \
              above covers every changed file, rely on it to make sure your \
              body mentions every area)"
         )
@@ -5769,7 +5769,7 @@ async fn build_pr_create_prompt(
     .await?;
     if log.trim().is_empty() {
         return Err(format!(
-            "no commits between {remote_base} and {head} — nothing to PR"
+            "no commits between {remote_base} and {head} - nothing to PR"
         ));
     }
     let log_text = log.trim().to_string();
@@ -5790,7 +5790,7 @@ async fn build_pr_create_prompt(
     // at that scale. Approve/Comment paths *do* sample the diff because
     // they're per-PR (single-commit-ish granularity in practice).
     Ok(format!(
-        "Write a GitHub PR description for merging `{head}` → `{base}`.\n\n\
+        "Write a GitHub PR description for merging `{head}` -> `{base}`.\n\n\
          === COMMITS ON `{head}` (not yet on `{base}`) ===\n\
          {log_text}\n\n\
          === FILES CHANGED ===\n\
@@ -5892,7 +5892,7 @@ async fn build_pr_comment_prompt(
     let trunc_note = if kept_lines < total_lines {
         format!(
             "\n\n(diff truncated: {kept_lines} of {total_lines} lines, \
-             ~first 20 lines from each of {file_count} files — enough \
+             ~first 20 lines from each of {file_count} files - enough \
              to spot patterns, not enough to review every line)"
         )
     } else {

@@ -138,13 +138,13 @@ fn write_default(path: &std::path::Path) -> std::io::Result<()> {
 /// commented-out as a reference, so the user can see what's already
 /// bound and copy lines into the live section when they want to add
 /// aliases.
-const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps — additive overlay on top of the hardcoded defaults.
+const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps - additive overlay on top of the hardcoded defaults.
 # Lives at ~/.kludge/keymaps.toml. Reload requires restart (for now).
 #
 # ── Semantics ──
 # Every key kludge has built-in keeps working. Entries here ADD extra
 # keys for the same actions. If a user binding clashes with a built-in,
-# the built-in wins — the user binding silently never fires for that
+# the built-in wins - the user binding silently never fires for that
 # key. To genuinely override a default you'd have to change kludge's
 # source. By design.
 #
@@ -158,31 +158,31 @@ const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps — additive overlay on t
 #   plus any single punctuation char (/, \, ,, ;, ., etc.)
 # Modifiers joined with `+`: Ctrl, Alt, Shift  (any order, any case)
 #
-# kludge ships no Ctrl / Alt bindings — zellij owns Ctrl and the window
+# kludge ships no Ctrl / Alt bindings - zellij owns Ctrl and the window
 # manager (AeroSpace) owns Alt. Prefer F-keys: they fire even from tabs
 # that capture input (an editor buffer, an HTTP field). Avoid F5 and
 # F8-F11: the editor's debugger owns them.
 #
 # Actions:
-#   help              — toggle the `?` help overlay
-#   process           — toggle the `~` system / process popup
-#   quit              — quit kludge
-#   chat.focus        — focus the chat input
-#   chat.cycle        — cycle chat pane:  Collapsed → Normal → Maximized
-#   terminal.cycle    — cycle terminal:   Hidden    → Normal → Maximized
-#   shell.suspend     — suspend to $SHELL (exit shell to return)
-#   tab.next          — next kludge tab
-#   tab.prev          — previous kludge tab
-#   tab.1 .. tab.9    — jump to tab N
-#   palette           — open the cross-app command palette (F4 built-in)
-#   which_key.pin     — pin the which-key chord sheet (palette word `keys`)
-#   search            — workspace search modal, Files mode (F3 built-in)
+#   help              - toggle the `?` help overlay
+#   process           - toggle the `~` system / process popup
+#   quit              - quit kludge
+#   chat.focus        - focus the chat input
+#   chat.cycle        - cycle chat pane:  Collapsed -> Normal -> Maximized
+#   terminal.cycle    - cycle terminal:   Hidden    -> Normal -> Maximized
+#   shell.suspend     - suspend to $SHELL (exit shell to return)
+#   tab.next          - next kludge tab
+#   tab.prev          - previous kludge tab
+#   tab.1 .. tab.9    - jump to tab N
+#   palette           - open the cross-app command palette (F4 built-in)
+#   which_key.pin     - pin the which-key chord sheet (palette word `keys`)
+#   search            - workspace search modal, Files mode (F3 built-in)
 #
 # Per-tab keys (vim motions, `:wq`, fold chords, the diff pane's `za`,
-# the editor's `<leader> e`, etc.) are NOT remappable from this file —
+# the editor's `<leader> e`, etc.) are NOT remappable from this file -
 # they live inside each tab's own dispatch.
 
-# ── kludge defaults (already active — listed here for reference) ──
+# ── kludge defaults (already active - listed here for reference) ──
 #
 # "?"         = "help"
 # "~"         = "process"
@@ -245,7 +245,7 @@ fn parse(text: &str, warnings: &mut Vec<String>) -> KeyMap {
         let action = match parse_action(&v) {
             Ok(a) => a,
             Err(e) => {
-                warnings.push(format!("[global] `{k}` → `{v}`: {e}"));
+                warnings.push(format!("[global] `{k}` -> `{v}`: {e}"));
                 continue;
             }
         };

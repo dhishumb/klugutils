@@ -58,7 +58,7 @@ position; mid-string insert / delete works as you'd expect.
 ## Sidebar — collections + requests
 
 The sidebar renders collections as headers with their requests indented
-underneath. The currently-loaded request is marked `●`; an unsaved-edits
+underneath. The currently-loaded request is marked `*`; an unsaved-edits
 indicator `[+]` appears when you've changed any field.
 
 | Key             | Action                                       |
@@ -369,7 +369,7 @@ print(json.dumps({"set_vars": {"token": token}}))
 | -------------- | ------------------------------- |
 | `s`            | Send                            |
 
-While in-flight the response status line shows a `⋯ sending` chip.
+While in-flight the response status line shows a `... sending` chip.
 When the response lands you get a colored badge with status code,
 elapsed ms, and size.
 
@@ -383,7 +383,7 @@ pane is replaced with a streaming transcript:
 - `> sent` — outbound text frames you typed.
 - `< received` — inbound text frames from the server (binary
   frames render as `<binary N bytes>`).
-- `· system` — connect / open / close / error status changes.
+- `- system` — connect / open / close / error status changes.
 
 | Key (response pane in WS mode) | Action                          |
 | ------------------------------ | ------------------------------- |

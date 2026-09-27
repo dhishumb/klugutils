@@ -103,7 +103,7 @@ impl ProjectProfile {
         } else {
             format!("test: {} ({})", self.test.argv.join(" "), self.test.origin)
         };
-        format!("{} · {} · {}", test_part, fmt_part, pc_part)
+        format!("{} | {} | {}", test_part, fmt_part, pc_part)
     }
 }
 

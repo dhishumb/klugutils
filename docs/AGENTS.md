@@ -241,7 +241,7 @@ Plans never auto-execute. `!apply` parses but is a no-op until phase 6.
 - `!broadcast` toggles one-shot fan-out for the next turn. With
   `chat.default_routing = "broadcast"`, every turn fans out by default.
 - Per-agent transcript lanes: streamed tokens from N agents flow into
-  their own assistant blocks; a `router ▸ a, b (rule …)` system note
+  their own assistant blocks; a `router > a, b (rule ...)` system note
   prefixes the turn so it's clear who answered.
 - Capability tags (`roles` on `[[agents]]`) are used as the tie-breaker
   when no rule matches.
@@ -256,7 +256,7 @@ Plans never auto-execute. `!apply` parses but is a no-op until phase 6.
 - The card tags itself `json` vs `heuristic` so it's obvious whether the
   agent emitted structured output or we fell back.
 - `!apply` finds the most recent finalized plan and prints a dry-run
-  rundown (`apply (dry run) ▸ 4 step(s) from claude (phase 6 will execute)`).
+  rundown (`apply (dry run) > 4 step(s) from claude (phase 6 will execute)`).
   Real execution is gated until phase 6.
 
 ### Phase 4 — fan-out + merge (DONE)
@@ -302,7 +302,7 @@ Plans never auto-execute. `!apply` parses but is a no-op until phase 6.
   range editing is a follow-up).
 - `!apply` (or `!apply --yolo`) drives a small state machine on the chat
   pane: BeforeStep → AwaitConfirm → Running → BeforeStep, ending in
-  `apply complete ▸ N ok · M skipped · K failed`.
+  `apply complete > N ok | M skipped | K failed`.
 - Each step's preview prints into the transcript:
   - Edit: unified diff (via `similar`) between the file on disk and the
     proposed `content`, indented under the step header.
@@ -343,7 +343,7 @@ Plans never auto-execute. `!apply` parses but is a no-op until phase 6.
   for both halves.
 - Each finalized assistant entry shows
   `tokens: 1.2k in · 380 out · 1.6k total`. Chat title bar shows
-  session totals as `· ∑12.3k in / 4.2k out`. Per-agent totals are
+  session totals as `| sum 12.3k in / 4.2k out`. Per-agent totals are
   collected in `usage_by_agent` for future per-agent footers.
 - `[[agents]] timeout_ms = N` arms a per-agent timeout. On expiry the
   chat sends `session/cancel`, mutes that agent's lane, finalises the

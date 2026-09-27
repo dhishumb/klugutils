@@ -111,7 +111,7 @@ impl TerminalPane {
         };
         let title = if focused {
             Span::styled(
-                " terminal — Esc to hide ",
+                " terminal - Esc to hide ",
                 Style::default().fg(Color::LightMagenta).bold(),
             )
         } else {

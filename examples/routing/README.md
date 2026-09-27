@@ -18,9 +18,9 @@ sections), then `!reload` in the chat pane.
 Above each turn in the transcript, kludge prints a one-line note:
 
 ```
-router ▸ claude (tab:files,ext:rs)
-router ▸ aider, claude (broadcast · embeddings · claude=0.78, aider=0.61)
-router ▸ echo (no rule matched · fallback)
+router > claude (tab:files,ext:rs)
+router > aider, claude (broadcast | embeddings | claude=0.78, aider=0.61)
+router > echo (no rule matched | fallback)
 ```
 
 That's the easiest way to confirm a routing change actually took

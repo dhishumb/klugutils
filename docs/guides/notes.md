@@ -23,7 +23,7 @@ The Notes tab is an addon: compile gate `tab-notes` on
 | `t`             | Tag-filter prompt (substring on any tag)                |
 | `C`             | Category-filter prompt (slash-delimited path)           |
 | `s`             | Vector search prompt                                     |
-| `P`             | Toggle pin (📌) — pinned notes sort to top              |
+| `P`             | Toggle pin (`*` marker) — pinned notes sort to top              |
 | `f`             | Follow the first `[[wiki-link]]` in the focused body    |
 | `E`             | Bulk-export every note as `<slug>.md` to a typed dir    |
 | `i`             | Attach image (≤ 8MB; decoded for format + dims)         |
@@ -38,7 +38,7 @@ Edit mode uses the standard `kludge_buffer::Buffer` (vim modes,
 pane when the title resolves to an existing note; red when not.
 Resolution is case-insensitive (`[[alpha]]` reaches `Alpha`).
 
-The detail pane shows an `↩ backlinks (N)` footer listing every
+The detail pane shows an `<- backlinks (N)` footer listing every
 note that mentions the focused one. The index is built in the
 same `reload()` pass that populates the detail cache, so opening
 a note shows its backlinks instantly. Repeated `[[Same]]` mentions

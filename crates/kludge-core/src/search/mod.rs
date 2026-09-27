@@ -678,14 +678,14 @@ fn load_preview(path: &Path, start: usize) -> Preview {
         Err(e) => return note(format!("unreadable: {e}")),
     };
     if meta.len() > PREVIEW_MAX_BYTES {
-        return note(format!("{} bytes · too large to preview", meta.len()));
+        return note(format!("{} bytes | too large to preview", meta.len()));
     }
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => return note(format!("unreadable: {e}")),
     };
     if bytes[..bytes.len().min(8192)].contains(&0) {
-        return note(format!("binary file · {} bytes", bytes.len()));
+        return note(format!("binary file | {} bytes", bytes.len()));
     }
     let text = String::from_utf8_lossy(&bytes);
     let first = text.lines().next().unwrap_or("");

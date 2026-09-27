@@ -248,7 +248,7 @@ impl EditorConfig {
         let mode = self.render_whitespace.trim().to_ascii_lowercase();
         if !MODES.contains(&mode.as_str()) {
             out.push(format!(
-                "[editor] render_whitespace = \"{}\" is not one of none/boundary/trailing/selection/all — using boundary",
+                "[editor] render_whitespace = \"{}\" is not one of none/boundary/trailing/selection/all - using boundary",
                 self.render_whitespace
             ));
         }
@@ -256,11 +256,11 @@ impl EditorConfig {
         if !iw.eq_ignore_ascii_case("auto") && iw.parse::<usize>().ok().filter(|n| *n > 0).is_none()
         {
             out.push(format!(
-                "[editor] indent_width = \"{iw}\" is not \"auto\" or a positive integer — using auto"
+                "[editor] indent_width = \"{iw}\" is not \"auto\" or a positive integer - using auto"
             ));
         }
         if self.tab_width == 0 {
-            out.push("[editor] tab_width = 0 is not usable — using 2".into());
+            out.push("[editor] tab_width = 0 is not usable - using 2".into());
         }
         out
     }
@@ -866,16 +866,16 @@ impl Default for CoderIterationConfig {
 /// (and used by `kludge init` as the base it mutates). Exposed
 /// publicly so the init wizard can reuse the commented template
 /// instead of inventing a parallel one.
-pub const DEFAULT_TOML: &str = r#"# kludge config — see docs/AGENTS.md for details.
+pub const DEFAULT_TOML: &str = r#"# kludge config - see docs/AGENTS.md for details.
 # Lives at ~/.kludge/config.toml. Reload at runtime with !reload.
 
 # Profile overlay. When `active` is non-empty (or $KLUDGE_PROFILE is set)
 # kludge deep-merges <dir>/<active>.toml on top of this base file at
-# load time — handy for per-machine swaps like "ollama at home, Azure
+# load time - handy for per-machine swaps like "ollama at home, Azure
 # gateway + bundled embedder at work". Env var wins over the value here.
 #
 # [profile]
-# active = "work"           # → ~/.kludge/profiles/work.toml
+# active = "work"           # -> ~/.kludge/profiles/work.toml
 # dir    = ""               # default: ~/.kludge/profiles
 
 # Default HTTP plumbing shared by every embedder / agent that hits a
@@ -896,9 +896,9 @@ attach_active_tab = true
 max_tokens       = 4096
 plan_temperature = 0.2
 # broadcast picks a winner from N parallel responses:
-#   "first-good" — accept first plan whose confidence ≥ broadcast_threshold
-#   "vote"       — wait for all, score them, pick highest
-#   "none"       — show every response side by side (no merge)
+#   "first-good" - accept first plan whose confidence >= broadcast_threshold
+#   "vote"       - wait for all, score them, pick highest
+#   "none"       - show every response side by side (no merge)
 broadcast_strategy = "first-good"
 broadcast_threshold = 0.5
 
@@ -911,15 +911,15 @@ fallback = "ollama"           # local 8B catches anything the rules miss
 # by cosine similarity. Falls back to rules on any error or timeout.
 #
 # `backend` picks the embedder implementation:
-#   "ollama"        (default) — POST to ollama's /api/embeddings.
-#   "openai_compat" — POST to an OpenAI-style /embeddings endpoint
+#   "ollama"        (default) - POST to ollama's /api/embeddings.
+#   "openai_compat" - POST to an OpenAI-style /embeddings endpoint
 #                     (Azure APIM / OpenAI / Voyage / vLLM). Configure
 #                     [router.embeddings.openai_compat] below.
-#   "bundled"       — In-process ONNX via fastembed. Needs the model
+#   "bundled"       - In-process ONNX via fastembed. Needs the model
 #                     files under ~/.kludge/models/<model>/ (run
 #                     `kludge fetch-models` to download them). Compile
 #                     with --features bundled-embeddings (default-on).
-#   "disabled"      — Vector search off. Embed calls return an error;
+#   "disabled"      - Vector search off. Embed calls return an error;
 #                     callers degrade silently.
 [router.embeddings]
 backend    = "ollama"
@@ -940,7 +940,7 @@ top_k      = 1
 # deployment  = "text-embedding-3-small-prod"
 
 # Bundled-ONNX embedder. Used when backend = "bundled". The model files
-# live under <model_dir>/<model>/ — set `model` above to the dir name
+# live under <model_dir>/<model>/ - set `model` above to the dir name
 # (e.g. "bge-small-en-v1.5"). `kludge fetch-models` downloads the
 # tarball from a tagged GitHub Release; air-gapped users set
 # auto_fetch = false and drop the files in manually.
@@ -953,11 +953,11 @@ top_k      = 1
 # release_tag   = "models-v1"          # pin per release
 # release_asset = "kludge-models-bge-small-en-v1.5.tar.gz"
 
-# Local Ollama 8B — general-purpose chat + answers kludge usage questions.
+# Local Ollama 8B - general-purpose chat + answers kludge usage questions.
 # `roles = [..., "help", ...]` opts this agent into the auto-generated
 # kludge-help system prompt (current keymap + tab descriptions are
 # stitched in at startup). The `"commit"` role makes this the default
-# drafter for the Git tab's `c` (commit message) flow — move that role
+# drafter for the Git tab's `c` (commit message) flow - move that role
 # to another agent in `[[agents]]` if you'd rather claude / aider write
 # commits.
 [[agents]]
@@ -967,7 +967,7 @@ endpoint    = "http://localhost:11434"
 model       = "llama3.1:8b"
 roles       = ["chat", "help", "explain", "commit", "pr_comment", "fallback"]
 weight      = 1.0
-description = "Local Ollama 8B model — general questions, kludge usage help, quick explanations."
+description = "Local Ollama 8B model - general questions, kludge usage help, quick explanations."
 
 # Anthropic Claude over the ACP shim. Heavyweight; preferred for
 # planning, design review, and long-context analysis.
@@ -977,7 +977,7 @@ kind        = "acp"
 command     = ["claude-code-acp"]
 roles       = ["plan", "review", "explain", "long-context", "edit"]
 weight      = 1.0
-description = "Anthropic Claude Code via ACP — planning, code review, long-context reasoning."
+description = "Anthropic Claude Code via ACP - planning, code review, long-context reasoning."
 
 # GitHub Copilot over the ACP shim. Best for short snippets and
 # completion-style edits.
@@ -987,9 +987,9 @@ kind        = "acp"
 command     = ["gh-copilot-acp"]
 roles       = ["snippet", "completion", "edit"]
 weight      = 0.8
-description = "GitHub Copilot via ACP — snippets, completions, fast edits."
+description = "GitHub Copilot via ACP - snippets, completions, fast edits."
 
-# In-process echo agent — kept for debug; never routed to by default.
+# In-process echo agent - kept for debug; never routed to by default.
 [[agents]]
 name    = "echo"
 kind    = "echo"
@@ -1010,28 +1010,28 @@ weight  = 0.1
 # command = ["opencode", "serve", "--acp"]
 # roles   = ["edit", "node", "ts"]
 
-# Routing rules — first match wins. The router silently drops agents you
+# Routing rules - first match wins. The router silently drops agents you
 # haven't configured yet, so a rule like ["aider", "claude", "ollama"]
 # falls through to ollama until you add aider. Order is alphabetical
 # (BTreeMap), so prefix keys with `00-`/`10-`/etc. if you want a stricter
 # evaluation order; the names below sort sensibly as-is.
 [routes]
-# Code edit / refactor / fix → aider (when configured) → claude → ollama.
+# Code edit / refactor / fix -> aider (when configured) -> claude -> ollama.
 "contains:fix"      = ["aider", "claude", "ollama"]
 "contains:refactor" = ["aider", "claude", "ollama"]
 "contains:patch"    = ["aider", "claude", "ollama"]
 "contains:bug"      = ["aider", "claude", "ollama"]
-# Explanation / planning / review → claude → ollama.
+# Explanation / planning / review -> claude -> ollama.
 "contains:explain"  = ["claude", "ollama"]
 "contains:why"      = ["claude", "ollama"]
 "contains:review"   = ["claude", "ollama"]
 "contains:plan"     = ["claude", "ollama"]
 "contains:design"   = ["claude", "ollama"]
-# Snippet / completion → copilot → ollama.
+# Snippet / completion -> copilot -> ollama.
 "contains:complete" = ["copilot", "ollama"]
 "contains:snippet"  = ["copilot", "ollama"]
 "contains:autocomplete" = ["copilot", "ollama"]
-# kludge usage questions → ollama (it has the keymap as system prompt).
+# kludge usage questions -> ollama (it has the keymap as system prompt).
 "contains:how do"   = ["ollama"]
 "contains:how to"   = ["ollama"]
 "contains:help"     = ["ollama"]
@@ -1042,7 +1042,7 @@ weight  = 0.1
 "tab:editor"        = ["claude", "aider", "ollama"]
 "tab:files,ext:rs"  = ["claude", "aider", "ollama"]
 
-# Coder layer — `!agent` decompose → generate → apply → test → review.
+# Coder layer - `!agent` decompose -> generate -> apply -> test -> review.
 # See docs/guides/coder.md for the full walkthrough.
 [coder]
 enabled    = true
@@ -1065,10 +1065,10 @@ exclude = ["target/", "node_modules/", ".git/", "dist/", "build/", ".kludge/"]
 
 [coder.test]
 # Auto-detected from project markers when empty:
-#   Cargo.toml      → ["cargo", "check"]
-#   package.json    → ["npm", "test"]
-#   pyproject.toml  → ["pytest"]
-#   go.mod          → ["go", "test", "./..."]
+#   Cargo.toml      -> ["cargo", "check"]
+#   package.json    -> ["npm", "test"]
+#   pyproject.toml  -> ["pytest"]
+#   go.mod          -> ["go", "test", "./..."]
 command    = []
 timeout_ms = 120000
 
@@ -1077,7 +1077,7 @@ max_steps_total      = 12
 max_retries_per_step = 3
 fail_open            = true
 
-# Git tab — lazygit-style browser. Each entry is either a repo itself
+# Git tab - lazygit-style browser. Each entry is either a repo itself
 # (if it has a `.git`) or a container whose subtree is walked up to 4
 # levels for `.git` directories. Tilde expands to $HOME. node_modules /
 # target / build / hidden dirs are skipped during the scan.
@@ -1085,7 +1085,7 @@ fail_open            = true
 # repos = ["~/source", "~/work", "~/projects/specific-repo"]
 repos = []
 
-# Editor tab — vim-modal multi-buffer editor with recursive splits.
+# Editor tab - vim-modal multi-buffer editor with recursive splits.
 [editor]
 # Pane navigation leader. `<leader> h/j/k/l` moves focus, `<leader> z`
 # maximizes. "space" or any single character.
@@ -1125,24 +1125,24 @@ wrap               = true
 # Folding (za zo zc zR zM zj zk) works either way.
 fold_gutter        = true
 
-# Files tab — three-pane yazi-style explorer.
+# Files tab - three-pane yazi-style explorer.
 [explorer]
 # Image preview protocol. `"auto"` queries the terminal at startup;
 # falls back to halfblocks (colored unicode-block rendering, like
 # yazi's chafa) when detection fails. Set explicitly to bypass the
-# probe — useful inside multiplexers like Zellij/tmux that block
+# probe - useful inside multiplexers like Zellij/tmux that block
 # capability queries even when the outer terminal supports a real
 # graphics protocol:
-#   "auto"       — detect at startup (default)
-#   "kitty"      — kitty graphics protocol (Kitty, Ghostty, WezTerm)
-#   "iterm2"     — iTerm2 inline images (iTerm2, WezTerm)
-#   "sixel"      — sixel (xterm, foot, WezTerm, Konsole)
-#   "halfblocks" — universal colored-block fallback
+#   "auto"       - detect at startup (default)
+#   "kitty"      - kitty graphics protocol (Kitty, Ghostty, WezTerm)
+#   "iterm2"     - iTerm2 inline images (iTerm2, WezTerm)
+#   "sixel"      - sixel (xterm, foot, WezTerm, Konsole)
+#   "halfblocks" - universal colored-block fallback
 image_protocol = "auto"
 
-# Workspace search modal (<leader> f · <leader> / · F3).
+# Workspace search modal (<leader> f | <leader> / | F3).
 [search]
-# Agent that answers Ask mode — one-shot, off the chat transcript.
+# Agent that answers Ask mode - one-shot, off the chat transcript.
 # Must name an [[agents]] entry. Empty = the chat's default agent.
 ask_agent = ""
 

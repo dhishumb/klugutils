@@ -17,7 +17,7 @@ section below.
   disappears while terminal is open).
 
 The pane title shows the current routing decision and running token
-total: `chat (focused) | route: auto->claude | ∑12.3k in / 4.2k out`.
+total: `chat (focused) | route: auto->claude | sum 12.3k in / 4.2k out`.
 
 ## Browsing the transcript
 
@@ -98,7 +98,7 @@ Override per-session:
   Requires `ollama serve` running with the `model` pulled.
 
 A short note above each turn shows what the router decided:
-`router ▸ claude (rule key)` or `router ▸ claude, aider (broadcast · embeddings · claude=0.78, aider=0.61)`.
+`router > claude (rule key)` or `router > claude, aider (broadcast | embeddings | claude=0.78, aider=0.61)`.
 
 ## Broadcasting
 
@@ -212,7 +212,7 @@ Each finalised assistant entry shows:
 tokens: 1.2k in · 380 out · 1.6k total
 ```
 
-The chat title bar shows running session totals (`· ∑12.3k in / 4.2k out`).
+The chat title bar shows running session totals (`| sum 12.3k in / 4.2k out`).
 
 ACP shims try to read `result.usage.{input,output}_tokens` (and
 `prompt_tokens` / `completion_tokens` aliases). If absent, kludge

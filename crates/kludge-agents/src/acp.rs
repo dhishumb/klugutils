@@ -107,7 +107,7 @@ async fn run_acp_loop(
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let _ = event_tx.send(AgentEvent::System(format!("{agent_name} ▸ {line}")));
+                let _ = event_tx.send(AgentEvent::System(format!("{agent_name} > {line}")));
             }
         });
     }

@@ -333,9 +333,9 @@ Read-only browser over the embedded LanceDB store + inline vector search.
 | `t`             | Tag-filter prompt (substring on tags)          |
 | `C`             | Category-filter prompt (substring on category) |
 | `s`             | Vector search prompt                           |
-| `P`             | Toggle pin (📌)                                |
+| `P`             | Toggle pin (`*` marker)                                |
 | `f`             | Follow first `[[wiki-link]]` in the body       |
-| (auto)          | Detail pane shows `↩ backlinks (N)` footer when the focused note is referenced elsewhere |
+| (auto)          | Detail pane shows `<- backlinks (N)` footer when the focused note is referenced elsewhere |
 | `E`             | Bulk-export to a target directory              |
 | `i`             | Attach image (file-path prompt, ≤ 8MB; appends `![alt](kludge://image/<id>)` to body) |
 | `da`            | Detach chord — `0`-`9` removes the Nth attachment + strips its body ref |

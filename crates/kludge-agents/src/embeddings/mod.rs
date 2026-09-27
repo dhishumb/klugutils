@@ -375,7 +375,7 @@ impl EmbeddingsRouter {
             .join(", ");
         Some(RoutingDecision {
             primaries,
-            explanation: format!("embeddings · {detail}"),
+            explanation: format!("embeddings | {detail}"),
         })
     }
 }
@@ -386,10 +386,10 @@ fn agent_text(a: &AgentConfig) -> String {
         if roles.is_empty() {
             format!("agent {}", a.name)
         } else {
-            format!("agent {} · roles: {roles}", a.name)
+            format!("agent {} | roles: {roles}", a.name)
         }
     } else {
-        format!("agent {} · {} · roles: {roles}", a.name, a.description)
+        format!("agent {} | {} | roles: {roles}", a.name, a.description)
     }
 }
 

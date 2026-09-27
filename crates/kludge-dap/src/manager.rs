@@ -508,7 +508,7 @@ impl DapManager {
         // continues working afterwards because the runtime itself
         // outlives the manager.
         self.trace.log_note(&format!(
-            "session start · adapter={} program={} args={:?} cwd={:?}",
+            "session start | adapter={} program={} args={:?} cwd={:?}",
             launch.adapter, launch.program, launch.args, launch.cwd
         ));
 
@@ -822,10 +822,10 @@ fn install_hint(adapter: &str) -> Option<&'static str> {
         "delve" => Some("go install github.com/go-delve/delve/cmd/dlv@latest"),
         "debugpy" => Some("uv tool install debugpy   # (or `pipx install debugpy`)"),
         "js-debug" => Some(
-            "vscode-js-debug isn't published to npm — install it as a VSCode\n  \
+            "vscode-js-debug isn't published to npm - install it as a VSCode\n  \
              extension and point [[launch]].adapter_command at the unpacked\n  \
              dapDebugServer.js:\n  \
-               1. Open VSCode → install \"JavaScript Debugger\" (ms-vscode.js-debug),\n     \
+               1. Open VSCode -> install \"JavaScript Debugger\" (ms-vscode.js-debug),\n     \
                   or download the .vsix from\n     \
                   https://marketplace.visualstudio.com/items?itemName=ms-vscode.js-debug\n     \
                   and extract it (it's a zip).\n  \
@@ -897,9 +897,9 @@ fn js_debug_install_command() -> (String, Vec<String>) {
     let script = format!(
         "set -e && \
          mkdir -p {dest:?} && \
-         echo 'kludge: downloading vscode-js-debug v{v}…' && \
+         echo 'kludge: downloading vscode-js-debug v{v}...' && \
          curl -fL --progress-bar -o {tarball:?} {url:?} && \
-         echo 'kludge: extracting…' && \
+         echo 'kludge: extracting...' && \
          tar xzf {tarball:?} -C {dest:?} && \
          rm -f {tarball:?} && \
          echo 'kludge: installed at {dest}/js-debug/'"
@@ -1316,7 +1316,7 @@ async fn run_actor(
                 {
                     if let Some(target) = parked_sessions.remove(&source_session) {
                         trace.log_note(&format!(
-                            "auto-promote {} (id {source_session}) → active \
+                            "auto-promote {} (id {source_session}) -> active \
                              (was id {active_session_id}); reason: stopped event",
                             target.label,
                         ));
@@ -1583,7 +1583,7 @@ async fn reject_reverse_request(
     event_tx: &std_mpsc::Sender<DapEvent>,
 ) {
     trace.log_note(&format!(
-        "reverse-request {command} seq={request_seq} — rejecting (not implemented)"
+        "reverse-request {command} seq={request_seq} - rejecting (not implemented)"
     ));
     let msg = format!("kludge does not implement reverse-request `{command}`");
     if let Err(e) =

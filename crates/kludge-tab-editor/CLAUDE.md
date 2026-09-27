@@ -56,7 +56,7 @@ Each pane has a vim/emacs-style modeline at its bottom:
 - **Git branch** when the file lives under a `.git` repo (walks up
   looking for `.git/HEAD`; shows `git:<branch>` or a 7-char SHA in
   detached HEAD).
-- **LSP** error/warning counts, or `LSP ✓` when clean.
+- **LSP** error/warning counts, or `LSP ok` when clean.
 
 The pane border itself is intentionally subtle (DarkGray for
 unfocused, LightMagenta for focused) — most of the visual

@@ -33,7 +33,7 @@ focused one.
 ## Multi-select
 
 Press `Space` to toggle a mark on the cursor entry. Marked entries get a
-`●` sigil and can be passed in bulk to yank/cut. The cursor advances on
+`*` sigil and can be passed in bulk to yank/cut. The cursor advances on
 mark so you can mark a run by hammering `Space`.
 
 | Key      | Action                                          |

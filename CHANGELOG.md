@@ -23,6 +23,33 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   that arrived after the idle-window settle period was never shown. DB,
   HTTP and Notes had the same shape; all four now merge async results
   every tick in `Tab::poll`, and `render` is pure.
+- **Loaded panes no longer push their border out, on any tab.** The
+  3.4.2 sweep only fixed what an empty screen showed; once data loaded,
+  pane titles (Git `git: {repo} | branch {b} | {n} changed`,
+  `commit | main`, `Blame | ... | loading...`, `Stashes (n) | ...`,
+  `PRs | loading...`, HTTP's dirty `*` and `HTTP | ...` summary, Notes'
+  `Notes | ...` and pin `*`, DB's `| n entries`, the editor's debug
+  panes), overlay footers (resolve `[x] ours`, rebase, stash, PR
+  threads `-> @user | date`), status messages (`refreshing...`,
+  `pushing...`, `drafting via ...`, `hover...`), `?` help titles
+  (`Git tab - navigation`), hint rows (`h/l Left/Right`, `w / Enter`,
+  `j/k g/G PgDn/PgUp`), chat system notes (`router > ...`,
+  `sum 12.3k in`, `ok exit 0`) and the search spinner (`|/-\` instead
+  of braille) still carried `· — … → ← ↑ ↓ ⏎ ✓ ▸ ● 📌 ↩ ∑` and friends.
+  Every string kludge draws is ASCII now, across Files, HTTP, Editor,
+  Git, DB, Notes, chat, help, search and the buffer modeline; only
+  box-drawing and block elements remain.
+- **A source-scan glyph guard covers the states no test renders.**
+  `glyph_scan::every_literal_is_ascii_or_box_drawing` (kludge-core)
+  reads every string and char literal under `crates/*/src` (comments,
+  `#[cfg(test)]` code and `dlog(..)` calls skipped; `\u{..}` escapes
+  decoded) and fails on anything outside ASCII + U+2500..U+259F, naming
+  `file:line`. A seven-entry allowlist keeps the opt-in whitespace
+  glyphs and the parsers that read `•` bullets out of model output. The
+  render guard now also draws with default config (decorations on), a
+  Git repo with staged / unstaged / untracked files, the Log + `git
+  show` diff, the commit editor, an HTTP request with URL and JSON body,
+  Notes with a pinned, backlinked note and its editor, and DB entries.
 
 ## [3.4.2] — 2026-09-25
 

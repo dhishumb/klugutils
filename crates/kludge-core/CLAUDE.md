@@ -114,7 +114,7 @@ action:
 | `@?`   | Show picker help in the transcript                |
 | `Esc`  | Cancel picker                                     |
 
-The status line above the input shows the queue count and a 📌
+The status line above the input shows the queue count and a `| sticky`
 marker when sticky mode is on. Auto-attach of the active tab's
 `chat_context` is unaffected (still controlled by
 `[chat] attach_active_tab`).
@@ -266,8 +266,8 @@ editor — which owns `<leader>` while a buffer is open — posts
 **Row layout.** Rows are laid out by `HelpState::row_lines`, which is
 pure (no `Frame`) so the columns are unit-tested. The key column is
 sized from the rows actually on screen, clamped to `8..=24`, and an
-over-long key is truncated with `…` — a fixed 18 meant
-`<leader> o · <leader> D p` (25 chars) started its description at a
+over-long key is truncated with `...` — a fixed 18 meant
+`<leader> o | <leader> D p` (25 chars) started its description at a
 different column from every other row. Descriptions word-wrap into a
 hanging indent at the description column, capped at three visual lines
 (`wrap_spans` works on `(char, Style)` pairs so a fuzzy highlight
@@ -386,16 +386,16 @@ modes, still streaming, failed) `F2` is swallowed, so the user's own
   which only knows the built-in kinds.
 
 **Degraded states** are one-line messages in the results pane: no
-embedding backend ("semantic search unavailable · …"), no chunks for
-this root ("no index for <root> · run !index in chat"), no agent ("no
-agent for Ask · set [search] ask_agent"). A missing `rg` silently falls
+embedding backend ("semantic search unavailable | ..."), no chunks for
+this root ("no index for <root> | run !index in chat"), no agent ("no
+agent for Ask | set [search] ask_agent"). A missing `rg` silently falls
 back and the footer says `in-proc`.
 
 **Layout.** 90% × 80% centred, `Clear`ed. Row 1: mode chips (active
 reversed) and the root; row 2: the query; body: results 45% left,
 preview 55% right — stacked (preview 40% below) when the panel is
-under 100 columns; footer: count · backend (`nucleo` / `rg` / `in-proc`
-/ `index` / agent name) · elapsed or a spinner.
+under 100 columns; footer: count | backend (`nucleo` / `rg` / `in-proc`
+/ `index` / agent name) | elapsed or a `|/-\` spinner.
 
 Tests: the pure helpers (`Ranker::rank`, `text_pattern`, `due` /
 `should_fire`, `is_current`, `filter_to_root`, `build_ask_prompt`,

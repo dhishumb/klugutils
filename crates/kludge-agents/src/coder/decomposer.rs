@@ -118,7 +118,7 @@ pub fn build_prompt(input: &PromptInputs<'_>) -> String {
     out.push('\n');
 
     if !input.dir_map.trim().is_empty() {
-        out.push_str("[repo layout — captured by !index]\n");
+        out.push_str("[repo layout - captured by !index]\n");
         out.push_str(input.dir_map);
         if !input.dir_map.ends_with('\n') {
             out.push('\n');
@@ -128,7 +128,7 @@ pub fn build_prompt(input: &PromptInputs<'_>) -> String {
 
     if !input.hits.is_empty() {
         out.push_str(&format!(
-            "[retrieved context — top {} match(es) by cosine similarity]\n",
+            "[retrieved context - top {} match(es) by cosine similarity]\n",
             input.hits.len()
         ));
         for h in input.hits {
@@ -234,7 +234,7 @@ pub fn build_step_prompt(input: &StepPromptInputs<'_>) -> String {
     }
     out.push('\n');
 
-    out.push_str("[user request — overall task this step belongs to]\n");
+    out.push_str("[user request - overall task this step belongs to]\n");
     out.push_str(input.utterance);
     out.push_str("\n\n");
 
@@ -249,7 +249,7 @@ pub fn build_step_prompt(input: &StepPromptInputs<'_>) -> String {
 
     if !input.hits.is_empty() {
         out.push_str(&format!(
-            "[focused context — top {} match(es) by cosine similarity]\n",
+            "[focused context - top {} match(es) by cosine similarity]\n",
             input.hits.len()
         ));
         for h in input.hits {
@@ -404,7 +404,7 @@ pub fn build_review_prompt(input: &ReviewPromptInputs<'_>) -> String {
         "You are the reviewer for kludge's coding-agent loop. The coder just \
         finished a step. Skim the changed files, compare them to the project \
         rules, and write a short list of advisory notes the user should \
-        consider. Be concise — bullet points, no fluff. Mark each note with \
+        consider. Be concise - bullet points, no fluff. Mark each note with \
         [info] / [warn] / [block] depending on severity. The user will not \
         re-run the step automatically; they'll re-prompt if anything looks \
         off.\n\n",
@@ -433,10 +433,10 @@ pub fn build_review_prompt(input: &ReviewPromptInputs<'_>) -> String {
     ));
 
     if input.touched_files.is_empty() {
-        out.push_str("[changed files]\n(none — the step did not touch any files)\n");
+        out.push_str("[changed files]\n(none - the step did not touch any files)\n");
     } else {
         out.push_str(&format!(
-            "[changed files — {} file(s), capped to {} lines each]\n",
+            "[changed files - {} file(s), capped to {} lines each]\n",
             input.touched_files.len(),
             input.max_lines_per_file
         ));
@@ -457,8 +457,8 @@ pub fn build_review_prompt(input: &ReviewPromptInputs<'_>) -> String {
     out.push_str(
         "\n[output]\n\
         Plain text. Bullet points like:\n\
-        - [warn] src/foo.rs:42 — `.unwrap()` in production path; propagate the error.\n\
-        - [info] src/bar.rs — consider extracting the kv renderer.\n",
+        - [warn] src/foo.rs:42 - `.unwrap()` in production path; propagate the error.\n\
+        - [info] src/bar.rs - consider extracting the kv renderer.\n",
     );
     out
 }
@@ -466,7 +466,7 @@ pub fn build_review_prompt(input: &ReviewPromptInputs<'_>) -> String {
 fn clamp_lines(text: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = text.lines().take(max_lines).collect();
     if text.lines().count() > max_lines {
-        format!("{}\n… (truncated)", lines.join("\n"))
+        format!("{}\n... (truncated)", lines.join("\n"))
     } else {
         lines.join("\n")
     }

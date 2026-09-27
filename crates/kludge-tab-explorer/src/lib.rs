@@ -564,7 +564,7 @@ impl ExplorerTab {
                             self.cursor = idx;
                             self.update_preview();
                         }
-                        self.set_status(format!("renamed → {name}"), StatusKind::Info);
+                        self.set_status(format!("renamed -> {name}"), StatusKind::Info);
                     }
                     Err(e) => self.set_status(format!("rename failed: {e}"), StatusKind::Error),
                 }
@@ -619,7 +619,7 @@ impl ExplorerTab {
                         ),
                         Span::raw(" "),
                         Span::styled(name, Style::default().fg(Color::DarkGray)),
-                        Span::styled(" → ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(" -> ", Style::default().fg(Color::DarkGray)),
                         Span::raw(input.clone()),
                         Span::styled("▏", Style::default().fg(Color::LightMagenta)),
                     ])
@@ -885,7 +885,7 @@ impl Tab for ExplorerTab {
             if edit.dirty {
                 let body = String::from(edit.editor.lines.clone());
                 attachments.push(Attachment::Text {
-                    label: format!("dirty buffer · {}", edit.path.display()),
+                    label: format!("dirty buffer | {}", edit.path.display()),
                     body,
                 });
             } else {
@@ -900,7 +900,7 @@ impl Tab for ExplorerTab {
                 .get(self.cursor)
                 .map(|e| if e.is_dir { "dir" } else { "file" })
                 .unwrap_or("file");
-            summary = format!("browsing {} · cursor on {} ({kind})", self.cwd.display(), path.display());
+            summary = format!("browsing {} | cursor on {} ({kind})", self.cwd.display(), path.display());
             if kind == "file" {
                 attachments.push(Attachment::File {
                     path,
@@ -1006,7 +1006,7 @@ impl Tab for ExplorerTab {
                         self.pending_action = Some(TabAction::OpenInEditorTab(resolved));
                     } else if let Some(edit) = self.edit.as_mut() {
                         edit.status = Some((
-                            format!("`{cmd}` — use the Editor tab (3) for multi-buffer / splits"),
+                            format!("`{cmd}` - use the Editor tab (3) for multi-buffer / splits"),
                             StatusKind::Error,
                         ));
                     }
@@ -1384,7 +1384,7 @@ fn format_entry(e: &Entry) -> Line<'static> {
 
 fn format_entry_marked(e: &Entry, marked: bool) -> Line<'static> {
     let prefix = if marked {
-        Span::styled("● ", Style::default().fg(Color::LightYellow).bold())
+        Span::styled("* ", Style::default().fg(Color::LightYellow).bold())
     } else {
         Span::raw("  ")
     };
@@ -1423,7 +1423,7 @@ fn render_preview(frame: &mut Frame, area: Rect, preview: &mut Preview) {
         }
         Preview::Binary(size) => {
             frame.render_widget(
-                Paragraph::new(format!("[binary · {size} bytes]"))
+                Paragraph::new(format!("[binary | {size} bytes]"))
                     .style(Style::default().fg(Color::DarkGray)),
                 inner,
             );

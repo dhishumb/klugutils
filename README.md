@@ -634,7 +634,7 @@ Body kinds: `None` / `Raw` / `JSON` / `Form` / `Multipart` / `GraphQL`.
   clobber it.
 - **WebSocket** — pick `WS` from the method picker. Send opens a
   streaming session via `tokio-tungstenite` (rustls). Response pane
-  becomes a transcript (`> sent` / `< received` / `· system`).
+  becomes a transcript (`> sent` / `< received` / `- system`).
   Bottom input bar: `i` to type, `Enter` to send, `Esc` to leave
   input mode, `x` to close the socket.
 
@@ -965,7 +965,7 @@ tags, pinned, category, attachments, created_at, updated_at }`. The
 inline editor is the standard `kludge_buffer::Buffer` with vim
 modes.
 
-The detail pane also shows a **`↩ backlinks (N)`** footer listing
+The detail pane also shows a **`<- backlinks (N)`** footer listing
 every note that references the focused one via `[[link]]`. The
 index is built case-insensitively (so `[[alpha]]` reaches a note
 titled `Alpha`) and deduped per source, so a note that mentions
@@ -981,7 +981,7 @@ the same target twice still appears once. Full guide:
 | `t`            | Tag-filter prompt (substring on tags)   |
 | `C`            | **Category** filter (substring on the slash-delimited path; assign via front-matter) |
 | `s`            | Vector search prompt                    |
-| `P`            | Toggle pin (📌) — pinned notes sort to the top |
+| `P`            | Toggle pin (`*` marker) — pinned notes sort to the top |
 | `f`            | Follow first `[[wiki-link]]` in the body |
 | `E`            | Bulk-export every note as `<slug>.md` to a typed directory |
 | `i`            | **Attach image** — prompt for a file path (≤ 8MB); decoded to capture format + dims; bytes stored in the sibling `notes/images` KV table; a `![alt](kludge://image/<id>)` ref is appended to the body |
@@ -1024,7 +1024,7 @@ The agent can answer questions, or dispatch commands to whichever tab
 is focused (e.g. *"GET this URL"*, *"open the parent directory"*).
 
 The pane title shows the current routing decision and running token
-total: `chat (focused) | route: auto-><agent> | ∑12.3k in / 4.2k out`.
+total: `chat (focused) | route: auto-><agent> | sum 12.3k in / 4.2k out`.
 
 ### Transcript navigation
 
@@ -1053,7 +1053,7 @@ onto the next turn:
 | `@?`   | Show picker help in the transcript                |
 | `Esc`  | Cancel picker                                     |
 
-The status line above the input shows the queue count and a 📌 marker
+The status line above the input shows the queue count and a `| sticky` marker
 when sticky mode is on.
 
 ### Setting up a real agent
@@ -1149,7 +1149,7 @@ What `!agent` gets you in v1:
   `#[cfg(test)]` / `#[test]`). See
   [`docs/guides/rules.md`](docs/guides/rules.md).
 - **Step-DAG analysis.** Plan render annotates steps with their
-  parallelism group (`«g1»`, `«g2»`…); `!plan-deps` dumps the full
+  parallelism group (`[g1]`, `[g2]`...); `!plan-deps` dumps the full
   breakdown. Actual concurrent dispatch is deferred — single-stream
   agents would queue prompts anyway — but the groups are the
   substrate.

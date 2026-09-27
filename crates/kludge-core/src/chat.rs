@@ -41,18 +41,18 @@ const CTX_OUTPUT_LIMIT: usize = 32 * 1024;
 /// [`ChatPane::liveness_line`]). Cosmetic only — the point is to prove
 /// the chat isn't frozen.
 const THINKING_LINES: &[&str] = &[
-    "🤔 warming up the silicon…",
-    "🍵 brewing tokens…",
-    "🔮 consulting the oracle…",
-    "🧮 doing the math…",
-    "📡 listening for whispers from the model…",
-    "🪄 rolling the dice on attention heads…",
-    "🐢 the model is thinking (slowly)…",
-    "🧠 neurons firing…",
-    "✨ rearranging the latent space…",
-    "📚 flipping through training data…",
-    "🛠️  assembling sentences…",
-    "🕵️  searching the embedding space…",
+    "warming up the silicon...",
+    "brewing tokens...",
+    "consulting the oracle...",
+    "doing the math...",
+    "listening for whispers from the model...",
+    "rolling the dice on attention heads...",
+    "the model is thinking (slowly)...",
+    "neurons firing...",
+    "rearranging the latent space...",
+    "flipping through training data...",
+    "assembling sentences...",
+    "searching the embedding space...",
 ];
 
 /// One session's view of the shared chat.
@@ -652,7 +652,7 @@ impl ChatPane {
             String::new()
         } else {
             format!(
-                " | ∑{} in / {} out",
+                " | sum {} in / {} out",
                 fmt_tokens(self.session_usage.input_tokens),
                 fmt_tokens(self.session_usage.output_tokens)
             )
@@ -700,10 +700,10 @@ impl ChatPane {
             }
         }
         if !view.pending_attachments.is_empty() {
-            let sticky = if view.sticky_attachments { " · 📌 sticky" } else { "" };
+            let sticky = if view.sticky_attachments { " | sticky" } else { "" };
             lines.push(Line::from(Span::styled(
                 format!(
-                    "[{} attachment(s) queued{sticky} — @x or !detach to clear]",
+                    "[{} attachment(s) queued{sticky} - @x or !detach to clear]",
                     view.pending_attachments.len()
                 ),
                 Style::default().fg(Color::LightYellow).italic(),
@@ -711,7 +711,7 @@ impl ChatPane {
         }
         if view.at_picker_open {
             lines.push(Line::from(Span::styled(
-                "@-picker · p=process · @=sticky toggle · x=clear · ?=help · Esc=cancel",
+                "@-picker | p=process | @=sticky toggle | x=clear | ?=help | Esc=cancel",
                 Style::default().fg(Color::LightCyan).bold(),
             )));
         }
@@ -734,7 +734,7 @@ impl ChatPane {
         if !view.auto_follow && max_offset > view.viewport_top {
             // Tiny "more below" indicator overlaid at the bottom-right.
             let hint = format!(
-                " ↓ {} more · End to follow ",
+                " {} more below | End to follow ",
                 max_offset - view.viewport_top
             );
             let w = (hint.len() as u16).min(layout[0].width);
@@ -1071,7 +1071,7 @@ impl ChatPane {
             BroadcastStrategy::None => {
                 if all_done {
                     self.transcript.push(Entry::System(format!(
-                        "broadcast complete · {} responder(s) · strategy: none",
+                        "broadcast complete | {} responder(s) | strategy: none",
                         expected.len()
                     )));
                     self.active_broadcast = None;
@@ -1098,7 +1098,7 @@ impl ChatPane {
                         }
                         None => {
                             self.transcript.push(Entry::System(
-                                "broadcast complete · no plans produced".into(),
+                                "broadcast complete | no plans produced".into(),
                             ));
                             self.active_broadcast = None;
                         }
@@ -1120,7 +1120,7 @@ impl ChatPane {
                         }
                         None => {
                             self.transcript.push(Entry::System(
-                                "broadcast complete · no scorable responses".into(),
+                                "broadcast complete | no scorable responses".into(),
                             ));
                             self.active_broadcast = None;
                         }
@@ -1227,7 +1227,7 @@ impl ChatPane {
             .map(|s| format!(" (score {:.2})", s))
             .unwrap_or_default();
         self.transcript.push(Entry::System(format!(
-            "{strategy_label} · winner: {winner}{score_str}"
+            "{strategy_label} | winner: {winner}{score_str}"
         )));
 
         // Once a winner is declared we drop the broadcast turn even if
@@ -1274,12 +1274,12 @@ impl ChatPane {
         let (targets, explanation) = self.pick_targets(&input, view);
         if targets.is_empty() {
             self.transcript.push(Entry::Error(
-                "no agents configured — edit ~/.kludge/config.toml then !reload".into(),
+                "no agents configured - edit ~/.kludge/config.toml then !reload".into(),
             ));
             return;
         }
         self.transcript.push(Entry::System(format!(
-            "router ▸ {} ({})",
+            "router > {} ({})",
             targets.join(", "),
             explanation,
         )));
@@ -1298,7 +1298,7 @@ impl ChatPane {
             let threshold = self.config.chat.broadcast_threshold;
             let expected: BTreeSet<String> = targets.iter().cloned().collect();
             self.transcript.push(Entry::System(format!(
-                "broadcast ▸ {} agent(s) · strategy: {} · threshold: {:.2}",
+                "broadcast > {} agent(s) | strategy: {} | threshold: {:.2}",
                 targets.len(),
                 strategy.label(),
                 threshold
@@ -1430,7 +1430,7 @@ impl ChatPane {
             return;
         }
         self.transcript.push(Entry::System(format!(
-            "  → falling back to {fallback}"
+            "  -> falling back to {fallback}"
         )));
         let timeout_ms = self
             .config
@@ -1464,7 +1464,7 @@ impl ChatPane {
 
     fn pick_targets(&mut self, input: &MatchInput<'_>, view: &mut ChatView) -> (Vec<String>, String) {
         if let Some(name) = &view.route_override {
-            return (vec![name.clone()], format!("override → {name}"));
+            return (vec![name.clone()], format!("override -> {name}"));
         }
         let rt = self.agents.rt().clone();
         let mut decision = route(
@@ -1485,7 +1485,7 @@ impl ChatPane {
                 self.config.agents.iter().map(|a| a.name.clone()).collect();
             return (all, "broadcast (all agents)".into());
         }
-        (decision.primaries, format!("broadcast · {}", decision.explanation))
+        (decision.primaries, format!("broadcast | {}", decision.explanation))
     }
 
     pub fn pick_agent(&self, view: &ChatView) -> Option<String> {
@@ -1740,7 +1740,7 @@ impl ChatPane {
             });
         });
         self.transcript
-            .push(Entry::System(format!("reading: {label} …")));
+            .push(Entry::System(format!("reading: {label} ...")));
         view.ctx_jobs.push(CtxJob { label, rx });
     }
 
@@ -1791,7 +1791,7 @@ impl ChatPane {
             }
         });
         self.transcript
-            .push(Entry::System(format!("running: {label} …")));
+            .push(Entry::System(format!("running: {label} ...")));
         view.ctx_jobs.push(CtxJob { label, rx });
     }
 
@@ -1851,7 +1851,7 @@ impl ChatPane {
             }
         });
         self.transcript
-            .push(Entry::System(format!("running: {label} …")));
+            .push(Entry::System(format!("running: {label} ...")));
         view.ctx_jobs.push(CtxJob { label, rx });
     }
 
@@ -1883,7 +1883,7 @@ impl ChatPane {
             let _ = tx.send(result);
         });
         self.transcript.push(Entry::System(format!(
-            "indexing project: {} …",
+            "indexing project: {} ...",
             root.display()
         )));
         self.index_jobs.push(IndexJob { root: root.clone(), rx });
@@ -2141,7 +2141,7 @@ impl ChatPane {
                 "{}: {} bytes{}",
                 label,
                 bytes,
-                if res.failed { " · failed" } else { " · ok" }
+                if res.failed { " | failed" } else { " | ok" }
             );
             if res.failed {
                 self.transcript.push(Entry::Error(line));
@@ -2263,11 +2263,11 @@ impl ChatPane {
             }
         }
         self.transcript
-            .push(Entry::System(format!("indexing {} …", path.display())));
+            .push(Entry::System(format!("indexing {} ...", path.display())));
         match self.index.index_repo(&path) {
             Ok(stats) => {
                 self.transcript.push(Entry::System(format!(
-                    "indexed {} file(s) ({} skipped, {} walked); {} chunk(s) added, {} removed; {} total · dir map: {} entries · {} ms",
+                    "indexed {} file(s) ({} skipped, {} walked); {} chunk(s) added, {} removed; {} total | dir map: {} entries | {} ms",
                     stats.files_indexed,
                     stats.files_skipped,
                     stats.files_walked,
@@ -2323,7 +2323,7 @@ impl ChatPane {
             let _ = tx.send(index.search(&q_owned, top_k));
         });
         self.transcript
-            .push(Entry::System(format!("searching: `{q}` …")));
+            .push(Entry::System(format!("searching: `{q}` ...")));
         view.search_jobs.push(SearchJob { query: q, rx });
     }
 
@@ -2347,7 +2347,7 @@ impl ChatPane {
             match res {
                 Ok(hits) if hits.is_empty() => {
                     self.transcript
-                        .push(Entry::System("no hits — run !index first?".into()));
+                        .push(Entry::System("no hits - run !index first?".into()));
                 }
                 Ok(hits) => {
                     self.transcript
@@ -2442,7 +2442,7 @@ impl ChatPane {
         const SHIP_BATCH_CAP: usize = 20;
         let capped = if resolved.len() > SHIP_BATCH_CAP {
             self.transcript.push(Entry::System(format!(
-                "ship: capped batch at {} of {} files — narrow the range or run !ship per file",
+                "ship: capped batch at {} of {} files - narrow the range or run !ship per file",
                 SHIP_BATCH_CAP,
                 resolved.len(),
             )));
@@ -2468,13 +2468,13 @@ impl ChatPane {
         };
         // Surface the resolution before tokens are spent.
         self.transcript.push(Entry::System(format!(
-            "ship · {} file(s) · profile: {}",
+            "ship | {} file(s) | profile: {}",
             capped.len(),
             profile.summary_line(),
         )));
         for p in &capped {
             self.transcript
-                .push(Entry::System(format!("  · {}", p.display())));
+                .push(Entry::System(format!("  - {}", p.display())));
         }
 
         // Compose the utterance. Same shape as the single-file
@@ -2558,7 +2558,7 @@ impl ChatPane {
         }
         if self.coder_run.is_some() {
             self.transcript.push(Entry::Error(
-                "coder run already in progress · `!cancel` to abort".into(),
+                "coder run already in progress | `!cancel` to abort".into(),
             ));
             return;
         }
@@ -2572,10 +2572,10 @@ impl ChatPane {
 
         let snapshot = |chat: &mut ChatPane| {
             chat.transcript.push(Entry::System(format!(
-                "  utterance · {utterance}"
+                "  utterance | {utterance}"
             )));
             chat.transcript.push(Entry::System(format!(
-                "  repo_root · {}",
+                "  repo_root | {}",
                 repo_root.display()
             )));
             for r in [&planner, &coder_role, &reviewer] {
@@ -2585,19 +2585,19 @@ impl ChatPane {
                     .clone()
                     .unwrap_or_else(|| "(none configured)".into());
                 chat.transcript.push(Entry::System(format!(
-                    "  role · {:<8} → {agent}{suffix}",
+                    "  role | {:<8} -> {agent}{suffix}",
                     r.role.label()
                 )));
             }
             let test_label = if test.command.is_empty() {
-                "(none — set [coder.test].command or add a project marker)".to_string()
+                "(none - set [coder.test].command or add a project marker)".to_string()
             } else {
-                format!("{} · {}", test.command.join(" "), test.source)
+                format!("{} | {}", test.command.join(" "), test.source)
             };
             chat.transcript
-                .push(Entry::System(format!("  test · {test_label}")));
+                .push(Entry::System(format!("  test | {test_label}")));
             chat.transcript.push(Entry::System(format!(
-                "  index · {} chunk(s); rules · {} entry(s), {} lint(s)",
+                "  index | {} chunk(s); rules | {} entry(s), {} lint(s)",
                 chat.index.chunk_count(),
                 view.rules.rule_count(),
                 view.rules.lints.len()
@@ -2606,7 +2606,7 @@ impl ChatPane {
 
         if dry {
             self.transcript.push(Entry::System(
-                "agent run · --dry · snapshot only (no agent calls)".into(),
+                "agent run | --dry | snapshot only (no agent calls)".into(),
             ));
             snapshot(self);
             return;
@@ -2615,7 +2615,7 @@ impl ChatPane {
         // Real run: validate prerequisites then dispatch the planner.
         let Some(planner_agent) = planner.agent.clone() else {
             self.transcript.push(Entry::Error(
-                "no planner agent · set [coder.roles].planner or [chat].default_routing".into(),
+                "no planner agent | set [coder.roles].planner or [chat].default_routing".into(),
             ));
             return;
         };
@@ -2629,7 +2629,7 @@ impl ChatPane {
             .unwrap_or_else(|| "(unset)".into());
         if self.index.chunk_count() == 0 {
             self.transcript.push(Entry::Error(
-                "no index yet · run !index before !agent".into(),
+                "no index yet | run !index before !agent".into(),
             ));
             return;
         }
@@ -2659,16 +2659,16 @@ impl ChatPane {
         };
 
         self.transcript.push(Entry::System(
-            "agent run · decomposing".into(),
+            "agent run | decomposing".into(),
         ));
         snapshot(self);
         if hits.is_empty() {
             self.transcript.push(Entry::System(
-                "  retrieval · no matches (planner gets utterance only)".into(),
+                "  retrieval | no matches (planner gets utterance only)".into(),
             ));
         } else {
             self.transcript
-                .push(Entry::System(format!("  retrieval · {} hit(s):", hits.len())));
+                .push(Entry::System(format!("  retrieval | {} hit(s):", hits.len())));
             for h in &hits {
                 self.transcript.push(Entry::System(format!(
                     "    {:.2}  {}:{}-{}",
@@ -2767,7 +2767,7 @@ impl ChatPane {
             Some(plan) => {
                 self.render_coder_plan(&plan);
                 self.transcript.push(Entry::System(
-                    "  confirm · y=accept · n/q=abort".into(),
+                    "  confirm | y=accept | n/q=abort".into(),
                 ));
                 if let Some(run) = self.coder_run.as_mut() {
                     run.plan = Some(plan);
@@ -2781,7 +2781,7 @@ impl ChatPane {
             }
             None => {
                 self.transcript.push(Entry::Error(
-                    "could not parse <coder-plan> JSON · check the planner's response".into(),
+                    "could not parse <coder-plan> JSON | check the planner's response".into(),
                 ));
                 self.coder_run = None;
             }
@@ -2796,14 +2796,14 @@ impl ChatPane {
         let plan = extract_plan(&body, agent);
         let Some(plan) = plan else {
             self.transcript.push(Entry::Error(
-                "coder agent returned no <plan> · skipping step".into(),
+                "coder agent returned no <plan> | skipping step".into(),
             ));
             self.advance_coder_run_step();
             return;
         };
         if plan.steps.is_empty() {
             self.transcript.push(Entry::System(
-                "step plan empty · skipping".into(),
+                "step plan empty | skipping".into(),
             ));
             self.advance_coder_run_step();
             return;
@@ -2819,7 +2819,7 @@ impl ChatPane {
         }
         let agent_owned = agent.to_string();
         self.transcript.push(Entry::System(format!(
-            "step plan · {} action(s) · launching apply",
+            "step plan | {} action(s) | launching apply",
             plan.steps.len(),
         )));
         self.start_apply_with_plan(plan, agent_owned, false);
@@ -2845,9 +2845,9 @@ impl ChatPane {
             return;
         }
         self.transcript.push(Entry::System(format!(
-            "apply ▸ {} step(s) from {agent}{}",
+            "apply > {} step(s) from {agent}{}",
             plan.steps.len(),
-            if yolo { " · yolo" } else { "" }
+            if yolo { " | yolo" } else { "" }
         )));
         self.apply = Some(ApplyState {
             plan,
@@ -2872,7 +2872,7 @@ impl ChatPane {
         }
         if aborted {
             self.transcript.push(Entry::Error(
-                "coder run · aborted during apply".into(),
+                "coder run | aborted during apply".into(),
             ));
             if let Some(run) = self.coder_run.as_ref() {
                 self.persist_run(run, "aborted-apply");
@@ -2897,7 +2897,7 @@ impl ChatPane {
         let cwd = run.repo_root.clone();
         let (tx, rx) = std::sync::mpsc::channel::<TestMsg>();
         self.transcript
-            .push(Entry::System(format!("test · running: $ {}", cmd.join(" "))));
+            .push(Entry::System(format!("test | running: $ {}", cmd.join(" "))));
         let rt = self.agents.rt().clone();
         rt.spawn(async move {
             let result = tokio::process::Command::new(
@@ -2949,9 +2949,9 @@ impl ChatPane {
                 code,
             } => {
                 let pass = code == 0;
-                let label = if pass { "✓ exit 0" } else { &format!("✗ exit {code}") };
+                let label = if pass { "ok exit 0" } else { &format!("FAIL exit {code}") };
                 self.transcript
-                    .push(Entry::System(format!("test · {label}")));
+                    .push(Entry::System(format!("test | {label}")));
                 if pass {
                     self.after_test_pass();
                     return;
@@ -2992,12 +2992,12 @@ impl ChatPane {
         if used >= max_retries {
             if fail_open {
                 self.transcript.push(Entry::System(format!(
-                    "retries · exhausted ({used}/{max_retries}) · fail_open=true · advancing"
+                    "retries | exhausted ({used}/{max_retries}) | fail_open=true | advancing"
                 )));
                 self.advance_coder_run_step();
             } else {
                 self.transcript.push(Entry::Error(format!(
-                    "retries · exhausted ({used}/{max_retries}) · fail_open=false · aborting run"
+                    "retries | exhausted ({used}/{max_retries}) | fail_open=false | aborting run"
                 )));
                 self.coder_run = None;
             }
@@ -3031,7 +3031,7 @@ impl ChatPane {
             max_retries,
         });
         self.transcript.push(Entry::System(format!(
-            "retry · {}/{} · re-dispatching {coder_agent}",
+            "retry | {}/{} | re-dispatching {coder_agent}",
             used + 1,
             max_retries
         )));
@@ -3075,7 +3075,7 @@ impl ChatPane {
         };
         if self.config.agent(&reviewer_agent).is_none() {
             self.transcript.push(Entry::System(format!(
-                "reviewer · {reviewer_agent} not configured · skipping"
+                "reviewer | {reviewer_agent} not configured | skipping"
             )));
             self.advance_coder_run_step();
             return;
@@ -3106,7 +3106,7 @@ impl ChatPane {
         });
 
         self.transcript
-            .push(Entry::System(format!("reviewer · {reviewer_agent}")));
+            .push(Entry::System(format!("reviewer | {reviewer_agent}")));
         if let Err(e) = self.agents.prompt(
             &reviewer_agent,
             prompt_text,
@@ -3126,7 +3126,7 @@ impl ChatPane {
     fn handle_reviewer_done(&mut self) {
         // Reviewer notes already streamed into the transcript; advance.
         self.transcript
-            .push(Entry::System("reviewer · advisory only · advancing".into()));
+            .push(Entry::System("reviewer | advisory only | advancing".into()));
         self.advance_coder_run_step();
     }
 
@@ -3159,7 +3159,7 @@ impl ChatPane {
             }
             let idx = run.step_index;
             self.transcript.push(Entry::System(format!(
-                "step {}/{} · skipped (user)",
+                "step {}/{} | skipped (user)",
                 idx + 1,
                 total
             )));
@@ -3178,14 +3178,14 @@ impl ChatPane {
         };
         let Some(coder_agent) = run.coder_agent.clone() else {
             self.transcript.push(Entry::Error(
-                "no coder agent · set [coder.roles].coder".into(),
+                "no coder agent | set [coder.roles].coder".into(),
             ));
             self.coder_run = None;
             return;
         };
 
         let header = format!(
-            "step {}/{} · [{}] {}",
+            "step {}/{} | [{}] {}",
             run.step_index + 1,
             plan.steps.len(),
             step.intent.label(),
@@ -3256,7 +3256,7 @@ impl ChatPane {
         self.persist_run(&run, "completed");
         let total = run.plan.as_ref().map(|p| p.steps.len()).unwrap_or(0);
         self.transcript.push(Entry::System(format!(
-            "coder run · complete · {total} step(s) · {} file(s) touched",
+            "coder run | complete | {total} step(s) | {} file(s) touched",
             run.touched_files.len(),
         )));
 
@@ -3278,13 +3278,13 @@ impl ChatPane {
                     continue;
                 }
                 self.transcript.push(Entry::System(format!(
-                    "lint · {} · {} finding(s)",
+                    "lint | {} | {} finding(s)",
                     rel,
                     findings.len()
                 )));
                 for f in findings {
                     let line = format!(
-                        "  {} [{}] :{} — {}",
+                        "  {} [{}] :{} - {}",
                         f.severity.label(),
                         f.rule,
                         f.line,
@@ -3299,7 +3299,7 @@ impl ChatPane {
             }
             if total_findings == 0 {
                 self.transcript
-                    .push(Entry::System("native lint · no findings".into()));
+                    .push(Entry::System("native lint | no findings".into()));
             }
         }
         self.transcript.push(Entry::System(format!(
@@ -3311,7 +3311,7 @@ impl ChatPane {
     fn cmd_skip(&mut self, rest: &[&str]) {
         let Some(run) = self.coder_run.as_ref() else {
             self.transcript.push(Entry::Error(
-                "no coder run · use `!agent <utterance>` first".into(),
+                "no coder run | use `!agent <utterance>` first".into(),
             ));
             return;
         };
@@ -3434,7 +3434,7 @@ impl ChatPane {
         let dag = kludge_agents::coder::step_dag::analyze(plan);
         let parallel_note = if dag.parallel_group_count() > 0 {
             format!(
-                " · {} group(s), max {} parallel",
+                " | {} group(s), max {} parallel",
                 dag.groups.len(),
                 dag.max_group_size()
             )
@@ -3442,7 +3442,7 @@ impl ChatPane {
             String::new()
         };
         self.transcript.push(Entry::System(format!(
-            "plan ▸ {} · {} step(s) · {} runnable · conf {:.2}{}",
+            "plan > {} | {} step(s) | {} runnable | conf {:.2}{}",
             summary,
             plan.steps.len(),
             runnable,
@@ -3452,7 +3452,7 @@ impl ChatPane {
         for (i, step) in plan.steps.iter().enumerate() {
             let n = i + 1;
             let targets = if step.target_files.is_empty() {
-                "—".to_string()
+                "-".to_string()
             } else {
                 step.target_files
                     .iter()
@@ -3461,18 +3461,18 @@ impl ChatPane {
                     .join(", ")
             };
             let prefix = if skipped.contains(&n) {
-                "  · [skipped]"
+                "  - [skipped]"
             } else {
                 "  "
             };
             // Only surface a group tag when there's actual
             // parallelism — single-step groups would just be noise.
             let group_tag = match dag.group_of(i) {
-                Some(g) if dag.parallel_group_count() > 0 => format!(" «g{}»", g + 1),
+                Some(g) if dag.parallel_group_count() > 0 => format!(" [g{}]", g + 1),
                 _ => String::new(),
             };
             self.transcript.push(Entry::System(format!(
-                "{prefix}{:>2}.{group_tag} [{}] {} — {}",
+                "{prefix}{:>2}.{group_tag} [{}] {} - {}",
                 n,
                 step.intent.label(),
                 targets,
@@ -3485,7 +3485,7 @@ impl ChatPane {
         }
         if !skipped.is_empty() {
             self.transcript.push(Entry::System(
-                "  ! skip / !unskip <n> [n...] · !unskip all".into(),
+                "  ! skip / !unskip <n> [n...] | !unskip all".into(),
             ));
         }
     }
@@ -3500,7 +3500,7 @@ impl ChatPane {
         match choice {
             CoderChoice::No => {
                 self.transcript
-                    .push(Entry::System("coder run · aborted".into()));
+                    .push(Entry::System("coder run | aborted".into()));
                 if let Some(run) = self.coder_run.as_ref() {
                     self.persist_run(run, "aborted-confirm");
                 }
@@ -3514,20 +3514,20 @@ impl ChatPane {
                     .unwrap_or(0);
                 if count == 0 {
                     self.transcript.push(Entry::System(
-                        "coder run · plan empty · nothing to do".into(),
+                        "coder run | plan empty | nothing to do".into(),
                     ));
                     self.coder_run = None;
                     return;
                 }
                 if run.coder_agent.is_none() {
                     self.transcript.push(Entry::Error(
-                        "no coder agent · set [coder.roles].coder · aborting".into(),
+                        "no coder agent | set [coder.roles].coder | aborting".into(),
                     ));
                     self.coder_run = None;
                     return;
                 }
                 self.transcript.push(Entry::System(format!(
-                    "coder run · accepted · executing {count} step(s)"
+                    "coder run | accepted | executing {count} step(s)"
                 )));
                 if let Some(run) = self.coder_run.as_mut() {
                     run.step_index = 0;
@@ -3547,7 +3547,7 @@ impl ChatPane {
         }
         if view.rules.sources.is_empty() {
             self.transcript.push(Entry::System(
-                "no rules.toml found · ~/.kludge/rules.toml or <repo>/.kludge/rules.toml".into(),
+                "no rules.toml found | ~/.kludge/rules.toml or <repo>/.kludge/rules.toml".into(),
             ));
             return;
         }
@@ -3563,7 +3563,7 @@ impl ChatPane {
         )));
         for (section, items) in &view.rules.sections {
             self.transcript
-                .push(Entry::System(format!("  [{}] · {} entry(ies)", section, items.len())));
+                .push(Entry::System(format!("  [{}] | {} entry(ies)", section, items.len())));
         }
         for lint in &view.rules.lints {
             self.transcript.push(Entry::System(format!(
@@ -3577,7 +3577,7 @@ impl ChatPane {
     fn cmd_lint(&mut self, rest: &[&str], view: &ChatView) {
         if view.rules.lints.is_empty() {
             self.transcript.push(Entry::System(
-                "no lints loaded · add [[lints]] to rules.toml".into(),
+                "no lints loaded | add [[lints]] to rules.toml".into(),
             ));
             return;
         }
@@ -3610,17 +3610,17 @@ impl ChatPane {
         let findings = view.rules.lint_file(&rel, &content);
         if findings.is_empty() {
             self.transcript
-                .push(Entry::System(format!("no findings · {}", rel)));
+                .push(Entry::System(format!("no findings | {}", rel)));
             return;
         }
         self.transcript.push(Entry::System(format!(
-            "{} finding(s) · {}",
+            "{} finding(s) | {}",
             findings.len(),
             rel
         )));
         for f in findings {
             let line = format!(
-                "  {} [{}] {}:{} — {}",
+                "  {} [{}] {}:{} - {}",
                 f.severity.label(),
                 f.rule,
                 f.path,
@@ -3652,7 +3652,7 @@ impl ChatPane {
             self.muted.insert(name.clone());
         }
         self.transcript
-            .push(Entry::System(format!("cancel sent → {}", live.join(", "))));
+            .push(Entry::System(format!("cancel sent -> {}", live.join(", "))));
     }
 
     fn cmd_transcripts(&mut self) {
@@ -3673,7 +3673,7 @@ impl ChatPane {
             names.len()
         )));
         for n in names {
-            self.transcript.push(Entry::System(format!("  · {n}")));
+            self.transcript.push(Entry::System(format!("  - {n}")));
         }
     }
 
@@ -3703,7 +3703,7 @@ impl ChatPane {
                 )));
             }
             None => self.transcript.push(Entry::Error(format!(
-                "unknown strategy: {target} · expected first-good | vote | none | auto"
+                "unknown strategy: {target} - expected first-good | vote | none | auto"
             ))),
         }
     }
@@ -3744,9 +3744,9 @@ impl ChatPane {
         }
 
         self.transcript.push(Entry::System(format!(
-            "apply ▸ {} step(s) from {agent}{}",
+            "apply > {} step(s) from {agent}{}",
             plan.steps.len(),
-            if yolo { " · yolo" } else { "" }
+            if yolo { " | yolo" } else { "" }
         )));
 
         self.apply = Some(ApplyState {
@@ -3783,7 +3783,7 @@ impl ChatPane {
                     } else {
                         state.phase = ApplyPhase::AwaitConfirm;
                         self.transcript.push(Entry::System(
-                            "  → confirm: y=run · n=skip · a=yolo · q=abort".into(),
+                            "  -> confirm: y=run | n=skip | a=yolo | q=abort".into(),
                         ));
                         return;
                     }
@@ -3811,7 +3811,7 @@ impl ChatPane {
             (ApplyPhase::AwaitConfirm, ApplyChoice::No) => {
                 state.summary.skipped += 1;
                 self.transcript
-                    .push(Entry::System("  · skipped".into()));
+                    .push(Entry::System("  - skipped".into()));
                 state.cursor += 1;
                 state.phase = ApplyPhase::BeforeStep;
                 self.advance_apply();
@@ -3838,7 +3838,7 @@ impl ChatPane {
             StepKind::Run | StepKind::Test => {
                 let Some(cmd) = step.command.as_ref() else {
                     self.transcript.push(Entry::Error(
-                        "  · run step has no `command` field".into(),
+                        "  - run step has no `command` field".into(),
                     ));
                     state.summary.failed += 1;
                     state.cursor += 1;
@@ -3848,7 +3848,7 @@ impl ChatPane {
                 let cmd = cmd.clone();
                 let (tx, rx) = std::sync::mpsc::channel::<ApplyMsg>();
                 self.transcript
-                    .push(Entry::System(format!("  · running: $ {cmd}")));
+                    .push(Entry::System(format!("  - running: $ {cmd}")));
                 let rt = self.agents.rt().clone();
                 rt.spawn(async move {
                     match tokio::process::Command::new("sh")
@@ -3874,7 +3874,7 @@ impl ChatPane {
             StepKind::Edit => {
                 let Some(target) = step.target.as_ref() else {
                     self.transcript.push(Entry::Error(
-                        "  · edit step has no `target` field".into(),
+                        "  - edit step has no `target` field".into(),
                     ));
                     state.summary.failed += 1;
                     state.cursor += 1;
@@ -3883,7 +3883,7 @@ impl ChatPane {
                 };
                 let Some(content) = step.content.as_ref() else {
                     self.transcript.push(Entry::Error(
-                        "  · edit step has no `content` field".into(),
+                        "  - edit step has no `content` field".into(),
                     ));
                     state.summary.failed += 1;
                     state.cursor += 1;
@@ -3898,7 +3898,7 @@ impl ChatPane {
                     Ok(()) => {
                         state.summary.executed += 1;
                         self.transcript.push(Entry::System(format!(
-                            "  · wrote {} bytes → {}",
+                            "  - wrote {} bytes -> {}",
                             content.len(),
                             path.display()
                         )));
@@ -3906,7 +3906,7 @@ impl ChatPane {
                     Err(e) => {
                         state.summary.failed += 1;
                         self.transcript
-                            .push(Entry::Error(format!("  · write failed: {e}")));
+                            .push(Entry::Error(format!("  - write failed: {e}")));
                     }
                 }
                 state.cursor += 1;
@@ -3919,14 +3919,14 @@ impl ChatPane {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "(no target)".into());
                 self.transcript
-                    .push(Entry::System(format!("  · noted read: {target}")));
+                    .push(Entry::System(format!("  - noted read: {target}")));
                 state.summary.executed += 1;
                 state.cursor += 1;
                 state.phase = ApplyPhase::BeforeStep;
             }
             StepKind::Question => {
                 self.transcript.push(Entry::System(format!(
-                    "  · question: {}",
+                    "  - question: {}",
                     step.description
                 )));
                 state.summary.executed += 1;
@@ -3935,7 +3935,7 @@ impl ChatPane {
             }
             StepKind::Other => {
                 self.transcript.push(Entry::System(
-                    "  · skipped (kind=other; nothing to execute)".into(),
+                    "  - skipped (kind=other; nothing to execute)".into(),
                 ));
                 state.summary.skipped += 1;
                 state.cursor += 1;
@@ -3971,8 +3971,8 @@ impl ChatPane {
                     state.summary.failed += 1;
                 }
                 self.transcript.push(Entry::System(format!(
-                    "  · exit {code}{}",
-                    if success { " ✓" } else { " ✗" }
+                    "  - exit {code}{}",
+                    if success { " ok" } else { " FAIL" }
                 )));
                 if !stdout.trim().is_empty() {
                     for l in stdout.lines() {
@@ -3988,7 +3988,7 @@ impl ChatPane {
             ApplyMsg::RunError(e) => {
                 state.summary.failed += 1;
                 self.transcript
-                    .push(Entry::Error(format!("  · spawn failed: {e}")));
+                    .push(Entry::Error(format!("  - spawn failed: {e}")));
             }
         }
         state.cursor += 1;
@@ -4005,7 +4005,7 @@ impl ChatPane {
                 "apply complete"
             };
             self.transcript.push(Entry::System(format!(
-                "{verb} ▸ {} ok · {} skipped · {} failed",
+                "{verb} > {} ok | {} skipped | {} failed",
                 s.executed, s.skipped, s.failed
             )));
         }
@@ -4043,17 +4043,17 @@ impl ChatPane {
             "!tree                show the directory map captured by the last !index",
             "!rules [reload]      list (or reload) merged rules + lint count",
             "!lint <path>         run native lints over a single file",
-            "!agent [--dry] <utt> coder loop: plan → per-step generate → !apply-style confirm + run",
+            "!agent [--dry] <utt> coder loop: plan -> per-step generate -> !apply-style confirm + run",
             "!skip [n...] / !unskip [n... | all]   mark / unmark steps from the pending plan",
             "!usage / !cost       per-agent token totals (session)",
             "!runs                list persisted coder runs (newest first)",
             "!run <id>            dump one persisted run in full",
             "!resume [id]         resume an in-flight coder run (default: newest)",
             "!plan-deps           dump the current plan's step-dependency groups",
-            "!ship <path…>|--modified|--staged|--since <ref>|--last <N>",
+            "!ship <path...>|--modified|--staged|--since <ref>|--last <N>",
             "                     test+format pass; explicit paths or git-range batch (cap 20)",
             "!norag <prompt>      one-shot: skip RAG augmentation for this turn",
-            "scroll: ↑/↓ line · PgUp/PgDn page · Home top · End follow",
+            "scroll: Up/Down line | PgUp/PgDn page | Home top | End follow",
         ];
         for l in lines {
             self.transcript.push(Entry::System(l.into()));
@@ -4153,7 +4153,7 @@ impl ChatPane {
         }
         if runs.len() > 20 {
             self.transcript.push(Entry::System(format!(
-                "  … {} more",
+                "  ... {} more",
                 runs.len() - 20
             )));
         }
@@ -4195,7 +4195,7 @@ impl ChatPane {
             return;
         };
         self.transcript.push(Entry::System(format!(
-            "run {}  · status: {}  · {} → {}",
+            "run {}  | status: {}  | {} -> {}",
             r.run_id,
             r.status,
             fmt_ts(r.started_at),
@@ -4206,7 +4206,7 @@ impl ChatPane {
         self.transcript
             .push(Entry::System(format!("  repo:      {}", r.repo_root)));
         self.transcript.push(Entry::System(format!(
-            "  agents:    planner={} · coder={} · reviewer={}",
+            "  agents:    planner={} | coder={} | reviewer={}",
             r.planner_agent,
             r.coder_agent.as_deref().unwrap_or("-"),
             r.reviewer_agent.as_deref().unwrap_or("-"),
@@ -4246,7 +4246,7 @@ impl ChatPane {
     fn cmd_resume(&mut self, rest: &[&str], view: &ChatView) {
         if self.coder_run.is_some() {
             self.transcript.push(Entry::Error(
-                "a coder run is already in progress · abort it first (n/q at confirm)".into(),
+                "a coder run is already in progress | abort it first (n/q at confirm)".into(),
             ));
             return;
         }
@@ -4264,14 +4264,14 @@ impl ChatPane {
         };
         if record.status != RUN_STATUS_IN_FLIGHT {
             self.transcript.push(Entry::Error(format!(
-                "run {} is terminal (status: {}) · nothing to resume",
+                "run {} is terminal (status: {}) | nothing to resume",
                 record.run_id, record.status
             )));
             return;
         }
         let Some(plan) = record.plan_full.clone() else {
             self.transcript.push(Entry::Error(format!(
-                "run {} has no saved plan (pre-12/2 record) · cannot resume",
+                "run {} has no saved plan (pre-12/2 record) | cannot resume",
                 record.run_id
             )));
             return;
@@ -4279,7 +4279,7 @@ impl ChatPane {
         let total = plan.steps.len();
         let resume_step = record.step_index.min(total.saturating_sub(1));
         self.transcript.push(Entry::System(format!(
-            "resuming run {} · step {}/{} · phase: {}",
+            "resuming run {} | step {}/{} | phase: {}",
             record.run_id,
             resume_step + 1,
             total,
@@ -4327,7 +4327,7 @@ impl ChatPane {
             Some(p) => p,
             None => {
                 self.transcript.push(Entry::Error(
-                    "no active plan · run !agent <utterance> first".into(),
+                    "no active plan | run !agent <utterance> first".into(),
                 ));
                 return;
             }
@@ -4335,11 +4335,11 @@ impl ChatPane {
         let dag = kludge_agents::coder::step_dag::analyze(&plan);
         if dag.groups.is_empty() {
             self.transcript
-                .push(Entry::System("plan-deps · (empty plan)".into()));
+                .push(Entry::System("plan-deps | (empty plan)".into()));
             return;
         }
         self.transcript.push(Entry::System(format!(
-            "plan-deps · {} group(s) · max parallel: {}",
+            "plan-deps | {} group(s) | max parallel: {}",
             dag.groups.len(),
             dag.max_group_size(),
         )));
@@ -4356,7 +4356,7 @@ impl ChatPane {
                     None => continue,
                 };
                 let targets = if step.target_files.is_empty() {
-                    "—".to_string()
+                    "-".to_string()
                 } else {
                     step.target_files
                         .iter()
@@ -4365,7 +4365,7 @@ impl ChatPane {
                         .join(", ")
                 };
                 self.transcript.push(Entry::System(format!(
-                    "    step {:>2} [{}] {} — {}",
+                    "    step {:>2} [{}] {} - {}",
                     member + 1,
                     step.intent.label(),
                     targets,
@@ -4375,11 +4375,11 @@ impl ChatPane {
         }
         if dag.parallel_group_count() == 0 {
             self.transcript.push(Entry::System(
-                "  no parallelism available · every step depends on its predecessor".into(),
+                "  no parallelism available | every step depends on its predecessor".into(),
             ));
         } else {
             self.transcript.push(Entry::System(
-                "  note: dispatch still runs serially today · groups are the planned parallelism unit"
+                "  note: dispatch still runs serially today | groups are the planned parallelism unit"
                     .into(),
             ));
         }
@@ -4434,7 +4434,7 @@ impl ChatPane {
         }
         let s = if in_flight.len() == 1 { "" } else { "s" };
         self.transcript.push(Entry::System(format!(
-            "found {} in-flight coder run{s} · !resume [id] to continue · !runs to list",
+            "found {} in-flight coder run{s} | !resume [id] to continue | !runs to list",
             in_flight.len()
         )));
         for r in in_flight.iter().take(3) {
@@ -4455,7 +4455,7 @@ impl ChatPane {
     fn cmd_usage(&mut self) {
         if self.usage_by_agent.is_empty() {
             self.transcript.push(Entry::System(
-                "no usage yet — send a prompt first".into(),
+                "no usage yet - send a prompt first".into(),
             ));
             return;
         }
@@ -4484,7 +4484,7 @@ impl ChatPane {
         let listing = self.agents.list();
         if listing.is_empty() {
             self.transcript.push(Entry::System(
-                "no agents configured — edit ~/.kludge/config.toml".into(),
+                "no agents configured - edit ~/.kludge/config.toml".into(),
             ));
             return;
         }
@@ -4500,7 +4500,7 @@ impl ChatPane {
         view.broadcast_next = !view.broadcast_next;
         if view.broadcast_next {
             self.transcript.push(Entry::System(
-                "broadcast: armed — next prompt fans out to every matching agent".into(),
+                "broadcast: armed - next prompt fans out to every matching agent".into(),
             ));
         } else {
             self.transcript
@@ -4587,7 +4587,7 @@ impl ChatPane {
                 let snap = self.sysmon.snapshot();
                 let body = render_process_snapshot(&snap);
                 let label = format!(
-                    "process snapshot · {} procs · CPU {:.1}% · Mem {:.1}%",
+                    "process snapshot | {} procs | CPU {:.1}% | Mem {:.1}%",
                     snap.processes.len().min(10),
                     snap.cpu_total,
                     snap.mem_pct
@@ -4601,7 +4601,7 @@ impl ChatPane {
             'x' => self.cmd_detach(view),
             '?' => {
                 self.transcript.push(Entry::System(
-                    "@-picker — p: process snapshot · @: toggle sticky · x: clear queued · ?: this help · Esc: cancel".into(),
+                    "@-picker - p: process snapshot | @: toggle sticky | x: clear queued | ?: this help | Esc: cancel".into(),
                 ));
             }
             other => {
@@ -4618,7 +4618,7 @@ impl ChatPane {
                 .push(Entry::System("active tab provided no chat context".into())),
             Some(c) => {
                 self.transcript.push(Entry::System(format!(
-                    "context · {} · {}",
+                    "context | {} | {}",
                     c.kind, c.summary
                 )));
                 for a in &c.attachments {
@@ -4647,7 +4647,7 @@ impl ChatPane {
         view.rules = rules;
         let default = self.config.default_agent().unwrap_or_else(|| "(none)".into());
         self.transcript.push(Entry::System(format!(
-            "config reloaded · default agent: {default} · router: {} · {} rule(s) · {} lint(s)",
+            "config reloaded | default agent: {default} | router: {} | {} rule(s) | {} lint(s)",
             self.config.router.mode,
             view.rules.rule_count(),
             view.rules.lints.len(),
@@ -4716,10 +4716,10 @@ fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
                     .take(80)
                     .collect::<String>();
                 let suffix = if body.is_empty() {
-                    "(suppressed — winner picked before any tokens arrived)".to_string()
+                    "(suppressed - winner picked before any tokens arrived)".to_string()
                 } else {
                     format!(
-                        "(collapsed · {} chars hidden) {}",
+                        "(collapsed | {} chars hidden) {}",
                         body.len().saturating_sub(preview.len()),
                         preview
                     )
@@ -4744,7 +4744,7 @@ fn entry_lines(entry: &Entry) -> Vec<Line<'static>> {
                 {
                     lines.push(Line::from(Span::styled(
                         format!(
-                            "  tokens: {} in · {} out · {} total",
+                            "  tokens: {} in | {} out | {} total",
                             fmt_tokens(u.input_tokens),
                             fmt_tokens(u.output_tokens),
                             fmt_tokens(u.total())
@@ -4770,15 +4770,15 @@ fn broadcast_badge_line(agent: &str, role: BroadcastRole) -> Line<'static> {
     let label = bot_label(agent);
     match role {
         BroadcastRole::Pending => Line::from(Span::styled(
-            format!("[broadcast · {label} · pending]"),
+            format!("[broadcast | {label} | pending]"),
             Style::default().fg(Color::LightYellow).italic(),
         )),
         BroadcastRole::Winner => Line::from(Span::styled(
-            format!("[winner · {label}]"),
+            format!("[winner | {label}]"),
             Style::default().fg(Color::Black).bg(Color::LightGreen).bold(),
         )),
         BroadcastRole::Loser => Line::from(Span::styled(
-            format!("[loser · {label} · superseded]"),
+            format!("[loser | {label} | superseded]"),
             Style::default().fg(Color::DarkGray).italic(),
         )),
     }
@@ -4802,7 +4802,7 @@ fn plan_card_lines(plan: &Plan) -> Vec<Line<'static>> {
     };
     let mut header_spans = vec![
         Span::styled(
-            "  plan ▸ ",
+            "  plan > ",
             Style::default().fg(Color::LightCyan).bold(),
         ),
         Span::styled(
@@ -4815,7 +4815,7 @@ fn plan_card_lines(plan: &Plan) -> Vec<Line<'static>> {
         ),
     ];
     let meta = format!(
-        "  · {} step(s) · conf {:.2} · {source_tag}",
+        "  - {} step(s) | conf {:.2} | {source_tag}",
         plan.steps.len(),
         plan.confidence
     );
@@ -4830,7 +4830,7 @@ fn plan_card_lines(plan: &Plan) -> Vec<Line<'static>> {
             .target
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "—".into());
+            .unwrap_or_else(|| "-".into());
         let mut spans = vec![
             Span::styled(
                 format!("    {:>2}. ", i + 1),
@@ -4844,7 +4844,7 @@ fn plan_card_lines(plan: &Plan) -> Vec<Line<'static>> {
         ];
         if !step.description.is_empty() {
             spans.push(Span::styled(
-                format!(" — {}", step.description),
+                format!(" - {}", step.description),
                 Style::default().fg(Color::Gray),
             ));
         }
@@ -5073,7 +5073,7 @@ fn parse_ship_args(rest: &[&str]) -> Result<ShipArgs, String> {
         (None, false) => ShipSource::Paths(paths),
         (None, true) => {
             return Err(
-                "ship: usage — !ship <path…> | --modified | --staged | --since <ref> | --last <N>".into(),
+                "ship: usage - !ship <path...> | --modified | --staged | --since <ref> | --last <N>".into(),
             );
         }
     };
@@ -5259,7 +5259,7 @@ fn truncate_tree(text: &str, max_lines: usize) -> String {
     }
     let head = lines[..max_lines].join("\n");
     format!(
-        "{head}\n… ({} more entries — full map persisted in the index)",
+        "{head}\n... ({} more entries - full map persisted in the index)",
         lines.len() - max_lines
     )
 }
@@ -5270,7 +5270,7 @@ fn clip(s: &str, max: usize) -> String {
     }
     let mut out = s[..max].to_string();
     out.push_str(&format!(
-        "\n… (truncated at {} bytes; original {} bytes)",
+        "\n... (truncated at {} bytes; original {} bytes)",
         max,
         s.len()
     ));
@@ -5294,9 +5294,9 @@ fn step_preview_lines(idx: usize, step: &kludge_agents::plan::PlanStep) -> Vec<S
         .target
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "—".into());
+        .unwrap_or_else(|| "-".into());
     let mut out = vec![format!(
-        " [{}] [{}] {} — {}",
+        " [{}] [{}] {} - {}",
         idx + 1,
         step.kind.label(),
         target,
@@ -5344,7 +5344,7 @@ fn unified_diff_lines(old: &str, new: &str, ctx: usize) -> Vec<String> {
         }
     }
     if out.is_empty() && (!old.is_empty() || !new.is_empty()) {
-        out.push("(no diff — file unchanged)".into());
+        out.push("(no diff - file unchanged)".into());
     }
     out
 }
@@ -5395,9 +5395,9 @@ fn attachment_line(a: &Attachment) -> String {
             None => format!("  attach: file {}", path.display()),
         },
         Attachment::Text { label, body } => {
-            format!("  attach: text · {label} · {} bytes", body.len())
+            format!("  attach: text | {label} | {} bytes", body.len())
         }
-        Attachment::Json { label, .. } => format!("  attach: json · {label}"),
+        Attachment::Json { label, .. } => format!("  attach: json | {label}"),
     }
 }
 
@@ -5425,7 +5425,7 @@ fn shorten_status(s: &str) -> String {
 /// `chrono` — kludge's history view doesn't need timezones.
 fn fmt_ts(ts: i64) -> String {
     if ts <= 0 {
-        return "—".into();
+        return "-".into();
     }
     // Days since epoch + seconds in the current day.
     let total_secs = ts as u64;

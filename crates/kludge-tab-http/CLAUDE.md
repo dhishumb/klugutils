@@ -63,7 +63,7 @@ a streaming transcript:
 - `> sent` — outbound text frames.
 - `< received` — inbound text frames (binary surfaces as
   `<binary N bytes>`).
-- `· system` — connect / open / close / error status changes.
+- `- system` — connect / open / close / error status changes.
 
 | Key       | Action (in WS response pane)                    |
 | --------- | ----------------------------------------------- |

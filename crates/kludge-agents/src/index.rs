@@ -386,7 +386,7 @@ impl Index {
     pub fn directory_map_text(&self) -> String {
         let map = match self.load_dir_map() {
             Some(m) if !m.files.is_empty() => m,
-            _ => return String::from("(no index yet — run !index)"),
+            _ => return String::from("(no index yet - run !index)"),
         };
         let mut out = String::new();
         out.push_str(&map.root);

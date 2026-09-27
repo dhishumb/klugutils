@@ -1343,7 +1343,7 @@ impl HttpTab {
     fn save_current(&mut self) {
         let Some(SidebarRef::Request { col, req }) = self.current else {
             self.set_status(
-                "no current request — focus sidebar and press 'a'".into(),
+                "no current request - focus sidebar and press 'a'".into(),
                 StatusKind::Info,
             );
             return;
@@ -1384,7 +1384,7 @@ impl HttpTab {
     fn start_new_request(&mut self) {
         if self.collections.is_empty() {
             self.set_status(
-                "no collection — press 'A' to create one first".into(),
+                "no collection - press 'A' to create one first".into(),
                 StatusKind::Info,
             );
             return;
@@ -1430,7 +1430,7 @@ impl HttpTab {
         let result = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(&text));
         match result {
             Ok(()) => self.set_status(
-                format!("yanked {} · {}", part.label(), shorten_for_status(&text)),
+                format!("yanked {} | {}", part.label(), shorten_for_status(&text)),
                 StatusKind::Info,
             ),
             Err(e) => self.set_status(
@@ -1497,7 +1497,7 @@ impl HttpTab {
         self.dirty = true;
         self.set_status(
             format!(
-                "curl imported · {} {} · {} header(s) · {} param(s)",
+                "curl imported | {} {} | {} header(s) | {} param(s)",
                 METHODS[self.method_idx],
                 if self.url.is_empty() { "(no url)" } else { self.url.as_str() },
                 self.headers.len(),
@@ -1510,7 +1510,7 @@ impl HttpTab {
     fn cycle_active_env(&mut self) {
         if self.envs.is_empty() {
             self.set_status(
-                "no envs — press 'v' to create one".into(),
+                "no envs - press 'v' to create one".into(),
                 StatusKind::Info,
             );
             return;
@@ -1719,7 +1719,7 @@ impl HttpTab {
                         let _ = self.kv.flush();
                         self.refresh_collections();
                         self.select_collection(&new_name);
-                        self.set_status(format!("renamed → {new_name}"), StatusKind::Info);
+                        self.set_status(format!("renamed -> {new_name}"), StatusKind::Info);
                     }
                     SidebarRef::Request { col, req } => {
                         if col >= self.collections.len()
@@ -1753,7 +1753,7 @@ impl HttpTab {
                         }
                         self.refresh_collections();
                         self.select_request(col, &new_name);
-                        self.set_status(format!("renamed → {new_name}"), StatusKind::Info);
+                        self.set_status(format!("renamed -> {new_name}"), StatusKind::Info);
                     }
                 }
             }
@@ -2083,7 +2083,7 @@ impl HttpTab {
             KvWhich::Vars => {
                 let Some(i) = self.active_env else {
                     self.set_status(
-                        "no active env — press 'v' to create one".into(),
+                        "no active env - press 'v' to create one".into(),
                         StatusKind::Info,
                     );
                     return;
@@ -2109,7 +2109,7 @@ impl HttpTab {
             KvWhich::CollectionVars => {
                 let Some(idx) = self.active_collection_idx() else {
                     self.set_status(
-                        "no collection · load a request first (or select one in the sidebar)".into(),
+                        "no collection | load a request first (or select one in the sidebar)".into(),
                         StatusKind::Info,
                     );
                     return;
@@ -3621,7 +3621,7 @@ impl HttpTab {
         self.ws_session = Some(WsSession {
             url,
             status: WsStatus::Connecting,
-            messages: vec![WsMessage::System("connecting…".into())],
+            messages: vec![WsMessage::System("connecting...".into())],
             outbound_tx: Some(outbound_tx),
             rx: server_rx,
             input: String::new(),
@@ -3642,7 +3642,7 @@ impl HttpTab {
                 Ok(WsServerMsg::Status(status)) => {
                     changed = true;
                     let label = match &status {
-                        WsStatus::Connecting => "connecting…".to_string(),
+                        WsStatus::Connecting => "connecting...".to_string(),
                         WsStatus::Open => "open".into(),
                         WsStatus::Closed(detail) => format!("closed ({detail})"),
                         WsStatus::Error(e) => format!("error: {e}"),
@@ -3707,7 +3707,7 @@ impl HttpTab {
                 } => {
                     self.set_status(
                         format!(
-                            "{} {} · {} ms",
+                            "{} {} | {} ms",
                             response.status, response.status_text, response.elapsed_ms
                         ),
                         StatusKind::Info,
@@ -3793,7 +3793,7 @@ impl HttpTab {
     fn start_oauth_authorize(&mut self) {
         if !matches!(self.auth.oauth.grant, OAuthGrant::AuthorizationCode) {
             self.set_status(
-                "oauth: 'g' is for Authorization code · press `f` to fetch tokens".into(),
+                "oauth: 'g' is for Authorization code | press `f` to fetch tokens".into(),
                 StatusKind::Info,
             );
             return;
@@ -3840,9 +3840,9 @@ impl HttpTab {
             Err(_) => false,
         };
         let msg = if copied {
-            format!("oauth: auth URL copied to clipboard · {}", full)
+            format!("oauth: auth URL copied to clipboard | {}", full)
         } else {
-            format!("oauth: open in browser → {}", full)
+            format!("oauth: open in browser -> {}", full)
         };
         self.set_status(msg, StatusKind::Info);
     }
@@ -4146,7 +4146,7 @@ impl Tab for HttpTab {
         if self.history_open {
             return vec![
                 ("j/k", "nav"),
-                ("⏎", "load"),
+                ("Enter", "load"),
                 ("d", "delete"),
                 ("'/Esc", "close"),
             ];
@@ -4166,30 +4166,30 @@ impl Tab for HttpTab {
                 | EditTarget::AuthBasicPassword
                 | EditTarget::AuthApiKeyName
                 | EditTarget::AuthApiKeyValue => {
-                    vec![("Esc/⏎", "stop"), ("type", "input")]
+                    vec![("Esc/Enter", "stop"), ("type", "input")]
                 }
                 EditTarget::Body
                 | EditTarget::BodyVariables
                 | EditTarget::PreScript
                 | EditTarget::PostScript => {
-                    vec![("Esc", "stop"), ("⏎", "newline"), ("type", "input")]
+                    vec![("Esc", "stop"), ("Enter", "newline"), ("type", "input")]
                 }
                 EditTarget::KvCell { .. } => vec![
-                    ("Esc/⏎", "stop"),
+                    ("Esc/Enter", "stop"),
                     ("Tab", "swap k/v"),
                     ("type", "input"),
                 ],
                 EditTarget::MultipartCell { .. } => vec![
-                    ("Esc/⏎", "stop"),
+                    ("Esc/Enter", "stop"),
                     ("Tab", "next column"),
                     ("type", "input"),
                 ],
                 EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => vec![
-                    ("Esc/⏎", "stop"),
+                    ("Esc/Enter", "stop"),
                     ("digits", "input"),
-                    ("⌫", "del digit"),
+                    ("Bksp", "del digit"),
                 ],
-                EditTarget::OAuth(_) => vec![("Esc/⏎", "stop"), ("type", "input")],
+                EditTarget::OAuth(_) => vec![("Esc/Enter", "stop"), ("type", "input")],
             };
         }
         let mut v = vec![
@@ -4199,12 +4199,12 @@ impl Tab for HttpTab {
             ("A", "+coll"),
             ("v", "+env"),
             ("E", "env"),
-            ("Y/y…", "yank url/parts"),
+            ("Y/y...", "yank url/parts"),
         ];
         match self.focused {
             Pane::Sidebar => {
                 v.push(("j/k", "nav"));
-                v.push(("⏎/o", "open"));
+                v.push(("Enter/o", "open"));
                 v.push(("a", "+req"));
                 v.push(("r", "rename"));
                 v.push(("dd", "del"));
@@ -4212,7 +4212,7 @@ impl Tab for HttpTab {
             Pane::Url => {
                 v.push(("h/l", "method/url"));
                 v.push(("Space", "method"));
-                v.push(("e/⏎", "edit"));
+                v.push(("e/Enter", "edit"));
             }
             Pane::Request => {
                 v.push(("H/L", "section"));
@@ -4222,7 +4222,7 @@ impl Tab for HttpTab {
                         v.push(("a", "add"));
                         v.push(("dd", "del"));
                         v.push(("Space", "toggle"));
-                        v.push(("e/⏎", "edit"));
+                        v.push(("e/Enter", "edit"));
                     }
                     "Body" => {
                         v.push(("t/T", "kind"));
@@ -4230,17 +4230,17 @@ impl Tab for HttpTab {
                             BodyKind::None => {}
                             BodyKind::Raw => {
                                 v.push(("c", "Content-Type"));
-                                v.push(("e/⏎", "edit body"));
+                                v.push(("e/Enter", "edit body"));
                             }
                             BodyKind::Json => {
-                                v.push(("e/⏎", "edit body"));
+                                v.push(("e/Enter", "edit body"));
                             }
                             BodyKind::Form => {
                                 v.push(("j/k", "row"));
                                 v.push(("a", "add"));
                                 v.push(("dd", "del"));
                                 v.push(("Space", "toggle"));
-                                v.push(("e/⏎", "edit"));
+                                v.push(("e/Enter", "edit"));
                             }
                             BodyKind::Multipart => {
                                 v.push(("j/k", "row"));
@@ -4249,10 +4249,10 @@ impl Tab for HttpTab {
                                 v.push(("Space", "toggle"));
                                 v.push(("f", "file/text"));
                                 v.push(("c", "type"));
-                                v.push(("e/⏎", "edit"));
+                                v.push(("e/Enter", "edit"));
                             }
                             BodyKind::GraphQL => {
-                                v.push(("q/⏎", "edit query"));
+                                v.push(("q/Enter", "edit query"));
                                 v.push(("v", "edit variables"));
                             }
                         }
@@ -4261,7 +4261,7 @@ impl Tab for HttpTab {
                         v.push(("t/T", "kind"));
                         if !matches!(self.auth.kind, AuthKind::None) {
                             v.push(("j/k", "field"));
-                            v.push(("e/⏎", "edit"));
+                            v.push(("e/Enter", "edit"));
                             if matches!(self.auth.kind, AuthKind::ApiKey) {
                                 v.push(("Space", "header/query"));
                             }
@@ -4275,7 +4275,7 @@ impl Tab for HttpTab {
                     }
                     "Scripts" => {
                         v.push(("j/k", "pre/post"));
-                        v.push(("e/⏎", "edit"));
+                        v.push(("e/Enter", "edit"));
                         v.push(("t", "lang"));
                     }
                     _ => {}
@@ -4306,7 +4306,7 @@ impl Tab for HttpTab {
             .unwrap_or_else(|| "(unsaved)".into());
 
         let summary = format!(
-            "HTTP · {} {} · req: {} · env: {}",
+            "HTTP | {} {} | req: {} | env: {}",
             METHODS[self.method_idx],
             if self.url.is_empty() { "(no url)" } else { self.url.as_str() },
             current_label,
@@ -4349,7 +4349,7 @@ impl Tab for HttpTab {
     fn help_sections(&self) -> Vec<HelpSection> {
         vec![
             HelpSection {
-                title: "HTTP — focus & global",
+                title: "HTTP - focus & global",
                 bindings: vec![
                     ("] / [", "Cycle focused pane"),
                     ("s", "Send request"),
@@ -4365,18 +4365,18 @@ impl Tab for HttpTab {
                 ],
             },
             HelpSection {
-                title: "HTTP — sidebar",
+                title: "HTTP - sidebar",
                 bindings: vec![
                     ("j / k", "Cursor up/down"),
                     ("g / G", "Top / bottom"),
-                    ("Enter / l / o", "Collection: expand · Request: load"),
+                    ("Enter / l / o", "Collection: expand | Request: load"),
                     ("a", "New request in cursor's collection"),
                     ("r", "Rename selection"),
                     ("dd", "Delete selection (with confirm)"),
                 ],
             },
             HelpSection {
-                title: "HTTP — URL bar",
+                title: "HTTP - URL bar",
                 bindings: vec![
                     ("h / l", "Focus method / URL"),
                     ("Space / m", "Cycle method forward"),
@@ -4385,7 +4385,7 @@ impl Tab for HttpTab {
                 ],
             },
             HelpSection {
-                title: "HTTP — request pane",
+                title: "HTTP - request pane",
                 bindings: vec![
                     ("H / L", "Cycle request sub-tab"),
                     ("(KV) j/k", "Move row"),
@@ -4393,7 +4393,7 @@ impl Tab for HttpTab {
                     ("(KV) dd", "Delete row"),
                     ("(KV) Space", "Toggle enabled"),
                     ("(KV) e / Enter", "Edit row (key first)"),
-                    ("(KV-edit) Tab", "Swap key↔value"),
+                    ("(KV-edit) Tab", "Swap key <-> value"),
                     ("(KV-edit) Esc / Enter", "Commit & stop"),
                     ("(Body) t / T", "Cycle kind: None / Raw / JSON / Form / Multipart"),
                     ("(Body Raw) c", "Edit Content-Type"),
@@ -4408,7 +4408,7 @@ impl Tab for HttpTab {
                     ("(Auth API key) Space", "Toggle Header / Query placement"),
                     ("(Auth OAuth) Space", "Cycle grant / toggle PKCE on cursor row"),
                     ("(Auth OAuth) f", "Fetch token (any grant)"),
-                    ("(Auth OAuth) g", "Generate auth URL → clipboard (AuthCode)"),
+                    ("(Auth OAuth) g", "Generate auth URL -> clipboard (AuthCode)"),
                     ("(Auth OAuth) o", "Clear stored access / refresh tokens"),
                     ("(Scripts) j/k", "Switch pre / post"),
                     ("(Scripts) e / Enter", "Edit focused script"),
@@ -4416,24 +4416,24 @@ impl Tab for HttpTab {
                 ],
             },
             HelpSection {
-                title: "HTTP — response pane",
+                title: "HTTP - response pane",
                 bindings: vec![
-                    ("h / l / H / L", "Body · Headers · Cookies · Logs"),
+                    ("h / l / H / L", "Body | Headers | Cookies | Logs"),
                 ],
             },
             HelpSection {
-                title: "HTTP — env vars",
+                title: "HTTP - env vars",
                 bindings: vec![
                     ("{{name}}", "Substituted in URL/headers/params/body before send"),
                     ("v", "Create new env"),
                     ("E", "Cycle active env"),
-                    ("Vars sub-tab", "a / dd / Space / e — edit active env in place"),
+                    ("Vars sub-tab", "a / dd / Space / e - edit active env in place"),
                 ],
             },
             HelpSection {
-                title: "HTTP — pre/post scripts",
+                title: "HTTP - pre/post scripts",
                 bindings: vec![
-                    ("Lang", "js: needs `node` · python: needs `python3`"),
+                    ("Lang", "js: needs `node` | python: needs `python3`"),
                     ("Context", "$KLUDGE_CTX = JSON {phase, request, env[, response]}"),
                     ("Mutations", "stdout JSON: set_vars/set_headers/set_url/set_method/set_body"),
                     ("Logs", "Captured stdout/stderr appear in response Logs sub-tab"),
@@ -4608,7 +4608,7 @@ impl HttpTab {
             } else {
                 Style::default().fg(Color::Gray)
             };
-            let dirty_mark = if dirty { "●" } else { "" };
+            let dirty_mark = if dirty { "*" } else { "" };
             spans.push(Span::styled(
                 format!(" {method} {label}{dirty_mark} "),
                 chip_style,
@@ -5588,7 +5588,7 @@ impl HttpTab {
             )),
             ResponseState::Pending { method, url } => Line::from(vec![
                 Span::styled(
-                    " ⋯ sending ",
+                    " ... sending ",
                     Style::default().fg(Color::Black).bg(Color::LightYellow).bold(),
                 ),
                 Span::raw(" "),
@@ -5611,12 +5611,12 @@ impl HttpTab {
                         format!(" {} {} ", d.status, d.status_text),
                         Style::default().fg(Color::Black).bg(status_bg).bold(),
                     ),
-                    Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(" | ", Style::default().fg(Color::DarkGray)),
                     Span::styled(
                         format!("{} ms", d.elapsed_ms),
                         Style::default().fg(Color::LightYellow),
                     ),
-                    Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(" | ", Style::default().fg(Color::DarkGray)),
                     Span::styled(
                         format_size(d.size_bytes),
                         Style::default().fg(Color::LightCyan),
@@ -5755,7 +5755,7 @@ impl HttpTab {
         let mut lines: Vec<Line<'static>> = Vec::new();
         lines.push(Line::from(vec![
             Span::styled(
-                format!(" jar · env: {} · {} cookie(s) ", env.name, env.cookies.len()),
+                format!(" jar | env: {} | {} cookie(s) ", env.name, env.cookies.len()),
                 Style::default().fg(Color::Black).bg(Color::LightMagenta).bold(),
             ),
         ]));
@@ -5859,7 +5859,7 @@ impl HttpTab {
                 if d.truncated {
                     lines.push(Line::from(Span::styled(
                         format!(
-                            "… (truncated; showing first {} of {})",
+                            "... (truncated; showing first {} of {})",
                             format_size(RESPONSE_BODY_LIMIT),
                             format_size(d.size_bytes)
                         ),
@@ -5949,7 +5949,7 @@ impl HttpTab {
             .iter()
             .map(|m| match m {
                 WsMessage::System(text) => Line::from(Span::styled(
-                    format!("· {text}"),
+                    format!("- {text}"),
                     Style::default().fg(Color::DarkGray).italic(),
                 )),
                 WsMessage::Sent(text) => Line::from(vec![
@@ -6173,7 +6173,7 @@ fn auth_field_line(
     let cursor_prefix = if selected { "> " } else { "  " };
     let label_str = format!("{:<10}", label);
     let display = if mask && !value.is_empty() {
-        "•".repeat(value.chars().count())
+        "*".repeat(value.chars().count())
     } else if value.is_empty() && !editing {
         "(empty)".to_string()
     } else {
@@ -6232,7 +6232,7 @@ fn prompt_line(
     ];
     if let Some(t) = target {
         spans.push(Span::styled(t, Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(" → ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(" -> ", Style::default().fg(Color::DarkGray)));
     }
     spans.push(Span::raw(input.to_string()));
     spans.push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));

@@ -84,14 +84,14 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
 
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "kludge init — first-run setup")?;
+    writeln!(stdout, "kludge init - first-run setup")?;
     writeln!(stdout, "Press Enter to accept the [default] in brackets at any prompt.")?;
     writeln!(stdout)?;
 
     let profile = prompt_optional(
         &mut stdin,
         &mut stdout,
-        "Profile name (blank for none — useful if you'll have one config per machine, e.g. \"home\" / \"work\")",
+        "Profile name (blank for none - useful if you'll have one config per machine, e.g. \"home\" / \"work\")",
         "",
     )?;
 
@@ -142,7 +142,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
 
     if do_fetch {
         writeln!(stdout)?;
-        writeln!(stdout, "→ kludge fetch-models")?;
+        writeln!(stdout, "-> kludge fetch-models")?;
         // Re-using fetch_models::run so the network / proxy / sha256
         // logic stays in one place. Errors here are non-fatal:
         // config is written, user can rerun fetch-models manually.
@@ -162,12 +162,12 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
 
 fn print_help() {
     eprintln!(
-        "kludge init — interactive first-run setup\n\
+        "kludge init - interactive first-run setup\n\
          \n\
          USAGE:\n  \
              kludge init [--force]\n\
          \n\
-         Walks profile name → embedding backend → (optional) bundled-model\n\
+         Walks profile name -> embedding backend -> (optional) bundled-model\n\
          download. Writes ~/.kludge/config.toml (or $KLUDGE_CONFIG_PATH).\n\
          Refuses if the config already exists unless --force is passed\n\
          (the existing file is moved to <path>.bak).\n\
@@ -217,10 +217,10 @@ fn prompt_backend(
 ) -> color_eyre::Result<Backend> {
     writeln!(stdout)?;
     writeln!(stdout, "Embedding backend (powers chat router + !search + RAG):")?;
-    writeln!(stdout, "  1) ollama         — POST to a local Ollama (default — best if you already run ollama)")?;
-    writeln!(stdout, "  2) openai_compat  — OpenAI-style /embeddings endpoint (Azure APIM, OpenAI, Voyage, vLLM)")?;
-    writeln!(stdout, "  3) bundled        — In-process ONNX via fastembed (air-gap friendly; needs `kludge fetch-models`)")?;
-    writeln!(stdout, "  4) disabled       — Off; vector search degrades silently")?;
+    writeln!(stdout, "  1) ollama         - POST to a local Ollama (default - best if you already run ollama)")?;
+    writeln!(stdout, "  2) openai_compat  - OpenAI-style /embeddings endpoint (Azure APIM, OpenAI, Voyage, vLLM)")?;
+    writeln!(stdout, "  3) bundled        - In-process ONNX via fastembed (air-gap friendly; needs `kludge fetch-models`)")?;
+    writeln!(stdout, "  4) disabled       - Off; vector search degrades silently")?;
     loop {
         write!(stdout, "Pick [1]: ")?;
         stdout.flush()?;
@@ -232,7 +232,7 @@ fn prompt_backend(
             "3" | "bundled" => Backend::Bundled,
             "4" | "disabled" | "off" => Backend::Disabled,
             other => {
-                writeln!(stdout, "  unrecognised choice `{other}` — type 1/2/3/4 or the backend name.")?;
+                writeln!(stdout, "  unrecognised choice `{other}` - type 1/2/3/4 or the backend name.")?;
                 continue;
             }
         });
@@ -289,9 +289,9 @@ fn render_config(profile: &str, backend: Backend, bundled_model: Option<&str>) -
         // user's chosen backend. Uncomment the `[profile]` block so
         // the active profile is picked up on load.
         text = text.replace(
-            "# [profile]\n# active = \"work\"           # → ~/.kludge/profiles/work.toml\n# dir    = \"\"               # default: ~/.kludge/profiles",
+            "# [profile]\n# active = \"work\"           # -> ~/.kludge/profiles/work.toml\n# dir    = \"\"               # default: ~/.kludge/profiles",
             &format!(
-                "[profile]\nactive = \"{profile}\"           # → ~/.kludge/profiles/{profile}.toml\ndir    = \"\"               # default: ~/.kludge/profiles"
+                "[profile]\nactive = \"{profile}\"           # -> ~/.kludge/profiles/{profile}.toml\ndir    = \"\"               # default: ~/.kludge/profiles"
             ),
         );
     }
@@ -304,7 +304,7 @@ fn render_config(profile: &str, backend: Backend, bundled_model: Option<&str>) -
 /// [`kludge_config::Config::read`].
 fn render_profile_overlay(backend: Backend, bundled_model: Option<&str>) -> String {
     let mut out = String::new();
-    out.push_str("# Profile overlay — deep-merged on top of ~/.kludge/config.toml.\n");
+    out.push_str("# Profile overlay - deep-merged on top of ~/.kludge/config.toml.\n");
     out.push_str("# Activated by `[profile] active` in the base file or $KLUDGE_PROFILE.\n\n");
     out.push_str("[router.embeddings]\n");
     out.push_str(&format!("backend    = \"{}\"\n", backend.as_str()));
@@ -415,7 +415,7 @@ mod tests {
         assert!(DEFAULT_TOML.contains("backend    = \"ollama\""));
         assert!(DEFAULT_TOML.contains("model      = \"nomic-embed-text\""));
         assert!(DEFAULT_TOML.contains(
-            "# [profile]\n# active = \"work\"           # → ~/.kludge/profiles/work.toml"
+            "# [profile]\n# active = \"work\"           # -> ~/.kludge/profiles/work.toml"
         ));
     }
 

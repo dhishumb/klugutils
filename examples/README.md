@@ -38,7 +38,7 @@ you can read them without leaving the shell.
 
 3. **Try a routing strategy.** Replace the `[router]` + `[routes]`
    sections of your config with a snippet from `routing/`. `!reload`
-   and watch the `router ▸ ...` line above each turn change.
+   and watch the `router > ...` line above each turn change.
 
 4. **Set up the coder loop.** Copy `agents/coder-loop.toml` into your
    config (it adds three agents + the `[coder.roles]` mapping). Then:

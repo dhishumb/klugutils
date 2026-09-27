@@ -33,13 +33,13 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
 
 fn print_help() {
     eprintln!(
-        "kludge models — inspect / discover per-agent model lists\n\
+        "kludge models - inspect / discover per-agent model lists\n\
          \n\
          USAGE:\n  \
              kludge models list                Show every agent's models[] + default/fallback.\n  \
              kludge models refresh <agent>     Query the agent and print discovered model ids\n  \
                                                in a paste-ready TOML block. Multipliers / tiers /\n  \
-                                               aliases are NOT inferred — fill those in by hand.\n\
+                                               aliases are NOT inferred - fill those in by hand.\n\
          \n\
          Endpoints queried per kind:\n  \
              ollama         GET {{endpoint}}/api/tags\n  \
@@ -51,7 +51,7 @@ fn print_help() {
 fn list_models() -> color_eyre::Result<()> {
     let (cfg, warn) = Config::load_or_default();
     if let Some(w) = warn {
-        eprintln!("models: config warning — {w}");
+        eprintln!("models: config warning - {w}");
     }
     if cfg.agents.is_empty() {
         println!("(no agents configured)");
@@ -70,7 +70,7 @@ fn list_models() -> color_eyre::Result<()> {
             println!("  policy:   max_multiplier = {cap:.1}x");
         }
         if agent.models.is_empty() {
-            println!("  models:   (none — using `model = \"...\"` directly)");
+            println!("  models:   (none - using `model = \"...\"` directly)");
         } else {
             println!("  models:");
             let id_width = agent
@@ -106,7 +106,7 @@ fn list_models() -> color_eyre::Result<()> {
 fn refresh_models(rt: tokio::runtime::Handle, name: &str) -> color_eyre::Result<()> {
     let (cfg, warn) = Config::load_or_default();
     if let Some(w) = warn {
-        eprintln!("models: config warning — {w}");
+        eprintln!("models: config warning - {w}");
     }
     let agent = cfg
         .agent(name)
@@ -119,7 +119,7 @@ fn refresh_models(rt: tokio::runtime::Handle, name: &str) -> color_eyre::Result<
         println!("(no models returned by {name})");
         return Ok(());
     }
-    println!("# discovered for agent `{name}` — paste into [[agents]] and edit:");
+    println!("# discovered for agent `{name}` - paste into [[agents]] and edit:");
     println!("models = [");
     for id in &discovered {
         println!("  {{ id = \"{id}\", multiplier = 1.0, tier = \"standard\" }},");

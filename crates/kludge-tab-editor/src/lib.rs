@@ -302,7 +302,7 @@ fn apply_decoration_set(
                 for part in v.split(',') {
                     match part.trim().parse::<u16>() {
                         Ok(n) => cols.push(n),
-                        Err(_) => return SetOutcome::Error(format!(":set {arg} — not a column list")),
+                        Err(_) => return SetOutcome::Error(format!(":set {arg} - not a column list")),
                     }
                 }
                 opts.rulers = cols;
@@ -317,7 +317,7 @@ fn apply_decoration_set(
                         opts.tab_width = n;
                         SetOutcome::Applied
                     }
-                    _ => SetOutcome::Error(format!(":set {arg} — tabstop must be 1..16")),
+                    _ => SetOutcome::Error(format!(":set {arg} - tabstop must be 1..16")),
                 };
             }
             if let Some(v) = arg
@@ -330,7 +330,7 @@ fn apply_decoration_set(
                         opts.whitespace = m;
                         SetOutcome::Applied
                     }
-                    None => SetOutcome::Error(format!(":set {arg} — unknown whitespace mode")),
+                    None => SetOutcome::Error(format!(":set {arg} - unknown whitespace mode")),
                 };
             }
             return SetOutcome::Unknown;
@@ -831,7 +831,7 @@ impl EditorTab {
         if !force && self.buffers[removing].dirty {
             self.set_status(
                 format!(
-                    "buffer {} (`{}`) has unsaved changes — `:q!` / `:bd!` to discard, `:close` to keep buffer",
+                    "buffer {} (`{}`) has unsaved changes - `:q!` / `:bd!` to discard, `:close` to keep buffer",
                     removing,
                     self.buffers[removing].path.display()
                 ),
@@ -932,7 +932,7 @@ impl EditorTab {
                 if !k && self.buffers[i].dirty {
                     self.set_status(
                         format!(
-                            "buffer {i} (`{}`) is dirty — append `!` to discard",
+                            "buffer {i} (`{}`) is dirty - append `!` to discard",
                             self.buffers[i].path.display()
                         ),
                         StatusKind::Error,
@@ -1022,7 +1022,7 @@ impl EditorTab {
         let leaves: Vec<u32> = iter_leaves(layout).map(|l| l.id).collect();
         if leaves.len() <= 1 {
             self.set_status(
-                "only one pane — `:vsp` / `:sp` to add another, then <leader> Tab cycles".into(),
+                "only one pane - `:vsp` / `:sp` to add another, then <leader> Tab cycles".into(),
                 StatusKind::Info,
             );
             return;
@@ -1327,7 +1327,7 @@ impl EditorTab {
                     self.explorer = Some(Explorer::new(root));
                     self.explorer_focused = true;
                 } else {
-                    self.set_status(format!(":Lex — not a directory: {p}"), StatusKind::Error);
+                    self.set_status(format!(":Lex - not a directory: {p}"), StatusKind::Error);
                 }
             } else {
                 self.toggle_explorer();
@@ -1372,13 +1372,13 @@ impl EditorTab {
                 .current_project_root
                 .as_ref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "(none — no buffer loaded yet)".into());
+                .unwrap_or_else(|| "(none - no buffer loaded yet)".into());
             let ws = self
                 .current_workspace
                 .as_deref()
                 .unwrap_or("(none)");
             self.set_status(
-                format!("project root: {root} · via {reason} · workspace: {ws}"),
+                format!("project root: {root} | via {reason} | workspace: {ws}"),
                 StatusKind::Info,
             );
             return;
@@ -1480,7 +1480,7 @@ impl EditorTab {
         let cmd = format!("ship {}", path.display());
         self.pending_action = Some(TabAction::RunChatCommand(cmd));
         self.set_status(
-            "test+format: handed off to chat — see chat for progress".into(),
+            "test+format: handed off to chat - see chat for progress".into(),
             StatusKind::Info,
         );
     }
@@ -1514,7 +1514,7 @@ impl EditorTab {
         // Refuse if any current buffer is dirty — same guard as :wload.
         if self.buffers.iter().any(|b| b.dirty) {
             self.set_status(
-                "buffers are dirty — :w or :bd! before cycling workspaces".into(),
+                "buffers are dirty - :w or :bd! before cycling workspaces".into(),
                 StatusKind::Error,
             );
             return;
@@ -1563,7 +1563,7 @@ impl EditorTab {
         if dirty_scratch > 0 {
             self.set_status(
                 format!(
-                    "{dirty_scratch} unsaved scratch buffer(s) would be lost — \
+                    "{dirty_scratch} unsaved scratch buffer(s) would be lost - \
                      `:w <path>` or `:bd!` them before :wload"
                 ),
                 StatusKind::Error,
@@ -1611,7 +1611,7 @@ impl EditorTab {
         if dirty_count > 0 {
             self.set_status(
                 format!(
-                    "loaded workspace `{name}` · {dirty_count} unsaved buffer(s) kept in the \
+                    "loaded workspace `{name}` | {dirty_count} unsaved buffer(s) kept in the \
                      background (re-open the path to get back to them)"
                 ),
                 StatusKind::Info,
@@ -2071,7 +2071,7 @@ impl Tab for EditorTab {
                 }
                 KeyCode::Esc => self.set_status("debug chord cancelled".into(), StatusKind::Info),
                 other => self.set_status(
-                    format!("debug chord: unknown key {other:?} — try b/c/n/i/o/s/p/v/t/z"),
+                    format!("debug chord: unknown key {other:?} - try b/c/n/i/o/s/p/v/t/z"),
                     StatusKind::Error,
                 ),
             }
@@ -2328,7 +2328,7 @@ impl Tab for EditorTab {
         if std::mem::take(&mut self.dap_retry_after_install) {
             if !success {
                 self.set_status(
-                    "dap: installer failed (non-zero exit) — fix the install \
+                    "dap: installer failed (non-zero exit) - fix the install \
                      command or set [[launch]].adapter_command and try F5 again"
                         .into(),
                     StatusKind::Error,
@@ -2366,11 +2366,11 @@ impl Tab for EditorTab {
         if self.explorer_focused {
             return vec![
                 ("j/k", "cursor"),
-                ("l/⏎", "open / expand"),
+                ("l/Enter", "open / expand"),
                 ("h", "collapse / parent"),
                 ("R", "refresh"),
                 (".", "hidden"),
-                ("Sft+←/→", "resize"),
+                ("Sft+Left/Right", "resize"),
                 ("Esc", "leave explorer"),
             ];
         }
@@ -2407,7 +2407,7 @@ impl Tab for EditorTab {
     fn help_sections(&self) -> Vec<HelpSection> {
         vec![
             HelpSection {
-                title: "Editor — buffers",
+                title: "Editor - buffers",
                 bindings: vec![
                     (":e <path>", "Open file (or focus if already open; creates if missing)"),
                     (":enew / :new", "New empty unnamed scratch buffer (`:w <path>` to save)"),
@@ -2415,44 +2415,44 @@ impl Tab for EditorTab {
                     (":bn / :bp", "Next / previous buffer in active pane"),
                     (":b <n>", "Switch active pane to buffer N (or partial path match)"),
                     (":q / :bd", "Close active buffer (pane stays open, switches to next)"),
-                    (":q! / :bd!", "Force close — discard unsaved changes"),
+                    (":q! / :bd!", "Force close - discard unsaved changes"),
                     (":close / :close!", "Close active pane (buffer stays in list)"),
                     (":bdl / :bdr / :bdo", "Close left / right / others"),
                     (":help / :h", "Pop up the global `?` help overlay"),
                 ],
             },
             HelpSection {
-                title: "Editor — splits",
+                title: "Editor - splits",
                 bindings: vec![
                     (":sp [path]", "Horizontal split (top/bottom)"),
                     (":vsp [path]", "Vertical split (left/right)"),
                     (":only", "Close all panes except the active one"),
                     ("<leader> h/j/k/l", "Focus pane in that direction"),
                     ("Tab / S-Tab", "Cycle leaves depth-first"),
-                    ("Shift + ←/→/↑/↓", "Resize nearest ancestor divider 5%"),
+                    ("Shift + Left/Right/Up/Down", "Resize nearest ancestor divider 5%"),
                     ("<leader> z", "Toggle maximize active pane"),
                 ],
             },
             HelpSection {
-                title: "Editor — leaving the editor",
+                title: "Editor - leaving the editor",
                 bindings: vec![
                     ("<leader> 1..9", "Jump to top-level kludge tab N (state preserved)"),
-                    ("<leader> ? / F1", "Keybinding help — a bare `?` is buffer text in here"),
-                    ("Esc → :q!", "Discard buffer first if you want a clean slate"),
+                    ("<leader> ? / F1", "Keybinding help - a bare `?` is buffer text in here"),
+                    ("Esc -> :q!", "Discard buffer first if you want a clean slate"),
                 ],
             },
             HelpSection {
-                title: "Editor — test + ship workflow",
+                title: "Editor - test + ship workflow",
                 bindings: vec![
                     ("<leader> t s", "Hand the active buffer's path off to chat as an agent-driven `add tests + format + pre-commit` pass. Reuses the !agent coder loop; Phase 2 will swap to a dedicated !ship command with a per-repo profile."),
                 ],
             },
             HelpSection {
-                title: "Editor — clipboard / display",
+                title: "Editor - clipboard / display",
                 bindings: vec![
                     (
                         "Y",
-                        "Yank the line (`yy`) — the register is the system clipboard",
+                        "Yank the line (`yy`) - the register is the system clipboard",
                     ),
                     (
                         "p / P",
@@ -2464,7 +2464,7 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
-                title: "Editor — folding",
+                title: "Editor - folding",
                 bindings: vec![
                     ("za", "Toggle the innermost fold at the cursor"),
                     ("zo / zc", "Open / close it (`zc` outside any fold says so)"),
@@ -2494,13 +2494,13 @@ impl Tab for EditorTab {
                         "`+` closed / `-` open markers left of the line numbers (default on)",
                     ),
                     (
-                        "modeline fold:…",
+                        "modeline fold:...",
                         "Where folds come from: `fold:lsp`, `fold:indent` or `fold:md`",
                     ),
                 ],
             },
             HelpSection {
-                title: "Vim — counts, find, WORD, screen",
+                title: "Vim - counts, find, WORD, screen",
                 bindings: vec![
                     (
                         "{n} before a command",
@@ -2517,7 +2517,7 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
-                title: "Vim — operators and text objects",
+                title: "Vim - operators and text objects",
                 bindings: vec![
                     (
                         "d / c / y {motion}",
@@ -2526,8 +2526,8 @@ impl Tab for EditorTab {
                     ("dd / cc / yy", "Whole lines (`3dd`)"),
                     ("C / s / S / Y / D", "`c$` / `cl` / `cc` / `yy` / `d$`"),
                     (
-                        "i… / a…",
-                        "Inside / around: `w` `W` `\"` `'` `` ` `` `(` `b` `{` `B` `[` `<` — `diw` `ci\"` `da(`, and in visual mode",
+                        "i... / a...",
+                        "Inside / around: `w` `W` `\"` `'` `` ` `` `(` `b` `{` `B` `[` `<` - `diw` `ci\"` `da(`, and in visual mode",
                     ),
                     (
                         "> / < {motion}",
@@ -2536,7 +2536,7 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
-                title: "Vim — repeat, search word, small edits",
+                title: "Vim - repeat, search word, small edits",
                 bindings: vec![
                     (
                         ".",
@@ -2554,39 +2554,39 @@ impl Tab for EditorTab {
                     ("J / gJ", "Join lines with / without a space"),
                     (
                         "U",
-                        "Redo — no Ctrl needed (`Ctrl+R` still works where it gets through)",
+                        "Redo - no Ctrl needed (`Ctrl+R` still works where it gets through)",
                     ),
                     (
                         "PgUp / PgDn",
-                        "Page up / down — the Ctrl-free stand-in for `Ctrl+U` / `Ctrl+D`",
+                        "Page up / down - the Ctrl-free stand-in for `Ctrl+U` / `Ctrl+D`",
                     ),
                 ],
             },
             HelpSection {
-                title: "Editor — workspace search",
+                title: "Editor - workspace search",
                 bindings: vec![
-                    ("<leader> f", "Workspace search modal — Files mode (fuzzy path)"),
-                    ("<leader> /", "Workspace search modal — Text mode (grep)"),
+                    ("<leader> f", "Workspace search modal - Files mode (fuzzy path)"),
+                    ("<leader> /", "Workspace search modal - Text mode (grep)"),
                     (":grep <pattern>", "Workspace search modal in Text mode, pre-filled with <pattern>"),
                 ],
             },
             HelpSection {
-                title: "Editor — file explorer (sidebar)",
+                title: "Editor - file explorer (sidebar)",
                 bindings: vec![
                     ("<leader> e", "Toggle the explorer sidebar"),
                     (":Lex / :Lex <path>", "Toggle (or root the tree at <path>)"),
                     ("<leader> h", "Focus explorer (from leftmost pane)"),
-                    ("<leader> l", "Leave explorer → focus first pane"),
+                    ("<leader> l", "Leave explorer -> focus first pane"),
                     ("j / k", "Move cursor in the tree"),
                     ("l / o / Enter", "Open file (in active pane) or expand dir"),
                     ("h", "Collapse dir, or move to parent"),
                     (".", "Toggle hidden files"),
                     ("R", "Refresh tree from disk"),
-                    ("Shift + ← / →", "Resize sidebar width"),
+                    ("Shift + Left / Right", "Resize sidebar width"),
                 ],
             },
             HelpSection {
-                title: "Editor — top-level tab nav",
+                title: "Editor - top-level tab nav",
                 bindings: vec![
                     ("<leader> 1..9", "Jump to top-level kludge tab N (works from inside a buffer, normal mode)"),
                     ("F4", "Cross-app command palette (works from insert mode too)"),
@@ -2596,7 +2596,7 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
-                title: "Editor — workspaces",
+                title: "Editor - workspaces",
                 bindings: vec![
                     (":wsave <name>", "Save current buffers + layout + explorer"),
                     (
@@ -2610,19 +2610,19 @@ impl Tab for EditorTab {
                 ],
             },
             HelpSection {
-                title: "Editor — debug (F-keys, with <leader> D fallback)",
+                title: "Editor - debug (F-keys, with <leader> D fallback)",
                 bindings: vec![
-                    ("F9 · <leader> D b", "Toggle breakpoint at cursor line"),
-                    ("F5 · <leader> D c (or ⏎)", "Open launch picker / continue if stopped"),
-                    ("Shift+F5 · <leader> D s", "Stop debugging"),
-                    ("F10 · <leader> D n", "Step over (next)"),
-                    ("F11 · F8 · <leader> D i", "Step into  (F8 = alias when macOS eats F11)"),
-                    ("Shift+F11 · Shift+F8 · <leader> D o", "Step out"),
-                    ("<leader> o · <leader> D p", "Toggle debug-output panel (auto-opens on F5)"),
+                    ("F9 | <leader> D b", "Toggle breakpoint at cursor line"),
+                    ("F5 | <leader> D c (or Enter)", "Open launch picker / continue if stopped"),
+                    ("Shift+F5 | <leader> D s", "Stop debugging"),
+                    ("F10 | <leader> D n", "Step over (next)"),
+                    ("F11 | F8 | <leader> D i", "Step into  (F8 = alias when macOS eats F11)"),
+                    ("Shift+F11 | Shift+F8 | <leader> D o", "Step out"),
+                    ("<leader> o | <leader> D p", "Toggle debug-output panel (auto-opens on F5)"),
                 ],
             },
             HelpSection {
-                title: "Editor — debug pane focus + clipboard",
+                title: "Editor - debug pane focus + clipboard",
                 bindings: vec![
                     ("<leader> D v", "Focus variables (Esc / q to leave)"),
                     ("<leader> D t", "Focus trace output"),
@@ -2692,7 +2692,7 @@ impl Tab for EditorTab {
         );
         let attachment = if buf.dirty {
             Attachment::Text {
-                label: format!("dirty buffer · {}{dirty_marker}", buf.path.display()),
+                label: format!("dirty buffer | {}{dirty_marker}", buf.path.display()),
                 body: String::from(buf.editor.lines.clone()),
             }
         } else {
@@ -2754,7 +2754,7 @@ const LEADER_TREE: &[(&str, &str)] = &[
 const EXPLORER_LEADER_TREE: &[(&str, &str)] = &[
     ("c", "cycle chat pane"),
     ("s", "cycle inline terminal"),
-    ("l", "leave explorer → panes"),
+    ("l", "leave explorer -> panes"),
     ("e", "toggle explorer sidebar"),
 ];
 
@@ -2816,7 +2816,7 @@ impl EditorTab {
                 //   p = toggle output Panel      Esc = cancel
                 self.leader_d_pending = true;
                 self.set_status(
-                    "debug: b·bp · c·continue · n·next · i·in · o·out · s·stop · p·panel · f·frames · v·vars · w·watches · x·exceptions · t·trace · z·zoom · Esc"
+                    "debug: b bp | c continue | n next | i in | o out | s stop | p panel | f frames | v vars | w watches | x exceptions | t trace | z zoom | Esc"
                         .into(),
                     StatusKind::Info,
                 );
@@ -2827,7 +2827,7 @@ impl EditorTab {
                 // saved workspaces by name. Esc / anything else cancels.
                 self.leader_w_pending = true;
                 self.set_status(
-                    "workspace: n = next · p = previous · Esc = cancel".into(),
+                    "workspace: n = next | p = previous | Esc = cancel".into(),
                     StatusKind::Info,
                 );
                 true
@@ -2839,7 +2839,7 @@ impl EditorTab {
                 // `TabAction::RunChatCommand`.
                 self.leader_t_pending = true;
                 self.set_status(
-                    "test/ship: s = generate tests + format · Esc = cancel".into(),
+                    "test/ship: s = generate tests + format | Esc = cancel".into(),
                     StatusKind::Info,
                 );
                 true
@@ -4106,7 +4106,7 @@ impl EditorTab {
                 if meta.is_plain() {
                     parts.push("(plain)".into());
                 }
-                self.set_status(parts.join(" · "), StatusKind::Info);
+                self.set_status(parts.join(" | "), StatusKind::Info);
             }
             None => {
                 self.set_status(
@@ -4251,7 +4251,7 @@ impl EditorTab {
         if resolved.program.contains("${") {
             self.set_status(
                 format!(
-                    "dap: {}: unresolved placeholder in program — open a file first",
+                    "dap: {}: unresolved placeholder in program - open a file first",
                     cfg.name
                 ),
                 StatusKind::Error,
@@ -4383,7 +4383,7 @@ impl EditorTab {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(format!(
-                " exception breakpoints · {}/{}  · Space/⏎ toggle · Esc/q close ",
+                " exception breakpoints | {}/{}  | Space/Enter toggle | Esc/q close ",
                 self.dap_active_exception_filters.len(),
                 self.dap_exception_filters.len()
             ))
@@ -4435,7 +4435,7 @@ impl EditorTab {
         frame.render_widget(ratatui::widgets::Clear, popup);
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(" debug · pick a launch config ")
+            .title(" debug | pick a launch config ")
             .border_style(Style::default().fg(Color::LightMagenta));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
@@ -4449,7 +4449,7 @@ impl EditorTab {
                     .map(String::from)
                     .unwrap_or_else(|| p.display().to_string())
             })
-            .unwrap_or_else(|| "(no buffer open — ${file} will be unresolved)".into());
+            .unwrap_or_else(|| "(no buffer open - ${file} will be unresolved)".into());
 
         let header = Line::from(vec![
             Span::styled(" ${file} = ", Style::default().fg(Color::DarkGray)),
@@ -4494,7 +4494,7 @@ impl EditorTab {
         frame.render_stateful_widget(list, layout[1], &mut state);
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
-                " j/k move · Enter run · 1-9 quick · Esc cancel ",
+                " j/k move | Enter run | 1-9 quick | Esc cancel ",
                 Style::default().fg(Color::DarkGray),
             )])),
             layout[2],
@@ -4505,16 +4505,16 @@ impl EditorTab {
         let (label, bg, fg, hint) = match &self.dap_state {
             DapState::Idle => return,
             DapState::Initializing => (
-                "⟳ INITIALIZING".to_string(),
+                "INITIALIZING".to_string(),
                 Color::LightMagenta,
                 Color::Black,
-                "waiting for adapter…".to_string(),
+                "waiting for adapter...".to_string(),
             ),
             DapState::Running => (
                 "RUNNING".to_string(),
                 Color::LightGreen,
                 Color::Black,
-                "<space>Ds = stop · F9 (or <space>Db) to set breakpoint".to_string(),
+                "<space>Ds = stop | F9 (or <space>Db) to set breakpoint".to_string(),
             ),
             DapState::Stopped { reason, file, line, .. } => {
                 let loc = match (file, line) {
@@ -4531,7 +4531,7 @@ impl EditorTab {
                     format!("STOPPED ({reason:?}) {loc}").trim().to_string(),
                     Color::LightYellow,
                     Color::Black,
-                    "<space>Dn = next · <space>Di = into · <space>Do = out · <space>Dc = continue".to_string(),
+                    "<space>Dn = next | <space>Di = into | <space>Do = out | <space>Dc = continue".to_string(),
                 )
             }
         };
@@ -4999,10 +4999,10 @@ impl EditorTab {
         let title_text = format!(" Watches ({}) ", self.dap_watches.len());
         let title = if focused {
             if self.dap_watch_prompt.is_some() {
-                " Watches · type expression · ⏎ save · Esc cancel ".to_string()
+                " Watches | type expression | Enter save | Esc cancel ".to_string()
             } else {
                 format!(
-                    "{title_text} · n new · e edit · d delete · y yank · Tab · Esc"
+                    "{title_text} | n new | e edit | d delete | y yank | Tab | Esc"
                 )
             }
         } else {
@@ -5033,7 +5033,7 @@ impl EditorTab {
         }
 
         if self.dap_watches.is_empty() {
-            let hint = "no watches — press `n` to add one";
+            let hint = "no watches - press `n` to add one";
             frame.render_widget(
                 Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
                 inner,
@@ -5055,7 +5055,7 @@ impl EditorTab {
                 let (value_text, value_style) = match (&w.value, &w.error) {
                     (Some(v), _) => (v.clone(), Style::default().fg(Color::White)),
                     (None, Some(e)) => (e.clone(), Style::default().fg(Color::LightRed)),
-                    (None, None) => ("…".into(), Style::default().fg(Color::DarkGray)),
+                    (None, None) => ("...".into(), Style::default().fg(Color::DarkGray)),
                 };
                 let mut spans = vec![
                     Span::styled(w.expr.clone(), name_style),
@@ -5101,9 +5101,9 @@ impl EditorTab {
         let title_text = format!(" Stack ({}){} ", self.dap_stack.len(), thread_label);
         let title = if focused {
             if self.dap_threads.len() > 1 {
-                format!("{title_text} · ⏎ select · t/T thread · Tab · Esc")
+                format!("{title_text} | Enter select | t/T thread | Tab | Esc")
             } else {
-                format!("{title_text} · ⏎ select · Tab · Esc")
+                format!("{title_text} | Enter select | Tab | Esc")
             }
         } else {
             title_text
@@ -5117,9 +5117,9 @@ impl EditorTab {
 
         if self.dap_stack.is_empty() {
             let hint = match &self.dap_state {
-                DapState::Stopped { .. } => "fetching stack…",
+                DapState::Stopped { .. } => "fetching stack...",
                 DapState::Running => "running",
-                DapState::Initializing => "initializing…",
+                DapState::Initializing => "initializing...",
                 DapState::Idle => "(no session)",
             };
             frame.render_widget(
@@ -5216,8 +5216,8 @@ impl EditorTab {
             format!(" {scope_label} ({}) ", self.dap_variables.len())
         };
         let title = if focused {
-            let scope_hint = if scope_count > 1 { " · s next scope" } else { "" };
-            format!("{title_text} · y copy · Y all{scope_hint} · z zoom · Esc")
+            let scope_hint = if scope_count > 1 { " | s next scope" } else { "" };
+            format!("{title_text} | y copy | Y all{scope_hint} | z zoom | Esc")
         } else {
             title_text
         };
@@ -5233,10 +5233,10 @@ impl EditorTab {
         // panel still has a stable shape across F10/step boundaries.
         if self.dap_variables.is_empty() {
             let hint = match &self.dap_state {
-                DapState::Stopped { .. } => "fetching variables…",
-                DapState::Running => "running — F5 to continue, F10 to step",
-                DapState::Initializing => "initializing adapter…",
-                DapState::Idle => "(no session — F5 to launch)",
+                DapState::Stopped { .. } => "fetching variables...",
+                DapState::Running => "running - F5 to continue, F10 to step",
+                DapState::Initializing => "initializing adapter...",
+                DapState::Idle => "(no session - F5 to launch)",
             };
             frame.render_widget(
                 Paragraph::new(Span::styled(hint, Style::default().fg(Color::DarkGray))),
@@ -5266,8 +5266,10 @@ impl EditorTab {
                     + v.ty.as_deref().map(|t| t.len() + 2).unwrap_or(0)
                     + 3; // " = "
                 let max_val = avail_w.saturating_sub(prefix_len).max(8);
-                let value_compact: String = v.value.chars().take(max_val).collect();
-                let value_suffix = if v.value.chars().count() > max_val { "…" } else { "" };
+                let over = v.value.chars().count() > max_val;
+                let keep = if over { max_val - 3 } else { max_val };
+                let value_compact: String = v.value.chars().take(keep).collect();
+                let value_suffix = if over { "..." } else { "" };
                 ListItem::new(Line::from(vec![
                     Span::styled(
                         v.name.clone(),
@@ -5299,23 +5301,23 @@ impl EditorTab {
 
     fn dap_panel_title(&self, focused: bool) -> String {
         let base = match &self.dap_state {
-            DapState::Idle => "debug · idle".to_string(),
-            DapState::Initializing => "debug · initializing".to_string(),
-            DapState::Running => "debug · running".to_string(),
+            DapState::Idle => "debug | idle".to_string(),
+            DapState::Initializing => "debug | initializing".to_string(),
+            DapState::Running => "debug | running".to_string(),
             DapState::Stopped { reason, line, .. } => format!(
-                "debug · stopped ({:?}{})",
+                "debug | stopped ({:?}{})",
                 reason,
                 line.map(|l| format!(" :{l}")).unwrap_or_default()
             ),
         };
         if focused {
-            format!("{base} · j/k scroll · y copy · z zoom · Esc to close")
+            format!("{base} | j/k scroll | y copy | z zoom | Esc to close")
         } else {
             // Unfocused panels still need an obvious escape hatch.
             // Most users panic the first time the panel pops up,
             // mistake it for a terminal, and can't find the key to
             // close it. The title is on screen — put the key there.
-            format!("{base} · <space>o to close")
+            format!("{base} | <space>o to close")
         }
     }
 
@@ -5393,7 +5395,7 @@ impl EditorTab {
         }
         self.set_status(
             format!(
-                "thread → {} (id {tid})",
+                "thread -> {} (id {tid})",
                 self.dap_threads[self.dap_thread_cursor].name
             ),
             StatusKind::Info,
@@ -5470,7 +5472,7 @@ impl EditorTab {
     fn refresh_dap_state_labels(&mut self) {
         let label: Option<String> = match &self.dap_state {
             DapState::Idle => None,
-            DapState::Initializing => Some("⟳ INIT".into()),
+            DapState::Initializing => Some("INIT".into()),
             DapState::Running => Some("RUNNING".into()),
             DapState::Stopped { file, line, .. } => {
                 // Format: STOPPED <basename>:<line>
@@ -5862,7 +5864,7 @@ impl EditorTab {
                 // install command for this adapter — suspend kludge,
                 // run it, then re-launch the same config on resume.
                 let pretty = format!(
-                    "{adapter} not installed — running `{install_program} {}` …",
+                    "{adapter} not installed - running `{install_program} {}` ...",
                     install_args.join(" ")
                 );
                 self.set_status(pretty, StatusKind::Info);

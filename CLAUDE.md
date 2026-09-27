@@ -442,15 +442,24 @@ them, generalised. Check these before claiming daemon code works.
   Gutters, markers, tails and truncation ellipses use ASCII
   (`+ - * > ...`) — a leading `…` on a shortened path shifted the
   explorer sidebar's border the same way. Box-drawing
-  borders (`│ ─`) are the accepted exception. Before changing glyphs
-  elsewhere, render old vs new into a `TestBackend` and diff — only
-  change what's shown to be new or broken. The guard is
-  `app::glyph_guard_tests::every_screen_draws_only_ascii_and_box_drawing`
-  (kludge-core): it renders every tab and overlay at 120x40 and fails
-  on any cell outside ASCII + U+2500..U+259F, listing `screen y x
-  char`. Only the Editor's approved whitespace decorations are left out
-  (it renders with `render_whitespace = "none"`, `indent_guides =
-  false`). A new screen or overlay gets a line in its `screens()`.
+  borders (`│ ─`) are the accepted exception. **Everything rendered is
+  ASCII except box-drawing / block elements (U+2500..U+259F)** — the
+  East-Asian width class is not a reliable test, so don't argue a glyph
+  in on "it's narrow". Two guards (kludge-core) enforce it:
+  - `glyph_scan::every_literal_is_ascii_or_box_drawing` reads every
+    string / char literal in `crates/*/src` (comments, `#[cfg(test)]`
+    code and `dlog(..)` calls skipped; `\u{..}` escapes decoded) and
+    fails with `file:line: chars | line`. It covers the states no test
+    draws — a loading title, an overlay footer, a status message. Its
+    `ALLOW` list is keyed by line text, not number; an entry needs a
+    reason (opt-in glyphs, parsers reading model output) and a stale one
+    fails `every_allow_entry_still_matches_a_line`.
+  - `app::glyph_guard_tests::every_screen_draws_only_ascii_and_box_drawing`
+    renders every tab and overlay at 120x40 with default config —
+    including a Git repo with a staged / unstaged / untracked file, the
+    Log + diff, the commit editor, an HTTP request, Notes and DB with
+    data — and fails on any cell outside the set, listing `screen y x
+    char`. A new screen or overlay gets a line in its `screens()`.
 - **Don't re-do expensive work per open.** The help modal re-embedded
   its whole corpus on every `?` — ~65 remote calls. Cache across opens
   and key the cache to its inputs.

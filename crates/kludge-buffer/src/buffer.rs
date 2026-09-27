@@ -189,7 +189,7 @@ pub enum EscOutcome {
 }
 
 /// Status shown when `Esc` would have closed a dirty buffer.
-pub const ESC_DIRTY_MSG: &str = "unsaved changes · :wq to save, :q! to discard";
+pub const ESC_DIRTY_MSG: &str = "unsaved changes | :wq to save, :q! to discard";
 
 /// Decide a plain `Esc` for a host modal that closes on it. Only a buffer
 /// that was already in normal mode, with nothing pending, may close — and
@@ -784,7 +784,7 @@ impl Buffer {
             let (row, col) = self.lsp_position_at_cursor();
             if let Some(doc) = self.lsp.as_mut() {
                 doc.request_hover(row, col);
-                self.set_status_info("hover…");
+                self.set_status_info("hover...");
             }
             return EditOutcome::Continue;
         }
@@ -1410,7 +1410,7 @@ impl Buffer {
         let (row, col) = self.lsp_position_at_cursor();
         if let Some(doc) = self.lsp.as_mut() {
             doc.request_definition(row, col);
-            self.set_status_info("go-to-definition…");
+            self.set_status_info("go-to-definition...");
         } else {
             self.set_status_info("no LSP for this buffer");
         }
@@ -1422,7 +1422,7 @@ impl Buffer {
         let (row, col) = self.lsp_position_at_cursor();
         if let Some(doc) = self.lsp.as_mut() {
             doc.request_code_actions(row, col);
-            self.set_status_info("code actions…");
+            self.set_status_info("code actions...");
         } else {
             self.set_status_info("no LSP for this buffer");
         }
@@ -1461,7 +1461,7 @@ impl Buffer {
         };
         let Some(changes) = edit.changes.as_ref() else {
             self.status = Some((
-                "code action uses document_changes — not supported yet".into(),
+                "code action uses document_changes - not supported yet".into(),
                 StatusKind::Error,
             ));
             return;
@@ -1510,7 +1510,7 @@ impl Buffer {
         let msg = match (applied, skipped_other_files) {
             (0, 0) => format!("\"{title}\": no edits"),
             (n, 0) => format!("\"{title}\": applied {n} edit(s)"),
-            (0, m) => format!("\"{title}\": {m} edit(s) target other files — open them and re-run"),
+            (0, m) => format!("\"{title}\": {m} edit(s) target other files - open them and re-run"),
             (n, m) => format!("\"{title}\": applied {n}, skipped {m} (other files)"),
         };
         self.status = Some((msg, StatusKind::Info));
@@ -1816,7 +1816,7 @@ impl Buffer {
         }
         if self.is_scratch() {
             self.status = Some((
-                "scratch buffer — use `:w <path>` to save it under a name".into(),
+                "scratch buffer - use `:w <path>` to save it under a name".into(),
                 StatusKind::Error,
             ));
             return false;
@@ -2186,7 +2186,7 @@ impl Buffer {
             }
             if errs == 0 && warns == 0 {
                 spans.push(Span::styled(
-                    "LSP ✓",
+                    "LSP ok",
                     Style::default().fg(Color::LightGreen),
                 ));
             }
@@ -2989,7 +2989,7 @@ fn kind_short(kind: Option<CompletionItemKind>) -> &'static str {
         Some(CompletionItemKind::KEYWORD) => "kw",
         Some(CompletionItemKind::SNIPPET) => "sn",
         Some(CompletionItemKind::TYPE_PARAMETER) => "typ",
-        Some(_) | None => "·",
+        Some(_) | None => "-",
     }
 }
 

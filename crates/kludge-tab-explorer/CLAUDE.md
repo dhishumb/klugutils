@@ -48,7 +48,7 @@ normal, after `d` / `g` / `Z` it cancels the chord, and it clears a
 `:` or `/` prompt first — and only when `:q` would (`Buffer::
 has_unsaved_changes`, which counts another session's unsaved work in
 the shared document: the inline edit `sync_shared`s before each key and
-in `poll`). Dirty, it stays open with `unsaved changes · :wq to save,
+in `poll`). Dirty, it stays open with `unsaved changes | :wq to save,
 :q! to discard`. `F1` / `F3` / `F4` still fire
 from inside it. (There are no Alt escapes — AeroSpace owns Alt.)
 

@@ -297,7 +297,7 @@ impl NotesTab {
         let detail = match failed {
             0 => format!("migrated {n} note(s): injected inline image ref(s)"),
             _ => format!(
-                "migrated {} note(s) · {failed} failed",
+                "migrated {} note(s) | {failed} failed",
                 n - failed
             ),
         };
@@ -695,7 +695,7 @@ impl NotesTab {
             {
                 self.list_cursor = pos;
                 self.refresh_detail();
-                self.last_status = Some(format!("→ {}", self.notes[pos].title));
+                self.last_status = Some(format!("-> {}", self.notes[pos].title));
                 return;
             }
         }
@@ -751,7 +751,7 @@ impl NotesTab {
         }
         self.last_status = Some(format!(
             "{} {}",
-            if new_payload.pinned { "📌 pinned" } else { "unpinned" },
+            if new_payload.pinned { "pinned" } else { "unpinned" },
             new_payload.title,
         ));
         self.reload();
@@ -854,7 +854,7 @@ impl NotesTab {
         };
         if bytes.len() > 8 * 1024 * 1024 {
             self.last_status = Some(format!(
-                "attach: {} is {}KB · cap is 8MB",
+                "attach: {} is {}KB | cap is 8MB",
                 p.display(),
                 bytes.len() / 1024
             ));
@@ -934,7 +934,7 @@ impl NotesTab {
         match self.reembed_and_upsert(&note_id, &payload) {
             Ok(()) => {
                 self.last_status =
-                    Some(format!("attached {alt} ({w}×{h} · {} KB)", bytes_len / 1024));
+                    Some(format!("attached {alt} ({w}x{h} | {} KB)", bytes_len / 1024));
             }
             Err(e) => {
                 self.last_status = Some(format!("attach: upsert failed: {e}"));
@@ -1057,7 +1057,7 @@ impl NotesTab {
             "exported {written} note(s) to {}{}",
             dir.display(),
             if skipped > 0 {
-                format!(" · skipped {skipped}")
+                format!(" | skipped {skipped}")
             } else {
                 String::new()
             },
@@ -1173,17 +1173,17 @@ impl NotesTab {
 
     fn render_list(&self, frame: &mut Frame, area: Rect) {
         let title = match &self.mode {
-            Mode::Filter(s) => format!("Notes · /{s}"),
-            Mode::TagFilter(s) => format!("Notes · tag:{s}"),
-            Mode::CategoryFilter(s) => format!("Notes · cat:{s}"),
-            Mode::ExportPrompt(s) => format!("Notes · export → {s}"),
-            Mode::AttachPrompt(s) => format!("Notes · attach → {s}"),
-            Mode::DetachPending => "Notes · detach which? press 0-9".into(),
+            Mode::Filter(s) => format!("Notes | /{s}"),
+            Mode::TagFilter(s) => format!("Notes | tag:{s}"),
+            Mode::CategoryFilter(s) => format!("Notes | cat:{s}"),
+            Mode::ExportPrompt(s) => format!("Notes | export -> {s}"),
+            Mode::AttachPrompt(s) => format!("Notes | attach -> {s}"),
+            Mode::DetachPending => "Notes | detach which? press 0-9".into(),
             Mode::Search(s) => {
                 if s.in_flight {
-                    format!("Notes · search {} (…)", s.query)
+                    format!("Notes | search {} (...)", s.query)
                 } else {
-                    format!("Notes · search {} ({} hits)", s.query, s.hits.len())
+                    format!("Notes | search {} ({} hits)", s.query, s.hits.len())
                 }
             }
             _ => format!("Notes ({})", self.notes.len()),
@@ -1205,7 +1205,7 @@ impl NotesTab {
                 let dim = Style::default().fg(Color::DarkGray);
                 let mut spans: Vec<Span<'static>> = Vec::new();
                 if n.pinned {
-                    spans.push(Span::styled("📌 ", Style::default().fg(Color::LightYellow)));
+                    spans.push(Span::styled("* ", Style::default().fg(Color::LightYellow)));
                 }
                 // Category prefix: dim magenta, slash-delimited
                 // hierarchy. Notes without a category show no prefix
@@ -1226,7 +1226,7 @@ impl NotesTab {
                 }
                 spans.push(Span::raw(" "));
                 spans.push(Span::styled(
-                    format!("· {}", format_relative_ts(n.updated_at)),
+                    format!("| {}", format_relative_ts(n.updated_at)),
                     dim,
                 ));
                 ListItem::new(Line::from(spans))
@@ -1333,7 +1333,7 @@ impl NotesTab {
         }
         let mut out: Vec<Line<'static>> = Vec::with_capacity(sources.len() + 1);
         out.push(Line::from(Span::styled(
-            format!("↩ backlinks ({})", sources.len()),
+            format!("<- backlinks ({})", sources.len()),
             Style::default().fg(Color::LightMagenta).bold(),
         )));
         for src in sources {
@@ -1374,7 +1374,7 @@ impl NotesTab {
                 if i < segments.len() {
                     // Tail too big — drop a marker on the last row.
                     let p = Paragraph::new(Span::styled(
-                        format!("  …{} more segment(s) clipped", segments.len() - i),
+                        format!("  ...{} more segment(s) clipped", segments.len() - i),
                         Style::default().fg(Color::DarkGray),
                     ));
                     let last = Rect {
@@ -1460,13 +1460,13 @@ impl NotesTab {
                     }
                     let caption_text = match att {
                         Some(a) => format!(
-                            "  {} · {}×{} · {} KB",
+                            "  {} | {}x{} | {} KB",
                             if !alt.is_empty() { alt.as_str() } else { a.alt.as_str() },
                             a.width,
                             a.height,
                             a.bytes_len / 1024,
                         ),
-                        None => format!("  {alt} · (orphan ref · {id})"),
+                        None => format!("  {alt} | (orphan ref | {id})"),
                     };
                     frame.render_widget(
                         Paragraph::new(Span::styled(
@@ -1717,7 +1717,7 @@ impl Tab for NotesTab {
     fn help_sections(&self) -> Vec<HelpSection> {
         vec![
             HelpSection {
-                title: "Notes tab — browse",
+                title: "Notes tab - browse",
                 bindings: vec![
                     ("j/k", "Move cursor"),
                     ("h/l", "Focus list / detail"),
@@ -1733,24 +1733,24 @@ impl Tab for NotesTab {
                 ],
             },
             HelpSection {
-                title: "Notes tab — edit",
+                title: "Notes tab - edit",
                 bindings: vec![
                     (
                         "vim motions",
-                        "edtui inside the popup — counts, operators, text objects, `.`, `U` redo (the Editor help lists them)",
+                        "edtui inside the popup - counts, operators, text objects, `.`, `U` redo (the Editor help lists them)",
                     ),
                     (":wq", "Save and close"),
-                    ("Esc", "Insert/visual → normal; in normal mode, close if clean (as :q)"),
+                    ("Esc", "Insert/visual -> normal; in normal mode, close if clean (as :q)"),
                     (":q!", "Discard"),
                 ],
             },
             HelpSection {
-                title: "Notes tab — image attachments",
+                title: "Notes tab - image attachments",
                 bindings: vec![
                     ("i", "Prompt for a file path; attach as image to the focused note"),
                     ("da", "Detach: chord that opens a digit prompt (`0`-`9` removes the Nth)"),
-                    ("(render)", "Decoded thumbnails stack at the bottom of the detail pane; each row shows alt · dimensions · size · mime."),
-                    ("(storage)", "Bytes live in `notes/images` KV table keyed by sha256; payload row carries metadata only — no LanceDB blob column needed."),
+                    ("(render)", "Decoded thumbnails stack at the bottom of the detail pane; each row shows alt | dimensions | size | mime."),
+                    ("(storage)", "Bytes live in `notes/images` KV table keyed by sha256; payload row carries metadata only - no LanceDB blob column needed."),
                     ("(cap)", "8MB per image; non-image files rejected at decode."),
                 ],
             },
@@ -1760,11 +1760,11 @@ impl Tab for NotesTab {
     fn chat_context(&self) -> Option<ChatContext> {
         let summary = match &self.mode {
             Mode::Search(s) => format!(
-                "notes tab · vector search '{}' · {} hits",
+                "notes tab | vector search '{}' | {} hits",
                 s.query,
                 s.hits.len()
             ),
-            _ => format!("notes tab · {} note(s)", self.notes.len()),
+            _ => format!("notes tab | {} note(s)", self.notes.len()),
         };
         let mut attachments: Vec<Attachment> = Vec::new();
         if let Some(d) = &self.detail {
@@ -2250,10 +2250,11 @@ fn short_label(title: &str) -> String {
     if trimmed.is_empty() {
         return "untitled".into();
     }
-    let mut out: String = trimmed.chars().take(32).collect();
-    if trimmed.chars().count() > 32 {
-        out.push('…');
+    if trimmed.chars().count() <= 32 {
+        return trimmed.to_string();
     }
+    let mut out: String = trimmed.chars().take(29).collect();
+    out.push_str("...");
     out
 }
 

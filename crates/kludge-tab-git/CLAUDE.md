@@ -45,7 +45,7 @@ A custom renderer — not the kludge `Buffer` — so each line gets
 explicit colors (green `+`, red `-`, cyan `@@`, magenta
 `diff --git`, dim context, yellow `commit <sha>` for `git show`).
 Hunks default to **all folded**: the pane reads like a table of
-contents — file headers + `@@` lines + per-hunk `▸ +N -M`
+contents — file headers + `@@` lines + per-hunk `+ +N -M`
 summaries — and the user expands what's interesting.
 
 | Key                     | Action                                |

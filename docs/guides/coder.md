@@ -184,7 +184,7 @@ llm_derive_profile = true   # (LLM dispatch lands in a follow-up)
 - **Step-DAG analysis.** `coder::step_dag::analyze` walks the
   plan in order and greedily groups consecutive steps with
   disjoint `target_files`. The plan render annotates each step
-  with its group (`«g1»`, `«g2»`…) when any group has more than
+  with its group (`[g1]`, `[g2]`...) when any group has more than
   one member; `!plan-deps` dumps the full breakdown. Actual
   concurrent dispatch is deferred — single-stream backends like
   ollama would serialise prompts anyway — but the grouping is the
@@ -249,7 +249,7 @@ agent run · decomposing
     0.81  src/chat.rs:1180-1260
     …
 claude: <streaming response>
-plan ▸ wire a !todos chat command · 4 step(s) · 4 runnable · conf 0.82
+plan > wire a !todos chat command | 4 step(s) | 4 runnable | conf 0.82
    1. [edit] src/chat.rs — add cmd_todos handler
    2. [edit] src/chat.rs — wire "todos" into run_command match
    3. [edit] src/chat.rs — !todos line in cmd_help
@@ -259,7 +259,7 @@ plan ▸ wire a !todos chat command · 4 step(s) · 4 runnable · conf 0.82
 # (skip step 4 if you want to run cargo check yourself):
 > !skip 4
 skipped: 4
-plan ▸ … · 4 step(s) · 3 runnable · conf 0.82
+plan > ... | 4 step(s) | 3 runnable | conf 0.82
    1. [edit] …
    …
    · [skipped] 4. [run] cargo check
@@ -270,15 +270,15 @@ coder run · accepted · executing 3 step(s)
 step 1/4 · [edit] add cmd_todos handler
 … coder streams …
 step plan · 1 action(s) · launching apply
-apply ▸ 1 step(s) from aider
+apply > 1 step(s) from aider
  [1] [edit] src/chat.rs — add cmd_todos handler
  ... unified diff ...
    → confirm: y=run · n=skip · a=yolo · q=abort
 > y
   · wrote 4128 bytes → src/chat.rs
-apply complete ▸ 1 ok · 0 skipped · 0 failed
+apply complete > 1 ok | 0 skipped | 0 failed
 test · running: $ cargo check
-test · ✓ exit 0
+test | ok exit 0
 reviewer · claude
 claude: - [info] src/chat.rs:1320 — consider sorting lints by path before printing
 reviewer · advisory only · advancing

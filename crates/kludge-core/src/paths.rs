@@ -52,7 +52,7 @@ pub fn socket_path() -> io::Result<PathBuf> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "socket path is {len} bytes but a Unix socket allows at most {} — \
+                "socket path is {len} bytes but a Unix socket allows at most {} - \
                  set XDG_RUNTIME_DIR to a shorter directory (e.g. XDG_RUNTIME_DIR=/tmp/kludge) \
                  and restart the server.\n  path: {}",
                 SUN_PATH_MAX - 1,

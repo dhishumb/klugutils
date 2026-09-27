@@ -3,6 +3,8 @@ mod chat;
 mod client;
 mod fetch_models;
 mod frontend;
+#[cfg(test)]
+mod glyph_scan;
 mod help;
 mod init;
 mod keymaps;
@@ -76,7 +78,7 @@ fn main() -> color_eyre::Result<()> {
         Some("--standalone") => {}
         Some(other) => {
             return Err(color_eyre::eyre::eyre!(
-                "unknown argument {other:?} — try `kludge --help`"
+                "unknown argument {other:?} - try `kludge --help`"
             ));
         }
     }
@@ -90,7 +92,7 @@ fn main() -> color_eyre::Result<()> {
 fn run_standalone() -> color_eyre::Result<()> {
     if server::server_running() {
         eprintln!(
-            "kludge: warning — a kludge server is already running. Two \
+            "kludge: warning - a kludge server is already running. Two \
              processes writing the same LanceDB directory is exactly what \
              the daemon exists to avoid. Consider plain `kludge` instead."
         );
@@ -165,14 +167,14 @@ fn run_server_cmd(args: &[String]) -> color_eyre::Result<()> {
             client::server_status()
         }
         Some(other) => Err(color_eyre::eyre::eyre!(
-            "unknown `kludge server` subcommand {other:?} — expected start/stop/status/restart"
+            "unknown `kludge server` subcommand {other:?} - expected start/stop/status/restart"
         )),
     }
 }
 
 fn print_help() {
     eprintln!(
-        ":(){{:k|:l|:u|:d|:g|:e&}};: {} — terminal workbench\n\
+        ":(){{:k|:l|:u|:d|:g|:e&}};: {} - terminal workbench\n\
          \n\
          USAGE:\n  \
              kludge                        Attach a client, starting the server if needed.\n  \
@@ -237,9 +239,13 @@ fn run_migrate_sled(
     let from = from.unwrap_or_else(|| home.join(".kludge").join("db"));
     let to = to.unwrap_or_else(|| home.join(".kludge").join("lance"));
 
-    eprintln!("migrate-sled: from {} → to {}", from.display(), to.display());
+    eprintln!(
+        "migrate-sled: from {} -> to {}",
+        from.display(),
+        to.display()
+    );
     if dry_run {
-        eprintln!("(dry run — no writes will happen)");
+        eprintln!("(dry run - no writes will happen)");
     }
 
     if !from.exists() {
@@ -255,10 +261,10 @@ fn run_migrate_sled(
     let mut total_keys: usize = 0;
     for t in &tables {
         let n = sled.len(t).unwrap_or(0);
-        eprintln!("  · {t:<40} {n} keys");
+        eprintln!("  - {t:<40} {n} keys");
         total_keys += n;
     }
-    eprintln!("→ {} tables · {total_keys} total keys", tables.len());
+    eprintln!("-> {} tables | {total_keys} total keys", tables.len());
 
     if dry_run {
         return Ok(());
@@ -289,9 +295,9 @@ fn run_migrate_sled(
                 .map_err(|e| color_eyre::eyre::eyre!("put {t}: {e}"))?;
             copied += 1;
         }
-        eprintln!("  · {t}: {} keys", rows.len());
+        eprintln!("  - {t}: {} keys", rows.len());
     }
-    eprintln!("done — {copied} rows copied into {}", to.display());
+    eprintln!("done - {copied} rows copied into {}", to.display());
     Ok(())
 }
 

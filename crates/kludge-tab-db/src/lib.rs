@@ -334,7 +334,7 @@ impl DbTab {
         let Ok(Some(value)) = self.kv.get(&self.entries.tree_name, &key) else {
             self.detail = Some(DetailView {
                 key_label: render_key(&key),
-                body: "(missing — entry was deleted between load and read)".into(),
+                body: "(missing - entry was deleted between load and read)".into(),
             });
             return;
         };
@@ -352,7 +352,7 @@ impl DbTab {
         let abs = self.resolve_chunk_path(&hit);
         if let Some(path) = abs {
             self.pending_action = Some(TabAction::OpenInEditorTab(path));
-            self.last_status = Some(format!("opening {} in editor…", hit.path));
+            self.last_status = Some(format!("opening {} in editor...", hit.path));
         } else {
             self.last_status = Some(format!("could not resolve absolute path for {}", hit.path));
         }
@@ -465,15 +465,15 @@ impl DbTab {
         let focused = self.focus == Pane::Entries;
         let title = if let Some(v) = self.vector.as_ref() {
             let suffix = if v.in_flight {
-                " · searching…".to_string()
+                " | searching...".to_string()
             } else {
-                format!(" · top {}", v.top_k)
+                format!(" | top {}", v.top_k)
             };
             format!(" Vector{suffix} ")
         } else {
             let mut t = format!(" {} ", self.entries.tree_name);
             if !self.entries.keys.is_empty() {
-                t.push_str(&format!(" · {} entries ", self.entries.total));
+                t.push_str(&format!(" | {} entries ", self.entries.total));
                 if self.entries.has_more {
                     t.push_str("(M to load more) ");
                 }
@@ -781,7 +781,7 @@ impl Tab for DbTab {
     fn help_sections(&self) -> Vec<HelpSection> {
         vec![
             HelpSection {
-                title: "DB tab — navigation",
+                title: "DB tab - navigation",
                 bindings: vec![
                     ("j / k", "Move cursor in the focused column"),
                     ("h / l (or Tab / S-Tab)", "Move focus between Trees / Entries / Detail"),
@@ -790,7 +790,7 @@ impl Tab for DbTab {
                 ],
             },
             HelpSection {
-                title: "DB tab — search",
+                title: "DB tab - search",
                 bindings: vec![
                     ("/", "Inline prefix filter on the focused tree's keys (Esc cancels)"),
                     ("v", "Vector search prompt; Enter runs it, Esc cancels"),
@@ -805,7 +805,7 @@ impl Tab for DbTab {
     fn chat_context(&self) -> Option<ChatContext> {
         let mut summary = format!("db: {} trees", self.trees.len());
         if !self.entries.tree_name.is_empty() {
-            summary.push_str(&format!(" · viewing {}", self.entries.tree_name));
+            summary.push_str(&format!(" | viewing {}", self.entries.tree_name));
         }
         let mut attachments: Vec<Attachment> = Vec::new();
         if let Some(d) = self.detail.as_ref() {
@@ -898,7 +898,7 @@ fn hex_preview(bytes: &[u8], max: usize) -> String {
         out.push_str(&format!("{:<48} {}\n", hex, ascii));
     }
     if bytes.len() > take {
-        out.push_str(&format!("… ({} more bytes)\n", bytes.len() - take));
+        out.push_str(&format!("... ({} more bytes)\n", bytes.len() - take));
     }
     out
 }

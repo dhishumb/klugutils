@@ -35,7 +35,7 @@ const ASK_FETCH: usize = ASK_HITS * 4;
 const ASK_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// The message shown when no agent resolves.
-pub const NO_AGENT: &str = "no agent for Ask · set [search] ask_agent";
+pub const NO_AGENT: &str = "no agent for Ask | set [search] ask_agent";
 
 /// Enter submits in Ask mode only when there is a question and it isn't
 /// the one already answered — otherwise Enter opens the selected source.

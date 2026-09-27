@@ -47,7 +47,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 const GOAL: &str =
-    "kludge — a terminal workbench of slightly-hacked-together tools. Tabs hold independent utilities; the chat pane below \
+    "kludge - a terminal workbench of slightly-hacked-together tools. Tabs hold independent utilities; the chat pane below \
      can drive any tab. Tab 1: yazi-style file explorer. Tab 2: Bruno-style HTTP client \
      backed by sled. Press Tab/Shift-Tab or 1..9 to switch tabs, i to focus chat, \
      Esc to return, q to quit.";
@@ -914,9 +914,9 @@ impl App {
             // behind it, so a non-chord key drops it rather than
             // replaying one — say so.
             let footer = if self.leader_synthetic {
-                "Esc  cancel · other key  closes".to_string()
+                "Esc  cancel | other key  closes".to_string()
             } else {
-                format!("Esc  cancel · other key  replays {leader}")
+                format!("Esc  cancel | other key  replays {leader}")
             };
             return Some(WhichKeySheet {
                 level: "leader".into(),
@@ -2058,12 +2058,12 @@ fn global_help_sections() -> Vec<HelpSection> {
 /// `Arc<String>` and reused for every prompt.
 fn build_help_text(tabs: &[Box<dyn Tab>]) -> String {
     let mut out = String::new();
-    out.push_str("# kludge — terminal workbench\n\n");
+    out.push_str("# kludge - terminal workbench\n\n");
     out.push_str(
         "You are an assistant embedded in `kludge`, a Ratatui-based terminal app with \
          multiple tabs (Files, HTTP, Editor, Git, DB) and a chat pane (you). When the \
          user asks how to do something inside kludge, answer using the keybindings and \
-         tab descriptions below — they are the *current* truth. For coding/refactor \
+         tab descriptions below - they are the *current* truth. For coding/refactor \
          tasks the user may have other agents configured (claude, copilot, aider); the \
          router decides which agent handles each turn, so you only see the prompts the \
          router routed to you.\n\n",
@@ -2091,7 +2091,7 @@ fn write_help_sections(out: &mut String, sections: &[HelpSection]) {
     for s in sections {
         out.push_str(&format!("### {}\n", s.title));
         for (key, desc) in &s.bindings {
-            out.push_str(&format!("- `{key}` — {desc}\n"));
+            out.push_str(&format!("- `{key}` - {desc}\n"));
         }
     }
 }
@@ -2688,16 +2688,15 @@ mod glyph_guard_tests {
         (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
     }
 
-    /// A small hermetic workspace: a Rust file and a README, plus a
-    /// `git init` when `git` is on PATH (the Git tab and the modeline's
-    /// branch need one). Returns whether the repo was created.
+    /// A small hermetic workspace: a Rust file and a README, plus —
+    /// when `git` is on PATH — a repo with two commits, a staged
+    /// change, an unstaged change and an untracked file, so every Git
+    /// pane has rows. Returns whether the repo was created.
     fn workspace(dir: &std::path::Path) -> bool {
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(
-            dir.join("src/main.rs"),
-            "fn main() {\n    let x = 1;\n    if x > 0 {\n        println!(\"hi\");\n    }\n}\n",
-        )
-        .unwrap();
+        let main_rs =
+            "fn main() {\n    let x = 1;\n    if x > 0 {\n        println!(\"hi\");\n    }\n}\n";
+        std::fs::write(dir.join("src/main.rs"), main_rs).unwrap();
         std::fs::write(dir.join("README.md"), "# guard\n").unwrap();
         let git = |args: &[&str]| {
             std::process::Command::new("git")
@@ -2716,20 +2715,127 @@ mod glyph_guard_tests {
                 .status()
                 .is_ok_and(|s| s.success())
         };
-        // One empty commit so `git log` has something to show.
-        git(&["init", "-q"]) && git(&["commit", "-q", "--allow-empty", "-m", "init"])
+        let repo = git(&["init", "-q", "-b", "main"])
+            && git(&["add", "."])
+            && git(&["commit", "-q", "-m", "init: readme and main"]);
+        if !repo {
+            return false;
+        }
+        std::fs::write(dir.join("notes.txt"), "one\ntwo\n").unwrap();
+        let ok = git(&["add", "notes.txt"]) && git(&["commit", "-q", "-m", "add notes"]);
+        std::fs::write(dir.join("README.md"), "# guard\n\nstaged line\n").unwrap();
+        let ok = ok && git(&["add", "README.md"]);
+        std::fs::write(dir.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.join("untracked.txt"), "new\n").unwrap();
+        ok
+    }
+
+    fn screen_text(buf: &ratatui::buffer::Buffer) -> String {
+        (0..buf.area.height)
+            .map(|y| row_text(buf, y) + "\n")
+            .collect()
+    }
+
+    /// Tick the way `App::run` does (`poll_async`, no keys) until the
+    /// rendered screen satisfies `done`, or `secs` pass. Returns the
+    /// last snapshot either way — a timeout still gets checked.
+    fn settle(app: &mut App, secs: u64, done: impl Fn(&str) -> bool) -> ratatui::buffer::Buffer {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            app.poll_async();
+            let buf = snapshot(app, W, H);
+            if done(&screen_text(&buf)) || Instant::now() > deadline {
+                return buf;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn type_str(app: &mut App, s: &str) {
+        for c in s.chars() {
+            let code = if c == '\n' {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(c)
+            };
+            press(app, code, NONE);
+        }
+    }
+
+    fn tab_named(app: &App, name: &str) -> Option<usize> {
+        app.tabs.iter().position(|t| t.name() == name)
+    }
+
+    /// The guard's config: the defaults (whitespace decorations on),
+    /// made hermetic — embeddings off so the help modal's semantic pass
+    /// and the notes index never reach for a local ollama, and a
+    /// `commit`-role drafter on a closed loopback port so the Git
+    /// commit editor's LLM draft fails fast instead of calling out.
+    fn guard_config() -> Config {
+        let mut config = Config::default();
+        config.router.embeddings.backend = kludge_config::EmbeddingBackend::Disabled;
+        config.agents.push(kludge_config::AgentConfig {
+            name: "guard".into(),
+            kind: "ollama".into(),
+            roles: vec!["commit".into()],
+            endpoint: Some("http://127.0.0.1:9".into()),
+            model: Some("none".into()),
+            ..Default::default()
+        });
+        config
+    }
+
+    /// Two notes straight into the vector store — saving through the
+    /// tab needs an embedding, and the guard runs with embeddings off.
+    /// One is pinned and categorised, and links the other (backlinks).
+    fn seed_notes(services: &Services) {
+        let note = |id: &str, title: &str, body: &str, pinned: bool, category: &str| {
+            kludge_storage::VectorRow {
+                id: id.into(),
+                embedding: vec![0.0; 8],
+                payload: serde_json::json!({
+                    "title": title,
+                    "body_md": body,
+                    "tags": ["guard", "ascii"],
+                    "pinned": pinned,
+                    "attachments": [],
+                    "category": category,
+                    "created_at": 1_700_000_000_000i64,
+                    "updated_at": 1_700_000_000_000i64,
+                }),
+            }
+        };
+        services
+            .vec
+            .upsert(
+                "notes/items",
+                &[
+                    note(
+                        "guard000000000001",
+                        "Guard note",
+                        "# Guard note\n\nSee [[Other note]].\n\n- one\n- two\n",
+                        true,
+                        "work/guard",
+                    ),
+                    note(
+                        "guard000000000002",
+                        "Other note",
+                        "# Other note\n\nBack to [[Guard note]].\n",
+                        false,
+                        "",
+                    ),
+                ],
+            )
+            .expect("seed notes");
     }
 
     /// Render every screen the guard covers, in order, as
-    /// `(name, buffer)`. Editor whitespace decorations are off (config
-    /// `render_whitespace = "none"`, `indent_guides = false`): their
-    /// `·` / `→` / `│` marks are approved and live inside the text area.
+    /// `(name, buffer)`.
     fn screens(dir: &std::path::Path) -> Vec<(String, ratatui::buffer::Buffer)> {
         let has_git = workspace(dir);
-        let mut config = Config::default();
-        config.editor.render_whitespace = "none".into();
-        config.editor.indent_guides = false;
-        let mut app = test_app(test_services_with(config), dir.to_path_buf());
+        let services = test_services_with(guard_config());
+        seed_notes(&services);
+        let mut app = test_app(services, dir.to_path_buf());
         let mut out = Vec::new();
 
         for i in 0..app.tabs.len() {
@@ -2744,17 +2850,82 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char(char::from(b'1' + git as u8)), NONE);
             // Let the async refresh land so the panes show real
             // branches / status, not the loading placeholders.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let mut last = snapshot(&mut app, W, H);
-            while Instant::now() < deadline {
-                let text: String = (0..H).map(|y| row_text(&last, y)).collect();
-                if !text.to_lowercase().contains("loading") {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-                last = snapshot(&mut app, W, H);
-            }
-            out.push(("git:from-files".into(), last));
+            let buf = settle(&mut app, 5, |t| {
+                !t.to_lowercase().contains("loading") && t.contains("untracked.txt")
+            });
+            out.push(("git:status".into(), buf));
+
+            // Log focused, second commit selected: the debounced
+            // auto-diff fills the Diff pane with `git show`.
+            press(&mut app, KeyCode::Char('L'), NONE);
+            press(&mut app, KeyCode::Char('j'), NONE);
+            let buf = settle(&mut app, 5, |t| {
+                t.contains("show:") && !t.to_lowercase().contains("loading")
+            });
+            out.push(("git:log+diff".into(), buf));
+
+            // The commit-message editor, with its (failing) draft.
+            press(&mut app, KeyCode::Char('c'), NONE);
+            let buf = settle(&mut app, 5, |t| !t.contains("drafting via"));
+            out.push(("git:commit".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            type_str(&mut app, ":q!\n");
+        }
+
+        // HTTP: a collection, a request with a URL (query params) and
+        // a JSON body. Nothing is sent.
+        if let Some(http) = tab_named(&app, "HTTP") {
+            app.active = http;
+            press(&mut app, KeyCode::Char('A'), NONE);
+            type_str(&mut app, "guard\n");
+            press(&mut app, KeyCode::Char('a'), NONE);
+            type_str(&mut app, "ping\n");
+            press(&mut app, KeyCode::Char(']'), NONE);
+            press(&mut app, KeyCode::Char('l'), NONE);
+            press(&mut app, KeyCode::Char('e'), NONE);
+            type_str(&mut app, "https://example.invalid/api/items?q=1&limit=20\n");
+            press(&mut app, KeyCode::Char(']'), NONE);
+            out.push(("http:params".into(), settle(&mut app, 1, |_| true)));
+            press(&mut app, KeyCode::Char('L'), NONE);
+            press(&mut app, KeyCode::Char('L'), NONE);
+            press(&mut app, KeyCode::Char('t'), NONE);
+            press(&mut app, KeyCode::Char('t'), NONE);
+            press(&mut app, KeyCode::Char('e'), NONE);
+            type_str(&mut app, "{\"name\": \"guard\",\n \"n\": 1}");
+            press(&mut app, KeyCode::Esc, NONE);
+            out.push(("http:body".into(), settle(&mut app, 1, |_| true)));
+        }
+
+        // Notes: the seeded notes in the list + detail panes, then the
+        // selected one open in the inline editor.
+        if let Some(notes) = tab_named(&app, "Notes") {
+            app.active = notes;
+            press(&mut app, KeyCode::Char('R'), NONE);
+            let buf = settle(&mut app, 3, |t| t.contains("Guard note"));
+            out.push(("notes:note".into(), buf));
+            press(&mut app, KeyCode::Char('e'), NONE);
+            out.push(("notes:editor".into(), settle(&mut app, 1, |_| true)));
+            press(&mut app, KeyCode::Esc, NONE);
+            type_str(&mut app, ":q!\n");
+        }
+
+        // DB: re-discover (the HTTP / Notes steps created tables), then
+        // the Entries pane on the first table and its Detail pane.
+        if let Some(db) = tab_named(&app, "DB") {
+            app.active = db;
+            press(&mut app, KeyCode::Char('R'), NONE);
+            let _ = settle(&mut app, 3, |t| t.contains("items ("));
+            press(&mut app, KeyCode::Char('l'), NONE);
+            out.push(("db:entries".into(), settle(&mut app, 2, |_| true)));
+            press(&mut app, KeyCode::Char('l'), NONE);
+            out.push(("db:detail".into(), settle(&mut app, 2, |_| true)));
+            // The notes table (a vector table: browse mode lists no
+            // keys for it, but its title / empty panes still draw).
+            press(&mut app, KeyCode::Char('h'), NONE);
+            press(&mut app, KeyCode::Char('h'), NONE);
+            press(&mut app, KeyCode::Char('j'), NONE);
+            press(&mut app, KeyCode::Char('l'), NONE);
+            out.push(("db:notes-table".into(), settle(&mut app, 1, |_| true)));
         }
 
         app.open_at(OpenTarget {

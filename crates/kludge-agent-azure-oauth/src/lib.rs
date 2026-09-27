@@ -156,7 +156,7 @@ fn spawn(cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
                     let token = std::env::var(&token_env).unwrap_or_default();
                     if token.is_empty() {
                         let _ = event_tx.send(AgentEvent::Error(format!(
-                            "azure-oauth: ${token_env} unset — set it or pick a different AZURE_TOKEN_ENV"
+                            "azure-oauth: ${token_env} unset - set it or pick a different AZURE_TOKEN_ENV"
                         )));
                         let _ = event_tx.send(AgentEvent::Done { usage: None });
                         continue;

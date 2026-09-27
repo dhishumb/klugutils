@@ -239,7 +239,7 @@ impl Rules {
             return String::new();
         }
         let mut out = String::new();
-        out.push_str("[kludge rules — observe these for every change]\n");
+        out.push_str("[kludge rules - observe these for every change]\n");
         for (section, rules) in &self.sections {
             if rules.is_empty() {
                 continue;
@@ -298,7 +298,7 @@ impl Rules {
                             path: path.to_string(),
                             line,
                             message: format!(
-                                "ast lint skipped — parse error: {e}"
+                                "ast lint skipped - parse error: {e}"
                             ),
                         });
                     }
@@ -381,7 +381,7 @@ impl LintRule {
         };
         if ast.is_some() && (raw.deny.is_some() || raw.require.is_some()) {
             return Err(format!(
-                "lint `{}`: cannot mix `ast` with `deny` / `require` — pick one engine",
+                "lint `{}`: cannot mix `ast` with `deny` / `require` - pick one engine",
                 raw.name
             ));
         }

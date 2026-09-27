@@ -429,7 +429,7 @@ pub fn estimate_tokens(text: &str) -> u32 {
 pub fn render_context_block(ctx: &Option<ChatContext>, attachments: &[Attachment]) -> String {
     let mut out = String::new();
     if let Some(c) = ctx {
-        out.push_str("[context · ");
+        out.push_str("[context | ");
         out.push_str(c.kind);
         out.push_str("] ");
         out.push_str(&c.summary);
@@ -455,10 +455,10 @@ fn push_attachment(out: &mut String, a: &Attachment) {
             }
         },
         Attachment::Text { label, body } => {
-            out.push_str(&format!("[text · {label}]\n{body}\n"));
+            out.push_str(&format!("[text | {label}]\n{body}\n"));
         }
         Attachment::Json { label, value } => {
-            out.push_str(&format!("[json · {label}]\n"));
+            out.push_str(&format!("[json | {label}]\n"));
             out.push_str(&serde_json::to_string_pretty(value).unwrap_or_default());
             out.push('\n');
         }

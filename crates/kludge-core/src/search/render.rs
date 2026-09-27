@@ -14,7 +14,7 @@ use super::{SearchModal, semantic::SemOutcome};
 
 const ACCENT: Color = Color::LightCyan;
 const HIT_BG: Color = Color::Indexed(237);
-const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const SPINNER: &[char] = &['|', '/', '-', '\\'];
 
 /// Below this panel width the preview stacks under the results.
 pub const STACK_BELOW: u16 = 100;

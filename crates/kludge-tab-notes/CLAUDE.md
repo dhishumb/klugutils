@@ -26,7 +26,7 @@ re-embed, no `updated_at` bump, and a bare `n` doesn't leave an
 as `:q` (it runs `:q`, via `Buffer::handle_event_closing_on_esc`). From
 insert/visual it returns to normal, after an operator (`d`, `g`, `Z`)
 it cancels the chord, and it clears a `:` / `/` prompt first. Dirty,
-it stays open with `unsaved changes · :wq to save, :q! to discard`.
+it stays open with `unsaved changes | :wq to save, :q! to discard`.
 
 ## Caching
 
@@ -45,7 +45,7 @@ deduped, sorted list of source titles that reference the target
 via `[[link]]`. Each (source, target) pair counts once even if
 the body repeats the link.
 
-The detail pane shows a "↩ backlinks (N)" footer when the focused
+The detail pane shows a "<- backlinks (N)" footer when the focused
 note is referenced by anything else. Layout reserves
 `footer_height` rows at the bottom of the inner rect; the body
 takes whatever's left, so the existing `parse_body_segments` clip

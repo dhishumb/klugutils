@@ -51,7 +51,7 @@ pub fn route(
         // Embeddings call failed or timed out — fall through to rules
         // with a hint in the explanation.
         let mut d = route_rules(config, input);
-        d.explanation = format!("embeddings unavailable → {}", d.explanation);
+        d.explanation = format!("embeddings unavailable -> {}", d.explanation);
         return d;
     }
     if !matches!(config.router.mode.as_str(), "rules") {

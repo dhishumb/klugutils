@@ -40,7 +40,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
 
     let (cfg, warn) = Config::load_or_default();
     if let Some(w) = warn {
-        eprintln!("fetch-models: config warning — {w}");
+        eprintln!("fetch-models: config warning - {w}");
     }
     let bundled = &cfg.router.embeddings.bundled;
     let effective_net = cfg.network.overlay(&cfg.router.embeddings.network);
@@ -50,7 +50,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
 
     if model.is_empty() {
         return Err(eyre!(
-            "fetch-models: no model selected — set `[router.embeddings] model = \"...\"` or pass --model NAME"
+            "fetch-models: no model selected - set `[router.embeddings] model = \"...\"` or pass --model NAME"
         ));
     }
     if bundled.release_asset.is_empty() || bundled.release_tag.is_empty() {
@@ -98,7 +98,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
 
 fn print_help() {
     eprintln!(
-        "kludge fetch-models — download the bundled-embedder model files\n\
+        "kludge fetch-models - download the bundled-embedder model files\n\
          \n\
          USAGE:\n  \
              kludge fetch-models [--force] [--model NAME]\n\
@@ -152,7 +152,7 @@ async fn download_and_extract(
         let got = format!("{:x}", h.finalize());
         if !got.eq_ignore_ascii_case(expected_sha.trim()) {
             return Err(eyre!(
-                "sha256 mismatch — expected {}, got {}",
+                "sha256 mismatch - expected {}, got {}",
                 expected_sha,
                 got
             ));

@@ -75,7 +75,7 @@ pub fn filter_to_root(hits: Vec<Hit>, root: &str, limit: usize) -> Vec<Hit> {
 
 /// The degraded message for "nothing indexed here".
 pub fn no_index_message(root: &Path) -> String {
-    format!("no index for {} · run !index in chat", root.display())
+    format!("no index for {} | run !index in chat", root.display())
 }
 
 /// Canonical string form of `root`, the way `Index::index_repo` stores
@@ -130,7 +130,7 @@ pub fn run_query(index: &Index, root: &Path, query: &str, fetch: usize, show: us
 /// multi-line reqwest dump.
 pub fn embedding_error(e: &str) -> String {
     let first = e.lines().next().unwrap_or(e);
-    format!("semantic search unavailable · {first}")
+    format!("semantic search unavailable | {first}")
 }
 
 #[cfg(test)]
