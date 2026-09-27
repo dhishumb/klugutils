@@ -428,14 +428,17 @@ impl GitTab {
         tab
     }
 
-    /// Drain async results from the channel into local state. Called once
-    /// per render so the UI stays current without requiring a keystroke.
-    fn drain(&mut self) {
-        self.drain_body_draft();
-        self.fire_auto_diff_if_ready();
+    /// Drain async results from the channel into local state. Called from
+    /// `Tab::poll` every loop iteration — never from `render` — so a result
+    /// landing after the shell's settle window still merges and asks for a
+    /// redraw. Returns whether anything changed.
+    fn drain(&mut self) -> bool {
+        let mut changed = self.drain_body_draft();
+        changed |= self.fire_auto_diff_if_ready();
         loop {
             match self.rx.try_recv() {
                 Ok(outcome) => {
+                    changed = true;
                     self.in_flight = self.in_flight.saturating_sub(1);
                     match outcome {
                         GitOutcome::Refreshed { mut branches, status, commits } => {
@@ -565,6 +568,7 @@ impl GitTab {
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
         }
+        changed
     }
 
     fn current_repo(&self) -> Option<&Repo> {
@@ -1881,13 +1885,14 @@ impl GitTab {
     }
 
     /// Drain streamed commit-draft chunks into the modal buffer. Called
-    /// from `drain()` so it runs once per render tick. While the buffer
-    /// is pristine each delta re-renders the buffer with the accumulated
-    /// draft + the template footer. If the user has started typing we
-    /// stop pushing — their edits win.
-    fn drain_body_draft(&mut self) {
+    /// from `drain()` so it runs once per loop tick (via `Tab::poll`).
+    /// While the buffer is pristine each delta re-renders the buffer with
+    /// the accumulated draft + the template footer. If the user has
+    /// started typing we stop pushing — their edits win. Returns whether
+    /// a chunk landed in the modal.
+    fn drain_body_draft(&mut self) -> bool {
         let Some(rx) = self.body_draft_rx.as_ref() else {
-            return;
+            return false;
         };
         let mut msgs: Vec<DraftMsg> = Vec::new();
         loop {
@@ -1901,7 +1906,7 @@ impl GitTab {
             }
         }
         if msgs.is_empty() {
-            return;
+            return false;
         }
 
         let Some(modal) = self.body_modal.as_mut() else {
@@ -1909,7 +1914,7 @@ impl GitTab {
             // landed). Drop the receiver so the spawned task exits on
             // its next send.
             self.body_draft_rx = None;
-            return;
+            return false;
         };
         // No kind-guard here: every BodyKind (Commit + Pr(Approve|
         // Comment|Create)) is a legitimate target for a streaming
@@ -1944,7 +1949,7 @@ impl GitTab {
             if done {
                 self.body_draft_rx = None;
             }
-            return;
+            return true;
         }
         if let Some(n) = notice {
             modal.buffer.set_status_info(&n);
@@ -1971,6 +1976,7 @@ impl GitTab {
                 modal.buffer.set_status_info("LLM draft complete");
             }
         }
+        true
     }
 
     fn finalize_commit(&mut self, msg_path: PathBuf) {
@@ -2023,17 +2029,17 @@ impl GitTab {
             Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
     }
 
-    /// Called from `drain` once per render tick. If a pending auto-diff
-    /// dispatch has reached its scheduled instant, fire it. Latency
-    /// budget is "next render tick" (the event loop polls with a 100ms
-    /// timeout so the user sees the result within ~100ms of debounce
-    /// expiry).
-    fn fire_auto_diff_if_ready(&mut self) {
+    /// Called from `drain` once per loop tick (via `Tab::poll`). If a
+    /// pending auto-diff dispatch has reached its scheduled instant, fire
+    /// it. Latency budget is "next loop tick" (the event loop polls with a
+    /// 100ms timeout so the user sees the result within ~100ms of debounce
+    /// expiry). Returns whether the debounce expired (state changed).
+    fn fire_auto_diff_if_ready(&mut self) -> bool {
         let Some(when) = self.pending_auto_diff else {
-            return;
+            return false;
         };
         if std::time::Instant::now() < when {
-            return;
+            return false;
         }
         self.pending_auto_diff = None;
         // Only auto-load if the current focus is a list pane — by the
@@ -2043,6 +2049,7 @@ impl GitTab {
         if matches!(self.focus, Pane::Status | Pane::Log) {
             self.focused_diff_request();
         }
+        true
     }
 
     /// Move focus one column to the right (geometric):
@@ -2203,9 +2210,14 @@ impl Tab for GitTab {
         self.follow_repo_of(root);
     }
 
-    fn render(&mut self, frame: &mut Frame, area: Rect) {
-        self.drain();
+    /// Merge async git results, streamed commit drafts and the debounced
+    /// auto-diff here, every loop — never in `render`, so a result that
+    /// lands while the window is idle still arrives and asks for a draw.
+    fn poll(&mut self) -> bool {
+        self.drain()
+    }
 
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
         if let Some(err) = self.error.clone() {
             render_error(frame, area, &err);
             return;
@@ -6362,5 +6374,73 @@ mod follow_root_tests {
         assert_eq!(selected(&t), Some(a.clone()));
         assert_eq!(t.repos.len(), 1);
         let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::sync::OnceLock;
+
+    fn rt() -> tokio::runtime::Handle {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
+            .handle()
+            .clone()
+    }
+
+    /// No repos, so nothing is dispatched behind the test's back; the
+    /// error is cleared so `render` draws the full pane layout.
+    fn idle_tab() -> GitTab {
+        let mut t = GitTab::new(
+            rt(),
+            Arc::new(Config::default()),
+            SessionCtx::new(std::env::temp_dir(), "sh".into()),
+        );
+        t.error = None;
+        t.diff.set("(diff)", "Loading...");
+        t.in_flight = 1;
+        t
+    }
+
+    fn diff_text(t: &GitTab) -> String {
+        t.diff
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn queue_diff(t: &GitTab) {
+        t.tx.send(GitOutcome::Diff {
+            label: "abc1234".into(),
+            body: "commit abc1234\n+added line".into(),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn poll_merges_a_queued_diff_without_a_render() {
+        let mut t = idle_tab();
+        queue_diff(&t);
+        assert!(t.poll(), "a merged outcome asks for a redraw");
+        assert_eq!(t.in_flight, 0);
+        assert_ne!(diff_text(&t), "Loading...");
+        assert!(diff_text(&t).contains("+added line"));
+        assert!(!t.poll(), "nothing queued -> nothing to draw");
+    }
+
+    #[test]
+    fn render_does_not_consume_a_queued_outcome() {
+        let mut t = idle_tab();
+        queue_diff(&t);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| t.render(f, f.area())).unwrap();
+        assert_eq!(t.in_flight, 1, "render left the outcome queued");
+        assert_eq!(diff_text(&t), "Loading...");
+        assert!(t.poll());
+        assert!(diff_text(&t).contains("+added line"));
     }
 }

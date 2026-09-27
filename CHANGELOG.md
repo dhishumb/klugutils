@@ -4,6 +4,16 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Git diff / status no longer sticks on Loading... until a keypress.**
+  The Git tab merged its async results only while rendering, so one
+  that arrived after the idle-window settle period was never shown. DB,
+  HTTP and Notes had the same shape; all four now merge async results
+  every tick in `Tab::poll`, and `render` is pure.
+
 ## [3.4.2] — 2026-09-25
 
 ### Fixed

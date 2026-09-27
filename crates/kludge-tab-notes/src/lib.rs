@@ -355,8 +355,13 @@ impl NotesTab {
         self.detail = self.details.get(&summary.id).cloned();
     }
 
-    fn drain_async(&mut self) {
+    /// Merge async search results / reload requests / status. Called from
+    /// `Tab::poll` every loop — never from `render`. Returns whether any
+    /// message arrived.
+    fn drain_async(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(msg) = self.rx.try_recv() {
+            changed = true;
             match msg {
                 Msg::SearchResults { query, hits } => {
                     if let Mode::Search(s) = &mut self.mode {
@@ -371,6 +376,7 @@ impl NotesTab {
                 Msg::Status(s) => self.last_status = Some(s),
             }
         }
+        changed
     }
 
     // -- actions -----------------------------------------------------
@@ -1510,8 +1516,12 @@ impl Tab for NotesTab {
         "Notes"
     }
 
+    /// Merge async results here, every loop — never in `render`.
+    fn poll(&mut self) -> bool {
+        self.drain_async()
+    }
+
     fn render(&mut self, frame: &mut Frame, area: Rect) {
-        self.drain_async();
         // If we're editing, the inline buffer takes over the whole tab
         // body (modal). Restore the list/detail split when it closes.
         let edit_active = matches!(self.mode, Mode::Editing(_));
@@ -2771,5 +2781,19 @@ mod editing_esc_tests {
         assert_eq!(buffer(&f).text(), before);
         press(&mut f.tab, KeyCode::Esc);
         assert!(matches!(f.tab.mode, Mode::Browse), "second Esc closes");
+    }
+
+    #[test]
+    fn poll_merges_a_queued_status_and_render_does_not() {
+        let mut f = fixture();
+        f.tab.poll(); // anything the constructor queued
+        f.tab.last_status = None;
+        f.tab.tx.send(Msg::Status("indexed".into())).unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|fr| f.tab.render(fr, fr.area())).unwrap();
+        assert_eq!(f.tab.last_status, None, "render left the message queued");
+        assert!(f.tab.poll(), "a merged message asks for a redraw");
+        assert_eq!(f.tab.last_status.as_deref(), Some("indexed"));
+        assert!(!f.tab.poll(), "nothing queued -> nothing to draw");
     }
 }

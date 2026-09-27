@@ -3630,12 +3630,17 @@ impl HttpTab {
     }
 
     /// Drain server-side WS messages onto the live session. Called
-    /// every render tick. No-op when no session is open.
-    fn drain_ws(&mut self) {
-        let Some(session) = self.ws_session.as_mut() else { return };
+    /// every loop tick from `Tab::poll`. No-op when no session is open.
+    /// Returns whether any message arrived.
+    fn drain_ws(&mut self) -> bool {
+        let Some(session) = self.ws_session.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
         loop {
             match session.rx.try_recv() {
                 Ok(WsServerMsg::Status(status)) => {
+                    changed = true;
                     let label = match &status {
                         WsStatus::Connecting => "connecting…".to_string(),
                         WsStatus::Open => "open".into(),
@@ -3652,6 +3657,7 @@ impl HttpTab {
                     session.status = status;
                 }
                 Ok(WsServerMsg::Inbound(text)) => {
+                    changed = true;
                     session.messages.push(WsMessage::Received(text));
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -3661,6 +3667,7 @@ impl HttpTab {
                 }
             }
         }
+        changed
     }
 
     fn ws_send_input(&mut self) {
@@ -3685,9 +3692,10 @@ impl HttpTab {
         }
     }
 
-    fn drain_send(&mut self) {
+    /// Merge a finished send. Returns whether a result arrived.
+    fn drain_send(&mut self) -> bool {
         let Some(rx) = self.send_rx.as_ref() else {
-            return;
+            return false;
         };
         match rx.try_recv() {
             Ok(msg) => match msg {
@@ -3736,16 +3744,19 @@ impl HttpTab {
                     self.send_rx = None;
                 }
             },
-            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.send_rx = None;
+                return false;
             }
         }
+        true
     }
 
-    fn drain_oauth(&mut self) {
+    /// Merge a finished OAuth token fetch. Returns whether a result arrived.
+    fn drain_oauth(&mut self) -> bool {
         let Some(rx) = self.oauth_rx.as_ref() else {
-            return;
+            return false;
         };
         match rx.try_recv() {
             Ok(OAuthMsg::Done {
@@ -3770,11 +3781,13 @@ impl HttpTab {
                 self.set_status(format!("oauth failed: {e}"), StatusKind::Error);
                 self.oauth_rx = None;
             }
-            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.oauth_rx = None;
+                return false;
             }
         }
+        true
     }
 
     fn start_oauth_authorize(&mut self) {
@@ -4059,11 +4072,17 @@ impl Tab for HttpTab {
     }
 
 
-    fn render(&mut self, frame: &mut Frame, area: Rect) {
-        self.drain_send();
-        self.drain_oauth();
-        self.drain_ws();
+    /// Merge send / OAuth / WebSocket results here, every loop — never
+    /// in `render`, so a response landing while the window is idle still
+    /// arrives and asks for a draw.
+    fn poll(&mut self) -> bool {
+        let send = self.drain_send();
+        let oauth = self.drain_oauth();
+        let ws = self.drain_ws();
+        send || oauth || ws
+    }
 
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
         // Allocate the footer row whenever it has anything to say.
         // The `{{var}}` hover hint is part of that — without this
         // check the layout reserves no row when the user is editing
@@ -7786,5 +7805,84 @@ mod var_hover_tests {
     fn empty_var_is_none() {
         let s = "{{}}";
         assert_eq!(var_at_cursor(s, 2), None);
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+    use kludge_storage::StorageResult;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    struct FakeKv;
+
+    impl KvStore for FakeKv {
+        fn get(&self, _: &str, _: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn put(&self, _: &str, _: &[u8], _: &[u8]) -> StorageResult<()> {
+            Ok(())
+        }
+        fn delete(&self, _: &str, _: &[u8]) -> StorageResult<()> {
+            Ok(())
+        }
+        fn iter(&self, _: &str, _: usize, _: usize) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+            Ok(Vec::new())
+        }
+        fn iter_keys(&self, _: &str, _: usize, _: usize) -> StorageResult<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+        fn len(&self, _: &str) -> StorageResult<usize> {
+            Ok(0)
+        }
+        fn clear(&self, _: &str) -> StorageResult<()> {
+            Ok(())
+        }
+        fn tables(&self) -> StorageResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn flush(&self) -> StorageResult<()> {
+            Ok(())
+        }
+    }
+
+    fn tab_with_queued_oauth(rt: &tokio::runtime::Runtime) -> HttpTab {
+        let mut t = HttpTab::new(Arc::new(FakeKv), rt.handle().clone());
+        let (tx, rx) = mpsc::channel();
+        tx.send(OAuthMsg::Error("denied".into())).unwrap();
+        t.oauth_rx = Some(rx);
+        t
+    }
+
+    fn status(t: &HttpTab) -> Option<&str> {
+        t.status.as_ref().map(|(m, _)| m.as_str())
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn poll_merges_a_queued_result_without_a_render() {
+        let rt = rt();
+        let mut t = tab_with_queued_oauth(&rt);
+        assert!(t.poll(), "a merged result asks for a redraw");
+        assert_eq!(status(&t), Some("oauth failed: denied"));
+        assert!(t.oauth_rx.is_none());
+        assert!(!t.poll(), "nothing queued -> nothing to draw");
+    }
+
+    #[test]
+    fn render_does_not_consume_a_queued_result() {
+        let rt = rt();
+        let mut t = tab_with_queued_oauth(&rt);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| t.render(f, f.area())).unwrap();
+        assert!(t.oauth_rx.is_some(), "render left the result queued");
+        assert_eq!(status(&t), None);
+        assert!(t.poll());
+        assert_eq!(status(&t), Some("oauth failed: denied"));
     }
 }

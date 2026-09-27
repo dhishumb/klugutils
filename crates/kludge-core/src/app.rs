@@ -598,6 +598,24 @@ impl App {
         }
     }
 
+    /// Advance async state once, independent of rendering: chat drains
+    /// its channels, the active tab drains LSP / DAP / git / grep results
+    /// and adopts shared-document edits, the search modal's workers
+    /// report. This is what lets `run` skip the *draw* while still keeping
+    /// state live (a token streaming in, another window's edit landing).
+    /// Returns whether anything changed, i.e. a redraw is owed.
+    pub(crate) fn poll_async(&mut self) -> bool {
+        let chat_active = {
+            let mut chat = self.chat.lock().unwrap_or_else(|e| e.into_inner());
+            chat.tick(&mut self.chat_view);
+            chat.has_activity()
+        };
+        let tab_active = self.tabs[self.active].poll();
+        // The search modal's workers report here, never in render.
+        let search_active = self.search.as_mut().is_some_and(|s| s.poll());
+        chat_active || tab_active || search_active
+    }
+
     /// The session loop.
     ///
     /// Written against [`Frontend`] rather than a concrete terminal so
@@ -622,20 +640,7 @@ impl App {
                 self.terminal = None;
                 self.term_focused = false;
             }
-            // Advance async state every iteration, independent of
-            // rendering: chat drains its channels, the active tab drains
-            // LSP / DAP / grep and adopts shared-document edits. This is
-            // what lets us skip the *draw* while still keeping state
-            // live (a token streaming in, another window's edit landing).
-            let chat_active = {
-                let mut chat = self.chat.lock().unwrap_or_else(|e| e.into_inner());
-                chat.tick(&mut self.chat_view);
-                chat.has_activity()
-            };
-            let tab_active = self.tabs[self.active].poll();
-            // The search modal's workers report here, never in render.
-            let search_active = self.search.as_mut().is_some_and(|s| s.poll());
-            if chat_active || tab_active || search_active {
+            if self.poll_async() {
                 last_change = std::time::Instant::now();
             }
 
@@ -2942,5 +2947,68 @@ mod follow_root_tests {
 
     fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
         a == b || std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok()
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git binary");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// Regression: the Git tab merged its async results only inside
+    /// `render`, so a refresh landing after the settle window sat on
+    /// "Loading..." until a keypress. The loop's `poll_async` alone —
+    /// no key, no render in between — must now populate status + log.
+    #[test]
+    fn git_results_merge_on_loop_ticks_without_a_key_or_render() {
+        let dir = crate::search::test_dir("git-poll");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        git(&dir, &["commit", "-q", "-m", "polled-subject-xyz"]);
+        std::fs::write(dir.join("untracked-poll.txt"), "u\n").unwrap();
+
+        let mut app = test_app(test_services(), dir.clone());
+        let git_tab = *app.roles.get(&TabRole::Git).unwrap();
+        app.active = 0;
+        // Quiet baseline, so a `true` below can only be the Git tab's.
+        assert!(!app.poll_async(), "nothing else owes a redraw");
+        press(
+            &mut app,
+            KeyCode::Char(char::from(b'1' + git_tab as u8)),
+            NONE,
+        );
+        assert_eq!(app.active, git_tab);
+
+        // Tick the way `App::run` does until the refresh merges.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut merged = false;
+        while std::time::Instant::now() < deadline {
+            merged |= app.poll_async();
+            if merged {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(merged, "a loop tick reported the merged refresh");
+
+        // Render is pure now, so one snapshot shows what the ticks merged.
+        let buf = snapshot(&mut app, 200, 50);
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("polled-subject-xyz"), "log populated");
+        assert!(text.contains("untracked-poll.txt"), "status populated");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

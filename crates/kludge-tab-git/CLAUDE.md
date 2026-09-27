@@ -18,6 +18,16 @@ way the "unavailable / no repos" error clears. A path outside any repo
 changes nothing. Selection goes through `select_repo`, so the refresh
 runs on the usual async `dispatch` path.
 
+## Async results
+
+Every `git` / `gh` call runs on the tokio runtime and reports a
+`GitOutcome` over the tab's channel. Those outcomes, the streamed LLM
+commit-draft chunks and the debounced auto-diff are all merged in
+`Tab::poll` (`drain`), which the shell calls every loop iteration and
+which returns whether anything changed. `render` never drains: a refresh
+or diff that lands while the window is idle still merges and asks for a
+redraw, instead of sitting on `Loading...` until the next keypress.
+
 ## Navigation
 
 | Key            | Action                                  |

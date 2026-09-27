@@ -165,9 +165,13 @@ impl DbTab {
     }
 
     /// Pull async results out of the channel into local state. Called
-    /// from render so the UI updates without requiring a keystroke.
-    fn drain(&mut self) {
+    /// from `Tab::poll` every loop — never from `render` — so a result
+    /// that lands while the window is idle still merges and asks for a
+    /// redraw. Returns whether any message arrived.
+    fn drain(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(msg) = self.rx.try_recv() {
+            changed = true;
             match msg {
                 DbMsg::Entries { tree_name, keys, total, has_more } => {
                     if tree_name == self.entries.tree_name {
@@ -203,6 +207,7 @@ impl DbTab {
                 }
             }
         }
+        changed
     }
 
     fn load_tree_at_cursor(&mut self) {
@@ -596,9 +601,13 @@ impl Tab for DbTab {
         "DB"
     }
 
-    fn render(&mut self, frame: &mut Frame, area: Rect) {
-        self.drain();
+    /// Merge key pages and vector-search results here, every loop —
+    /// never in `render`.
+    fn poll(&mut self) -> bool {
+        self.drain()
+    }
 
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
         let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(area);
         let cols = Layout::horizontal([
             Constraint::Percentage(22),
@@ -920,3 +929,130 @@ fn highlight(focused: bool) -> Style {
 
 #[allow(dead_code)]
 fn _silence(_: Duration) {}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+    use kludge_agents::embeddings::EmbeddingClient;
+    use kludge_storage::{SearchHit, StorageResult, VectorRow, VectorStore};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    struct FakeKv;
+
+    impl KvStore for FakeKv {
+        fn get(&self, _: &str, _: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+            Ok(Some(b"value".to_vec()))
+        }
+        fn put(&self, _: &str, _: &[u8], _: &[u8]) -> StorageResult<()> {
+            Ok(())
+        }
+        fn delete(&self, _: &str, _: &[u8]) -> StorageResult<()> {
+            Ok(())
+        }
+        fn iter(&self, _: &str, _: usize, _: usize) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+            Ok(Vec::new())
+        }
+        fn iter_keys(&self, _: &str, _: usize, _: usize) -> StorageResult<Vec<Vec<u8>>> {
+            Ok(Vec::new())
+        }
+        fn len(&self, _: &str) -> StorageResult<usize> {
+            Ok(0)
+        }
+        fn clear(&self, _: &str) -> StorageResult<()> {
+            Ok(())
+        }
+        // No tables, so `DbTab::new` dispatches no key fetch of its own.
+        fn tables(&self) -> StorageResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn flush(&self) -> StorageResult<()> {
+            Ok(())
+        }
+    }
+
+    struct FakeVec;
+
+    impl VectorStore for FakeVec {
+        fn ensure_vector_table(&self, _: &str, _: usize) -> StorageResult<()> {
+            Ok(())
+        }
+        fn upsert(&self, _: &str, _: &[VectorRow]) -> StorageResult<()> {
+            Ok(())
+        }
+        fn delete(&self, _: &str, _: &[String]) -> StorageResult<()> {
+            Ok(())
+        }
+        fn search(&self, _: &str, _: &[f32], _: usize) -> StorageResult<Vec<SearchHit>> {
+            Ok(Vec::new())
+        }
+        fn list(&self, _: &str, _: usize) -> StorageResult<Vec<(String, serde_json::Value)>> {
+            Ok(Vec::new())
+        }
+        fn count(&self, _: &str) -> StorageResult<usize> {
+            Ok(0)
+        }
+        fn clear(&self, _: &str) -> StorageResult<()> {
+            Ok(())
+        }
+    }
+
+    fn tab(rt: &tokio::runtime::Runtime) -> DbTab {
+        let kv: Arc<dyn KvStore> = Arc::new(FakeKv);
+        let embedder = Arc::new(EmbeddingClient::new(
+            kludge_config::EmbeddingsConfig::default(),
+        ));
+        let index = Arc::new(
+            Index::open(
+                kv.clone(),
+                Arc::new(FakeVec),
+                embedder,
+                rt.handle().clone(),
+                kludge_config::CoderIndexConfig::default(),
+            )
+            .unwrap(),
+        );
+        let mut t = DbTab::new(kv, index, rt.handle().clone());
+        t.entries.tree_name = "t".into();
+        t
+    }
+
+    fn queue_page(t: &DbTab) {
+        t.tx.send(DbMsg::Entries {
+            tree_name: "t".into(),
+            keys: vec![b"k1".to_vec(), b"k2".to_vec()],
+            total: 2,
+            has_more: false,
+        })
+        .unwrap();
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn poll_merges_a_queued_page_without_a_render() {
+        let rt = rt();
+        let mut t = tab(&rt);
+        queue_page(&t);
+        assert!(t.poll(), "a merged page asks for a redraw");
+        assert_eq!(t.entries.keys.len(), 2);
+        assert_eq!(t.entries.total, 2);
+        assert!(t.detail.is_some(), "detail follows the cursor");
+        assert!(!t.poll(), "nothing queued -> nothing to draw");
+    }
+
+    #[test]
+    fn render_does_not_consume_a_queued_page() {
+        let rt = rt();
+        let mut t = tab(&rt);
+        queue_page(&t);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| t.render(f, f.area())).unwrap();
+        assert!(t.entries.keys.is_empty(), "render left the page queued");
+        assert!(t.poll());
+        assert_eq!(t.entries.keys.len(), 2);
+    }
+}
