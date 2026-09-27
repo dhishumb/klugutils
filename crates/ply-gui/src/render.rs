@@ -154,7 +154,185 @@ struct ReshapeTask {
     row_idx: u16,
     text: String,
     spans: Vec<SpanEntry>,
+    /// Byte range and column width of every cell in `text`, in order.
+    cells: Vec<CellRange>,
     new_hash: u64,
+}
+
+/// One grid cell's slice of a row's text and how many columns it owns
+/// (2 for a wide character, whose continuation cell emits no text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CellRange {
+    start: u32,
+    end: u32,
+    cols: u8,
+}
+
+/// Everything a pane row is shaped with besides its own text.
+#[derive(Clone, Copy)]
+struct RowShaper<'a> {
+    family: &'a str,
+    default_color: [u8; 3],
+    cell_width: f32,
+    font_size: f32,
+    line_height: f32,
+    /// Rescale glyphs that don't fill their cells (`PLY_GLYPH_SNAP`).
+    snap: bool,
+}
+
+/// A cell whose glyphs don't add up to its columns, and the font-size
+/// factor that makes them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Misfit {
+    cell: usize,
+    factor: f32,
+}
+
+/// Cells whose shaped advance is off their grid width by more than half
+/// a pixel, from the last shape of `buffer`.
+///
+/// Glyph x in a row comes purely from summed advances, so one fallback
+/// glyph that's wider or narrower than its cell (`…` from a proportional
+/// symbol font) shifts everything after it while the bg rects and the
+/// cursor stay on the grid. Glyphs covering several cells (ligatures)
+/// are left alone; the main font already puts them on the grid.
+fn measure_misfits(buffer: &Buffer, cells: &[CellRange], cell_width: f32) -> Vec<Misfit> {
+    let mut advance = vec![0.0f32; cells.len()];
+    let mut skip = vec![false; cells.len()];
+    for run in buffer.layout_runs() {
+        for g in run.glyphs {
+            let (start, end) = (g.start as u32, g.end as u32);
+            let i = cells.partition_point(|c| c.end <= start);
+            let Some(cell) = cells.get(i) else { continue };
+            if end > cell.end {
+                // Spans several cells: exempt all of them.
+                let last = cells.partition_point(|c| c.start < end);
+                for s in &mut skip[i..last.max(i + 1)] {
+                    *s = true;
+                }
+                continue;
+            }
+            advance[i] += g.w;
+        }
+    }
+    let mut out = Vec::new();
+    for (i, cell) in cells.iter().enumerate() {
+        let w = advance[i];
+        if skip[i] || w <= 0.0 {
+            continue;
+        }
+        let expected = cell.cols as f32 * cell_width;
+        if (w - expected).abs() > 0.5 {
+            out.push(Misfit {
+                cell: i,
+                // Wide enough for powerline arrows (U+E0B0 wants ~2.1 from
+                // .AlBayanPUA) and emoji/CJK that shape at ~1.2; narrow
+                // enough that a broken advance can't blow a glyph up.
+                factor: (expected / w).clamp(0.25, 2.5),
+            });
+        }
+    }
+    out
+}
+
+/// What shaping one row took.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RowShapeStats {
+    /// Misfit cells after the first pass (0 = no second pass ran).
+    misfits: usize,
+    /// Cells still off after the second pass.
+    still_off: usize,
+}
+
+impl RowShaper<'_> {
+    fn attrs(&self, color: [u8; 3], bold: bool, italic: bool) -> Attrs<'_> {
+        let mut a = Attrs::new()
+            .family(fam(self.family))
+            .color(Color::rgb(color[0], color[1], color[2]));
+        if bold {
+            a = a.weight(Weight::BOLD);
+        }
+        if italic {
+            a = a.style(Style::Italic);
+        }
+        a
+    }
+
+    /// Shape one row into `buffer`, then give every misfit cell its own
+    /// span at a font size that makes it exactly its columns wide and
+    /// shape again. Rows where everything fits take one pass.
+    fn shape(
+        &self,
+        fs: &mut FontSystem,
+        buffer: &mut Buffer,
+        text: &str,
+        spans: &[SpanEntry],
+        cells: &[CellRange],
+    ) -> RowShapeStats {
+        let default_attrs = self.attrs(self.default_color, false, false);
+        if spans.is_empty() {
+            buffer.set_text(fs, "", default_attrs, Shaping::Basic);
+            buffer.shape_until_scroll(fs, false);
+            return RowShapeStats::default();
+        }
+        let shaping = shaping_for(text);
+        let rich = spans.iter().map(|s| {
+            (
+                &text[s.range.clone()],
+                self.attrs(s.color, s.bold, s.italic),
+            )
+        });
+        buffer.set_rich_text(fs, rich, default_attrs, shaping);
+        buffer.shape_until_scroll(fs, false);
+        if !self.snap {
+            return RowShapeStats::default();
+        }
+        let misfits = measure_misfits(buffer, cells, self.cell_width);
+        if misfits.is_empty() {
+            return RowShapeStats::default();
+        }
+
+        // Split each span around the misfit cells inside it. A cell's
+        // bytes never straddle two spans (runs break between cells).
+        let mut rich: Vec<(&str, Attrs)> = Vec::with_capacity(spans.len() + misfits.len() * 2);
+        let mut m = misfits.iter().peekable();
+        for s in spans {
+            let attrs = self.attrs(s.color, s.bold, s.italic);
+            let mut at = s.range.start;
+            while let Some(mf) = m.peek() {
+                let c = cells[mf.cell];
+                let (cs, ce) = (c.start as usize, c.end as usize);
+                if cs >= s.range.end {
+                    break;
+                }
+                if cs > at {
+                    rich.push((&text[at..cs], attrs));
+                }
+                let metrics = Metrics::new(self.font_size * mf.factor, self.line_height);
+                rich.push((&text[cs..ce], attrs.metrics(metrics)));
+                at = ce;
+                m.next();
+            }
+            if at < s.range.end {
+                rich.push((&text[at..s.range.end], attrs));
+            }
+        }
+        buffer.set_rich_text(fs, rich, default_attrs, shaping);
+        buffer.shape_until_scroll(fs, false);
+
+        let still = measure_misfits(buffer, cells, self.cell_width);
+        if !still.is_empty() {
+            tracing::trace!(
+                misfits = misfits.len(),
+                still_off = still.len(),
+                "glyph snap left cells off the grid"
+            );
+        }
+        RowShapeStats {
+            misfits: misfits.len(),
+            still_off: still.len(),
+        }
+    }
 }
 use ply_protocol::PaneId;
 use wgpu::{
@@ -344,6 +522,14 @@ fn latency_trace() -> bool {
 fn dial_back() -> bool {
     static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHE.get_or_init(|| std::env::var_os("PLY_DIAL_BACK").is_some())
+}
+
+/// `PLY_GLYPH_SNAP=off` skips rescaling glyphs that don't fill their
+/// cells (`RowShaper::shape`'s second pass), for A/B against the raw
+/// shaper advances. On by default.
+fn glyph_snap() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| std::env::var("PLY_GLYPH_SNAP").as_deref() != Ok("off"))
 }
 
 /// One pane to render this frame.
@@ -3263,6 +3449,7 @@ impl Renderer {
 
             let mut text = String::new();
             let mut spans: Vec<SpanEntry> = Vec::new();
+            let mut cells: Vec<CellRange> = Vec::new();
             let mut run_start: usize = 0;
             let mut run_color: Option<[u8; 3]> = None;
             let mut run_bold = false;
@@ -3456,7 +3643,13 @@ impl Renderer {
                         run_italic = style_key.2;
                         run_is_ws = is_ws;
                     }
+                    let start = text.len() as u32;
                     text.push_str(contents);
+                    cells.push(CellRange {
+                        start,
+                        end: text.len() as u32,
+                        cols: span_cells as u8,
+                    });
                 }
             }
             if needs_reshape {
@@ -3475,6 +3668,7 @@ impl Renderer {
                     row_idx: row,
                     text,
                     spans,
+                    cells,
                     new_hash: row_hash,
                 });
             }
@@ -3500,6 +3694,9 @@ impl Renderer {
         if !reshape_tasks.is_empty() {
             let default_color = self.theme.fg;
             let family: Arc<str> = self.family.clone();
+            let (cell_width, font_size, line_height) =
+                (self.cell_width, self.font_size, self.line_height);
+            let snap = glyph_snap();
             let trace_reshape = latency_trace();
             let tasks_by_row: HashMap<u16, &ReshapeTask> =
                 reshape_tasks.iter().map(|t| (t.row_idx, t)).collect();
@@ -3512,38 +3709,23 @@ impl Renderer {
                     let Some(task) = tasks_by_row.get(&row_idx) else {
                         return;
                     };
+                    let shaper = RowShaper {
+                        family: &family,
+                        default_color,
+                        cell_width,
+                        font_size,
+                        line_height,
+                        snap,
+                    };
                     with_thread_font_system(|fs| {
-                        let default_attrs = Attrs::new().family(fam(&family)).color(Color::rgb(
-                            default_color[0],
-                            default_color[1],
-                            default_color[2],
-                        ));
-                        if task.spans.is_empty() {
-                            row_render
-                                .buffer
-                                .set_text(fs, "", default_attrs, Shaping::Basic);
-                        } else {
-                            let rich = task.spans.iter().map(|s| {
-                                let mut a = Attrs::new()
-                                    .family(fam(&family))
-                                    .color(Color::rgb(s.color[0], s.color[1], s.color[2]));
-                                if s.bold {
-                                    a = a.weight(Weight::BOLD);
-                                }
-                                if s.italic {
-                                    a = a.style(Style::Italic);
-                                }
-                                (&task.text[s.range.clone()], a)
-                            });
-                            row_render.buffer.set_rich_text(
-                                fs,
-                                rich,
-                                default_attrs,
-                                shaping_for(&task.text),
-                            );
-                        }
                         let t_sh = std::time::Instant::now();
-                        row_render.buffer.shape_until_scroll(fs, false);
+                        shaper.shape(
+                            fs,
+                            &mut row_render.buffer,
+                            &task.text,
+                            &task.spans,
+                            &task.cells,
+                        );
                         if trace_reshape {
                             SHAPE_US.fetch_add(
                                 t_sh.elapsed().as_micros() as u64,
@@ -3623,10 +3805,11 @@ fn build_row_spans(
     term: &ply_term::Term,
     row: u16,
     theme: &ThemeColors,
-) -> (String, Vec<SpanEntry>) {
+) -> (String, Vec<SpanEntry>, Vec<CellRange>) {
     let (_rows, cols) = term.size();
     let mut text = String::new();
     let mut spans: Vec<SpanEntry> = Vec::new();
+    let mut cells: Vec<CellRange> = Vec::new();
     let mut run_start: usize = 0;
     let mut run_color: Option<[u8; 3]> = None;
     let mut run_bold = false;
@@ -3666,7 +3849,17 @@ fn build_row_spans(
             run_italic = italic;
             run_is_ws = is_ws;
         }
+        let start = text.len() as u32;
         text.push_str(glyph);
+        cells.push(CellRange {
+            start,
+            end: text.len() as u32,
+            cols: if cell.is_some_and(|c| c.is_wide()) {
+                2
+            } else {
+                1
+            },
+        });
     }
     if let Some(c) = run_color
         && text.len() > run_start
@@ -3678,7 +3871,7 @@ fn build_row_spans(
             italic: run_italic,
         });
     }
-    (text, spans)
+    (text, spans, cells)
 }
 
 /// Secondary ("dim") text on a popup card: 70% of the way from the card's
@@ -4070,7 +4263,7 @@ mod tests {
         let theme = ThemeColors::default();
         let mut t = ply_term::Term::new(1, 50);
         t.feed(b"\x1b[31mRED  \x1b[32mGREEN  \x1b[33mYELLOW  \x1b[34mBLUE  \x1b[35mMAGENTA  \x1b[36mCYAN  \x1b[0m");
-        let (text, spans) = build_row_spans(&t, 0, &theme);
+        let (text, spans, _cells) = build_row_spans(&t, 0, &theme);
         let visible_words: Vec<_> = spans
             .iter()
             .map(|s| (text[s.range.clone()].to_string(), s.color))
@@ -4087,6 +4280,199 @@ mod tests {
         assert_eq!(visible_words.len(), want.len(), "spans = {visible_words:?}");
         for (i, (got, exp)) in visible_words.iter().zip(want.iter()).enumerate() {
             assert_eq!(got, exp, "span #{i} mismatch");
+        }
+    }
+
+    const SNAP_FAMILY: &str = "Menlo";
+    const SNAP_FONT: f32 = 26.0;
+    const SNAP_LINE: f32 = 32.0;
+
+    fn snap_shaper(fs: &mut FontSystem, snap: bool) -> RowShaper<'static> {
+        RowShaper {
+            family: SNAP_FAMILY,
+            default_color: [255, 255, 255],
+            cell_width: estimate_cell_width(fs, SNAP_FONT, SNAP_LINE, SNAP_FAMILY),
+            font_size: SNAP_FONT,
+            line_height: SNAP_LINE,
+            snap,
+        }
+    }
+
+    /// Shape row 0 of `term` the way the renderer does.
+    fn shape_term_row(
+        fs: &mut FontSystem,
+        term: &ply_term::Term,
+        shaper: &RowShaper,
+    ) -> (Buffer, RowShapeStats, Vec<CellRange>) {
+        let (text, spans, cells) = build_row_spans(term, 0, &ThemeColors::default());
+        let mut buf = Buffer::new(fs, Metrics::new(shaper.font_size, shaper.line_height));
+        buf.set_size(fs, Some(8192.0), Some(shaper.line_height));
+        let stats = shaper.shape(fs, &mut buf, &text, &spans, &cells);
+        (buf, stats, cells)
+    }
+
+    /// Grid column where the cell holding byte `at` starts.
+    fn col_of(cells: &[CellRange], at: usize) -> usize {
+        cells
+            .iter()
+            .take_while(|c| (c.end as usize) <= at)
+            .map(|c| c.cols as usize)
+            .sum()
+    }
+
+    /// Every glyph whose x isn't within half a pixel of its cell's left edge.
+    fn off_grid(buf: &Buffer, cells: &[CellRange], cell_width: f32) -> Vec<(usize, f32, f32)> {
+        buf.layout_runs()
+            .flat_map(|r| r.glyphs.iter())
+            .filter_map(|g| {
+                let want = col_of(cells, g.start) as f32 * cell_width;
+                ((g.x - want).abs() > 0.5).then_some((g.start, g.x, want))
+            })
+            .collect()
+    }
+
+    fn face_names(fs: &FontSystem, buf: &Buffer, text: &str) -> Vec<(char, String)> {
+        buf.layout_runs()
+            .flat_map(|r| r.glyphs.iter())
+            .map(|g| {
+                let name = fs
+                    .db()
+                    .face(g.font_id)
+                    .map(|f| f.post_script_name.clone())
+                    .unwrap_or_default();
+                (text[g.start..].chars().next().unwrap_or(' '), name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn misfit_glyphs_land_on_their_cells() {
+        // `…` `▾` `⎇` `·` come from proportional fallback fonts whose
+        // advances aren't a cell: unsnapped, every glyph after the first
+        // one drifts off the grid the bg rects and cursor are drawn on.
+        let mut fs = font_db(SNAP_FAMILY).font_system();
+        let line = "a\u{2026}b\u{25be}c\u{2387}d \u{b7}e";
+        let mut t = ply_term::Term::new(1, 12);
+        t.feed(line.as_bytes());
+
+        let raw = snap_shaper(&mut fs, false);
+        let (buf, _, cells) = shape_term_row(&mut fs, &t, &raw);
+        let first = measure_misfits(&buf, &cells, raw.cell_width);
+        let (text, _, _) = build_row_spans(&t, 0, &ThemeColors::default());
+        let fonts = face_names(&fs, &buf, &text);
+        eprintln!("cell_width {} fonts {fonts:?}", raw.cell_width);
+        if first.is_empty() {
+            eprintln!("every glyph already fits its cell here; nothing to prove");
+            return;
+        }
+        let drift = off_grid(&buf, &cells, raw.cell_width);
+        eprintln!("unsnapped misfits {first:?}, drift (byte, x, want) {drift:?}");
+        assert!(!drift.is_empty(), "misfits {first:?} but nothing drifted");
+        let raw_line_y = buf.layout_runs().next().map(|r| r.line_y);
+
+        let snapped = snap_shaper(&mut fs, true);
+        let (buf, stats, cells) = shape_term_row(&mut fs, &t, &snapped);
+        assert_eq!(stats.misfits, first.len());
+        assert_eq!(stats.still_off, 0, "{stats:?}");
+        let off = off_grid(&buf, &cells, snapped.cell_width);
+        assert!(
+            off.is_empty(),
+            "glyphs off the grid (byte, x, want): {off:?}"
+        );
+        let line_y = buf.layout_runs().next().map(|r| r.line_y);
+        eprintln!("baseline unsnapped {raw_line_y:?} snapped {line_y:?}");
+    }
+
+    #[test]
+    fn ascii_rows_take_no_second_pass() {
+        let mut fs = font_db(SNAP_FAMILY).font_system();
+        let shaper = snap_shaper(&mut fs, true);
+        let mut t = ply_term::Term::new(1, 30);
+        t.feed(b"fn main() { let x = 1; }");
+        let (buf, stats, cells) = shape_term_row(&mut fs, &t, &shaper);
+        assert_eq!(stats, RowShapeStats::default());
+        assert!(measure_misfits(&buf, &cells, shaper.cell_width).is_empty());
+    }
+
+    #[test]
+    fn wide_cells_expect_two_columns() {
+        // Measured against the glyph's own advance so the test holds on
+        // any CJK fallback: two columns of half its width fit exactly,
+        // one column of it does not.
+        let mut fs = font_db(SNAP_FAMILY).font_system();
+        let shaper = snap_shaper(&mut fs, true);
+        let text = "\u{6f22}";
+        let spans = [SpanEntry {
+            range: 0..text.len(),
+            color: [255, 255, 255],
+            bold: false,
+            italic: false,
+        }];
+        let wide = [CellRange {
+            start: 0,
+            end: text.len() as u32,
+            cols: 2,
+        }];
+        let mut buf = Buffer::new(&mut fs, Metrics::new(SNAP_FONT, SNAP_LINE));
+        buf.set_size(&mut fs, Some(8192.0), Some(SNAP_LINE));
+        RowShaper {
+            snap: false,
+            ..shaper
+        }
+        .shape(&mut fs, &mut buf, text, &spans, &wide);
+        let w: f32 = buf
+            .layout_runs()
+            .flat_map(|r| r.glyphs.iter())
+            .map(|g| g.w)
+            .sum();
+        assert!(w > 0.0);
+        assert!(measure_misfits(&buf, &wide, w / 2.0).is_empty());
+        let narrow = [CellRange { cols: 1, ..wide[0] }];
+        assert_eq!(measure_misfits(&buf, &narrow, w / 2.0).len(), 1);
+    }
+
+    /// Shaping cost of a 200-column row: ASCII, the same row with ten
+    /// misfit glyphs unsnapped, and snapped. `cargo test -p ply-gui
+    /// --release glyph_snap_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn glyph_snap_cost() {
+        let mut fs = font_db(SNAP_FAMILY).font_system();
+        let ascii: String = "abcdefghij".repeat(20);
+        // Ten `⎇` (a fallback glyph two-thirds too wide in Menlo) in the
+        // first ten groups; the rest ASCII.
+        let misfit: String = (0..20)
+            .map(|i| {
+                if i < 10 {
+                    "abcdefghi\u{2387}"
+                } else {
+                    "abcdefghij"
+                }
+            })
+            .collect();
+        for (label, line, snap) in [
+            ("ascii, snap off", &ascii, false),
+            ("ascii, snap on", &ascii, true),
+            ("10 misfits, snap off", &misfit, false),
+            ("10 misfits, snap on", &misfit, true),
+        ] {
+            let shaper = snap_shaper(&mut fs, snap);
+            let mut t = ply_term::Term::new(1, 200);
+            t.feed(line.as_bytes());
+            let (text, spans, cells) = build_row_spans(&t, 0, &ThemeColors::default());
+            let mut buf = Buffer::new(&mut fs, Metrics::new(SNAP_FONT, SNAP_LINE));
+            buf.set_size(&mut fs, Some(8192.0), Some(SNAP_LINE));
+            let mut stats = RowShapeStats::default();
+            for _ in 0..20 {
+                stats = shaper.shape(&mut fs, &mut buf, &text, &spans, &cells);
+            }
+            let iters = 500;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                stats = shaper.shape(&mut fs, &mut buf, &text, &spans, &cells);
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!("{label:>22}: {us:7.1} us/row  {stats:?}");
         }
     }
 }

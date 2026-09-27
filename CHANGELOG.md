@@ -6,6 +6,22 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **Borders no longer break on rows with symbols the font lacks.** A
+  row is shaped as one run of text, so every glyph sits where the
+  advances before it put it. A character drawn from a fallback font
+  (`⎇` from the system font, a Nerd Font icon, a CJK or emoji glyph)
+  is rarely exactly one cell wide, and everything after it on the row
+  slid sideways while the backgrounds and the cursor stayed on the
+  grid — a lazygit or kludge frame came apart at the first `⎇`, and
+  kept drifting for every such glyph after it. Each shaped row is now
+  measured against the grid, and a cell whose glyph misses its width
+  by more than half a pixel is reshaped at the font size that makes it
+  fit, so the rest of the row lands back on its cells. Rows where
+  every glyph already fits, which is nearly all of them, take no
+  second pass. `PLY_GLYPH_SNAP=off` turns it off for comparison.
+
 ## [1.5.0] — 2026-09-22
 
 ### Changed

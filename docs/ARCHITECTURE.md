@@ -92,6 +92,12 @@ Per frame, in order:
 3. **Parallel reshape**: rayon `par_iter_mut` over rows flagged in
    the previous step. Each rayon worker uses a thread-local
    `FontSystem` since cosmic-text isn't Sync. p95 ~60 ms maximised.
+   Glyph x comes only from shaper advances, so after the first shape
+   `RowShaper::shape` sums each cell's glyph advances and, for any
+   cell more than 0.5 px off `cols × cell_width` (fallback fonts),
+   gives that cell its own span at `font_size × expected / actual`
+   (clamped 0.25–2.5, wide enough for powerline arrows) and shapes once more. Rows that already fit take
+   one pass. `PLY_GLYPH_SNAP=off` skips it.
 4. **Solid quads**: `quads.update` — uploads `Vec<Rect>` to a
    single vertex buffer; one draw call.
 5. **Image pipeline**: `image_pipeline.prepare` writes vertex data
