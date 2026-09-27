@@ -30,6 +30,32 @@ the resulting cell diffs.
 - **`cell`** — `WireCell` / `WireColor`, the wire form of a ratatui cell.
 - **`codec`** — `u32` length prefix + bincode body.
 - **`backend`** — `WireBackend`, the server-side ratatui backend.
+- **`glyphs`** — `GlyphWidths`, the probe's pure halves
+  (`build_probe_bytes` / `parse_cpr_replies` / `classify`) and
+  `NormalizingBackend`.
+
+## Glyph widths (`TermCaps.glyph_widths`)
+
+Some terminals advance two cells for characters ratatui budgets one
+for (ambiguous width: `… — → ▾ é` ...). The client measures its tty
+once per attach (`kludge-core/src/glyph_probe.rs`, after raw mode + alt
+screen, before `Hello`): one write of `ESC[H` then `CR <glyph> ESC[6n`
+per probe char, then `CR ESC[2K`; replies are read for up to 400 ms and
+the tty is drained so no stray byte becomes a key event. `classify`
+turns the advances into `GlyphWidths { wide_ranges, borders_wide }`;
+no responder, a wrong reply count, or a control `a` that isn't one
+cell all mean "empty".
+
+The widths are **view state**: each session wraps its `WireBackend` in
+`NormalizingBackend` (standalone wraps `CrosstermBackend` the same
+way), and `absorb(Attached)` replaces them on every re-attach. In
+`draw` it rewrites each diff cell whose symbol is one ratatui cell wide
+and starts with a char in a wide range to an ASCII stand-in, keeping
+style and skip. ASCII, box-drawing / block elements (U+2500..U+259F),
+`skip` cells and genuinely two-cell symbols are never touched; empty
+ranges skip the scan entirely. Tables are code points, not literals,
+so the glyph source-scan guard stays green. Adding the field bumped
+`PROTOCOL_VERSION` to 3.
 
 ## Why the cell types are mirrored
 

@@ -3,6 +3,7 @@ mod chat;
 mod client;
 mod fetch_models;
 mod frontend;
+mod glyph_probe;
 #[cfg(test)]
 mod glyph_scan;
 mod help;
@@ -128,18 +129,30 @@ fn run_standalone() -> color_eyre::Result<()> {
         keymap_warnings,
     )?);
     let mut app = App::new_session(services, picker, ctx);
-    ratatui::run(|terminal| {
-        // Install our panic hook AFTER ratatui::init() has installed
-        // its own. The hook chain runs LIFO on panic — we want ours
-        // to fire FIRST so it can short-circuit (skip the terminal
-        // restore + color-eyre stderr print) for known-caught panics
-        // like async-lsp's `Sender is alive`. If we installed at the
-        // top of main, ratatui's hook would already have run restore()
-        // before ours got a chance to intervene.
-        install_panic_hook();
-        let mut fe = frontend::LocalFrontend::new(terminal);
+    // `ratatui::init` enters raw mode + the alternate screen and
+    // installs its restore-on-panic hook. Its `DefaultTerminal` is
+    // dropped at once: the session draws through the glyph normalizer,
+    // which needs the probe's answer, which needs raw mode first.
+    drop(ratatui::init());
+    // Install our panic hook AFTER ratatui::init() has installed
+    // its own. The hook chain runs LIFO on panic — we want ours
+    // to fire FIRST so it can short-circuit (skip the terminal
+    // restore + color-eyre stderr print) for known-caught panics
+    // like async-lsp's `Sender is alive`. If we installed at the
+    // top of main, ratatui's hook would already have run restore()
+    // before ours got a chance to intervene.
+    install_panic_hook();
+    let widths = glyph_probe::probe();
+    let result = ratatui::Terminal::new(kludge_ipc::NormalizingBackend::new(
+        ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+        widths,
+    ))
+    .and_then(|mut terminal| {
+        let mut fe = frontend::LocalFrontend::new(&mut terminal);
         app.run(&mut fe)
-    })?;
+    });
+    ratatui::restore();
+    result?;
     Ok(())
 }
 

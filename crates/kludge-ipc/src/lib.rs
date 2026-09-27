@@ -18,15 +18,18 @@
 //! - [`cell`] — wire form of a ratatui cell (and why it is mirrored)
 //! - [`codec`] — length-prefixed framing
 //! - [`backend`] — the server-side ratatui backend
+//! - [`glyphs`] — measured glyph widths and [`NormalizingBackend`]
 
 pub mod backend;
 pub mod cell;
 pub mod codec;
+pub mod glyphs;
 pub mod proto;
 
 pub use backend::WireBackend;
 pub use cell::{WireCell, WireColor};
 pub use codec::{read_msg, write_msg};
+pub use glyphs::{GlyphWidths, NormalizingBackend};
 pub use proto::{
     Attach, ClientMsg, ClientOp, PROTOCOL_VERSION, ServerMsg, SessionId, SessionInfo, TermCaps,
 };

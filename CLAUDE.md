@@ -445,7 +445,12 @@ them, generalised. Check these before claiming daemon code works.
   borders (`│ ─`) are the accepted exception. **Everything rendered is
   ASCII except box-drawing / block elements (U+2500..U+259F)** — the
   East-Asian width class is not a reliable test, so don't argue a glyph
-  in on "it's narrow". Two guards (kludge-core) enforce it:
+  in on "it's narrow". User content (a file, a diff, an HTTP body) is
+  the other half: it is normalized at draw time by the terminal's
+  measured behaviour — the attach probe fills `TermCaps.glyph_widths`
+  and `NormalizingBackend` swaps widened glyphs for ASCII (see
+  `kludge-ipc`; `scripts/termprobe.py` is the manual diagnostic).
+  Two guards (kludge-core) enforce the chrome rule:
   - `glyph_scan::every_literal_is_ascii_or_box_drawing` reads every
     string / char literal in `crates/*/src` (comments, `#[cfg(test)]`
     code and `dlog(..)` calls skipped; `\u{..}` escapes decoded) and

@@ -6,6 +6,30 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **kludge measures your terminal's glyph widths at attach and
+  normalizes what it draws to match.** Right after the alternate screen
+  comes up, the client prints one or two representatives of each
+  ambiguous-width group (Latin-1 letters and symbols, General
+  Punctuation, letterlike, arrows, math, misc technical, geometric
+  shapes, misc symbols, dingbats; box-drawing and block elements too)
+  with a cursor-position request after each, reads the replies within
+  400 ms and drains the tty. Groups the terminal advances two cells for
+  ride up in `TermCaps.glyph_widths`, and the session substitutes those
+  characters with same-width ASCII stand-ins as frames are drawn
+  (`…` -> `.`, `—` -> `-`, `→` -> `>`, `é` -> `e`, anything else `?`),
+  so a file, diff or HTTP body containing them no longer shifts its row
+  and breaks the pane border. It runs per attach (a re-attach from a
+  different terminal re-measures) and in `--standalone` too; a terminal
+  that draws everything narrow — or doesn't answer — gets untouched
+  frames, so a file's `…` shows as `.` only on terminals that widen it.
+  Borders are measured but never substituted. The server log records
+  the result per session (`glyph widths: none` /
+  `2 wide groups: punctuation, arrows`); `scripts/termprobe.py` remains
+  the per-glyph diagnostic. Protocol v3: restart a running server after
+  upgrading.
+
 ### Fixed
 
 - **Loaded files no longer push the editor's right border out.** The

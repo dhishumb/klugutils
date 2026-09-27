@@ -23,7 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossterm::event::Event;
-use kludge_ipc::{ClientMsg, ClientOp, ServerMsg, SessionId, SessionInfo, TermCaps, WireBackend};
+use kludge_ipc::{
+    ClientMsg, ClientOp, NormalizingBackend, ServerMsg, SessionId, SessionInfo, TermCaps,
+    WireBackend,
+};
 use kludge_tab_api::SessionCtx;
 use ratatui::Terminal;
 use ratatui_image::picker::{Picker, ProtocolType};
@@ -217,7 +220,12 @@ fn run_session(
 ) -> io::Result<()> {
     let picker = picker_from_caps(&caps);
     let mut app = App::new_session(services, picker, ctx);
-    let backend = WireBackend::new(caps.cols.max(1), caps.rows.max(1), frame_tx);
+    // The glyph widths are view state: this client's terminal, measured
+    // at attach. `absorb(Attached)` replaces them on every (re-)attach.
+    let backend = NormalizingBackend::new(
+        WireBackend::new(caps.cols.max(1), caps.rows.max(1), frame_tx),
+        caps.glyph_widths.clone(),
+    );
     // `WireBackend::Error` is `Infallible`, so this can only be `Ok`.
     let terminal = Terminal::new(backend).expect("WireBackend construction is infallible");
 
@@ -269,7 +277,7 @@ fn picker_from_caps(caps: &TermCaps) -> Picker {
 /// The server side of a client connection, as the session loop sees it.
 struct WireFrontend {
     id: SessionId,
-    terminal: Terminal<WireBackend>,
+    terminal: Terminal<NormalizingBackend<WireBackend>>,
     input_rx: Receiver<SessionInput>,
     attached: Arc<AtomicBool>,
     active_tab: Arc<Mutex<String>>,
@@ -298,6 +306,15 @@ impl WireFrontend {
             }
             SessionInput::Attached(caps) => {
                 self.attached.store(true, Ordering::Relaxed);
+                eprintln!(
+                    "kludge server: session {} glyph widths: {}",
+                    self.id,
+                    caps.glyph_widths.describe()
+                );
+                // A re-attach may come from a different terminal; the
+                // `clear` in `apply_size` repaints every cell under the
+                // new widths.
+                self.terminal.backend_mut().set_widths(caps.glyph_widths);
                 self.apply_size(caps.cols, caps.rows);
                 // A re-attached client has a blank screen; owe it a full
                 // paint even if nothing else changed this tick.
@@ -325,7 +342,7 @@ impl WireFrontend {
     /// so painting a new geometry against the old one leaves debris on
     /// the client's screen.
     fn apply_size(&mut self, cols: u16, rows: u16) {
-        self.terminal.backend_mut().resize(cols.max(1), rows.max(1));
+        self.terminal.backend_mut().inner_mut().resize(cols.max(1), rows.max(1));
         let _ = self.terminal.clear();
         self.redraw_pending = true;
     }
@@ -359,7 +376,7 @@ impl Frontend for WireFrontend {
             // The draw's own frame already went out (without these
             // cells); send the skip map as a cells-less follow-up. The
             // client applies both before its next paint.
-            self.terminal.backend_mut().send(ServerMsg::Frame {
+            self.terminal.backend_mut().inner_mut().send(ServerMsg::Frame {
                 cells: Vec::new(),
                 cursor: None,
                 cursor_visible: true,
@@ -399,6 +416,7 @@ impl Frontend for WireFrontend {
         self.next_op_id += 1;
         self.terminal
             .backend_mut()
+            .inner_mut()
             .send(ServerMsg::RunOnClient { id: op_id, op });
 
         // Block until the client reports back, buffering anything else

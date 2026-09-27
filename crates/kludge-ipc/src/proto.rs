@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::cell::WireCell;
+use crate::glyphs::GlyphWidths;
 
 /// Bumped whenever the shape of anything in this module changes.
 ///
@@ -18,7 +19,7 @@ use crate::cell::WireCell;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -37,6 +38,10 @@ pub struct TermCaps {
     /// `(0, 0)` when the terminal didn't report one.
     pub font_size: (u16, u16),
     pub bracketed_paste: bool,
+    /// Which glyph ranges this terminal draws wider than one cell,
+    /// measured by the client's cursor-position probe at attach. The
+    /// session substitutes them at draw time (`NormalizingBackend`).
+    pub glyph_widths: GlyphWidths,
 }
 
 /// How a connecting client wants to be attached.

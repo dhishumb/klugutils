@@ -14,7 +14,7 @@
 //! feature.
 
 use std::io;
-use std::io::stdout;
+use std::io::{Stdout, stdout};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -24,8 +24,9 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use kludge_ipc::ClientOp;
-use ratatui::DefaultTerminal;
+use kludge_ipc::{ClientOp, NormalizingBackend};
+use ratatui::Terminal;
+use ratatui::backend::{Backend, CrosstermBackend};
 
 use crate::app::App;
 
@@ -85,13 +86,17 @@ pub trait Frontend {
     }
 }
 
+/// Standalone mode's terminal: crossterm on stdout, behind the glyph
+/// normalizer the same way a daemon session's `WireBackend` is.
+pub type LocalTerminal = Terminal<NormalizingBackend<CrosstermBackend<Stdout>>>;
+
 /// Standalone mode: a real terminal owned by this process.
 pub struct LocalFrontend<'t> {
-    terminal: &'t mut DefaultTerminal,
+    terminal: &'t mut LocalTerminal,
 }
 
 impl<'t> LocalFrontend<'t> {
-    pub fn new(terminal: &'t mut DefaultTerminal) -> Self {
+    pub fn new(terminal: &'t mut LocalTerminal) -> Self {
         Self { terminal }
     }
 }
@@ -157,8 +162,8 @@ impl Frontend for LocalFrontend<'_> {
 }
 
 /// Tear down the TUI, run a child to completion, put the TUI back.
-pub fn suspend_and_run(
-    terminal: &mut DefaultTerminal,
+pub fn suspend_and_run<B: Backend<Error = io::Error>>(
+    terminal: &mut Terminal<B>,
     program: &str,
     args: &[String],
     cwd: &Path,
@@ -197,8 +202,8 @@ pub fn suspend_and_run(
 }
 
 /// Tear down the TUI, run `producer | fzf`, restore, return the pick.
-pub fn run_fzf(
-    terminal: &mut DefaultTerminal,
+pub fn run_fzf<B: Backend<Error = io::Error>>(
+    terminal: &mut Terminal<B>,
     producer: &[String],
     fzf_args: &[String],
     cwd: &Path,

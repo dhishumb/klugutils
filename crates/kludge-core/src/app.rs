@@ -3183,3 +3183,64 @@ mod follow_root_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// User content with ambiguous-width glyphs, drawn through the
+/// session's `NormalizingBackend`: on a terminal measured to widen
+/// General Punctuation the `…` goes out as `.` and the row keeps its
+/// border; on a terminal that draws it narrow, nothing changes.
+#[cfg(test)]
+mod glyph_normalize_tests {
+    use super::test_support::*;
+    use super::*;
+    use kludge_ipc::{GlyphWidths, NormalizingBackend};
+    use ratatui::backend::TestBackend;
+
+    const W: u16 = 80;
+    const H: u16 = 20;
+
+    fn draw(widths: GlyphWidths) -> ratatui::buffer::Buffer {
+        let dir = crate::search::test_dir("glyph-norm");
+        let file = dir.join("main.rs");
+        std::fs::write(&file, "let s = \"a\u{2026}b\";\n").unwrap();
+        let mut app = test_app(test_services(), dir.clone());
+        app.open_at(OpenTarget {
+            path: file,
+            line: Some(1),
+            col: None,
+        });
+        let mut term =
+            ratatui::Terminal::new(NormalizingBackend::new(TestBackend::new(W, H), widths))
+                .unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        term.backend().inner().buffer().clone()
+    }
+
+    fn row_with(buf: &ratatui::buffer::Buffer, needle: &str) -> Option<(u16, String)> {
+        (0..buf.area.height).find_map(|y| {
+            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            row.contains(needle).then_some((y, row))
+        })
+    }
+
+    #[test]
+    fn a_wide_ellipsis_in_a_file_is_drawn_as_a_dot_and_the_border_holds() {
+        let punct = GlyphWidths {
+            wide_ranges: vec![(0x2010, 0x2027), (0x2030, 0x205E)],
+            borders_wide: false,
+        };
+        let buf = draw(punct);
+        let (y, row) = row_with(&buf, "\"a.b\"").expect("the file's line is on screen");
+        assert!(!row.contains('\u{2026}'), "{row}");
+        let last = buf[(W - 1, y)].symbol();
+        assert_eq!(last, "\u{2502}", "right border at the last column: {row}");
+        assert_eq!(row.chars().count(), W as usize);
+    }
+
+    #[test]
+    fn an_empty_measurement_leaves_the_ellipsis_alone() {
+        let buf = draw(GlyphWidths::default());
+        let (y, row) = row_with(&buf, "\"a\u{2026}b\"").expect("the file's line is on screen");
+        assert_eq!(buf[(W - 1, y)].symbol(), "\u{2502}", "{row}");
+    }
+}

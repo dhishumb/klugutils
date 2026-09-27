@@ -90,6 +90,7 @@ pub fn list_sessions() -> color_eyre::Result<Vec<SessionInfo>> {
             image_protocol: "halfblocks".into(),
             font_size: (0, 0),
             bracketed_paste: false,
+            glyph_widths: Default::default(),
         },
     )
     .map(|(_, sessions)| sessions)
@@ -120,19 +121,37 @@ fn attach(how: Attach) -> color_eyre::Result<()> {
     let (config, _) = kludge_config::Config::load_or_default();
     let picker = crate::build_picker(&config.explorer.image_protocol);
     let (cols, rows) = terminal_size();
+
+    ensure_server_running()?;
+    let mut stream = connect()?;
+
+    // The glyph-width probe needs raw mode (and the alternate screen,
+    // so its scribbles never reach scrollback), and its answer rides
+    // in the handshake — so the terminal comes up before `Hello`.
+    let mut terminal = ratatui::init();
     let caps = TermCaps {
         cols,
         rows,
         image_protocol: protocol_name(picker.protocol_type()),
         font_size: picker.font_size(),
         bracketed_paste: true,
+        glyph_widths: crate::glyph_probe::probe(),
+    };
+    let session_id = match handshake(&mut stream, how, caps) {
+        Ok((id, _)) => id,
+        Err(e) => {
+            ratatui::restore();
+            return Err(e);
+        }
     };
 
-    ensure_server_running()?;
-    let mut stream = connect()?;
-    let (session_id, _) = handshake(&mut stream, how, caps)?;
-
-    let reader = stream.try_clone()?;
+    let reader = match stream.try_clone() {
+        Ok(r) => r,
+        Err(e) => {
+            ratatui::restore();
+            return Err(e.into());
+        }
+    };
     let (msg_tx, msg_rx) = channel::<ServerMsg>();
     std::thread::Builder::new()
         .name("kludge-client-reader".into())
@@ -146,7 +165,6 @@ fn attach(how: Attach) -> color_eyre::Result<()> {
         })
         .ok();
 
-    let mut terminal = ratatui::init();
     let result = paint_loop(&mut terminal, &mut stream, &msg_rx, session_id);
     ratatui::restore();
     result.map_err(Into::into)

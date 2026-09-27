@@ -66,6 +66,27 @@ mod tests {
             image_protocol: "kitty".into(),
             font_size: (8, 16),
             bracketed_paste: true,
+            glyph_widths: crate::glyphs::GlyphWidths {
+                wide_ranges: vec![(0x2010, 0x2027), (0x2190, 0x21FF)],
+                borders_wide: true,
+            },
+        }
+    }
+
+    /// `TermCaps` (with measured glyph widths) survives bincode intact.
+    #[test]
+    fn term_caps_with_glyph_widths_roundtrip() {
+        for term in [
+            caps(),
+            TermCaps {
+                glyph_widths: Default::default(),
+                ..caps()
+            },
+        ] {
+            let mut buf = Vec::new();
+            bincode::serialize_into(&mut buf, &term).unwrap();
+            let got: TermCaps = bincode::deserialize(&buf).unwrap();
+            assert_eq!(got, term);
         }
     }
 
