@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.5.0] — 2026-09-27
 
 ### Added
 
@@ -74,6 +74,12 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   Git repo with staged / unstaged / untracked files, the Log + `git
   show` diff, the commit editor, an HTTP request with URL and JSON body,
   Notes with a pinned, backlinked note and its editor, and DB entries.
+
+### Upgrading
+
+Pull, check out `v3.5.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`. The wire protocol is
+v3: the installer stops a running server so the new binary takes over.
 
 ## [3.4.2] — 2026-09-25
 

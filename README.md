@@ -304,7 +304,7 @@ to `<path>.bak` first).
 ```sh
 git clone https://github.com/dhishumb/kludge
 cd kludge
-git checkout v3.4.2           # optional — pin to the latest tagged release
+git checkout v3.5.0           # optional — pin to the latest tagged release
 ./scripts/install.sh          # builds release + installs to ~/.local/bin
 ```
 
@@ -316,7 +316,7 @@ If you'd rather run without installing:
 
 ```sh
 cargo run --release           # builds + launches
-./target/release/kludge --version   # → kludge 3.4.2
+./target/release/kludge --version   # → kludge 3.5.0
 ```
 
 Override script behaviour:
