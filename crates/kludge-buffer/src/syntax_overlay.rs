@@ -69,7 +69,7 @@ pub(crate) fn flatten(
 ) -> Option<Vec<Highlight>> {
     let upto = windows.iter().map(|w| w.end).max()?;
     let lo = windows.iter().map(|w| w.start).min()?;
-    cache.ensure(lines, upto);
+    cache.ensure(lines, windows);
     let overlays: Vec<&Highlight> = existing
         .iter()
         .chain(extra.iter())

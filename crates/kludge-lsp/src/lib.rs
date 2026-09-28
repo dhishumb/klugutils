@@ -11,7 +11,8 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc as std_mpsc},
+    sync::{Arc, Mutex, Weak, mpsc as std_mpsc},
+    time::{Duration, Instant},
 };
 
 use lsp_types::{
@@ -23,7 +24,7 @@ use tokio::runtime::Handle;
 mod lang;
 mod server;
 
-pub use lang::{server_for_ext, workspace_root};
+pub use lang::{ServerSpec, server_for_ext, workspace_root};
 
 use server::{ServerCmd, ServerHandle, spawn_server};
 
@@ -40,11 +41,42 @@ struct DocState {
 /// refcount on drop without reaching back into the manager.
 type DocRegistry = Arc<Mutex<HashMap<Url, DocState>>>;
 
+/// `(language_id, workspace_root)` — one server each.
+type ServerKey = (String, PathBuf);
+
+/// A running server and how many [`LspDoc`]s hold it.
+struct ServerEntry {
+    handle: ServerHandle,
+    /// Distinguishes a restarted server from the one it replaced, so a
+    /// late `LspDoc` drop can't decrement the new one's count.
+    generation: u64,
+    /// Live `LspDoc` handles on this server.
+    open: usize,
+    /// When `open` last dropped to zero (or the server started with
+    /// none); `None` while any doc is open.
+    idle_since: Option<Instant>,
+}
+
+/// The server table, shared with every [`LspDoc`] so a drop can mark
+/// its server idle.
+#[derive(Default)]
+struct Servers {
+    map: HashMap<ServerKey, ServerEntry>,
+    next_generation: u64,
+}
+
+type ServerTable = Arc<Mutex<Servers>>;
+
+/// How often the idle reaper looks for servers to stop.
+pub const IDLE_REAPER_TICK: Duration = Duration::from_secs(30);
+
 /// Holds one LSP server per (language_id, workspace_root) pair, lazily
-/// started.
+/// started, and stops one that has had no open document for the idle
+/// interval (`[lsp] idle_shutdown_minutes`) — the next `open_doc`
+/// starts it again.
 pub struct LspManager {
     rt: Handle,
-    servers: Mutex<HashMap<(String, PathBuf), ServerHandle>>,
+    servers: ServerTable,
     /// Open documents, refcounted by URI. The LSP spec allows exactly
     /// one `didOpen` per URI per server, and the server tracks one
     /// version sequence for it — so when several views hold the same
@@ -52,30 +84,127 @@ pub struct LspManager {
     /// must share one open and one version counter rather than each
     /// running their own.
     docs: DocRegistry,
+    /// Stop a server this long after its last document closed. `None`
+    /// keeps servers for the life of the process.
+    idle_after: Mutex<Option<Duration>>,
+    /// Replaces the extension table in tests (a fake server).
+    #[cfg(test)]
+    spec_override: Option<ServerSpec>,
 }
 
 impl LspManager {
     pub fn new(rt: Handle) -> Self {
         Self {
             rt,
-            servers: Mutex::new(HashMap::new()),
+            servers: Arc::new(Mutex::new(Servers::default())),
             docs: Arc::new(Mutex::new(HashMap::new())),
+            idle_after: Mutex::new(None),
+            #[cfg(test)]
+            spec_override: None,
         }
     }
 
+    /// Stop a server once it has had no open document for `after`;
+    /// `None` (or zero) never stops one.
+    pub fn set_idle_shutdown(&self, after: Option<Duration>) {
+        *self.idle_after.lock().unwrap_or_else(|e| e.into_inner()) = after.filter(|d| !d.is_zero());
+    }
+
+    /// The idle interval, if servers idle out at all.
+    pub fn idle_shutdown(&self) -> Option<Duration> {
+        *self.idle_after.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Language servers currently running (or starting).
+    pub fn running_servers(&self) -> usize {
+        self.servers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .len()
+    }
+
+    /// Stop every server idle for at least the idle interval as of
+    /// `now`. Returns how many were stopped. A server with an open
+    /// document is never touched.
+    pub fn reap_idle(&self, now: Instant) -> usize {
+        let Some(after) = self.idle_shutdown() else {
+            return 0;
+        };
+        let mut servers = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+        let due: Vec<ServerKey> = servers
+            .map
+            .iter()
+            .filter(|(_, e)| {
+                e.open == 0
+                    && e.idle_since
+                        .is_some_and(|t| now.saturating_duration_since(t) >= after)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in &due {
+            if let Some(entry) = servers.map.remove(key) {
+                // Ask politely; the actor then drops the child, whose
+                // `kill_on_drop` covers a server that ignores `exit`.
+                let _ = entry.handle.cmd_tx.send(ServerCmd::Shutdown);
+            }
+        }
+        due.len()
+    }
+
+    /// Run [`LspManager::reap_idle`] every `tick` on the runtime, for as
+    /// long as the manager lives. Cheap when nothing is idle: one lock
+    /// and a scan of a handful of entries.
+    pub fn spawn_idle_reaper(self: &Arc<Self>, tick: Duration) {
+        let weak: Weak<Self> = Arc::downgrade(self);
+        self.rt.spawn(async move {
+            let mut every = tokio::time::interval(tick);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            every.tick().await;
+            loop {
+                every.tick().await;
+                let Some(me) = weak.upgrade() else { return };
+                me.reap_idle(Instant::now());
+            }
+        });
+    }
+
+    fn spec_for(&self, ext: &str) -> Option<ServerSpec> {
+        #[cfg(test)]
+        if let Some(spec) = &self.spec_override {
+            return Some(spec.clone());
+        }
+        server_for_ext(ext)
+    }
+
     /// Try to open `path` against the right LSP. Returns `None` if no server
-    /// is configured or available for the file's extension.
+    /// is configured or available for the file's extension. Starts the
+    /// server if it isn't running — including one the idle reaper
+    /// stopped.
     pub fn open_doc(&self, path: &Path, text: &str) -> Option<LspDoc> {
         let ext = path.extension()?.to_str()?.to_lowercase();
-        let spec = server_for_ext(&ext)?;
+        let spec = self.spec_for(&ext)?;
         let root = workspace_root(path, spec.root_markers);
 
         let key = (spec.language_id.to_string(), root.clone());
         let mut servers = self.servers.lock().unwrap_or_else(|e| e.into_inner());
-        let handle = servers
-            .entry(key)
-            .or_insert_with(|| spawn_server(&self.rt, spec.clone(), root.clone()))
-            .clone();
+        if !servers.map.contains_key(&key) {
+            servers.next_generation += 1;
+            let generation = servers.next_generation;
+            servers.map.insert(
+                key.clone(),
+                ServerEntry {
+                    handle: spawn_server(&self.rt, spec.clone(), root.clone()),
+                    generation,
+                    open: 0,
+                    idle_since: Some(Instant::now()),
+                },
+            );
+        }
+        let (handle, generation) = {
+            let e = &servers.map[&key];
+            (e.handle.clone(), e.generation)
+        };
 
         let uri = Url::from_file_path(path).ok()?;
         let (diag_tx, diag_rx) = std_mpsc::channel();
@@ -110,11 +239,19 @@ impl LspManager {
             })
             .refs += 1;
         drop(docs);
+        if let Some(e) = servers.map.get_mut(&key) {
+            e.open += 1;
+            e.idle_since = None;
+        }
+        drop(servers);
 
         Some(LspDoc {
             handle,
             uri,
             docs: self.docs.clone(),
+            servers: self.servers.clone(),
+            server_key: key,
+            generation,
             diag_rx,
             last_diags: Vec::new(),
             completion_rx: None,
@@ -135,6 +272,11 @@ pub struct LspDoc {
     /// Shared with [`LspManager`] — source of both the refcount and
     /// the document version sequence.
     docs: DocRegistry,
+    /// The server table and this doc's entry in it, so the drop can
+    /// mark the server idle.
+    servers: ServerTable,
+    server_key: ServerKey,
+    generation: u64,
     diag_rx: std_mpsc::Receiver<Vec<Diagnostic>>,
     last_diags: Vec<Diagnostic>,
     completion_rx: Option<std_mpsc::Receiver<Option<CompletionResponse>>>,
@@ -429,5 +571,220 @@ impl Drop for LspDoc {
                 uri: self.uri.clone(),
             });
         }
+        drop(docs);
+        let mut servers = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = servers.map.get_mut(&self.server_key)
+            && e.generation == self.generation
+        {
+            e.open = e.open.saturating_sub(1);
+            if e.open == 0 {
+                e.idle_since = Some(Instant::now());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    //! Idle shutdown against a fake language server: a Python script
+    //! speaking just enough LSP (initialize, didOpen -> one diagnostic,
+    //! shutdown, exit). Skipped when `python3` isn't on `PATH`.
+    use super::*;
+
+    const FAKE_SERVER: &str = r#"
+import sys, json, os
+with open('fake-lsp.pid', 'a') as f:
+    f.write('%d\n' % os.getpid())
+inp, out = sys.stdin.buffer, sys.stdout.buffer
+def send(msg):
+    b = json.dumps(msg).encode()
+    out.write(b'Content-Length: %d\r\n\r\n' % len(b) + b)
+    out.flush()
+while True:
+    headers = {}
+    while True:
+        line = inp.readline()
+        if not line:
+            sys.exit(0)
+        line = line.strip()
+        if not line:
+            break
+        k, v = line.split(b':', 1)
+        headers[k.strip().lower()] = v.strip()
+    body = json.loads(inp.read(int(headers[b'content-length'])))
+    m = body.get('method')
+    if m == 'initialize':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': {'capabilities': {'textDocumentSync': 1}}})
+    elif m == 'shutdown':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': None})
+    elif m == 'exit':
+        sys.exit(0)
+    elif m == 'textDocument/didOpen':
+        uri = body['params']['textDocument']['uri']
+        send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': uri, 'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 1}}, 'message': 'fake', 'severity': 1}]}})
+    elif 'id' in body:
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': None})
+"#;
+
+    fn have_python() -> bool {
+        std::process::Command::new("python3")
+            .arg("-c")
+            .arg("pass")
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn manager(rt: &tokio::runtime::Runtime) -> LspManager {
+        let mut m = LspManager::new(rt.handle().clone());
+        m.spec_override = Some(ServerSpec {
+            language_id: "fake",
+            program: "python3",
+            args: &["-c", FAKE_SERVER],
+            root_markers: &[],
+        });
+        m.set_idle_shutdown(Some(Duration::from_secs(600)));
+        m
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("kludge-lsp-idle-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    fn wait_diags(doc: &mut LspDoc) -> bool {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if doc.poll_diagnostics() && !doc.diagnostics().is_empty() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn pids(dir: &Path) -> Vec<i32> {
+        std::fs::read_to_string(dir.join("fake-lsp.pid"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    }
+
+    fn alive(pid: i32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn wait_dead(pid: i32) -> bool {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// Test 6: no docs for the interval stops the server; opening a doc
+    /// restarts it and its diagnostics still arrive; a server with an
+    /// open doc stays up however long it's been.
+    #[test]
+    fn idle_servers_stop_and_restart_on_open() {
+        if !have_python() {
+            eprintln!("skipped: no python3");
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let m = manager(&rt);
+        let dir = scratch("cycle");
+        let file = dir.join("a.fake");
+        std::fs::write(&file, "x\n").unwrap();
+
+        let mut doc = m.open_doc(&file, "x\n").expect("doc opens");
+        assert!(wait_diags(&mut doc), "diagnostics on first open");
+        assert_eq!(m.running_servers(), 1);
+        let first = pids(&dir);
+        assert_eq!(first.len(), 1, "one server started");
+
+        // An open doc keeps it alive, however far in the future.
+        let far = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(m.reap_idle(far), 0);
+        assert_eq!(m.running_servers(), 1);
+
+        // Closed, but not idle long enough yet.
+        drop(doc);
+        assert_eq!(m.reap_idle(Instant::now() + Duration::from_secs(60)), 0);
+        assert_eq!(m.running_servers(), 1);
+
+        // Idle past the interval: stopped, and the process is gone.
+        assert_eq!(m.reap_idle(Instant::now() + Duration::from_secs(601)), 1);
+        assert_eq!(m.running_servers(), 0);
+        assert!(wait_dead(first[0]), "server process exited");
+
+        // Reopen: a fresh server, and diagnostics still arrive.
+        let mut doc = m.open_doc(&file, "x\n").expect("doc reopens");
+        assert!(wait_diags(&mut doc), "diagnostics after restart");
+        assert_eq!(m.running_servers(), 1);
+        let all = pids(&dir);
+        assert_eq!(all.len(), 2, "restarted once");
+        assert_ne!(all[0], all[1]);
+        drop(doc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Zero (or unset) means never.
+    #[test]
+    fn zero_interval_never_reaps() {
+        if !have_python() {
+            eprintln!("skipped: no python3");
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let m = manager(&rt);
+        m.set_idle_shutdown(Some(Duration::ZERO));
+        assert_eq!(m.idle_shutdown(), None);
+        let dir = scratch("never");
+        let file = dir.join("a.fake");
+        std::fs::write(&file, "x\n").unwrap();
+        let mut doc = m.open_doc(&file, "x\n").unwrap();
+        assert!(wait_diags(&mut doc));
+        drop(doc);
+        assert_eq!(
+            m.reap_idle(Instant::now() + Duration::from_secs(1 << 20)),
+            0
+        );
+        assert_eq!(m.running_servers(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two docs on one server: closing one leaves it busy.
+    #[test]
+    fn a_server_with_one_doc_left_stays() {
+        if !have_python() {
+            eprintln!("skipped: no python3");
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let m = manager(&rt);
+        let dir = scratch("two");
+        let (a, b) = (dir.join("a.fake"), dir.join("b.fake"));
+        std::fs::write(&a, "x\n").unwrap();
+        std::fs::write(&b, "y\n").unwrap();
+        let da = m.open_doc(&a, "x\n").unwrap();
+        let mut db = m.open_doc(&b, "y\n").unwrap();
+        assert!(wait_diags(&mut db));
+        drop(da);
+        assert_eq!(m.reap_idle(Instant::now() + Duration::from_secs(3600)), 0);
+        assert_eq!(m.running_servers(), 1);
+        drop(db);
+        assert_eq!(m.reap_idle(Instant::now() + Duration::from_secs(3600)), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -54,6 +54,33 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   right. The column is `max(34, 38%)` of the tab wide, at most 60. On a
   short terminal unfocused panes shrink first. `l` from any left pane
   focuses the Preview, `h` returns to the left pane you were in.
+- **An open file costs memory per screen, not per line.** The syntax
+  cache keeps parser checkpoints every 32 rows plus one hash per row,
+  and materialises token spans only for the rows on and near the screen
+  (`Buffer::syntax_span_rows()` is the check); a jump re-parses from the
+  nearest checkpoint. Before, spans were kept for every row from the
+  top to the furthest one scrolled to. The bracket table packs each
+  row's scanner state into 4 bytes and, after an edit, resumes from the
+  first changed row instead of rescanning the file. Cursor motions no
+  longer invalidate either cache (only text changes do), which took a
+  `j` on a 10k-line file from ~2.8 ms to ~1 ms key-to-frame.
+- **Detached sessions shed their caches.** After `[editor]
+  detached_shed_minutes` (default 5, `0` = never) with no terminal
+  attached, a session drops its editor buffers' syntax spans, bracket
+  tables, screen rows and unused fold ranges, the Files preview and the
+  search modal. Text, cursors, modes and closed folds stay; everything
+  rebuilds on the first frame after `kludge --attach`.
+- **The `~` sampler only runs while someone looks.** The system monitor
+  no longer refreshes the process table every second from server start:
+  it samples while at least one attached session has the `~` popup open
+  (sessions ref-count it; a detached session lets go), once when the
+  popup opens, and once for a chat `@p`, which now attaches the
+  snapshot on the tick the fresh sample lands.
+- **Idle language servers stop.** A `(language, root)` server with no
+  open file for `[lsp] idle_shutdown_minutes` (default 10, `0` = never)
+  gets `shutdown` / `exit` and is reaped; the next open starts it again.
+- **Every thread kludge starts is named** (`kludge-search-*` for the
+  search modal's workers joined the existing `kludge-*` names).
 - **Editor: the idle hint is gone.** The empty editor's status row no
   longer says ``press `:` to open the command line``; the row still
   carries the `:` command line, status messages and the leader-pending

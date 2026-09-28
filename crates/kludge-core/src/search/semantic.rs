@@ -11,7 +11,6 @@ use std::{
         Arc,
         mpsc::{self, Receiver},
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -100,7 +99,7 @@ pub fn spawn_query(
     generation: u64,
 ) -> Receiver<(u64, String, SemOutcome)> {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    super::spawn_named("kludge-search-semantic", move || {
         let outcome = run_query(&index, &root, &query, FETCH, SHOW);
         let _ = tx.send((generation, query, outcome));
     });

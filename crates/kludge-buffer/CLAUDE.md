@@ -336,19 +336,84 @@ delimiter — Rust lifetimes would otherwise swallow the rest of the file.
 There, only a literal of the shape `'x'` / `'\x'` / `'\''` is stepped
 over and a bare `'` is an ordinary character.
 
-`decor_dirty` is set wherever `Buffer` mutates text. `render_with_opts`
+`decor_dirty` is set wherever `Buffer` mutates text (and, in
+`handle_event`, only when the key really changed it). `render_with_opts`
 consumes it once at the top — *before* either pass, since which passes
-run depends on `RenderOpts` — and invalidates both the bracket prefix
-table (`O(file)`) and the auto-detected indent width (`O(file)` when
+run depends on `RenderOpts` — and invalidates the syntax cache from the
+first changed row, the bracket table from the same row
+(`mark_dirty_from`) and the auto-detected indent width (`O(file)` when
 nothing in the buffer is indented). The indent-width cache also keys on
 `tab_width`, because `:set ts=` changes the answer for a tab-indented
-file. Over-setting `decor_dirty` is cheap — a missed set costs a stale
-colour, never a crash.
+file. A missed set costs a stale colour, never a crash; an over-set is
+no longer free on a big file (it re-hashes the syntax prefix), so don't
+set it for cursor moves.
 
 `decoration_highlights` narrows the buffer's own highlights to the
 visible window once (`overlapping`) before the per-candidate `covered`
 check. `existing` is the LSP diagnostic list and can run to hundreds of
 entries, none of them near the window.
+
+## The windowed syntax cache (`src/syntax.rs`)
+
+Memory follows the screen, not the file. `SyntaxCache` keeps, per row
+of the parsed *prefix*, only a `u64` hash of the text it parsed; every
+32 rows (`CHECKPOINT_EVERY`) a `(ParseState, HighlightState)`
+checkpoint; and `frontier`, the state where the prefix ends. Token
+spans are **materialised** in a `BTreeMap<row, Vec<SynSpan>>` only for
+the windows the last `ensure(lines, windows)` asked for, plus
+`SPAN_SLACK` (16) rows each side so a one-row scroll back up doesn't
+re-parse; everything else is dropped at the end of `ensure`.
+
+- `ensure` first extends the prefix to the furthest window (the first
+  `G` on a big file parses every row once — that's the "first pass"),
+  materialising window rows on the way; then fills each gap inside a
+  window from the nearest state at or before it: `tail` (where the last
+  fill stopped, so scrolling down one row parses one row) or the
+  checkpoint. A jump therefore costs its window plus < 32 rows.
+- Output is identical to keeping everything, because a row's spans are
+  a pure function of the parser state at its start.
+  `window_tests::windowed_cache_renders_identically_and_stays_bounded`
+  pins it cell-for-cell against a `set_unbounded(true)` cache (test
+  only: materialise every prefix row, the old behaviour) at the top,
+  middle and end of a 10k-line file and across `G` / `gg` / `{n}G`;
+  `edits_mid_file_match_the_unbounded_cache` does the same after an
+  edit that opens a `/*`.
+- `syntax_span_rows()` (Buffer) / `span_rows()` is the bound check:
+  at most three windows' worth (≈ 2 × viewport + slack at the end of a
+  file). `syntax_parses()` still counts every parsed row.
+- `invalidate_changed` returns how many leading rows are known
+  unchanged; the bracket table resumes from there (below).
+- `shed()` drops spans and `tail`, keeps hashes and checkpoints — the
+  next frame re-parses at most one interval before its window.
+
+**Invalidation keys on real text changes.** `handle_event` sets
+`decor_dirty` only when the text changed (it used to on every key, and
+consuming it rehashed the syntax prefix and rescanned the bracket table
+— two `O(file)` passes per `j`). Code that assigns `editor.lines`
+directly must still set `decor_dirty` itself.
+
+**The bracket table is a packed, lazy prefix.** `BracketCache` stores
+one `u32` per row (`pack_state`: depth << 4 | quote << 1 | comment),
+`mark_dirty_from(row)` keeps the rows above an edit, and
+`ensure_upto(lines, ext, upto)` scans forward only as far as the window
+start or `cursor + PARTNER_LOOKAROUND`, whichever is further.
+`bracket_table_resumes_from_the_first_changed_row` checks the result
+equals a full rebuild.
+
+## Shedding (`Buffer::shed_caches`)
+
+Called through `Tab::shed_caches` when a session has been detached for
+`[editor] detached_shed_minutes`. Drops the syntax spans, the bracket
+table, the auto indent width, the gutter's `screen_rows`, and — only
+when no fold is closed, so nothing depends on them — the fold ranges
+and line hashes (`computed_rev = None`). Text, cursor, mode, undo and
+closed folds stay. `handle_event` calls `refresh_folds()` first, so a
+`z` key arriving before the next render still sees ranges. Tests:
+`shed_caches_drops_and_rebuilds_to_the_same_frame`,
+`shed_caches_keeps_closed_folds`, `keys_after_a_shed_rebuild_folds_first`.
+
+Text storage is still edtui's `Vec<Vec<char>>` (4 B per char plus a
+24 B `Vec` header per row) — replacing it is an edtui-level change.
 
 ## Markdown formatter helpers
 

@@ -17,6 +17,8 @@ to hand-edit. See [`init`](#init) below.
 [router.embeddings]   # only used when router.mode = "embeddings"
 [[agents]]            # one block per agent
 [routes]  # rule-router patterns → agent name lists
+[editor]  # editor tab, plus the detached-session cache shed
+[lsp]     # language-server lifecycle
 [ui]      # overlay background
 ```
 
@@ -218,6 +220,7 @@ Auto-detected from project markers when `command` is empty:
 | `tab_width`           | int      | `2`          | Cells a tab occupies (matches edtui's own default; VS Code users may prefer 4) |
 | `wrap`                | bool     | `true`       | Wrap long lines instead of scrolling horizontally                   |
 | `fold_gutter`         | bool     | `true`       | `+` closed / `-` open fold markers left of the line numbers (folding keys work either way) |
+| `detached_shed_minutes` | int    | `5`          | Minutes a session may sit with no terminal attached before its tabs drop their render caches (syntax spans, bracket tables, the Files preview, the search modal); they rebuild on the first frame after `kludge --attach`. `0` = never |
 
 The background tints (cursor line `Indexed(236)`, trailing whitespace
 `Indexed(52)`, rulers `Indexed(235)`) are **picked for a dark
@@ -228,6 +231,15 @@ a `[editor.colors]` table is a follow-up, not shipped here.
 isn't recognised and fall back to `boundary` / `auto`. Every key has a
 runtime `:set` equivalent — see the [Editor tab
 guide](../../crates/kludge-tab-editor/CLAUDE.md).
+
+## `[lsp]`
+
+| Key                     | Type | Default | Effect |
+| ----------------------- | ---- | ------- | ------ |
+| `idle_shutdown_minutes` | int  | `10`    | Stop a language server (one per language and project root) once no session has had a file of it open for this long; opening a file starts it again, and its diagnostics come back as usual. `0` keeps servers for the life of the kludge server |
+
+A server with any file open is never stopped. The check runs every 30
+seconds, so a server stops up to half a minute after the interval.
 
 ## `[ui]`
 

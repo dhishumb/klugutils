@@ -41,6 +41,32 @@ pub struct Config {
     pub explorer: ExplorerConfig,
     pub search: SearchConfig,
     pub ui: UiConfig,
+    pub lsp: LspConfig,
+}
+
+/// `[lsp]` — language-server lifecycle.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspConfig {
+    /// Stop a `(language, root)` server after this many minutes with no
+    /// open document; the next open starts it again. `0` = never.
+    pub idle_shutdown_minutes: u64,
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        Self {
+            idle_shutdown_minutes: 10,
+        }
+    }
+}
+
+impl LspConfig {
+    /// The idle interval, `None` when servers never idle out.
+    pub fn idle_shutdown(&self) -> Option<std::time::Duration> {
+        (self.idle_shutdown_minutes > 0)
+            .then(|| std::time::Duration::from_secs(self.idle_shutdown_minutes * 60))
+    }
 }
 
 /// Default for `[ui] overlay_background`.
@@ -247,6 +273,18 @@ pub struct EditorConfig {
     /// Show `+` / `-` fold markers in the gutter, left of the line
     /// numbers. Folding itself (`za` / `zo` / `zc` …) works either way.
     pub fold_gutter: bool,
+    /// Minutes a session may sit with no client attached before its tabs
+    /// drop their render caches (syntax spans, bracket tables, previews).
+    /// They rebuild on the first frame after reattach. `0` = never.
+    pub detached_shed_minutes: u64,
+}
+
+impl EditorConfig {
+    /// The detached-shed interval, `None` when sessions never shed.
+    pub fn detached_shed(&self) -> Option<std::time::Duration> {
+        (self.detached_shed_minutes > 0)
+            .then(|| std::time::Duration::from_secs(self.detached_shed_minutes * 60))
+    }
 }
 
 /// Fallback for `[editor] which_key_delay_ms`, in milliseconds.
@@ -269,6 +307,7 @@ impl Default for EditorConfig {
             tab_width: 2,
             wrap: true,
             fold_gutter: true,
+            detached_shed_minutes: 5,
         }
     }
 }
@@ -844,6 +883,7 @@ impl Default for Config {
             explorer: ExplorerConfig::default(),
             search: SearchConfig::default(),
             ui: UiConfig::default(),
+            lsp: LspConfig::default(),
         }
     }
 }
@@ -1181,6 +1221,17 @@ wrap               = true
 # `+` (closed) / `-` (open) fold markers left of the line numbers.
 # Folding (za zo zc zR zM zj zk) works either way.
 fold_gutter        = true
+# Minutes a session may sit with no terminal attached before it drops
+# its render caches (syntax spans, bracket tables, previews). They
+# rebuild on the first frame after you reattach. 0 = never.
+detached_shed_minutes = 5
+
+# Language servers (rust-analyzer, pyright, gopls, ...), one per
+# (language, project root), started when a file needs one.
+[lsp]
+# Stop a server after this many minutes with no file of its open in any
+# session; the next file you open starts it again. 0 = keep running.
+idle_shutdown_minutes = 10
 
 # Files tab - three-pane yazi-style explorer.
 [explorer]
@@ -1479,6 +1530,30 @@ mod tests {
     fn default_toml_parses_with_the_which_key_delay() {
         let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
         assert_eq!(cfg.editor.which_key_delay_ms, 300);
+    }
+
+    #[test]
+    fn shed_and_lsp_idle_keys_default_parse_and_zero_means_never() {
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
+        assert_eq!(cfg.editor.detached_shed_minutes, 5);
+        assert_eq!(cfg.lsp.idle_shutdown_minutes, 10);
+        let d = Config::default();
+        assert_eq!(d.editor.detached_shed_minutes, 5);
+        assert_eq!(d.lsp.idle_shutdown_minutes, 10);
+        assert_eq!(
+            d.editor.detached_shed(),
+            Some(std::time::Duration::from_secs(300))
+        );
+        assert_eq!(
+            d.lsp.idle_shutdown(),
+            Some(std::time::Duration::from_secs(600))
+        );
+        let cfg: Config = toml::from_str(
+            "[editor]\ndetached_shed_minutes = 0\n[lsp]\nidle_shutdown_minutes = 0\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.editor.detached_shed(), None);
+        assert_eq!(cfg.lsp.idle_shutdown(), None);
     }
 
     #[test]

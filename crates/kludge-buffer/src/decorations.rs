@@ -698,12 +698,44 @@ fn char_literal_len(chars: &[char], i: usize) -> Option<usize> {
 
 /// Per-buffer prefix table of the scanner state *after* each line.
 /// Rebuilt only when the buffer's text changed, because the scan is
-/// `O(file)` and must not run per render.
+/// `O(file)` and must not run per render. Each row is packed into one
+/// `u32` ([`pack_state`]) — 4 bytes a line, not a hit list.
 #[derive(Clone, Debug, Default)]
 pub struct BracketCache {
-    state_after: Vec<ScanState>,
-    dirty: bool,
+    state_after: Vec<u32>,
+    /// Rows from here on may be stale; `None` when the table is clean.
+    dirty_from: Option<usize>,
     rebuilds: usize,
+}
+
+/// Depth bits left after the quote (3 bits) and comment (1 bit) flags.
+const DEPTH_MAX: u32 = (1 << 28) - 1;
+
+/// `depth << 4 | quote << 1 | in_block_comment`. Depth saturates at
+/// [`DEPTH_MAX`], far beyond anything a real file nests.
+fn pack_state(st: ScanState) -> u32 {
+    let q = match st.in_string {
+        None => 0,
+        Some(Quote::Double) => 1,
+        Some(Quote::Single) => 2,
+        Some(Quote::TripleDouble) => 3,
+        Some(Quote::TripleSingle) => 4,
+    };
+    (st.depth.min(DEPTH_MAX) << 4) | (q << 1) | u32::from(st.in_block_comment)
+}
+
+fn unpack_state(v: u32) -> ScanState {
+    ScanState {
+        depth: v >> 4,
+        in_string: match (v >> 1) & 0b111 {
+            1 => Some(Quote::Double),
+            2 => Some(Quote::Single),
+            3 => Some(Quote::TripleDouble),
+            4 => Some(Quote::TripleSingle),
+            _ => None,
+        },
+        in_block_comment: v & 1 == 1,
+    }
 }
 
 impl BracketCache {
@@ -712,38 +744,70 @@ impl BracketCache {
     pub fn new() -> Self {
         Self {
             state_after: Vec::new(),
-            dirty: true,
+            dirty_from: Some(0),
             rebuilds: 0,
         }
     }
 
     /// Mark the table stale — call wherever the buffer text changes.
     pub fn mark_dirty(&mut self) {
-        self.dirty = true;
+        self.dirty_from = Some(0);
     }
 
-    /// How many full rescans have happened. Test hook.
+    /// Mark rows `row..` stale: rows before `row` are known unchanged, so
+    /// their states stay and the next scan resumes there.
+    pub fn mark_dirty_from(&mut self, row: usize) {
+        self.dirty_from = Some(self.dirty_from.map_or(row, |r| r.min(row)));
+    }
+
+    /// Free the table; the next [`BracketCache::ensure`] rebuilds it.
+    pub fn shed(&mut self) {
+        self.state_after = Vec::new();
+        self.dirty_from = Some(0);
+    }
+
+    /// Rows the table currently holds. Test hook.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.state_after.len()
+    }
+
+    /// How many rescans from the top of the file have happened. Test hook.
     #[must_use]
     pub fn rebuilds(&self) -> usize {
         self.rebuilds
     }
 
-    /// Rebuild the prefix table if it is stale.
+    /// Bring the whole table up to date.
     pub fn ensure(&mut self, lines: &Lines, ext: Option<&str>) {
-        if !self.dirty {
+        self.ensure_upto(lines, ext, usize::MAX);
+    }
+
+    /// Bring rows `..upto` up to date (clamped to the document): drop
+    /// what is stale, then scan forward from the last good row. Rows
+    /// past `upto` are left for a later call, so an edit mid-file costs
+    /// the rows up to the screen, not the rest of the file.
+    pub fn ensure_upto(&mut self, lines: &Lines, ext: Option<&str>, upto: usize) {
+        if let Some(from) = self.dirty_from.take() {
+            self.state_after.truncate(from);
+            if from == 0 {
+                self.rebuilds += 1;
+            }
+        }
+        let upto = upto.min(lines.len());
+        if self.state_after.len() >= upto {
             return;
         }
         let lang = lang_for(ext);
-        self.state_after.clear();
-        self.state_after.reserve(lines.len());
-        let mut st = ScanState::start();
-        for line in lines.iter_row() {
-            let (_, after) = scan_line(line, st, lang);
+        let mut st = self.state_before(self.state_after.len());
+        self.state_after
+            .reserve_exact(upto - self.state_after.len());
+        for row in self.state_after.len()..upto {
+            let chars = lines.get(RowIndex::new(row)).map_or(&[][..], Vec::as_slice);
+            let (_, after) = scan_line(chars, st, lang);
             st = after;
-            self.state_after.push(st);
+            self.state_after.push(pack_state(st));
         }
-        self.dirty = false;
-        self.rebuilds += 1;
     }
 
     /// Scanner state at the *start* of `row`.
@@ -755,7 +819,7 @@ impl BracketCache {
         self.state_after
             .get(row - 1)
             .copied()
-            .unwrap_or_else(ScanState::start)
+            .map_or_else(ScanState::start, unpack_state)
     }
 }
 
@@ -850,7 +914,10 @@ pub fn decoration_highlights(
     }
 
     if opts.bracket_pairs {
-        cache.ensure(lines, ext);
+        // The window's first row seeds the scan; the cursor pair looks up
+        // to `PARTNER_LOOKAROUND` rows below the cursor.
+        let upto = rows.start.max(state.cursor.row + PARTNER_LOOKAROUND + 1);
+        cache.ensure_upto(lines, ext, upto);
         let lang = lang_for(ext);
         // Seed from the prefix table so a string / comment still open at
         // the top of the window is carried in, not reset.

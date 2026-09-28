@@ -1793,6 +1793,14 @@ enum BufferRange {
     OthersOnly,
 }
 
+impl EditorTab {
+    /// Rows holding syntax spans across every open buffer. Test hook for
+    /// the detached-shed path.
+    pub fn syntax_span_rows(&self) -> usize {
+        self.buffers.iter().map(Buffer::syntax_span_rows).sum()
+    }
+}
+
 impl Tab for EditorTab {
     fn name(&self) -> &str {
         "Editor"
@@ -1829,6 +1837,14 @@ impl Tab for EditorTab {
         // idle editor (static file, no debugger) returns false → the
         // shell skips its render, which is the whole point.
         jumped || synced || folds || self.dap_session.is_some()
+    }
+
+    /// Detached long enough: every buffer drops its render caches
+    /// (syntax spans, bracket table, screen rows, unused fold ranges).
+    fn shed_caches(&mut self) {
+        for buf in self.buffers.iter_mut() {
+            buf.shed_caches();
+        }
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {

@@ -8,6 +8,7 @@ use std::{
         atomic::{AtomicU8, Ordering},
         mpsc as std_mpsc,
     },
+    time::Duration,
 };
 
 use async_lsp::{
@@ -93,6 +94,9 @@ pub enum ServerCmd {
         uri: Url,
         response_tx: std_mpsc::Sender<Option<Vec<FoldingRange>>>,
     },
+    /// Idle for too long: `shutdown` + `exit`, then stop the actor (which
+    /// drops — and so kills — the child if it hasn't exited).
+    Shutdown,
 }
 
 /// What the server told us about folding at `initialize`.
@@ -244,6 +248,9 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
             }
         }
         run_actor(server, &mut cmd_rx, subs, folding_for_actor).await;
+        // Give a server that got `exit` a moment to leave on its own;
+        // dropping `child` after that kills it (`kill_on_drop`).
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     });
 
     ServerHandle { cmd_tx, folding }
@@ -317,6 +324,11 @@ async fn run_actor(
 ) {
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
+            ServerCmd::Shutdown => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), server.shutdown(())).await;
+                let _ = server.exit(());
+                return;
+            }
             ServerCmd::DidOpen {
                 uri,
                 text,

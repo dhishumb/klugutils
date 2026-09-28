@@ -19,7 +19,6 @@ use std::{
         OnceLock,
         mpsc::{self, Receiver, Sender},
     },
-    thread,
 };
 
 /// Hard cap on hits per search. Anything past this gets dropped on the
@@ -98,7 +97,7 @@ pub fn spawn_search(
     force_inproc: bool,
 ) -> Receiver<(u64, GrepMsg)> {
     let (tx, rx) = mpsc::channel::<(u64, GrepMsg)>();
-    thread::spawn(move || {
+    super::spawn_named("kludge-search-grep", move || {
         let pat = text_pattern(&query);
         let use_rg = !force_inproc && rg_available();
         if tx.send((generation, GrepMsg::Backend(use_rg))).is_err() {

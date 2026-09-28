@@ -624,6 +624,9 @@ impl Buffer {
     }
 
     pub fn handle_event(&mut self, event: &Event) -> EditOutcome {
+        // Fold ranges may have been shed (`shed_caches`); the `z` keys and
+        // the edit-opens-folds guard need them before the key runs.
+        self.refresh_folds();
         // `.` records the keys of each change: from a key that arrives
         // with the buffer settled in normal mode, to the next time it's
         // settled again.
@@ -852,12 +855,14 @@ impl Buffer {
 
         let mode_before = self.editor.mode;
         self.dispatch_key(key);
-        // Cheap to over-set; the cost of a missed set is a stale colour.
-        self.decor_dirty = true;
         let new_text = String::from(self.editor.lines.clone());
         let text_changed = new_text != self.last_sent_text;
         if text_changed {
             self.text_rev += 1;
+            // Only a text change: consuming `decor_dirty` rescans the
+            // bracket table and re-hashes the syntax prefix, both
+            // `O(file)` — on a 10k-line file that was most of a `j`.
+            self.decor_dirty = true;
         }
         if !self.readonly {
             self.dirty = new_text != self.original_text;
@@ -1883,7 +1888,10 @@ impl Buffer {
     /// Re-resolve the grammar when the path / extension hint changed, or
     /// the text did (a shebang can appear on line 1), and drop cached
     /// syntax from the first row that no longer matches.
-    fn refresh_syntax(&mut self, text_dirty: bool) {
+    ///
+    /// Returns, after a text change, how many leading rows are known
+    /// unchanged (`0` when that can't be told).
+    fn refresh_syntax(&mut self, text_dirty: bool) -> Option<usize> {
         let same_key = matches!(
             &self.syntax_resolved_for,
             Some((ext, path)) if *ext == self.syntax_ext && *path == self.path
@@ -1905,9 +1913,7 @@ impl Buffer {
                 self.syntax_resolved_for = Some((self.syntax_ext.clone(), self.path.clone()));
             }
         }
-        if text_dirty {
-            self.syntax_cache.invalidate_changed(&self.editor.lines);
-        }
+        text_dirty.then(|| self.syntax_cache.invalidate_changed(&self.editor.lines))
     }
 
     /// Lines parsed by the syntax cache so far. Test hook — it is what
@@ -1915,6 +1921,30 @@ impl Buffer {
     #[must_use]
     pub fn syntax_parses(&self) -> usize {
         self.syntax_cache.parses()
+    }
+
+    /// Rows that currently hold materialised syntax spans. Test hook — it
+    /// is what makes "spans follow the screen, not the file" checkable.
+    #[must_use]
+    pub fn syntax_span_rows(&self) -> usize {
+        self.syntax_cache.span_rows()
+    }
+
+    /// Drop the render caches a detached session doesn't need: syntax
+    /// spans, the bracket prefix table, the gutter's screen rows and —
+    /// when no fold is closed, so nothing depends on them — the fold
+    /// ranges. Text, cursor, mode and closed folds stay; the next render
+    /// (or key) rebuilds the rest.
+    pub fn shed_caches(&mut self) {
+        self.syntax_cache.shed();
+        self.bracket_cache.shed();
+        self.indent_width_cache = None;
+        self.screen_rows = Vec::new();
+        if self.fold.enabled && self.fold.state.closed.is_empty() {
+            self.fold.state.ranges = Vec::new();
+            self.fold.hashes = Vec::new();
+            self.fold.computed_rev = None;
+        }
     }
 
     /// Render with the Editor tab's decorations applied.
@@ -1954,11 +1984,14 @@ impl Buffer {
         // the other's cache stale whenever that pass was switched off.
         let text_dirty = self.decor_dirty;
         if self.decor_dirty {
-            self.bracket_cache.mark_dirty();
             self.indent_width_cache = None;
             self.decor_dirty = false;
         }
-        self.refresh_syntax(text_dirty);
+        // Rows the syntax prefix proves unchanged keep their bracket
+        // states; everything below rescans lazily.
+        if let Some(unchanged) = self.refresh_syntax(text_dirty) {
+            self.bracket_cache.mark_dirty_from(unchanged);
+        }
         if self.fold.enabled {
             // The indent fallback measures tabs at the pane's tab width.
             if self.fold.tab_width != opts.tab_width {
@@ -4228,5 +4261,327 @@ mod fold_probes {
         feed(&mut b, "u");
         assert_eq!(b.text(), before, "one undo reverts `100.`");
         println!("PROBE 10k lines: `100j` {j:?}, `100.` after dd {dot:?} (one `u` reverts it)");
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    //! The windowed syntax cache and `shed_caches` (editor-diet plan,
+    //! tests 1–3). A 10k-line Rust file in a 120×40 pane with the
+    //! Editor's decorations and folding on.
+    use super::*;
+    use crate::decorations::WhitespaceMode;
+    use crossterm::event::KeyEvent;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    const W: u16 = 120;
+    const H: u16 = 40;
+    /// Text rows in the pane: the border takes two, the modeline one.
+    const VIEW: usize = H as usize - 3;
+
+    fn rust_file(fns: usize) -> String {
+        (0..fns)
+            .map(|i| {
+                format!(
+                    "/// Doc for f{i} (with [brackets]).\nfn f{i}(x: u32) -> u32 {{\n    /* block {{ comment\n       still */ let s = \"{{{i}}}\";\n    if x > 1 {{ x + {i} }} else {{ s.len() as u32 }}\n}}\n\n\n"
+                )
+            })
+            .collect()
+    }
+
+    fn opts() -> RenderOpts {
+        RenderOpts {
+            whitespace: WhitespaceMode::Boundary,
+            indent_guides: true,
+            indent_width: IndentWidth::Auto,
+            cursor_line: true,
+            trailing_whitespace: true,
+            bracket_pairs: true,
+            rulers: vec![100],
+            tab_width: 4,
+            wrap: true,
+            unicode_glyphs: false,
+        }
+    }
+
+    fn buffer(text: &str) -> Buffer {
+        let mut b = Buffer::scratch("[diet]".into());
+        b.replace("diet.rs", text.to_string(), Some("rs".into()));
+        b.editor
+            .set_clipboard(edtui::clipboard::InternalClipboard::default());
+        b.set_folding(true);
+        b
+    }
+
+    fn feed(b: &mut Buffer, s: &str) {
+        for c in s.chars() {
+            let m = if c.is_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            b.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char(c), m)));
+        }
+    }
+
+    fn frame(b: &mut Buffer) -> ratatui::buffer::Buffer {
+        let mut term = Terminal::new(TestBackend::new(W, H)).unwrap();
+        // Three draws: edtui learns the pane height on its first render and
+        // scrolls on the next, and the decorations use last frame's
+        // viewport — so the third is the settled frame.
+        for _ in 0..3 {
+            term.draw(|f| {
+                let a = f.area();
+                b.render_with_opts(f, a, true, &opts());
+            })
+            .unwrap();
+        }
+        term.backend().buffer().clone()
+    }
+
+    fn big() -> (Buffer, Buffer) {
+        let text = rust_file(1250);
+        let windowed = buffer(&text);
+        let mut reference = buffer(&text);
+        reference.syntax_cache.set_unbounded(true);
+        assert_eq!(windowed.editor.lines.len(), 10_001);
+        (windowed, reference)
+    }
+
+    /// Test 1: spans are held for about a screen, and the output is
+    /// cell-for-cell what the keep-everything cache draws, at the top,
+    /// the middle and the end — including after jumps that force a
+    /// re-parse from a checkpoint.
+    #[test]
+    fn windowed_cache_renders_identically_and_stays_bounded() {
+        let (mut win, mut full) = big();
+        for (label, keys) in [
+            ("top", ""),
+            ("end", "G"),
+            ("top again", "gg"),
+            ("middle", "5000G"),
+            ("end again", "G"),
+            ("near middle", "4990G"),
+        ] {
+            feed(&mut win, keys);
+            feed(&mut full, keys);
+            let a = frame(&mut win);
+            let b = frame(&mut full);
+            assert_eq!(a, b, "{label}: windowed render differs from unbounded");
+            assert!(
+                win.syntax_span_rows() <= 3 * (3 * VIEW),
+                "{label}: {} span rows for a {VIEW}-row view",
+                win.syntax_span_rows()
+            );
+            if label.starts_with("end") {
+                assert!(
+                    win.syntax_span_rows() <= 3 * VIEW,
+                    "{label}: {} span rows at the end for a {VIEW}-row view",
+                    win.syntax_span_rows()
+                );
+            }
+        }
+        assert!(
+            full.syntax_span_rows() > 10 * win.syntax_span_rows(),
+            "the reference really is unbounded: {} vs {}",
+            full.syntax_span_rows(),
+            win.syntax_span_rows()
+        );
+    }
+
+    /// An edit mid-file rolls the prefix back to a checkpoint; what is
+    /// drawn after it still matches the keep-everything cache, both at
+    /// the edit and far below it (an opened `/*` swallows the rest).
+    #[test]
+    fn edits_mid_file_match_the_unbounded_cache() {
+        let (mut win, mut full) = big();
+        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        for b in [&mut win, &mut full] {
+            feed(b, "G");
+            frame(b);
+            feed(b, "5000G");
+            frame(b);
+            feed(b, "O/* open");
+            b.handle_event(&esc);
+        }
+        assert_eq!(frame(&mut win), frame(&mut full), "at the edit");
+        feed(&mut win, "G");
+        feed(&mut full, "G");
+        assert_eq!(frame(&mut win), frame(&mut full), "below the edit");
+        assert!(win.syntax_span_rows() <= 3 * VIEW);
+    }
+
+    /// Test 2: once the prefix has been parsed, `G` / `gg` re-parse only
+    /// the new window plus at most one checkpoint interval before it.
+    #[test]
+    fn jumps_after_the_first_pass_parse_from_checkpoints() {
+        let (mut b, _) = big();
+        frame(&mut b);
+        let before = b.syntax_parses();
+        feed(&mut b, "G");
+        frame(&mut b);
+        let first = b.syntax_parses() - before;
+        assert!(first >= 9_000, "the first G parses the prefix: {first}");
+        feed(&mut b, "gg");
+        frame(&mut b);
+        for keys in ["G", "gg", "G", "gg"] {
+            let before = b.syntax_parses();
+            feed(&mut b, keys);
+            frame(&mut b);
+            let delta = b.syntax_parses() - before;
+            let limit = b.syntax_span_rows() + crate::syntax::CHECKPOINT_EVERY;
+            assert!(
+                delta <= limit,
+                "`{keys}` parsed {delta} rows; window + one checkpoint is {limit}"
+            );
+        }
+    }
+
+    /// Test 3: `shed_caches` empties the render caches and keeps text,
+    /// cursor and mode; the next frame rebuilds them and matches.
+    #[test]
+    fn shed_caches_drops_and_rebuilds_to_the_same_frame() {
+        let (mut b, _) = big();
+        feed(&mut b, "5000G");
+        let before = frame(&mut b);
+        let text = b.text();
+        let cursor = b.editor.cursor;
+        assert!(b.syntax_span_rows() > 0);
+        assert!(b.bracket_cache.rows() > 0);
+        assert!(!b.fold.state.ranges.is_empty());
+        assert!(!b.screen_rows.is_empty());
+
+        b.shed_caches();
+        assert_eq!(b.syntax_span_rows(), 0);
+        assert_eq!(b.bracket_cache.rows(), 0);
+        assert!(b.fold.state.ranges.is_empty());
+        assert!(b.fold.hashes.is_empty());
+        assert!(b.screen_rows.is_empty());
+        assert_eq!(b.text(), text);
+        assert_eq!(b.editor.cursor, cursor);
+
+        let after = frame(&mut b);
+        assert_eq!(after, before, "rebuilt frame matches the pre-shed one");
+        assert!(b.syntax_span_rows() > 0);
+        assert!(b.bracket_cache.rows() > 0);
+        assert!(!b.fold.state.ranges.is_empty());
+        assert_eq!(b.text(), text);
+        assert_eq!(b.editor.cursor, cursor);
+    }
+
+    /// Test 8 (probe): keystroke -> frame p99 on the 10k-line file, for
+    /// motions, jumps and edits. `#[ignore]`d; run in release:
+    /// `CARGO_TARGET_DIR=target/probe cargo test --release -p
+    /// kludge-buffer diet_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn diet_probe_key_to_frame_p99() {
+        use std::time::{Duration, Instant};
+        let (mut b, _) = big();
+        fn draw(term: &mut Terminal<TestBackend>, b: &mut Buffer) {
+            term.draw(|f| {
+                let a = f.area();
+                b.render_with_opts(f, a, true, &opts());
+            })
+            .unwrap();
+        }
+        fn run(term: &mut Terminal<TestBackend>, b: &mut Buffer, keys: &[Event]) -> Vec<Duration> {
+            keys.iter()
+                .map(|k| {
+                    let t = Instant::now();
+                    b.handle_event(k);
+                    draw(term, b);
+                    t.elapsed()
+                })
+                .collect()
+        }
+        let mut term = Terminal::new(TestBackend::new(W, 50)).unwrap();
+        for _ in 0..3 {
+            draw(&mut term, &mut b);
+        }
+        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let ch = |c: char| {
+            let m = if c.is_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            Event::Key(KeyEvent::new(KeyCode::Char(c), m))
+        };
+        let pct = |mut v: Vec<Duration>, p: f64| {
+            v.sort();
+            v[((v.len() as f64 - 1.0) * p).round() as usize]
+        };
+        // Warm the prefix once (the first `G` parses 10k rows).
+        feed(&mut b, "G");
+        draw(&mut term, &mut b);
+        feed(&mut b, "gg");
+        draw(&mut term, &mut b);
+
+        let mut motions: Vec<Event> = Vec::new();
+        motions.extend(std::iter::repeat_n(ch('j'), 400));
+        motions.extend(std::iter::repeat_n(ch('k'), 200));
+        motions.extend(std::iter::repeat_n(ch('w'), 200));
+        let nav = run(&mut term, &mut b, &motions);
+
+        let mut jumps: Vec<Event> = Vec::new();
+        for _ in 0..50 {
+            jumps.extend([ch('G'), ch('g'), ch('g')]);
+        }
+        let jmp = run(&mut term, &mut b, &jumps);
+
+        feed(&mut b, "5000G");
+        draw(&mut term, &mut b);
+        let mut edits: Vec<Event> = vec![ch('o')];
+        for _ in 0..40 {
+            edits.extend("let x = (1 + 2);".chars().map(ch));
+            edits.push(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )));
+        }
+        edits.push(esc);
+        let ed = run(&mut term, &mut b, &edits);
+
+        let all: Vec<Duration> = nav.iter().chain(&jmp).chain(&ed).copied().collect();
+        println!(
+            "PROBE key->frame 10k lines {W}x50: motions p50 {:?} p99 {:?} | G/gg p50 {:?} p99 {:?} | typing p50 {:?} p99 {:?} | all p99 {:?} max {:?} | span rows {}",
+            pct(nav.clone(), 0.5),
+            pct(nav, 0.99),
+            pct(jmp.clone(), 0.5),
+            pct(jmp, 0.99),
+            pct(ed.clone(), 0.5),
+            pct(ed, 0.99),
+            pct(all.clone(), 0.99),
+            all.iter().max().unwrap(),
+            b.syntax_span_rows(),
+        );
+        assert!(pct(all, 0.99) <= Duration::from_millis(5), "p99 over 5 ms");
+    }
+
+    /// A closed fold is view state: shedding keeps it (and the ranges it
+    /// needs), so the frame is unchanged.
+    #[test]
+    fn shed_caches_keeps_closed_folds() {
+        let (mut b, _) = big();
+        feed(&mut b, "zM");
+        let before = frame(&mut b);
+        let closed = b.fold.state.closed.len();
+        assert!(closed > 1000);
+        b.shed_caches();
+        assert_eq!(b.fold.state.closed.len(), closed);
+        assert_eq!(frame(&mut b), before);
+    }
+
+    /// A key that arrives before any render after a shed still sees the
+    /// fold ranges (`zc` needs them).
+    #[test]
+    fn keys_after_a_shed_rebuild_folds_first() {
+        let (mut b, _) = big();
+        feed(&mut b, "2G");
+        frame(&mut b);
+        b.shed_caches();
+        feed(&mut b, "zc");
+        assert!(!b.fold.state.closed.is_empty(), "zc closed a fold");
     }
 }

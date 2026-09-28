@@ -51,11 +51,17 @@ no-op.
   `unicode_whitespace_glyphs`, `cursor_line`,
   `trailing_whitespace`, `bracket_pairs`, `rulers`, `tab_width`,
   `wrap`) and `fold_gutter` (default `true`: `+` / `-` fold markers
-  left of the line numbers; folding keys work either way). New keys
+  left of the line numbers; folding keys work either way), and
+  `detached_shed_minutes` (5; 0 = never: how long a session may sit
+  with no client before `App::tick_attach` calls `Tab::shed_caches`;
+  `EditorConfig::detached_shed()` gives the `Option<Duration>`). New keys
   go in `EditorConfig`, its `Default`, `DEFAULT_TOML`'s `[editor]`
   block, and `editor_decoration_defaults` — that test keeps the three
   in agreement.
 - `[explorer]`, `[notes]` — per-tab.
+- `[lsp]` — `idle_shutdown_minutes` (10; 0 = never). `LspConfig::
+  idle_shutdown()` gives the `Option<Duration>`; `Services::with_embed`
+  hands it to `LspManager::set_idle_shutdown` and starts the reaper.
 - `[search]` — the shell's workspace search modal. `ask_agent`
   names the `[[agents]]` entry that answers Ask mode (one-shot, off
   the chat transcript); empty = `Config::default_agent()`.

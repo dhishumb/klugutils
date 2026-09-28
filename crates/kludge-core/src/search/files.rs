@@ -37,7 +37,7 @@ pub enum WalkMsg {
 /// `cap` paths or when the receiver is dropped.
 pub fn spawn_walk(root: PathBuf, cap: usize) -> Receiver<WalkMsg> {
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    super::spawn_named("kludge-search-walk", move || {
         let start = Instant::now();
         let mut batch = Vec::with_capacity(BATCH);
         let mut total = 0usize;

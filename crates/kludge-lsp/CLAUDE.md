@@ -66,6 +66,23 @@ language-specific markers (e.g. `Cargo.toml`, `package.json`, `.git`).
 - **Shutdown**: `LspDoc::drop` decrements the URI's refcount and only
   the *last* view sends `didClose`. Servers stay alive across
   documents; tokio's `kill_on_drop` cleans them up on app exit.
+- **Idle shutdown**: the server table (`Servers`, shared with every
+  `LspDoc` like the doc registry) counts live `LspDoc`s per
+  `(language_id, root)` and stamps `idle_since` when the count hits
+  zero (or the server started with none). `reap_idle(now)` removes
+  entries idle for `[lsp] idle_shutdown_minutes` (10; `0` = never,
+  `set_idle_shutdown(None)`) and sends `ServerCmd::Shutdown`: the
+  actor sends `shutdown` + `exit` (2 s timeout each), returns, waits up
+  to 2 s for the child, then drops it (`kill_on_drop`). The next
+  `open_doc` finds no entry and spawns a fresh server, so diagnostics
+  for a reopened file arrive as on first open. Each entry carries a
+  `generation`, so a late drop of a doc from a replaced server can't
+  decrement the new one. `spawn_idle_reaper(IDLE_REAPER_TICK)` (30 s,
+  holds a `Weak`) is started by `Services::with_embed`.
+  `idle_tests` drive it against a fake server (a Python script speaking
+  initialize / didOpen -> one diagnostic / shutdown / exit; skipped
+  without `python3`): stop after the interval, restart on open with
+  diagnostics, a server with an open doc stays, `0` never reaps.
 - **Missing servers**: if the language server binary isn't on `PATH`,
   the child spawn fails silently and the editor still works as a
   plain modal editor — no diagnostics, but no error either.
@@ -85,4 +102,4 @@ python (`pyright-langserver`), go (`gopls`). Add new languages in
   non-BMP source the target file's content would need to be loaded
   to convert UTF-16 back to chars. ASCII / BMP source is fine.
 - No client-side `shutdown`/`exit` handshake at app quit (relies on
-  `kill_on_drop`).
+  `kill_on_drop`); only the idle reaper sends one.

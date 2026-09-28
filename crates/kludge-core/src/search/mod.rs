@@ -498,7 +498,7 @@ impl SearchModal {
         }
         self.preview_pending.insert(key.clone());
         let tx = self.preview_tx.clone();
-        std::thread::spawn(move || {
+        spawn_named("kludge-search-preview", move || {
             let p = load_preview(&key.path, key.start);
             let _ = tx.send((key, p));
         });
@@ -710,6 +710,18 @@ fn load_preview(path: &Path, start: usize) -> Preview {
         start,
         lines: lines.into_iter().skip(start - from).collect(),
         note: None,
+    }
+}
+
+/// Start a named search worker. Every search backend runs on its own
+/// short-lived std thread; the name is what makes a thread dump of the
+/// server readable.
+pub(crate) fn spawn_named<F>(name: &str, f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
+        eprintln!("kludge: could not start {name}: {e}");
     }
 }
 

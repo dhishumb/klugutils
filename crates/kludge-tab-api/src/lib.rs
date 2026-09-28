@@ -248,6 +248,12 @@ pub trait Tab {
         false
     }
 
+    /// Drop render-only caches that rebuild on the next draw. Called by
+    /// the shell once a session has had no client for `[editor]
+    /// detached_shed_minutes`; state the user would notice (text,
+    /// cursors, open files, closed folds) must stay. Default: no-op.
+    fn shed_caches(&mut self) {}
+
     /// The app shell uses this to route role-based actions (e.g.
     /// `TabAction::OpenInEditorTab`). Default is [`TabRole::Other`];
     /// the editor / explorer / git tabs override.

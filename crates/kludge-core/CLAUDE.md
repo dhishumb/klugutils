@@ -484,7 +484,51 @@ tree.
 | `g`            | Swap which sparkline gets the highlight color |
 | `~` / `Esc`    | Close popup                             |
 
-The sampler runs on the existing tokio runtime via
-`SysMonitor::spawn` — it refreshes once per second regardless of
-whether the popup is open, so opening the popup is instant. Kill
-uses `sysinfo`'s `Signal::Term`.
+The sampler runs on the existing tokio runtime via `SysMonitor::spawn`
+and samples **only while watched**. Each session's open popup holds a
+`sysmon::Watch` (`App::set_process_open`); the first watch wakes the
+parked task (a `Notify`), which samples at once and then every second
+until the last guard drops. A detached session drops its watch in
+`App::tick_attach` and takes it back on reattach, so a popup left open
+in a closed terminal costs nothing. `refresh_now()` asks for exactly
+one sample without blocking — the chat's `@p` uses it and attaches the
+snapshot from `tick` once `refreshes()` moves (5 s cap), never
+sampling under the chat lock. The `System` is built on the first
+sample, not at server start. Test: `sysmon::tests::samples_only_while_watched`
+(nothing for twenty ticks with no watcher; ref-counted; parked after
+the last close) and `diet_tests::process_popups_ref_count_the_shared_sampler`.
+Kill uses `sysinfo`'s `Signal::Term`.
+
+## Detached sessions shed caches
+
+`App::tick_attach(attached, now)` runs at the top of every loop
+iteration. While attached it clears `detached_since`; once detached it
+stamps it, and when `[editor] detached_shed_minutes` (5; `0` = never)
+has passed it calls `App::shed_caches` **once per detach**: every tab's
+`Tab::shed_caches` (editor buffers drop syntax spans / bracket tables /
+screen rows / unused fold ranges; the Files tab drops its preview and
+reloads it on the next render) and the search modal. The image
+`Picker` is kept — it is a few bytes and rebuilding it needs the
+client's tty. Standalone (`LocalFrontend`) is always attached, so it
+never sheds. Tests: `diet_tests::detached_sessions_shed_once_and_rebuild_on_reattach`,
+`zero_minutes_never_sheds`.
+
+## Threads
+
+Every std thread kludge starts is named `kludge-*`: `kludge-tokio`
+(parks the runtime) and its `kludge-tokio-worker`s (4 workers; the
+blocking pool uses the same name), `kludge-shutdown-waker`,
+per session `kludge-session-N` (the `App` loop — `App` is `!Send`, it
+can't be a task), `kludge-session-N-writer` and, per attached client,
+`kludge-session-N-reader`; on demand `kludge-embed-load`,
+`kludge-chat-prepare`, `kludge-chat-retrieve`, `kludge-pty-reader` and
+the search modal's `kludge-search-{walk,grep,semantic,ask,preview}`
+(`search::spawn_named`). Foreign ones: `notify-rs fsevents loop` (the
+coder index's file watcher, once a project is indexed) and unnamed
+libdispatch workqueue threads macOS parks in any process.
+`diet_tests::thread_audit_one_session_one_file` re-runs the test binary
+as a child (so other tests' threads don't count), builds `Services` +
+one `App` with a TOML file open (no language server), and asserts the
+server-equivalent count (`created + 5` for main, shutdown waker and the
+three session threads) is ≤ 14 and every name is `kludge-*` / tokio /
+libtest's own.

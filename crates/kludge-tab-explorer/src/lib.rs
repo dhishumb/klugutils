@@ -41,6 +41,9 @@ pub struct ExplorerTab {
     cursor: usize,
     show_hidden: bool,
     preview: Preview,
+    /// The preview was dropped by `shed_caches`; the next render loads
+    /// it again (once — the same read a cursor move does).
+    preview_shed: bool,
     picker: Picker,
     /// Whether the `chafa` binary is on `$PATH`. Detected once at
     /// construction. When true and the picker resolved to halfblocks
@@ -122,6 +125,7 @@ impl ExplorerTab {
             cursor: 0,
             show_hidden: false,
             preview: Preview::Empty,
+            preview_shed: false,
             picker,
             chafa_available: detect_chafa(),
             edit: None,
@@ -760,7 +764,20 @@ impl Tab for ExplorerTab {
         Some(self.cwd.clone())
     }
 
+    /// Detached long enough: drop the preview (a decoded image or the
+    /// highlighted text) and the inline editor's render caches.
+    fn shed_caches(&mut self) {
+        self.preview = Preview::Empty;
+        self.preview_shed = true;
+        if let Some(b) = self.edit.as_mut() {
+            b.shed_caches();
+        }
+    }
+
     fn render(&mut self, frame: &mut Frame, area: Rect) {
+        if std::mem::take(&mut self.preview_shed) {
+            self.update_preview();
+        }
         let footer_visible = self.prompt.is_some() || self.status.is_some();
         let (body, footer) = if footer_visible {
             let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(area);
@@ -1816,5 +1833,40 @@ mod short_title_tests {
         assert!(t.starts_with("...") && t.ends_with(&"b".repeat(20)), "{t}");
         assert_eq!(t.chars().count(), 40);
         assert_eq!(short_title(Some(Path::new("/short"))), "/short");
+    }
+}
+
+#[cfg(test)]
+mod shed_tests {
+    use super::*;
+    use kludge_buffer::new_shared_docs;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    /// A detached session's shed drops the preview; the next render
+    /// loads it again and draws the same frame.
+    #[test]
+    fn shed_drops_the_preview_and_render_reloads_it() {
+        let dir = std::env::temp_dir().join(format!("kludge-explorer-shed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "hello preview\n").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let lsp = Arc::new(LspManager::new(rt.handle().clone()));
+        let ctx = SessionCtx::new(dir.clone(), "sh".into());
+        let mut tab = ExplorerTab::new(Picker::halfblocks(), lsp, ctx, new_shared_docs());
+        let draw = |tab: &mut ExplorerTab| {
+            let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            term.draw(|f| tab.render(f, f.area())).unwrap();
+            term.backend().buffer().clone()
+        };
+        let before = draw(&mut tab);
+        assert!(matches!(tab.preview, Preview::Text(_)));
+        tab.shed_caches();
+        assert!(matches!(tab.preview, Preview::Empty));
+        assert_eq!(draw(&mut tab), before, "reloaded on the next render");
+        assert!(matches!(tab.preview, Preview::Text(_)));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

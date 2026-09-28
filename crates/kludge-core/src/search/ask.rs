@@ -15,7 +15,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -122,7 +121,7 @@ pub fn spawn_ask(deps: AskDeps, root: std::path::PathBuf, question: String) -> A
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
-    thread::spawn(move || {
+    super::spawn_named("kludge-search-ask", move || {
         let Some(agent) = deps.config.search_ask_agent().cloned() else {
             let _ = tx.send(AskMsg::Degraded(NO_AGENT.into()));
             return;
@@ -185,7 +184,7 @@ pub fn spawn_answer(
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
-    thread::spawn(move || {
+    super::spawn_named("kludge-search-ask", move || {
         if tx.send(AskMsg::Agent(agent.name.clone())).is_err() {
             return;
         }
@@ -521,7 +520,7 @@ mod tests {
             if st.spinning() && !st.answer.is_empty() {
                 saw_partial = true;
             }
-            thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(st.status, AskStatus::Done);
         assert!(!st.spinning());

@@ -61,6 +61,12 @@ tab crates don't have to learn the whole app shell to compile.
   the palette and `TabAction::SwitchTab` / `CycleTab` all follow.
   Default is a no-op; keep implementations to cheap stats — it runs on
   the key path.
+- **`Tab::shed_caches()`** — drop render-only caches that rebuild on
+  the next draw. The shell calls it once a session has been detached for
+  `[editor] detached_shed_minutes` (`App::tick_attach`). Default no-op;
+  the Editor (every buffer's `Buffer::shed_caches`) and Files (preview,
+  reloaded on the next render) implement it. Never drop state the user
+  would notice — text, cursors, open files, closed folds.
 - **`overlay`** — opaque popup backgrounds. `overlay::clear(frame,
   area)` renders `Clear` and then fills `area` with the `[ui]
   overlay_background` colour (when set), so a popup stays readable in a

@@ -110,6 +110,11 @@ pub struct ChatView {
     /// `!agent`'s decomposer retrieval, running on a worker. Per view
     /// because the run is kicked off with this terminal's repo + rules.
     agent_kickoff: Option<AgentKickoff>,
+    /// `@p` waiting for a fresh sysmon sample: `(asked at, sample count
+    /// then)`. The sampler is parked when no popup is open, so `@p` asks
+    /// for one sample and attaches it on the tick it lands. Per view: it
+    /// is this terminal's next turn.
+    pending_ps: Option<(std::time::Instant, u64)>,
 
     /// Project rules for *this* terminal's repo. Per-view because
     /// `rules.toml` is found by walking up from the session's cwd —
@@ -161,6 +166,7 @@ impl ChatView {
             || !self.search_jobs.is_empty()
             || !self.pending_prompts.is_empty()
             || self.agent_kickoff.is_some()
+            || self.pending_ps.is_some()
     }
 }
 
@@ -710,6 +716,7 @@ impl ChatPane {
         self.drain_search_jobs(view);
         self.drain_pending_prompts(view);
         self.drain_agent_kickoff(view);
+        self.drain_process_snapshot(view);
         self.drain_step_retrieval();
         self.drain_index_jobs();
         self.drain_timeouts();
@@ -4898,19 +4905,10 @@ impl ChatPane {
                 ));
             }
             'p' => {
-                let snap = self.sysmon.snapshot();
-                let body = render_process_snapshot(&snap);
-                let label = format!(
-                    "process snapshot | {} procs | CPU {:.1}% | Mem {:.1}%",
-                    snap.processes.len().min(10),
-                    snap.cpu_total,
-                    snap.mem_pct
-                );
-                view.pending_attachments.push(Attachment::Text {
-                    label: label.clone(),
-                    body,
-                });
-                self.transcript.push(Entry::System(format!("attached: {label}")));
+                // No blocking sample under the chat lock: ask the parked
+                // sampler for one and attach it when it lands (tick).
+                view.pending_ps = Some((std::time::Instant::now(), self.sysmon.refreshes()));
+                self.sysmon.refresh_now();
             }
             'x' => self.cmd_detach(view),
             '?' => {
@@ -4923,6 +4921,39 @@ impl ChatPane {
                     .push(Entry::Error(format!("@-picker: unknown action `{other}`")));
             }
         }
+    }
+
+    /// Attach the `@p` snapshot once a sample newer than the request has
+    /// landed — or, after 5 s, whatever the sampler last had.
+    fn drain_process_snapshot(&mut self, view: &mut ChatView) {
+        let Some((asked, seen)) = view.pending_ps else {
+            return;
+        };
+        let fresh = self.sysmon.refreshes() > seen;
+        if !fresh && asked.elapsed() < std::time::Duration::from_secs(5) {
+            return;
+        }
+        view.pending_ps = None;
+        let snap = self.sysmon.snapshot();
+        if snap.sampled_at.is_none() {
+            self.transcript.push(Entry::Error(
+                "@p: no process sample yet | try again in a moment".into(),
+            ));
+            return;
+        }
+        let body = render_process_snapshot(&snap);
+        let label = format!(
+            "process snapshot | {} procs | CPU {:.1}% | Mem {:.1}%",
+            snap.processes.len().min(10),
+            snap.cpu_total,
+            snap.mem_pct
+        );
+        view.pending_attachments.push(Attachment::Text {
+            label: label.clone(),
+            body,
+        });
+        self.transcript
+            .push(Entry::System(format!("attached: {label}")));
     }
 
     fn dump_context(&mut self, ctx: Option<ChatContext>) {

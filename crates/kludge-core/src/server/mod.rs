@@ -223,6 +223,74 @@ pub fn process_thread_count() -> u32 {
     }
 }
 
+/// Names of this process's threads (empty string for an unnamed one),
+/// or an empty list when the platform won't say. Test hook for the
+/// thread audit; `kludge server status` only reports the count.
+#[cfg(test)]
+pub fn process_thread_names() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        // <sys/proc_info.h>: PROC_PIDLISTTHREADS lists thread handles,
+        // PROC_PIDTHREADINFO reads one (including `pth_name`).
+        const PROC_PIDLISTTHREADS: libc::c_int = 6;
+        let pid = std::process::id() as libc::c_int;
+        let mut ids = vec![0u64; 512];
+        let bytes = (ids.len() * std::mem::size_of::<u64>()) as libc::c_int;
+        // SAFETY: `ids` is a writable buffer of `bytes` bytes.
+        let n = unsafe {
+            libc::proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, ids.as_mut_ptr().cast(), bytes)
+        };
+        if n <= 0 {
+            return Vec::new();
+        }
+        ids.truncate(n as usize / std::mem::size_of::<u64>());
+        ids.iter()
+            .filter_map(|&id| {
+                let mut info: libc::proc_threadinfo = unsafe { std::mem::zeroed() };
+                let size = std::mem::size_of::<libc::proc_threadinfo>() as libc::c_int;
+                // SAFETY: `info` is a correctly sized, writable `proc_threadinfo`.
+                let got = unsafe {
+                    libc::proc_pidinfo(
+                        pid,
+                        libc::PROC_PIDTHREADINFO,
+                        id,
+                        (&mut info as *mut libc::proc_threadinfo).cast(),
+                        size,
+                    )
+                };
+                (got == size).then(|| {
+                    let raw: Vec<u8> = info
+                        .pth_name
+                        .iter()
+                        .take_while(|c| **c != 0)
+                        .map(|c| *c as u8)
+                        .collect();
+                    String::from_utf8_lossy(&raw).into_owned()
+                })
+            })
+            .collect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir("/proc/self/task")
+            .map(|d| {
+                d.filter_map(Result::ok)
+                    .map(|e| {
+                        std::fs::read_to_string(e.path().join("comm"))
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
 /// Set by the SIGTERM handler. Only ever written from a signal
 /// context, so it is a bare atomic — nothing else is async-signal-safe.
 static SHUTDOWN_REQUESTED: std::sync::atomic::AtomicBool =

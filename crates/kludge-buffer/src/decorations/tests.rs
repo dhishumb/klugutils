@@ -932,3 +932,62 @@ fn whitespace_glyphs_are_ascii_unless_opted_in() {
     let (buf, _) = paint("\tx\n", Index2::new(1, 0), area, &o, false, 4);
     assert_eq!(row_symbols(&buf, area, 0), "\u{2192}   x   ");
 }
+
+#[test]
+fn bracket_state_packs_losslessly() {
+    let quotes = [
+        None,
+        Some(Quote::Double),
+        Some(Quote::Single),
+        Some(Quote::TripleDouble),
+        Some(Quote::TripleSingle),
+    ];
+    for depth in [0, 1, 7, 1000, DEPTH_MAX] {
+        for q in quotes {
+            for c in [false, true] {
+                let st = ScanState {
+                    depth,
+                    in_string: q,
+                    in_block_comment: c,
+                };
+                assert_eq!(unpack_state(pack_state(st)), st);
+            }
+        }
+    }
+}
+
+/// An edit mid-file rescans from the first changed row, lazily, and
+/// ends up with exactly the table a full rebuild gives.
+#[test]
+fn bracket_table_resumes_from_the_first_changed_row() {
+    let mut text = String::from("fn a() {\n");
+    for i in 0..1000 {
+        text.push_str(&format!("    let x{i} = (1 + [2]);\n"));
+    }
+    text.push_str("}\n");
+    let lines = Lines::from(text.as_str());
+    let mut cache = BracketCache::new();
+    cache.ensure(&lines, Some("rs"));
+    assert_eq!(cache.rebuilds(), 1);
+
+    // Open a block comment at row 500: everything below changes state.
+    let mut edited: Vec<String> = text.lines().map(str::to_string).collect();
+    edited[500] = "    /* open {".into();
+    let edited = Lines::from(edited.join("\n").as_str());
+    cache.mark_dirty_from(500);
+    cache.ensure_upto(&edited, Some("rs"), 600);
+    assert_eq!(cache.rows(), 600, "only as far as asked");
+    assert_eq!(cache.rebuilds(), 1, "not a rescan from the top");
+    cache.ensure(&edited, Some("rs"));
+
+    let mut fresh = BracketCache::new();
+    fresh.ensure(&edited, Some("rs"));
+    for row in 0..=edited.len() {
+        assert_eq!(
+            cache.state_before(row),
+            fresh.state_before(row),
+            "row {row}"
+        );
+    }
+    assert!(cache.state_before(700).in_block_comment);
+}

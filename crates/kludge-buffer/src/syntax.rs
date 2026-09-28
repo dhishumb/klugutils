@@ -10,9 +10,12 @@
 //! - **Stateful highlighting.** edtui highlights each line with a fresh
 //!   parser, so a `"""` docstring or `/* … */` comment is code again from
 //!   its second line on. [`SyntaxCache`] carries syntect's parse state
-//!   from line to line and keeps the result, so a re-render with the same
-//!   text re-parses nothing.
+//!   from line to line, checkpoints it every 32 rows, and keeps spans only
+//!   for the rows on (and near) the screen, so a re-render with the same
+//!   text re-parses nothing and a big file costs memory per screen, not
+//!   per line.
 
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
@@ -27,7 +30,7 @@ use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 /// Every how many rows [`SyntaxCache`] keeps a parser checkpoint. An edit
 /// re-parses from the checkpoint at or before the changed row.
-const CHECKPOINT_EVERY: usize = 32;
+pub(crate) const CHECKPOINT_EVERY: usize = 32;
 
 /// Lines longer than this (in chars) are not parsed — syntect's cost on a
 /// minified one-line bundle is unbounded. The parser state carries over
@@ -151,25 +154,34 @@ struct LineState {
     highlight: HighlightState,
 }
 
-struct CachedLine {
-    hash: u64,
-    spans: Vec<SynSpan>,
-}
+/// Rows kept on each side of a requested window, so a one-row scroll back
+/// up doesn't re-parse from a checkpoint every step.
+const SPAN_SLACK: usize = CHECKPOINT_EVERY / 2;
 
 /// Per-buffer syntax spans with syntect state carried across lines.
 ///
-/// `lines[i]` is row `i`'s spans plus a hash of the text they were made
-/// from; the cache is always a valid prefix of the document. `frontier`
-/// is the parser state at the start of row `lines.len()`, so extending
-/// the prefix never re-parses. `checkpoints[k]` is the state at the start
-/// of row `k * CHECKPOINT_EVERY` — an edit at row `r` rolls back to the
-/// checkpoint at or before `r` instead of to row 0.
+/// The parse is a *prefix* of the document: `hashes[i]` is the hash of
+/// row `i`'s text as parsed, `frontier` the parser state at the start of
+/// row `hashes.len()`, and `checkpoints[k]` the state at the start of row
+/// `k * CHECKPOINT_EVERY`. Those are all the cache keeps per row — spans
+/// are only *materialised* for the windows the last [`SyntaxCache::ensure`]
+/// asked for (plus [`SPAN_SLACK`] rows each side). A window outside what
+/// is materialised re-parses from the checkpoint at or before it, or from
+/// `tail`, the state where the last materialised run stopped (so scrolling
+/// down one row parses one row). An edit at row `r` rolls the prefix back
+/// to the checkpoint at or before `r`.
 pub struct SyntaxCache {
     syntax: Option<&'static SyntaxReference>,
-    lines: Vec<CachedLine>,
+    hashes: Vec<u64>,
     checkpoints: Vec<LineState>,
     frontier: Option<LineState>,
+    spans: BTreeMap<usize, Vec<SynSpan>>,
+    tail: Option<(usize, LineState)>,
     parses: usize,
+    /// Keep every materialised row (the pre-window behaviour). Test-only:
+    /// it is the reference the windowed output is compared against.
+    #[cfg(test)]
+    unbounded: bool,
 }
 
 impl Default for SyntaxCache {
@@ -184,10 +196,14 @@ impl SyntaxCache {
     pub fn new() -> Self {
         Self {
             syntax: None,
-            lines: Vec::new(),
+            hashes: Vec::new(),
             checkpoints: Vec::new(),
             frontier: None,
+            spans: BTreeMap::new(),
+            tail: None,
             parses: 0,
+            #[cfg(test)]
+            unbounded: false,
         }
     }
 
@@ -211,9 +227,24 @@ impl SyntaxCache {
     }
 
     fn clear(&mut self) {
-        self.lines.clear();
+        self.hashes.clear();
         self.checkpoints.clear();
         self.frontier = None;
+        self.spans.clear();
+        self.tail = None;
+    }
+
+    /// Drop the materialised spans (a detached session sheds them). The
+    /// checkpoints stay, so the next render re-parses at most one
+    /// checkpoint interval before its window.
+    pub fn shed(&mut self) {
+        self.spans = BTreeMap::new();
+        self.tail = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_unbounded(&mut self, on: bool) {
+        self.unbounded = on;
     }
 
     /// How many lines have been parsed over this cache's life. Test hook —
@@ -223,19 +254,32 @@ impl SyntaxCache {
         self.parses
     }
 
+    /// How many rows currently hold materialised spans. Test hook — it is
+    /// what makes "memory follows the screen, not the file" checkable.
+    #[must_use]
+    pub fn span_rows(&self) -> usize {
+        self.spans.len()
+    }
+
     /// Drop everything from the first row whose text no longer matches
     /// what was parsed. `O(first changed row)` hashes; call once per text
-    /// change, not per render.
-    pub fn invalidate_changed(&mut self, lines: &Lines) {
+    /// change, not per render. Returns how many leading rows are known
+    /// unchanged — the bracket table resumes from there. `0` for plain
+    /// text, which keeps no hashes.
+    pub fn invalidate_changed(&mut self, lines: &Lines) -> usize {
         let total = lines.len();
         let first_bad = self
-            .lines
+            .hashes
             .iter()
             .enumerate()
-            .find(|(row, c)| *row >= total || row_hash(lines, *row) != c.hash)
+            .find(|(row, h)| *row >= total || row_hash(lines, *row) != **h)
             .map(|(row, _)| row);
-        if let Some(row) = first_bad {
-            self.truncate_to(row);
+        match first_bad {
+            Some(row) => {
+                self.truncate_to(row);
+                row
+            }
+            None => self.hashes.len(),
         }
     }
 
@@ -247,57 +291,149 @@ impl SyntaxCache {
             self.clear();
             return;
         }
+        let keep = k * CHECKPOINT_EVERY;
         self.checkpoints.truncate(k + 1);
-        self.lines.truncate(k * CHECKPOINT_EVERY);
+        self.hashes.truncate(keep);
         self.frontier = Some(self.checkpoints[k].clone());
+        self.spans.split_off(&keep);
+        if self.tail.as_ref().is_some_and(|(t, _)| *t > keep) {
+            self.tail = None;
+        }
     }
 
-    /// Parse forward until rows `..upto` are cached (clamped to the
-    /// document). Rows already cached cost nothing.
-    pub fn ensure(&mut self, lines: &Lines, upto: usize) {
+    /// Materialise spans for every row in `windows` (clamped to the
+    /// document), parsing the prefix forward as far as the furthest one.
+    /// Rows already materialised cost nothing; rows outside every window
+    /// (± [`SPAN_SLACK`]) are dropped afterwards.
+    pub fn ensure(&mut self, lines: &Lines, windows: &[Range<usize>]) {
         let Some(syntax) = self.syntax else { return };
-        let upto = upto.min(lines.len());
-        if self.lines.len() >= upto {
+        let total = lines.len();
+        let wins: Vec<Range<usize>> = windows
+            .iter()
+            .map(|w| w.start.min(total)..w.end.min(total))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let Some(hi) = wins.iter().map(|w| w.end).max() else {
             return;
-        }
+        };
+        #[cfg(test)]
+        let all = self.unbounded;
+        #[cfg(not(test))]
+        let all = false;
+        let keep = |row: usize| {
+            all || wins
+                .iter()
+                .any(|w| row + SPAN_SLACK >= w.start && row < w.end + SPAN_SLACK)
+        };
         let ss = syntax_set();
         let h = highlighter();
-        let mut st = self.frontier.take().unwrap_or_else(|| LineState {
-            parse: ParseState::new(syntax),
-            highlight: HighlightState::new(h, ScopeStack::new()),
-        });
         let mut text = String::new();
-        while self.lines.len() < upto {
-            let row = self.lines.len();
-            if row.is_multiple_of(CHECKPOINT_EVERY)
-                && self.checkpoints.len() == row / CHECKPOINT_EVERY
-            {
-                self.checkpoints.push(st.clone());
-            }
-            let chars = lines.get(RowIndex::new(row)).map_or(&[][..], Vec::as_slice);
-            let spans = if chars.len() > MAX_PARSE_CHARS {
-                Vec::new()
-            } else {
-                text.clear();
-                text.extend(chars.iter());
-                text.push('\n');
-                parse_row(&mut st, &text, ss, h)
-            };
-            self.parses += 1;
-            self.lines.push(CachedLine {
-                hash: hash_chars(chars),
-                spans,
+
+        // 1. Extend the parsed prefix, materialising window rows on the way.
+        if self.hashes.len() < hi {
+            let mut st = self.frontier.take().unwrap_or_else(|| LineState {
+                parse: ParseState::new(syntax),
+                highlight: HighlightState::new(h, ScopeStack::new()),
             });
+            while self.hashes.len() < hi {
+                let row = self.hashes.len();
+                if row.is_multiple_of(CHECKPOINT_EVERY)
+                    && self.checkpoints.len() == row / CHECKPOINT_EVERY
+                {
+                    self.checkpoints.push(st.clone());
+                }
+                let chars = row_slice(lines, row);
+                let spans = parse_chars(&mut st, chars, &mut text, ss, h);
+                self.parses += 1;
+                self.hashes.push(hash_chars(chars));
+                if keep(row) && !self.spans.contains_key(&row) {
+                    self.spans.insert(row, spans);
+                }
+            }
+            self.frontier = Some(st);
         }
-        self.frontier = Some(st);
+
+        // 2. Fill the gaps inside each window from the nearest known state.
+        for w in &wins {
+            let mut row = w.start;
+            while row < w.end {
+                if self.spans.contains_key(&row) {
+                    row += 1;
+                    continue;
+                }
+                let gap_end = (row..w.end)
+                    .find(|r| self.spans.contains_key(r))
+                    .unwrap_or(w.end);
+                self.fill(lines, row, gap_end, &keep, &mut text);
+                row = gap_end;
+            }
+        }
+
+        // 3. Drop what no window wants.
+        self.spans.retain(|row, _| keep(*row));
     }
 
-    /// Cached spans for `row`, `None` when it hasn't been parsed (or the
-    /// buffer is plain text).
+    /// Parse rows `a..b` (all inside the prefix) from the nearest state at
+    /// or before `a`, keeping spans for every row `keep` wants.
+    fn fill(
+        &mut self,
+        lines: &Lines,
+        a: usize,
+        b: usize,
+        keep: &dyn Fn(usize) -> bool,
+        text: &mut String,
+    ) {
+        let ss = syntax_set();
+        let h = highlighter();
+        let k = (a / CHECKPOINT_EVERY).min(self.checkpoints.len().saturating_sub(1));
+        let cp_row = k * CHECKPOINT_EVERY;
+        let (mut row, mut st) = match self.tail.take() {
+            Some((t, st)) if t <= a && t >= cp_row => (t, st),
+            _ => match self.checkpoints.get(k) {
+                Some(st) => (cp_row, st.clone()),
+                None => return,
+            },
+        };
+        while row < b {
+            let chars = row_slice(lines, row);
+            let spans = parse_chars(&mut st, chars, text, ss, h);
+            self.parses += 1;
+            if keep(row) && !self.spans.contains_key(&row) {
+                self.spans.insert(row, spans);
+            }
+            row += 1;
+        }
+        self.tail = Some((b, st));
+    }
+
+    /// Materialised spans for `row`, `None` when it isn't materialised (or
+    /// the buffer is plain text).
     #[must_use]
     pub fn spans(&self, row: usize) -> Option<&[SynSpan]> {
-        self.lines.get(row).map(|c| c.spans.as_slice())
+        self.spans.get(&row).map(Vec::as_slice)
     }
+}
+
+fn row_slice(lines: &Lines, row: usize) -> &[char] {
+    lines.get(RowIndex::new(row)).map_or(&[][..], Vec::as_slice)
+}
+
+/// One row through the parser: over-long rows are skipped (state carries
+/// over unchanged), everything else is parsed with its newline.
+fn parse_chars(
+    st: &mut LineState,
+    chars: &[char],
+    text: &mut String,
+    ss: &SyntaxSet,
+    h: &Highlighter<'_>,
+) -> Vec<SynSpan> {
+    if chars.len() > MAX_PARSE_CHARS {
+        return Vec::new();
+    }
+    text.clear();
+    text.extend(chars.iter());
+    text.push('\n');
+    parse_row(st, text, ss, h)
 }
 
 fn parse_row(st: &mut LineState, text: &str, ss: &SyntaxSet, h: &Highlighter<'_>) -> Vec<SynSpan> {
@@ -328,7 +464,7 @@ fn parse_row(st: &mut LineState, text: &str, ss: &SyntaxSet, h: &Highlighter<'_>
 }
 
 fn row_hash(lines: &Lines, row: usize) -> u64 {
-    hash_chars(lines.get(RowIndex::new(row)).map_or(&[][..], Vec::as_slice))
+    hash_chars(row_slice(lines, row))
 }
 
 fn hash_chars(chars: &[char]) -> u64 {

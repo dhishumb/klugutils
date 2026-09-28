@@ -88,6 +88,20 @@ pub struct App {
     sysmon: Arc<SysMonitor>,
     process_view: ProcessView,
     process_open: bool,
+    /// Keeps the shared sampler running while this session's `~` popup
+    /// is open *and* someone is looking at it — dropped on close and
+    /// while detached, so a forgotten popup costs nothing.
+    process_watch: Option<crate::sysmon::Watch>,
+    /// When the client went away; `None` while attached. Drives the
+    /// `[editor] detached_shed_minutes` cache shed.
+    detached_since: Option<Instant>,
+    /// Caches already shed for this detach — once per detach, not per
+    /// tick.
+    shed_done: bool,
+    /// `[editor] detached_shed_minutes`; `None` = never shed.
+    shed_after: Option<Duration>,
+    /// Times this session shed its caches. Test hook.
+    pub(crate) sheds: u64,
     /// User keymap loaded from `~/.kludge/keymaps.toml`. Looked up only
     /// after every built-in arm in `handle_event` has had a chance — so
     /// kludge defaults always win, the user file just adds aliases.
@@ -284,6 +298,10 @@ impl Services {
         // `[router.embeddings] idle_unload_minutes`; a no-op for the
         // HTTP backends, which hold no model.
         embed.spawn_idle_reaper(&rt, kludge_agents::embeddings::IDLE_REAPER_TICK);
+        // Stop a language server nobody has a file open in after
+        // `[lsp] idle_shutdown_minutes`; the next open restarts it.
+        lsp.set_idle_shutdown(config.lsp.idle_shutdown());
+        lsp.spawn_idle_reaper(kludge_lsp::IDLE_REAPER_TICK);
         // The coder index is shared between the chat pane (which writes
         // it via !index and reads it for !search / !agent) and the DB
         // tab (read-only browser + vector search UI).
@@ -473,6 +491,11 @@ impl App {
             sysmon,
             process_view: ProcessView::new(),
             process_open: false,
+            process_watch: None,
+            detached_since: None,
+            shed_done: false,
+            shed_after: config.editor.detached_shed(),
+            sheds: 0,
             keymap,
             palette: None,
             embed: embed_client,
@@ -488,6 +511,51 @@ impl App {
             search_deps,
             draws: 0,
         }
+    }
+
+    /// Open or close this session's `~` popup, and with it this
+    /// session's hold on the shared sampler.
+    pub(crate) fn set_process_open(&mut self, open: bool) {
+        self.process_open = open;
+        self.process_watch = open.then(|| self.sysmon.watch());
+    }
+
+    /// Per-tick attach bookkeeping: start / clear the detach clock, keep
+    /// the sampler watch only while attached, and shed the render caches
+    /// once the session has been detached for `[editor]
+    /// detached_shed_minutes`. Returns whether it shed this call.
+    pub(crate) fn tick_attach(&mut self, attached: bool, now: Instant) -> bool {
+        let want_watch = attached && self.process_open;
+        if want_watch != self.process_watch.is_some() {
+            self.process_watch = want_watch.then(|| self.sysmon.watch());
+        }
+        if attached {
+            self.detached_since = None;
+            self.shed_done = false;
+            return false;
+        }
+        let since = *self.detached_since.get_or_insert(now);
+        let due = !self.shed_done
+            && self
+                .shed_after
+                .is_some_and(|after| now.saturating_duration_since(since) >= after);
+        if due {
+            self.shed_caches();
+            self.shed_done = true;
+        }
+        due
+    }
+
+    /// Drop what a detached session can rebuild: every tab's render
+    /// caches (`Tab::shed_caches`) and the search modal with its preview
+    /// cache. The image `Picker` stays — it is a capability snapshot of a
+    /// few bytes, and rebuilding it would need the client's tty.
+    pub(crate) fn shed_caches(&mut self) {
+        for tab in self.tabs.iter_mut() {
+            tab.shed_caches();
+        }
+        self.search = None;
+        self.sheds += 1;
     }
 
     /// Open the workspace search modal over the active tab's workspace:
@@ -694,6 +762,7 @@ impl App {
         const SETTLE: Duration = Duration::from_millis(1500);
         let mut last_change = std::time::Instant::now();
         while !self.quit && !fe.finished() {
+            self.tick_attach(fe.attached(), Instant::now());
             if let Some(term) = self.terminal.as_mut()
                 && term.pump()
             {
@@ -1098,7 +1167,7 @@ impl App {
         if self.process_open {
             match self.process_view.handle_event(evt, &self.sysmon) {
                 ProcessOutcome::Continue => {}
-                ProcessOutcome::Close => self.process_open = false,
+                ProcessOutcome::Close => self.set_process_open(false),
             }
             return;
         }
@@ -1296,7 +1365,7 @@ impl App {
         match key.code {
             _ if modified => self.keymap_or_tab(key, evt),
             KeyCode::Char('?') => self.open_help(),
-            KeyCode::Char('~') => self.process_open = true,
+            KeyCode::Char('~') => self.set_process_open(true),
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('i') => self.focus_chat(),
             KeyCode::Char('\\') => self.cycle_chat_state(),
@@ -1355,7 +1424,7 @@ impl App {
     fn dispatch_action(&mut self, action: Action) {
         match action {
             Action::Help => self.open_help(),
-            Action::Process => self.process_open = true,
+            Action::Process => self.set_process_open(true),
             Action::Quit => self.quit = true,
             Action::ChatFocus => self.focus_chat(),
             Action::ChatCycle => self.cycle_chat_state(),
@@ -3166,7 +3235,7 @@ mod glyph_guard_tests {
         }
         press(&mut app, KeyCode::Enter, NONE);
         out.push(("process".into(), snapshot(&mut app, W, H)));
-        app.process_open = false;
+        app.set_process_open(false);
 
         press(&mut app, KeyCode::Char('\\'), NONE);
         out.push(("chat".into(), snapshot(&mut app, W, H)));
@@ -3723,5 +3792,246 @@ mod end_session_tests {
         assert!(app.palette.as_ref().is_some_and(|p| p.confirm_end));
         press(&mut app, KeyCode::Enter, NONE);
         assert!(app.quit);
+    }
+}
+
+/// Editor-diet plan, tests 4 (detached shed), 5 (two sessions' `~`
+/// popups ref-count the sampler) and 7 (thread audit).
+#[cfg(test)]
+mod diet_tests {
+    use super::test_support::*;
+    use super::*;
+
+    fn editor_idx(app: &App) -> usize {
+        *app.roles.get(&TabRole::Editor).expect("editor tab")
+    }
+
+    fn span_rows(app: &mut App) -> usize {
+        let idx = editor_idx(app);
+        app.tabs[idx]
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<EditorTab>())
+            .expect("editor downcasts")
+            .syntax_span_rows()
+    }
+
+    /// Three frames: the buffer learns its height, scrolls, settles.
+    fn draw(app: &mut App) {
+        for _ in 0..3 {
+            snapshot(app, 120, 40);
+        }
+    }
+
+    /// A session with a highlighted file open in the Editor tab. TOML so
+    /// the grammar applies but no language server is started.
+    fn app_with_file(services: Arc<Services>) -> App {
+        let dir = crate::search::test_dir("diet");
+        let file = dir.join("big.toml");
+        let text: String = (0..2000)
+            .map(|i| {
+                format!(
+                    "[section{i}]\nkey = \"value {i}\" # note\nlist = [1, 2, {{ a = {i} }}]\n\n"
+                )
+            })
+            .collect();
+        std::fs::write(&file, text).unwrap();
+        let mut app = test_app(services, dir);
+        let idx = editor_idx(&app);
+        app.tabs[idx].open_path(&file);
+        app.activate(idx);
+        draw(&mut app);
+        app
+    }
+
+    #[test]
+    fn detached_sessions_shed_once_and_rebuild_on_reattach() {
+        let mut app = app_with_file(test_services());
+        assert!(span_rows(&mut app) > 0, "the open file is highlighted");
+        let t0 = Instant::now();
+        let min = Duration::from_secs(60);
+
+        // Attached: never sheds, however long.
+        assert!(!app.tick_attach(true, t0));
+        assert!(!app.tick_attach(true, t0 + 60 * min));
+        assert_eq!(app.sheds, 0);
+        assert!(span_rows(&mut app) > 0);
+
+        // Detached, but not for the whole interval.
+        assert!(!app.tick_attach(false, t0));
+        assert!(!app.tick_attach(false, t0 + 4 * min));
+        assert!(span_rows(&mut app) > 0);
+
+        // Five minutes (the default): shed, exactly once.
+        assert!(app.tick_attach(false, t0 + 5 * min));
+        assert_eq!(app.sheds, 1);
+        assert_eq!(span_rows(&mut app), 0, "syntax spans dropped");
+        assert!(!app.tick_attach(false, t0 + 50 * min));
+        assert_eq!(app.sheds, 1);
+
+        // Reattach: the next frame rebuilds.
+        assert!(!app.tick_attach(true, t0 + 51 * min));
+        draw(&mut app);
+        assert!(span_rows(&mut app) > 0, "rebuilt on reattach");
+
+        // A new detach starts a new clock.
+        let t1 = t0 + 52 * min;
+        assert!(!app.tick_attach(false, t1));
+        assert!(!app.tick_attach(false, t1 + 4 * min));
+        assert!(app.tick_attach(false, t1 + 5 * min));
+        assert_eq!(app.sheds, 2);
+    }
+
+    #[test]
+    fn zero_minutes_never_sheds() {
+        let mut config = Config::default();
+        config.editor.detached_shed_minutes = 0;
+        let mut app = app_with_file(test_services_with(config));
+        let t0 = Instant::now();
+        assert!(!app.tick_attach(false, t0));
+        assert!(!app.tick_attach(false, t0 + Duration::from_secs(1 << 20)));
+        assert_eq!(app.sheds, 0);
+        assert!(span_rows(&mut app) > 0);
+    }
+
+    /// Each session's open `~` popup holds one watch on the shared
+    /// sampler; a detached session lets go of its watch and takes it
+    /// back on reattach.
+    #[test]
+    fn process_popups_ref_count_the_shared_sampler() {
+        let services = test_services();
+        let mut a = test_app(services.clone(), crate::search::test_dir("ps-a"));
+        let mut b = test_app(services.clone(), crate::search::test_dir("ps-b"));
+        let sysmon = services.sysmon.clone();
+        assert_eq!(sysmon.watchers(), 0);
+
+        press(&mut a, KeyCode::Char('~'), KeyModifiers::NONE);
+        assert!(a.process_open);
+        assert_eq!(sysmon.watchers(), 1);
+        press(&mut b, KeyCode::Char('~'), KeyModifiers::NONE);
+        assert_eq!(sysmon.watchers(), 2);
+
+        press(&mut a, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!a.process_open);
+        assert_eq!(sysmon.watchers(), 1, "b's popup still holds it");
+
+        // b detaches with its popup open: nobody is looking.
+        let now = Instant::now();
+        b.tick_attach(false, now);
+        assert!(b.process_open, "the popup is still open for when b returns");
+        assert_eq!(sysmon.watchers(), 0);
+        b.tick_attach(true, now);
+        assert_eq!(sysmon.watchers(), 1);
+
+        press(&mut b, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(sysmon.watchers(), 0);
+
+        // A session that ends with its popup open lets go too.
+        press(&mut a, KeyCode::Char('~'), KeyModifiers::NONE);
+        assert_eq!(sysmon.watchers(), 1);
+        drop(a);
+        assert_eq!(sysmon.watchers(), 0);
+    }
+
+    const AUDIT_ENV: &str = "KLUDGE_THREAD_AUDIT_CHILD";
+
+    /// Threads the real server has that this in-process setup doesn't:
+    /// its main (accept) thread, the shutdown waker, and a session's loop,
+    /// frame-writer and client-reader threads. The child's own libtest
+    /// main + test threads are measured as the baseline and subtracted.
+    const SERVER_ONLY_THREADS: usize = 5;
+
+    /// Test 7: one session, one open file, LSP off (a TOML file starts
+    /// no server). Run in a child process so the other tests' threads
+    /// don't count; the child reports its threads by name.
+    #[test]
+    fn thread_audit_one_session_one_file() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args([
+                "app::diet_tests::thread_audit_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(AUDIT_ENV, "1")
+            .output()
+            .expect("run the audit child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let field = |key: &str| -> usize {
+            stdout
+                .lines()
+                .find_map(|l| l.split(key).nth(1))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or_else(|| panic!("no {key} in child output:\n{stdout}"))
+        };
+        let (baseline, total) = (field("AUDIT baseline"), field("AUDIT total"));
+        let names: Vec<&str> = stdout
+            .lines()
+            .filter_map(|l| l.split("AUDIT thread ").nth(1))
+            .collect();
+        let created = total - baseline;
+        let server = created + SERVER_ONLY_THREADS;
+        eprintln!(
+            "thread audit: {created} created by Services + App + file, ~{server} in a server\n  {}",
+            names.join("\n  ")
+        );
+        assert!(
+            server <= 14,
+            "{server} threads for one session + one file (limit 14):\n  {}",
+            names.join("\n  ")
+        );
+        // Everything kludge starts is named: kludge-*, tokio's, or the
+        // two libtest threads the baseline counted (`main` and the test
+        // thread, which carries the test's name). The unnamed ones are
+        // libdispatch workqueue threads (`start_wqthread` in a `sample`
+        // of the daemon) that macOS frameworks park in every process —
+        // not ours to name; more than two would mean one of ours isn't.
+        let unnamed = names.iter().filter(|n| n.is_empty()).count();
+        let foreign: Vec<&&str> = names
+            .iter()
+            .filter(|n| {
+                !n.is_empty()
+                    && *n != &"main"
+                    && !n.starts_with("kludge-")
+                    && !n.starts_with("tokio-")
+                    && !n.contains("thread_audit_child")
+            })
+            .collect();
+        assert!(unnamed <= 2, "unnamed threads:\n  {}", names.join("\n  "));
+        assert!(
+            foreign.is_empty(),
+            "threads not named kludge-* / tokio-*: {foreign:?}"
+        );
+    }
+
+    /// The audit's child half; a no-op unless the parent launched it.
+    #[test]
+    #[ignore]
+    fn thread_audit_child() {
+        if std::env::var_os(AUDIT_ENV).is_none() {
+            return;
+        }
+        let baseline = crate::server::process_thread_count() as usize;
+        let mut app = app_with_file(test_services());
+        let now = Instant::now();
+        for _ in 0..10 {
+            app.poll_async();
+            app.tick_attach(true, now);
+            draw(&mut app);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let names = crate::server::process_thread_names();
+        println!("AUDIT baseline {baseline}");
+        println!("AUDIT total {}", crate::server::process_thread_count());
+        for n in &names {
+            println!("AUDIT thread {n}");
+        }
+        drop(app);
     }
 }
