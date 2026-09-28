@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.7.0] — 2026-09-28
 
 ### Added
 
@@ -104,6 +104,13 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   longer says ``press `:` to open the command line``; the row still
   carries the `:` command line, status messages and the leader-pending
   text.
+
+### Upgrading
+
+Pull, check out `v3.7.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`. Wire protocol v4: a
+running server must be restarted (the installer does it; otherwise
+`kludge server restart`).
 
 ## [3.6.0] — 2026-09-28
 
