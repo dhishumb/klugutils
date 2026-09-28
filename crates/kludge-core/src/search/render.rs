@@ -7,7 +7,7 @@ use ratatui::{
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
 
 use super::{SearchModal, semantic::SemOutcome};
@@ -49,7 +49,7 @@ pub fn render(m: &SearchModal, frame: &mut Frame) {
     if area.width < 10 || area.height < 6 {
         return;
     }
-    frame.render_widget(Clear, area);
+    kludge_tab_api::overlay::clear(frame, area);
     let block = Block::default()
         .borders(Borders::ALL)
         .title(Span::styled(" search ", Style::default().fg(ACCENT).bold()))

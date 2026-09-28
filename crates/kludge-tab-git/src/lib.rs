@@ -18,7 +18,9 @@ use ratatui::{
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap},
+    widgets::{
+        Block, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+    },
 };
 
 use kludge_buffer::{Buffer, EditOutcome};
@@ -30,6 +32,7 @@ use kludge_tab_api::{
 };
 
 mod git;
+pub mod layout;
 mod review;
 
 use review::{Cmd as ReviewCmd, FileDiff, FileEntry, Listing, PrRef, ReviewTarget, ReviewUi};
@@ -77,10 +80,8 @@ pub struct GitTab {
     log_cursor: usize,
 
     focus: Pane,
-    /// Whichever of Branches/Log was focused most recently. Used to make
-    /// `h` from Status restore the column-stacked pane the user was last
-    /// in (so quick Diff → Status → ← bounces don't always dump them
-    /// back on Branches).
+    /// The left-column pane focused most recently, so `h` from the
+    /// Preview returns to it.
     last_left: Pane,
     diff: DiffView,
 
@@ -432,6 +433,21 @@ enum Pane {
     Stashes,
 }
 
+impl Pane {
+    /// The left-column pane this is; `None` for the main (Preview) pane.
+    fn left_pane(self) -> Option<layout::LeftPane> {
+        use layout::LeftPane as L;
+        match self {
+            Pane::Status => Some(L::Files),
+            Pane::Branches => Some(L::Branches),
+            Pane::Log => Some(L::Commits),
+            Pane::Stashes => Some(L::Stashes),
+            Pane::Prs => Some(L::Prs),
+            Pane::Diff => None,
+        }
+    }
+}
+
 impl GitTab {
     pub fn new(
         rt: tokio::runtime::Handle,
@@ -455,7 +471,7 @@ impl GitTab {
             status_cursor: 0,
             log_cursor: 0,
             focus: Pane::Status,
-            last_left: Pane::Branches,
+            last_left: Pane::Status,
             diff: DiffView::new(
                 "(preview)",
                 "Move to a file in Status or a commit in Log to preview it; Enter opens the review.",
@@ -2167,30 +2183,24 @@ impl GitTab {
         true
     }
 
-    /// Move focus one column to the right (geometric):
-    /// Branches/Log → Status → Diff.
+    /// Move focus one column to the right (geometric): any left-column
+    /// pane -> Preview.
     fn focus_right(&mut self) {
-        let next = match self.focus {
-            Pane::Branches | Pane::Log => Pane::Status,
-            Pane::Status => Pane::Diff,
-            p @ (Pane::Diff | Pane::Prs | Pane::Stashes) => p,
-        };
-        self.set_focus(next);
+        if self.focus != Pane::Diff {
+            self.set_focus(Pane::Diff);
+        }
     }
 
-    /// Move focus one column to the left (geometric):
-    /// Diff → Status → (whichever of Branches/Log was last focused).
+    /// Move focus one column to the left (geometric): Preview -> the
+    /// left-column pane focused last.
     fn focus_left(&mut self) {
-        let next = match self.focus {
-            Pane::Diff | Pane::Prs | Pane::Stashes => Pane::Status,
-            Pane::Status => self.last_left,
-            Pane::Branches | Pane::Log => self.focus,
-        };
-        self.set_focus(next);
+        if self.focus == Pane::Diff {
+            self.set_focus(self.last_left);
+        }
     }
 
     fn set_focus(&mut self, pane: Pane) {
-        if matches!(pane, Pane::Branches | Pane::Log) {
+        if pane != Pane::Diff {
             self.last_left = pane;
         }
         let changed = self.focus != pane;
@@ -3099,7 +3109,7 @@ impl Tab for GitTab {
         }
         match self.focus {
             Pane::Status => vec![
-                ("h/l Left/Right", "panes"),
+                ("l Right", "-> Preview"),
                 ("j/k", "cursor"),
                 ("Enter", "review the file's changes"),
                 ("s/u/d", "stage/unstage/discard"),
@@ -3111,7 +3121,7 @@ impl Tab for GitTab {
                 ("r/R", "repo/refresh"),
             ],
             Pane::Branches => vec![
-                ("h/l Left/Right", "panes"),
+                ("l Right", "-> Preview"),
                 ("j/k", "cursor"),
                 ("Enter", "checkout"),
                 ("L", "-> Log"),
@@ -3121,7 +3131,7 @@ impl Tab for GitTab {
                 ("r/R", "repo/refresh"),
             ],
             Pane::Log => vec![
-                ("h/l Left/Right", "panes"),
+                ("l Right", "-> Preview"),
                 ("j/k", "cursor"),
                 ("Enter", "review the commit"),
                 ("B", "-> Branches"),
@@ -3137,13 +3147,13 @@ impl Tab for GitTab {
                 ("Enter", "review the PR (base..head)"),
                 ("H", "PR popup (create / approve / comment)"),
                 ("R", "refresh (gh pr list)"),
-                ("h Left", "-> Status"),
+                ("l Right", "-> Preview"),
             ],
             Pane::Stashes => vec![
                 ("j/k", "select stash"),
                 ("Enter", "review the stash"),
                 ("T", "stash popup (new / apply / pop / drop)"),
-                ("h Left", "-> Status"),
+                ("l Right", "-> Preview"),
             ],
             Pane::Diff => vec![
                 ("j/k g/G PgDn/PgUp", "scroll"),
@@ -3151,7 +3161,7 @@ impl Tab for GitTab {
                 ("s/u", "stage/unstage hunk"),
                 ("za zM zR", "fold one / all / none"),
                 ("gb", "blame"),
-                ("h Left", "leave diff"),
+                ("h Left", "-> left column"),
                 ("r/R", "repo/refresh"),
             ],
         }
@@ -3164,9 +3174,18 @@ impl Tab for GitTab {
                 bindings: vec![
                     ("r", "Open the repo dropdown (j/k/Enter/Esc inside)"),
                     ("R", "Refresh status / branches / log for the active repo"),
-                    ("h / l (Left / Right)", "Move pane focus geometrically (Branches/Log <-> Status <-> Diff). `h` from Status restores whichever left-column pane was last active."),
-                    ("B / S / L / D", "Direct shortcut: focus Branches, Status, Log, Preview"),
-                    ("O / Z", "Focus the PRs / Stashes pane (right column)"),
+                    (
+                        "h / l (Left / Right)",
+                        "Move pane focus geometrically: any left-column pane (Status / Branches / Log / Stashes / PRs, top to bottom) -> Preview; `h` from the Preview returns to the left pane last active.",
+                    ),
+                    (
+                        "B / S / L / D",
+                        "Direct shortcut: focus Branches, Status, Log, Preview",
+                    ),
+                    (
+                        "O / Z",
+                        "Focus the PRs / Stashes pane (left column, bottom)",
+                    ),
                     (
                         "j / k (Down / Up)",
                         "Move cursor within the focused pane; the Preview follows Status / Log",
@@ -3381,31 +3400,29 @@ impl GitTab {
     }
 
     fn render_panes(&mut self, frame: &mut Frame, area: Rect) {
-        let cols = Layout::horizontal([
-            Constraint::Percentage(22),
-            Constraint::Percentage(28),
-            Constraint::Fill(1),
-        ])
-        .split(area);
+        let r = layout::layout_git(area, self.pane_counts(), self.focus.left_pane());
+        self.render_status(frame, r[0]);
+        self.render_branches(frame, r[1]);
+        self.render_log(frame, r[2]);
+        self.render_stash_pane(frame, r[3]);
+        self.render_pr_pane(frame, r[4]);
+        self.render_diff(frame, r[5]);
+    }
 
-        let left = Layout::vertical([Constraint::Percentage(50), Constraint::Fill(1)])
-            .split(cols[0]);
-
-        self.render_branches(frame, left[0]);
-        self.render_log(frame, left[1]);
-        self.render_status(frame, cols[1]);
-
-        let pr_h = (self.pr_pane.list.len().max(1) as u16 + 2).min(8);
-        let st_h = (self.stash_pane.len().max(1) as u16 + 2).min(6);
-        let right = Layout::vertical([
-            Constraint::Length(pr_h),
-            Constraint::Length(st_h),
-            Constraint::Fill(1),
-        ])
-        .split(cols[2]);
-        self.render_pr_pane(frame, right[0]);
-        self.render_stash_pane(frame, right[1]);
-        self.render_diff(frame, right[2]);
+    /// Rows each left-column pane wants to show (see `layout_git`).
+    fn pane_counts(&self) -> layout::PaneCounts {
+        let prs = if self.pr_pane.error.is_some() {
+            1
+        } else {
+            self.pr_pane.list.len()
+        };
+        layout::PaneCounts {
+            files: self.status.len(),
+            branches: self.branches.len(),
+            commits: self.commits.len(),
+            stashes: self.stash_pane.len(),
+            prs,
+        }
     }
 
     fn render_pr_pane(&self, frame: &mut Frame, area: Rect) {
@@ -3748,7 +3765,7 @@ impl GitTab {
     fn render_body_modal(&mut self, frame: &mut Frame, full: Rect) {
         let Some(modal) = self.body_modal.as_mut() else { return };
         let area = centered(full, 80, 70);
-        frame.render_widget(Clear, area);
+        kludge_tab_api::overlay::clear(frame, area);
         let block = Block::default()
             .borders(Borders::ALL)
             .title(Span::styled(
@@ -3776,7 +3793,7 @@ impl GitTab {
 
     fn render_dropdown(&self, frame: &mut Frame, full: Rect) {
         let area = centered(full, 60, 60);
-        frame.render_widget(Clear, area);
+        kludge_tab_api::overlay::clear(frame, area);
         let block = Block::default()
             .borders(Borders::ALL)
             .title(Span::styled(
@@ -4093,7 +4110,7 @@ impl GitTab {
     fn render_blame(&self, frame: &mut Frame, full: Rect) {
         let Some(ui) = self.blame.as_ref() else { return };
         let area = centered(full, 90, 80);
-        frame.render_widget(Clear, area);
+        kludge_tab_api::overlay::clear(frame, area);
         let title = if ui.loading {
             format!(" Blame | {} | loading... ", ui.file)
         } else {
@@ -4255,7 +4272,7 @@ impl GitTab {
     fn render_resolve(&self, frame: &mut Frame, full: Rect) {
         let Some(ui) = self.resolve.as_ref() else { return };
         let area = centered(full, 92, 86);
-        frame.render_widget(Clear, area);
+        kludge_tab_api::overlay::clear(frame, area);
         let hunk_count = ui
             .parts
             .iter()
@@ -4457,7 +4474,7 @@ impl GitTab {
     fn render_rebase(&self, frame: &mut Frame, full: Rect) {
         let Some(ui) = self.rebase.as_ref() else { return };
         let area = centered(full, 88, 80);
-        frame.render_widget(Clear, area);
+        kludge_tab_api::overlay::clear(frame, area);
         let title = format!(
             " Rebase | base {} | {} | p/s/f/d | J/K reorder | x execute | q close ",
             ui.base_sha, ui.base_subject,
@@ -4528,7 +4545,7 @@ impl GitTab {
     fn render_stashes(&self, frame: &mut Frame, full: Rect) {
         let Some(ui) = self.stashes.as_ref() else { return };
         let area = centered(full, 70, 70);
-        frame.render_widget(Clear, area);
+        kludge_tab_api::overlay::clear(frame, area);
         let title = match &ui.mode {
             StashMode::Loading => " Stashes | loading... ".to_string(),
             StashMode::List => format!(" Stashes ({}) | j/k | Enter diff | n new | a apply | p pop | d drop | R refresh | q close ", ui.list.len()),
@@ -4602,7 +4619,7 @@ impl GitTab {
     fn render_prs(&self, frame: &mut Frame, full: Rect) {
         let Some(ui) = self.prs.as_ref() else { return };
         let area = centered(full, 80, 80);
-        frame.render_widget(Clear, area);
+        kludge_tab_api::overlay::clear(frame, area);
         let title = match &ui.mode {
             PrMode::Loading => " PRs | loading... ".to_string(),
             PrMode::List => format!(" PRs | {} open ", ui.list.len()),
@@ -7089,6 +7106,120 @@ mod poll_tests {
         assert_eq!(diff_text(&t), "Loading...");
         assert!(t.poll());
         assert!(diff_text(&t).contains("+added line"));
+    }
+}
+
+#[cfg(test)]
+mod layout_render_tests {
+    use super::*;
+    use crate::git::cmd::{Branch, Commit, FileStatus, Pr};
+    use layout::{PaneCounts, layout_git};
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::sync::OnceLock;
+
+    fn rt() -> tokio::runtime::Handle {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
+            .handle()
+            .clone()
+    }
+
+    /// 6 files / 3 branches / 40 commits / 0 stashes / 2 PRs.
+    fn populated() -> GitTab {
+        let mut t = GitTab::new(
+            rt(),
+            Arc::new(Config::default()),
+            SessionCtx::new(std::env::temp_dir(), "sh".into()),
+            Arc::new(review::viewed::mem::MemKv::default()),
+        );
+        t.error = None;
+        t.status = (0..6)
+            .map(|i| FileStatus {
+                path: format!("src/f{i}.rs"),
+                kind: StatusKind::Modified,
+                xy: (' ', 'M'),
+            })
+            .collect();
+        t.branches = ["main", "dev", "topic"]
+            .iter()
+            .map(|n| Branch {
+                name: (*n).into(),
+                current: *n == "main",
+            })
+            .collect();
+        t.commits = (0..40)
+            .map(|i| Commit {
+                sha_short: format!("{i:07x}"),
+                subject: format!("commit {i}"),
+                author: "a".into(),
+                date: "2026-01-01".into(),
+            })
+            .collect();
+        t.pr_pane.list = serde_json::from_str::<Vec<Pr>>(
+            r#"[{"number":1,"title":"one"},{"number":2,"title":"two"}]"#,
+        )
+        .unwrap();
+        t
+    }
+
+    /// Each pane's top-left / bottom-left border corners sit where
+    /// `layout_git` put them, at both proportions.
+    #[test]
+    fn rendered_borders_match_layout_git() {
+        let counts = PaneCounts {
+            files: 6,
+            branches: 3,
+            commits: 40,
+            stashes: 0,
+            prs: 2,
+        };
+        for (w, h) in [(100u16, 30u16), (160, 50)] {
+            let mut t = populated();
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| t.render(f, f.area())).unwrap();
+            let buf = term.backend().buffer().clone();
+            // Header row, panes, footer row.
+            let panes = Rect::new(0, 1, w, h - 2);
+            let rects = layout_git(panes, counts, Some(layout::LeftPane::Files));
+            for (i, r) in rects.iter().enumerate() {
+                let top = buf[(r.x, r.y)].symbol().to_string();
+                let bottom = buf[(r.x, r.y + r.height - 1)].symbol().to_string();
+                assert_eq!(top, "\u{250c}", "{w}x{h} pane {i} top at {r:?}");
+                assert_eq!(bottom, "\u{2514}", "{w}x{h} pane {i} bottom at {r:?}");
+            }
+            let text: String = (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+                .collect();
+            for needle in [
+                " Status ",
+                " Branches ",
+                " Log ",
+                " Stashes ",
+                " PRs 2 ",
+                "no stashes",
+            ] {
+                assert!(text.contains(needle), "{w}x{h} missing {needle:?}:\n{text}");
+            }
+            if (w, h) == (160, 50) {
+                let hs: Vec<u16> = rects[..5].iter().map(|r| r.height).collect();
+                // 48 rows of panes: Commits takes the two rows the
+                // header and footer don't leave.
+                assert_eq!(hs, vec![8, 5, 28, 3, 4]);
+                assert_eq!(rects[0].width, 60);
+            }
+        }
+    }
+
+    #[test]
+    fn h_and_l_move_between_the_left_column_and_the_preview() {
+        let mut t = populated();
+        t.set_focus(Pane::Stashes);
+        t.focus_right();
+        assert!(t.focus == Pane::Diff);
+        t.focus_left();
+        assert!(t.focus == Pane::Stashes, "h returns to the last left pane");
+        t.focus_left();
+        assert!(t.focus == Pane::Stashes, "h in the left column stays put");
     }
 }
 

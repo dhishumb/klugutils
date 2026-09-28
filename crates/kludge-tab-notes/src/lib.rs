@@ -20,7 +20,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1528,7 +1528,7 @@ impl Tab for NotesTab {
         if edit_active {
             // Use a centered popup with most of the area.
             let popup = centered_rect(80, 80, area);
-            frame.render_widget(Clear, popup);
+            kludge_tab_api::overlay::clear(frame, popup);
             if let Mode::Editing(state) = &mut self.mode {
                 state.buffer.render(frame, popup);
             }
@@ -1559,7 +1559,7 @@ impl Tab for NotesTab {
                     ),
                     Span::raw(s.clone()),
                 ]));
-                frame.render_widget(Clear, prompt_rect);
+                kludge_tab_api::overlay::clear(frame, prompt_rect);
                 frame.render_widget(p, prompt_rect);
             }
         }
@@ -1577,12 +1577,12 @@ impl Tab for NotesTab {
                 ),
                 Span::raw(s.query.clone()),
             ]));
-            frame.render_widget(Clear, prompt_rect);
+            kludge_tab_api::overlay::clear(frame, prompt_rect);
             frame.render_widget(p, prompt_rect);
         }
         if let Mode::DeleteConfirm(_) = &self.mode {
             let popup = centered_rect(50, 12, area);
-            frame.render_widget(Clear, popup);
+            kludge_tab_api::overlay::clear(frame, popup);
             let block = Block::default()
                 .borders(Borders::ALL)
                 .title("delete note?")

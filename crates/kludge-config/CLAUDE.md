@@ -58,6 +58,13 @@ no-op.
   names the `[[agents]]` entry that answers Ask mode (one-shot, off
   the chat transcript); empty = `Config::default_agent()`.
   `Config::search_ask_agent()` does the resolution.
+- `[ui]` — shell-wide look. `overlay_background` (default
+  `"#141620"`) is the `#rrggbb` fill every popup / overlay gets;
+  `"none"` keeps overlays on the terminal's default background (see-
+  through in a transparent terminal). `UiConfig::overlay_rgb()` parses
+  it; `Services::new` and `!reload` hand the result to
+  `kludge_tab_api::overlay::set_background`. `DEFAULT_TOML` is an
+  `r##"..."##` literal because this value contains `"#`.
 - `[network]` — proxy / ca_bundle / extra_headers shared across
   every HTTP-style call (overridable per embedder / per agent).
 

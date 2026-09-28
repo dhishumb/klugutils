@@ -17,6 +17,7 @@ use std::sync::Arc;
 use crossterm::event::Event;
 use ratatui::{Frame, layout::Rect};
 
+pub mod overlay;
 pub mod whichkey;
 pub use whichkey::{
     WhichKeyEntry, WhichKeySheet, WkLayout, WkOp, WK_COL_GAP, sort_key, wk_transition,

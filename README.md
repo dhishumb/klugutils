@@ -806,8 +806,10 @@ code units (LSP) on every boundary, so source with non-BMP characters
 ## Tab 4 — Git
 
 lazygit-flavored repo browser. Header shows the active repo and
-current branch; three columns stack Branches + Log on the left, Status
-in the middle, and **PRs / Stashes / Preview** on the right. The
+current branch; lazygit's shape below it: a left column stacking
+**Status / Branches / Log / Stashes / PRs** (each sized to its content,
+Log taking the rest) and the **Preview** as the full-height main pane
+on the right. The
 Status title carries `staged N | unstaged M | untracked K` and, with an
 upstream, `ahead A behind B`. The PR pane lists open PRs with their
 check status (`gh pr list`, refreshed at most once a minute or on `R`;

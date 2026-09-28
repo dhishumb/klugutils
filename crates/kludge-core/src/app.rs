@@ -7,7 +7,7 @@ use ratatui::{
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Tabs},
+    widgets::{Block, Borders, Paragraph, Tabs},
 };
 
 use ratatui_image::picker::Picker;
@@ -242,6 +242,11 @@ impl Services {
         keymap: KeyMap,
         keymap_warnings: Vec<String>,
     ) -> color_eyre::Result<Self> {
+        // Popups fill with `[ui] overlay_background`; process-wide, like
+        // the config it comes from.
+        kludge_tab_api::overlay::set_background(kludge_tab_api::overlay::rgb(
+            config.ui.overlay_rgb(),
+        ));
         // The coder index is shared between the chat pane (which writes
         // it via !index and reads it for !search / !agent) and the DB
         // tab (read-only browser + vector search UI).
@@ -884,7 +889,7 @@ impl App {
             width: body.width,
             height: h,
         };
-        frame.render_widget(Clear, rect);
+        kludge_tab_api::overlay::clear(frame, rect);
         frame.render_widget(
             Paragraph::new(which_key_lines(&sheet, &layout, rect.width)),
             rect,
@@ -1395,7 +1400,7 @@ impl App {
 /// [`crate::palette::PaletteEntry`] rows.
 fn render_palette_overlay(frame: &mut Frame, state: &PaletteState) {
     let area = centered_rect(frame.area(), 70, 70);
-    frame.render_widget(Clear, area);
+    kludge_tab_api::overlay::clear(frame, area);
 
     let title = format!(" command palette | {} matches ", state.filtered.len());
     let block = Block::default()
@@ -2830,6 +2835,44 @@ mod glyph_guard_tests {
             .expect("seed notes");
     }
 
+    /// The Git panes' border corners in column 0 sit where
+    /// `layout_git` puts them for the guard workspace's counts (3 files,
+    /// 1 branch, 2 commits, no stashes, no PRs; Status focused).
+    fn assert_git_panes_match_layout(buf: &ratatui::buffer::Buffer) {
+        use kludge_tab_git::layout::{LeftPane, PaneCounts, layout_git};
+        let at = |y: u16| buf[(0, y)].symbol().to_string();
+        let tops: Vec<u16> = (0..buf.area.height)
+            .filter(|&y| at(y) == "\u{250c}")
+            .collect();
+        let bottoms: Vec<u16> = (0..buf.area.height)
+            .filter(|&y| at(y) == "\u{2514}")
+            .collect();
+        let (Some(&y0), Some(&y1)) = (tops.first(), bottoms.last()) else {
+            panic!("no git panes in column 0:\n{}", screen_text(buf));
+        };
+        let panes = Rect::new(0, y0, buf.area.width, y1 - y0 + 1);
+        let counts = PaneCounts {
+            files: 3,
+            branches: 1,
+            commits: 2,
+            stashes: 0,
+            prs: 0,
+        };
+        let rects = layout_git(panes, counts, Some(LeftPane::Files));
+        let want: Vec<u16> = rects[..5].iter().map(|r| r.y).collect();
+        assert_eq!(
+            tops, want,
+            "pane tops at {}x{}",
+            buf.area.width, buf.area.height
+        );
+        let main = rects[5];
+        assert_eq!(
+            buf[(main.x, main.y)].symbol(),
+            "\u{250c}",
+            "preview at {main:?}"
+        );
+    }
+
     /// Render every screen the guard covers, in order, as
     /// `(name, buffer)`.
     fn screens(dir: &std::path::Path) -> Vec<(String, ratatui::buffer::Buffer)> {
@@ -2855,6 +2898,14 @@ mod glyph_guard_tests {
                 !t.to_lowercase().contains("loading") && t.contains("untracked.txt")
             });
             out.push(("git:status".into(), buf));
+            // Both proportions of the lazygit-shaped layout: the 34-col
+            // minimum column on a small terminal, the 60-col cap on a
+            // big one.
+            for (w, h) in [(100u16, 30u16), (160, 50)] {
+                let buf = snapshot(&mut app, w, h);
+                assert_git_panes_match_layout(&buf);
+                out.push((format!("git:status@{w}x{h}"), buf));
+            }
 
             // Log focused, second commit selected: the debounced
             // auto-diff fills the Diff pane with `git show`.
@@ -3035,6 +3086,36 @@ mod glyph_guard_tests {
         let screens = screens(&dir);
         let bad = offenders(&screens);
         let _ = std::fs::remove_dir_all(&dir);
+        // `[ui] overlay_background` (the default, set by
+        // `Services::new`): overlays sit on it, tabs never do.
+        let bg = Color::Rgb(0x14, 0x16, 0x20);
+        let overlays = [
+            "git:commit",
+            "git:review-worktree",
+            "git:review-commit",
+            "git:review-collapsed",
+            "notes:editor",
+            "help",
+            "palette",
+            "search",
+            "process",
+        ];
+        for (name, buf) in &screens {
+            let n = buf.content().iter().filter(|c| c.bg == bg).count();
+            let center = buf[(buf.area.width / 2, buf.area.height / 2)].bg;
+            if name.starts_with("tab") && name.ends_with(":Editor") {
+                // The empty editor's idle hint was removed; the body
+                // still says how to open a file.
+                let text = screen_text(buf);
+                assert!(text.contains("no buffer open"), "{text}");
+                assert!(!text.contains("open the command line"), "{text}");
+            }
+            if overlays.contains(&name.as_str()) {
+                assert_eq!(center, bg, "{name}: overlay centre not on the overlay bg");
+            } else {
+                assert_eq!(n, 0, "{name}: a tab painted the overlay bg");
+            }
+        }
         assert!(
             bad.is_empty(),
             "{} cell(s) outside ASCII + U+2500..U+259F:\n{}",
@@ -3199,6 +3280,18 @@ mod follow_root_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(merged, "a loop tick reported the merged refresh");
+        // The stash list / ahead-behind land as their own outcomes and
+        // can beat the refresh, so keep ticking (still no key, no
+        // render) until the channel has been quiet for a moment.
+        let mut quiet_since = std::time::Instant::now();
+        while std::time::Instant::now() < deadline
+            && quiet_since.elapsed() < std::time::Duration::from_millis(1000)
+        {
+            if app.poll_async() {
+                quiet_since = std::time::Instant::now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
 
         // Render is pure now, so one snapshot shows what the ticks merged.
         let buf = snapshot(&mut app, 200, 50);

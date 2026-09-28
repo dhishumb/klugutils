@@ -10,7 +10,7 @@ use ratatui::{
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Sparkline, Table, TableState, Wrap},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table, TableState, Wrap},
 };
 
 use crate::sysmon::{ProcessInfo, Snapshot, SysMonitor};
@@ -123,7 +123,7 @@ impl ProcessView {
 
     pub fn render(&mut self, frame: &mut Frame, full: Rect, monitor: &Arc<SysMonitor>) {
         let area = centered(full, 75, 80);
-        frame.render_widget(Clear, area);
+        kludge_tab_api::overlay::clear(frame, area);
 
         let snap = monitor.snapshot();
 

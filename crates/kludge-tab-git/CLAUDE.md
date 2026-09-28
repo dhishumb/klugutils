@@ -1,18 +1,36 @@
 # kludge-tab-git — Git tab (lazygit-flavored)
 
 A lazygit-style browser for any repo configured under `[git]
-repos`. The header shows the active repo and current branch; three
-columns stack Branches + Log on the left, Status in the middle, and
-PRs / Stashes / Preview on the right. `Enter` on a Status file, Log
-commit, PR or stash opens the full-tab **review view** (`src/review/`).
+repos`. The header shows the active repo and current branch; below it,
+lazygit's shape: a **left column** of stacked panes — Status (files),
+Branches, Log (commits), Stashes, PRs — and the **Preview** as the main
+pane on the right, full height. `Enter` on a Status file, Log commit,
+PR or stash opens the full-tab **review view** (`src/review/`).
 
 ## Default view
 
-- **Status** (middle): the title carries the worktree summary and
+Geometry is the pure `layout::layout_git(area, PaneCounts, focus) ->
+Vec<Rect>` (five left panes top to bottom, then the main pane):
+
+- Left column width `max(34, 38%)` of the tab, capped at 60.
+- Each left pane asks for `items + 2` rows (border + rows; an empty
+  pane counts one row, so it shows its title and `no stashes` / `no open
+  PRs` / `gh not found - ...`), capped at Status 35% / Branches 25% of
+  the column, Stashes 6, PRs 8. Log takes the remainder, at least 5.
+- When the column can't hold that, unfocused panes (Log included) give
+  up rows first, largest first, down to 3; the focused pane keeps its
+  size. Below 3 rows each the focused pane is filled first, then top to
+  bottom.
+- 160x50 with 6 files / 3 branches / 40 commits / 0 stashes / 2 PRs:
+  left 60 wide, Status 8, Branches 5, Log 30, Stashes 3, PRs 4.
+
+Pane details:
+
+- **Status** (left, top): the title carries the worktree summary and
   ahead/behind — ` Status  staged N | unstaged M | untracked K | ahead
   A behind B ` (the ahead/behind part only with an upstream; a pane too
   narrow for it gets ` Status  S1 U2 ?3 ^A vB `).
-- **PRs** (right, top): `gh pr list --json number,title,author,
+- **PRs** (left, bottom): `gh pr list --json number,title,author,
   statusCheckRollup,headRefName,baseRefName,headRefOid` via
   `cmd::pr_list_json`, rows `#N pass|fail|pend|- title @author`
   (`cmd::check_summary`). Runs on the worker as part of every
@@ -21,21 +39,25 @@ commit, PR or stash opens the full-tab **review view** (`src/review/`).
   pins the header's `loading...`. Without `gh` the pane says `gh not
   found - install the GitHub CLI to list PRs here`; other failures
   show `gh: <first stderr line>`. 20 s timeout.
-- **Stashes** (right, middle): `git stash list` on every refresh.
-- **Preview** (right, fills): the existing `DiffView`, now unfolded by
-  default, showing the first screenful of the Status file's / Log
+- **Stashes** (left, above PRs): `git stash list` on every refresh.
+- **Preview** (main pane, right, full height): the existing
+  `DiffView`, now unfolded by default, showing the first screenful of the Status file's / Log
   commit's diff. It follows the cursor through the same 120 ms
   debounced auto-load as before. `D` still focuses it and every old
   Diff-pane key (`]`/`[`, `s`/`u` hunk staging, `za`/`zM`/`zR`, `gb`)
   still works there.
-- `O` / `Z` focus the PRs / Stashes panes; `h` goes back to Status.
+- `O` / `Z` focus the PRs / Stashes panes. `l` from any left pane
+  focuses the Preview; `h` from the Preview returns to the left pane
+  focused last (`last_left`); `h` in the left column stays put.
   `H` / `T` still open the PR / stash popups (create / approve /
   comment / threads; new / apply / pop / drop).
 
 ## Review view (`src/review/`)
 
 A `ReviewUi` overlay, like `BlameUi` / `RebaseUi`, that takes the whole
-tab body and captures input. Opened with a `ReviewTarget`:
+tab body and captures input. Like every overlay it clears through
+`kludge_tab_api::overlay::clear`, so it sits on the opaque `[ui]
+overlay_background`. Opened with a `ReviewTarget`:
 
 | Target | From | Diff |
 | ------ | ---- | ---- |
@@ -187,6 +209,7 @@ redraw, instead of sitting on `Loading...` until the next keypress.
 | `R`            | Refresh status / branches / log         |
 | `B` / `S` / `L` / `D` | Focus Branches / Status / Log / Preview |
 | `O` / `Z`      | Focus PRs / Stashes                     |
+| `h` / `l`      | Preview -> last left pane / left column -> Preview |
 | `j` / `k`      | Move cursor in the focused pane         |
 | `Enter` (Status / Log / PRs / Stashes) | Open the review view on that file / commit / PR / stash |
 

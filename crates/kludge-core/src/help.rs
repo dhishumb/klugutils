@@ -42,7 +42,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Paragraph},
 };
 
 /// Minimum query length before the semantic pass is worth running.
@@ -529,7 +529,7 @@ impl HelpState {
         self.request_semantic();
 
         let area = centered_rect(frame.area(), 78, 82);
-        frame.render_widget(Clear, area);
+        kludge_tab_api::overlay::clear(frame, area);
 
         let searching = !self.query.is_empty();
         let total = self.entries.len();

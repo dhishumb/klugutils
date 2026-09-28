@@ -4,6 +4,34 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`[ui] overlay_background`** (default `"#141620"`). Every popup and
+  overlay — help, palette, which-key sheet, search, process view,
+  completion / hover / signature / code-action popups, DAP pickers, Git
+  modals and the review view, HTTP history, Notes popups — now fills its
+  area with this colour instead of the terminal's default background,
+  which in a transparent terminal let whatever sits behind the window
+  bleed through the text. `"none"` keeps the old behaviour. All of them
+  go through `kludge_tab_api::overlay::clear`; a source scan fails on
+  any bare `render_widget(Clear, ..)`.
+
+### Changed
+
+- **Git tab layout follows lazygit.** A left column stacks Status,
+  Branches, Log, Stashes and PRs, each as tall as its content (Status up
+  to 35% of the column, Branches 25%, Stashes 6 rows, PRs 8) with Log
+  taking the rest; the Preview is the full-height main pane on the
+  right. The column is `max(34, 38%)` of the tab wide, at most 60. On a
+  short terminal unfocused panes shrink first. `l` from any left pane
+  focuses the Preview, `h` returns to the left pane you were in.
+- **Editor: the idle hint is gone.** The empty editor's status row no
+  longer says ``press `:` to open the command line``; the row still
+  carries the `:` command line, status messages and the leader-pending
+  text.
+
 ## [3.6.0] — 2026-09-28
 
 ### Added

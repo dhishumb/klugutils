@@ -5642,7 +5642,7 @@ impl HttpTab {
         let y = area.y + (area.height.saturating_sub(h)) / 2;
         let popup = Rect::new(x, y, w, h);
 
-        frame.render_widget(ratatui::widgets::Clear, popup);
+        kludge_tab_api::overlay::clear(frame, popup);
 
         let block = Block::default()
             .borders(Borders::ALL)

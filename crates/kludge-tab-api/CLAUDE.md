@@ -61,6 +61,15 @@ tab crates don't have to learn the whole app shell to compile.
   the palette and `TabAction::SwitchTab` / `CycleTab` all follow.
   Default is a no-op; keep implementations to cheap stats — it runs on
   the key path.
+- **`overlay`** — opaque popup backgrounds. `overlay::clear(frame,
+  area)` renders `Clear` and then fills `area` with the `[ui]
+  overlay_background` colour (when set), so a popup stays readable in a
+  transparent terminal. Every popup / overlay clears through it; a bare
+  `render_widget(Clear, ..)` anywhere under `crates/*/src` fails the
+  `no_bare_clear_renders_outside_overlay_rs` scan. The colour is a
+  process-wide `RwLock` (config is shared by every session), set by
+  `set_background` from `Services::new` and `!reload`; unset (tests,
+  `"none"`) means plain `Clear`. `clear_buf` is the pure form.
 - **`SessionCtx`** — the directory and shell a session was launched
   from. Cheap to clone (`Arc` inside), immutable by design.
 

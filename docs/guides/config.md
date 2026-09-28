@@ -17,6 +17,7 @@ to hand-edit. See [`init`](#init) below.
 [router.embeddings]   # only used when router.mode = "embeddings"
 [[agents]]            # one block per agent
 [routes]  # rule-router patterns → agent name lists
+[ui]      # overlay background
 ```
 
 ## `[chat]`
@@ -218,6 +219,18 @@ a `[editor.colors]` table is a follow-up, not shipped here.
 isn't recognised and fall back to `boundary` / `auto`. Every key has a
 runtime `:set` equivalent — see the [Editor tab
 guide](../../crates/kludge-tab-editor/CLAUDE.md).
+
+## `[ui]`
+
+| Key                  | Type   | Default     | Effect |
+| -------------------- | ------ | ----------- | ------ |
+| `overlay_background` | string | `"#141620"` | Background painted under every popup / overlay (help, palette, which-key sheet, search, pickers, completion / hover popups, Git modals and review view, HTTP / Notes popups). `"#rrggbb"`, or `"none"` to keep overlays on the terminal's default background |
+
+kludge paints no background anywhere else, so tabs keep the terminal's
+own palette. An overlay cleared to the *default* background is
+see-through in a transparent terminal and whatever is behind the window
+bleeds into its text; the opaque fill keeps it readable. An
+unparseable value behaves like `"none"`. `!reload` applies a change.
 
 ## Rules files (`rules.toml`)
 

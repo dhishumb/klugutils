@@ -4631,6 +4631,7 @@ impl ChatPane {
     fn cmd_reload(&mut self, view: &mut ChatView) {
         let (cfg, warn) = Config::load_or_default();
         let cfg = Arc::new(cfg);
+        kludge_tab_api::overlay::set_background(kludge_tab_api::overlay::rgb(cfg.ui.overlay_rgb()));
         self.config = cfg.clone();
         self.config_warning = warn.clone();
         self.agents.replace_config(cfg.clone());

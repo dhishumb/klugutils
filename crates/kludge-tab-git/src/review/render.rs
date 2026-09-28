@@ -22,6 +22,7 @@ const LIST_W: u16 = 32;
 
 /// Draw the review view over the whole tab body.
 pub fn render(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
+    kludge_tab_api::overlay::clear(frame, area);
     let v = Layout::vertical([
         Constraint::Length(1),
         Constraint::Fill(1),

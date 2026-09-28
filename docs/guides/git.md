@@ -8,17 +8,34 @@ full-tab **review view** for reading a change.
 ## Default view
 
 ```
-+ Branches ------++ Status  staged 1 | unstaged 2 | untracked 1 ++ PRs 2 -------------------------+
-| * main         || M. staged     README.md                      || #41 pass Add review view @ann   |
-|   feature/x    || .M unstaged   src/lib.rs                     || #40 fail Fix flake      @bob    |
-+----------------+|                                              |+---------------------------------+
-+ Log -----------+|                                              |+ Stashes 1 ----------------------+
-| a1b2c3d fix .. ||                                              || stash@{0} on main: WIP          |
-| d4e5f6a add .. ||                                              |+---------------------------------+
-|                ||                                              |+ diff: src/lib.rs ---------------+
-|                ||                                              || diff --git a/src/lib.rs ...     |
-+----------------++----------------------------------------------++---------------------------------+
++ Status  staged 1 | unstaged 1 | untracked 0 -+ + diff: src/lib.rs ---------------------------+
+| M. staged      README.md                     | |  diff --git a/src/lib.rs b/src/lib.rs        |
+| .M unstaged    src/lib.rs                    | |  @@ -10,6 +10,7 @@                           |
++----------------------------------------------+ |   fn main() {                                |
++ Branches ------------------------------------+ |  +    run();                                 |
+| * main                                       | |                                              |
+|   feature/x                                  | |                                              |
++----------------------------------------------+ |                                              |
++ Log -----------------------------------------+ |                                              |
+| a1b2c3d fix the flake                        | |                                              |
+| d4e5f6a add the review view                  | |                                              |
+|                                              | |                                              |
++----------------------------------------------+ |                                              |
++ Stashes 1 -----------------------------------+ |                                              |
+| stash@{0} on main: WIP                       | |                                              |
++----------------------------------------------+ |                                              |
++ PRs 2 ---------------------------------------+ |                                              |
+| #41 pass Add review view @ann                | |                                              |
+| #40 fail Fix flake      @bob                 | |                                              |
++----------------------------------------------+ +----------------------------------------------+
 ```
+
+lazygit's shape: a left column of stacked panes and the Preview as the
+main pane. The column is `max(34, 38%)` of the tab wide (at most 60).
+Each pane is as tall as its rows plus its border — Status up to 35% of
+the column, Branches up to 25%, Stashes up to 6 rows, PRs up to 8 — and
+Log takes the rest. On a short terminal the unfocused panes shrink
+first (to a title and one row), so the pane you're in keeps its size.
 
 - **Status** — `XY` columns (index / work tree). The title carries
   `staged N | unstaged M | untracked K`, and `ahead A behind B` when the
@@ -35,7 +52,7 @@ full-tab **review view** for reading a change.
 | Key | Action |
 | --- | ------ |
 | `B` / `S` / `L` / `D` / `O` / `Z` | Focus Branches / Status / Log / Preview / PRs / Stashes |
-| `h` / `l` | Move between columns |
+| `h` / `l` | Preview -> the left pane you were last in / left column -> Preview |
 | `j` / `k` | Move the cursor |
 | `Enter` | Review what's under the cursor (Status file, Log commit, PR, stash); on a branch, check it out |
 | `s` / `u` / `d`, `A` / `U` | Stage / unstage / discard the file; all files |

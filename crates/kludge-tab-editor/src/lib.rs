@@ -3212,11 +3212,6 @@ impl EditorTab {
                 " leader pending... h/j/k/l focus | z max",
                 Style::default().fg(Color::LightCyan),
             ))
-        } else if self.layout.is_none() {
-            Line::from(Span::styled(
-                " press `:` to open the command line - try `:e Cargo.toml`",
-                Style::default().fg(Color::DarkGray),
-            ))
         } else {
             Line::raw("")
         };
@@ -4379,7 +4374,7 @@ impl EditorTab {
             width: popup_w,
             height: popup_h,
         };
-        frame.render_widget(ratatui::widgets::Clear, popup);
+        kludge_tab_api::overlay::clear(frame, popup);
         let block = Block::default()
             .borders(Borders::ALL)
             .title(format!(
@@ -4432,7 +4427,7 @@ impl EditorTab {
     fn render_dap_picker(&self, frame: &mut Frame, area: Rect) {
         let Some(picker) = self.dap_picker.as_ref() else { return };
         let popup = centered(area, 70, 60);
-        frame.render_widget(ratatui::widgets::Clear, popup);
+        kludge_tab_api::overlay::clear(frame, popup);
         let block = Block::default()
             .borders(Borders::ALL)
             .title(" debug | pick a launch config ")

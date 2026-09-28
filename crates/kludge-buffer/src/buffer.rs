@@ -16,7 +16,7 @@ use ratatui::{
     layout::{Constraint, Layout, Position as ScreenPosition, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
 
 use crate::decorations::{self, IndentWidth, RenderOpts, ScreenMap};
@@ -2751,7 +2751,7 @@ fn render_completion_popup(
     );
     let mut state = ListState::default();
     state.select(Some(ui.selected));
-    frame.render_widget(Clear, popup);
+    kludge_tab_api::overlay::clear(frame, popup);
     frame.render_stateful_widget(list, popup, &mut state);
 }
 
@@ -2796,7 +2796,7 @@ fn render_hover_popup(
     let para = Paragraph::new(text.to_string())
         .block(block)
         .wrap(Wrap { trim: false });
-    frame.render_widget(Clear, popup);
+    kludge_tab_api::overlay::clear(frame, popup);
     frame.render_widget(para, popup);
 }
 
@@ -2861,7 +2861,7 @@ fn render_signature_popup(
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray));
     let para = Paragraph::new(Line::from(spans)).block(block);
-    frame.render_widget(Clear, popup);
+    kludge_tab_api::overlay::clear(frame, popup);
     frame.render_widget(para, popup);
 }
 
@@ -2923,7 +2923,7 @@ fn render_code_actions_popup(
     );
     let mut state = ListState::default();
     state.select(Some(ui.selected));
-    frame.render_widget(Clear, popup);
+    kludge_tab_api::overlay::clear(frame, popup);
     frame.render_stateful_widget(list, popup, &mut state);
 }
 

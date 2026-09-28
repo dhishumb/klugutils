@@ -40,6 +40,47 @@ pub struct Config {
     pub editor: EditorConfig,
     pub explorer: ExplorerConfig,
     pub search: SearchConfig,
+    pub ui: UiConfig,
+}
+
+/// Default for `[ui] overlay_background`.
+pub const DEFAULT_OVERLAY_BACKGROUND: &str = "#141620";
+
+/// `[ui]` — shell-wide look knobs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Background every popup / overlay is filled with, as `#rrggbb`.
+    /// `"none"` (or empty) keeps overlays on the terminal's default
+    /// background — see-through in a transparent terminal.
+    pub overlay_background: String,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            overlay_background: DEFAULT_OVERLAY_BACKGROUND.into(),
+        }
+    }
+}
+
+impl UiConfig {
+    /// `overlay_background` as RGB; `None` for `"none"`, empty, or an
+    /// unparseable value.
+    pub fn overlay_rgb(&self) -> Option<(u8, u8, u8)> {
+        parse_hex_rgb(&self.overlay_background)
+    }
+}
+
+/// Parse `#rrggbb` (the `#` optional) into RGB.
+pub fn parse_hex_rgb(s: &str) -> Option<(u8, u8, u8)> {
+    let s = s.trim();
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some((byte(0)?, byte(2)?, byte(4)?))
 }
 
 /// `[search]` — the shell's workspace search modal.
@@ -794,6 +835,7 @@ impl Default for Config {
             editor: EditorConfig::default(),
             explorer: ExplorerConfig::default(),
             search: SearchConfig::default(),
+            ui: UiConfig::default(),
         }
     }
 }
@@ -866,7 +908,7 @@ impl Default for CoderIterationConfig {
 /// (and used by `kludge init` as the base it mutates). Exposed
 /// publicly so the init wizard can reuse the commented template
 /// instead of inventing a parallel one.
-pub const DEFAULT_TOML: &str = r#"# kludge config - see docs/AGENTS.md for details.
+pub const DEFAULT_TOML: &str = r##"# kludge config - see docs/AGENTS.md for details.
 # Lives at ~/.kludge/config.toml. Reload at runtime with !reload.
 
 # Profile overlay. When `active` is non-empty (or $KLUDGE_PROFILE is set)
@@ -1146,7 +1188,16 @@ image_protocol = "auto"
 # Must name an [[agents]] entry. Empty = the chat's default agent.
 ask_agent = ""
 
-"#;
+# Shell-wide look.
+[ui]
+# Background painted under every popup / overlay (help, palette, pickers,
+# git modals, ...). kludge paints no background elsewhere, so in a
+# transparent terminal an overlay on the default background lets
+# whatever is behind the window bleed through its text. Hex colour
+# "#rrggbb", or "none" to keep overlays transparent.
+overlay_background = "#141620"
+
+"##;
 
 impl Config {
     pub fn path() -> PathBuf {
@@ -1413,6 +1464,20 @@ mod tests {
     fn default_toml_parses_with_the_which_key_delay() {
         let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
         assert_eq!(cfg.editor.which_key_delay_ms, 300);
+    }
+
+    #[test]
+    fn ui_overlay_background_defaults_parses_and_opts_out() {
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML parses");
+        assert_eq!(cfg.ui.overlay_background, "#141620");
+        assert_eq!(cfg.ui.overlay_rgb(), Some((0x14, 0x16, 0x20)));
+        assert_eq!(Config::default().ui.overlay_rgb(), Some((0x14, 0x16, 0x20)));
+        let cfg: Config = toml::from_str("[ui]\noverlay_background = \"none\"").unwrap();
+        assert_eq!(cfg.ui.overlay_rgb(), None);
+        assert_eq!(parse_hex_rgb("ff0080"), Some((255, 0, 128)));
+        assert_eq!(parse_hex_rgb("#12345"), None);
+        assert_eq!(parse_hex_rgb("#gg0000"), None);
+        assert_eq!(parse_hex_rgb(""), None);
     }
 
     #[test]
