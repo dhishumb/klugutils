@@ -4,6 +4,45 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Git review view.** `Enter` on a Status file, a Log commit, a PR or
+  a stash opens a full-tab review: the changed files on the left with
+  status letter, `+added -deleted` and a `[x]` / `[ ]` viewed mark, and
+  on the right every file's diff as a collapsible section with old and
+  new line numbers, word-level highlights (only the changed tokens of a
+  paired `-` / `+` line are brightened), syntax colour, and unchanged
+  stretches folded to `... N unchanged lines` (`x` shows 20 more lines
+  each side, `X` unfolds the file). The current file's header stays
+  pinned at the top. Keys: `j`/`k`, `J`/`K` hunk, `]f`/`[f` file,
+  `zc`/`zo`/`za`/`zM`/`zR`, `/` + `n`/`N`, `v` viewed-and-next, `o`
+  open in the Editor at that line, `y` yank, `s`/`u` stage / unstage
+  the hunk or a `V` line selection (work-tree reviews), `q` close.
+  Diffs are computed in-process with `similar` from the two blobs (one
+  `git diff --raw --numstat` lists the files, one `git cat-file
+  --batch` reads the blobs), only for the selected file, its
+  neighbours and whatever scrolls into view; rows are drawn from a
+  windowed section model, and diffs / highlights sit in 64-entry
+  caches. Viewed marks persist in KV (`git/review/viewed`) per repo,
+  target and path. PR reviews diff the merge base against the PR head,
+  fetching `pull/<n>/head` when the head commit isn't local.
+- **Git default view: PRs, Stashes and a Preview.** The mostly-empty
+  Diff pane is now three panes: open PRs with check status (`gh pr
+  list`, refreshed with the tab at most once a minute or on `R`; a
+  missing `gh` is one line in the pane), the stash list, and a Preview
+  of the first screenful of the diff under the Status / Log cursor
+  (unfolded; `D` still focuses it and its old keys still work). `O` /
+  `Z` focus the PR / stash panes. The Status title now reads `staged N
+  | unstaged M | untracked K` plus `ahead A behind B` with an upstream.
+
+### Changed
+
+- **Git: `Enter` on a Status file or a Log commit opens the review
+  view** instead of loading the Diff pane and focusing it; the Preview
+  pane already shows that diff as the cursor moves.
+
 ## [3.5.0] — 2026-09-27
 
 ### Added

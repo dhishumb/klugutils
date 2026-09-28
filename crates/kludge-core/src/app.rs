@@ -365,6 +365,7 @@ impl App {
             rt.clone(),
             config.clone(),
             ctx.clone(),
+            kv.clone(),
         )));
         #[cfg(feature = "tab-db")]
         tabs.push(Box::new(DbTab::new(kv.clone(), index.clone(), rt.clone())));
@@ -2870,6 +2871,30 @@ mod glyph_guard_tests {
             out.push(("git:commit".into(), buf));
             press(&mut app, KeyCode::Esc, NONE);
             type_str(&mut app, ":q!\n");
+
+            // The review view: a Status file (the staged README ->
+            // a staged work-tree review), a Log commit (the root
+            // commit), and that review with a file collapsed.
+            press(&mut app, KeyCode::Char('S'), NONE);
+            press(&mut app, KeyCode::Enter, NONE);
+            let buf = settle(&mut app, 5, |t| {
+                t.contains("review: staged") && t.contains("staged line")
+            });
+            out.push(("git:review-worktree".into(), buf));
+            press(&mut app, KeyCode::Char('q'), NONE);
+            press(&mut app, KeyCode::Char('L'), NONE);
+            press(&mut app, KeyCode::Enter, NONE);
+            let buf = settle(&mut app, 5, |t| {
+                t.contains("review: commit") && t.contains("fn main")
+            });
+            out.push(("git:review-commit".into(), buf));
+            press(&mut app, KeyCode::Char('z'), NONE);
+            press(&mut app, KeyCode::Char('c'), NONE);
+            out.push((
+                "git:review-collapsed".into(),
+                settle(&mut app, 1, |t| t.contains("[+]")),
+            ));
+            press(&mut app, KeyCode::Char('q'), NONE);
         }
 
         // HTTP: a collection, a request with a URL (query params) and

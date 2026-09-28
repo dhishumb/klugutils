@@ -82,7 +82,11 @@ A single binary with (eight tabs as of v1.0.0):
   DAP step-debug (breakpoints, multi-thread, vscode-js-debug
   parent/child sessions).
 - **Git tab** — lazygit-flavored repo browser: branches, status, log,
-  colored foldable diff. Hunk-level staging (`s`/`u` in diff),
+  open PRs, stashes and a diff preview. `Enter` on a file, commit, PR
+  or stash opens a full-tab **review view** (file list with viewed
+  marks, collapsible per-file diffs with both line numbers, word-level
+  highlights, syntax colour, expandable context, hunk / line staging).
+  Hunk-level staging (`s`/`u` in the preview),
   stash management (`T`), blame popup (`gb`), conflict resolution
   UI (`M` on a `U/U` file), interactive rebase (`I` in Log:
   `p`/`s`/`f`/`d` + `J`/`K` reorder + `x` execute, `Y`/`N` for
@@ -803,21 +807,26 @@ code units (LSP) on every boundary, so source with non-BMP characters
 
 lazygit-flavored repo browser. Header shows the active repo and
 current branch; three columns stack Branches + Log on the left, Status
-in the middle, colored foldable Diff on the right.
+in the middle, and **PRs / Stashes / Preview** on the right. The
+Status title carries `staged N | unstaged M | untracked K` and, with an
+upstream, `ahead A behind B`. The PR pane lists open PRs with their
+check status (`gh pr list`, refreshed at most once a minute or on `R`;
+without `gh` it says so in one line). The Preview shows the first
+screenful of the diff under the Status / Log cursor.
 
 | Key                  | Action                                  |
 | -------------------- | --------------------------------------- |
 | `r` / `R`            | Open repo dropdown / refresh            |
-| `B` / `S` / `L` / `D`| Focus Branches / Status / Log / Diff    |
+| `B` / `S` / `L` / `D`| Focus Branches / Status / Log / Preview |
+| `O` / `Z`            | Focus PRs / Stashes                     |
 | `j` / `k`            | Move cursor in the focused pane         |
-| `Enter` (Status)     | Show diff in the Diff pane              |
-| `Enter` (Log)        | Run `git show` for the selected commit  |
+| `Enter` (Status / Log / PRs / Stashes) | Open the **review view** on that file / commit / PR / stash |
 | `Enter` (Branches)   | Check out the selected branch (`y/N` if dirty) |
 | `s` / `u` / `d`      | Stage / unstage / discard (Status pane) |
-| `s` / `u` (in Diff)  | **Hunk-level** stage / unstage of the current diff hunk (uses `git apply --cached`) |
-| `]` / `[` (in Diff)  | Next / previous hunk                    |
+| `s` / `u` (in Preview) | **Hunk-level** stage / unstage of the current diff hunk (uses `git apply --cached`) |
+| `]` / `[` (in Preview) | Next / previous hunk                  |
 | `za` / `zM` / `zR`   | Toggle fold under cursor / fold all / unfold all |
-| `gb` (in Diff)       | **Blame** popup for the file under the cursor (`git blame --date=short`) |
+| `gb` (in Preview)    | **Blame** popup for the file under the cursor (`git blame --date=short`) |
 | `A` / `U`            | Stage all / unstage all                 |
 | `c`                  | Commit — inline kludge-editor on `.git/COMMIT_EDITMSG`; `:wq` runs `git commit -F`, `:q!` aborts |
 | `T`                  | **Stash** popup (list / new / apply / pop / drop) |
@@ -889,6 +898,35 @@ everything (`git restore --staged .`).
 
 The body editor uses an HTML-comment template — lines starting with
 `<` or `#` are stripped before submit, and an empty body aborts.
+
+### Review view (`Enter`)
+
+`Enter` on a Status file, a Log commit, a PR or a stash replaces the
+tab with a review: the changed files on the left (`[x]` viewed, status
+letter, `+added -deleted`) and, on the right, every file's diff as a
+collapsible section — `[-] path +a -d` header, old and new line
+numbers, only the changed words brightened, syntax colour, unchanged
+stretches folded to `... N unchanged lines`. The current file's header
+stays pinned at the top. Diffs are computed in-process, only for the
+files you're looking at, so a 200-file PR opens instantly. Viewed
+marks are saved, so a PR resumed tomorrow shows what's left.
+
+| Key (in the review)  | Action                                        |
+| -------------------- | --------------------------------------------- |
+| `j` / `k`, `J` / `K` | Row / next-previous hunk                      |
+| `]f` / `[f`          | Next / previous file                          |
+| `zc` / `zo` / `za`, `zM` / `zR` | Collapse / expand / toggle this file, all files |
+| `x` / `X`            | 20 more lines of context / no folds in this file |
+| `v`                  | Mark viewed and jump to the next unviewed file |
+| `/`, `n` / `N`       | Search the diff                               |
+| `o` / `y`            | Open in the Editor at this line / yank the line |
+| `s` / `u`, `V`       | Stage / unstage the hunk or the selected lines (work-tree reviews) |
+| `h` / `l`            | File list / diff                              |
+| `q` / `Esc`          | Close                                         |
+
+A PR review diffs the merge base against the PR head; if the head
+commit isn't local yet, kludge runs `git fetch origin pull/<n>/head`
+(objects only — no branch is created or moved).
 
 Out of v1 scope: per-line inline review comments from the Diff pane
 (needs a diff-position → GitHub-position mapping), suggestion-block

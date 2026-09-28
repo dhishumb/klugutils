@@ -160,6 +160,35 @@ pub enum GitOutcome {
     /// (creation time ascending). The UI groups by path + position
     /// and renders threads via `in_reply_to`.
     PrReviewThreads { number: u64, comments: Vec<PrReviewComment> },
+    /// Open PRs for the default view's PR pane (`gh pr list --json`).
+    PrPane(Result<Vec<Pr>, String>),
+    /// `git stash list` for the always-visible Stashes pane.
+    StashPane(Vec<Stash>),
+    /// `(ahead, behind)` of the current branch vs its upstream.
+    AheadBehind(Option<(u32, u32)>),
+    /// The review view's file list (numstat + viewed marks). `token`
+    /// names the review it was fetched for; stale ones are dropped.
+    ReviewListed {
+        token: u64,
+        result: Result<crate::review::Listing, String>,
+    },
+    /// Computed diffs for some of the review's files: `(file index,
+    /// section generation, diff)`.
+    ReviewDiffs {
+        token: u64,
+        diffs: Vec<(
+            usize,
+            u32,
+            Result<std::sync::Arc<crate::review::FileDiff>, String>,
+        )>,
+    },
+    /// A review-view stage / unstage finished; carries the file's
+    /// re-listed entry (None when it no longer differs).
+    ReviewApplied {
+        token: u64,
+        file: usize,
+        result: Result<(String, Option<crate::review::FileEntry>), String>,
+    },
 }
 
 /// One commit in a planned interactive-rebase batch.
@@ -498,6 +527,52 @@ pub struct Pr {
     pub author: PrAuthor,
     #[serde(default)]
     pub state: String,
+    /// Target branch (`baseRefName`); only `pr_list_json` asks for it.
+    #[serde(rename = "baseRefName", default)]
+    pub base_ref: String,
+    /// Head commit (`headRefOid`); only `pr_list_json` asks for it.
+    #[serde(rename = "headRefOid", default)]
+    pub head_oid: String,
+    /// Raw `statusCheckRollup` entries; see [`check_summary`].
+    #[serde(rename = "statusCheckRollup", default)]
+    pub checks: Vec<serde_json::Value>,
+}
+
+/// One-word check status for a PR's `statusCheckRollup`: `fail` if any
+/// check failed, `pend` while any is running, `pass` when all passed,
+/// `-` when there are none.
+pub fn check_summary(checks: &[serde_json::Value]) -> &'static str {
+    if checks.is_empty() {
+        return "-";
+    }
+    let mut pending = false;
+    for c in checks {
+        let get = |k: &str| {
+            c.get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_uppercase()
+        };
+        let (status, conclusion, state) = (get("status"), get("conclusion"), get("state"));
+        let failed = |s: &str| {
+            matches!(
+                s,
+                "FAILURE"
+                    | "ERROR"
+                    | "TIMED_OUT"
+                    | "CANCELLED"
+                    | "ACTION_REQUIRED"
+                    | "STARTUP_FAILURE"
+            )
+        };
+        if failed(&conclusion) || failed(&state) {
+            return "fail";
+        }
+        let running = (!status.is_empty() && status != "COMPLETED")
+            || matches!(state.as_str(), "PENDING" | "EXPECTED");
+        pending |= running;
+    }
+    if pending { "pend" } else { "pass" }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -595,6 +670,229 @@ pub async fn pr_list(repo: PathBuf) -> Result<Vec<Pr>, String> {
         ));
     }
     serde_json::from_slice::<Vec<Pr>>(&out.stdout).map_err(|e| format!("parse gh json: {e}"))
+}
+
+/// `gh pr list` for the default view's PR pane: open PRs with check
+/// status. `program` is `gh` outside tests. A missing binary comes back
+/// as a one-line message, never a hang.
+pub async fn pr_list_json(program: &str, repo: PathBuf) -> Result<Vec<Pr>, String> {
+    let fut = Command::new(program)
+        .args([
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--json",
+            "number,title,author,statusCheckRollup,headRefName,baseRefName,headRefOid",
+            "--limit",
+            "30",
+        ])
+        .current_dir(&repo)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = match tokio::time::timeout(std::time::Duration::from_secs(20), fut).await {
+        Err(_) => return Err("gh pr list timed out".into()),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("gh not found - install the GitHub CLI to list PRs here".into());
+        }
+        Ok(Err(e)) => return Err(format!("spawn gh: {e}")),
+        Ok(Ok(o)) => o,
+    };
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let first = err
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("failed");
+        return Err(format!("gh: {}", first.trim()));
+    }
+    parse_pr_list(&out.stdout)
+}
+
+/// Parse `gh pr list --json` output.
+pub fn parse_pr_list(bytes: &[u8]) -> Result<Vec<Pr>, String> {
+    serde_json::from_slice::<Vec<Pr>>(bytes).map_err(|e| format!("parse gh json: {e}"))
+}
+
+/// `(ahead, behind)` of HEAD against its upstream, or `None` without one.
+pub async fn ahead_behind(repo: PathBuf) -> Option<(u32, u32)> {
+    let out = run_git(
+        &repo,
+        &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+    )
+    .await
+    .ok()?;
+    let mut it = out.split_whitespace();
+    let behind = it.next()?.parse().ok()?;
+    let ahead = it.next()?.parse().ok()?;
+    Some((ahead, behind))
+}
+
+/// `git diff --raw --numstat` with `args` (the review listing): one call
+/// for every file's status, blob ids and counts.
+pub async fn numstat(repo: &Path, args: &[String]) -> Result<String, String> {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--raw",
+            "--numstat",
+            "-M",
+            "--no-abbrev",
+            "--no-color",
+        ])
+        .args(args)
+        .current_dir(repo)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("spawn git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Untracked, non-ignored files (`git ls-files --others --exclude-standard`).
+pub async fn untracked(repo: &Path) -> Result<Vec<String>, String> {
+    let out = run_git(
+        &repo.to_path_buf(),
+        &[
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+        ],
+    )
+    .await?;
+    Ok(out
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Whether `rev` resolves (`git rev-parse --verify -q`).
+pub async fn rev_ok(repo: &Path, rev: &str) -> bool {
+    run_git(&repo.to_path_buf(), &["rev-parse", "--verify", "-q", rev])
+        .await
+        .is_ok()
+}
+
+/// The full id `rev` resolves to.
+pub async fn rev_parse(repo: &Path, rev: &str) -> Result<String, String> {
+    Ok(
+        run_git(&repo.to_path_buf(), &["rev-parse", "--verify", rev])
+            .await?
+            .trim()
+            .to_string(),
+    )
+}
+
+/// Blob contents for `oids`, in order, via one `git cat-file --batch`.
+/// A missing object comes back `None`.
+pub async fn show_blobs(repo: &Path, oids: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+    use tokio::io::AsyncWriteExt;
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut child = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .current_dir(repo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("spawn git cat-file: {e}"))?;
+    let mut input = String::new();
+    for o in oids {
+        input.push_str(o);
+        input.push('\n');
+    }
+    let mut stdin = child.stdin.take().ok_or("cat-file stdin")?;
+    let writer = tokio::spawn(async move {
+        let _ = stdin.write_all(input.as_bytes()).await;
+    });
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("git cat-file: {e}"))?;
+    let _ = writer.await;
+    parse_cat_file_batch(&out.stdout, oids.len())
+}
+
+fn parse_cat_file_batch(mut b: &[u8], n: usize) -> Result<Vec<Option<Vec<u8>>>, String> {
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let nl = b
+            .iter()
+            .position(|&c| c == b'\n')
+            .ok_or("cat-file: short output")?;
+        let header = String::from_utf8_lossy(&b[..nl]).into_owned();
+        b = &b[nl + 1..];
+        if header.ends_with(" missing") || header.ends_with(" ambiguous") {
+            out.push(None);
+            continue;
+        }
+        let size: usize = header
+            .rsplit(' ')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("cat-file: bad header {header:?}"))?;
+        if b.len() < size {
+            return Err("cat-file: truncated blob".into());
+        }
+        out.push(Some(b[..size].to_vec()));
+        b = b.get(size + 1..).unwrap_or(&[]);
+    }
+    Ok(out)
+}
+
+/// Resolve a PR to `(merge-base, head)` commit ids. Uses `head_oid` when
+/// the object is already local, otherwise fetches `pull/<n>/head` from
+/// `origin` (objects and `FETCH_HEAD` only; no branch changes).
+pub async fn resolve_pr_range(
+    repo: &Path,
+    number: u64,
+    base_ref: &str,
+    head_oid: &str,
+) -> Result<(String, String), String> {
+    let rp = repo.to_path_buf();
+    let head = if !head_oid.is_empty() && rev_ok(repo, &format!("{head_oid}^{{commit}}")).await {
+        head_oid.to_string()
+    } else {
+        run_git(
+            &rp,
+            &["fetch", "-q", "origin", &format!("pull/{number}/head")],
+        )
+        .await?;
+        rev_parse(repo, "FETCH_HEAD").await?
+    };
+    let base_name = if base_ref.is_empty() {
+        detect_default_base(repo).unwrap_or_else(|| "main".into())
+    } else {
+        base_ref.to_string()
+    };
+    let mut base = None;
+    for cand in [format!("origin/{base_name}"), base_name.clone()] {
+        if let Ok(mb) = run_git(&rp, &["merge-base", &cand, &head]).await {
+            base = Some(mb.trim().to_string());
+            break;
+        }
+    }
+    let base = base.ok_or_else(|| format!("PR #{number}: no merge base with {base_name}"))?;
+    Ok((base, head))
 }
 
 /// `gh pr view <n>` for one PR.

@@ -3,8 +3,159 @@
 A lazygit-style browser for any repo configured under `[git]
 repos`. The header shows the active repo and current branch; three
 columns stack Branches + Log on the left, Status in the middle, and
-a Diff pane on the right (a colored `DiffView` with vim-style hunk
-folding).
+PRs / Stashes / Preview on the right. `Enter` on a Status file, Log
+commit, PR or stash opens the full-tab **review view** (`src/review/`).
+
+## Default view
+
+- **Status** (middle): the title carries the worktree summary and
+  ahead/behind — ` Status  staged N | unstaged M | untracked K | ahead
+  A behind B ` (the ahead/behind part only with an upstream; a pane too
+  narrow for it gets ` Status  S1 U2 ?3 ^A vB `).
+- **PRs** (right, top): `gh pr list --json number,title,author,
+  statusCheckRollup,headRefName,baseRefName,headRefOid` via
+  `cmd::pr_list_json`, rows `#N pass|fail|pend|- title @author`
+  (`cmd::check_summary`). Runs on the worker as part of every
+  `GitOp::Refresh`, throttled to once a minute (`pr_refresh_due`);
+  `R` forces it. Not counted in `in_flight`, so a slow network never
+  pins the header's `loading...`. Without `gh` the pane says `gh not
+  found - install the GitHub CLI to list PRs here`; other failures
+  show `gh: <first stderr line>`. 20 s timeout.
+- **Stashes** (right, middle): `git stash list` on every refresh.
+- **Preview** (right, fills): the existing `DiffView`, now unfolded by
+  default, showing the first screenful of the Status file's / Log
+  commit's diff. It follows the cursor through the same 120 ms
+  debounced auto-load as before. `D` still focuses it and every old
+  Diff-pane key (`]`/`[`, `s`/`u` hunk staging, `za`/`zM`/`zR`, `gb`)
+  still works there.
+- `O` / `Z` focus the PRs / Stashes panes; `h` goes back to Status.
+  `H` / `T` still open the PR / stash popups (create / approve /
+  comment / threads; new / apply / pop / drop).
+
+## Review view (`src/review/`)
+
+A `ReviewUi` overlay, like `BlameUi` / `RebaseUi`, that takes the whole
+tab body and captures input. Opened with a `ReviewTarget`:
+
+| Target | From | Diff |
+| ------ | ---- | ---- |
+| `Worktree { staged: false }` | `Enter` on an unstaged Status file | index vs work tree (+ untracked files) |
+| `Worktree { staged: true }` | `Enter` on a staged-only Status file | HEAD vs index |
+| `Commit(sha)` | `Enter` in Log | first parent (empty tree for a root) vs commit |
+| `Range { base, head, pr }` | `Enter` in PRs | merge base vs head; the worker resolves both (`cmd::resolve_pr_range`: `headRefOid` if local, else `git fetch -q origin pull/<n>/head`) |
+| `Stash(n)` | `Enter` in Stashes | `stash@{n}^1` vs `stash@{n}` |
+
+Left: file list (32 cols): `[x] M path +a -d`, tail-shortened with
+`...`. Right: every file as a **section** — `[-] path  +a -d` header
+(`[+]` collapsed), then its rows: `old new marker text`, unchanged
+regions folded to `... N unchanged lines`, the current file's header
+sticky at the top of the column.
+
+Modules: `model.rs` (section model), `diff.rs` (listing, fetching,
+`similar` diff, highlight pass, staging patches), `render.rs`
+(unified renderer), `viewed.rs` (KV persistence), `mod.rs`
+(`ReviewUi`, `ReviewTarget`, keys -> `Cmd`s).
+
+### Section model
+
+- `FileEntry` — one `git diff --raw --numstat -M --no-abbrev` entry
+  (status, paths, counts, `Side`s: `Empty` / `Blob(oid)` /
+  `Worktree(path)`). One call lists every file, so a 200-file target
+  lists in milliseconds; untracked files come from `git ls-files
+  --others --exclude-standard`.
+- `FileDiff` — `old` / `new` `Text` (an `Arc<str>` + line index), the
+  `Run`s (`Equal { old, new, len }` / `Change { old, old_len, new,
+  new_len }`) from a line-level `similar` Myers diff over lines *with*
+  their `\n` (so a missing final newline is a change), git-style
+  `Hunk`s (changes closer than 6 lines share one; 3 lines of context),
+  and optional `Highlight`s. `Arc` rather than `Rc` because it is built
+  on the worker and crosses the channel.
+- `Section` — entry + fold state (collapsed, per-equal-run reveal,
+  expand-all) laid out as a few `Seg`ments (`Header`, `Note`, `Lines
+  { run, from, len }`, `Fold { run, from, hidden }`). A segment covers
+  any number of rows, so a 20k-row added file is two segments.
+- `Document` — the sections plus prefix offsets. `Document::rows(start,
+  n)` is the **windowed row iterator**: it maps each global row to
+  `(section, local)` by binary search and the section's row by binary
+  search over its segments, producing only the `n` rows asked for (the
+  `built` counter proves it). `render.rs` draws straight from it; no
+  `Vec<Line>` for the whole review exists.
+- Cursor and scroll are anchored `(section, local row)`, so a file
+  above that finishes loading doesn't move them.
+
+Word-level highlighting pairs removed row `k` with added row `k` of the
+same change run; each pair is tokenised (identifier runs, whitespace
+runs, single punctuation) and diffed with `similar`, and only the
+changed tokens get the bright background. Folds come from the full
+texts: `x` on a fold reveals 20 more lines each side, `X` removes the
+current file's folds.
+
+### Threading and caches
+
+Everything runs on the tab's worker and comes back as `GitOutcome`s
+(`ReviewListed`, `ReviewDiffs`, `ReviewApplied`) merged in `poll`;
+`render` only lays out cached rows. Results carry the review `token`
+and each section's `generation`, so stale ones are dropped.
+
+- Opening fetches the listing, then diffs the selected file plus one
+  before and two after; after that, whatever is on screen once the
+  in-flight batch lands (`ReviewUi::refresh_visible`). A diff still
+  pending after 200 ms shows `... diffing` (`tick` asks for that one
+  redraw).
+- Diffs arrive uncoloured first; a second worker pass highlights each
+  side once with `kludge_buffer::syntax::highlight_text` (sides over
+  512 KiB stay plain) and the section is swapped in place.
+- `review::Caches`: diffs keyed `(old BlobKey, new BlobKey)`, highlights
+  keyed by `BlobKey` — `Oid(blob)` for object-store sides, `Work { path,
+  mtime_ns, len }` for work-tree files — 64-entry LRUs each. Blobs are
+  read in one `git cat-file --batch` per request.
+- At most 64 sections keep their texts (`RESIDENT_CAP`); farther ones
+  drop them but keep their layout, and reload when scrolled back to.
+
+### Staging
+
+`s` (unstaged review) / `u` (staged review) turn the hunk under the
+cursor — or the `V` line selection inside one hunk — into a unified
+patch (`diff::hunk_patch`, hand-built so a subset of rows works) and
+run `git apply --cached [--reverse]`, then re-list that one file
+(`diff::relist`, its index blob changed) and re-diff it. A partial
+selection keeps unselected removals as context going forward (and
+unselected additions as context in reverse), and interleaves the
+selected pairs so `b -> B` lands where `b` was.
+
+### Viewed marks
+
+Per `(repo root, target id, path)`; stored in KV table
+`git/review/viewed` as one row per `(repo root, target id)` whose value
+is the JSON list of viewed paths (one `get` per open). Target ids:
+`worktree:unstaged`, `worktree:staged`, `commit:<sha>`, `pr#<n>`,
+`range:<base>..<head>`, `stash@{n}`. Loaded on the worker; the tab
+mirrors them in memory (`viewed_mem`) so a reopen doesn't race the
+write it just queued.
+
+### Review keys
+
+| Key | Action |
+| --- | ------ |
+| `j` / `k` | Row (file list or diff) |
+| `J` / `K` | Next / previous hunk (crosses files) |
+| `]f` / `[f` | Next / previous file; the list follows |
+| `g` / `G`, `PgUp` / `PgDn` | Top / bottom, page |
+| `zc` / `zo` / `za` | Collapse / expand / toggle the current file |
+| `zM` / `zR` | Collapse / expand every file |
+| `x` / `X` | More context on a fold / no folds in this file |
+| `/`, `n` / `N` | Search the diff |
+| `v` | Mark viewed, jump to the next unviewed file (toggles in the list) |
+| `o` | Open in the Editor at the new-side line (`TabAction::OpenAt`) |
+| `y` | Yank the line |
+| `s` / `u`, `V` | Stage / unstage the hunk or the selected lines |
+| `h` / `l`, `Enter` | File list / diff; `Enter` or `l` on a file jumps to it |
+| `c` (list) | Collapse / expand that file |
+| `R` | Re-list and re-diff |
+| `q` / `Esc` | Close (`Esc` first clears a `V` selection) |
+
+No Ctrl / Alt (the handler ignores both); `z`, `]`, `[` report their
+pending level through `Tab::which_key`.
 
 ## Following the previous tab's repo
 
@@ -34,19 +185,19 @@ redraw, instead of sitting on `Loading...` until the next keypress.
 | -------------- | --------------------------------------- |
 | `r`            | Open the repo dropdown                  |
 | `R`            | Refresh status / branches / log         |
-| `B` / `S` / `L` / `D` | Focus Branches / Status / Log / Diff |
+| `B` / `S` / `L` / `D` | Focus Branches / Status / Log / Preview |
+| `O` / `Z`      | Focus PRs / Stashes                     |
 | `j` / `k`      | Move cursor in the focused pane         |
-| `Enter` (Status) | Show diff in the Diff pane (auto-focuses it) |
-| `Enter` (Log)  | Run `git show` for the selected commit (auto-focuses Diff) |
+| `Enter` (Status / Log / PRs / Stashes) | Open the review view on that file / commit / PR / stash |
 
-## Diff pane (colored, foldable)
+## Preview pane (the old Diff pane)
 
 A custom renderer — not the kludge `Buffer` — so each line gets
 explicit colors (green `+`, red `-`, cyan `@@`, magenta
 `diff --git`, dim context, yellow `commit <sha>` for `git show`).
-Hunks default to **all folded**: the pane reads like a table of
-contents — file headers + `@@` lines + per-hunk `+ +N -M`
-summaries — and the user expands what's interesting.
+Hunks start **unfolded** (it's a preview); `zM` folds them all into a
+table of contents — file headers + `@@` lines + per-hunk `+ +N -M`
+summaries.
 
 | Key                     | Action                                |
 | ----------------------- | ------------------------------------- |
@@ -135,7 +286,7 @@ injecting the planner's todo file (`.git/kludge-rebase-todo`) and
 
 ## Blame view
 
-`gb` in the Diff pane opens a popup showing
+`gb` in the Preview pane opens a popup showing
 `git blame --date=short` for the file under the cursor.
 Identifies the file by walking backward from the cursor to the
 nearest `diff --git a/… b/…` header. `j` / `k` navigate; `g` / `G`

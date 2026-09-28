@@ -32,8 +32,11 @@ one consistent interface:
   for step-debugging. Multi-buffer with arbitrary recursive splits.
   Inherits the host terminal's palette — no painted background.
 - **Tab 4 — Git.** lazygit-flavored browser: repo dropdown from
-  `[git] repos`, panes for branches / status / log / diff, inline
-  commit + push/pull + `gh` PR integration.
+  `[git] repos`, panes for branches / status / log, with PRs / stashes /
+  a diff preview on the right; inline commit + push/pull + `gh` PR
+  integration. `Enter` on a file, commit, PR or stash opens the
+  full-tab review view (file list + collapsible in-process diffs,
+  viewed marks, hunk / line staging).
 - **Tab 5 — DB.** Read-only browser over the embedded LanceDB plus
   vector-search over the coder index.
 - **Tab 6 — Notes (addon).** Markdown notes persisted as rows in the

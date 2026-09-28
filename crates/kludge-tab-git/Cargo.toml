@@ -9,12 +9,19 @@ license = "MIT"
 kludge-agents  = { path = "../kludge-agents", default-features = false }
 kludge-buffer  = { path = "../kludge-buffer" }
 kludge-config  = { path = "../kludge-config" }
+kludge-storage = { path = "../kludge-storage" }
 kludge-tab-api = { path = "../kludge-tab-api" }
 
 crossterm = "0.29.0"
 ratatui = "0.30.0"
-tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "process", "fs"] }
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "process", "fs", "time", "io-util"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.149"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 dirs = "5.0.1"
+# Review view: in-process line / word diffs (already in the tree via
+# kludge-core and kludge-tab-http).
+similar = "2"
+# Review view `y`: yank the line (already in the tree via the editor /
+# explorer tabs).
+arboard = "3"

@@ -63,6 +63,7 @@ search (`v`).
 | [Files tab](guides/files.md)                | Three-pane explorer, marks, previews, editor    |
 | [HTTP tab](guides/http.md)                  | HTTP client (REST + GraphQL + WebSocket) with LanceDB persistence |
 | [Notes tab](guides/notes.md)                | Markdown notebook · wiki-links · backlinks · attachments |
+| [Git tab](guides/git.md)                    | Status / log / PRs / stashes, the review view, staging |
 | [Chat & agents](guides/chat.md)             | Configure agents, route, broadcast, !apply, !tree |
 | [Coding-agent loop](guides/coder.md)        | `!agent` decompose → generate → apply → test → review (incl. multi-hop, `!resume`, AST lints, `!plan-deps`) |
 | [Repo indexing](guides/indexing.md)         | `!index` / `!search` / `!tree` over the local repo |

@@ -6,9 +6,10 @@
 //! also edited in the inline modal).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -22,9 +23,16 @@ use ratatui::{
 
 use kludge_buffer::{Buffer, EditOutcome};
 use kludge_config::Config;
-use kludge_tab_api::{Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabRole};
+use kludge_storage::KvStore;
+use kludge_tab_api::{
+    Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabAction, TabRole, WhichKeySheet,
+    which_key_rows,
+};
 
 mod git;
+mod review;
+
+use review::{Cmd as ReviewCmd, FileDiff, FileEntry, Listing, PrRef, ReviewTarget, ReviewUi};
 
 use git::{
     Branch, Commit, FileStatus, GitOp, GitOutcome, Pr, PrDetail, Repo, StatusKind,
@@ -33,6 +41,24 @@ use git::{
 };
 
 const LOG_COUNT: usize = 50;
+/// The PR pane re-runs `gh pr list` at most this often (or on `R`).
+const PR_REFRESH_EVERY: Duration = Duration::from_secs(60);
+
+/// State of the default view's PR pane.
+#[derive(Default)]
+struct PrPane {
+    list: Vec<Pr>,
+    cursor: usize,
+    error: Option<String>,
+    last: Option<Instant>,
+    fetching: bool,
+}
+
+/// Whether the PR pane should run `gh pr list` now: never while one is
+/// running, always when forced (`R`), else once per [`PR_REFRESH_EVERY`].
+fn pr_refresh_due(last: Option<Instant>, now: Instant, forced: bool, fetching: bool) -> bool {
+    !fetching && (forced || last.is_none_or(|t| now.duration_since(t) >= PR_REFRESH_EVERY))
+}
 
 pub struct GitTab {
     rt: tokio::runtime::Handle,
@@ -119,6 +145,27 @@ pub struct GitTab {
     /// agent layer when drafting commit / PR bodies so the agent runs
     /// where the user is.
     ctx: SessionCtx,
+    /// Full-tab review view. `Enter` on a Status file, Log commit, PR
+    /// or stash opens it; `q` closes.
+    review: Option<ReviewUi>,
+    /// Bumped per review opened; results for older ones are dropped.
+    review_token: u64,
+    /// Diff + highlight caches shared with the worker (64-entry LRUs).
+    review_caches: Arc<review::Caches>,
+    /// Viewed marks already loaded this session, by (repo, target id),
+    /// so a reopen doesn't race the KV write it just queued.
+    viewed_mem: HashMap<(PathBuf, String), HashSet<String>>,
+    /// Viewed-mark persistence (`git/review/viewed`).
+    kv: Arc<dyn KvStore>,
+    /// Action for the shell (`o` in the review -> `OpenAt`).
+    pending_action: Option<TabAction>,
+    /// Default view: open PRs, stashes and ahead/behind.
+    pr_pane: PrPane,
+    stash_pane: Vec<crate::git::cmd::Stash>,
+    stash_cursor: usize,
+    ahead_behind: Option<(u32, u32)>,
+    /// The `gh` binary (tests point it at one that doesn't exist).
+    gh_program: &'static str,
 }
 
 /// State for the conflict-resolve popup (`M` in the Status pane on a
@@ -377,11 +424,21 @@ enum Pane {
     Branches,
     Status,
     Log,
+    /// The Preview pane (the old Diff pane; `D` still focuses it).
     Diff,
+    /// Open PRs (`O`).
+    Prs,
+    /// Stashes (`Z`).
+    Stashes,
 }
 
 impl GitTab {
-    pub fn new(rt: tokio::runtime::Handle, config: Arc<Config>, ctx: SessionCtx) -> Self {
+    pub fn new(
+        rt: tokio::runtime::Handle,
+        config: Arc<Config>,
+        ctx: SessionCtx,
+        kv: Arc<dyn KvStore>,
+    ) -> Self {
         let repos = discover_repos(&config.git.repos);
         let (tx, rx) = mpsc::channel();
         let mut tab = Self {
@@ -400,8 +457,8 @@ impl GitTab {
             focus: Pane::Status,
             last_left: Pane::Branches,
             diff: DiffView::new(
-                "(diff)",
-                "Select a file in Status (Enter) or a commit in Log (Enter) to view its diff.",
+                "(preview)",
+                "Move to a file in Status or a commit in Log to preview it; Enter opens the review.",
             ),
             dropdown_open: false,
             dropdown_cursor: 0,
@@ -421,6 +478,17 @@ impl GitTab {
             resolve: None,
             rebase: None,
             diff_g_pending: false,
+            review: None,
+            review_token: 0,
+            review_caches: Arc::new(review::Caches::new()),
+            viewed_mem: HashMap::new(),
+            kv,
+            pending_action: None,
+            pr_pane: PrPane::default(),
+            stash_pane: Vec::new(),
+            stash_cursor: 0,
+            ahead_behind: None,
+            gh_program: "gh",
         };
         if tab.repo_idx.is_some() {
             tab.dispatch(GitOp::Refresh);
@@ -439,8 +507,42 @@ impl GitTab {
             match self.rx.try_recv() {
                 Ok(outcome) => {
                     changed = true;
-                    self.in_flight = self.in_flight.saturating_sub(1);
+                    // The PR pane's `gh` call isn't counted: a slow
+                    // network shouldn't pin the header's `loading...`.
+                    if !matches!(outcome, GitOutcome::PrPane(_)) {
+                        self.in_flight = self.in_flight.saturating_sub(1);
+                    }
                     match outcome {
+                        GitOutcome::PrPane(r) => {
+                            self.pr_pane.fetching = false;
+                            match r {
+                                Ok(list) => {
+                                    self.pr_pane.list = list;
+                                    self.pr_pane.error = None;
+                                    clamp_cursor(&mut self.pr_pane.cursor, self.pr_pane.list.len());
+                                }
+                                Err(e) => {
+                                    self.pr_pane.list.clear();
+                                    self.pr_pane.error = Some(e);
+                                }
+                            }
+                        }
+                        GitOutcome::StashPane(list) => {
+                            self.stash_pane = list;
+                            clamp_cursor(&mut self.stash_cursor, self.stash_pane.len());
+                        }
+                        GitOutcome::AheadBehind(ab) => self.ahead_behind = ab,
+                        GitOutcome::ReviewListed { token, result } => {
+                            self.merge_review_listing(token, result)
+                        }
+                        GitOutcome::ReviewDiffs { token, diffs } => {
+                            self.merge_review_diffs(token, diffs)
+                        }
+                        GitOutcome::ReviewApplied {
+                            token,
+                            file,
+                            result,
+                        } => self.merge_review_applied(token, file, result),
                         GitOutcome::Refreshed { mut branches, status, commits } => {
                             // Pin the current branch to the top of the
                             // list. Rest stays in the order git emits
@@ -568,6 +670,11 @@ impl GitTab {
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
         }
+        if let Some(ui) = self.review.as_mut() {
+            changed |= ui.tick();
+            ui.refresh_visible();
+        }
+        self.pump_review();
         changed
     }
 
@@ -583,6 +690,7 @@ impl GitTab {
         self.in_flight = self.in_flight.saturating_add(1);
         match op {
             GitOp::Refresh => {
+                self.refresh_side_panes(&repo, false);
                 self.rt.spawn(async move {
                     let path = repo.path.clone();
                     let (b, s, c) = tokio::join!(
@@ -1543,8 +1651,13 @@ impl GitTab {
         self.branch_cursor = 0;
         self.status_cursor = 0;
         self.log_cursor = 0;
-        self.diff.set("(diff)", "Loading...");
+        self.diff.set("(preview)", "Loading...");
         self.last_status_msg = None;
+        self.review = None;
+        self.pr_pane = PrPane::default();
+        self.stash_pane.clear();
+        self.stash_cursor = 0;
+        self.ahead_behind = None;
         self.dispatch(GitOp::Refresh);
     }
 
@@ -2006,6 +2119,8 @@ impl GitTab {
             Pane::Branches => (&mut self.branch_cursor, self.branches.len()),
             Pane::Status => (&mut self.status_cursor, self.status.len()),
             Pane::Log => (&mut self.log_cursor, self.commits.len()),
+            Pane::Prs => (&mut self.pr_pane.cursor, self.pr_pane.list.len()),
+            Pane::Stashes => (&mut self.stash_cursor, self.stash_pane.len()),
             Pane::Diff => return,
         };
         if len == 0 {
@@ -2058,7 +2173,7 @@ impl GitTab {
         let next = match self.focus {
             Pane::Branches | Pane::Log => Pane::Status,
             Pane::Status => Pane::Diff,
-            Pane::Diff => Pane::Diff,
+            p @ (Pane::Diff | Pane::Prs | Pane::Stashes) => p,
         };
         self.set_focus(next);
     }
@@ -2067,7 +2182,7 @@ impl GitTab {
     /// Diff → Status → (whichever of Branches/Log was last focused).
     fn focus_left(&mut self) {
         let next = match self.focus {
-            Pane::Diff => Pane::Status,
+            Pane::Diff | Pane::Prs | Pane::Stashes => Pane::Status,
             Pane::Status => self.last_left,
             Pane::Branches | Pane::Log => self.focus,
         };
@@ -2085,6 +2200,341 @@ impl GitTab {
         }
     }
 }
+
+/// Default-view side panes and the review view.
+impl GitTab {
+    /// Stash list + ahead/behind (every refresh) and the PR list
+    /// (throttled; `force` for `R`). All on the worker.
+    fn refresh_side_panes(&mut self, repo: &Repo, force_prs: bool) {
+        let tx = self.tx.clone();
+        let path = repo.path.clone();
+        self.in_flight = self.in_flight.saturating_add(2);
+        self.rt.spawn(async move {
+            let (st, ab) =
+                tokio::join!(gitcmd::stash_list(path.clone()), gitcmd::ahead_behind(path));
+            let _ = tx.send(GitOutcome::StashPane(st.unwrap_or_default()));
+            let _ = tx.send(GitOutcome::AheadBehind(ab));
+        });
+        self.refresh_pr_pane(repo, force_prs);
+    }
+
+    fn refresh_pr_pane(&mut self, repo: &Repo, force: bool) {
+        let now = Instant::now();
+        if !pr_refresh_due(self.pr_pane.last, now, force, self.pr_pane.fetching) {
+            return;
+        }
+        self.pr_pane.last = Some(now);
+        self.pr_pane.fetching = true;
+        let tx = self.tx.clone();
+        let path = repo.path.clone();
+        let program = self.gh_program;
+        self.rt.spawn(async move {
+            let _ = tx.send(GitOutcome::PrPane(
+                gitcmd::pr_list_json(program, path).await,
+            ));
+        });
+    }
+
+    /// `R`: refresh everything, the PR pane included (unthrottled).
+    fn refresh_all(&mut self) {
+        if let Some(repo) = self.current_repo().cloned() {
+            self.refresh_pr_pane(&repo, true);
+        }
+        self.dispatch(GitOp::Refresh);
+        self.last_status_msg = Some("refreshing...".into());
+    }
+
+    /// Open the review view on `target`, with the cursor on `select`.
+    fn open_review(&mut self, target: ReviewTarget, select: Option<String>) {
+        let Some(repo) = self.current_repo().cloned() else {
+            self.last_status_msg = Some("no repo selected".into());
+            return;
+        };
+        self.review_token += 1;
+        let token = self.review_token;
+        let mut ui = ReviewUi::new(target.clone(), token, select);
+        let cached = self
+            .viewed_mem
+            .get(&(repo.path.clone(), target.id()))
+            .cloned();
+        if let Some(v) = &cached {
+            ui.viewed = v.clone();
+        }
+        self.review = Some(ui);
+        self.pending_auto_diff = None;
+        let tx = self.tx.clone();
+        let kv = self.kv.clone();
+        let load_viewed = cached.is_none();
+        self.in_flight = self.in_flight.saturating_add(1);
+        self.rt.spawn(async move {
+            let path = repo.path;
+            let result: Result<Listing, String> = async {
+                let mut target = target;
+                let mut range = None;
+                if let ReviewTarget::Range {
+                    base,
+                    head,
+                    pr: Some(p),
+                } = &mut target
+                    && base.is_empty()
+                {
+                    let (b, h) =
+                        gitcmd::resolve_pr_range(&path, p.number, &p.base_ref, &p.head_oid).await?;
+                    *base = b.clone();
+                    *head = h.clone();
+                    range = Some((b, h));
+                }
+                let files = review::diff::list(&path, &target).await?;
+                let viewed = if load_viewed {
+                    let (p2, id) = (path.clone(), target.id());
+                    Some(
+                        tokio::task::spawn_blocking(move || review::viewed::load(&*kv, &p2, &id))
+                            .await
+                            .unwrap_or_default(),
+                    )
+                } else {
+                    None
+                };
+                Ok(Listing {
+                    files,
+                    viewed,
+                    range,
+                })
+            }
+            .await;
+            let _ = tx.send(GitOutcome::ReviewListed { token, result });
+        });
+    }
+
+    fn merge_review_listing(&mut self, token: u64, result: Result<Listing, String>) {
+        let Some(repo) = self.current_repo().map(|r| r.path.clone()) else {
+            return;
+        };
+        let Some(ui) = self.review.as_mut().filter(|u| u.token == token) else {
+            return;
+        };
+        match result {
+            Ok(l) => {
+                if let Some(v) = &l.viewed {
+                    self.viewed_mem.insert((repo, ui.target.id()), v.clone());
+                }
+                ui.apply_listing(l);
+            }
+            Err(e) => ui.fail(e),
+        }
+    }
+
+    fn merge_review_diffs(
+        &mut self,
+        token: u64,
+        diffs: Vec<(usize, u32, Result<Arc<FileDiff>, String>)>,
+    ) {
+        let Some(ui) = self.review.as_mut().filter(|u| u.token == token) else {
+            return;
+        };
+        let need = ui.merge_diffs(diffs);
+        let jobs = ui.highlight_jobs(&need);
+        if jobs.is_empty() {
+            return;
+        }
+        let Some(repo) = self.current_repo().map(|r| r.path.clone()) else {
+            return;
+        };
+        let (tx, caches) = (self.tx.clone(), self.review_caches.clone());
+        self.in_flight = self.in_flight.saturating_add(1);
+        self.rt.spawn(async move {
+            let gens: HashMap<usize, u32> = jobs.iter().map(|(i, g, _, _)| (*i, *g)).collect();
+            let work = jobs.into_iter().map(|(i, _, e, d)| (i, e, d)).collect();
+            let done = review::diff::highlight(repo, work, caches).await;
+            let diffs = done.into_iter().map(|(i, r)| (i, gens[&i], r)).collect();
+            let _ = tx.send(GitOutcome::ReviewDiffs { token, diffs });
+        });
+    }
+
+    fn merge_review_applied(
+        &mut self,
+        token: u64,
+        file: usize,
+        result: Result<(String, Option<FileEntry>), String>,
+    ) {
+        match result {
+            Ok((msg, entry)) => {
+                if let Some(ui) = self.review.as_mut().filter(|u| u.token == token) {
+                    ui.message = Some(msg);
+                    ui.refresh_entry(file, entry);
+                }
+                self.dispatch(GitOp::Refresh);
+            }
+            Err(e) => {
+                if let Some(ui) = self.review.as_mut().filter(|u| u.token == token) {
+                    ui.message = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Send the review's pending fetches to the worker.
+    fn pump_review(&mut self) {
+        let Some(ui) = self.review.as_mut() else {
+            return;
+        };
+        let jobs = ui.take_wanted();
+        if jobs.is_empty() {
+            return;
+        }
+        let token = ui.token;
+        let Some(repo) = self.current_repo().map(|r| r.path.clone()) else {
+            return;
+        };
+        let (tx, caches) = (self.tx.clone(), self.review_caches.clone());
+        self.in_flight = self.in_flight.saturating_add(1);
+        self.rt.spawn(async move {
+            let gens: HashMap<usize, u32> = jobs.iter().map(|(i, g, _)| (*i, *g)).collect();
+            let work = jobs.into_iter().map(|(i, _, e)| (i, e)).collect();
+            let done = review::diff::load_diffs(repo, work, caches).await;
+            let diffs = done.into_iter().map(|(i, r)| (i, gens[&i], r)).collect();
+            let _ = tx.send(GitOutcome::ReviewDiffs { token, diffs });
+        });
+    }
+
+    fn handle_review_key(&mut self, key: &KeyEvent) {
+        let Some(ui) = self.review.as_mut() else {
+            return;
+        };
+        let cmds = ui.handle_key(key);
+        for c in cmds {
+            self.run_review_cmd(c);
+        }
+        self.pump_review();
+    }
+
+    fn run_review_cmd(&mut self, cmd: ReviewCmd) {
+        let Some(repo) = self.current_repo().map(|r| r.path.clone()) else {
+            return;
+        };
+        match cmd {
+            ReviewCmd::Close => self.review = None,
+            ReviewCmd::Open { path, line } => {
+                self.pending_action = Some(TabAction::OpenAt {
+                    path: repo.join(path),
+                    line: Some(line),
+                    col: None,
+                });
+            }
+            ReviewCmd::Yank(text) => {
+                let msg = match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                    Ok(()) => "yanked the line".to_string(),
+                    Err(e) => format!("clipboard: {e}"),
+                };
+                if let Some(ui) = self.review.as_mut() {
+                    ui.message = Some(msg);
+                }
+            }
+            ReviewCmd::SaveViewed => {
+                let Some(ui) = self.review.as_ref() else {
+                    return;
+                };
+                let (id, set) = (ui.target.id(), ui.viewed.clone());
+                self.viewed_mem
+                    .insert((repo.clone(), id.clone()), set.clone());
+                let kv = self.kv.clone();
+                self.rt
+                    .spawn_blocking(move || review::viewed::save(&*kv, &repo, &id, &set));
+            }
+            ReviewCmd::Reload => {
+                let Some(ui) = self.review.as_ref() else {
+                    return;
+                };
+                let target = ui.target.clone();
+                let select = ui
+                    .doc
+                    .sections
+                    .get(ui.current_section())
+                    .map(|s| s.entry.path.clone());
+                self.open_review(target, select);
+            }
+            ReviewCmd::Stage {
+                file,
+                patch,
+                reverse,
+            } => {
+                let Some(ui) = self.review.as_ref() else {
+                    return;
+                };
+                let Some(entry) = ui.doc.sections.get(file).map(|s| s.entry.clone()) else {
+                    return;
+                };
+                let (target, token, tx) = (ui.target.clone(), ui.token, self.tx.clone());
+                self.in_flight = self.in_flight.saturating_add(1);
+                self.rt.spawn(async move {
+                    let result = async {
+                        let msg = gitcmd::apply_patch_cached(repo.clone(), patch, reverse).await?;
+                        let fresh = review::diff::relist(&repo, &target, &entry).await?;
+                        Ok((msg, fresh))
+                    }
+                    .await;
+                    let _ = tx.send(GitOutcome::ReviewApplied {
+                        token,
+                        file,
+                        result,
+                    });
+                });
+            }
+        }
+    }
+
+    /// `Enter` in the default view: open the review on what's under
+    /// the cursor of the focused pane.
+    fn open_review_for_focus(&mut self) {
+        match self.focus {
+            Pane::Status => {
+                if let Some(f) = self.status.get(self.status_cursor).cloned() {
+                    let staged = !f.is_unstaged() && f.is_staged();
+                    self.open_review(ReviewTarget::Worktree { staged }, Some(f.path));
+                }
+            }
+            Pane::Log => {
+                if let Some(c) = self.commits.get(self.log_cursor).cloned() {
+                    self.open_review(ReviewTarget::Commit(c.sha_short), None);
+                }
+            }
+            Pane::Prs => {
+                if let Some(p) = self.pr_pane.list.get(self.pr_pane.cursor).cloned() {
+                    let pr = PrRef {
+                        number: p.number,
+                        base_ref: p.base_ref,
+                        head_oid: p.head_oid,
+                    };
+                    self.open_review(
+                        ReviewTarget::Range {
+                            base: String::new(),
+                            head: String::new(),
+                            pr: Some(pr),
+                        },
+                        None,
+                    );
+                }
+            }
+            Pane::Stashes => {
+                if let Some(st) = self.stash_pane.get(self.stash_cursor) {
+                    self.open_review(ReviewTarget::Stash(st.idx), None);
+                }
+            }
+            Pane::Branches | Pane::Diff => {}
+        }
+    }
+}
+
+/// Chords the review view answers, for the which-key sheet.
+const REVIEW_CHORDS: &[(&str, &str)] = &[
+    ("z c", "collapse file"),
+    ("z o", "expand file"),
+    ("z a", "toggle file"),
+    ("z M", "collapse all files"),
+    ("z R", "expand all files"),
+    ("] f", "next file"),
+    ("[ f", "previous file"),
+];
 
 fn clamp_cursor(cursor: &mut usize, len: usize) {
     if len == 0 {
@@ -2222,6 +2672,13 @@ impl Tab for GitTab {
             render_error(frame, area, &err);
             return;
         }
+        if let Some(ui) = self.review.as_mut() {
+            review::render::render(ui, frame, area);
+            if self.body_modal.is_some() {
+                self.render_body_modal(frame, frame.area());
+            }
+            return;
+        }
 
         let v = Layout::vertical([
             Constraint::Length(1),
@@ -2258,7 +2715,8 @@ impl Tab for GitTab {
     }
 
     fn captures_input(&self) -> bool {
-        self.dropdown_open
+        self.review.is_some()
+            || self.dropdown_open
             || self.pending_confirm.is_some()
             || self.prs.is_some()
             || self.stashes.is_some()
@@ -2278,6 +2736,12 @@ impl Tab for GitTab {
         // to its inner kludge editor. Quit outcomes drive finalize.
         if self.body_modal.is_some() {
             self.handle_body_modal(event);
+            return;
+        }
+
+        // The review view takes every key while open.
+        if self.review.is_some() {
+            self.handle_review_key(key);
             return;
         }
 
@@ -2411,9 +2875,16 @@ impl Tab for GitTab {
                     self.set_focus(Pane::Log);
                     return;
                 }
+                KeyCode::Char('O') => {
+                    self.set_focus(Pane::Prs);
+                    return;
+                }
+                KeyCode::Char('Z') => {
+                    self.set_focus(Pane::Stashes);
+                    return;
+                }
                 KeyCode::Char('R') => {
-                    self.dispatch(GitOp::Refresh);
-                    self.last_status_msg = Some("refreshing...".into());
+                    self.refresh_all();
                     return;
                 }
                 KeyCode::Char('r') => {
@@ -2488,16 +2959,15 @@ impl Tab for GitTab {
                     self.dropdown_open = true;
                 }
             }
-            KeyCode::Char('R') => {
-                self.dispatch(GitOp::Refresh);
-                self.last_status_msg = Some("refreshing...".into());
-            }
+            KeyCode::Char('R') => self.refresh_all(),
             KeyCode::Char('h') | KeyCode::Left => self.focus_left(),
             KeyCode::Char('l') | KeyCode::Right => self.focus_right(),
             KeyCode::Char('B') => self.set_focus(Pane::Branches),
             KeyCode::Char('S') => self.set_focus(Pane::Status),
             KeyCode::Char('L') => self.set_focus(Pane::Log),
             KeyCode::Char('D') => self.set_focus(Pane::Diff),
+            KeyCode::Char('O') => self.set_focus(Pane::Prs),
+            KeyCode::Char('Z') => self.set_focus(Pane::Stashes),
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
             KeyCode::Char('s') => self.stage_at_cursor(),
@@ -2540,10 +3010,8 @@ impl Tab for GitTab {
             KeyCode::Char('N') => self.rebase_abort(),
             KeyCode::Enter => match self.focus {
                 Pane::Branches => self.checkout_at_cursor(),
-                Pane::Status | Pane::Log => {
-                    self.focused_diff_request();
-                    // Auto-focus Diff so the next j/k scrolls the result.
-                    self.focus = Pane::Diff;
+                Pane::Status | Pane::Log | Pane::Prs | Pane::Stashes => {
+                    self.open_review_for_focus()
                 }
                 Pane::Diff => {}
             },
@@ -2559,6 +3027,9 @@ impl Tab for GitTab {
                 (":wq / ZZ", "save & finish"),
                 (":q! / ZQ", "abort"),
             ];
+        }
+        if self.review.is_some() {
+            return review::KEYS.iter().take(12).copied().collect();
         }
         if self.dropdown_open {
             return vec![
@@ -2630,10 +3101,10 @@ impl Tab for GitTab {
             Pane::Status => vec![
                 ("h/l Left/Right", "panes"),
                 ("j/k", "cursor"),
+                ("Enter", "review the file's changes"),
                 ("s/u/d", "stage/unstage/discard"),
                 ("A/U", "stage all / unstage all"),
                 ("c", "commit"),
-                ("Enter", "diff"),
                 ("P/p", "push/pull"),
                 ("H/T", "PRs / stash"),
                 ("M", "resolve conflict"),
@@ -2652,7 +3123,7 @@ impl Tab for GitTab {
             Pane::Log => vec![
                 ("h/l Left/Right", "panes"),
                 ("j/k", "cursor"),
-                ("Enter", "git show"),
+                ("Enter", "review the commit"),
                 ("B", "-> Branches"),
                 ("c", "commit"),
                 ("I", "interactive rebase"),
@@ -2660,6 +3131,19 @@ impl Tab for GitTab {
                 ("P/p", "push/pull"),
                 ("H", "PRs (list/create)"),
                 ("r/R", "repo/refresh"),
+            ],
+            Pane::Prs => vec![
+                ("j/k", "select PR"),
+                ("Enter", "review the PR (base..head)"),
+                ("H", "PR popup (create / approve / comment)"),
+                ("R", "refresh (gh pr list)"),
+                ("h Left", "-> Status"),
+            ],
+            Pane::Stashes => vec![
+                ("j/k", "select stash"),
+                ("Enter", "review the stash"),
+                ("T", "stash popup (new / apply / pop / drop)"),
+                ("h Left", "-> Status"),
             ],
             Pane::Diff => vec![
                 ("j/k g/G PgDn/PgUp", "scroll"),
@@ -2681,11 +3165,27 @@ impl Tab for GitTab {
                     ("r", "Open the repo dropdown (j/k/Enter/Esc inside)"),
                     ("R", "Refresh status / branches / log for the active repo"),
                     ("h / l (Left / Right)", "Move pane focus geometrically (Branches/Log <-> Status <-> Diff). `h` from Status restores whichever left-column pane was last active."),
-                    ("B / S / L / D", "Direct shortcut: focus Branches, Status, Log, Diff"),
-                    ("j / k (Down / Up)", "Move cursor within the focused pane"),
-                    ("Enter (Status)", "Show diff in the Diff pane (auto-focuses it)"),
-                    ("Enter (Log)", "Run `git show` for the selected commit (auto-focuses Diff)"),
+                    ("B / S / L / D", "Direct shortcut: focus Branches, Status, Log, Preview"),
+                    ("O / Z", "Focus the PRs / Stashes pane (right column)"),
+                    (
+                        "j / k (Down / Up)",
+                        "Move cursor within the focused pane; the Preview follows Status / Log",
+                    ),
+                    (
+                        "Enter (Status)",
+                        "Review the working-tree (or staged) changes, cursor on that file",
+                    ),
+                    ("Enter (Log)", "Review the selected commit"),
+                    (
+                        "Enter (PRs)",
+                        "Review the PR (merge base..head); fetches pull/<n>/head if needed",
+                    ),
+                    ("Enter (Stashes)", "Review the selected stash"),
                 ],
+            },
+            HelpSection {
+                title: "Git tab - review view",
+                bindings: review::KEYS.to_vec(),
             },
             HelpSection {
                 title: "Git tab - staging & commit",
@@ -2769,6 +3269,24 @@ impl Tab for GitTab {
                 ],
             },
         ]
+    }
+
+    fn take_pending_action(&mut self) -> Option<TabAction> {
+        self.pending_action.take()
+    }
+
+    /// The review view's pending chord (`z`, `]`, `[`) for the shell's
+    /// which-key sheet; the tab captures input while it's open.
+    fn which_key(&self) -> Option<WhichKeySheet> {
+        let p = self.review.as_ref()?.pending()?;
+        let key = p.to_string();
+        Some(WhichKeySheet {
+            level: format!("git-review/{p}"),
+            title: format!("{p}  review"),
+            footer: "Esc  cancel".into(),
+            entries: which_key_rows(REVIEW_CHORDS, &[], &[key.as_str()]),
+            pin: false,
+        })
     }
 
     fn chat_context(&self) -> Option<ChatContext> {
@@ -2876,7 +3394,107 @@ impl GitTab {
         self.render_branches(frame, left[0]);
         self.render_log(frame, left[1]);
         self.render_status(frame, cols[1]);
-        self.render_diff(frame, cols[2]);
+
+        let pr_h = (self.pr_pane.list.len().max(1) as u16 + 2).min(8);
+        let st_h = (self.stash_pane.len().max(1) as u16 + 2).min(6);
+        let right = Layout::vertical([
+            Constraint::Length(pr_h),
+            Constraint::Length(st_h),
+            Constraint::Fill(1),
+        ])
+        .split(cols[2]);
+        self.render_pr_pane(frame, right[0]);
+        self.render_stash_pane(frame, right[1]);
+        self.render_diff(frame, right[2]);
+    }
+
+    fn render_pr_pane(&self, frame: &mut Frame, area: Rect) {
+        let focused = self.focus == Pane::Prs;
+        let p = &self.pr_pane;
+        let title = if p.list.is_empty() {
+            " PRs ".to_string()
+        } else {
+            format!(" PRs {} ", p.list.len())
+        };
+        let dim = Style::default().fg(Color::DarkGray);
+        let items: Vec<ListItem> = if let Some(e) = &p.error {
+            vec![ListItem::new(Span::styled(e.clone(), dim))]
+        } else if p.list.is_empty() {
+            let msg = if p.fetching {
+                "fetching open PRs..."
+            } else {
+                "no open PRs"
+            };
+            vec![ListItem::new(Span::styled(msg, dim))]
+        } else {
+            p.list
+                .iter()
+                .map(|pr| {
+                    let check = gitcmd::check_summary(&pr.checks);
+                    let cc = match check {
+                        "pass" => Color::LightGreen,
+                        "fail" => Color::LightRed,
+                        "pend" => Color::LightYellow,
+                        _ => Color::DarkGray,
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!("#{} ", pr.number),
+                            Style::default().fg(Color::LightYellow),
+                        ),
+                        Span::styled(format!("{check:<4} "), Style::default().fg(cc)),
+                        Span::styled(pr.title.clone(), Style::default().fg(Color::Gray)),
+                        Span::styled(format!("  @{}", pr.author.login), dim),
+                    ]))
+                })
+                .collect()
+        };
+        let list = List::new(items)
+            .block(pane_block(&title, focused))
+            .highlight_style(highlight(focused));
+        let mut state = ListState::default();
+        if p.error.is_none() && !p.list.is_empty() {
+            state.select(Some(p.cursor.min(p.list.len() - 1)));
+        }
+        frame.render_stateful_widget(list, area, &mut state);
+    }
+
+    fn render_stash_pane(&self, frame: &mut Frame, area: Rect) {
+        let focused = self.focus == Pane::Stashes;
+        let dim = Style::default().fg(Color::DarkGray);
+        let title = if self.stash_pane.is_empty() {
+            " Stashes ".to_string()
+        } else {
+            format!(" Stashes {} ", self.stash_pane.len())
+        };
+        let items: Vec<ListItem> = if self.stash_pane.is_empty() {
+            vec![ListItem::new(Span::styled("no stashes", dim))]
+        } else {
+            self.stash_pane
+                .iter()
+                .map(|st| {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!("stash@{{{}}} ", st.idx),
+                            Style::default().fg(Color::LightYellow),
+                        ),
+                        Span::styled(
+                            format!("on {}: ", st.branch),
+                            Style::default().fg(Color::LightGreen),
+                        ),
+                        Span::styled(st.message.clone(), Style::default().fg(Color::Gray)),
+                    ]))
+                })
+                .collect()
+        };
+        let list = List::new(items)
+            .block(pane_block(&title, focused))
+            .highlight_style(highlight(focused));
+        let mut state = ListState::default();
+        if !self.stash_pane.is_empty() {
+            state.select(Some(self.stash_cursor.min(self.stash_pane.len() - 1)));
+        }
+        frame.render_stateful_widget(list, area, &mut state);
     }
 
     fn render_branches(&self, frame: &mut Frame, area: Rect) {
@@ -2908,9 +3526,7 @@ impl GitTab {
 
     fn render_status(&self, frame: &mut Frame, area: Rect) {
         let focused = self.focus == Pane::Status;
-        let staged = self.status.iter().filter(|f| f.is_staged()).count();
-        let unstaged = self.status.iter().filter(|f| f.is_unstaged()).count();
-        let title = format!(" Status  staged {staged} | unstaged {unstaged} ");
+        let title = self.status_title(area.width.saturating_sub(2) as usize);
         let items: Vec<Row> = self
             .status
             .iter()
@@ -2964,6 +3580,37 @@ impl GitTab {
             state.select(Some(self.status_cursor.min(self.status.len() - 1)));
         }
         frame.render_stateful_widget(table, area, &mut state);
+    }
+
+    /// ` Status  staged N | unstaged M | untracked K | ahead A behind B `
+    /// (the last part only with an upstream).
+    fn status_title(&self, width: usize) -> String {
+        let staged = self.status.iter().filter(|f| f.is_staged()).count();
+        let untracked = self
+            .status
+            .iter()
+            .filter(|f| f.kind == StatusKind::Untracked)
+            .count();
+        let unstaged = self
+            .status
+            .iter()
+            .filter(|f| f.is_unstaged() && f.kind != StatusKind::Untracked)
+            .count();
+        let ab = match self.ahead_behind {
+            Some((a, b)) => format!(" | ahead {a} behind {b}"),
+            None => String::new(),
+        };
+        let full =
+            format!(" Status  staged {staged} | unstaged {unstaged} | untracked {untracked}{ab} ");
+        if full.len() <= width {
+            return full;
+        }
+        // Narrow pane: the same numbers, compact (`^` ahead, `v` behind).
+        let ab = self
+            .ahead_behind
+            .map(|(a, b)| format!(" ^{a} v{b}"))
+            .unwrap_or_default();
+        format!(" Status  S{staged} U{unstaged} ?{untracked}{ab} ")
     }
 
     fn render_log(&self, frame: &mut Frame, area: Rect) {
@@ -4594,9 +5241,8 @@ impl DiffView {
         &self.label
     }
 
-    /// Replace the diff in-place. Resets cursor + scroll and folds every
-    /// hunk by default — long diffs default to a hunk-summary view, which
-    /// the user can selectively expand with `za` / `zR`.
+    /// Replace the diff in-place. Resets cursor + scroll; hunks start
+    /// unfolded (the Preview pane reads top-down), `zM` folds them all.
     pub fn set(&mut self, label: impl Into<String>, body: &str) {
         self.label = label.into();
         self.lines.clear();
@@ -4648,9 +5294,8 @@ impl DiffView {
             }
         }
 
-        // Default: every hunk folded. Headers + commit metadata stay
-        // visible so the user gets a one-glance summary of the change.
-        self.folded = (0..self.hunks.len()).collect();
+        // Default: nothing folded - the Preview pane shows the first
+        // screenful of the diff as-is. `zM` still folds every hunk.
         self.cursor = self.first_visible().unwrap_or(0);
         self.scroll = 0;
     }
@@ -6324,6 +6969,7 @@ mod follow_root_tests {
             rt(),
             Arc::new(config),
             SessionCtx::new(std::env::temp_dir(), "sh".into()),
+            Arc::new(review::viewed::mem::MemKv::default()),
         )
     }
 
@@ -6397,6 +7043,7 @@ mod poll_tests {
             rt(),
             Arc::new(Config::default()),
             SessionCtx::new(std::env::temp_dir(), "sh".into()),
+            Arc::new(review::viewed::mem::MemKv::default()),
         );
         t.error = None;
         t.diff.set("(diff)", "Loading...");
@@ -6442,5 +7089,854 @@ mod poll_tests {
         assert_eq!(diff_text(&t), "Loading...");
         assert!(t.poll());
         assert!(diff_text(&t).contains("+added line"));
+    }
+}
+
+#[cfg(test)]
+mod review_tab_tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+    use review::model::{Load, Side};
+    use review::viewed::mem::MemKv;
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    fn rt() -> tokio::runtime::Handle {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
+            .handle()
+            .clone()
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// A repo with `a.txt` / `b.txt` committed; `None` without git.
+    fn repo(tag: &str) -> Option<PathBuf> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let d = std::env::temp_dir().join(format!("kludge-git-review-{tag}-{nanos}"));
+        std::fs::create_dir_all(&d).unwrap();
+        git(&d, &["init", "-q", "-b", "main"])?;
+        let body = |c: char| {
+            (1..=40)
+                .map(|i| format!("{c} line {i}\n"))
+                .collect::<String>()
+        };
+        std::fs::write(d.join("a.txt"), body('a')).unwrap();
+        std::fs::write(d.join("b.txt"), body('b')).unwrap();
+        git(&d, &["add", "."])?;
+        git(&d, &["commit", "-q", "-m", "init"])?;
+        Some(d)
+    }
+
+    fn tab_on(dir: &Path, kv: Arc<dyn KvStore>) -> GitTab {
+        let mut t = GitTab::new(
+            rt(),
+            Arc::new(Config::default()),
+            SessionCtx::new(std::env::temp_dir(), "sh".into()),
+            kv,
+        );
+        t.gh_program = "kludge-test-no-such-gh";
+        t.follow_root(dir);
+        t
+    }
+
+    fn wait(t: &mut GitTab, secs: u64, done: impl Fn(&GitTab) -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            t.poll();
+            if done(t) {
+                return true;
+            }
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn press(t: &mut GitTab, c: char) {
+        t.handle_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char(c),
+            KeyModifiers::NONE,
+        )));
+    }
+
+    fn enter(t: &mut GitTab) {
+        t.handle_event(&Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+    }
+
+    fn screen(t: &mut GitTab) -> String {
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| t.render(f, f.area())).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    fn review_ready(t: &GitTab) -> bool {
+        t.review
+            .as_ref()
+            .is_some_and(|r| r.phase == review::Phase::Ready)
+    }
+
+    fn all_loaded(t: &GitTab) -> bool {
+        review_ready(t)
+            && t.review.as_ref().is_some_and(|r| {
+                r.doc
+                    .sections
+                    .iter()
+                    .all(|s| s.diff.as_ref().is_some_and(|d| d.hl_done))
+            })
+    }
+
+    // 8. Preview pane follows the Status cursor, no review opened.
+    #[test]
+    fn preview_shows_the_cursor_file_and_follows_it() {
+        let Some(d) = repo("preview") else { return };
+        let edit = |c: char| {
+            let mut v: Vec<String> = (1..=40).map(|i| format!("{c} line {i}\n")).collect();
+            v[0] = format!("{c} changed\n");
+            v.concat()
+        };
+        std::fs::write(d.join("a.txt"), edit('a')).unwrap();
+        std::fs::write(d.join("b.txt"), edit('b')).unwrap();
+        let mut t = tab_on(&d, Arc::new(MemKv::default()));
+        assert!(wait(&mut t, 5, |t| t.status.len() == 2
+            && t.diff.label() == "diff: a.txt"
+            && t.diff.lines.iter().any(|l| l.text == "+a changed")));
+        let s = screen(&mut t);
+        assert!(s.contains("diff --git a/a.txt b/a.txt"), "{s}");
+        assert!(s.contains("+a changed"), "{s}");
+        // Unfolded: the hunk body is on screen, not just its header.
+        assert!(s.contains("-a line 1") && s.contains(" a line 2"), "{s}");
+        press(&mut t, 'j');
+        assert!(wait(&mut t, 5, |t| t.diff.label() == "diff: b.txt"
+            && t.diff.lines.iter().any(|l| l.text == "+b changed")));
+        assert!(screen(&mut t).contains("+b changed"));
+        assert!(
+            t.review.is_none(),
+            "moving the cursor never opens the review"
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    // 9. PR pane.
+    #[test]
+    fn pr_list_json_parses_with_check_status() {
+        let json = br#"[{"number":7,"title":"Add x","author":{"login":"ann"},"headRefName":"x","baseRefName":"main","headRefOid":"abc",
+            "statusCheckRollup":[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]},
+            {"number":8,"title":"Fix y","author":{"login":"bob"},"headRefName":"y","statusCheckRollup":[
+            {"__typename":"CheckRun","status":"IN_PROGRESS","conclusion":""}]},
+            {"number":9,"title":"Z","author":{"login":"c"},"headRefName":"z","statusCheckRollup":[
+            {"__typename":"StatusContext","state":"FAILURE"}]},
+            {"number":10,"title":"W","author":{"login":"d"},"headRefName":"w","statusCheckRollup":[]}]"#;
+        let prs = gitcmd::parse_pr_list(json).unwrap();
+        assert_eq!(prs.len(), 4);
+        assert_eq!(
+            (
+                prs[0].number,
+                prs[0].base_ref.as_str(),
+                prs[0].head_oid.as_str()
+            ),
+            (7, "main", "abc")
+        );
+        let checks: Vec<&str> = prs
+            .iter()
+            .map(|p| gitcmd::check_summary(&p.checks))
+            .collect();
+        assert_eq!(checks, ["pass", "pend", "fail", "-"]);
+    }
+
+    #[test]
+    fn missing_gh_is_one_line_and_does_not_hang() {
+        let Some(d) = repo("nogh") else { return };
+        let mut t = tab_on(&d, Arc::new(MemKv::default()));
+        let start = Instant::now();
+        assert!(wait(&mut t, 5, |t| t.pr_pane.error.is_some()));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let e = t.pr_pane.error.clone().unwrap();
+        assert!(e.starts_with("gh not found"), "{e}");
+        assert!(!e.contains('\n'));
+        assert!(screen(&mut t).contains("gh not found"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pr_refresh_is_throttled() {
+        let now = Instant::now();
+        assert!(pr_refresh_due(None, now, false, false));
+        assert!(!pr_refresh_due(Some(now), now, false, false));
+        assert!(pr_refresh_due(Some(now), now, true, false));
+        assert!(
+            !pr_refresh_due(None, now, true, true),
+            "never while one is running"
+        );
+        assert!(pr_refresh_due(
+            Some(now),
+            now + Duration::from_secs(61),
+            false,
+            false
+        ));
+
+        let Some(d) = repo("throttle") else { return };
+        let mut t = tab_on(&d, Arc::new(MemKv::default()));
+        assert!(wait(&mut t, 5, |t| t.pr_pane.error.is_some() && t.in_flight == 0));
+        let last = t.pr_pane.last;
+        t.dispatch(GitOp::Refresh);
+        assert_eq!(
+            t.pr_pane.last, last,
+            "a refresh inside the minute doesn't re-run gh"
+        );
+        assert!(!t.pr_pane.fetching);
+        press(&mut t, 'R');
+        assert!(t.pr_pane.fetching, "R forces it");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    // 10. Render / poll split for review results.
+    #[test]
+    fn review_diff_merges_in_poll_not_render() {
+        let mut t = GitTab::new(
+            rt(),
+            Arc::new(Config::default()),
+            SessionCtx::new(std::env::temp_dir(), "sh".into()),
+            Arc::new(MemKv::default()),
+        );
+        t.error = None;
+        let mut ui = ReviewUi::new(ReviewTarget::Commit("abc".into()), 5, None);
+        ui.apply_listing(Listing {
+            files: vec![FileEntry {
+                status: 'M',
+                path: "x.rs".into(),
+                old_path: None,
+                added: Some(1),
+                deleted: Some(1),
+                binary: false,
+                old: Side::Blob("1".into()),
+                new: Side::Blob("2".into()),
+                old_mode: "100644".into(),
+                new_mode: "100644".into(),
+            }],
+            viewed: None,
+            range: None,
+        });
+        let _ = ui.take_wanted();
+        t.review = Some(ui);
+        let d = Arc::new(FileDiff::compute(Arc::from("a\n"), Arc::from("b\n")));
+        t.tx.send(GitOutcome::ReviewDiffs {
+            token: 5,
+            diffs: vec![(0, 0, Ok(d))],
+        })
+        .unwrap();
+        t.in_flight = 1;
+        let _ = screen(&mut t);
+        assert!(
+            t.review.as_ref().unwrap().doc.sections[0].diff.is_none(),
+            "render left it queued"
+        );
+        assert_eq!(t.in_flight, 1);
+        assert!(t.poll());
+        assert!(t.review.as_ref().unwrap().doc.sections[0].diff.is_some());
+        assert!(screen(&mut t).contains("+ b"));
+    }
+
+    // 6. Viewed marks persist across a reopen and reset per target.
+    #[test]
+    fn viewed_marks_persist_and_are_per_target() {
+        let Some(d) = repo("viewed") else { return };
+        std::fs::write(d.join("a.txt"), "a2\n").unwrap();
+        std::fs::write(d.join("b.txt"), "b2\n").unwrap();
+        git(&d, &["commit", "-qam", "change both"]).unwrap();
+        let kv: Arc<MemKv> = Arc::new(MemKv::default());
+        let mut t = tab_on(&d, kv.clone());
+        assert!(wait(&mut t, 5, |t| t.commits.len() == 2));
+        press(&mut t, 'L');
+        enter(&mut t);
+        assert!(wait(&mut t, 5, review_ready));
+        press(&mut t, 'v');
+        assert!(t.review.as_ref().unwrap().viewed.contains("a.txt"));
+        assert_eq!(
+            t.review.as_ref().unwrap().current_section(),
+            1,
+            "v advanced to b.txt"
+        );
+        press(&mut t, 'q');
+        assert!(t.review.is_none());
+        enter(&mut t);
+        assert!(wait(&mut t, 5, review_ready));
+        assert!(
+            t.review.as_ref().unwrap().viewed.contains("a.txt"),
+            "same target keeps its marks"
+        );
+        press(&mut t, 'q');
+        // A fresh session reads them back from KV.
+        let key = review::viewed::key(
+            &t.current_repo().unwrap().path,
+            &t.commits[0].sha_short.clone().pipe_id(),
+        );
+        let end = Instant::now() + Duration::from_secs(5);
+        while kv.get(review::viewed::TABLE, &key).unwrap().is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut t2 = tab_on(&d, kv.clone());
+        assert!(wait(&mut t2, 5, |t| t.commits.len() == 2));
+        press(&mut t2, 'L');
+        enter(&mut t2);
+        assert!(wait(&mut t2, 5, review_ready));
+        assert!(
+            t2.review.as_ref().unwrap().viewed.contains("a.txt"),
+            "loaded from KV"
+        );
+        press(&mut t2, 'q');
+        // A different target starts clean.
+        press(&mut t2, 'j');
+        enter(&mut t2);
+        assert!(wait(&mut t2, 5, review_ready));
+        assert!(t2.review.as_ref().unwrap().viewed.is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    trait PipeId {
+        fn pipe_id(self) -> String;
+    }
+    impl PipeId for String {
+        fn pipe_id(self) -> String {
+            ReviewTarget::Commit(self).id()
+        }
+    }
+
+    // End to end: Enter on a Status file, J, s stages that hunk.
+    #[test]
+    fn staging_a_hunk_from_the_review_updates_the_index() {
+        let Some(d) = repo("stage") else { return };
+        let mut body: Vec<String> = (1..=40).map(|i| format!("a line {i}\n")).collect();
+        body[4] = "a CHANGED 5\n".into();
+        body[34] = "a CHANGED 35\n".into();
+        std::fs::write(d.join("a.txt"), body.concat()).unwrap();
+        let mut t = tab_on(&d, Arc::new(MemKv::default()));
+        assert!(wait(&mut t, 5, |t| t.status.len() == 1));
+        enter(&mut t);
+        assert!(wait(&mut t, 5, all_loaded));
+        assert_eq!(
+            t.review.as_ref().unwrap().target,
+            ReviewTarget::Worktree { staged: false }
+        );
+        press(&mut t, 'J');
+        press(&mut t, 's');
+        assert!(wait(&mut t, 5, |t| {
+            t.review
+                .as_ref()
+                .is_some_and(|r| r.message.as_deref() == Some("hunk staged"))
+        }));
+        let cached = git(&d, &["diff", "--cached"]).unwrap();
+        assert!(
+            cached.contains("+a CHANGED 5") && !cached.contains("CHANGED 35"),
+            "{cached}"
+        );
+        // The file was re-listed and re-diffed: one hunk left unstaged.
+        assert!(wait(&mut t, 5, |t| {
+            t.review.as_ref().is_some_and(|r| {
+                r.doc.sections[0]
+                    .shape
+                    .as_ref()
+                    .is_some_and(|s| s.hunks.len() == 1)
+            })
+        }));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    // 11. A 200-file target lists fast and only the visible files diff.
+    fn big_repo() -> Option<(PathBuf, String)> {
+        let d = repo("big")?;
+        for i in 0..200 {
+            std::fs::write(
+                d.join(format!("f{i:03}.txt")),
+                format!("one\ntwo {i}\nthree\n"),
+            )
+            .unwrap();
+        }
+        git(&d, &["add", "."])?;
+        git(&d, &["commit", "-q", "-m", "files"])?;
+        for i in 0..200 {
+            std::fs::write(
+                d.join(format!("f{i:03}.txt")),
+                format!("one\nTWO {i}\nthree\n"),
+            )
+            .unwrap();
+        }
+        git(&d, &["commit", "-qam", "touch all"])?;
+        let sha = git(&d, &["rev-parse", "HEAD"])?.trim().to_string();
+        Some((d, sha))
+    }
+
+    #[test]
+    fn two_hundred_files_list_under_50ms_and_diff_lazily() {
+        let Some((d, sha)) = big_repo() else { return };
+        let target = ReviewTarget::Commit(sha);
+        let mut best = Duration::MAX;
+        let mut files = Vec::new();
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            files = rt().block_on(review::diff::list(&d, &target)).unwrap();
+            best = best.min(t0.elapsed());
+        }
+        eprintln!("200-file listing: {best:?}");
+        assert_eq!(files.len(), 200);
+        assert!(
+            files
+                .iter()
+                .all(|f| f.added == Some(1) && f.deleted == Some(1))
+        );
+        assert!(best < Duration::from_millis(250), "listing took {best:?} (budget is 50 ms on an idle machine; 250 keeps a loaded one from flaking)");
+
+        let mut t = tab_on(&d, Arc::new(MemKv::default()));
+        assert!(wait(&mut t, 5, |t| !t.commits.is_empty()));
+        press(&mut t, 'L');
+        enter(&mut t);
+        assert!(wait(&mut t, 5, review_ready));
+        let requested = |t: &GitTab| {
+            t.review
+                .as_ref()
+                .unwrap()
+                .doc
+                .sections
+                .iter()
+                .filter(|s| s.diff.is_some() || matches!(s.load, Load::Requested(_)))
+                .count()
+        };
+        assert_eq!(requested(&t), 3, "the selection and its neighbours only");
+        let _ = screen(&mut t);
+        assert!(wait(&mut t, 5, |t| t.in_flight == 0 && requested(t) > 3));
+        let _ = screen(&mut t);
+        let n = requested(&t);
+        assert!(n < 20, "only what's on screen diffed eagerly: {n}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_20k_row_review_renders_only_its_window() {
+        let mut t = GitTab::new(
+            rt(),
+            Arc::new(Config::default()),
+            SessionCtx::new(std::env::temp_dir(), "sh".into()),
+            Arc::new(MemKv::default()),
+        );
+        t.error = None;
+        let mut ui = ReviewUi::new(ReviewTarget::Commit("abc".into()), 1, None);
+        ui.apply_listing(Listing {
+            files: vec![FileEntry {
+                status: 'A',
+                path: "big.txt".into(),
+                old_path: None,
+                added: None,
+                deleted: None,
+                binary: false,
+                old: Side::Empty,
+                new: Side::Blob("2".into()),
+                old_mode: "000000".into(),
+                new_mode: "100644".into(),
+            }],
+            viewed: None,
+            range: None,
+        });
+        let _ = ui.take_wanted();
+        let big: String = (0..20_000).map(|i| format!("row {i}\n")).collect();
+        let d = Arc::new(FileDiff::compute(Arc::from(""), Arc::from(big)));
+        ui.merge_diffs(vec![(0, 0, Ok(d))]);
+        t.review = Some(ui);
+        for _ in 0..500 {
+            press(&mut t, 'j');
+        }
+        let before = t.review.as_ref().unwrap().doc.built.get();
+        let s = screen(&mut t);
+        let built = t.review.as_ref().unwrap().doc.built.get() - before;
+        assert!(built <= 40, "rendered {built} rows");
+        assert!(s.contains("row 499"), "{s}");
+    }
+}
+
+/// Release-mode measurement probes for the review view. Not gates:
+/// `CARGO_TARGET_DIR=target/probe cargo test --release -p kludge-tab-git
+/// probe_ -- --ignored --nocapture --test-threads=1`.
+#[cfg(test)]
+mod review_probes {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+    use review::viewed::mem::MemKv;
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    fn rt() -> tokio::runtime::Handle {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
+            .handle()
+            .clone()
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn tab_on(dir: &Path) -> GitTab {
+        let mut t = GitTab::new(
+            rt(),
+            Arc::new(Config::default()),
+            SessionCtx::new(std::env::temp_dir(), "sh".into()),
+            Arc::new(MemKv::default()),
+        );
+        t.gh_program = "kludge-test-no-such-gh";
+        t.follow_root(dir);
+        let end = Instant::now() + Duration::from_secs(10);
+        while (t.in_flight > 0 || t.status.is_empty() && t.commits.is_empty())
+            && Instant::now() < end
+        {
+            t.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        t
+    }
+
+    fn draw(term: &mut Terminal<TestBackend>, t: &mut GitTab) {
+        term.draw(|f| t.render(f, f.area())).unwrap();
+    }
+
+    fn loaded(t: &GitTab, n: usize) -> bool {
+        t.review.as_ref().is_some_and(|r| {
+            r.phase == review::Phase::Ready
+                && r.doc.sections.iter().take(n).all(|s| s.diff.is_some())
+        })
+    }
+
+    fn colored(t: &GitTab, n: usize) -> bool {
+        t.review.as_ref().is_some_and(|r| {
+            r.phase == review::Phase::Ready
+                && r.doc
+                    .sections
+                    .iter()
+                    .take(n)
+                    .all(|s| s.diff.as_ref().is_some_and(|d| d.hl_done))
+        })
+    }
+
+    fn rss_kb() -> u64 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    /// Open time: Enter on a 50-file commit of this repo to first frame.
+    #[test]
+    #[ignore]
+    fn probe_open_time_50_file_commit() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let log = git(
+            &root,
+            &[
+                "log",
+                "--no-merges",
+                "--format=@%h",
+                "--shortstat",
+                "-n",
+                "2000",
+            ],
+        )
+        .unwrap();
+        let mut best: Option<(String, u32)> = None;
+        let mut sha = String::new();
+        for line in log.lines() {
+            if let Some(h) = line.strip_prefix('@') {
+                sha = h.to_string();
+            } else if let Some(n) = line
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                && n >= 50
+                && best.as_ref().is_none_or(|b| n < b.1)
+            {
+                best = Some((sha.clone(), n));
+            }
+        }
+        let (sha, n) = best.expect("a commit with >= 50 files");
+        println!("commit {sha}: {n} files");
+        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        for run in 0..5 {
+            let mut t = tab_on(&root);
+            let t0 = Instant::now();
+            t.open_review(ReviewTarget::Commit(sha.clone()), None);
+            draw(&mut term, &mut t);
+            while !loaded(&t, 3) {
+                t.poll();
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            draw(&mut term, &mut t);
+            let first = t0.elapsed();
+            while !colored(&t, 3) {
+                t.poll();
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            draw(&mut term, &mut t);
+            let col = t0.elapsed();
+            let files = t.review.as_ref().unwrap().doc.sections.len();
+            println!(
+                "run {run}: {files} files listed; first frame with 3 diffs {first:?}; coloured {col:?}"
+            );
+        }
+    }
+
+    /// Scroll: `j` held through a 5k-row diff, one frame per key.
+    #[test]
+    #[ignore]
+    fn probe_scroll_5k_rows() {
+        let src =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")).unwrap();
+        let old: String = src.lines().take(4900).map(|l| format!("{l}\n")).collect();
+        let new: String = src
+            .lines()
+            .take(4900)
+            .enumerate()
+            .map(|(i, l)| {
+                if i % 40 == 7 {
+                    format!("{l} // changed\n")
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        let mut d = FileDiff::compute(Arc::from(old.as_str()), Arc::from(new.as_str()));
+        let oh = Arc::new(review::model::Highlight::build(&d.old, "lib.rs"));
+        let nh = Arc::new(review::model::Highlight::build(&d.new, "lib.rs"));
+        d = d.with_highlight(Some(oh), Some(nh));
+        let mut t = GitTab::new(
+            rt(),
+            Arc::new(Config::default()),
+            SessionCtx::new(std::env::temp_dir(), "sh".into()),
+            Arc::new(MemKv::default()),
+        );
+        t.error = None;
+        let mut ui = ReviewUi::new(ReviewTarget::Commit("x".into()), 1, None);
+        ui.apply_listing(Listing {
+            files: vec![FileEntry {
+                status: 'M',
+                path: "lib.rs".into(),
+                old_path: None,
+                added: None,
+                deleted: None,
+                binary: false,
+                old: review::model::Side::Blob("1".into()),
+                new: review::model::Side::Blob("2".into()),
+                old_mode: "100644".into(),
+                new_mode: "100644".into(),
+            }],
+            viewed: None,
+            range: None,
+        });
+        let _ = ui.take_wanted();
+        ui.merge_diffs(vec![(0, 0, Ok(Arc::new(d)))]);
+        ui.doc.sections[0].expand_all();
+        ui.doc.reindex();
+        let rows = ui.doc.total();
+        t.review = Some(ui);
+        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        let mut times = Vec::with_capacity(rows as usize);
+        for _ in 0..rows.min(5000) {
+            let t0 = Instant::now();
+            t.handle_event(&Event::Key(KeyEvent::new(
+                KeyCode::Char('j'),
+                KeyModifiers::NONE,
+            )));
+            draw(&mut term, &mut t);
+            times.push(t0.elapsed());
+        }
+        times.sort();
+        let p = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+        println!(
+            "{rows}-row diff, {} frames: median {:?} p99 {:?} max {:?}",
+            times.len(),
+            p(0.5),
+            p(0.99),
+            times.last().unwrap()
+        );
+    }
+
+    /// Memory: a 200-file review after scrolling every file.
+    #[test]
+    #[ignore]
+    fn probe_memory_200_file_review() {
+        let d = std::env::temp_dir().join(format!("kludge-review-mem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        git(&d, &["init", "-q", "-b", "main"]).unwrap();
+        let src =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")).unwrap();
+        let lines: Vec<&str> = src.lines().collect();
+        let chunk = |i: usize| -> String {
+            let start = (i * 31) % (lines.len() - 400);
+            lines[start..start + 400]
+                .iter()
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
+        for i in 0..200 {
+            std::fs::write(d.join(format!("f{i:03}.rs")), chunk(i)).unwrap();
+        }
+        git(&d, &["add", "."]).unwrap();
+        git(&d, &["commit", "-q", "-m", "base"]).unwrap();
+        for i in 0..200 {
+            let edited: String = chunk(i)
+                .lines()
+                .enumerate()
+                .map(|(j, l)| {
+                    if j % 60 == 5 {
+                        format!("{l} // pr edit\n")
+                    } else {
+                        format!("{l}\n")
+                    }
+                })
+                .collect();
+            std::fs::write(d.join(format!("f{i:03}.rs")), edited).unwrap();
+        }
+        git(&d, &["commit", "-qam", "pr"]).unwrap();
+        let sha = git(&d, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let mut t = tab_on(&d);
+        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        draw(&mut term, &mut t);
+        let before = rss_kb();
+        t.open_review(ReviewTarget::Commit(sha), None);
+        let settle = |t: &mut GitTab, term: &mut Terminal<TestBackend>| {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                t.poll();
+                draw(term, t);
+                let r = t.review.as_ref().unwrap();
+                let cur = r.current_section();
+                let ok = r.phase == review::Phase::Ready
+                    && r.doc
+                        .sections
+                        .get(cur)
+                        .is_some_and(|s| s.diff.as_ref().is_some_and(|d| d.hl_done))
+                    && t.in_flight == 0;
+                if ok || Instant::now() > end {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        settle(&mut t, &mut term);
+        let n = t.review.as_ref().unwrap().doc.sections.len();
+        for _ in 0..n {
+            for c in [']', 'f'] {
+                t.handle_event(&Event::Key(KeyEvent::new(
+                    KeyCode::Char(c),
+                    KeyModifiers::NONE,
+                )));
+            }
+            settle(&mut t, &mut term);
+        }
+        let after = rss_kb();
+        let r = t.review.as_ref().unwrap();
+        println!(
+            "200-file review: {n} files, resident {} sections, diff cache {} / hl cache {} entries; rss before {} MB, after {} MB, extra {:.1} MB",
+            r.resident(),
+            t.review_caches.diffs.lock().unwrap().len(),
+            t.review_caches.hl.lock().unwrap().len(),
+            before / 1024,
+            after / 1024,
+            (after as f64 - before as f64) / 1024.0
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Idle: review open, nothing changing, count redraw requests for 10 s.
+    #[test]
+    #[ignore]
+    fn probe_idle_10s() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let mut t = tab_on(&root);
+        let sha = t
+            .commits
+            .first()
+            .map(|c| c.sha_short.clone())
+            .expect("a commit");
+        t.open_review(ReviewTarget::Commit(sha), None);
+        let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end && !(t.in_flight == 0 && colored(&t, 1)) {
+            if t.poll() {
+                draw(&mut term, &mut t);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = t.poll();
+        draw(&mut term, &mut t);
+        let mut redraws = 0;
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut polls = 0;
+        while Instant::now() < end {
+            polls += 1;
+            if t.poll() {
+                redraws += 1;
+                draw(&mut term, &mut t);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("idle 10 s with the review open: {polls} polls, {redraws} redraw requests");
     }
 }
