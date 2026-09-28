@@ -499,6 +499,12 @@ pub struct EmbeddingsConfig {
     pub model: String,
     pub timeout_ms: u64,
     pub top_k: usize,
+    /// Minutes an in-process model may sit unused before it is dropped
+    /// from memory (`bundled` only). `0` keeps it resident once loaded.
+    pub idle_unload_minutes: u64,
+    /// ONNX Runtime intra-op threads for the `bundled` model. `0` lets
+    /// ONNX Runtime use one per core.
+    pub threads: usize,
     /// OpenAI-compat backend specifics. Ignored unless `backend = "openai_compat"`.
     pub openai_compat: OpenAiCompatEmbedConfig,
     /// Bundled ONNX backend specifics. Ignored unless `backend = "bundled"`.
@@ -716,6 +722,8 @@ impl Default for EmbeddingsConfig {
             model: "nomic-embed-text".into(),
             timeout_ms: 1500,
             top_k: 1,
+            idle_unload_minutes: 5,
+            threads: 4,
             openai_compat: OpenAiCompatEmbedConfig::default(),
             bundled: BundledEmbedConfig::default(),
             network: NetworkConfig::default(),
@@ -969,6 +977,13 @@ endpoint   = "http://localhost:11434"
 model      = "nomic-embed-text"
 timeout_ms = 1500
 top_k      = 1
+# The bundled model is loaded on first use (a semantic search, `!index`,
+# embeddings routing), never at startup, and dropped again after
+# `idle_unload_minutes` without an embed call (0 = keep it resident).
+# `threads` caps ONNX Runtime's intra-op pool (0 = one per core).
+# Both are ignored by the HTTP backends, which hold no model.
+idle_unload_minutes = 5
+threads             = 4
 
 # OpenAI-compatible embedder. Used when backend = "openai_compat".
 # Works for Azure APIM (set deployment + api_version), OpenAI, Voyage,
@@ -1544,6 +1559,12 @@ mod tests {
         assert_eq!(cfg.router.embeddings.backend, EmbeddingBackend::Ollama);
         assert_eq!(cfg.router.embeddings.model, "nomic-embed-text");
         assert!(cfg.router.embeddings.bundled.auto_fetch);
+        // The lazy-model knobs: DEFAULT_TOML agrees with the struct.
+        let d = EmbeddingsConfig::default();
+        assert_eq!(cfg.router.embeddings.idle_unload_minutes, 5);
+        assert_eq!(d.idle_unload_minutes, 5);
+        assert_eq!(cfg.router.embeddings.threads, 4);
+        assert_eq!(d.threads, 4);
     }
 
     /// Every editor-decoration field defaults as documented, and

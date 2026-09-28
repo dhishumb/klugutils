@@ -51,6 +51,15 @@ Used only when `router.mode = "embeddings"`.
 | `model`      | string | `"nomic-embed-text"`       | Embedding model (must be pulled in Ollama)        |
 | `timeout_ms` | int    | `1500`                     | Per-call timeout; on miss the router falls back   |
 | `top_k`      | int    | `1`                        | Number of agents to pick                          |
+| `idle_unload_minutes` | int | `5`                | `bundled` only: drop the in-process model after this many minutes without an embed call; `0` keeps it resident |
+| `threads`    | int    | `4`                        | `bundled` only: ONNX Runtime intra-op threads; `0` = one per core |
+
+The `bundled` model is never loaded at startup. The first call that
+needs it — a semantic search, `!search`, `!index`, `!agent`,
+embeddings routing — loads it on a worker thread (the chat shows
+`embeddings: loading model...` meanwhile; no terminal freezes), and an
+idle check every 30 s unloads it again. The `?` help modal's semantic
+pass only runs while the model is already resident; it never loads it.
 
 Run `ollama serve` separately and `ollama pull nomic-embed-text` (or
 your preferred model). On any HTTP error or timeout the router falls

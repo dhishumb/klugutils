@@ -102,6 +102,14 @@ pub struct ChatView {
     ctx_jobs: Vec<CtxJob>,
     /// In-flight `!search` queries, per view for the same reason.
     search_jobs: Vec<SearchJob>,
+    /// Turns whose routing or RAG needs an embedding: prepared on a
+    /// worker, dispatched in order on a later tick. Per view — the
+    /// message belongs to whoever typed it — and never under the chat
+    /// lock, which every attached terminal renders through.
+    pending_prompts: std::collections::VecDeque<PendingPrompt>,
+    /// `!agent`'s decomposer retrieval, running on a worker. Per view
+    /// because the run is kicked off with this terminal's repo + rules.
+    agent_kickoff: Option<AgentKickoff>,
 
     /// Project rules for *this* terminal's repo. Per-view because
     /// `rules.toml` is found by walking up from the session's cwd —
@@ -145,6 +153,15 @@ impl ChatView {
     pub fn pending_attachments(&self) -> &[Attachment] {
         &self.pending_attachments
     }
+
+    /// True while this view has background work whose result will
+    /// change the screen — the app keeps redrawing until it lands.
+    pub fn has_pending_work(&self) -> bool {
+        !self.ctx_jobs.is_empty()
+            || !self.search_jobs.is_empty()
+            || !self.pending_prompts.is_empty()
+            || self.agent_kickoff.is_some()
+    }
 }
 
 pub struct ChatPane {
@@ -186,10 +203,9 @@ pub struct ChatPane {
     /// Boxed-trait so we can store either the macOS FSEvents or
     /// Linux inotify backend behind the same type.
     file_watchers: HashMap<PathBuf, Box<dyn notify::Watcher + Send>>,
-    /// One-shot flag set by `submit_prompt` when the user's input
-    /// started with `!norag`. Consumed by `maybe_augment_with_rag`
-    /// on the next dispatch, then cleared at end-of-turn.
-    skip_rag_next_turn: bool,
+    /// The coder run's per-step retrieval, on a worker. Pane-level like
+    /// the run itself.
+    step_retrieval: Option<StepRetrieval>,
     index: Arc<Index>,
     coder: Coder,
     coder_run: Option<CoderRun>,
@@ -208,7 +224,56 @@ struct InFlightTurn {
     text: String,
     ctx: Option<ChatContext>,
     attachments: Vec<Attachment>,
+    /// RAG context retrieved for this turn, reused by a timeout
+    /// fallback instead of re-embedding under the chat lock.
+    rag: Option<Attachment>,
     fallback_attempted: bool,
+}
+
+/// A composed turn waiting on its worker-side preparation.
+struct PendingPrompt {
+    text: String,
+    attach_ctx: Option<ChatContext>,
+    attachments: Vec<Attachment>,
+    model_override: Option<String>,
+    strategy_override: Option<BroadcastStrategy>,
+    rx: std::sync::mpsc::Receiver<PreparedTurn>,
+}
+
+/// What a worker works out for a turn: who gets it, and the RAG hits.
+struct PreparedTurn {
+    targets: Vec<String>,
+    explanation: String,
+    rag: Option<Attachment>,
+}
+
+/// Inputs for [`prepare_turn`], owned so it can run on a worker.
+struct PrepareJob {
+    config: Arc<Config>,
+    index: Arc<Index>,
+    rt: Handle,
+    /// `Some` when routing is by embeddings; `None` means `targets` is set.
+    router: Option<EmbeddingsRouter>,
+    targets: Option<(Vec<String>, String)>,
+    text: String,
+    tab_kind: Option<&'static str>,
+    extensions: Vec<String>,
+    broadcast: bool,
+    rag: bool,
+}
+
+/// `!agent` waiting on its decomposer retrieval.
+struct AgentKickoff {
+    utterance: String,
+    repo_root: PathBuf,
+    rx: std::sync::mpsc::Receiver<Result<Vec<kludge_agents::index::Hit>, String>>,
+}
+
+/// A coder step waiting on its retrieval.
+struct StepRetrieval {
+    run_id: String,
+    step_index: usize,
+    rx: std::sync::mpsc::Receiver<Result<Vec<kludge_agents::index::Hit>, String>>,
 }
 
 struct CtxJob {
@@ -528,7 +593,7 @@ impl ChatPane {
             index_jobs: Vec::new(),
             indexed_projects: HashSet::new(),
             file_watchers: HashMap::new(),
-            skip_rag_next_turn: false,
+            step_retrieval: None,
             index,
             coder,
             coder_run: None,
@@ -576,6 +641,29 @@ impl ChatPane {
         self.transcript.len()
     }
 
+    /// Does any transcript line contain `needle`? For tests.
+    #[cfg(test)]
+    pub fn transcript_contains(&self, needle: &str) -> bool {
+        self.transcript.iter().any(|e| match e {
+            Entry::User(t) | Entry::System(t) | Entry::Error(t) => t.contains(needle),
+            Entry::Assistant { body, .. } => body.contains(needle),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        })
+    }
+
+    /// Send `text` as a prompt from `view`, as Enter in the input would.
+    #[cfg(test)]
+    pub fn submit_for_test(&mut self, text: &str, view: &mut ChatView) {
+        self.submit_prompt(text.to_string(), None, view);
+    }
+
+    /// Agents with a turn in flight. For tests.
+    #[cfg(test)]
+    pub fn in_flight_agents(&self) -> Vec<String> {
+        self.in_flight.keys().cloned().collect()
+    }
+
     /// Append a one-line startup warning to the chat transcript. Used
     /// for things like keymap-parse failures that should be surfaced
     /// without blocking startup. Same visual style as config / rules
@@ -603,6 +691,7 @@ impl ChatPane {
             || self.apply.is_some()
             || self.coder_run.is_some()
             || !self.index_jobs.is_empty()
+            || self.embed.is_loading()
     }
 
     /// Advance the chat state machine by one tick: drain every
@@ -619,6 +708,9 @@ impl ChatPane {
         self.drain_apply();
         self.drain_ctx_jobs(view);
         self.drain_search_jobs(view);
+        self.drain_pending_prompts(view);
+        self.drain_agent_kickoff(view);
+        self.drain_step_retrieval();
         self.drain_index_jobs();
         self.drain_timeouts();
         self.drain_coder_test();
@@ -675,7 +767,7 @@ impl ChatPane {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let thinking = self.liveness_line();
+        let thinking = self.liveness_line(view);
         let layout = if thinking.is_some() {
             Layout::vertical([
                 Constraint::Fill(1),
@@ -785,7 +877,20 @@ impl ChatPane {
     /// response. Rotates every 600 ms through [`THINKING_LINES`] —
     /// anchored on the earliest in-flight start time so the rotation is
     /// stable per turn.
-    fn liveness_line(&self) -> Option<Line<'static>> {
+    fn liveness_line(&self, view: &ChatView) -> Option<Line<'static>> {
+        // A model load outranks "thinking": it is why nothing is moving.
+        if self.embed.is_loading() {
+            return Some(Line::from(Span::styled(
+                kludge_agents::embeddings::LOADING_STATUS.to_string(),
+                Style::default().fg(Color::DarkGray).italic(),
+            )));
+        }
+        if !view.pending_prompts.is_empty() || view.agent_kickoff.is_some() {
+            return Some(Line::from(Span::styled(
+                "retrieving context...".to_string(),
+                Style::default().fg(Color::DarkGray).italic(),
+            )));
+        }
         if self.in_flight.is_empty() {
             return None;
         }
@@ -1246,15 +1351,13 @@ impl ChatPane {
         // augmentation for this turn (useful for plain-knowledge
         // questions where the codebase chunks would just add
         // noise). Strip the prefix from what the user sees and
-        // what gets sent to the agent; set a one-shot flag the
-        // dispatch path consults below.
+        // what gets sent to the agent.
         let (text, skip_rag) = if let Some(rest) = text.trim_start().strip_prefix("!norag") {
             let cleaned = rest.trim_start().to_string();
             (cleaned, true)
         } else {
             (text, false)
         };
-        self.skip_rag_next_turn = skip_rag;
         self.transcript.push(Entry::User(text.clone()));
 
         let attach_ctx = if self.config.chat.attach_active_tab {
@@ -1265,13 +1368,183 @@ impl ChatPane {
 
         let extensions = collected_extensions(&attach_ctx, &view.pending_attachments);
         let tab_kind = attach_ctx.as_ref().map(|c| c.kind);
-        let input = MatchInput {
-            prompt: &text,
-            tab_kind,
-            extensions,
-        };
 
-        let (targets, explanation) = self.pick_targets(&input, view);
+        // Everything describing the message being composed is captured
+        // now, so a turn that waits on a worker is dispatched exactly as
+        // it was sent even if the user keeps typing meanwhile.
+        let broadcast = view.broadcast_next
+            || self
+                .config
+                .chat
+                .default_routing
+                .eq_ignore_ascii_case("broadcast");
+        view.broadcast_next = false;
+        // Sticky mode keeps queued attachments across turns; otherwise we
+        // drain them so each prompt only carries what was just queued.
+        let attachments = if view.sticky_attachments {
+            view.pending_attachments.clone()
+        } else {
+            std::mem::take(&mut view.pending_attachments)
+        };
+        // Consume the one-shot model override here so a stray send
+        // after a per-message prompt doesn't accidentally re-use it.
+        // For broadcasts, the override applies to every target — by
+        // convention the user types `!<agent> [model] ...` against a
+        // specific agent, so broadcasts via `!route auto` carry no
+        // override.
+        let model_override = view.next_model_override.take();
+        let strategy_override = view.strategy_override;
+
+        // Routing by embeddings and RAG both embed the prompt — a model
+        // load or a network round-trip. This runs under the chat lock
+        // every attached terminal renders through, so either one sends
+        // the turn to a worker and it's dispatched on a later tick.
+        let embed_route = view.route_override.is_none()
+            && self.embeddings.is_some()
+            && self.config.router.mode == "embeddings";
+        let rules_targets = if embed_route {
+            None
+        } else {
+            let input = MatchInput {
+                prompt: &text,
+                tab_kind,
+                extensions: extensions.clone(),
+            };
+            Some(self.pick_targets(&input, view, broadcast))
+        };
+        let rag = !skip_rag && self.rag_possible(&text);
+        let needs_worker = match &rules_targets {
+            None => true,
+            Some((targets, _)) => rag && self.rag_wanted(targets),
+        };
+        // An earlier turn from this view still preparing: queue behind
+        // it, so turns reach agents in the order they were sent.
+        if !needs_worker && view.pending_prompts.is_empty() {
+            let (targets, explanation) = rules_targets.unwrap_or_default();
+            self.dispatch_prompt(
+                PreparedTurn {
+                    targets,
+                    explanation,
+                    rag: None,
+                },
+                text,
+                attach_ctx,
+                attachments,
+                model_override,
+                strategy_override,
+            );
+            return;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        if needs_worker {
+            if !self.embed.is_resident() {
+                // Start the load now; the worker waits on it, nobody else.
+                self.embed.begin_load();
+            }
+            let job = PrepareJob {
+                config: self.config.clone(),
+                index: self.index.clone(),
+                rt: self.agents.rt().clone(),
+                router: if embed_route {
+                    self.embeddings.clone()
+                } else {
+                    None
+                },
+                targets: rules_targets,
+                text: text.clone(),
+                tab_kind,
+                extensions,
+                broadcast,
+                rag,
+            };
+            // A std thread, not a tokio worker: `route` and
+            // `Index::search` both `block_on` internally.
+            let spawned = std::thread::Builder::new()
+                .name("kludge-chat-prepare".into())
+                .spawn(move || {
+                    let _ = tx.send(prepare_turn(job));
+                });
+            if let Err(e) = spawned {
+                self.transcript
+                    .push(Entry::Error(format!("could not prepare turn: {e}")));
+                return;
+            }
+        } else {
+            let (targets, explanation) = rules_targets.unwrap_or_default();
+            let _ = tx.send(PreparedTurn {
+                targets,
+                explanation,
+                rag: None,
+            });
+        }
+        view.pending_prompts.push_back(PendingPrompt {
+            text,
+            attach_ctx,
+            attachments,
+            model_override,
+            strategy_override,
+            rx,
+        });
+    }
+
+    /// Cheap checks for whether RAG could apply to `text` at all — no
+    /// embedding, no search.
+    fn rag_possible(&self, text: &str) -> bool {
+        self.config.chat.rag_top_k > 0 && !text.trim().is_empty() && self.index.chunk_count() > 0
+    }
+
+    /// Does any of `targets` (or the timeout fallback) take RAG context?
+    fn rag_wanted(&self, targets: &[String]) -> bool {
+        targets.iter().any(|t| wants_rag(&self.config, t))
+            || (!self.config.router.fallback.is_empty()
+                && wants_rag(&self.config, &self.config.router.fallback))
+    }
+
+    /// Dispatch prepared turns whose worker has finished, oldest first.
+    /// A turn still preparing holds back the ones behind it.
+    fn drain_pending_prompts(&mut self, view: &mut ChatView) {
+        while let Some(front) = view.pending_prompts.front() {
+            let prepared = match front.rx.try_recv() {
+                Ok(p) => Some(p),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            };
+            let Some(p) = view.pending_prompts.pop_front() else {
+                return;
+            };
+            match prepared {
+                Some(prepared) => self.dispatch_prompt(
+                    prepared,
+                    p.text,
+                    p.attach_ctx,
+                    p.attachments,
+                    p.model_override,
+                    p.strategy_override,
+                ),
+                None => self
+                    .transcript
+                    .push(Entry::Error("turn preparation failed; not sent".into())),
+            }
+        }
+    }
+
+    /// Send a prepared turn to its agents. The second half of
+    /// `submit_prompt`, run straight away or once a worker reports.
+    fn dispatch_prompt(
+        &mut self,
+        prepared: PreparedTurn,
+        text: String,
+        attach_ctx: Option<ChatContext>,
+        attachments: Vec<Attachment>,
+        model_override: Option<String>,
+        strategy_override: Option<BroadcastStrategy>,
+    ) {
+        let PreparedTurn {
+            targets,
+            explanation,
+            rag,
+        } = prepared;
         if targets.is_empty() {
             self.transcript.push(Entry::Error(
                 "no agents configured - edit ~/.kludge/config.toml then !reload".into(),
@@ -1289,12 +1562,10 @@ impl ChatPane {
         let turn_id = if targets.len() > 1 {
             let id = self.next_turn_id;
             self.next_turn_id += 1;
-            let strategy = view
-                .strategy_override
-                .unwrap_or_else(|| {
-                    BroadcastStrategy::parse(&self.config.chat.broadcast_strategy)
-                        .unwrap_or(BroadcastStrategy::FirstGood)
-                });
+            let strategy = strategy_override.unwrap_or_else(|| {
+                BroadcastStrategy::parse(&self.config.chat.broadcast_strategy)
+                    .unwrap_or(BroadcastStrategy::FirstGood)
+            });
             let threshold = self.config.chat.broadcast_threshold;
             let expected: BTreeSet<String> = targets.iter().cloned().collect();
             self.transcript.push(Entry::System(format!(
@@ -1328,20 +1599,6 @@ impl ChatPane {
         };
         let _ = turn_id;
 
-        // Sticky mode keeps queued attachments across turns; otherwise we
-        // drain them so each prompt only carries what was just queued.
-        let attachments = if view.sticky_attachments {
-            view.pending_attachments.clone()
-        } else {
-            std::mem::take(&mut view.pending_attachments)
-        };
-        // Consume the one-shot model override here so a stray send
-        // after a per-message prompt doesn't accidentally re-use it.
-        // For broadcasts, the override applies to every target — by
-        // convention the user types `!<agent> [model] ...` against a
-        // specific agent, so broadcasts via `!route auto` carry no
-        // override.
-        let model_override = view.next_model_override.take();
         let mut errors: Vec<String> = Vec::new();
         for name in &targets {
             let timeout_ms = self
@@ -1355,7 +1612,11 @@ impl ChatPane {
             // Coding agents (claude / aider) skip this; their context
             // budget shouldn't be burned on speculative chunks.
             let mut per_agent_atts = attachments.clone();
-            self.maybe_augment_with_rag(name, &text, &mut per_agent_atts);
+            if let Some(rag) = &rag
+                && wants_rag(&self.config, name)
+            {
+                per_agent_atts.push(rag.clone());
+            }
             if let Err(e) = self.agents.prompt_with_model(
                 name,
                 model_override.as_deref(),
@@ -1374,6 +1635,7 @@ impl ChatPane {
                     text: text.clone(),
                     ctx: attach_ctx.clone(),
                     attachments: attachments.clone(),
+                    rag: rag.clone(),
                     fallback_attempted: false,
                 },
             );
@@ -1381,8 +1643,6 @@ impl ChatPane {
         for e in errors {
             self.transcript.push(Entry::Error(e));
         }
-
-        view.broadcast_next = false;
     }
 
     fn drain_timeouts(&mut self) {
@@ -1438,7 +1698,13 @@ impl ChatPane {
             .map(|a| a.timeout_ms)
             .unwrap_or(0);
         let mut fb_atts = turn.attachments.clone();
-        self.maybe_augment_with_rag(&fallback, &turn.text, &mut fb_atts);
+        // Reuse the turn's retrieval: re-embedding here would do it
+        // under the chat lock.
+        if let Some(rag) = &turn.rag
+            && wants_rag(&self.config, &fallback)
+        {
+            fb_atts.push(rag.clone());
+        }
         if let Err(e) = self.agents.prompt(
             &fallback,
             turn.text.clone(),
@@ -1457,35 +1723,26 @@ impl ChatPane {
                 text: turn.text,
                 ctx: turn.ctx,
                 attachments: turn.attachments,
+                rag: turn.rag,
                 fallback_attempted: true,
             },
         );
     }
 
-    fn pick_targets(&mut self, input: &MatchInput<'_>, view: &mut ChatView) -> (Vec<String>, String) {
+    /// Rules routing (or the pinned override) for a turn. Never embeds:
+    /// embeddings-mode routing runs in [`prepare_turn`] on a worker.
+    fn pick_targets(
+        &mut self,
+        input: &MatchInput<'_>,
+        view: &ChatView,
+        broadcast: bool,
+    ) -> (Vec<String>, String) {
         if let Some(name) = &view.route_override {
             return (vec![name.clone()], format!("override -> {name}"));
         }
         let rt = self.agents.rt().clone();
-        let mut decision = route(
-            &self.config,
-            input,
-            self.embeddings.as_mut(),
-            &rt,
-        );
-        let broadcast = view.broadcast_next
-            || self.config.chat.default_routing.eq_ignore_ascii_case("broadcast");
-        if !broadcast {
-            decision.primaries.truncate(1);
-            return (decision.primaries, decision.explanation);
-        }
-        if decision.primaries.is_empty() {
-            // Broadcast with no rule match: fan out to every configured agent.
-            let all: Vec<String> =
-                self.config.agents.iter().map(|a| a.name.clone()).collect();
-            return (all, "broadcast (all agents)".into());
-        }
-        (decision.primaries, format!("broadcast | {}", decision.explanation))
+        let decision = route(&self.config, input, None, &rt);
+        shape_targets(&self.config, decision, broadcast)
     }
 
     pub fn pick_agent(&self, view: &ChatView) -> Option<String> {
@@ -2030,89 +2287,6 @@ impl ChatPane {
         }
     }
 
-    /// If `agent` has the "help" role and the coder index has any
-    /// chunks, run a vector search against `text` and append the top
-    /// hits to `attachments` as an `Attachment::Text`. Quiet failure
-    /// — if search errors or returns nothing, the prompt goes out
-    /// unaugmented.
-    ///
-    /// Only "help"-role agents get RAG: those are the local kludge-
-    /// assistant tier (ollama by default). Coding agents (claude /
-    /// aider) skip this so we don't burn their context budget on
-    /// speculative chunks they didn't ask for.
-    fn maybe_augment_with_rag(
-        &self,
-        agent: &str,
-        text: &str,
-        attachments: &mut Vec<Attachment>,
-    ) {
-        // Per-prompt opt-out: `!norag <question>` (handled in
-        // `submit_prompt` — strips the prefix, sets a one-shot
-        // flag). Also defend against the prefix sneaking through
-        // when this is called for fallback retries from `turn.text`.
-        if self.skip_rag_next_turn || text.trim_start().starts_with("!norag") {
-            return;
-        }
-        let top_k = self.config.chat.rag_top_k;
-        if top_k == 0 {
-            return;
-        }
-        let wants_rag = self
-            .config
-            .agent(agent)
-            .map(|a| a.roles.iter().any(|r| r == "help"))
-            .unwrap_or(false);
-        if !wants_rag || self.index.chunk_count() == 0 || text.trim().is_empty() {
-            return;
-        }
-        let hits = match self.index.search(text, top_k) {
-            Ok(h) if !h.is_empty() => h,
-            _ => return,
-        };
-        // Recency boost: blend cosine score with a half-life decay
-        // over file mtime. `repo_root` is the indexed root captured
-        // at `!index` time; `path` is repo-relative.
-        let weight = self.config.chat.rag_recency_weight.clamp(0.0, 1.0);
-        let half_life = self.config.chat.rag_recency_half_life_days;
-        let mut scored: Vec<(f32, kludge_agents::index::Hit)> = hits
-            .into_iter()
-            .map(|h| {
-                let blended = if weight > 0.0 && half_life > 0.0 {
-                    let recency = file_recency_score(
-                        &PathBuf::from(&h.repo_root).join(&h.path),
-                        half_life,
-                    );
-                    // Linear blend: (1−w) × cosine + w × recency
-                    (1.0 - weight) * h.score + weight * recency
-                } else {
-                    h.score
-                };
-                (blended, h)
-            })
-            .collect();
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-        let mut body = String::with_capacity(1024);
-        body.push_str(
-            "Relevant kludge source chunks (vector search results, most-similar first). \
-             Use these to ground answers about the codebase in actual code.\n\n",
-        );
-        for (rank_score, hit) in &scored {
-            body.push_str(&format!(
-                "--- {}:{}-{} (score {:.3}) ---\n",
-                hit.path, hit.start_line, hit.end_line, rank_score
-            ));
-            body.push_str(&hit.snippet);
-            if !body.ends_with('\n') {
-                body.push('\n');
-            }
-            body.push('\n');
-        }
-        let preview: String = text.chars().take(60).collect();
-        let label = format!("RAG ({} hits for: {})", scored.len(), preview);
-        attachments.push(Attachment::Text { label, body });
-    }
-
     fn drain_ctx_jobs(&mut self, view: &mut ChatView) {
         if view.ctx_jobs.is_empty() {
             return;
@@ -2322,8 +2496,13 @@ impl ChatPane {
         self.agents.rt().spawn_blocking(move || {
             let _ = tx.send(index.search(&q_owned, top_k));
         });
+        let loading = if self.embed.is_resident() {
+            String::new()
+        } else {
+            format!(" ({})", kludge_agents::embeddings::LOADING_STATUS)
+        };
         self.transcript
-            .push(Entry::System(format!("searching: `{q}` ...")));
+            .push(Entry::System(format!("searching: `{q}` ...{loading}")));
         view.search_jobs.push(SearchJob { query: q, rx });
     }
 
@@ -2393,7 +2572,7 @@ impl ChatPane {
     /// and hands it to the existing `cmd_agent` pipeline; the
     /// planner decomposes per-file naturally via multi-hop
     /// retrieval over each path.
-    fn cmd_ship(&mut self, rest: &[&str], view: &ChatView) {
+    fn cmd_ship(&mut self, rest: &[&str], view: &mut ChatView) {
         let parsed = match parse_ship_args(rest) {
             Ok(p) => p,
             Err(msg) => {
@@ -2541,7 +2720,7 @@ impl ChatPane {
         self.cmd_agent(&[utterance.as_str()], view);
     }
 
-    fn cmd_agent(&mut self, rest: &[&str], view: &ChatView) {
+    fn cmd_agent(&mut self, rest: &[&str], view: &mut ChatView) {
         let dry = rest.iter().any(|s| *s == "--dry");
         let utterance: String = rest
             .iter()
@@ -2556,7 +2735,7 @@ impl ChatPane {
                 .push(Entry::Error("usage: !agent [--dry] <utterance>".into()));
             return;
         }
-        if self.coder_run.is_some() {
+        if self.coder_run.is_some() || view.agent_kickoff.is_some() {
             self.transcript.push(Entry::Error(
                 "coder run already in progress | `!cancel` to abort".into(),
             ));
@@ -2619,14 +2798,6 @@ impl ChatPane {
             ));
             return;
         };
-        let coder_label = coder_role
-            .agent
-            .clone()
-            .unwrap_or_else(|| "(unset)".into());
-        let reviewer_label = reviewer
-            .agent
-            .clone()
-            .unwrap_or_else(|| "(unset)".into());
         if self.index.chunk_count() == 0 {
             self.transcript.push(Entry::Error(
                 "no index yet | run !index before !agent".into(),
@@ -2642,12 +2813,106 @@ impl ChatPane {
         // Retrieve top-K context for the decomposer. Multi-hop when
         // enabled (default) — pulls in the call sites of any symbols
         // named in the first-hop snippets, which matters most at the
-        // planning step.
+        // planning step. The embed runs on a worker (it may wait out a
+        // model load); `finish_agent_kickoff` picks up from here.
         let top_k = self.config.coder.top_k.max(1);
-        let retrieval = if self.config.coder.multihop_retrieval {
-            self.index.search_multihop(&utterance, top_k)
-        } else {
-            self.index.search(&utterance, top_k)
+        let rx = spawn_retrieval(
+            self.index.clone(),
+            utterance.clone(),
+            top_k,
+            self.config.coder.multihop_retrieval,
+        );
+        if matches!(
+            self.embed.model_state(),
+            kludge_agents::embeddings::ModelState::Unloaded
+                | kludge_agents::embeddings::ModelState::Loading
+        ) {
+            self.embed.begin_load();
+        }
+        self.transcript
+            .push(Entry::System("agent run | retrieving context...".into()));
+        view.agent_kickoff = Some(AgentKickoff {
+            utterance,
+            repo_root,
+            rx,
+        });
+    }
+
+    /// Land `!agent`'s decomposer retrieval and dispatch the planner.
+    fn drain_agent_kickoff(&mut self, view: &mut ChatView) {
+        let Some(k) = view.agent_kickoff.as_ref() else {
+            return;
+        };
+        let retrieval = match k.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("retrieval task dropped".to_string())
+            }
+        };
+        let Some(k) = view.agent_kickoff.take() else {
+            return;
+        };
+        self.finish_agent_kickoff(k.utterance, k.repo_root, retrieval, view);
+    }
+
+    fn finish_agent_kickoff(
+        &mut self,
+        utterance: String,
+        repo_root: PathBuf,
+        retrieval: Result<Vec<kludge_agents::index::Hit>, String>,
+        view: &ChatView,
+    ) {
+        if self.coder_run.is_some() {
+            // Another terminal started a run while this one retrieved.
+            self.transcript.push(Entry::Error(
+                "coder run already in progress | `!cancel` to abort".into(),
+            ));
+            return;
+        }
+        let test = self.coder.resolve_test_command(&repo_root);
+        let planner = self.coder.resolve_role(CoderRole::Planner);
+        let coder_role = self.coder.resolve_role(CoderRole::Coder);
+        let reviewer = self.coder.resolve_role(CoderRole::Reviewer);
+        let Some(planner_agent) = planner.agent.clone() else {
+            self.transcript.push(Entry::Error(
+                "no planner agent | set [coder.roles].planner or [chat].default_routing".into(),
+            ));
+            return;
+        };
+        let coder_label = coder_role.agent.clone().unwrap_or_else(|| "(unset)".into());
+        let reviewer_label = reviewer.agent.clone().unwrap_or_else(|| "(unset)".into());
+        let snapshot = |chat: &mut ChatPane| {
+            chat.transcript
+                .push(Entry::System(format!("  utterance | {utterance}")));
+            chat.transcript.push(Entry::System(format!(
+                "  repo_root | {}",
+                repo_root.display()
+            )));
+            for r in [&planner, &coder_role, &reviewer] {
+                let suffix = if r.fallback { " (fallback)" } else { "" };
+                let agent = r
+                    .agent
+                    .clone()
+                    .unwrap_or_else(|| "(none configured)".into());
+                chat.transcript.push(Entry::System(format!(
+                    "  role | {:<8} -> {agent}{suffix}",
+                    r.role.label()
+                )));
+            }
+            let test_label = if test.command.is_empty() {
+                "(none - set [coder.test].command or add a project marker)".to_string()
+            } else {
+                format!("{} | {}", test.command.join(" "), test.source)
+            };
+            chat.transcript
+                .push(Entry::System(format!("  test | {test_label}")));
+            chat.transcript.push(Entry::System(format!(
+                "  index | {} chunk(s); rules | {} entry(s), {} lint(s)",
+                chat.index.chunk_count(),
+                view.rules.rule_count(),
+                view.rules.lints.len()
+            )));
         };
         let hits = match retrieval {
             Ok(h) => h,
@@ -3176,13 +3441,13 @@ impl ChatPane {
         let Some(step) = plan.steps.get(run.step_index).cloned() else {
             return;
         };
-        let Some(coder_agent) = run.coder_agent.clone() else {
+        if run.coder_agent.is_none() {
             self.transcript.push(Entry::Error(
                 "no coder agent | set [coder.roles].coder".into(),
             ));
             self.coder_run = None;
             return;
-        };
+        }
 
         let header = format!(
             "step {}/{} | [{}] {}",
@@ -3193,17 +3458,66 @@ impl ChatPane {
         );
         self.transcript.push(Entry::System(header));
 
+        // The step's retrieval embeds — a model load or a network
+        // round-trip — so it runs on a worker and `drain_step_retrieval`
+        // dispatches the coder once the hits land.
+        let step_top_k = self.config.coder.step_top_k.max(1);
+        let query = build_step_query(&step);
+        let rx = spawn_retrieval(
+            self.index.clone(),
+            query,
+            step_top_k,
+            self.config.coder.multihop_retrieval,
+        );
+        self.step_retrieval = Some(StepRetrieval {
+            run_id: run.run_id.clone(),
+            step_index: run.step_index,
+            rx,
+        });
+    }
+
+    /// Land a coder step's retrieval and dispatch the step. Dropped when
+    /// the run was cancelled or moved on meanwhile.
+    fn drain_step_retrieval(&mut self) {
+        let Some(job) = self.step_retrieval.as_ref() else {
+            return;
+        };
+        let retrieval = match job.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("retrieval task dropped".to_string())
+            }
+        };
+        let Some(job) = self.step_retrieval.take() else {
+            return;
+        };
+        let current = self
+            .coder_run
+            .as_ref()
+            .is_some_and(|r| r.run_id == job.run_id && r.step_index == job.step_index);
+        if current {
+            self.dispatch_coder_step(retrieval);
+        }
+    }
+
+    fn dispatch_coder_step(&mut self, retrieval: Result<Vec<kludge_agents::index::Hit>, String>) {
+        let Some(run) = self.coder_run.as_ref() else {
+            return;
+        };
+        let Some(plan) = run.plan.as_ref() else {
+            return;
+        };
+        let Some(step) = plan.steps.get(run.step_index).cloned() else {
+            return;
+        };
+        let Some(coder_agent) = run.coder_agent.clone() else {
+            return;
+        };
         let utterance = run.utterance.clone();
         let repo_root = run.repo_root.clone();
-        let step_top_k = self.config.coder.step_top_k.max(1);
         let total_steps = plan.steps.len();
         let step_index = run.step_index;
-        let query = build_step_query(&step);
-        let retrieval = if self.config.coder.multihop_retrieval {
-            self.index.search_multihop(&query, step_top_k)
-        } else {
-            self.index.search(&query, step_top_k)
-        };
         let hits = match retrieval {
             Ok(h) => h,
             Err(e) => {
@@ -5456,6 +5770,148 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp.saturating_sub(9) };
     let y = if m <= 2 { y + 1 } else { y };
     (y, m, d)
+}
+
+/// Run a coder retrieval (multi-hop or plain) on a worker thread and
+/// report on the returned channel. `Index::search` `block_on`s the
+/// embed, so this is a std thread rather than a tokio task.
+fn spawn_retrieval(
+    index: Arc<Index>,
+    query: String,
+    top_k: usize,
+    multihop: bool,
+) -> std::sync::mpsc::Receiver<Result<Vec<kludge_agents::index::Hit>, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("kludge-chat-retrieve".into())
+        .spawn(move || {
+            let res = if multihop {
+                index.search_multihop(&query, top_k)
+            } else {
+                index.search(&query, top_k)
+            };
+            let _ = tx.send(res);
+        });
+    // On a failed spawn `tx` is dropped with the closure, and the
+    // receiver reports Disconnected — surfaced as a retrieval failure.
+    let _ = spawned;
+    rx
+}
+
+/// Agents tagged with the `help` role get RAG context — the local
+/// assistant tier. Coding agents skip it: their context budget
+/// shouldn't be burned on speculative chunks they didn't ask for.
+fn wants_rag(config: &Config, agent: &str) -> bool {
+    config
+        .agent(agent)
+        .map(|a| a.roles.iter().any(|r| r == "help"))
+        .unwrap_or(false)
+}
+
+/// Apply the broadcast setting to a routing decision.
+fn shape_targets(
+    config: &Config,
+    mut decision: kludge_agents::router::RoutingDecision,
+    broadcast: bool,
+) -> (Vec<String>, String) {
+    if !broadcast {
+        decision.primaries.truncate(1);
+        return (decision.primaries, decision.explanation);
+    }
+    if decision.primaries.is_empty() {
+        // Broadcast with no rule match: fan out to every configured agent.
+        let all: Vec<String> = config.agents.iter().map(|a| a.name.clone()).collect();
+        return (all, "broadcast (all agents)".into());
+    }
+    (
+        decision.primaries,
+        format!("broadcast | {}", decision.explanation),
+    )
+}
+
+/// The embedding half of a turn — embeddings-mode routing and RAG
+/// retrieval. Runs on a worker thread, never under the chat lock; waits
+/// out a model load if one is in progress.
+fn prepare_turn(mut job: PrepareJob) -> PreparedTurn {
+    let (targets, explanation) = match job.targets.take() {
+        Some(t) => t,
+        None => {
+            let input = MatchInput {
+                prompt: &job.text,
+                tab_kind: job.tab_kind,
+                extensions: std::mem::take(&mut job.extensions),
+            };
+            let decision = route(&job.config, &input, job.router.as_mut(), &job.rt);
+            shape_targets(&job.config, decision, job.broadcast)
+        }
+    };
+    let wanted = targets.iter().any(|t| wants_rag(&job.config, t))
+        || (!job.config.router.fallback.is_empty()
+            && wants_rag(&job.config, &job.config.router.fallback));
+    let rag = if job.rag && wanted {
+        rag_attachment(&job.index, &job.config, &job.text)
+    } else {
+        None
+    };
+    PreparedTurn {
+        targets,
+        explanation,
+        rag,
+    }
+}
+
+/// RAG context for `text`: vector-search hits from the coder index,
+/// recency-blended, as one attachment. `None` when nothing matched or
+/// the search failed. Blocks on the embed — workers only.
+fn rag_attachment(index: &Index, config: &Config, text: &str) -> Option<Attachment> {
+    let top_k = config.chat.rag_top_k;
+    if top_k == 0 || text.trim().is_empty() {
+        return None;
+    }
+    let hits = match index.search(text, top_k) {
+        Ok(h) if !h.is_empty() => h,
+        _ => return None,
+    };
+    // Recency boost: blend cosine score with a half-life decay
+    // over file mtime. `repo_root` is the indexed root captured
+    // at `!index` time; `path` is repo-relative.
+    let weight = config.chat.rag_recency_weight.clamp(0.0, 1.0);
+    let half_life = config.chat.rag_recency_half_life_days;
+    let mut scored: Vec<(f32, kludge_agents::index::Hit)> = hits
+        .into_iter()
+        .map(|h| {
+            let blended = if weight > 0.0 && half_life > 0.0 {
+                let recency =
+                    file_recency_score(&PathBuf::from(&h.repo_root).join(&h.path), half_life);
+                // Linear blend: (1−w) × cosine + w × recency
+                (1.0 - weight) * h.score + weight * recency
+            } else {
+                h.score
+            };
+            (blended, h)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut body = String::with_capacity(1024);
+    body.push_str(
+        "Relevant kludge source chunks (vector search results, most-similar first). \
+         Use these to ground answers about the codebase in actual code.\n\n",
+    );
+    for (rank_score, hit) in &scored {
+        body.push_str(&format!(
+            "--- {}:{}-{} (score {:.3}) ---\n",
+            hit.path, hit.start_line, hit.end_line, rank_score
+        ));
+        body.push_str(&hit.snippet);
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push('\n');
+    }
+    let preview: String = text.chars().take(60).collect();
+    let label = format!("RAG ({} hits for: {})", scored.len(), preview);
+    Some(Attachment::Text { label, body })
 }
 
 /// Recency score in `[0.0, 1.0]` for a file given its current

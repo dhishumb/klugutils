@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -55,6 +55,11 @@ pub enum Attach {
     /// Don't attach at all — just ask for the session list and
     /// disconnect. Backs `kludge --list`.
     ListOnly,
+    /// Don't attach: after `Welcome`, send one control request
+    /// ([`ClientMsg::EndSession`] / [`ClientMsg::EndDetached`] /
+    /// [`ClientMsg::Status`]), read the reply, disconnect. Backs
+    /// `kludge --end`, `--end-detached` and `kludge server status`.
+    Control,
 }
 
 /// Summary of one live session, for `kludge --list`.
@@ -69,6 +74,29 @@ pub struct SessionInfo {
     pub attached: bool,
     /// Seconds since the session was created.
     pub age_secs: u64,
+    /// Editor buffers open in the session.
+    pub buffers: u32,
+}
+
+/// The server's in-process embedding model, for `kludge server status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStatus {
+    /// `bundled` / `ollama` / `openai_compat` / `disabled`.
+    pub backend: String,
+    /// `resident` / `unloaded` / `loading` / `failed`, or `none` for a
+    /// backend that holds no model.
+    pub state: String,
+    /// Seconds since the model was last used; `None` without a model.
+    pub last_used_secs: Option<u64>,
+}
+
+/// Reply to [`ClientMsg::Status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerStatus {
+    pub sessions: Vec<SessionInfo>,
+    pub model: ModelStatus,
+    /// Threads in the server process right now (0 when unknown).
+    pub threads: u32,
 }
 
 /// Work the server needs the *client* to perform, because it needs a
@@ -130,6 +158,17 @@ pub enum ClientMsg {
     },
     /// Leave the session running and disconnect.
     Detach,
+    /// End session `id` for good (control connection only): its `App`,
+    /// debug session and open documents are dropped; an attached client
+    /// is told to quit. Answered with [`ServerMsg::Ended`].
+    EndSession {
+        id: SessionId,
+    },
+    /// End every session that has no client attached. Answered with
+    /// [`ServerMsg::Ended`].
+    EndDetached,
+    /// Ask for [`ServerStatus`]. Answered with [`ServerMsg::Status`].
+    Status,
     /// Disconnecting for good.
     Bye,
 }
@@ -174,4 +213,8 @@ pub enum ServerMsg {
     RunOnClient { id: u64, op: ClientOp },
     /// The session ended (user quit); the client should exit cleanly.
     Quit,
+    /// Sessions a control request ended.
+    Ended { ids: Vec<SessionId> },
+    /// Reply to [`ClientMsg::Status`].
+    Status(ServerStatus),
 }

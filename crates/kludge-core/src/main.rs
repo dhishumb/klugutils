@@ -65,6 +65,17 @@ fn main() -> color_eyre::Result<()> {
             };
             return client::run(client::ClientMode::Attach(id));
         }
+        Some("--end") => {
+            let Some(id) = args.get(1).and_then(|s| s.parse().ok()) else {
+                return Err(color_eyre::eyre::eyre!(
+                    "--end needs a session id (see `kludge --list`)"
+                ));
+            };
+            return client::run(client::ClientMode::End(id));
+        }
+        Some("--end-detached") => {
+            return client::run(client::ClientMode::EndDetached);
+        }
         Some("--help") | Some("-h") => {
             print_help();
             return Ok(());
@@ -193,6 +204,8 @@ fn print_help() {
              kludge                        Attach a client, starting the server if needed.\n  \
              kludge --list                 List running sessions.\n  \
              kludge --attach <id>          Re-attach to a detached session.\n  \
+             kludge --end <id>             End a session for good (closes it, not just detach).\n  \
+             kludge --end-detached         End every session with no client attached.\n  \
              kludge --standalone           Run single-process, no server (escape hatch).\n  \
              kludge server <cmd>           start | stop | status | restart the daemon.\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \

@@ -128,6 +128,11 @@ impl Index {
     }
 
     /// Stored chunk count.
+    /// The embedding client this index searches through.
+    pub fn embedder(&self) -> &Arc<EmbeddingClient> {
+        &self.embedder
+    }
+
     pub fn chunk_count(&self) -> usize {
         self.vec.count(CHUNKS_TREE).unwrap_or(0)
     }

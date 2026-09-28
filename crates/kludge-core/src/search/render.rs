@@ -193,7 +193,9 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
         }
         SearchMode::Semantic => {
             let count = format!("{} hits", m.sem_hits().len());
-            let timing = if m.sem.rx.is_some() {
+            let timing = if m.sem.rx.is_some() && m.deps.index.embedder().is_loading() {
+                format!("{} {}", spin(), kludge_agents::embeddings::LOADING_STATUS)
+            } else if m.sem.rx.is_some() {
                 format!("{} embedding", spin())
             } else {
                 m.sem.elapsed.map(ms).unwrap_or_default()
@@ -350,6 +352,9 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
                     ])
                 })
                 .collect(),
+            None if m.deps.index.embedder().is_loading() => {
+                return message(frame, area, kludge_agents::embeddings::LOADING_STATUS);
+            }
             None => return message(frame, area, "embedding..."),
         },
         SearchMode::Ask => {

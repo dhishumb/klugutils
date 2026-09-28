@@ -55,7 +55,9 @@ style and skip. ASCII, box-drawing / block elements (U+2500..U+259F),
 `skip` cells and genuinely two-cell symbols are never touched; empty
 ranges skip the scan entirely. Tables are code points, not literals,
 so the glyph source-scan guard stays green. Adding the field bumped
-`PROTOCOL_VERSION` to 3.
+`PROTOCOL_VERSION` to 3. Adding `SessionInfo.buffers`, `Attach::Control`
+and the control messages (`EndSession`, `EndDetached`, `Status` →
+`Ended`, `Status(ServerStatus)`) bumped it to 4.
 
 ## Why the cell types are mirrored
 

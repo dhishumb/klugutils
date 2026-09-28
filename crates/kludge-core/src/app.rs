@@ -229,9 +229,10 @@ pub(crate) fn search_deps(s: &Services, ctx: SessionCtx) -> SearchDeps {
 }
 
 impl Services {
-    /// Open the shared layers. Expensive — the embedding model and the
-    /// LanceDB handle both live here — so exactly one of these exists
-    /// per process.
+    /// Open the shared layers. The LanceDB handle and the (lazily
+    /// loaded) embedding model live here, so exactly one of these
+    /// exists per process.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         lsp: Arc<LspManager>,
         kv: Arc<dyn KvStore>,
@@ -242,17 +243,50 @@ impl Services {
         keymap: KeyMap,
         keymap_warnings: Vec<String>,
     ) -> color_eyre::Result<Self> {
+        // Cheap for every backend: the bundled model is only
+        // file-checked here and loads on the first embed.
+        let embed = Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
+            config.router.embeddings.clone(),
+        ));
+        Self::with_embed(
+            lsp,
+            kv,
+            vec,
+            rt,
+            config,
+            config_warning,
+            keymap,
+            keymap_warnings,
+            embed,
+        )
+    }
+
+    /// [`Services::new`] around an existing embedding client — tests
+    /// inject a fake lazily-loaded model through this.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_embed(
+        lsp: Arc<LspManager>,
+        kv: Arc<dyn KvStore>,
+        vec: Arc<dyn VectorStore>,
+        rt: tokio::runtime::Handle,
+        config: Arc<Config>,
+        config_warning: Option<String>,
+        keymap: KeyMap,
+        keymap_warnings: Vec<String>,
+        embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
+    ) -> color_eyre::Result<Self> {
         // Popups fill with `[ui] overlay_background`; process-wide, like
         // the config it comes from.
         kludge_tab_api::overlay::set_background(kludge_tab_api::overlay::rgb(
             config.ui.overlay_rgb(),
         ));
+        // Drop an idle in-process model again after
+        // `[router.embeddings] idle_unload_minutes`; a no-op for the
+        // HTTP backends, which hold no model.
+        embed.spawn_idle_reaper(&rt, kludge_agents::embeddings::IDLE_REAPER_TICK);
         // The coder index is shared between the chat pane (which writes
         // it via !index and reads it for !search / !agent) and the DB
         // tab (read-only browser + vector search UI).
-        let embed = Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
-            config.router.embeddings.clone(),
-        ));
         let index = Arc::new(
             Index::open(
                 kv.clone(),
@@ -553,8 +587,18 @@ impl App {
     /// palette first so any side-effect (like focus_chat) lands on a
     /// clean state.
     fn dispatch_palette(&mut self) {
-        let Some(state) = self.palette.as_ref() else { return };
-        let Some(entry) = state.selected().cloned() else { return };
+        let Some(state) = self.palette.as_mut() else {
+            return;
+        };
+        let Some(entry) = state.selected().cloned() else {
+            return;
+        };
+        // Ending the session is the one entry that asks first: the
+        // palette stays open and the next key answers.
+        if matches!(entry.kind, PaletteKind::App(Action::EndSession)) {
+            state.confirm_end = true;
+            return;
+        }
         self.close_palette();
         match entry.kind {
             PaletteKind::App(action) => self.dispatch_action(action),
@@ -578,6 +622,13 @@ impl App {
     /// Esc to close.
     fn handle_palette_key(&mut self, key: crossterm::event::KeyEvent) {
         let Some(state) = self.palette.as_mut() else { return };
+        if state.confirm_end {
+            if state.confirm_key(key.code) == palette::ConfirmOutcome::Confirmed {
+                self.close_palette();
+                self.end_session();
+            }
+            return;
+        }
         match key.code {
             KeyCode::Esc => self.close_palette(),
             KeyCode::Enter => self.dispatch_palette(),
@@ -614,7 +665,10 @@ impl App {
         let chat_active = {
             let mut chat = self.chat.lock().unwrap_or_else(|e| e.into_inner());
             chat.tick(&mut self.chat_view);
-            chat.has_activity()
+            // This view's own workers (a `!search`, a turn preparing on
+            // a model load) count too: their results land after the
+            // settle window would otherwise have stopped the redraws.
+            chat.has_activity() || self.chat_view.has_pending_work()
         };
         let tab_active = self.tabs[self.active].poll();
         // The search modal's workers report here, never in render.
@@ -777,6 +831,11 @@ impl App {
     /// The tab currently in front, for the `kludge --list` summary.
     pub fn active_tab_name(&self) -> &str {
         self.tabs[self.active].name()
+    }
+
+    /// Document buffers open across every tab, for `kludge --list`.
+    pub fn open_buffers(&self) -> usize {
+        self.tabs.iter().map(|t| t.open_buffers()).sum()
     }
 
     pub(crate) fn render(&mut self, frame: &mut Frame) {
@@ -1315,7 +1374,24 @@ impl App {
             Action::Palette => self.open_palette(),
             Action::WhichKey => self.toggle_which_key(),
             Action::Search => self.open_search(SearchMode::Files, None),
+            // A keymap binding lands on the same confirmation the
+            // palette entry asks.
+            Action::EndSession => {
+                self.open_palette();
+                if let Some(p) = self.palette.as_mut() {
+                    p.confirm_end = true;
+                }
+            }
         }
+    }
+
+    /// End this session for good. Leaving the session loop is what ends
+    /// it — under the daemon the session thread then drops the `App`,
+    /// tells the client to quit and leaves the registry — so this is the
+    /// same exit `q` takes, reached with an explicit confirmation from
+    /// anywhere (including input-capturing tabs, via the palette).
+    fn end_session(&mut self) {
+        self.quit = true;
     }
 
     /// `i` — focus the chat input. If the chat is collapsed, expand it
@@ -1420,11 +1496,21 @@ fn render_palette_overlay(frame: &mut Frame, state: &PaletteState) {
     ])
     .split(inner);
 
-    let prompt = Line::from(vec![
-        Span::styled(" > ", Style::default().fg(Color::LightCyan).bold()),
-        Span::styled(state.query.clone(), Style::default().fg(Color::White).bold()),
-        Span::styled("_", Style::default().fg(Color::LightCyan).bold()),
-    ]);
+    let prompt = if state.confirm_end {
+        Line::from(Span::styled(
+            format!(" {} ", palette::CONFIRM_END_PROMPT),
+            Style::default().fg(Color::LightRed).bold(),
+        ))
+    } else {
+        Line::from(vec![
+            Span::styled(" > ", Style::default().fg(Color::LightCyan).bold()),
+            Span::styled(
+                state.query.clone(),
+                Style::default().fg(Color::White).bold(),
+            ),
+            Span::styled("_", Style::default().fg(Color::LightCyan).bold()),
+        ])
+    };
     frame.render_widget(Paragraph::new(prompt), chunks[0]);
 
     let body_h = chunks[1].height as usize;
@@ -2302,6 +2388,32 @@ pub(crate) mod test_support {
     /// A fresh, isolated `Services`.
     pub(crate) fn test_services() -> Arc<Services> {
         test_services_with(Config::default())
+    }
+
+    /// A fresh, isolated `Services` over `config`, sharing `embed`.
+    pub(crate) fn test_services_with_embed(
+        config: Config,
+        embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
+    ) -> Arc<Services> {
+        let rt = runtime();
+        let dir = crate::search::test_dir("lance");
+        let lance = Arc::new(kludge_storage::LanceStore::open(dir, rt.clone()).expect("lance"));
+        let kv: Arc<dyn KvStore> = lance.clone();
+        let vec: Arc<dyn VectorStore> = lance;
+        Arc::new(
+            Services::with_embed(
+                Arc::new(LspManager::new(rt.clone())),
+                kv,
+                vec,
+                rt,
+                Arc::new(config),
+                None,
+                KeyMap::default(),
+                Vec::new(),
+                embed,
+            )
+            .expect("services"),
+        )
     }
 
     /// A fresh, isolated `Services` over `config`.
@@ -3360,5 +3472,256 @@ mod glyph_normalize_tests {
         let buf = draw(GlyphWidths::default());
         let (y, row) = row_with(&buf, "\"a\u{2026}b\"").expect("the file's line is on screen");
         assert_eq!(buf[(W - 1, y)].symbol(), "\u{2502}", "{row}");
+    }
+}
+
+#[cfg(test)]
+mod lazy_model_tests {
+    //! The bundled model must cost nothing until a semantic query needs
+    //! it, load off the chat lock, and unload again when idle. Driven
+    //! with `EmbeddingClient::with_fake_model`, a double whose "load"
+    //! is a sleep — the real ONNX files aren't in the test environment.
+
+    use std::time::{Duration, Instant};
+
+    use kludge_agents::embeddings::{EmbeddingClient, ModelState};
+
+    use super::test_support::*;
+    use super::*;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const SLOW_LOAD: Duration = Duration::from_millis(900);
+
+    fn fake(load: Duration) -> Arc<EmbeddingClient> {
+        Arc::new(EmbeddingClient::with_fake_model(
+            load,
+            Duration::from_secs(300),
+        ))
+    }
+
+    fn quiet_config() -> Config {
+        let mut config = Config::default();
+        // No agents to reach for: nothing here should send a turn.
+        config.agents.clear();
+        config
+    }
+
+    /// Tick `app` until `done` or `limit` passes.
+    fn pump_until(app: &mut App, limit: Duration, mut done: impl FnMut(&App) -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            app.poll_async();
+            if done(app) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        done(app)
+    }
+
+    #[test]
+    fn startup_attach_and_fuzzy_help_never_load_the_model() {
+        let embed = fake(Duration::ZERO);
+        let services = test_services_with_embed(quiet_config(), embed.clone());
+        let dir = crate::search::test_dir("lazy-help");
+        let mut a = test_app(services.clone(), dir.clone());
+        let mut b = test_app(services.clone(), dir);
+        for app in [&mut a, &mut b] {
+            app.poll_async();
+            let _ = snapshot(app, 100, 30);
+        }
+        // `?`, then a fuzzy search long enough to ask for a semantic pass.
+        press(&mut a, KeyCode::Char('?'), NONE);
+        press(&mut a, KeyCode::Char('/'), NONE);
+        for c in "close window".chars() {
+            press(&mut a, KeyCode::Char(c), NONE);
+        }
+        for _ in 0..5 {
+            a.poll_async();
+            let _ = snapshot(&mut a, 100, 30);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(a.help.is_some(), "help is open");
+        assert!(!embed.is_resident(), "nothing may load the model yet");
+        assert_eq!(embed.load_count(), 0);
+        assert_eq!(embed.model_state(), ModelState::Unloaded);
+        assert!(
+            !a.help_semantic
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_corpus(),
+            "with the model absent, help stays fuzzy-only"
+        );
+    }
+
+    #[test]
+    fn a_semantic_query_loads_off_the_chat_lock_then_idle_unloads() {
+        let embed = fake(SLOW_LOAD);
+        let services = test_services_with_embed(quiet_config(), embed.clone());
+        let dir = crate::search::test_dir("lazy-search");
+        let mut a = test_app(services.clone(), dir.clone());
+        let mut b = test_app(services.clone(), dir);
+        assert_eq!(embed.load_count(), 0);
+
+        // `!search` in session A needs the model. The handler returns at
+        // once and the chat lock is free while the model loads.
+        let t0 = Instant::now();
+        a.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .run_command_external("!search lazy model", &mut a.chat_view);
+        assert!(
+            t0.elapsed() < SLOW_LOAD / 3,
+            "the handler must not wait for the load"
+        );
+        assert_eq!(
+            embed.begin_load(),
+            ModelState::Loading,
+            "a request mid-load sees Loading"
+        );
+        assert!(
+            services.chat.try_lock().is_ok(),
+            "nobody holds the chat lock across the load"
+        );
+        assert!(
+            a.chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .transcript_contains(kludge_agents::embeddings::LOADING_STATUS),
+            "the search line says the model is loading"
+        );
+        // Session B keeps rendering and ticking meanwhile.
+        let t1 = Instant::now();
+        b.poll_async();
+        let _ = snapshot(&mut b, 100, 30);
+        assert!(
+            t1.elapsed() < SLOW_LOAD / 3,
+            "another session still renders mid-load"
+        );
+        assert!(embed.is_loading());
+
+        assert!(
+            pump_until(&mut a, Duration::from_secs(10), |app| !app
+                .chat_view
+                .has_pending_work()),
+            "the search lands once the model is up"
+        );
+        assert!(embed.is_resident());
+        assert_eq!(embed.load_count(), 1);
+
+        // Resident now, so help may use it.
+        press(&mut b, KeyCode::Char('?'), NONE);
+        assert!(
+            pump_until(&mut b, Duration::from_secs(10), |app| app
+                .help_semantic
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_corpus()),
+            "with the model resident the semantic pass runs"
+        );
+
+        // Idle past the limit: dropped. (The reaper does this on a 30 s
+        // tick; the interval is injected here as a future `now`.)
+        assert!(embed.unload_if_idle(Instant::now() + Duration::from_secs(360)));
+        assert!(!embed.is_resident());
+        assert_eq!(embed.model_state(), ModelState::Unloaded);
+    }
+
+    #[test]
+    fn embeddings_routing_prepares_the_turn_on_a_worker() {
+        let embed = fake(SLOW_LOAD);
+        let mut config = quiet_config();
+        config.router.mode = "embeddings".into();
+        config.agents.push(kludge_config::AgentConfig {
+            name: "echo-a".into(),
+            kind: "echo".into(),
+            ..Default::default()
+        });
+        let services = test_services_with_embed(config, embed.clone());
+        let dir = crate::search::test_dir("lazy-route");
+        let mut a = test_app(services.clone(), dir.clone());
+        let mut b = test_app(services.clone(), dir);
+
+        let t0 = Instant::now();
+        a.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .submit_for_test("which agent should answer this", &mut a.chat_view);
+        assert!(
+            t0.elapsed() < SLOW_LOAD / 3,
+            "routing must not embed under the chat lock"
+        );
+        assert!(
+            a.chat_view.has_pending_work(),
+            "the turn waits on its worker"
+        );
+        assert!(
+            a.chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight_agents()
+                .is_empty(),
+            "not dispatched yet"
+        );
+        let t1 = Instant::now();
+        b.poll_async();
+        let _ = snapshot(&mut b, 100, 30);
+        assert!(
+            t1.elapsed() < SLOW_LOAD / 3,
+            "another session still renders mid-load"
+        );
+
+        assert!(
+            pump_until(&mut a, Duration::from_secs(10), |app| !app
+                .chat_view
+                .has_pending_work()),
+            "the turn is dispatched once routing lands"
+        );
+        let chat = a.chat.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(chat.transcript_contains("router > echo-a (embeddings"));
+        assert!(embed.is_resident());
+    }
+}
+
+#[cfg(test)]
+mod end_session_tests {
+    use super::test_support::*;
+    use super::*;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+
+    #[test]
+    fn palette_session_end_asks_before_ending() {
+        let mut app = test_app(test_services(), crate::search::test_dir("end-pal"));
+        press(&mut app, KeyCode::F(4), NONE);
+        for c in "end this session".chars() {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        press(&mut app, KeyCode::Enter, NONE);
+        assert!(!app.quit, "the first Enter only asks");
+        assert!(app.palette.as_ref().is_some_and(|p| p.confirm_end));
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(!app.quit);
+        assert!(
+            app.palette.as_ref().is_some_and(|p| !p.confirm_end),
+            "Esc goes back"
+        );
+        press(&mut app, KeyCode::Enter, NONE);
+        press(&mut app, KeyCode::Char('y'), NONE);
+        assert!(
+            app.quit,
+            "confirmed: the session loop exits and the session ends"
+        );
+        assert!(app.palette.is_none());
+    }
+
+    #[test]
+    fn the_keymap_action_lands_on_the_same_confirmation() {
+        let mut app = test_app(test_services(), crate::search::test_dir("end-key"));
+        app.dispatch_action(Action::EndSession);
+        assert!(!app.quit);
+        assert!(app.palette.as_ref().is_some_and(|p| p.confirm_end));
+        press(&mut app, KeyCode::Enter, NONE);
+        assert!(app.quit);
     }
 }

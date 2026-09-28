@@ -17,8 +17,35 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   bleed through the text. `"none"` keeps the old behaviour. All of them
   go through `kludge_tab_api::overlay::clear`; a source scan fails on
   any bare `render_widget(Clear, ..)`.
+- **Ending sessions.** `kludge --end <id>` ends one session for good
+  (its App, debug session and open documents are dropped; an attached
+  client is told to quit), `kludge --end-detached` ends every session
+  no terminal is attached to. Also the palette entry **End this
+  session** / keymap action `session.end`, which asks for a second
+  `Enter` / `y` first.
+- **Richer `kludge --list` / `kludge server status`.** The list gains
+  STATE, BUFFERS and AGE columns; status adds attached/detached counts,
+  whether the bundled embedding model is resident and when it was last
+  used, and the server's thread count. Protocol v4 (run
+  `kludge server restart` after upgrading).
 
 ### Changed
+
+- **The bundled embedding model loads lazily and unloads when idle.**
+  With `[router.embeddings] backend = "bundled"` the server no longer
+  loads the ONNX model at startup (it idled at 20 threads / 241 MB with
+  no session attached; now 9 threads / 8 MB). The first semantic query
+  loads it on a worker thread — never under the chat lock, so no
+  terminal freezes; the chat shows `embeddings: loading model...` — and
+  it is dropped after `idle_unload_minutes` (default 5, `0` = keep).
+  Embeddings-mode routing, chat RAG and `!agent`'s retrievals now run
+  on workers too. The help modal's semantic pass only runs while the
+  model is already resident.
+- **ONNX Runtime threads capped.** New `[router.embeddings] threads`
+  (default 4) sizes ORT's intra-op pool instead of one thread per core
+  (a loaded model now adds 4 threads to the server, not cores); the
+  batch pool is a single thread owned by the model. ORT's pool is
+  process-wide, so its 3 workers stay parked after an unload.
 
 - **Git tab layout follows lazygit.** A left column stacks Status,
   Branches, Log, Stashes and PRs, each as tall as its content (Status up

@@ -11,10 +11,18 @@
 //! keys / unreachable endpoints select `Backend::Disabled` with a message
 //! the next `embed()` call returns. Callers that want to short-circuit
 //! before issuing a query can check `is_enabled()`.
+//!
+//! The bundled backend holds its model in a [`lazy::LazyModel`]: nothing
+//! is loaded at construction, the first `embed()` loads it, and
+//! [`EmbeddingClient::spawn_idle_reaper`] drops it again after
+//! `[router.embeddings] idle_unload_minutes`. Callers that must never
+//! wait on a load — anything under the chat lock, the help modal — use
+//! [`EmbeddingClient::is_resident`] / [`EmbeddingClient::begin_load`] /
+//! [`EmbeddingClient::embed_if_resident`].
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -27,6 +35,15 @@ use super::router::{MatchInput, RoutingDecision};
 
 #[cfg(feature = "bundled-embeddings")]
 mod bundled;
+pub mod lazy;
+
+pub use lazy::{ModelState, NOT_RESIDENT};
+
+/// Status line shown while an in-process model is loading.
+pub const LOADING_STATUS: &str = "embeddings: loading model...";
+
+/// How often the idle reaper checks the model.
+pub const IDLE_REAPER_TICK: Duration = Duration::from_secs(30);
 
 /// Pluggable embedder. Cheap to clone — backends either hold an
 /// `Arc`-wrapped `reqwest::Client` (its connection pool is internally
@@ -41,8 +58,9 @@ pub struct EmbeddingClient {
 enum Backend {
     Ollama(OllamaBackend),
     OpenAi(OpenAiCompatBackend),
-    #[cfg(feature = "bundled-embeddings")]
-    Bundled(bundled::BundledBackend),
+    /// An in-process model, loaded on first use: the bundled ONNX model,
+    /// or the test double from [`EmbeddingClient::with_fake_model`].
+    Local(Arc<lazy::LazyModel>),
     /// Backend deliberately off, or initialization failed (e.g. missing
     /// model files / unknown auth header / `bundled` selected without
     /// the feature). String is surfaced verbatim from `embed()`.
@@ -82,8 +100,14 @@ impl EmbeddingClient {
             EmbeddingBackend::Bundled => {
                 #[cfg(feature = "bundled-embeddings")]
                 {
-                    match bundled::BundledBackend::build(&cfg.bundled, &cfg.model) {
-                        Ok(b) => Backend::Bundled(b),
+                    // Only the cheap file check here — the model itself
+                    // loads on the first embed.
+                    match bundled::validate(&cfg.bundled, &cfg.model) {
+                        Ok(dir) => Backend::Local(lazy::LazyModel::new(
+                            format!("bundled model {}", cfg.model),
+                            bundled::loader(dir, cfg.bundled.sha256.clone(), cfg.threads),
+                            idle_from_minutes(cfg.idle_unload_minutes),
+                        )),
                         Err(e) => Backend::Disabled(format!("bundled embedder init: {e}")),
                     }
                 }
@@ -100,6 +124,21 @@ impl EmbeddingClient {
         Self { cfg, backend }
     }
 
+    /// A client over a test-double model that "loads" in `load_delay`
+    /// and unloads after `idle` (`ZERO` = never). For tests in any crate
+    /// that need the lazy-load behaviour without the real ONNX files.
+    #[doc(hidden)]
+    pub fn with_fake_model(load_delay: Duration, idle: Duration) -> Self {
+        Self {
+            cfg: EmbeddingsConfig::default(),
+            backend: Backend::Local(lazy::LazyModel::new(
+                "fake model",
+                lazy::fake_loader(load_delay, 16),
+                idle,
+            )),
+        }
+    }
+
     #[allow(dead_code)]
     pub fn config(&self) -> &EmbeddingsConfig {
         &self.cfg
@@ -112,15 +151,120 @@ impl EmbeddingClient {
         !matches!(self.backend, Backend::Disabled(_))
     }
 
+    /// Short backend name for status output.
+    pub fn backend_label(&self) -> &'static str {
+        match &self.backend {
+            Backend::Ollama(_) => "ollama",
+            Backend::OpenAi(_) => "openai_compat",
+            Backend::Local(_) => "bundled",
+            Backend::Disabled(_) => "disabled",
+        }
+    }
+
+    /// Where the in-process model is; `NoModel` for HTTP backends and
+    /// for a disabled backend.
+    pub fn model_state(&self) -> ModelState {
+        match &self.backend {
+            Backend::Local(m) => m.state(),
+            _ => ModelState::NoModel,
+        }
+    }
+
+    /// True when an embed would run without loading a model first: an
+    /// HTTP backend, or an in-process model already in memory. False
+    /// when disabled.
+    pub fn is_resident(&self) -> bool {
+        match &self.backend {
+            Backend::Ollama(_) | Backend::OpenAi(_) => true,
+            Backend::Local(m) => m.state() == ModelState::Resident,
+            Backend::Disabled(_) => false,
+        }
+    }
+
+    /// True while an in-process model is loading.
+    pub fn is_loading(&self) -> bool {
+        self.model_state() == ModelState::Loading
+    }
+
+    /// Time since the in-process model was last used; `None` without one.
+    pub fn last_used_age(&self) -> Option<Duration> {
+        match &self.backend {
+            Backend::Local(m) => Some(m.last_used_age()),
+            _ => None,
+        }
+    }
+
+    /// Completed model loads so far (0 for HTTP backends). For tests.
+    pub fn load_count(&self) -> u32 {
+        match &self.backend {
+            Backend::Local(m) => m.load_count(),
+            _ => 0,
+        }
+    }
+
+    /// Start loading the in-process model in the background if it isn't
+    /// loaded or loading, and report where it stands. Never blocks —
+    /// this is what code under the chat lock calls instead of `embed`.
+    pub fn begin_load(&self) -> ModelState {
+        match &self.backend {
+            Backend::Local(m) => m.begin_load(),
+            _ => ModelState::NoModel,
+        }
+    }
+
+    /// Drop the in-process model if it has been idle past its limit as of
+    /// `now`. Returns true when it unloaded. The reaper calls this; tests
+    /// pass a future `now` instead of waiting.
+    pub fn unload_if_idle(&self, now: Instant) -> bool {
+        match &self.backend {
+            Backend::Local(m) => m.unload_if_idle(now),
+            _ => false,
+        }
+    }
+
+    /// Check for an idle model every `tick` on `rt` and unload it. A no-op
+    /// for backends without a model; stops once the client is dropped.
+    pub fn spawn_idle_reaper(self: &Arc<Self>, rt: &tokio::runtime::Handle, tick: Duration) {
+        if !matches!(self.backend, Backend::Local(_)) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        rt.spawn(async move {
+            let mut iv = tokio::time::interval(tick);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                iv.tick().await;
+                let Some(client) = weak.upgrade() else { return };
+                client.unload_if_idle(Instant::now());
+            }
+        });
+    }
+
+    /// Embed `text`, loading the in-process model first if it isn't
+    /// resident. Waits for that load — call it from a worker, never from
+    /// code holding the chat lock.
     pub async fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
         match &self.backend {
             Backend::Ollama(b) => b.embed(text).await,
             Backend::OpenAi(b) => b.embed(text).await,
-            #[cfg(feature = "bundled-embeddings")]
-            Backend::Bundled(b) => b.embed(text).await,
+            Backend::Local(m) => m.embed(text).await,
             Backend::Disabled(msg) => Err(msg.clone()),
         }
     }
+
+    /// Embed only if that needs no model load; otherwise
+    /// `Err(NOT_RESIDENT)`. HTTP backends always embed.
+    pub async fn embed_if_resident(&self, text: &str) -> Result<Vec<f32>, String> {
+        match &self.backend {
+            Backend::Local(m) => m.embed_if_resident(text).await,
+            _ => self.embed(text).await,
+        }
+    }
+}
+
+#[cfg(feature = "bundled-embeddings")]
+fn idle_from_minutes(minutes: u64) -> Duration {
+    Duration::from_secs(minutes.saturating_mul(60))
 }
 
 /// Apply NetworkConfig knobs to a reqwest builder: timeout (per-embedder
@@ -292,9 +436,12 @@ fn resolve_auth(cfg: &OpenAiCompatEmbedConfig) -> Result<(String, String), Strin
     Ok((name, value))
 }
 
+/// Cheap to clone: clones share the client and the agent-vector cache,
+/// so a clone can route on a worker thread and warm the cache for all.
+#[derive(Clone)]
 pub struct EmbeddingsRouter {
     client: Arc<EmbeddingClient>,
-    cache: BTreeMap<String, Vec<f32>>,
+    cache: Arc<Mutex<BTreeMap<String, Vec<f32>>>>,
     top_k: usize,
 }
 
@@ -304,7 +451,7 @@ impl EmbeddingsRouter {
         let client = Arc::new(EmbeddingClient::new(cfg));
         Self {
             client,
-            cache: BTreeMap::new(),
+            cache: Arc::new(Mutex::new(BTreeMap::new())),
             top_k,
         }
     }
@@ -314,7 +461,7 @@ impl EmbeddingsRouter {
     pub fn from_client(client: Arc<EmbeddingClient>, top_k: usize) -> Self {
         Self {
             client,
-            cache: BTreeMap::new(),
+            cache: Arc::new(Mutex::new(BTreeMap::new())),
             top_k: top_k.max(1),
         }
     }
@@ -337,23 +484,34 @@ impl EmbeddingsRouter {
         let prompt_embed = self.client.embed(input.prompt).await.ok()?;
 
         for agent in &config.agents {
-            let needs = !self.cache.contains_key(&agent.name);
+            let needs = !self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&agent.name);
             if needs {
+                // Never hold the cache lock across the await.
                 let text = agent_text(agent);
                 let emb = self.client.embed(&text).await.ok()?;
-                self.cache.insert(agent.name.clone(), emb);
+                self.cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(agent.name.clone(), emb);
             }
         }
 
-        let mut scored: Vec<(String, f32)> = config
-            .agents
-            .iter()
-            .filter_map(|a| {
-                self.cache
-                    .get(&a.name)
-                    .map(|e| (a.name.clone(), cosine(&prompt_embed, e) * a.weight))
-            })
-            .collect();
+        let mut scored: Vec<(String, f32)> = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            config
+                .agents
+                .iter()
+                .filter_map(|a| {
+                    cache
+                        .get(&a.name)
+                        .map(|e| (a.name.clone(), cosine(&prompt_embed, e) * a.weight))
+                })
+                .collect()
+        };
 
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let top_k = self.top_k;

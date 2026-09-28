@@ -122,6 +122,48 @@ mod tests {
         assert_eq!(read_msg::<_, ClientMsg>(&mut cur).unwrap(), b);
     }
 
+    /// The control requests and their replies survive the wire.
+    #[test]
+    fn control_messages_round_trip() {
+        use crate::proto::{ModelStatus, ServerStatus, SessionInfo};
+        for msg in [
+            ClientMsg::EndSession { id: 7 },
+            ClientMsg::EndDetached,
+            ClientMsg::Status,
+        ] {
+            let mut buf = Vec::new();
+            write_msg(&mut buf, &msg).unwrap();
+            assert_eq!(
+                read_msg::<_, ClientMsg>(&mut Cursor::new(buf)).unwrap(),
+                msg
+            );
+        }
+        let status = ServerMsg::Status(ServerStatus {
+            sessions: vec![SessionInfo {
+                id: 3,
+                cwd: "/tmp/p".into(),
+                active_tab: "Editor".into(),
+                attached: false,
+                age_secs: 90,
+                buffers: 2,
+            }],
+            model: ModelStatus {
+                backend: "bundled".into(),
+                state: "resident".into(),
+                last_used_secs: Some(12),
+            },
+            threads: 14,
+        });
+        for msg in [status, ServerMsg::Ended { ids: vec![1, 4] }] {
+            let mut buf = Vec::new();
+            write_msg(&mut buf, &msg).unwrap();
+            assert_eq!(
+                read_msg::<_, ServerMsg>(&mut Cursor::new(buf)).unwrap(),
+                msg
+            );
+        }
+    }
+
     /// Every `Event` variant the client can forward has to survive
     /// bincode. crossterm's derives don't use `untagged`, but its
     /// bitflags fields (`KeyModifiers`, `KeyEventState`) are the kind

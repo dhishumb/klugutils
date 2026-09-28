@@ -63,6 +63,9 @@ pub enum Action {
     /// Open the workspace search modal in Files mode (F3 built-in).
     /// Bound as `"search"`.
     Search,
+    /// End this session for good — not just detach. Asks for
+    /// confirmation in the palette first. Bound as `"session.end"`.
+    EndSession,
 }
 
 /// Loaded keymap. Lookups are by `(KeyCode, KeyModifiers)` — we strip
@@ -177,6 +180,7 @@ const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps - additive overlay on top
 #   palette           - open the cross-app command palette (F4 built-in)
 #   which_key.pin     - pin the which-key chord sheet (palette word `keys`)
 #   search            - workspace search modal, Files mode (F3 built-in)
+#   session.end       - end this session for good (asks to confirm)
 #
 # Per-tab keys (vim motions, `:wq`, fold chords, the diff pane's `za`,
 # the editor's `<leader> e`, etc.) are NOT remappable from this file -
@@ -334,9 +338,10 @@ fn parse_action(s: &str) -> Result<Action, String> {
         "palette" => Action::Palette,
         "which_key.pin" => Action::WhichKey,
         "search" => Action::Search,
+        "session.end" => Action::EndSession,
         other => {
             return Err(format!(
-                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / palette / which_key.pin / search)"
+                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / palette / which_key.pin / search / session.end)"
             ));
         }
     })
@@ -405,6 +410,11 @@ mod tests {
         assert_eq!(parse_action("tab.3").unwrap(), Action::Tab(3));
         assert!(parse_action("tab.0").is_err());
         assert!(parse_action("tab.10").is_err());
+    }
+
+    #[test]
+    fn session_end_is_a_bindable_action() {
+        assert_eq!(parse_action("session.end").unwrap(), Action::EndSession);
     }
 
     #[test]

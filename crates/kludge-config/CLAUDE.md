@@ -39,7 +39,9 @@ no-op.
 
 - `[chat]` — default routing, broadcast strategy.
 - `[router]` — rules vs. embeddings mode + fallback.
-- `[router.embeddings]` — backend pick + sub-sections for
+- `[router.embeddings]` — backend pick, `idle_unload_minutes` (5; 0 =
+  keep the bundled model resident), `threads` (4; 0 = ORT default),
+  + sub-sections for
   `openai_compat` / `bundled`.
 - `[[agents]]` — ollama / claude / copilot / aider / azure-oauth
   table. Each carries `models[]`, `policy`, `roles`, weight.

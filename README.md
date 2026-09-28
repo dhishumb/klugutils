@@ -570,6 +570,32 @@ The palette is built fresh each time it opens, so addon tabs
 disabled via cargo features auto-drop and don't appear in the
 list.
 
+The **End this session** entry (keymap action `session.end`) asks
+once more before it acts — `Enter` / `y` ends the session for good,
+`Esc` / `n` goes back to the list.
+
+### Client / server sessions
+
+`kludge` runs Emacs-style: a background server owns the state and
+each terminal attaches as a thin client. A session outlives the
+terminal it was started from, so a closed or crashed terminal leaves
+it running, detached, until you reattach or end it.
+
+| Command                  | Does                                                    |
+| ------------------------ | ------------------------------------------------------- |
+| `kludge`                 | Attach a new session (auto-starts the server)           |
+| `kludge --list`          | List sessions: state, open buffers, age, tab, directory |
+| `kludge --attach <id>`   | Re-attach to a detached session                         |
+| `kludge --end <id>`      | End a session for good (not just detach)                |
+| `kludge --end-detached`  | End every session with no terminal attached             |
+| `kludge --standalone`    | Single process, no server (escape hatch)                |
+| `kludge server status`   | Sessions, embedding-model residency, server threads     |
+| `kludge server start\|stop\|restart` | Manage the daemon                          |
+
+With `[router.embeddings] backend = "bundled"` the ONNX model is not
+loaded when the server starts; the first semantic query loads it and
+it is dropped again after `idle_unload_minutes` (5) unused.
+
 ### Session restore
 
 Kludge persists the active tab, chat viewport position, and the

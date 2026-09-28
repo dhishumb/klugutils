@@ -300,6 +300,11 @@ pub trait Tab {
         None
     }
 
+    /// Open document buffers this tab holds, for `kludge --list`. No I/O.
+    fn open_buffers(&self) -> usize {
+        0
+    }
+
     /// Called when the shell brings this tab forward, with the previous tab's `search_root()`; default no-op.
     fn follow_root(&mut self, _root: &Path) {}
 

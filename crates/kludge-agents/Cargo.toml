@@ -11,7 +11,7 @@ license = "MIT"
 # is corp environments where ollama / external embedding APIs are
 # blocked. Default-on; `cargo check --no-default-features` opts out.
 default = ["bundled-embeddings"]
-bundled-embeddings = ["dep:fastembed"]
+bundled-embeddings = ["dep:fastembed", "dep:ort", "dep:rayon"]
 
 [dependencies]
 kludge-config  = { path = "../kludge-config" }
@@ -27,3 +27,9 @@ ignore = "0.4"
 # In-process ONNX embedder. Only pulled in when `bundled-embeddings`
 # is enabled — the ORT native lib bloats the build by ~50MB.
 fastembed = { version = "4", optional = true }
+# Both already in the tree via fastembed (zero added bytes). `ort` sets
+# the process-wide ONNX Runtime thread pool — fastembed 4 hardcodes one
+# intra-op thread per core — and `rayon` gives the loaded model a
+# one-thread pool of its own instead of spinning up the global one.
+ort = { version = "=2.0.0-rc.9", default-features = false, optional = true }
+rayon = { version = "1.10", default-features = false, optional = true }

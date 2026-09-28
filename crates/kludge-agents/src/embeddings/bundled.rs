@@ -1,79 +1,131 @@
-//! In-process ONNX embedder powered by fastembed. Loads
-//! `model.onnx` + the tokenizer suite from `<model_dir>/<model>/`
-//! at construction time, then runs every `embed()` call on a
-//! blocking thread pool worker so the async runtime stays free for
-//! UI events. The model files ship via `kludge fetch-models` or the
-//! kludge release tarball — see `BundledEmbedConfig`.
+//! In-process ONNX embedder powered by fastembed. Loads `model.onnx` +
+//! the tokenizer suite from `<model_dir>/<model>/` — lazily, on the
+//! first embed, through [`super::lazy::LazyModel`]; construction only
+//! checks the files are there. Every `embed()` runs on a blocking-pool
+//! worker so the async runtime stays free for UI events. The model files
+//! ship via `kludge fetch-models` or the kludge release tarball — see
+//! `BundledEmbedConfig`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use fastembed::{TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel};
 use sha2::{Digest, Sha256};
 
 use kludge_config::BundledEmbedConfig;
 
-#[derive(Clone)]
-pub struct BundledBackend {
-    inner: Arc<TextEmbedding>,
+use super::lazy::{Loader, LocalModel};
+
+/// The cheap half of loading: the model dir resolves and `model.onnx`
+/// exists. Run at construction so a missing bundle still reads as
+/// "disabled" up front, without reading 127 MB.
+pub fn validate(cfg: &BundledEmbedConfig, model: &str) -> Result<PathBuf, String> {
+    if model.is_empty() {
+        return Err(
+            "embeddings.model is empty (bundled backend expects a model dir name, e.g. \"bge-small-en-v1.5\")"
+                .into(),
+        );
+    }
+    let dir = cfg.resolved_model_dir().join(model);
+    let onnx_path = dir.join("model.onnx");
+    if !onnx_path.exists() {
+        return Err(format!(
+            "missing {}; run `kludge fetch-models` or drop the bundle into {}",
+            onnx_path.display(),
+            dir.display()
+        ));
+    }
+    Ok(dir)
 }
 
-impl BundledBackend {
-    pub fn build(cfg: &BundledEmbedConfig, model: &str) -> Result<Self, String> {
-        if model.is_empty() {
-            return Err(
-                "embeddings.model is empty (bundled backend expects a model dir name, e.g. \"bge-small-en-v1.5\")"
-                    .into(),
-            );
-        }
-        let dir = cfg.resolved_model_dir().join(model);
-        let onnx_path = dir.join("model.onnx");
-        if !onnx_path.exists() {
-            return Err(format!(
-                "missing {}; run `kludge fetch-models` or drop the bundle into {}",
-                onnx_path.display(),
-                dir.display()
-            ));
-        }
-        if !cfg.sha256.is_empty() {
-            verify_sha256(&onnx_path, &cfg.sha256)?;
-        }
-        let onnx_file = read_file(&onnx_path)?;
-        let tokenizer_files = TokenizerFiles {
-            tokenizer_file: read_file(&dir.join("tokenizer.json"))?,
-            config_file: read_file(&dir.join("config.json"))?,
-            special_tokens_map_file: read_file(&dir.join("special_tokens_map.json"))?,
-            tokenizer_config_file: read_file(&dir.join("tokenizer_config.json"))?,
-        };
-        let user_defined = UserDefinedEmbeddingModel::new(onnx_file, tokenizer_files);
-        let te = TextEmbedding::try_new_from_user_defined(user_defined, Default::default())
-            .map_err(|e| format!("fastembed init: {e}"))?;
-        Ok(Self {
-            inner: Arc::new(te),
-        })
-    }
+/// The expensive half, deferred until an embed needs it.
+pub fn loader(dir: PathBuf, sha256: String, threads: usize) -> Loader {
+    Arc::new(move || {
+        let model = load(&dir, &sha256, threads)?;
+        Ok(Arc::new(model) as Arc<dyn LocalModel>)
+    })
+}
 
-    pub async fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
-        let model = self.inner.clone();
-        let owned = text.to_string();
-        tokio::task::spawn_blocking(move || {
-            let out = model
-                .embed(vec![owned], None)
-                .map_err(|e| format!("fastembed embed: {e}"))?;
-            out.into_iter()
-                .next()
-                .ok_or_else(|| "empty bundled embedding".to_string())
-        })
-        .await
-        .map_err(|e| format!("bundled embed task: {e}"))?
+struct BundledModel {
+    inner: TextEmbedding,
+    /// fastembed batches with `par_chunks`, which would otherwise start
+    /// rayon's global pool — one thread per core, alive for the rest of
+    /// the process. A one-thread pool owned by the model goes away with
+    /// it on unload. (Every call site embeds one text, so one batch.)
+    pool: rayon::ThreadPool,
+}
+
+impl LocalModel for BundledModel {
+    fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+        let out = self
+            .pool
+            .install(|| self.inner.embed(vec![text], None))
+            .map_err(|e| format!("fastembed embed: {e}"))?;
+        out.into_iter()
+            .next()
+            .ok_or_else(|| "empty bundled embedding".to_string())
     }
+}
+
+fn load(dir: &Path, sha256: &str, threads: usize) -> Result<BundledModel, String> {
+    let onnx_path = dir.join("model.onnx");
+    if !sha256.is_empty() {
+        verify_sha256(&onnx_path, sha256)?;
+    }
+    cap_ort_threads(threads)?;
+    let onnx_file = read_file(&onnx_path)?;
+    let tokenizer_files = TokenizerFiles {
+        tokenizer_file: read_file(&dir.join("tokenizer.json"))?,
+        config_file: read_file(&dir.join("config.json"))?,
+        special_tokens_map_file: read_file(&dir.join("special_tokens_map.json"))?,
+        tokenizer_config_file: read_file(&dir.join("tokenizer_config.json"))?,
+    };
+    let user_defined = UserDefinedEmbeddingModel::new(onnx_file, tokenizer_files);
+    let inner = TextEmbedding::try_new_from_user_defined(user_defined, Default::default())
+        .map_err(|e| format!("fastembed init: {e}"))?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .thread_name(|_| "kludge-embed".into())
+        .build()
+        .map_err(|e| format!("embed pool: {e}"))?;
+    Ok(BundledModel { inner, pool })
+}
+
+/// Cap ONNX Runtime's intra-op threads.
+///
+/// fastembed 4's `try_new_from_user_defined` hardcodes
+/// `with_intra_threads(available_parallelism())` on the session and
+/// exposes no knob. ort, though, disables per-session threads whenever
+/// the global environment carries a thread pool — so committing one
+/// sized `threads` before the first session is built is what actually
+/// caps it. ONNX Runtime's environment is a process singleton, so this
+/// happens once and the pool's (`threads - 1`) workers outlive an
+/// unload; the model's memory does not. `0` leaves ORT's default.
+fn cap_ort_threads(threads: usize) -> Result<(), String> {
+    static ENV: OnceLock<Result<(), String>> = OnceLock::new();
+    if threads == 0 {
+        return Ok(());
+    }
+    ENV.get_or_init(|| {
+        let opts = ort::environment::GlobalThreadPoolOptions::default()
+            .with_intra_threads(threads)
+            .and_then(|o| o.with_inter_threads(1))
+            .map_err(|e| format!("ort thread options: {e}"))?;
+        ort::init()
+            .with_name("kludge")
+            .with_global_thread_pool(opts)
+            .commit()
+            .map(|_| ())
+            .map_err(|e| format!("ort environment: {e}"))
+    })
+    .clone()
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
 }
 
-fn verify_sha256(path: &PathBuf, expected: &str) -> Result<(), String> {
+fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
     let bytes = read_file(path)?;
     let mut h = Sha256::new();
     h.update(&bytes);

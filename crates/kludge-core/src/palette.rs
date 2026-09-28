@@ -52,6 +52,24 @@ pub struct PaletteState {
     pub entries: Vec<PaletteEntry>,
     pub filtered: Vec<usize>,
     pub cursor: usize,
+    /// Set once `session.end` was picked: the palette is asking "are you
+    /// sure?" and the next key answers it.
+    pub confirm_end: bool,
+}
+
+/// The prompt the palette shows while `confirm_end` is set.
+pub const CONFIRM_END_PROMPT: &str =
+    "end this session for good? Enter / y to confirm, Esc / n to go back";
+
+/// What a key does while the palette is confirming `session.end`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConfirmOutcome {
+    /// End the session.
+    Confirmed,
+    /// Back to the list.
+    Cancelled,
+    /// Not an answer; keep asking.
+    Pending,
 }
 
 impl PaletteState {
@@ -62,6 +80,21 @@ impl PaletteState {
             entries,
             filtered,
             cursor: 0,
+            confirm_end: false,
+        }
+    }
+
+    /// Answer the `session.end` confirmation with `code`. Pure, so the
+    /// two-step flow is unit-tested rather than driven through a pty.
+    pub fn confirm_key(&mut self, code: crossterm::event::KeyCode) -> ConfirmOutcome {
+        use crossterm::event::KeyCode;
+        match code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => ConfirmOutcome::Confirmed,
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.confirm_end = false;
+                ConfirmOutcome::Cancelled
+            }
+            _ => ConfirmOutcome::Pending,
         }
     }
 
@@ -191,6 +224,11 @@ pub fn build_entries(
             kind: PaletteKind::App(Action::WhichKey),
         },
         PaletteEntry {
+            label: "End this session".into(),
+            hint: "closes it for good, not just detach | session.end".into(),
+            kind: PaletteKind::App(Action::EndSession),
+        },
+        PaletteEntry {
             label: "Quit kludge".into(),
             hint: "q (also :q from editor empty state)".into(),
             kind: PaletteKind::App(Action::Quit),
@@ -275,6 +313,32 @@ mod tests {
         p.query = "xyzzy".into();
         p.update_filter();
         assert!(p.selected().is_none());
+    }
+
+    #[test]
+    fn end_session_needs_a_second_answer() {
+        use crossterm::event::KeyCode;
+        let mut p = fixture();
+        p.confirm_end = true;
+        assert_eq!(p.confirm_key(KeyCode::Char('x')), ConfirmOutcome::Pending);
+        assert!(p.confirm_end, "an unrelated key keeps asking");
+        assert_eq!(p.confirm_key(KeyCode::Esc), ConfirmOutcome::Cancelled);
+        assert!(!p.confirm_end, "Esc goes back to the list");
+        p.confirm_end = true;
+        assert_eq!(p.confirm_key(KeyCode::Enter), ConfirmOutcome::Confirmed);
+        p.confirm_end = true;
+        assert_eq!(p.confirm_key(KeyCode::Char('y')), ConfirmOutcome::Confirmed);
+    }
+
+    #[test]
+    fn end_session_is_listed() {
+        let entries = build_entries(&[], &[]);
+        assert!(
+            entries
+                .iter()
+                .any(|e| matches!(e.kind, PaletteKind::App(Action::EndSession))
+                    && e.hint.contains("session.end"))
+        );
     }
 
     #[test]

@@ -186,7 +186,9 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge --list`          | List running sessions                           |
 | `kludge --attach <id>`   | Re-attach to a detached session                 |
 | `kludge --standalone`    | Single-process, no server (escape hatch)        |
-| `kludge server start\|stop\|status\|restart` | Manage the daemon             |
+| `kludge --end <id>`      | End a session for good (not just detach)        |
+| `kludge --end-detached`  | End every session with no client attached       |
+| `kludge server start\|stop\|status\|restart` | Manage the daemon; `status` prints sessions, bundled-model residency, thread count |
 
 Socket lives at `$XDG_RUNTIME_DIR/kludge/server.sock`, falling back to
 `~/.kludge/run/server.sock` (mode 0600 — an attached session reaches the
@@ -406,10 +408,20 @@ them, generalised. Check these before claiming daemon code works.
   `attach_client`. Otherwise a spawn panic leaves a client hung on a
   Welcome it already received.
 - **No blocking I/O under the chat lock — and know the list.** Today
-  `!ship` (git), `!file`/`!lint` (fs), `!search` and embeddings-mode
-  routing (`block_on`) all still run under it and freeze every attached
-  terminal for their duration. Don't add to that list; convert to
-  `rt.spawn` + channel like `!grep`/`!sh` already do.
+  `!ship` (git) and `!file`/`!lint` (fs) still run under it and freeze
+  every attached terminal for their duration. `!search`, embeddings
+  routing, chat RAG and both `!agent` retrievals run on workers
+  (`prepare_turn` / `spawn_retrieval`) and dispatch from `tick`. Code
+  under the lock that needs an embedding calls
+  `EmbeddingClient::begin_load()`, never `embed()`. Don't add to the
+  list; convert to `rt.spawn` + channel like `!grep`/`!sh` already do.
+- **An expensive shared resource loads on first use and has an unload
+  story.** The bundled ONNX model used to load in `Services::new`: 240 MB
+  and a thread per core with zero sessions attached. It now lives in
+  `LazyModel` (`kludge-agents/src/embeddings/lazy.rs`), loads on the
+  first embed on its own thread, idles out after
+  `[router.embeddings] idle_unload_minutes`, and anything that must not
+  wait (the `?` help modal) uses `is_resident()` / `embed_if_resident()`.
 - **Per-render work multiplies by the client count — render only when
   something changed.** The loop redrew every session at 10 Hz, and the
   editor re-highlights on each render, so three idle windows on a big

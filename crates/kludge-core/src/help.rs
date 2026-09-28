@@ -28,7 +28,9 @@
 //! under a "related" heading. That's what makes "close the window"
 //! find `:q` when no substring matches. It's entirely best-effort —
 //! the embedding backend may be unreachable or disabled, in which case
-//! the modal is exactly the fuzzy one.
+//! the modal is exactly the fuzzy one. With the bundled backend it only
+//! runs while the model is already resident
+//! ([`EmbeddingClient::is_resident`]): opening help never loads it.
 
 use std::sync::{Arc, Mutex};
 
@@ -108,6 +110,14 @@ pub struct SemanticState {
     hits_for: String,
     /// True while a pass is in flight, so we don't queue duplicates.
     running: bool,
+}
+
+impl SemanticState {
+    /// Has the binding corpus been embedded? For tests.
+    #[cfg(test)]
+    pub fn has_corpus(&self) -> bool {
+        self.corpus.is_some()
+    }
 }
 
 /// Which keys the modal is listening for.
@@ -226,7 +236,10 @@ impl HelpState {
         let (Some(embed), Some(rt)) = (self.embed.clone(), self.rt.clone()) else {
             return;
         };
-        if !embed.is_enabled() {
+        // Only when that costs no model load: the help modal must never
+        // be the thing that pulls the bundled model into memory. With
+        // the model absent the modal simply stays fuzzy-only.
+        if !embed.is_enabled() || !embed.is_resident() {
             return;
         }
         let texts: Vec<String> = self.entries.iter().map(Entry::haystack).collect();
@@ -246,7 +259,7 @@ impl HelpState {
         rt.spawn(async move {
             let mut out = Vec::with_capacity(texts.len());
             for t in &texts {
-                match embed.embed(t).await {
+                match embed.embed_if_resident(t).await {
                     Ok(v) => out.push(v),
                     // One failure means the backend isn't usable;
                     // don't hammer it for every remaining binding.
@@ -275,6 +288,11 @@ impl HelpState {
         let (Some(embed), Some(rt)) = (self.embed.clone(), self.rt.clone()) else {
             return;
         };
+        // Unloaded since the corpus was built: stay fuzzy-only rather
+        // than reload it for a help query.
+        if !embed.is_resident() {
+            return;
+        }
         let corpus = {
             let sem = self.semantic.lock().unwrap_or_else(|e| e.into_inner());
             if sem.running || sem.hits_for == self.query {
@@ -289,7 +307,7 @@ impl HelpState {
         let query = self.query.clone();
         let semantic = self.semantic.clone();
         rt.spawn(async move {
-            let hits = match embed.embed(&query).await {
+            let hits = match embed.embed_if_resident(&query).await {
                 Ok(q) => {
                     let mut scored: Vec<(usize, f32)> = corpus
                         .iter()

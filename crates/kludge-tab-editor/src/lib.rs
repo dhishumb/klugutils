@@ -2309,6 +2309,10 @@ impl Tab for EditorTab {
         self.current_project_root.clone()
     }
 
+    fn open_buffers(&self) -> usize {
+        self.buffers.len()
+    }
+
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
         if let Some(action) = self.pending_action.take() {

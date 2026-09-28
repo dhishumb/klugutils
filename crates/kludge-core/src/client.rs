@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use crossterm::execute;
 use kludge_ipc::{
-    Attach, ClientMsg, ClientOp, PROTOCOL_VERSION, ServerMsg, SessionId, SessionInfo, TermCaps,
+    Attach, ClientMsg, ClientOp, PROTOCOL_VERSION, ServerMsg, ServerStatus, SessionId, SessionInfo,
+    TermCaps,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -58,6 +59,10 @@ pub enum ClientMode {
     Attach(SessionId),
     /// Print the session list and exit.
     List,
+    /// End one session for good.
+    End(SessionId),
+    /// End every session with no client attached.
+    EndDetached,
 }
 
 /// Connect (spawning a server if needed) and run until the session ends.
@@ -70,6 +75,71 @@ pub fn run(mode: ClientMode) -> color_eyre::Result<()> {
         }
         ClientMode::New => attach(Attach::New),
         ClientMode::Attach(id) => attach(Attach::Resume(id)),
+        ClientMode::End(id) => end_sessions(ClientMsg::EndSession { id }),
+        ClientMode::EndDetached => end_sessions(ClientMsg::EndDetached),
+    }
+}
+
+/// Placeholder capabilities for connections that never render.
+fn headless_caps() -> TermCaps {
+    TermCaps {
+        cols: 80,
+        rows: 24,
+        image_protocol: "halfblocks".into(),
+        font_size: (0, 0),
+        bracketed_paste: false,
+        glyph_widths: Default::default(),
+    }
+}
+
+/// Send one control request over an `Attach::Control` connection and
+/// return the server's reply.
+fn control(request: ClientMsg) -> color_eyre::Result<ServerMsg> {
+    let mut stream = connect()?;
+    handshake(&mut stream, Attach::Control, headless_caps())?;
+    kludge_ipc::write_msg(&mut stream, &request)?;
+    stream.flush()?;
+    match kludge_ipc::read_msg::<_, ServerMsg>(&mut stream)? {
+        ServerMsg::Refused { reason } => Err(color_eyre::eyre::eyre!(reason)),
+        reply => Ok(reply),
+    }
+}
+
+/// `kludge --end <id>` / `--end-detached`.
+fn end_sessions(request: ClientMsg) -> color_eyre::Result<()> {
+    if !crate::server::server_running() {
+        outln!("no kludge server running");
+        return Ok(());
+    }
+    let asked_for = match &request {
+        ClientMsg::EndSession { id } => Some(*id),
+        _ => None,
+    };
+    match control(request)? {
+        ServerMsg::Ended { ids } if ids.is_empty() => match asked_for {
+            Some(id) => {
+                return Err(color_eyre::eyre::eyre!(
+                    "session {id} did not end within 5s - see the server log"
+                ));
+            }
+            None => outln!("no detached sessions"),
+        },
+        ServerMsg::Ended { ids } => {
+            let list: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+            outln!("ended session(s): {}", list.join(", "));
+        }
+        other => {
+            return Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Ask a running server for its status.
+fn fetch_status() -> color_eyre::Result<ServerStatus> {
+    match control(ClientMsg::Status)? {
+        ServerMsg::Status(st) => Ok(st),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
     }
 }
 
@@ -81,35 +151,45 @@ pub fn list_sessions() -> color_eyre::Result<Vec<SessionInfo>> {
     let mut stream = connect()?;
     // A list-only probe never renders, so the capabilities it reports
     // are placeholders.
-    handshake(
-        &mut stream,
-        Attach::ListOnly,
-        TermCaps {
-            cols: 80,
-            rows: 24,
-            image_protocol: "halfblocks".into(),
-            font_size: (0, 0),
-            bracketed_paste: false,
-            glyph_widths: Default::default(),
-        },
-    )
-    .map(|(_, sessions)| sessions)
+    handshake(&mut stream, Attach::ListOnly, headless_caps()).map(|(_, sessions)| sessions)
 }
 
 fn print_sessions(sessions: &[SessionInfo]) {
-    if sessions.is_empty() {
-        outln!("no kludge sessions running");
-        return;
+    for line in session_lines(sessions) {
+        outln!("{line}");
     }
-    outln!("{:<5} {:<10} {:<12} {}", "ID", "STATE", "TAB", "DIRECTORY");
+}
+
+/// The `kludge --list` table, one string per line.
+fn session_lines(sessions: &[SessionInfo]) -> Vec<String> {
+    if sessions.is_empty() {
+        return vec!["no kludge sessions running".into()];
+    }
+    let mut out = vec![format!(
+        "{:<5} {:<10} {:<8} {:<8} {:<12} {}",
+        "ID", "STATE", "BUFFERS", "AGE", "TAB", "DIRECTORY"
+    )];
     for s in sessions {
-        outln!(
-            "{:<5} {:<10} {:<12} {}",
+        out.push(format!(
+            "{:<5} {:<10} {:<8} {:<8} {:<12} {}",
             s.id,
             if s.attached { "attached" } else { "detached" },
+            s.buffers,
+            format_age(s.age_secs),
             s.active_tab,
             s.cwd.display()
-        );
+        ));
+    }
+    out
+}
+
+/// `42s` / `7m` / `3h12m` / `2d4h` — short enough for a table column.
+fn format_age(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60),
+        _ => format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3600),
     }
 }
 
@@ -245,7 +325,10 @@ fn paint_loop(
                     let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
                     return Ok(());
                 }
-                Ok(ServerMsg::Welcome { .. }) | Ok(ServerMsg::Refused { .. }) => {}
+                Ok(ServerMsg::Welcome { .. })
+                | Ok(ServerMsg::Refused { .. })
+                | Ok(ServerMsg::Ended { .. })
+                | Ok(ServerMsg::Status(_)) => {}
                 Err(TryRecvError::Empty) => break,
                 // Server went away.
                 Err(TryRecvError::Disconnected) => {
@@ -571,11 +654,38 @@ pub fn server_status() -> color_eyre::Result<()> {
         ),
         None => outln!("kludge server: running"),
     }
-    let sessions = list_sessions()?;
-    print_sessions(&sessions);
+    let st = fetch_status()?;
+    for line in status_lines(&st) {
+        outln!("{line}");
+    }
+    print_sessions(&st.sessions);
     Ok(())
 }
 
+/// The summary lines `kludge server status` prints above the table.
+fn status_lines(st: &ServerStatus) -> Vec<String> {
+    let attached = st.sessions.iter().filter(|s| s.attached).count();
+    let detached = st.sessions.len() - attached;
+    let threads = if st.threads == 0 {
+        "unknown".to_string()
+    } else {
+        st.threads.to_string()
+    };
+    let model = match (st.model.state.as_str(), st.model.last_used_secs) {
+        ("none", _) => format!("{} (no in-process model)", st.model.backend),
+        (state, Some(age)) => format!(
+            "{} model {state}, last used {} ago",
+            st.model.backend,
+            format_age(age)
+        ),
+        (state, None) => format!("{} model {state} (not used yet)", st.model.backend),
+    };
+    vec![
+        format!("  sessions: {attached} attached, {detached} detached"),
+        format!("  embeddings: {model}"),
+        format!("  threads: {threads}"),
+    ]
+}
 fn protocol_name(p: ProtocolType) -> String {
     match p {
         ProtocolType::Kitty => "kitty",
@@ -584,4 +694,67 @@ fn protocol_name(p: ProtocolType) -> String {
         ProtocolType::Halfblocks => "halfblocks",
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use kludge_ipc::ModelStatus;
+
+    use super::*;
+
+    fn info(id: SessionId, attached: bool, buffers: u32, age_secs: u64) -> SessionInfo {
+        SessionInfo {
+            id,
+            cwd: "/tmp/proj".into(),
+            active_tab: "Editor".into(),
+            attached,
+            age_secs,
+            buffers,
+        }
+    }
+
+    #[test]
+    fn list_shows_state_buffers_and_age() {
+        let lines = session_lines(&[info(1, true, 3, 42), info(2, false, 0, 7_300)]);
+        assert!(
+            lines[0].contains("STATE") && lines[0].contains("BUFFERS") && lines[0].contains("AGE")
+        );
+        assert!(
+            lines[1].contains("attached") && lines[1].contains(" 3 ") && lines[1].contains("42s")
+        );
+        assert!(lines[2].contains("detached") && lines[2].contains("2h01m"));
+        assert_eq!(
+            session_lines(&[]),
+            vec!["no kludge sessions running".to_string()]
+        );
+    }
+
+    #[test]
+    fn ages_stay_short() {
+        assert_eq!(format_age(5), "5s");
+        assert_eq!(format_age(600), "10m");
+        assert_eq!(format_age(3_660), "1h01m");
+        assert_eq!(format_age(90_000), "1d1h");
+    }
+
+    #[test]
+    fn status_names_sessions_model_and_threads() {
+        let st = ServerStatus {
+            sessions: vec![
+                info(1, true, 1, 1),
+                info(2, false, 0, 1),
+                info(3, false, 0, 1),
+            ],
+            model: ModelStatus {
+                backend: "bundled".into(),
+                state: "resident".into(),
+                last_used_secs: Some(90),
+            },
+            threads: 14,
+        };
+        let lines = status_lines(&st);
+        assert!(lines[0].contains("1 attached, 2 detached"));
+        assert!(lines[1].contains("bundled model resident, last used 1m ago"));
+        assert!(lines[2].contains("14"));
+    }
 }

@@ -25,7 +25,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use kludge_ipc::{Attach, ClientMsg, PROTOCOL_VERSION, ServerMsg, SessionId, SessionInfo};
+use kludge_ipc::{
+    Attach, ClientMsg, ModelStatus, PROTOCOL_VERSION, ServerMsg, ServerStatus, SessionId,
+    SessionInfo,
+};
 use kludge_lsp::LspManager;
 use kludge_storage::{KvStore, LanceStore, VectorStore};
 
@@ -76,12 +79,147 @@ impl Registry {
         let mut out: Vec<SessionInfo> = self
             .sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|h| h.info())
             .collect();
         out.sort_by_key(|s| s.id);
         out
+    }
+
+    /// Sessions with no client attached right now.
+    fn detached(&self) -> Vec<Arc<SessionHandle>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|h| !h.attached())
+            .cloned()
+            .collect()
+    }
+
+    /// Wait until none of `ids` is registered, or `timeout` elapses.
+    /// Returns the ids that did leave.
+    fn wait_gone(&self, ids: &[SessionId], timeout: std::time::Duration) -> Vec<SessionId> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let live: Vec<SessionId> = ids
+                .iter()
+                .copied()
+                .filter(|id| self.get(*id).is_some())
+                .collect();
+            if live.is_empty() || std::time::Instant::now() >= deadline {
+                return ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !live.contains(id))
+                    .collect();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// How long `--end` waits for a session to checkpoint and leave.
+const END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Answer one control request (`Attach::Control`).
+///
+/// Ending waits for the session's loop to exit — it checkpoints, drops
+/// its `App` (buffers close their LSP documents on drop; the LSP servers
+/// themselves are shared per root and stay) and its `DapManager` — so
+/// the reply means "gone from the registry", not merely "asked".
+fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> ServerMsg {
+    match msg {
+        ClientMsg::EndSession { id } => {
+            let Some(handle) = registry.get(id) else {
+                return ServerMsg::Refused {
+                    reason: format!("no session {id}"),
+                };
+            };
+            handle.end();
+            let ids = registry.wait_gone(&[id], END_TIMEOUT);
+            eprintln!("kludge server: session {id} ended by request");
+            ServerMsg::Ended { ids }
+        }
+        ClientMsg::EndDetached => {
+            let handles = registry.detached();
+            let ids: Vec<SessionId> = handles.iter().map(|h| h.id).collect();
+            for h in &handles {
+                h.end();
+            }
+            let ids = registry.wait_gone(&ids, END_TIMEOUT);
+            eprintln!("kludge server: ended {} detached session(s)", ids.len());
+            ServerMsg::Ended { ids }
+        }
+        ClientMsg::Status => ServerMsg::Status(server_status(services, registry)),
+        _ => ServerMsg::Refused {
+            reason: "expected a control request (EndSession / EndDetached / Status)".into(),
+        },
+    }
+}
+
+/// Snapshot for `kludge server status`.
+fn server_status(services: &Services, registry: &Registry) -> ServerStatus {
+    use kludge_agents::embeddings::ModelState;
+    let embed = &services.embed;
+    let state = match embed.model_state() {
+        ModelState::NoModel => "none",
+        ModelState::Unloaded => "unloaded",
+        ModelState::Loading => "loading",
+        ModelState::Resident => "resident",
+        ModelState::Failed => "failed",
+    };
+    ServerStatus {
+        sessions: registry.list(),
+        model: ModelStatus {
+            backend: embed.backend_label().to_string(),
+            state: state.to_string(),
+            // Never loaded means never used: report no age at all.
+            last_used_secs: embed
+                .last_used_age()
+                .filter(|_| embed.load_count() > 0)
+                .map(|d| d.as_secs()),
+        },
+        threads: process_thread_count(),
+    }
+}
+
+/// Threads in this process, or 0 when the platform won't say.
+pub fn process_thread_count() -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        // SAFETY: `info` is a correctly sized, writable `proc_taskinfo`.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                std::process::id() as libc::c_int,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut info as *mut libc::proc_taskinfo).cast(),
+                size,
+            )
+        };
+        if n == size {
+            return info.pti_threadnum.max(0) as u32;
+        }
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("Threads:"))
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0
     }
 }
 
@@ -310,6 +448,20 @@ fn handle_connection(
     }
 
     match attach {
+        Attach::Control => {
+            kludge_ipc::write_msg(
+                &mut writer,
+                &ServerMsg::Welcome {
+                    session_id: 0,
+                    sessions: registry.list(),
+                },
+            )?;
+            writer.flush()?;
+            let request: ClientMsg = kludge_ipc::read_msg(&mut reader)?;
+            let reply = handle_control(request, &services, &registry);
+            kludge_ipc::write_msg(&mut writer, &reply)?;
+            writer.flush()
+        }
         Attach::ListOnly => {
             kludge_ipc::write_msg(
                 &mut writer,
@@ -405,4 +557,193 @@ fn restrict_socket(path: &std::path::Path) -> io::Result<()> {
     // filesystem via the explorer, agent credentials, the vault viewer.
     // Owner-only, always.
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use kludge_ipc::TermCaps;
+
+    use super::*;
+    use crate::app::test_support::test_services;
+
+    fn caps() -> TermCaps {
+        TermCaps {
+            cols: 80,
+            rows: 24,
+            image_protocol: "halfblocks".into(),
+            font_size: (0, 0),
+            bracketed_paste: false,
+            glyph_widths: Default::default(),
+        }
+    }
+
+    fn spawn(registry: &Arc<Registry>, services: &Arc<Services>) -> Arc<SessionHandle> {
+        let dir = crate::search::test_dir("end-session");
+        let id = registry.allocate_id();
+        let ctx = kludge_tab_api::SessionCtx::new(dir.clone(), "sh".into());
+        let handle = spawn_session(
+            id,
+            dir,
+            ctx,
+            caps(),
+            services.clone(),
+            registry.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        registry.insert(handle.clone());
+        handle
+    }
+
+    /// Bind a fake client to `handle`. Returns a receiver that sees
+    /// every message the server sends it, so the socket never fills.
+    fn attach(handle: &SessionHandle) -> std::sync::mpsc::Receiver<ServerMsg> {
+        let (server_end, client_end) = UnixStream::pair().expect("socketpair");
+        handle.attach_client(server_end.try_clone().expect("clone"), server_end, caps());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut r = client_end;
+            while let Ok(msg) = kludge_ipc::read_msg::<_, ServerMsg>(&mut r) {
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        });
+        rx
+    }
+
+    #[test]
+    fn ending_a_session_removes_it_from_the_registry_and_the_list() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let a = spawn(&registry, &services);
+        let b = spawn(&registry, &services);
+        assert_eq!(registry.list().len(), 2);
+
+        let reply = handle_control(ClientMsg::EndSession { id: a.id }, &services, &registry);
+        assert_eq!(reply, ServerMsg::Ended { ids: vec![a.id] });
+        let listed: Vec<SessionId> = registry.list().iter().map(|s| s.id).collect();
+        assert_eq!(listed, vec![b.id], "only the other session is left");
+        assert!(registry.get(a.id).is_none());
+
+        let again = handle_control(ClientMsg::EndSession { id: a.id }, &services, &registry);
+        assert!(
+            matches!(again, ServerMsg::Refused { .. }),
+            "an ended id is unknown"
+        );
+        handle_control(ClientMsg::EndSession { id: b.id }, &services, &registry);
+    }
+
+    #[test]
+    fn end_detached_leaves_attached_sessions() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let attached = spawn(&registry, &services);
+        let d1 = spawn(&registry, &services);
+        let d2 = spawn(&registry, &services);
+        let client = attach(&attached);
+        assert!(attached.attached());
+
+        let reply = handle_control(ClientMsg::EndDetached, &services, &registry);
+        let ServerMsg::Ended { mut ids } = reply else {
+            panic!("expected Ended, got {reply:?}");
+        };
+        ids.sort();
+        assert_eq!(ids, vec![d1.id, d2.id]);
+        let listed: Vec<SessionInfo> = registry.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, attached.id);
+        assert!(listed[0].attached);
+
+        // Ending an attached session tells its client to quit.
+        handle_control(
+            ClientMsg::EndSession { id: attached.id },
+            &services,
+            &registry,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_quit = false;
+        while std::time::Instant::now() < deadline {
+            match client.recv_timeout(Duration::from_millis(100)) {
+                Ok(ServerMsg::Quit) => {
+                    saw_quit = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_quit, "the attached client is told to quit");
+        assert!(registry.list().is_empty());
+    }
+
+    /// Measurement driver, not a check: attach to the daemon at
+    /// `paths::socket_path()` over the real protocol, run one `!search`
+    /// (a semantic query) and detach. No pty, so no phantom keys. Run
+    /// against an *isolated* daemon only:
+    /// `XDG_RUNTIME_DIR=/tmp/kx/run HOME=/tmp/kx/home cargo test -p
+    /// kludge-core -- --ignored drive_one_semantic_search`.
+    #[test]
+    #[ignore]
+    fn drive_one_semantic_search() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let path = paths::socket_path().expect("socket path");
+        assert!(
+            path.starts_with("/tmp") || path.starts_with("/private/tmp"),
+            "refusing to drive a non-isolated daemon at {}",
+            path.display()
+        );
+        let mut stream = UnixStream::connect(&path).expect("connect");
+        kludge_ipc::write_msg(
+            &mut stream,
+            &ClientMsg::Hello {
+                protocol: PROTOCOL_VERSION,
+                binary_version: env!("CARGO_PKG_VERSION").into(),
+                term: caps(),
+                cwd: std::env::temp_dir(),
+                shell: "sh".into(),
+                attach: Attach::New,
+            },
+        )
+        .unwrap();
+        let mut reader = stream.try_clone().unwrap();
+        std::thread::spawn(
+            move || while kludge_ipc::read_msg::<_, ServerMsg>(&mut reader).is_ok() {},
+        );
+        let key = |s: &mut UnixStream, code: KeyCode| {
+            let ev = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            kludge_ipc::write_msg(s, &ClientMsg::Input(ev)).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        key(&mut stream, KeyCode::Char('i'));
+        for c in "!search lazy model loading".chars() {
+            key(&mut stream, KeyCode::Char(c));
+        }
+        key(&mut stream, KeyCode::Enter);
+        std::thread::sleep(Duration::from_secs(10));
+        let _ = kludge_ipc::write_msg(&mut stream, &ClientMsg::Detach);
+    }
+
+    #[test]
+    fn status_reports_sessions_model_and_threads() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let s = spawn(&registry, &services);
+        let ServerMsg::Status(st) = handle_control(ClientMsg::Status, &services, &registry) else {
+            panic!("expected Status");
+        };
+        assert_eq!(st.sessions.len(), 1);
+        assert!(!st.sessions[0].attached);
+        // The default config embeds through ollama: no in-process model.
+        assert_eq!(st.model.backend, "ollama");
+        assert_eq!(st.model.state, "none");
+        assert_eq!(st.model.last_used_secs, None);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(st.threads > 1, "a live process has threads: {}", st.threads);
+        handle_control(ClientMsg::EndSession { id: s.id }, &services, &registry);
+    }
 }

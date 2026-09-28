@@ -107,6 +107,32 @@ the two `!agent` callsites in `chat.rs` opt in (decomposer kickoff
 + per-step retrieval). Other consumers (`!search`, RAG-augmented
 help in `pick_targets`, the DB tab) continue to use single-hop.
 
+## Lazy in-process model (`embeddings/lazy.rs`)
+
+`BundledBackend::build` only validates the model files; nothing loads
+until the first `embed()`. `LazyModel` holds a poison-safe
+`Mutex<Slot>` — `Unloaded` / `Loading` / `Resident(Arc<dyn LocalModel>)`
+/ `Failed` — plus a `Notify`, `last_used` and a load counter. The first
+embed starts the load on a `kludge-embed-load` std thread; concurrent
+callers wait on the `Notify`; every embed runs on `spawn_blocking` and
+bumps `last_used`. `spawn_idle_reaper(rt, 30 s)` drops the model once
+`last_used` is older than `idle_unload_minutes` (5; `0` keeps it).
+`begin_load()` never blocks and `embed_if_resident()` never loads — use
+those from anything that must not wait (help modal, code under the
+chat lock). A failed load stays `Failed` until the server restarts.
+
+Threads: fastembed 4 hardcodes `with_intra_threads(available_parallelism())`,
+so the cap is `ort::init().with_global_thread_pool(intra = threads,
+inter = 1)` committed once before the first session (`threads = 4`;
+ort ignores per-session threads when the global pool exists). The
+model's `par_chunks` gets a one-thread rayon pool so it can't start the
+global rayon pool (one thread per core, forever). The ORT pool threads
+persist across an unload — the environment is a process singleton.
+Tests use `EmbeddingClient::with_fake_model(delay, idle)`.
+
+RAG for a chat turn is `rag_attachment` inside `prepare_turn` (chat.rs),
+off the chat lock; it is no longer part of `pick_targets`.
+
 ## Phase 5b — RAG-augmented ollama prompts (queued)
 
 Goal: when an ollama-routed prompt arrives, query

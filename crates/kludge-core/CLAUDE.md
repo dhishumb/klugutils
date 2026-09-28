@@ -186,6 +186,14 @@ that pre-v2 lost.
 
 ## Command palette (`F4`)
 
+`End this session` (keymap action `session.end`) ends the session for
+good — Enter or `y` confirms, Esc / `n` backs out. It is what `q` does,
+reachable from tabs that capture input. Sessions can also be ended
+from another terminal with `kludge --end <id>` / `--end-detached`
+(`ClientMsg::EndSession` → `SessionInput::End`; the server waits up to
+5 s for the session to leave the registry).
+
+
 Cross-app launcher overlay. Available from anywhere (including
 inside an editor buffer — `F4` is in the shell's `GLOBAL_KEYS` table,
 checked ahead of the `captures_input` branch, same as F1 / F3). There
@@ -280,7 +288,8 @@ Contents are rebuilt on every open (`App::open_help`) from
 `hints()` — the short list leads as "<Tab> - most used", which is what
 the hint bar used to put in front of you.
 
-**Semantic pass.** On open, a background task embeds every binding's
+**Semantic pass.** Runs only while `EmbeddingClient::is_resident()` —
+opening help never loads the bundled model. On open, a background task embeds every binding's
 `"<key>  <desc>"` through the shared `EmbeddingClient` (one corpus per
 open; most sessions never press `?`, so nothing is done at startup).
 Once the query reaches three characters, the query is embedded and

@@ -17,7 +17,7 @@
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -43,6 +43,10 @@ enum SessionInput {
     Attached(TermCaps),
     /// The current client went away; keep running, stop rendering.
     Detached,
+    /// End the session for good (`kludge --end`). The loop exits, the
+    /// `App` — tabs, buffers, debug session — is dropped, and an
+    /// attached client is told to quit.
+    End,
 }
 
 /// Handle the accept loop keeps for a live session.
@@ -57,9 +61,17 @@ pub struct SessionHandle {
     attached: Arc<AtomicBool>,
     /// Name of the tab currently in front, for `kludge --list`.
     active_tab: Arc<Mutex<String>>,
+    /// Editor buffers open, for `kludge --list`. Updated on each draw.
+    buffers: Arc<AtomicU32>,
 }
 
 impl SessionHandle {
+    /// Ask the session to end for good. Returns once the request is
+    /// queued; the session leaves the registry when its loop has exited.
+    pub fn end(&self) {
+        let _ = self.input_tx.send(SessionInput::End);
+    }
+
     pub fn attached(&self) -> bool {
         self.attached.load(Ordering::Relaxed)
     }
@@ -71,6 +83,7 @@ impl SessionHandle {
             active_tab: self.active_tab.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             attached: self.attached(),
             age_secs: self.started.elapsed().as_secs(),
+            buffers: self.buffers.load(Ordering::Relaxed),
         }
     }
 
@@ -130,6 +143,7 @@ pub fn spawn_session(
     let out: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
     let attached = Arc::new(AtomicBool::new(false));
     let active_tab = Arc::new(Mutex::new(String::new()));
+    let buffers = Arc::new(AtomicU32::new(0));
 
     let handle = Arc::new(SessionHandle {
         id,
@@ -139,6 +153,7 @@ pub fn spawn_session(
         out: out.clone(),
         attached: attached.clone(),
         active_tab: active_tab.clone(),
+        buffers: buffers.clone(),
     });
 
     // Writer thread: drains rendered frames and writes them to
@@ -172,14 +187,7 @@ pub fn spawn_session(
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_session(
-                        id,
-                        ctx,
-                        caps,
-                        services,
-                        input_rx,
-                        frame_tx,
-                        attached,
-                        active_tab,
+                        id, ctx, caps, services, input_rx, frame_tx, attached, active_tab, buffers,
                         shutdown,
                     )
                 }));
@@ -216,6 +224,7 @@ fn run_session(
     frame_tx: Sender<ServerMsg>,
     attached: Arc<AtomicBool>,
     active_tab: Arc<Mutex<String>>,
+    buffers: Arc<AtomicU32>,
     shutdown: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let picker = picker_from_caps(&caps);
@@ -235,6 +244,7 @@ fn run_session(
         input_rx,
         attached,
         active_tab,
+        buffers,
         shutdown,
         pending_events: std::collections::VecDeque::new(),
         next_op_id: 1,
@@ -281,6 +291,7 @@ struct WireFrontend {
     input_rx: Receiver<SessionInput>,
     attached: Arc<AtomicBool>,
     active_tab: Arc<Mutex<String>>,
+    buffers: Arc<AtomicU32>,
     shutdown: Arc<AtomicBool>,
     /// Input events pulled off the channel while waiting for something
     /// else (an `OpResult`). Drained before reading the channel again
@@ -325,6 +336,10 @@ impl WireFrontend {
                 self.attached.store(false, Ordering::Relaxed);
                 None
             }
+            SessionInput::End => {
+                self.finished = true;
+                None
+            }
             // `OpResult` outside `run_op` means the client answered an
             // op we already gave up on. Nothing to do.
             SessionInput::Client(ClientMsg::OpResult { .. }) => None,
@@ -333,6 +348,11 @@ impl WireFrontend {
                 self.attached.store(false, Ordering::Relaxed);
                 None
             }
+            // Control requests only arrive on a control connection,
+            // never on an attached client's stream.
+            SessionInput::Client(
+                ClientMsg::EndSession { .. } | ClientMsg::EndDetached | ClientMsg::Status,
+            ) => None,
         }
     }
 
@@ -350,7 +370,10 @@ impl WireFrontend {
 
 impl Frontend for WireFrontend {
     fn draw(&mut self, app: &mut App) -> io::Result<()> {
-        *self.active_tab.lock().unwrap_or_else(|e| e.into_inner()) = app.active_tab_name().to_string();
+        *self.active_tab.lock().unwrap_or_else(|e| e.into_inner()) =
+            app.active_tab_name().to_string();
+        self.buffers
+            .store(app.open_buffers() as u32, Ordering::Relaxed);
         // Collect skip cells *inside* the draw closure. ratatui's diff
         // drops them before `Backend::draw` sees them (that's how a
         // local terminal avoids overpainting an image), so they never
@@ -440,6 +463,11 @@ impl Frontend for WireFrontend {
                 Ok(SessionInput::Detached) => {
                     // Client vanished mid-op; it is never answering.
                     self.attached.store(false, Ordering::Relaxed);
+                    return Ok(OpOutcome::default());
+                }
+                // Ended while the client ran an op: stop waiting for it.
+                Ok(SessionInput::End) => {
+                    self.finished = true;
                     return Ok(OpOutcome::default());
                 }
                 Ok(other) => {
