@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.6.0] — 2026-09-28
 
 ### Added
 
@@ -42,6 +42,11 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 - **Git: `Enter` on a Status file or a Log commit opens the review
   view** instead of loading the Diff pane and focusing it; the Preview
   pane already shows that diff as the cursor moves.
+
+### Upgrading
+
+Pull, check out `v3.6.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`.
 
 ## [3.5.0] — 2026-09-27
 
