@@ -85,7 +85,8 @@ A single binary with (eight tabs as of v1.0.0):
   open PRs, stashes and a diff preview. `Enter` on a file, commit, PR
   or stash opens a full-tab **review view** (file list with viewed
   marks, collapsible per-file diffs with both line numbers, word-level
-  highlights, syntax colour, expandable context, hunk / line staging).
+  highlights, syntax colour, expandable context, hunk / line staging),
+  unified or side by side (`t`; split needs a 120-column diff pane).
   Hunk-level staging (`s`/`u` in the preview),
   stash management (`T`), blame popup (`gb`), conflict resolution
   UI (`M` on a `U/U` file), interactive rebase (`I` in Log:
@@ -849,6 +850,7 @@ screenful of the diff under the Status / Log cursor.
 | `O` / `Z`            | Focus PRs / Stashes                     |
 | `j` / `k`            | Move cursor in the focused pane         |
 | `Enter` (Status / Log / PRs / Stashes) | Open the **review view** on that file / commit / PR / stash |
+| `t` (review view)    | Unified / side by side; `h` / `l` scroll the halves in split (falls back to unified under a 120-column diff pane) |
 | `Enter` (Branches)   | Check out the selected branch (`y/N` if dirty) |
 | `s` / `u` / `d`      | Stage / unstage / discard (Status pane) |
 | `s` / `u` (in Preview) | **Hunk-level** stage / unstage of the current diff hunk (uses `git apply --cached`) |

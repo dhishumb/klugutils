@@ -21,6 +21,11 @@ pub use model::{FileDiff, FileEntry};
 /// Sections kept with their texts loaded; farther ones drop the texts
 /// (keeping their layout) and reload when they scroll back into view.
 pub const RESIDENT_CAP: usize = 64;
+/// Narrowest diff column (in cells, borders included) split layout
+/// renders in; below it the view falls back to unified.
+pub const SPLIT_MIN_COLS: u16 = 120;
+/// Columns one `h` / `l` scrolls the split halves.
+pub const HSCROLL_STEP: u16 = 8;
 
 /// A PR a `Range` target was opened from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +152,16 @@ pub struct ReviewUi {
     select_path: Option<String>,
     /// Section indices to fetch next, drained by the tab.
     wanted: Vec<usize>,
+    /// The user's choice (`t`): side by side. The tab carries it into
+    /// the next review of the session.
+    pub split: bool,
+    /// Width of the diff column drawn last frame; split needs
+    /// [`SPLIT_MIN_COLS`].
+    pub diff_width: u16,
+    /// Horizontal scroll of both split halves, in columns.
+    pub hscroll: u16,
+    /// Text columns of one split half drawn last frame.
+    pub split_room: u16,
 }
 
 impl ReviewUi {
@@ -173,7 +188,97 @@ impl ReviewUi {
             message: None,
             select_path,
             wanted: Vec::new(),
+            split: false,
+            diff_width: 0,
+            hscroll: 0,
+            split_room: 0,
         }
+    }
+
+    /// Whether split layout is in effect: chosen, and the diff column is
+    /// wide enough for it.
+    pub fn split_active(&self) -> bool {
+        self.split && self.diff_width >= SPLIT_MIN_COLS
+    }
+
+    /// Footer label for the layout: `unified`, `split`, or `split (needs
+    /// 120 cols)` while the column is too narrow.
+    pub fn layout_label(&self) -> String {
+        match (self.split, self.split_active()) {
+            (false, _) => "unified".into(),
+            (true, true) => "split".into(),
+            (true, false) => format!("split (needs {SPLIT_MIN_COLS} cols)"),
+        }
+    }
+
+    /// Bring the document's layout in line with [`Self::split_active`],
+    /// keeping the cursor, the top row and a `V` anchor on the same
+    /// logical rows. Cheap when nothing changes; `render` calls it after
+    /// recording the column width.
+    pub fn sync_layout(&mut self) {
+        let want = self.split_active();
+        if self.doc.split() == want {
+            return;
+        }
+        let kind = |d: &Document, (s, l): (usize, u32)| d.sections.get(s).map(|x| x.row(l));
+        let (c, t, v) = (
+            kind(&self.doc, self.cursor),
+            kind(&self.doc, self.scroll),
+            self.visual.and_then(|a| kind(&self.doc, a).map(|k| (a, k))),
+        );
+        self.doc.set_split(want);
+        let remap = |d: &Document, (s, l): (usize, u32), k: Option<RowKind>| {
+            let l = k.and_then(|k| d.sections[s].local_of(k)).unwrap_or(l);
+            (s, l)
+        };
+        if !self.doc.sections.is_empty() {
+            self.cursor = remap(&self.doc, self.cursor, c);
+            self.scroll = remap(&self.doc, self.scroll, t);
+            if let Some((a, k)) = v {
+                self.visual = Some(remap(&self.doc, a, Some(k)));
+            }
+        }
+        self.clamp_anchors();
+        self.ensure_visible();
+    }
+
+    /// `t`: toggle unified / split.
+    fn toggle_split(&mut self) {
+        self.split = !self.split;
+        self.hscroll = 0;
+        self.sync_layout();
+        if self.split && self.diff_width > 0 && !self.split_active() {
+            self.message = Some(format!(
+                "split needs a {SPLIT_MIN_COLS}-column diff pane - showing unified"
+            ));
+        }
+    }
+
+    /// `l` in split layout: scroll both halves right, up to the longest
+    /// line on screen.
+    fn scroll_right(&mut self) {
+        let top = self.scroll_g();
+        let mut longest = 0usize;
+        for r in self.doc.rows(top, self.viewport as usize) {
+            let Some(d) = self.doc.sections[r.sec].diff.as_ref() else {
+                continue;
+            };
+            let (old, new) = match r.kind {
+                RowKind::Line { old, new, .. } | RowKind::Pair { old, new, .. } => (old, new),
+                _ => continue,
+            };
+            for w in [
+                old.map(|o| render::display_width(d.old.line(o))),
+                new.map(|n| render::display_width(d.new.line(n))),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                longest = longest.max(w);
+            }
+        }
+        let max = longest.saturating_sub(self.split_room as usize) as u16;
+        self.hscroll = (self.hscroll + HSCROLL_STEP).min(max);
     }
 
     /// Install the file list. Queues the selected file and its
@@ -191,6 +296,7 @@ impl ReviewUi {
             self.viewed = v;
         }
         self.doc = Document::new(listing.files);
+        self.doc.set_split(self.split_active());
         self.phase = Phase::Ready;
         let sel = self
             .select_path
@@ -465,8 +571,32 @@ impl ReviewUi {
                     _ => d.old.line(old?).to_string(),
                 })
             }
+            // Split pair: the new side when it has one.
+            RowKind::Pair { old, new, .. } => {
+                let d = s.diff.as_ref()?;
+                Some(match (new, old) {
+                    (Some(n), _) => d.new.line(n).to_string(),
+                    (None, Some(o)) => d.old.line(o).to_string(),
+                    (None, None) => return None,
+                })
+            }
             _ => None,
         }
+    }
+
+    /// Whether row `g` matches the search: a split pair matches on
+    /// either side.
+    fn row_matches(&self, g: u32, hit: &dyn Fn(&str) -> bool) -> bool {
+        if let Some(r) = self.doc.row(g)
+            && let RowKind::Pair { old, new, .. } = r.kind
+        {
+            let Some(d) = self.doc.sections[r.sec].diff.as_ref() else {
+                return false;
+            };
+            return old.is_some_and(|o| hit(d.old.line(o)))
+                || new.is_some_and(|n| hit(d.new.line(n)));
+        }
+        self.row_text(g).is_some_and(|t| hit(&t))
     }
 
     fn search_from(&mut self, q: &str, forward: bool) {
@@ -490,7 +620,7 @@ impl ReviewUi {
             } else {
                 (c + total - step % total) % total
             };
-            if self.row_text(g).is_some_and(|t| hit(&t)) {
+            if self.row_matches(g, &hit) {
                 self.set_cursor_g(g);
                 self.message = None;
                 return;
@@ -579,9 +709,14 @@ impl ReviewUi {
             Some(Run::Equal { new, .. }) | Some(Run::Change { new, .. }) => new,
             None => 0,
         };
+        // A row without a new-side line (a removal, in either layout)
+        // opens where its run sits in the new file: the Editor shows the
+        // new side, so an old-side number would point at the wrong line.
         let line0 = match r.kind {
-            RowKind::Line { new: Some(n), .. } => n,
-            RowKind::Line { run, .. } | RowKind::Fold { run, .. } => run_new(run),
+            RowKind::Line { new: Some(n), .. } | RowKind::Pair { new: Some(n), .. } => n,
+            RowKind::Line { run, .. } | RowKind::Pair { run, .. } | RowKind::Fold { run, .. } => {
+                run_new(run)
+            }
             _ => s
                 .shape
                 .as_ref()
@@ -620,9 +755,19 @@ impl ReviewUi {
                 let mut hunk = None;
                 for l in a..=b {
                     let row = s.row(l);
-                    if let RowKind::Line { tag, run, k, .. } = row
-                        && tag != Tag::Ctx
-                    {
+                    let picks: Vec<(usize, Tag, u32)> = match row {
+                        RowKind::Line { tag, run, k, .. } if tag != Tag::Ctx => {
+                            vec![(run, tag, k)]
+                        }
+                        // A split pair selects both of its sides.
+                        RowKind::Pair { run, k, old, new } => old
+                            .map(|_| (run, Tag::Del, k))
+                            .into_iter()
+                            .chain(new.map(|_| (run, Tag::Add, k)))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    if !picks.is_empty() {
                         let h = s.hunk_of(&row);
                         if hunk.is_some() && hunk != h {
                             self.message =
@@ -630,7 +775,7 @@ impl ReviewUi {
                             return None;
                         }
                         hunk = h;
-                        sel.insert((run, tag, k));
+                        sel.extend(picks);
                     }
                 }
                 let Some(h) = hunk else {
@@ -773,6 +918,7 @@ impl ReviewUi {
                 return vec![Cmd::SaveViewed];
             }
             KeyCode::Char('c') if n > 0 => self.set_collapsed(Some(self.list_cursor), None),
+            KeyCode::Char('t') => self.toggle_split(),
             _ => {}
         }
         Vec::new()
@@ -822,10 +968,17 @@ impl ReviewUi {
             KeyCode::Char('J') => self.jump_hunk(true),
             KeyCode::Char('K') => self.jump_hunk(false),
             KeyCode::Char(c @ ('z' | ']' | '[')) => self.pending = Some(c),
+            // Split layout: `h` / `l` scroll both halves; `h` at the
+            // left edge still goes to the file list.
+            KeyCode::Char('h') | KeyCode::Left if self.doc.split() && self.hscroll > 0 => {
+                self.hscroll = self.hscroll.saturating_sub(HSCROLL_STEP);
+            }
+            KeyCode::Char('l') | KeyCode::Right if self.doc.split() => self.scroll_right(),
             KeyCode::Char('h') | KeyCode::Left => {
                 self.focus = Focus::List;
                 self.list_cursor = self.cursor.0;
             }
+            KeyCode::Char('t') => self.toggle_split(),
             KeyCode::Char('/') => self.search = Some(String::new()),
             KeyCode::Char('n') | KeyCode::Char('N') => {
                 if let Some(q) = self.last_search.clone() {
@@ -908,6 +1061,14 @@ pub const KEYS: &[(&str, &str)] = &[
         "File list / diff; Enter or l on a file jumps to it",
     ),
     ("c (list)", "Collapse / expand that file"),
+    (
+        "t",
+        "Toggle unified / side-by-side (split needs a 120-column diff pane; remembered this session)",
+    ),
+    (
+        "h / l (split)",
+        "Scroll both halves left / right; `h` at the left edge goes to the file list",
+    ),
     ("R", "Re-list and re-diff"),
     ("q / Esc", "Close the review"),
 ];
@@ -1099,6 +1260,132 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    fn split(mut ui: ReviewUi) -> ReviewUi {
+        ui.diff_width = 160;
+        ui.handle_key(&key('t'));
+        assert!(ui.split && ui.doc.split());
+        ui
+    }
+
+    // Phase 3: toggling keeps the cursor on the same logical row.
+    #[test]
+    fn toggling_split_keeps_the_cursor_row() {
+        let mut ui = ready();
+        ui.diff_width = 160;
+        ui.handle_key(&key('J'));
+        ui.handle_key(&key('j')); // `+changed 20`
+        assert!(matches!(
+            ui.doc.row(ui.cursor_g()).unwrap().kind,
+            RowKind::Line {
+                tag: Tag::Add,
+                new: Some(19),
+                ..
+            }
+        ));
+        ui.handle_key(&key('t'));
+        assert_eq!(
+            ui.doc.row(ui.cursor_g()).unwrap().kind,
+            RowKind::Pair {
+                run: 1,
+                k: 0,
+                old: Some(19),
+                new: Some(19)
+            },
+            "the addition's pair"
+        );
+        ui.handle_key(&key('j')); // context line 21
+        let ctx = ui.doc.row(ui.cursor_g()).unwrap().kind;
+        assert!(matches!(
+            ctx,
+            RowKind::Line {
+                tag: Tag::Ctx,
+                old: Some(20),
+                ..
+            }
+        ));
+        ui.handle_key(&key('t'));
+        assert!(!ui.doc.split());
+        assert_eq!(ui.doc.row(ui.cursor_g()).unwrap().kind, ctx);
+        ui.handle_key(&key('k'));
+        ui.handle_key(&key('t'));
+        ui.handle_key(&key('t'));
+        assert!(
+            matches!(
+                ui.doc.row(ui.cursor_g()).unwrap().kind,
+                RowKind::Line {
+                    tag: Tag::Del,
+                    old: Some(19),
+                    ..
+                }
+            ),
+            "a pair maps back to its removal"
+        );
+    }
+
+    #[test]
+    fn split_falls_back_to_unified_under_120_columns() {
+        let mut ui = ready();
+        ui.diff_width = 100;
+        ui.handle_key(&key('t'));
+        assert!(ui.split && !ui.split_active() && !ui.doc.split());
+        assert_eq!(ui.layout_label(), "split (needs 120 cols)");
+        ui.diff_width = 120;
+        ui.sync_layout();
+        assert!(ui.doc.split());
+        assert_eq!(ui.layout_label(), "split");
+        ui.handle_key(&key('t'));
+        assert_eq!(ui.layout_label(), "unified");
+    }
+
+    // Staging acts on the model: the same patch from either layout.
+    #[test]
+    fn staging_from_split_makes_the_unified_patch() {
+        let patch = |cmds: Vec<Cmd>| match &cmds[..] {
+            [Cmd::Stage { patch, .. }] => patch.clone(),
+            other => panic!("{other:?}"),
+        };
+        let mut uni = ready();
+        uni.handle_key(&key('J'));
+        let hunk_u = patch(uni.handle_key(&key('s')));
+        let mut sp = split(ready());
+        sp.handle_key(&key('J'));
+        let hunk_s = patch(sp.handle_key(&key('s')));
+        assert_eq!(hunk_u, hunk_s, "hunk patch");
+
+        // A line selection: the `-`/`+` rows in unified, their pair in split.
+        let mut uni = ready();
+        uni.handle_key(&key('J'));
+        uni.handle_key(&key('J'));
+        uni.handle_key(&key('V'));
+        uni.handle_key(&key('j'));
+        let lines_u = patch(uni.handle_key(&key('s')));
+        let mut sp = split(ready());
+        sp.handle_key(&key('J'));
+        sp.handle_key(&key('J'));
+        sp.handle_key(&key('V'));
+        let lines_s = patch(sp.handle_key(&key('s')));
+        assert_eq!(lines_u, lines_s, "line-selection patch");
+        assert!(lines_s.contains("-line 80") && lines_s.contains("+changed 80"));
+    }
+
+    #[test]
+    fn h_and_l_scroll_split_and_h_at_the_edge_goes_to_the_list() {
+        let mut ui = split(ready());
+        ui.split_room = 4;
+        ui.handle_key(&key('l'));
+        assert_eq!(
+            ui.hscroll, 6,
+            "clamped: `changed 20` on screen, 10 cols, minus the room"
+        );
+        ui.handle_key(&key('h'));
+        assert_eq!((ui.hscroll, ui.focus), (0, Focus::Diff));
+        ui.handle_key(&key('h'));
+        assert_eq!(ui.focus, Focus::List);
+        let mut uni = ready();
+        uni.handle_key(&key('l'));
+        assert_eq!(uni.hscroll, 0, "unified doesn't scroll");
     }
 
     #[test]

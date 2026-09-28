@@ -151,6 +151,9 @@ pub struct GitTab {
     review: Option<ReviewUi>,
     /// Bumped per review opened; results for older ones are dropped.
     review_token: u64,
+    /// The review view's unified / split choice (`t`), carried into
+    /// every review this session opens.
+    review_split: bool,
     /// Diff + highlight caches shared with the worker (64-entry LRUs).
     review_caches: Arc<review::Caches>,
     /// Viewed marks already loaded this session, by (repo, target id),
@@ -496,6 +499,7 @@ impl GitTab {
             diff_g_pending: false,
             review: None,
             review_token: 0,
+            review_split: false,
             review_caches: Arc::new(review::Caches::new()),
             viewed_mem: HashMap::new(),
             kv,
@@ -2263,6 +2267,11 @@ impl GitTab {
         self.review_token += 1;
         let token = self.review_token;
         let mut ui = ReviewUi::new(target.clone(), token, select);
+        ui.split = self.review_split;
+        if let Some(old) = &self.review {
+            // A reload keeps the column width, so split applies at once.
+            ui.diff_width = old.diff_width;
+        }
         let cached = self
             .viewed_mem
             .get(&(repo.path.clone(), target.id()))
@@ -2412,6 +2421,7 @@ impl GitTab {
             return;
         };
         let cmds = ui.handle_key(key);
+        self.review_split = ui.split;
         for c in cmds {
             self.run_review_cmd(c);
         }
@@ -3039,7 +3049,12 @@ impl Tab for GitTab {
             ];
         }
         if self.review.is_some() {
-            return review::KEYS.iter().take(12).copied().collect();
+            return review::KEYS
+                .iter()
+                .take(12)
+                .chain(review::KEYS.iter().filter(|(k, _)| *k == "t"))
+                .copied()
+                .collect();
         }
         if self.dropdown_open {
             return vec![
@@ -7606,6 +7621,38 @@ mod review_tab_tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    // Phase 3: `t` is remembered across reviews in the same session.
+    #[test]
+    fn split_choice_persists_across_reviews_in_a_session() {
+        let Some(d) = repo("split") else { return };
+        std::fs::write(d.join("a.txt"), "changed\n").unwrap();
+        let mut t = tab_on(&d, Arc::new(MemKv::default()));
+        assert!(wait(&mut t, 5, |t| t.status.len() == 1));
+        enter(&mut t);
+        assert!(wait(&mut t, 5, review_ready));
+        assert!(!t.review.as_ref().unwrap().split);
+        press(&mut t, 't');
+        assert!(t.review.as_ref().unwrap().split);
+        // 120 wide: the diff column is 88, so split falls back.
+        assert!(screen(&mut t).contains("split (needs 120 cols)"));
+        press(&mut t, 'q');
+        assert!(t.review.is_none());
+        press(&mut t, 'L');
+        enter(&mut t);
+        assert!(wait(&mut t, 5, review_ready));
+        assert!(t.review.as_ref().unwrap().split, "a new review keeps split");
+        press(&mut t, 't');
+        press(&mut t, 'q');
+        press(&mut t, 'S');
+        enter(&mut t);
+        assert!(wait(&mut t, 5, review_ready));
+        assert!(!t.review.as_ref().unwrap().split, "and unified again");
+        // A different session (tab) starts unified.
+        let t2 = tab_on(&d, Arc::new(MemKv::default()));
+        assert!(!t2.review_split);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     // 11. A 200-file target lists fast and only the visible files diff.
     fn big_repo() -> Option<(PathBuf, String)> {
         let d = repo("big")?;
@@ -7868,10 +7915,17 @@ mod review_probes {
         }
     }
 
-    /// Scroll: `j` held through a 5k-row diff, one frame per key.
+    /// Scroll: `j` held through a 5k-row diff, one frame per key, in
+    /// unified and then split layout (160 wide: a 128-column diff pane).
     #[test]
     #[ignore]
     fn probe_scroll_5k_rows() {
+        for split in [false, true] {
+            scroll_5k_rows(split);
+        }
+    }
+
+    fn scroll_5k_rows(split: bool) {
         let src =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs")).unwrap();
         let old: String = src.lines().take(4900).map(|l| format!("{l}\n")).collect();
@@ -7919,9 +7973,13 @@ mod review_probes {
         ui.merge_diffs(vec![(0, 0, Ok(Arc::new(d)))]);
         ui.doc.sections[0].expand_all();
         ui.doc.reindex();
-        let rows = ui.doc.total();
+        ui.split = split;
         t.review = Some(ui);
         let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+        draw(&mut term, &mut t);
+        let r = t.review.as_ref().unwrap();
+        assert_eq!(r.doc.split(), split);
+        let rows = r.doc.total();
         let mut times = Vec::with_capacity(rows as usize);
         for _ in 0..rows.min(5000) {
             let t0 = Instant::now();
@@ -7935,7 +7993,8 @@ mod review_probes {
         times.sort();
         let p = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
         println!(
-            "{rows}-row diff, {} frames: median {:?} p99 {:?} max {:?}",
+            "{}: {rows}-row diff, {} frames: median {:?} p99 {:?} max {:?}",
+            if split { "split" } else { "unified" },
             times.len(),
             p(0.5),
             p(0.99),

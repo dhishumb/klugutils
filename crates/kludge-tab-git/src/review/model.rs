@@ -482,7 +482,8 @@ pub enum Seg {
     Note,
     /// `len` consecutive rows of run `run` starting `from` rows in.
     /// For a change run, rows `0..old_len` are removals and the rest
-    /// additions.
+    /// additions; in split layout row `k` is the pair (removal `k`,
+    /// addition `k`), `max(old_len, new_len)` rows.
     Lines {
         run: usize,
         from: u32,
@@ -536,6 +537,8 @@ pub struct Section {
     /// run index.
     reveal: HashMap<usize, (u32, u32)>,
     expand_all: bool,
+    /// Side-by-side layout: change runs pair their rows (see [`Seg::Lines`]).
+    split: bool,
     layout: Vec<(Seg, u32)>,
     rows: u32,
     /// Set once the slow-diff note has been drawn for this request.
@@ -556,6 +559,7 @@ impl Section {
             diff: None,
             reveal: HashMap::new(),
             expand_all: false,
+            split: false,
             layout: Vec::new(),
             rows: 0,
             slow_shown: false,
@@ -568,6 +572,14 @@ impl Section {
     /// Rows this section occupies in the document.
     pub fn rows(&self) -> u32 {
         self.rows
+    }
+
+    /// Switch between unified and side-by-side layout.
+    pub fn set_split(&mut self, split: bool) {
+        if self.split != split {
+            self.split = split;
+            self.relayout();
+        }
     }
 
     /// Install a computed diff; counts in the entry follow it.
@@ -644,7 +656,11 @@ impl Section {
                             } => segs.push(Seg::Lines {
                                 run: ri,
                                 from: 0,
-                                len: old_len + new_len,
+                                len: if self.split {
+                                    old_len.max(new_len)
+                                } else {
+                                    old_len + new_len
+                                },
                             }),
                             Run::Equal { len, .. } => {
                                 if self.expand_all {
@@ -729,6 +745,17 @@ impl Section {
                         new: Some(new + k),
                     },
                     Run::Change {
+                        old,
+                        old_len,
+                        new,
+                        new_len,
+                    } if self.split => RowKind::Pair {
+                        run,
+                        k,
+                        old: (k < old_len).then_some(old + k),
+                        new: (k < new_len).then_some(new + k),
+                    },
+                    Run::Change {
                         old, old_len, new, ..
                     } => {
                         if k < old_len {
@@ -771,16 +798,64 @@ impl Section {
             .collect()
     }
 
-    /// The hunk a line row belongs to, by its position on its side.
+    /// The hunk a line row belongs to, by its position on its side
+    /// (the old side for context and split pairs that have one).
     pub fn hunk_of(&self, row: &RowKind) -> Option<usize> {
         let sh = self.shape.as_ref()?;
-        let RowKind::Line { tag, old, new, .. } = *row else {
-            return None;
+        let (old, new) = match *row {
+            RowKind::Line {
+                tag: Tag::Add, new, ..
+            } => (None, new),
+            RowKind::Line { old, .. } => (old, None),
+            RowKind::Pair { old, new, .. } => (old, new),
+            _ => return None,
         };
-        sh.hunks.iter().position(|h| match tag {
-            Tag::Add => new.is_some_and(|n| n >= h.new_start && n < h.new_start + h.new_len),
-            _ => old.is_some_and(|o| o >= h.old_start && o < h.old_start + h.old_len),
+        sh.hunks.iter().position(|h| match old {
+            Some(o) => o >= h.old_start && o < h.old_start + h.old_len,
+            None => new.is_some_and(|n| n >= h.new_start && n < h.new_start + h.new_len),
         })
+    }
+
+    /// The local row showing `kind` (a row taken from this section in
+    /// either layout) in the current layout: the same logical row, so
+    /// the cursor survives a unified <-> split switch. A unified removal
+    /// or addition maps to its pair; a pair maps to its removal (its
+    /// addition when it has no removal).
+    pub fn local_of(&self, kind: RowKind) -> Option<u32> {
+        let sh = self.shape.as_ref();
+        let change_old_len = |run: usize| match sh.and_then(|sh| sh.runs.get(run)) {
+            Some(Run::Change { old_len, .. }) => *old_len,
+            _ => 0,
+        };
+        for &(seg, at) in &self.layout {
+            match (seg, kind) {
+                (Seg::Header, RowKind::Header) | (Seg::Note, RowKind::Note) => return Some(at),
+                (Seg::Fold { run, .. }, RowKind::Fold { run: r, .. }) if run == r => {
+                    return Some(at);
+                }
+                (Seg::Lines { run, from, len }, _) => {
+                    let k = match kind {
+                        RowKind::Line { run: r, tag, k, .. } if r == run => match tag {
+                            Tag::Add if !self.split => change_old_len(run) + k,
+                            _ => k,
+                        },
+                        RowKind::Pair { run: r, k, old, .. } if r == run => {
+                            if self.split || old.is_some() {
+                                k
+                            } else {
+                                change_old_len(run) + k
+                            }
+                        }
+                        _ => continue,
+                    };
+                    if k >= from && k < from + len {
+                        return Some(at + k - from);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Hidden-line counts of the layout's fold rows.
@@ -820,6 +895,15 @@ pub enum RowKind {
         old: Option<u32>,
         new: Option<u32>,
     },
+    /// Split layout only: row `k` of change run `run`, removal `k` on
+    /// the left and addition `k` on the right (the word-highlight
+    /// pairing); a side past its run's length is `None` (blank).
+    Pair {
+        run: usize,
+        k: u32,
+        old: Option<u32>,
+        new: Option<u32>,
+    },
 }
 
 /// One row out of [`Document::rows`].
@@ -836,6 +920,7 @@ pub struct Document {
     pub sections: Vec<Section>,
     starts: Vec<u32>,
     total: u32,
+    split: bool,
     /// Rows produced by [`Document::rows`] since creation. Lets a test
     /// prove the renderer never walks the whole document.
     pub built: Cell<u64>,
@@ -850,6 +935,20 @@ impl Document {
         };
         d.reindex();
         d
+    }
+
+    /// Whether the document is laid out side by side.
+    pub fn split(&self) -> bool {
+        self.split
+    }
+
+    /// Lay every section out unified or side by side, and reindex.
+    pub fn set_split(&mut self, split: bool) {
+        self.split = split;
+        for s in &mut self.sections {
+            s.set_split(split);
+        }
+        self.reindex();
     }
 
     /// Recompute section offsets after any section's row count changed.
@@ -1131,6 +1230,107 @@ mod tests {
                 new: Some(9_999)
             }
         );
+    }
+
+    // Phase 3: split layout pairs a change run's rows.
+    #[test]
+    fn split_pairs_three_removed_two_added_as_three_rows() {
+        let mut s = loaded("f.txt", "a\nb\nc\nkeep\n", "A\nB\nkeep\n");
+        assert_eq!(s.rows(), 1 + 5 + 1, "unified: header, 3 -, 2 +, keep");
+        s.set_split(true);
+        assert_eq!(s.rows(), 1 + 3 + 1, "split: header, 3 pairs, keep");
+        let pair = |k: u32, o: Option<u32>, n: Option<u32>| RowKind::Pair {
+            run: 0,
+            k,
+            old: o,
+            new: n,
+        };
+        assert_eq!(s.row(0), RowKind::Header);
+        assert_eq!(s.row(1), pair(0, Some(0), Some(0)), "(a, A)");
+        assert_eq!(s.row(2), pair(1, Some(1), Some(1)), "(b, B)");
+        assert_eq!(s.row(3), pair(2, Some(2), None), "(c, _)");
+        // The pairing is the word-highlight pairing.
+        for k in 0..3 {
+            let RowKind::Pair { old, new, .. } = s.row(1 + k) else {
+                panic!()
+            };
+            assert_eq!(old.is_some() && new.is_some(), is_paired(3, 2, k));
+        }
+        assert_eq!(
+            s.row(4),
+            RowKind::Line {
+                tag: Tag::Ctx,
+                run: 1,
+                k: 0,
+                old: Some(3),
+                new: Some(2)
+            }
+        );
+        s.set_split(false);
+        assert_eq!(s.rows(), 7, "back to unified");
+    }
+
+    #[test]
+    fn local_of_maps_rows_between_layouts() {
+        let mut s = loaded("f.txt", &numbered(60, &[]), &numbered(60, &[30]));
+        let unified: Vec<RowKind> = (0..s.rows()).map(|l| s.row(l)).collect();
+        s.set_split(true);
+        for k in &unified {
+            let l = s.local_of(*k).expect("every unified row has a split row");
+            match (*k, s.row(l)) {
+                (
+                    RowKind::Line {
+                        tag: Tag::Del, old, ..
+                    },
+                    RowKind::Pair { old: o, .. },
+                ) => {
+                    assert_eq!(old, o)
+                }
+                (
+                    RowKind::Line {
+                        tag: Tag::Add, new, ..
+                    },
+                    RowKind::Pair { new: n, .. },
+                ) => {
+                    assert_eq!(new, n)
+                }
+                (a, b) => assert_eq!(a, b),
+            }
+        }
+        let split: Vec<RowKind> = (0..s.rows()).map(|l| s.row(l)).collect();
+        s.set_split(false);
+        for k in split {
+            let l = s.local_of(k).unwrap();
+            if let RowKind::Pair { old, .. } = k {
+                assert!(
+                    matches!(s.row(l), RowKind::Line { tag: Tag::Del, old: o, .. } if o == old)
+                );
+            } else {
+                assert_eq!(s.row(l), k);
+            }
+        }
+    }
+
+    #[test]
+    fn split_rows_iterator_is_windowed_over_a_20k_row_file() {
+        let new: String = (0..20_000).map(|i| format!("row {i}\n")).collect();
+        let mut d = Document::new(vec![entry("big.txt")]);
+        d.sections[0].set_diff(Arc::new(FileDiff::compute(Arc::from(""), Arc::from(new))));
+        d.set_split(true);
+        assert_eq!(d.total(), 1 + 20_000);
+        assert!(d.sections[0].segments() <= 3);
+        let before = d.built.get();
+        let rows: Vec<DocRow> = d.rows(10_000, 40).collect();
+        assert_eq!(rows.len(), 40);
+        assert_eq!(d.built.get() - before, 40, "only the window was produced");
+        assert!(matches!(
+            rows[0].kind,
+            RowKind::Pair {
+                old: None,
+                new: Some(9_999),
+                ..
+            }
+        ));
     }
 
     #[test]

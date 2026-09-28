@@ -1,7 +1,10 @@
-//! Unified renderer for the review view. Draws only the rows the
-//! window shows, straight from the section model: no `Vec<Line>` for
-//! the whole review is ever built. Everything drawn is ASCII (plus the
-//! box-drawing borders).
+//! Unified and side-by-side renderers for the review view. Both draw
+//! only the rows the window shows, straight from the section model's
+//! windowed iterator: no `Vec<Line>` for the whole review is ever
+//! built. Split layout is a property of the model (a change run lays
+//! out as paired rows, [`RowKind::Pair`]); this file only decides how
+//! a row looks. Everything drawn is ASCII (plus the box-drawing
+//! borders).
 
 use ratatui::{
     Frame,
@@ -76,6 +79,18 @@ fn title_line(ui: &ReviewUi) -> Line<'static> {
 }
 
 fn status_line(ui: &ReviewUi) -> Line<'static> {
+    let mut line = status_body(ui);
+    if ui.search.is_none() {
+        let label = Span::styled(
+            format!(" {} |", ui.layout_label()),
+            Style::default().fg(Color::LightMagenta),
+        );
+        line.spans.insert(0, label);
+    }
+    line
+}
+
+fn status_body(ui: &ReviewUi) -> Line<'static> {
     let dim = Style::default().fg(Color::DarkGray);
     if let Some(q) = &ui.search {
         return Line::from(vec![
@@ -101,7 +116,11 @@ fn status_line(ui: &ReviewUi) -> Line<'static> {
         Some('[') => " [: f previous file",
         _ if ui.focus == Focus::List => " j/k file  Enter/l open  v viewed  c collapse  q close",
         _ => {
-            " j/k  J/K hunk  ]f/[f file  zc/zo fold  x more context  v viewed  o open  s/u stage  / search  h list  q close"
+            if ui.doc.split() {
+                " j/k  J/K hunk  ]f/[f file  zc/zo fold  x context  v viewed  o open  s/u stage  / search  h/l scroll  t unified  q close"
+            } else {
+                " j/k  J/K hunk  ]f/[f file  zc/zo fold  x more context  v viewed  o open  s/u stage  / search  t split  h list  q close"
+            }
         }
     };
     Line::from(Span::styled(text, dim))
@@ -253,7 +272,11 @@ fn render_diff(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
         Phase::Ready => {}
     }
     ui.viewport = inner.height;
+    ui.diff_width = area.width;
+    ui.sync_layout();
     ui.ensure_visible();
+    let split = ui.doc.split();
+    let mut split_room = usize::MAX;
     let top = ui.scroll_g();
     let cursor = ui.cursor_g();
     let visual = ui.visual_range();
@@ -273,7 +296,18 @@ fn render_diff(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
         let g = ui.doc.start_of(r.sec) + r.local;
         let is_cursor = focused && g == cursor && !(i == 0 && g != top);
         let in_visual = visual.is_some_and(|(a, b)| g >= a && g <= b);
-        lines.push(row_line(ui, r, width, is_cursor, in_visual));
+        let line = match r.kind {
+            RowKind::Line { .. } | RowKind::Pair { .. } if split => {
+                let room = split_widths(width, num_width(&ui.doc.sections[r.sec])).2;
+                split_room = split_room.min(room);
+                split_row_line(ui, r, width, is_cursor, in_visual)
+            }
+            _ => row_line(ui, r, width, is_cursor, in_visual),
+        };
+        lines.push(line);
+    }
+    if split && split_room != usize::MAX {
+        ui.split_room = split_room as u16;
     }
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -297,10 +331,7 @@ fn row_line(
     } else {
         Span::raw(" ")
     };
-    let nw = s
-        .shape
-        .as_ref()
-        .map_or(3, |sh| digits(sh.old_lines.max(sh.new_lines)).max(3));
+    let nw = num_width(s);
     let blank_nums = " ".repeat(nw * 2 + 3);
     let dim = Style::default().fg(Color::DarkGray);
     let budget = width.saturating_sub(1);
@@ -406,7 +437,139 @@ fn row_line(
             }
             Line::from(spans)
         }
+        // Pairs only exist in split layout, drawn by `split_row_line`.
+        RowKind::Pair { .. } => Line::from(gutter),
     }
+}
+
+/// Line-number width of section `s` (at least 3).
+fn num_width(s: &Section) -> usize {
+    s.shape
+        .as_ref()
+        .map_or(3, |sh| digits(sh.old_lines.max(sh.new_lines)).max(3))
+}
+
+/// Widths of the split layout inside a diff column `width` wide:
+/// `(left half, right half, text room per half)`. One column is the
+/// cursor gutter, one the `|` divider; each half is `num marker text`.
+pub fn split_widths(width: usize, nw: usize) -> (usize, usize, usize) {
+    let halves = width.saturating_sub(2);
+    let left = halves / 2;
+    let right = halves - left;
+    (left, right, left.min(right).saturating_sub(nw + 3))
+}
+
+/// One side of a split row: which line, how to paint it.
+struct HalfRow<'a> {
+    text: Option<&'a str>,
+    num: Option<u32>,
+    syn: &'a [(u32, u32, Style)],
+    emph: &'a [(usize, usize)],
+    tag: Tag,
+}
+
+/// A context or change row in split layout: old side left, new side
+/// right, each with its own line numbers, clipped at the shared
+/// horizontal scroll with `<` / `>` marking cut text.
+fn split_row_line(
+    ui: &ReviewUi,
+    r: DocRow,
+    width: usize,
+    is_cursor: bool,
+    in_visual: bool,
+) -> Line<'static> {
+    let s = &ui.doc.sections[r.sec];
+    let nw = num_width(s);
+    let (lw, rw, _) = split_widths(width, nw);
+    let gutter = if is_cursor {
+        Span::styled(">", Style::default().fg(Color::LightMagenta).bold())
+    } else if in_visual {
+        Span::styled("|", Style::default().fg(Color::LightCyan).bold())
+    } else {
+        Span::raw(" ")
+    };
+    let (ctx, old, new) = match r.kind {
+        RowKind::Line { old, new, .. } => (true, old, new),
+        RowKind::Pair { old, new, .. } => (false, old, new),
+        _ => return Line::from(gutter),
+    };
+    let d = s.diff.as_deref();
+    // Word-level emphasis for a pair: the phase-1 pairing, both sides.
+    let (oe, ne) = match (d, old, new) {
+        (Some(d), Some(o), Some(n)) if !ctx => word_changes(d.old.line(o), d.new.line(n)),
+        _ => (Vec::new(), Vec::new()),
+    };
+    let tag = |t: Tag| if ctx { Tag::Ctx } else { t };
+    let left = HalfRow {
+        text: d.zip(old).map(|(d, o)| d.old.line(o)),
+        num: old,
+        syn: d
+            .zip(old)
+            .and_then(|(d, o)| d.old_hl.as_ref().map(|h| h.line(o)))
+            .unwrap_or(&[]),
+        emph: &oe,
+        tag: tag(Tag::Del),
+    };
+    let right = HalfRow {
+        text: d.zip(new).map(|(d, n)| d.new.line(n)),
+        num: new,
+        syn: d
+            .zip(new)
+            .and_then(|(d, n)| d.new_hl.as_ref().map(|h| h.line(n)))
+            .unwrap_or(&[]),
+        emph: &ne,
+        tag: tag(Tag::Add),
+    };
+    let skip = ui.hscroll as usize;
+    let mut spans = vec![gutter];
+    spans.extend(half_spans(&left, lw, nw, skip, is_cursor));
+    spans.push(Span::styled("|", Style::default().fg(Color::DarkGray)));
+    spans.extend(half_spans(&right, rw, nw, skip, is_cursor));
+    Line::from(spans)
+}
+
+/// `num marker text` for one split half, padded to `w` columns.
+fn half_spans(
+    h: &HalfRow,
+    w: usize,
+    nw: usize,
+    skip: usize,
+    is_cursor: bool,
+) -> Vec<Span<'static>> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let Some(n) = h.num else {
+        // The other side is longer: a blank filler half.
+        return vec![Span::raw(" ".repeat(w))];
+    };
+    let (marker, mcolor, bg, emph_bg) = match h.tag {
+        Tag::Ctx => (" ", Color::DarkGray, None, None),
+        Tag::Del => ("-", Color::LightRed, Some(DEL_BG), Some(DEL_EMPH)),
+        Tag::Add => ("+", Color::LightGreen, Some(ADD_BG), Some(ADD_EMPH)),
+    };
+    let nst = if is_cursor {
+        Style::default().fg(Color::Black).bg(Color::LightMagenta)
+    } else {
+        dim
+    };
+    let mut out = vec![
+        Span::styled(format!("{:>nw$} ", n + 1), nst),
+        Span::styled(format!("{marker} "), Style::default().fg(mcolor).bold()),
+    ];
+    let room = w.saturating_sub(nw + 3);
+    if let Some(text) = h.text {
+        out.extend(styled_window(
+            text, h.syn, h.emph, bg, emph_bg, skip, room, true,
+        ));
+    }
+    let shown: usize = out.iter().map(|s| s.content.chars().count()).sum();
+    if shown < w {
+        let pad = Span::styled(
+            " ".repeat(w - shown),
+            bg.map_or(Style::default(), |c| Style::default().bg(c)),
+        );
+        out.push(pad);
+    }
+    out
 }
 
 /// Changed byte ranges of this row, when it pairs with a row on the
@@ -453,6 +616,37 @@ pub fn styled_text(
     emph_bg: Option<Color>,
     room: usize,
 ) -> Vec<Span<'static>> {
+    styled_window(text, syn, emph, bg, emph_bg, 0, room, false)
+}
+
+/// Columns `text` takes once tabs are expanded (see `sanitize`).
+pub fn display_width(text: &str) -> usize {
+    text.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
+}
+
+/// [`styled_text`] over the display columns `skip..skip + room`. With
+/// `marks`, a `<` replaces the first column when text is cut on the
+/// left and a `>` the last when text is cut on the right.
+#[allow(clippy::too_many_arguments)]
+pub fn styled_window(
+    text: &str,
+    syn: &[(u32, u32, Style)],
+    emph: &[(usize, usize)],
+    bg: Option<Color>,
+    emph_bg: Option<Color>,
+    skip: usize,
+    room: usize,
+    marks: bool,
+) -> Vec<Span<'static>> {
+    let total = display_width(text);
+    let cut_left = marks && skip > 0 && total > 0 && room > 0;
+    let cut_right = marks && total > skip + room && room > usize::from(cut_left);
+    let from = skip + usize::from(cut_left);
+    let to = (skip + room).saturating_sub(usize::from(cut_right));
+    let mark_style = {
+        let st = Style::default().fg(Color::LightYellow).bold();
+        bg.map_or(st, |c| st.bg(c))
+    };
     let len = text.len();
     let mut cuts: Vec<usize> = vec![0, len];
     for &(a, b, _) in syn {
@@ -467,10 +661,13 @@ pub fn styled_text(
     cuts.dedup();
     cuts.retain(|&c| text.is_char_boundary(c));
     let mut out = Vec::new();
-    let mut left = room;
+    if cut_left {
+        out.push(Span::styled("<", mark_style));
+    }
+    let mut col = 0usize;
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
-        if a >= b || left == 0 {
+        if a >= b || col >= to {
             continue;
         }
         let mut st = syn
@@ -483,9 +680,17 @@ pub fn styled_text(
         }
         let mut piece = String::new();
         sanitize(&text[a..b], &mut piece);
-        let piece: String = piece.chars().take(left).collect();
-        left -= piece.chars().count();
+        let n = piece.chars().count();
+        let (lo, hi) = (from.max(col), to.min(col + n));
+        col += n;
+        if lo >= hi {
+            continue;
+        }
+        let piece: String = piece.chars().skip(lo - (col - n)).take(hi - lo).collect();
         out.push(Span::styled(piece, st));
+    }
+    if cut_right {
+        out.push(Span::styled(">", mark_style));
     }
     out
 }
@@ -493,6 +698,226 @@ pub fn styled_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::review::model::{FileDiff, FileEntry, Side};
+    use crate::review::{HSCROLL_STEP, Listing, ReviewTarget};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+    use std::sync::Arc;
+
+    /// A ready commit review of one file `f.rs`, `old` -> `new`.
+    fn review(old: &str, new: &str) -> ReviewUi {
+        let mut ui = ReviewUi::new(ReviewTarget::Commit("abc".into()), 1, None);
+        ui.apply_listing(Listing {
+            files: vec![FileEntry {
+                status: 'M',
+                path: "f.rs".into(),
+                old_path: None,
+                added: None,
+                deleted: None,
+                binary: false,
+                old: Side::Blob("1".into()),
+                new: Side::Blob("2".into()),
+                old_mode: "100644".into(),
+                new_mode: "100644".into(),
+            }],
+            viewed: None,
+            range: None,
+        });
+        let _ = ui.take_wanted();
+        let d = FileDiff::compute(Arc::from(old), Arc::from(new));
+        ui.merge_diffs(vec![(0, 0, Ok(Arc::new(d)))]);
+        ui
+    }
+
+    fn draw(ui: &mut ReviewUi, w: u16, h: u16) -> Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render(ui, f, f.area())).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    fn row(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    fn press(ui: &mut ReviewUi, c: char) {
+        ui.handle_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    /// Split geometry at 160 columns: the diff pane's inner x, and the
+    /// left / right half as char ranges of a screen row.
+    struct Geo {
+        left: std::ops::Range<usize>,
+        right: std::ops::Range<usize>,
+        divider: usize,
+    }
+
+    fn geo(w: u16) -> Geo {
+        let inner_x = LIST_W as usize + 1;
+        let inner_w = w as usize - LIST_W as usize - 2;
+        let (lw, rw, _) = split_widths(inner_w, 3);
+        let left = inner_x + 1..inner_x + 1 + lw;
+        let divider = left.end;
+        Geo {
+            right: divider + 1..divider + 1 + rw,
+            left,
+            divider,
+        }
+    }
+
+    fn halves(line: &str, g: &Geo) -> (String, String) {
+        let c: Vec<char> = line.chars().collect();
+        (
+            c[g.left.clone()].iter().collect(),
+            c[g.right.clone()].iter().collect(),
+        )
+    }
+
+    fn find(buf: &Buffer, needle: &str) -> u16 {
+        (0..buf.area.height)
+            .find(|&y| row(buf, y).contains(needle))
+            .unwrap_or_else(|| panic!("{needle} not on screen"))
+    }
+
+    // Phase 3: a 3-removed / 2-added change renders (a,A),(b,B),(c,_).
+    #[test]
+    fn split_renders_pairs_side_by_side_with_a_blank_filler() {
+        let mut ui = review("a\nb\nc\nkeep\n", "A\nB\nkeep\n");
+        ui.split = true;
+        let buf = draw(&mut ui, 160, 20);
+        assert!(ui.doc.split());
+        let g = geo(160);
+        let y = find(&buf, "- a");
+        for (i, (l, r)) in [("a", Some("A")), ("b", Some("B")), ("c", None)]
+            .iter()
+            .enumerate()
+        {
+            let (lh, rh) = halves(&row(&buf, y + i as u16), &g);
+            assert_eq!(lh.trim_end(), format!("{:>3} - {l}", i + 1));
+            match r {
+                Some(r) => assert_eq!(rh.trim_end(), format!("{:>3} + {r}", i + 1)),
+                None => assert!(rh.trim().is_empty(), "blank right: {rh:?}"),
+            }
+            assert_eq!(row(&buf, y + i as u16).chars().nth(g.divider), Some('|'));
+        }
+    }
+
+    #[test]
+    fn split_equal_rows_show_the_same_text_and_numbers_both_sides() {
+        let mut ui = review("x\nkeep me\n", "y\nkeep me\n");
+        ui.split = true;
+        let buf = draw(&mut ui, 160, 20);
+        let (l, r) = halves(&row(&buf, find(&buf, "keep me")), &geo(160));
+        assert_eq!(l.trim_end(), "  2   keep me");
+        assert_eq!(l, r);
+    }
+
+    #[test]
+    fn split_headers_and_folds_span_both_halves() {
+        let old: String = (1..=60).map(|i| format!("line {i}\n")).collect();
+        let new = old.replace("line 30\n", "LINE 30\n");
+        let mut ui = review(&old, &new);
+        ui.split = true;
+        let buf = draw(&mut ui, 160, 30);
+        let g = geo(160);
+        for needle in ["[-] f.rs", "unchanged lines"] {
+            let line = row(&buf, find(&buf, needle));
+            assert_ne!(line.chars().nth(g.divider), Some('|'), "{needle}: {line}");
+        }
+        let line = row(&buf, find(&buf, "LINE 30"));
+        assert_eq!(line.chars().nth(g.divider), Some('|'));
+        // A collapsed section is its header, across the full width.
+        press(&mut ui, 'z');
+        press(&mut ui, 'c');
+        let buf = draw(&mut ui, 160, 30);
+        let line = row(&buf, find(&buf, "[+] f.rs"));
+        assert_ne!(line.chars().nth(g.divider), Some('|'));
+    }
+
+    #[test]
+    fn split_falls_back_to_unified_in_a_narrow_pane_and_comes_back() {
+        let mut ui = review("a\nb\n", "a\nB\n");
+        ui.split = true;
+        let buf = draw(&mut ui, 100, 30);
+        assert!(!ui.doc.split());
+        assert!(row(&buf, 29).contains("split (needs 120 cols)"));
+        assert!(!row(&buf, find(&buf, "+ B")).contains('|'), "unified rows");
+        let buf = draw(&mut ui, 160, 30);
+        assert!(ui.doc.split());
+        assert!(row(&buf, 29).starts_with(" split |"), "{}", row(&buf, 29));
+        let _ = draw(&mut ui, 100, 30);
+        assert!(!ui.doc.split());
+        ui.split = false;
+        let buf = draw(&mut ui, 160, 30);
+        assert!(row(&buf, 29).starts_with(" unified |"));
+    }
+
+    #[test]
+    fn h_and_l_scroll_both_halves_with_edge_marks() {
+        let long = |c: char| {
+            (0..120)
+                .map(|i| char::from(b'a' + (i % 26) as u8))
+                .chain([c])
+                .collect::<String>()
+        };
+        let old = format!("{}\nshared {}\n", long('1'), long('s'));
+        let new = format!("{}\nshared {}\n", long('2'), long('s'));
+        let mut ui = review(&old, &new);
+        ui.split = true;
+        let g = geo(160);
+        let buf = draw(&mut ui, 160, 20);
+        let y = find(&buf, "- abc");
+        let (l, r) = halves(&row(&buf, y), &g);
+        assert!(
+            l.ends_with('>') && r.ends_with('>'),
+            "cut on the right: {l:?} {r:?}"
+        );
+        assert!(!l.contains('<'));
+        ui.focus = Focus::Diff;
+        press(&mut ui, 'l');
+        assert_eq!(ui.hscroll, HSCROLL_STEP);
+        let buf = draw(&mut ui, 160, 20);
+        let (l, r) = halves(&row(&buf, y), &g);
+        // `<` covers column 8 ('i'); text resumes at column 9 ('j').
+        assert!(l.starts_with("  1 - <jkl"), "{l:?}");
+        assert!(r.starts_with("  1 + <jkl"), "{r:?}");
+        let (sl, sr) = halves(&row(&buf, y + 1), &g);
+        assert_eq!(sl, sr, "context scrolls in step");
+        for _ in 0..40 {
+            press(&mut ui, 'l');
+        }
+        let buf = draw(&mut ui, 160, 20);
+        let (l, r) = halves(&row(&buf, y), &g);
+        assert!(
+            l.trim_end().ends_with('1') && r.trim_end().ends_with('2'),
+            "{l:?} {r:?}"
+        );
+        while ui.hscroll > 0 {
+            press(&mut ui, 'h');
+        }
+        let buf = draw(&mut ui, 160, 20);
+        assert!(halves(&row(&buf, y), &g).0.starts_with("  1 - abc"));
+    }
+
+    #[test]
+    fn split_render_builds_only_its_window_of_a_20k_row_file() {
+        let big: String = (0..20_000).map(|i| format!("row {i}\n")).collect();
+        let mut ui = review("", &big);
+        ui.split = true;
+        let _ = draw(&mut ui, 160, 44);
+        assert!(ui.doc.split());
+        for _ in 0..500 {
+            press(&mut ui, 'j');
+        }
+        let before = ui.doc.built.get();
+        let buf = draw(&mut ui, 160, 44);
+        let built = ui.doc.built.get() - before;
+        assert!(built <= 42, "rendered {built} rows");
+        let y = find(&buf, "row 499");
+        assert!(
+            halves(&row(&buf, y), &geo(160)).0.trim().is_empty(),
+            "added file: blank left"
+        );
+    }
 
     #[test]
     fn tail_shorten_keeps_the_end() {

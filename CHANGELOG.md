@@ -8,6 +8,25 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Side-by-side review (`t`).** The Git review view toggles between
+  unified and split: old side on the left, new side on the right, each
+  with its own line numbers, a `|` divider between them. Changed runs
+  are paired row by row the same way the word-level highlights pair
+  them (a removal with no partner gets a blank right half, and vice
+  versa); unchanged lines show on both sides; file headers, folds and
+  notes span the full width. Folds, `x` / `X`, `zc` / `zo`, `J` / `K`,
+  `]f` / `[f`, search, viewed marks, `o`, `y` and `s` / `u` / `V`
+  staging work the same in both (staging from split produces the same
+  patch), and toggling keeps the cursor on the same line. The choice is
+  remembered for the rest of the session and shown in the footer
+  (`unified` / `split`).
+- **Split needs a 120-column diff pane.** Narrower, the review falls
+  back to unified by itself and the footer says `split (needs 120
+  cols)`; widen the terminal and split comes back.
+- **`h` / `l` scroll split halves.** In split layout they scroll both
+  halves sideways together (8 columns a step, up to the longest line on
+  screen), with `<` / `>` marking text cut at a half's edge; `h` at the
+  left edge still moves to the file list. Unified is unchanged.
 - **`[ui] overlay_background`** (default `"#141620"`). Every popup and
   overlay — help, palette, which-key sheet, search, process view,
   completion / hover / signature / code-action popups, DAP pickers, Git

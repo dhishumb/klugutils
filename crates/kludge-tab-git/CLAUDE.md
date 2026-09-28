@@ -73,10 +73,10 @@ Left: file list (32 cols): `[x] M path +a -d`, tail-shortened with
 regions folded to `... N unchanged lines`, the current file's header
 sticky at the top of the column.
 
-Modules: `model.rs` (section model), `diff.rs` (listing, fetching,
-`similar` diff, highlight pass, staging patches), `render.rs`
-(unified renderer), `viewed.rs` (KV persistence), `mod.rs`
-(`ReviewUi`, `ReviewTarget`, keys -> `Cmd`s).
+Modules: `model.rs` (section model, incl. the split layout),
+`diff.rs` (listing, fetching, `similar` diff, highlight pass, staging
+patches), `render.rs` (unified and split renderers), `viewed.rs` (KV
+persistence), `mod.rs` (`ReviewUi`, `ReviewTarget`, keys -> `Cmd`s).
 
 ### Section model
 
@@ -106,11 +106,52 @@ Modules: `model.rs` (section model), `diff.rs` (listing, fetching,
   above that finishes loading doesn't move them.
 
 Word-level highlighting pairs removed row `k` with added row `k` of the
-same change run; each pair is tokenised (identifier runs, whitespace
-runs, single punctuation) and diffed with `similar`, and only the
-changed tokens get the bright background. Folds come from the full
+same change run (`model::is_paired`); each pair is tokenised
+(identifier runs, whitespace runs, single punctuation) and diffed with
+`similar` (`model::word_changes`), and only the changed tokens get the
+bright background. Folds come from the full
 texts: `x` on a fold reveals 20 more lines each side, `X` removes the
 current file's folds.
+
+### Side-by-side (`t`)
+
+Split is a **layout of the section model**, not a second renderer over
+unified rows. `Document::set_split` relayouts every section: a change
+run's `Seg::Lines` covers `max(old_len, new_len)` rows instead of
+`old_len + new_len`, and `Section::row` yields `RowKind::Pair { run, k,
+old, new }` — removal `k` beside addition `k`, the same pairing the
+word highlights use, a side past its run's length `None` (blank half).
+Equal runs, folds, headers and notes lay out identically in both
+modes. So `Document::rows(start, n)` stays the one windowed iterator,
+and folds, `x`/`X`, `J`/`K`, `]f`/`[f`, search, `v`, `o`, `y` and
+staging all act on the model: a `V` selection over a pair selects both
+its sides (`(run, Del, k)` and `(run, Add, k)`), so split and unified
+stage the same patch. `Section::local_of(kind)` maps a row from either
+layout to its row in the current one, which is how the cursor, the top
+row and a `V` anchor survive a toggle (a unified `-`/`+` row goes to
+its pair; a pair goes back to its removal, or its addition if it has
+none).
+
+- **Where the choice lives.** `ReviewUi::split` is the user's choice;
+  `GitTab::review_split` carries it into every review the session
+  opens (per session — the tab is per session). The effective layout
+  is `split_active()`: chosen **and** the diff column (`diff_width`,
+  the pane's outer width, recorded by `render`) is at least
+  `SPLIT_MIN_COLS` = 120. `render` calls `sync_layout` after recording
+  the width, so a resize below 120 falls back to unified (footer
+  `split (needs 120 cols)`) and widening brings split back; the footer
+  always leads with `unified` / `split`.
+- **Drawing** (`render::split_row_line`): cursor gutter, left half,
+  `|`, right half; each half is `num marker text` with its own line
+  numbers (`split_widths`). Headers, folds and notes go through the
+  unified `row_line` and span the full width.
+- **Horizontal scroll.** `ReviewUi::hscroll` shifts both halves
+  together; `l` adds `HSCROLL_STEP` (8) up to the longest line in the
+  window minus a half's text room (`split_room`, recorded by
+  `render`); `h` subtracts, and at 0 focuses the file list as in
+  unified. `render::styled_window` cuts the text at display columns
+  and puts `<` / `>` at an edge where text is hidden. Unified ignores
+  `hscroll`.
 
 ### Threading and caches
 
@@ -172,6 +213,8 @@ write it just queued.
 | `y` | Yank the line |
 | `s` / `u`, `V` | Stage / unstage the hunk or the selected lines |
 | `h` / `l`, `Enter` | File list / diff; `Enter` or `l` on a file jumps to it |
+| `t` | Unified / side by side (remembered for the session; unified under a 120-col diff pane) |
+| `h` / `l` (split) | Scroll both halves sideways; `h` at column 0 goes to the file list |
 | `c` (list) | Collapse / expand that file |
 | `R` | Re-list and re-diff |
 | `q` / `Esc` | Close (`Esc` first clears a `V` selection) |

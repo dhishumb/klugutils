@@ -93,6 +93,28 @@ Only the changed words of a paired `-` / `+` line are brightened; the
 text keeps its syntax colour. The current file's header stays pinned at
 the top while you scroll through it.
 
+`t` switches to side by side: the old side on the left, the new side on
+the right, each with its own line numbers. A removed line sits next to
+the added line it pairs with (the same pairing the word highlights
+use); when one side of a change is longer, the other shows blank:
+
+```
+>[-] src/app.rs  +12 -3
+          ... 14 unchanged lines
+  15   fn render(&self) {        |  15   fn render(&self) {
+  16 -     let w = 10;           |  16 +     let w = 12;
+  17 -     let h = 4;            |
+  18       draw(w);              |  17       draw(w);
+```
+
+Headers, folds and notes span both halves. In split, `h` / `l` scroll
+both halves sideways together (`<` / `>` mark text cut at an edge;
+`h` at the left edge goes to the file list). Split needs a diff pane at
+least 120 columns wide; narrower, the review shows unified and the
+footer says `split (needs 120 cols)` until you widen the terminal. The
+choice lasts for the session, and everything else — folds, staging,
+viewed marks, search — works the same either way.
+
 | Key | Action |
 | --- | ------ |
 | `j` / `k` | Next / previous row |
@@ -109,7 +131,8 @@ the top while you scroll through it.
 | `y` | Yank the line |
 | `s` / `u` | Stage the hunk (unstaged review) / unstage it (staged review) |
 | `V`, then `s` / `u` | Stage / unstage only the selected lines |
-| `h` / `l` | File list / diff |
+| `t` | Unified / side by side (remembered for the session) |
+| `h` / `l` | File list / diff; in split, scroll both halves sideways (`h` at the left edge goes to the list) |
 | `j` / `k`, `Enter`, `v`, `c` (file list) | Move, jump to the file, toggle viewed, collapse |
 | `R` | Re-list and re-diff |
 | `q` / `Esc` | Close |

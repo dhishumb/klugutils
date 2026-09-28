@@ -3113,6 +3113,16 @@ mod glyph_guard_tests {
                 t.contains("review: staged") && t.contains("staged line")
             });
             out.push(("git:review-worktree".into(), buf));
+            // Split layout (`t`): side by side at 160x50 (a 128-column
+            // diff pane). The choice carries into the commit review.
+            press(&mut app, KeyCode::Char('t'), NONE);
+            let buf = snapshot(&mut app, 160, 50);
+            assert!(
+                screen_text(&buf).contains(" split |"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("git:review-worktree-split@160x50".into(), buf));
             press(&mut app, KeyCode::Char('q'), NONE);
             press(&mut app, KeyCode::Char('L'), NONE);
             press(&mut app, KeyCode::Enter, NONE);
@@ -3120,6 +3130,21 @@ mod glyph_guard_tests {
                 t.contains("review: commit") && t.contains("fn main")
             });
             out.push(("git:review-commit".into(), buf));
+            let buf = snapshot(&mut app, 160, 50);
+            assert!(
+                screen_text(&buf).contains(" split |"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("git:review-commit-split@160x50".into(), buf));
+            // Too narrow for split: unified, and the footer says why.
+            let buf = snapshot(&mut app, 100, 30);
+            assert!(
+                screen_text(&buf).contains("split (needs 120 cols)"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("git:review-split-fallback@100x30".into(), buf));
             press(&mut app, KeyCode::Char('z'), NONE);
             press(&mut app, KeyCode::Char('c'), NONE);
             out.push((
@@ -3275,6 +3300,9 @@ mod glyph_guard_tests {
             "git:review-worktree",
             "git:review-commit",
             "git:review-collapsed",
+            "git:review-worktree-split@160x50",
+            "git:review-commit-split@160x50",
+            "git:review-split-fallback@100x30",
             "notes:editor",
             "help",
             "palette",
