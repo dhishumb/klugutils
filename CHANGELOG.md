@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.7.3] — 2026-09-28
 
 ### Changed
 
@@ -22,6 +22,11 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   section under the cursor (diff focus), `old -> new` for renames; the
   key hints move to the right and drop from the right on a narrow row
   before the path loses directories from the left.
+
+### Upgrading
+
+Pull, check out `v3.7.3`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`.
 
 ## [3.7.2] — 2026-09-28
 
