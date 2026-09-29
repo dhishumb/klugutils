@@ -836,7 +836,8 @@ lazygit-flavored repo browser. Header shows the active repo and
 current branch; lazygit's shape below it: a left column stacking
 **Status / Branches / Log / Stashes / PRs** (each sized to its content,
 Log taking the rest) and the **Preview** as the full-height main pane
-on the right. The
+on the right. From 180 columns the panes split into two columns —
+Branches / Log, then Status / Stashes / PRs — beside the Preview. The
 Status title carries `staged N | unstaged M | untracked K` and, with an
 upstream, `ahead A behind B`. The PR pane lists open PRs with their
 check status (`gh pr list`, refreshed at most once a minute or on `R`;
@@ -932,9 +933,10 @@ The body editor uses an HTML-comment template — lines starting with
 ### Review view (`Enter`)
 
 `Enter` on a Status file, a Log commit, a PR or a stash replaces the
-tab with a review: the changed files on the left (`[x]` viewed, status
-letter, `+added -deleted`) and, on the right, every file's diff as a
-collapsible section — `[-] path +a -d` header, old and new line
+tab with a review: the changed files on the left by name (status
+letter, `+added -deleted`, `[x]` viewed; files sharing a name get a dim
+parent-directory hint) and, on the right, every file's diff as a
+collapsible section — `[-] full/path +a -d` header, old and new line
 numbers, only the changed words brightened, syntax colour, unchanged
 stretches folded to `... N unchanged lines`. The current file's header
 stays pinned at the top. Diffs are computed in-process, only for the

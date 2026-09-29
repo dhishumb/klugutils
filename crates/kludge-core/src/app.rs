@@ -3040,7 +3040,8 @@ mod glyph_guard_tests {
             prs: 0,
         };
         let rects = layout_git(panes, counts, Some(LeftPane::Files));
-        // Column 0 here; a second (three-column) column is checked by
+        // Column 0 here (every pane under 180 cols; Branches / Log from
+        // 180); the second column (Status / Stashes / PRs) is checked by
         // its corners.
         let want: Vec<u16> = rects[..5].iter().filter(|r| r.x == 0).map(|r| r.y).collect();
         assert_eq!(
@@ -3049,7 +3050,13 @@ mod glyph_guard_tests {
             buf.area.width, buf.area.height
         );
         for r in rects[..5].iter().filter(|r| r.x != 0) {
-            assert_eq!(buf[(r.x, r.y)].symbol(), "\u{250c}", "pane at {r:?}");
+            assert_eq!(buf[(r.x, r.y)].symbol(), "\u{250c}", "pane top at {r:?}");
+            let bottom = r.y + r.height - 1;
+            assert_eq!(
+                buf[(r.x, bottom)].symbol(),
+                "\u{2514}",
+                "pane bottom at {r:?}"
+            );
         }
         let main = rects[5];
         assert_eq!(
@@ -3118,7 +3125,7 @@ mod glyph_guard_tests {
                 t.contains("review: staged") && t.contains("staged line")
             });
             out.push(("git:review-worktree".into(), buf));
-            // Split layout (`t`): side by side at 160x50 (a 128-column
+            // Split layout (`t`): side by side at 160x50 (a 124-column
             // diff pane). The choice carries into the commit review.
             press(&mut app, KeyCode::Char('t'), NONE);
             let buf = snapshot(&mut app, 160, 50);

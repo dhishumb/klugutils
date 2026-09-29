@@ -52,8 +52,16 @@ pub const THREE_COL_MIN_W: u16 = 180;
 /// Commits' share of a two-column left column once Stashes / PRs still
 /// have rows to show.
 pub const COMMITS_MAX_PCT: u32 = 60;
-/// Stashes' share of the second column in the three-column view.
-pub const STASHES_MAX_PCT: u32 = 40;
+/// Three-column caps, as shares of the column height: Branches in
+/// column 1, Status and Stashes in column 2.
+pub const BRANCHES_MAX_PCT: u32 = 30;
+pub const STATUS_MAX_PCT: u32 = 40;
+pub const STASHES_MAX_PCT: u32 = 25;
+/// Status' minimum in the three-column view, so it never reads as a
+/// sliver.
+pub const MIN_STATUS: u16 = 4;
+/// PRs' minimum in the three-column view.
+pub const MIN_PRS: u16 = 5;
 
 /// Left column width for a tab body `width` wide.
 pub fn left_width(width: u16) -> u16 {
@@ -61,19 +69,20 @@ pub fn left_width(width: u16) -> u16 {
     pct.clamp(LEFT_MIN_W, LEFT_MAX_W).min(width)
 }
 
-/// Whether `layout_git` lays `area` out in three columns (Status /
-/// Branches / Log, then Stashes / PRs, then the Preview).
+/// Whether `layout_git` lays `area` out in three columns (Branches /
+/// Log, then Status / Stashes / PRs, then the Preview).
 pub fn layout_git_is_three_column(area: Rect) -> bool {
     area.width >= THREE_COL_MIN_W
 }
 
-/// The columns the left panes stack in: one column below
-/// [`THREE_COL_MIN_W`], two from it on.
+/// The columns the left panes stack in, top to bottom: one column
+/// below [`THREE_COL_MIN_W`], two from it on (Branches / Log, then
+/// Status / Stashes / PRs).
 pub fn columns(three: bool) -> &'static [&'static [LeftPane]] {
     const ONE: &[&[LeftPane]] = &[&LeftPane::ORDER];
     const TWO: &[&[LeftPane]] = &[
-        &[LeftPane::Files, LeftPane::Branches, LeftPane::Commits],
-        &[LeftPane::Stashes, LeftPane::Prs],
+        &[LeftPane::Branches, LeftPane::Commits],
+        &[LeftPane::Files, LeftPane::Stashes, LeftPane::Prs],
     ];
     if three { TWO } else { ONE }
 }
@@ -145,10 +154,13 @@ fn want_rows(items: usize, cap: u16) -> u16 {
 /// that is not enough. `focus` is `None` while the main pane is focused.
 ///
 /// From [`THREE_COL_MIN_W`] on: column 1 (30%, at least 34) stacks
-/// Files / Branches / Commits by the same rules, Commits taking the
-/// rest; column 2 (22%, at least 34) stacks Stashes (content-sized, at
-/// most [`STASHES_MAX_PCT`]) over PRs, which take the rest; the main
-/// pane gets the remaining width.
+/// Branches (content-sized, at most [`BRANCHES_MAX_PCT`]) over
+/// Commits, which take the rest. Column 2 (22%, at least 34) stacks
+/// Files (content-sized, at most [`STATUS_MAX_PCT`], at least
+/// [`MIN_STATUS`]), Stashes (content-sized, at most
+/// [`STASHES_MAX_PCT`]) and PRs, which take the rest (at least
+/// [`MIN_PRS`]); rows PRs don't need go back to Files, then Stashes, up
+/// to their counts. The main pane gets the remaining width.
 pub fn layout_git(area: Rect, counts: PaneCounts, focus: Option<LeftPane>) -> Vec<Rect> {
     let h = area.height;
     let pct = |p: u32| ((u32::from(h) * p / 100) as u16).max(MIN_PANE);
@@ -166,30 +178,44 @@ pub fn layout_git(area: Rect, counts: PaneCounts, focus: Option<LeftPane>) -> Ve
     if layout_git_is_three_column(area) {
         let side = |p: u32| ((u32::from(area.width) * p / 100) as u16).max(LEFT_MIN_W);
         let (w1, w2) = (side(30), side(22));
+        let col_focus = |col: &[LeftPane]| focus.and_then(|f| col.iter().position(|&p| p == f));
+        let [c1, c2] = columns(true) else {
+            unreachable!()
+        };
         let want1 = [
-            want_rows(items[0], pct(35)),
-            want_rows(items[1], pct(25)),
+            want_rows(counts.branches, pct(BRANCHES_MAX_PCT)),
             MIN_COMMITS,
         ];
-        let col1 = stack(h, &want1, 2, MIN_COMMITS, focused.filter(|&i| i < 3));
-        let want2 = [want_rows(items[3], pct(STASHES_MAX_PCT)), MIN_PANE];
-        let col2 = stack(
-            h,
-            &want2,
-            1,
-            MIN_PANE,
-            focused.and_then(|i| i.checked_sub(3)),
-        );
-        let mut y = area.y;
-        for r in col1 {
-            out.push(Rect::new(area.x, y, w1, r));
-            y += r;
+        let rows1 = stack(h, &want1, 1, MIN_COMMITS, col_focus(c1));
+        let want2 = [
+            want_rows(counts.files, pct(STATUS_MAX_PCT)).max(MIN_STATUS),
+            want_rows(counts.stashes, pct(STASHES_MAX_PCT)),
+            MIN_PRS,
+        ];
+        let mut rows2 = stack(h, &want2, 2, MIN_PRS, col_focus(c2));
+        // PRs past what they show hand rows back to Files, then Stashes,
+        // up to their counts.
+        let keep = want_rows(counts.prs, u16::MAX).max(MIN_PRS);
+        let mut surplus = rows2[2].saturating_sub(keep);
+        let full = [
+            want_rows(counts.files, u16::MAX).max(MIN_STATUS),
+            want_rows(counts.stashes, u16::MAX),
+        ];
+        for i in 0..2 {
+            let give = full[i].saturating_sub(rows2[i]).min(surplus);
+            rows2[i] += give;
+            rows2[2] -= give;
+            surplus -= give;
         }
-        let mut y = area.y;
-        for r in col2 {
-            out.push(Rect::new(area.x + w1, y, w2, r));
-            y += r;
+        let mut rects = [Rect::default(); 5];
+        for (col, rows, x, w) in [(c1, &rows1, area.x, w1), (c2, &rows2, area.x + w1, w2)] {
+            let mut y = area.y;
+            for (&p, &r) in col.iter().zip(rows.iter()) {
+                rects[p.idx()] = Rect::new(x, y, w, r);
+                y += r;
+            }
         }
+        out.extend(rects);
         out.push(Rect::new(area.x + w1 + w2, area.y, area.width - w1 - w2, h));
         return out;
     }
@@ -381,11 +407,11 @@ mod tests {
         assert_eq!(
             r,
             vec![
-                Rect::new(0, 0, 75, 8),
-                Rect::new(0, 8, 75, 6),
-                Rect::new(0, 14, 75, 51),
-                Rect::new(75, 0, 55, 3),
-                Rect::new(75, 3, 55, 62),
+                Rect::new(75, 0, 55, 8),   // Status: 6 files + 2
+                Rect::new(0, 0, 75, 6),    // Branches: 4 + 2
+                Rect::new(0, 6, 75, 59),   // Log: the rest of column 1
+                Rect::new(75, 8, 55, 3),   // Stashes: empty, title + line
+                Rect::new(75, 11, 55, 54), // PRs: the rest of column 2
                 Rect::new(130, 0, 120, 65),
             ]
         );
@@ -394,10 +420,67 @@ mod tests {
     }
 
     #[test]
+    fn three_column_caps_and_the_surplus_going_back_to_status_and_stashes() {
+        let area = Rect::new(0, 0, 250, 65);
+        let lots = PaneCounts {
+            files: 30,
+            stashes: 20,
+            prs: 2,
+            ..SCREENSHOT
+        };
+        // Capped: Status 26 (40%), Stashes 16 (25%), PRs 23 — but 2 PRs
+        // want 5 rows (MIN_PRS), so 18 go back: 6 to Status (30 + 2),
+        // 6 to Stashes (20 + 2), 6 stay with PRs.
+        let r = layout_git(area, lots, None);
+        assert_eq!(r[0], Rect::new(75, 0, 55, 32));
+        assert_eq!(r[3], Rect::new(75, 32, 55, 22));
+        assert_eq!(r[4], Rect::new(75, 54, 55, 11));
+        // PRs with rows to show keep the caps.
+        let r = layout_git(area, PaneCounts { prs: 50, ..lots }, None);
+        assert_eq!(
+            [r[0].height, r[3].height, r[4].height],
+            [26, 16, 23],
+            "{r:?}"
+        );
+        // Few files: the surplus stops at Status' count, Stashes take theirs.
+        let r = layout_git(
+            area,
+            PaneCounts {
+                prs: 0,
+                files: 1,
+                ..lots
+            },
+            None,
+        );
+        assert_eq!([r[0].height, r[3].height, r[4].height], [4, 22, 39]);
+        // Status never drops under 4 rows when there is room.
+        let r = layout_git(
+            area,
+            PaneCounts {
+                files: 0,
+                ..SCREENSHOT
+            },
+            None,
+        );
+        assert_eq!(r[0].height, MIN_STATUS);
+        // Branches cap at 30% of column 1.
+        let r = layout_git(
+            area,
+            PaneCounts {
+                branches: 50,
+                ..lots
+            },
+            None,
+        );
+        assert_eq!((r[1].height, r[2].height), (19, 46));
+    }
+
+    #[test]
     fn three_columns_start_at_180_with_34_col_minimums() {
         let r = layout_git(Rect::new(0, 0, 180, 50), SCREENSHOT, None);
         let xs: Vec<(u16, u16)> = r.iter().map(|p| (p.x, p.width)).collect();
-        assert_eq!(xs[0], (0, 54));
+        assert_eq!(xs[1], (0, 54));
+        assert_eq!(xs[0], (54, 39));
         assert_eq!(xs[3], (54, 39));
         assert_eq!(xs[5], (93, 87));
         let r = layout_git(Rect::new(0, 0, 179, 50), SCREENSHOT, None);
@@ -407,14 +490,14 @@ mod tests {
     }
 
     #[test]
-    fn many_stashes_stop_at_40_percent_and_prs_take_the_rest() {
-        let many = PaneCounts {
-            stashes: 50,
-            ..SCREENSHOT
-        };
-        let r = layout_git(Rect::new(0, 0, 250, 65), many, None);
-        assert_eq!(r[3].height, 26);
-        assert_eq!(r[4], Rect::new(75, 26, 55, 39));
+    fn three_column_heights_sum_to_the_height_at_any_size() {
+        for h in 0..70 {
+            for focus in [None, Some(LeftPane::Files), Some(LeftPane::Prs)] {
+                let r = layout_git(Rect::new(0, 0, 250, h), SCREENSHOT, focus);
+                assert_eq!(r[1].height + r[2].height, h, "col 1 h={h}");
+                assert_eq!(r[0].height + r[3].height + r[4].height, h, "col 2 h={h}");
+            }
+        }
     }
 
     #[test]
@@ -453,22 +536,30 @@ mod tests {
         );
         assert_eq!(next_pane(Prs, 0, 2, Dir::Up, two), Some(Stashes));
         assert_eq!(next_pane(Branches, 1, 3, Dir::Up, two), None);
-        // Three columns: moves stay inside a column.
+        // Three columns: moves stay inside a column — Branches > Log,
+        // Status > Stashes > PRs.
         let three = true;
         assert_eq!(next_pane(Commits, 39, 40, Dir::Down, three), None);
-        assert_eq!(next_pane(Stashes, 0, 0, Dir::Up, three), None);
-        assert_eq!(next_pane(Stashes, 0, 0, Dir::Down, three), Some(Prs));
+        assert_eq!(next_pane(Branches, 0, 3, Dir::Up, three), None);
         assert_eq!(next_pane(Branches, 2, 3, Dir::Down, three), Some(Commits));
+        assert_eq!(next_pane(Commits, 0, 40, Dir::Up, three), Some(Branches));
+        assert_eq!(next_pane(Files, 0, 6, Dir::Up, three), None);
+        assert_eq!(next_pane(Files, 5, 6, Dir::Down, three), Some(Stashes));
+        assert_eq!(next_pane(Stashes, 0, 0, Dir::Up, three), Some(Files));
+        assert_eq!(next_pane(Stashes, 0, 0, Dir::Down, three), Some(Prs));
+        assert_eq!(next_pane(Prs, 1, 2, Dir::Down, three), None);
     }
 
     #[test]
     fn pane_at_row_picks_the_overlapping_pane_or_the_top_one() {
         let r = layout_git(Rect::new(0, 0, 250, 65), SCREENSHOT, None);
         assert_eq!(pane_at_row(&r, 1, 30), LeftPane::Prs);
-        assert_eq!(pane_at_row(&r, 1, 1), LeftPane::Stashes);
+        assert_eq!(pane_at_row(&r, 1, 1), LeftPane::Files);
+        assert_eq!(pane_at_row(&r, 1, 9), LeftPane::Stashes);
         assert_eq!(pane_at_row(&r, 0, 30), LeftPane::Commits);
-        assert_eq!(pane_at_row(&r, 0, 9), LeftPane::Branches);
-        assert_eq!(pane_at_row(&r, 0, 200), LeftPane::Files, "off the end");
+        assert_eq!(pane_at_row(&r, 0, 3), LeftPane::Branches);
+        assert_eq!(pane_at_row(&r, 0, 200), LeftPane::Branches, "off the end");
+        assert_eq!(pane_at_row(&r, 1, 200), LeftPane::Files, "off the end");
     }
 
     #[test]

@@ -136,6 +136,9 @@ pub struct ReviewUi {
     pub focus: Focus,
     pub list_cursor: usize,
     pub list_scroll: usize,
+    /// Per section: the dim parent-directory hint the file list shows
+    /// after a file name another entry shares (`render::name_hints`).
+    pub list_hints: Vec<Option<String>>,
     /// Cursor and top row, anchored to `(section, local row)` so a file
     /// above that finishes loading doesn't move them.
     cursor: (usize, u32),
@@ -177,6 +180,7 @@ impl ReviewUi {
             focus: Focus::Diff,
             list_cursor: 0,
             list_scroll: 0,
+            list_hints: Vec::new(),
             cursor: (0, 0),
             scroll: (0, 0),
             viewport: 30,
@@ -296,6 +300,13 @@ impl ReviewUi {
             self.viewed = v;
         }
         self.doc = Document::new(listing.files);
+        let paths: Vec<&str> = self
+            .doc
+            .sections
+            .iter()
+            .map(|s| s.entry.path.as_str())
+            .collect();
+        self.list_hints = render::name_hints(&paths);
         self.doc.set_split(self.split_active());
         self.phase = Phase::Ready;
         let sel = self

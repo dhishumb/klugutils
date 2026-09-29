@@ -37,6 +37,15 @@ the column, Branches up to 25%, Stashes up to 6 rows, PRs up to 8 — and
 Log takes the rest. On a short terminal the unfocused panes shrink
 first (to a title and one row), so the pane you're in keeps its size.
 
+From 180 columns the view has three columns: **Branches / Log**
+(30% of the width, Branches up to 30% of the height, Log the rest),
+then **Status / Stashes / PRs** (22%; Status up to 40% of the height
+and never under 4 rows, Stashes up to 25%, PRs the rest — rows PRs
+don't need go back to Status, then Stashes), then the Preview. `j` /
+`k` stay in their column (Branches > Log; Status > Stashes > PRs) and
+`h` / `l` move column to column, landing on the pane level with the
+cursor.
+
 - **Status** — `XY` columns (index / work tree). The title carries
   `staged N | unstaged M | untracked K`, and `ahead A behind B` when the
   branch has an upstream (a narrow pane shows `S1 U2 ?1 ^A vB`).
@@ -52,7 +61,7 @@ first (to a title and one row), so the pane you're in keeps its size.
 | Key | Action |
 | --- | ------ |
 | `B` / `S` / `L` / `D` / `O` / `Z` | Focus Branches / Status / Log / Preview / PRs / Stashes |
-| `h` / `l` | Preview -> the left pane you were last in / left column -> Preview |
+| `h` / `l` | Preview -> the left pane you were last in / left column -> Preview (three columns: column to column) |
 | `j` / `k` | Move the cursor |
 | `Enter` | Review what's under the cursor (Status file, Log commit, PR, stash); on a branch, check it out |
 | `s` / `u` / `d`, `A` / `U` | Stage / unstage / discard the file; all files |
@@ -75,9 +84,16 @@ first (to a title and one row), so the pane you're in keeps its size.
 | a PR | the merge base against the PR head (`git fetch origin pull/<n>/head` if the head isn't local) |
 | a stash | the stash against its base commit |
 
-The left column lists the files: `[x]` viewed / `[ ]` not, the status
-letter, the path (shortened from the left with `...`) and `+added
--deleted`. The right column is one scrolling document with a section
+The left column lists the files by name: the status letter, the file
+name, `+added -deleted` and `[x]` viewed / `[ ]` not. When two files
+share a name, each gets a dim hint naming the nearest directory that
+tells them apart (`lib.rs  (core)` / `lib.rs  (tab-git)` for
+`crates/kludge-core/src/lib.rs` and `crates/kludge-tab-git/src/lib.rs`
+— a prefix both directories share is dropped). The full path from the
+repo root is the file's section header on the right, pinned at the
+top while you're in that file; too wide for the column, the
+directories are cut from the left (`.../src/review/render.rs`) and the
+file name is kept whole. The right column is one scrolling document with a section
 per file:
 
 ```

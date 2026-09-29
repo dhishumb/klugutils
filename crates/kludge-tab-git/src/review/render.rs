@@ -21,7 +21,8 @@ const DEL_BG: Color = Color::Rgb(60, 22, 22);
 const DEL_EMPH: Color = Color::Rgb(140, 45, 45);
 const ADD_BG: Color = Color::Rgb(20, 52, 26);
 const ADD_EMPH: Color = Color::Rgb(35, 115, 50);
-const LIST_W: u16 = 32;
+/// File list width (outer). Wide enough for `M  name  (hint)  +a -d  [x]`.
+const LIST_W: u16 = 36;
 
 /// Draw the review view over the whole tab body.
 pub fn render(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
@@ -151,6 +152,106 @@ pub fn tail_shorten(s: &str, w: usize) -> String {
     format!("...{tail}")
 }
 
+/// `path` within `room` chars: whole if it fits, else the file name
+/// kept whole behind `...` and as many trailing directories as fit
+/// (cut at a `/`), e.g. `.../src/review/render.rs`. A file name wider
+/// than `room` comes back whole; the caller clips.
+pub fn fit_path(path: &str, room: usize) -> String {
+    if path.chars().count() <= room {
+        return path.to_string();
+    }
+    let Some(slash) = path.rfind('/') else {
+        return path.to_string();
+    };
+    let (dir, file) = path.split_at(slash);
+    let file_n = file.chars().count();
+    if room < 3 + file_n {
+        return file[1..].to_string();
+    }
+    let keep = room - 3 - file_n;
+    let dir_n = dir.chars().count();
+    let tail: String = dir.chars().skip(dir_n.saturating_sub(keep)).collect();
+    let tail = tail.find('/').map_or("", |i| &tail[i..]);
+    format!("...{tail}{file}")
+}
+
+/// `c` without the prefix all of `peers` (which include `c`) share, cut
+/// back to just past a `-` / `_` / `.`; `c` itself if nothing is left.
+fn strip_shared_prefix<'a>(c: &str, peers: impl Iterator<Item = &'a &'a str>) -> String {
+    let mut common = c.len();
+    for p in peers {
+        common = common.min(c.bytes().zip(p.bytes()).take_while(|(a, b)| a == b).count());
+    }
+    while !c.is_char_boundary(common) {
+        common -= 1;
+    }
+    let cut = c[..common].rfind(['-', '_', '.']).map_or(0, |i| i + 1);
+    if cut < c.len() {
+        c[cut..].to_string()
+    } else {
+        c.to_string()
+    }
+}
+
+/// For each path, the dim hint the file list shows after its file name:
+/// `None` unless another path has the same file name, else the nearest
+/// parent directory that tells them apart (`crates/kludge-core/src/lib.rs`
+/// beside `crates/kludge-tab-git/src/lib.rs`: `kludge-core`). When no
+/// single directory does, the trailing directories up to the first that
+/// makes the path unique (`a/x`); a file at the top gets `repo root`.
+/// A single directory drops the prefix every entry's directory at that
+/// level shares, up to a `-` / `_` / `.` (`kludge-core` beside
+/// `kludge-tab-git` -> `core`, `tab-git`), so it fits the list.
+pub fn name_hints(paths: &[&str]) -> Vec<Option<String>> {
+    // File name, then its directories nearest first.
+    let split: Vec<(&str, Vec<&str>)> = paths
+        .iter()
+        .map(|p| {
+            let mut parts: Vec<&str> = p.split('/').collect();
+            let name = parts.pop().unwrap_or("");
+            parts.reverse();
+            (name, parts)
+        })
+        .collect();
+    let mut groups: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+    for (i, (name, _)) in split.iter().enumerate() {
+        groups.entry(name).or_default().push(i);
+    }
+    let mut out = vec![None; paths.len()];
+    for group in groups.values().filter(|g| g.len() > 1) {
+        let depth = group.iter().map(|&i| split[i].1.len()).max().unwrap_or(0);
+        for &i in group {
+            let dirs = &split[i].1;
+            let key = |j: usize, k: usize| {
+                let d = &split[j].1;
+                (&d[..k.min(d.len())], d.len() >= k)
+            };
+            let Some(k) =
+                (1..=depth + 1).find(|&k| group.iter().all(|&j| j == i || key(j, k) != key(i, k)))
+            else {
+                continue;
+            };
+            let alone = dirs.get(k - 1).filter(|c| {
+                group
+                    .iter()
+                    .all(|&j| j == i || split[j].1.get(k - 1) != Some(c))
+            });
+            out[i] = Some(match alone {
+                Some(c) => {
+                    strip_shared_prefix(c, group.iter().filter_map(|&j| split[j].1.get(k - 1)))
+                }
+                None if dirs.is_empty() => "repo root".into(),
+                None => {
+                    let mut suffix: Vec<&str> = dirs[..k.min(dirs.len())].to_vec();
+                    suffix.reverse();
+                    suffix.join("/")
+                }
+            });
+        }
+    }
+    out
+}
+
 fn counts(s: &Section) -> String {
     if s.entry.binary || s.shape.as_ref().is_some_and(|sh| sh.binary) {
         return "bin".into();
@@ -189,9 +290,18 @@ fn render_list(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
     {
         let viewed = ui.viewed.contains(&s.entry.path);
         let c = counts(s);
-        let fixed = 6 + c.len() + 1;
-        let path = tail_shorten(&s.entry.path, w.saturating_sub(fixed));
-        let pad = w.saturating_sub(fixed + path.chars().count());
+        // `M  name  (hint)   +a -d  [x]`: the name gets the room first,
+        // the hint what's left; counts and mark sit on the right.
+        let fixed = 3 + 2 + c.len() + 2 + 3;
+        let room = w.saturating_sub(fixed);
+        let file = s.entry.path.rsplit('/').next().unwrap_or(&s.entry.path);
+        let name = tail_shorten(file, room);
+        let left = room.saturating_sub(name.chars().count());
+        let hint = match ui.list_hints.get(i).and_then(|h| h.as_deref()) {
+            Some(h) if left >= 7 => format!("  ({})", tail_shorten(h, left - 4)),
+            _ => String::new(),
+        };
+        let pad = room.saturating_sub(name.chars().count() + hint.chars().count());
         let mut row = Style::default();
         if i == ui.list_cursor && focused {
             row = row.bg(Color::LightMagenta).fg(Color::Black);
@@ -212,18 +322,20 @@ fn render_list(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
             }
         };
         lines.push(Line::from(vec![
+            Span::styled(format!("{}  ", s.entry.status), fg(status_color)),
+            Span::styled(name, fg(if viewed { Color::DarkGray } else { Color::Gray })),
+            Span::styled(hint, fg(Color::DarkGray)),
+            Span::styled(" ".repeat(pad + 2), row),
+            Span::styled(c, fg(Color::DarkGray)),
+            Span::styled("  ", row),
             Span::styled(
-                if viewed { "[x] " } else { "[ ] " },
+                if viewed { "[x]" } else { "[ ]" },
                 fg(if viewed {
                     Color::LightGreen
                 } else {
                     Color::DarkGray
                 }),
             ),
-            Span::styled(format!("{} ", s.entry.status), fg(status_color)),
-            Span::styled(path, fg(if viewed { Color::DarkGray } else { Color::Gray })),
-            Span::styled(" ".repeat(pad + 1), row),
-            Span::styled(c, fg(Color::DarkGray)),
         ]));
     }
     if ui.doc.sections.is_empty() && ui.phase == Phase::Ready {
@@ -338,16 +450,23 @@ fn row_line(
     match r.kind {
         RowKind::Header => {
             let mark = if s.collapsed { "[+]" } else { "[-]" };
-            let name = match &s.entry.old_path {
-                Some(o) => format!("{o} -> {}", s.entry.path),
-                None => s.entry.path.clone(),
-            };
             let viewed = if ui.viewed.contains(&s.entry.path) {
                 "  viewed"
             } else {
                 ""
             };
-            let text = format!("{mark} {name}  {}{viewed}", counts(s));
+            let tail = format!("  {}{viewed}", counts(s));
+            // The full path from the repo root; too wide, the directory
+            // part is elided from the left and the file name kept whole.
+            let room = budget.saturating_sub(mark.len() + 1 + tail.len());
+            let name = match &s.entry.old_path {
+                Some(o) if o.chars().count() + 4 + s.entry.path.chars().count() <= room => {
+                    format!("{o} -> {}", s.entry.path)
+                }
+                Some(_) => format!("... -> {}", fit_path(&s.entry.path, room.saturating_sub(7))),
+                None => fit_path(&s.entry.path, room),
+            };
+            let text = format!("{mark} {name}{tail}");
             let mut st = Style::default()
                 .fg(Color::LightMagenta)
                 .bold()
@@ -916,6 +1035,115 @@ mod tests {
         assert!(
             halves(&row(&buf, y), &geo(160)).0.trim().is_empty(),
             "added file: blank left"
+        );
+    }
+
+    /// A ready commit review listing `paths` (`+3 -1` each), the first
+    /// file's diff loaded.
+    fn review_of(paths: &[&str]) -> ReviewUi {
+        let mut ui = ReviewUi::new(ReviewTarget::Commit("abc".into()), 1, None);
+        ui.apply_listing(Listing {
+            files: paths
+                .iter()
+                .map(|p| FileEntry {
+                    status: 'M',
+                    path: (*p).into(),
+                    old_path: None,
+                    added: Some(3),
+                    deleted: Some(1),
+                    binary: false,
+                    old: Side::Blob("1".into()),
+                    new: Side::Blob("2".into()),
+                    old_mode: "100644".into(),
+                    new_mode: "100644".into(),
+                })
+                .collect(),
+            viewed: None,
+            range: None,
+        });
+        let _ = ui.take_wanted();
+        let d = FileDiff::compute(Arc::from("a\n"), Arc::from("A\nB\nC\n"));
+        ui.merge_diffs(vec![(0, 0, Ok(Arc::new(d)))]);
+        ui
+    }
+
+    #[test]
+    fn name_hints_name_the_nearest_directory_that_tells_files_apart() {
+        let h = name_hints(&[
+            "crates/kludge-core/src/lib.rs",
+            "crates/kludge-tab-git/src/lib.rs",
+            "crates/kludge-core/src/app.rs",
+        ]);
+        assert_eq!(h, vec![Some("core".into()), Some("tab-git".into()), None]);
+        // A lone lib.rs gets no hint.
+        assert_eq!(
+            name_hints(&["crates/a/src/lib.rs", "README.md"]),
+            vec![None, None]
+        );
+        // No single directory is unique: the trailing directories are.
+        let h = name_hints(&["a/x/m.rs", "b/x/m.rs", "a/y/m.rs"]);
+        assert_eq!(
+            h,
+            vec![Some("a/x".into()), Some("b".into()), Some("y".into())]
+        );
+        // A top-level file beside a nested one.
+        let h = name_hints(&["lib.rs", "src/lib.rs"]);
+        assert_eq!(h, vec![Some("repo root".into()), Some("src".into())]);
+        // Nothing shared: the directory as is.
+        let h = name_hints(&["web/mod.rs", "cli/mod.rs"]);
+        assert_eq!(h, vec![Some("web".into()), Some("cli".into())]);
+    }
+
+    #[test]
+    fn list_rows_show_file_names_and_directories_only_to_disambiguate() {
+        let mut ui = review_of(&[
+            "crates/kludge-core/src/lib.rs",
+            "crates/kludge-tab-git/src/lib.rs",
+            "crates/kludge-core/src/app.rs",
+        ]);
+        let buf = draw(&mut ui, 160, 20);
+        let list = |y: u16| -> String { (1..LIST_W - 1).map(|x| buf[(x, y)].symbol()).collect() };
+        assert_eq!(list(2), "M  lib.rs  (core)       +3 -1  [ ]");
+        assert_eq!(list(3), "M  lib.rs  (tab-git)    +3 -1  [ ]");
+        assert_eq!(list(4), "M  app.rs               +3 -1  [ ]");
+        // A single lib.rs: no hint, no directory.
+        let mut ui = review_of(&["crates/kludge-core/src/lib.rs", "Cargo.toml"]);
+        let buf = draw(&mut ui, 160, 20);
+        let row2: String = (1..LIST_W - 1).map(|x| buf[(x, 2)].symbol()).collect();
+        assert_eq!(row2, "M  lib.rs               +3 -1  [ ]");
+    }
+
+    #[test]
+    fn a_long_header_path_keeps_the_file_name_and_elides_directories_from_the_left() {
+        let path = "crates/kludge-tab-something-long/src/review/deeply/nested-a1/module/path/testing/widget.rs";
+        assert_eq!(path.len(), 90);
+        // A 60-column diff column: 96 wide less the list.
+        let w = 60 + LIST_W;
+        let mut ui = review_of(&[path]);
+        let buf = draw(&mut ui, w, 12);
+        // Row 2: the sticky file header, just under the diff pane's border.
+        let header: String = (LIST_W + 1..w - 1).map(|x| buf[(x, 2)].symbol()).collect();
+        // Past the cursor gutter (`>`: the cursor starts on the header).
+        let header = header[1..].trim_end();
+        assert!(header.starts_with("[-] .../"), "{header:?}");
+        assert!(header.ends_with("/testing/widget.rs  +3 -1"), "{header:?}");
+        assert!(!header.contains("crates/"), "{header:?}");
+        assert!(header.chars().count() <= 57, "{header:?}");
+        // The pure rule: whole when it fits, else `...` + whole segments.
+        assert_eq!(fit_path("src/lib.rs", 20), "src/lib.rs");
+        assert_eq!(fit_path("a/b/c/lib.rs", 11), ".../lib.rs");
+        assert_eq!(fit_path("a/bb/c/lib.rs", 12), ".../c/lib.rs");
+        assert_eq!(
+            fit_path("a/b/a-very-long-name.rs", 8),
+            "a-very-long-name.rs"
+        );
+        // Short paths are never cut.
+        let mut ui = review_of(&["src/lib.rs"]);
+        let buf = draw(&mut ui, w, 12);
+        let header: String = (LIST_W + 1..w - 1).map(|x| buf[(x, 2)].symbol()).collect();
+        assert!(
+            header[1..].starts_with("[-] src/lib.rs  +3 -1"),
+            "{header:?}"
         );
     }
 

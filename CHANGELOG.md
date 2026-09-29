@@ -4,6 +4,25 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Status moves to the middle column on a wide Git tab.** From 180
+  columns column 1 is Branches / Log (Branches up to 30% of the height)
+  and column 2 is Status / Stashes / PRs: Status sized to its files up
+  to 40% of the height and never under 4 rows, Stashes up to 25%, PRs
+  the rest; rows PRs don't need go back to Status, then Stashes. `j` /
+  `k` follow the new columns (Branches > Log; Status > Stashes > PRs).
+  Under 180 columns nothing changes.
+- **The review file list shows file names.** Rows read `M  name  +a -d
+  [x]`; two files with the same name get a dim hint naming the nearest
+  directory that tells them apart (`lib.rs  (core)` / `lib.rs
+  (tab-git)`). The full path from the repo root is the file's sticky
+  header above the diff; a path too wide for the column loses
+  directories from the left, never the file name. The list is 36
+  columns wide (was 32) to fit the hints.
+
 ## [3.7.1] — 2026-09-28
 
 ### Changed

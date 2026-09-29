@@ -5,7 +5,7 @@ repos`. The header shows the active repo and current branch; below it,
 lazygit's shape: a **left column** of stacked panes — Status (files),
 Branches, Log (commits), Stashes, PRs — and the **Preview** as the main
 pane on the right, full height. From 180 columns the left column splits
-in two (Status / Branches / Log, then Stashes / PRs). `Enter` on a
+in two (Branches / Log, then Status / Stashes / PRs). `Enter` on a
 Status file, Log commit, PR or stash opens the full-tab **review view**
 (`src/review/`).
 
@@ -37,13 +37,20 @@ mode; the renderer and the h/l keys read it.
 
 **Three columns (180 wide and up):**
 
-- Column 1 `max(34, 30%)` wide: Status / Branches / Log by the same
-  rules (Status 35% / Branches 25% caps, Log takes the rest, the same
-  shrink order). Column 2 `max(34, 22%)`: Stashes content-sized, capped
-  at 40% of the height; PRs take the rest. The Preview gets what's left.
-- 250x65 with 6 / 4 / 60 / 0 / 7: Status `(0,0) 75x8`, Branches
-  `(0,8) 75x6`, Log `(0,14) 75x51`, Stashes `(75,0) 55x3`, PRs `(75,3)
-  55x62`, Preview `(130,0) 120x65`.
+- Column 1 `max(34, 30%)` wide: Branches content-sized, capped at 30%
+  of the height; Log takes the rest (at least 5).
+- Column 2 `max(34, 22%)`: Status content-sized (`items + 2`), capped
+  at 40% of the height and at least 4 rows (`MIN_STATUS`, so it never
+  reads as a sliver); Stashes content-sized, capped at 25%; PRs take
+  the rest, at least 5 (`MIN_PRS`). Rows PRs don't need (past `max(items
+  + 2, 5)`) go back to Status, then Stashes, up to `items + 2` each;
+  anything left stays with PRs. The same shrink order as two columns
+  when the height can't hold it. The Preview gets what's left.
+- 250x65 with 6 / 4 / 60 / 0 / 7: Branches `(0,0) 75x6`, Log `(0,6)
+  75x59`, Status `(75,0) 55x8`, Stashes `(75,8) 55x3`, PRs `(75,11)
+  55x54`, Preview `(130,0) 120x65`. With 30 files / 20 stashes / 2 PRs:
+  Status 26 / Stashes 16 / PRs 23 by the caps, then 18 rows PRs don't
+  need -> Status 32, Stashes 22, PRs 11.
 
 Pane details:
 
@@ -87,7 +94,7 @@ Pane details:
   placeholder). With no pane beyond (Status top, PRs bottom — or a
   column's end with three columns) the cursor wraps inside the pane as
   before. Order: Status > Branches > Log > Stashes > PRs; with three
-  columns `j` / `k` stay in their column (Status > Branches > Log;
+  columns `j` / `k` stay in their column (Branches > Log; Status >
   Stashes > PRs). `h` / `l` (`Left` / `Right`): two columns — any left
   pane -> Preview, Preview -> the left pane focused last (`last_left`),
   `h` in the left column stays put; three columns — column 1 <-> column
@@ -114,11 +121,26 @@ overlay_background`. Opened with a `ReviewTarget`:
 | `Range { base, head, pr }` | `Enter` in PRs | merge base vs head; the worker resolves both (`cmd::resolve_pr_range`: `headRefOid` if local, else `git fetch -q origin pull/<n>/head`) |
 | `Stash(n)` | `Enter` in Stashes | `stash@{n}^1` vs `stash@{n}` |
 
-Left: file list (32 cols): `[x] M path +a -d`, tail-shortened with
-`...`. Right: every file as a **section** — `[-] path  +a -d` header
-(`[+]` collapsed), then its rows: `old new marker text`, unchanged
-regions folded to `... N unchanged lines`, the current file's header
-sticky at the top of the column.
+Left: file list (36 cols): `M  name  +a -d  [x]` — the **file name**
+only, never a directory, unless another entry has the same name: then
+a dim hint follows it (`render::name_hints`, computed once per listing
+into `ReviewUi::list_hints`) naming the nearest directory that tells
+the entries apart, minus a prefix the group's directories at that
+level share up to a `-` / `_` / `.` (`crates/kludge-core/src/lib.rs`
+beside `crates/kludge-tab-git/src/lib.rs` -> `(core)` / `(tab-git)`).
+If no single directory is unique, the trailing directories up to the
+first that is (`a/x`); a top-level file is `(repo root)`. A name too
+long for the row is tail-shortened with `...`, and the hint gets what's
+left. Right: every file as a **section** — `[-] full/path  +a -d`
+header (`[+]` collapsed), then its rows: `old new marker text`,
+unchanged regions folded to `... N unchanged lines`. The header shows
+the full path from the repo root; too wide, `render::fit_path` cuts
+directories from the left at a `/` behind `...` and keeps the file
+name whole. The top row of the diff column is always the header of
+the file whose rows are at the top (`sticky_section`) — that sticky
+header is the one "which file am I in" mechanism: when the cursor
+file's own header has scrolled away, the top row is inside that file,
+so it names it. (There is no separate title row.)
 
 Modules: `model.rs` (section model, incl. the split layout),
 `diff.rs` (listing, fetching, `similar` diff, highlight pass, staging

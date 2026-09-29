@@ -2351,7 +2351,7 @@ impl GitTab {
     }
 
     /// Move focus one column to the right (geometric). Two columns: any
-    /// left pane -> Preview. Three: Status / Branches / Log -> the
+    /// left pane -> Preview. Three: Branches / Log -> the Status /
     /// Stashes / PRs pane level with the cursor row -> Preview.
     fn focus_right(&mut self) {
         let Some(lp) = self.focus.left_pane() else {
@@ -2369,7 +2369,7 @@ impl GitTab {
 
     /// Move focus one column to the left (geometric). Two columns:
     /// Preview -> the left pane focused last. Three: Preview -> the
-    /// Stashes / PRs pane level with the cursor row -> the Status /
+    /// Status / Stashes / PRs pane level with the cursor row -> the
     /// Branches / Log pane level with it.
     fn focus_left(&mut self) {
         let three = layout::layout_git_is_three_column(self.body_area);
@@ -3380,7 +3380,7 @@ impl Tab for GitTab {
                     ("R", "Refresh status / branches / log for the active repo"),
                     (
                         "h / l (Left / Right)",
-                        "Move pane focus geometrically. Under 180 cols: any left-column pane -> Preview; `h` from the Preview returns to the left pane last active. From 180 cols (three columns): Status / Branches / Log <-> Stashes / PRs <-> Preview, landing on the pane level with the cursor row.",
+                        "Move pane focus geometrically. Under 180 cols: any left-column pane -> Preview; `h` from the Preview returns to the left pane last active. From 180 cols (three columns): Branches / Log <-> Status / Stashes / PRs <-> Preview, landing on the pane level with the cursor row.",
                     ),
                     (
                         "B / S / L / D",
@@ -3389,7 +3389,7 @@ impl Tab for GitTab {
                     ("O / Z", "Focus the PRs / Stashes pane"),
                     (
                         "j / k (Down / Up)",
-                        "Move the cursor; past a pane's last / first row, focus the pane below / above (Status > Branches > Log > Stashes > PRs; within a column when there are three). The Preview shows the Status file / Log commit selected last.",
+                        "Move the cursor; past a pane's last / first row, focus the pane below / above (Status > Branches > Log > Stashes > PRs; with three columns, within a column: Branches > Log, Status > Stashes > PRs). The Preview shows the Status file / Log commit selected last.",
                     ),
                     (
                         "Enter (Status)",
@@ -7382,7 +7382,7 @@ mod layout_render_tests {
             stashes: 0,
             prs: 2,
         };
-        for (w, h) in [(100u16, 30u16), (160, 50)] {
+        for (w, h) in [(100u16, 30u16), (160, 50), (250, 65)] {
             let mut t = populated();
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             term.draw(|f| t.render(f, f.area())).unwrap();
@@ -7493,32 +7493,48 @@ mod layout_render_tests {
         t.set_focus(Pane::Log);
         draw(&mut t, 250, 65);
         let rects = t.pane_rects();
-        assert_eq!(rects[4].x, rects[3].x, "Stashes / PRs share column 2");
-        assert!(rects[3].x > 0 && rects[5].x > rects[4].x);
-        // Log row 15 draws at screen row 30, inside PRs' rect.
+        // Column 1: Branches / Log. Column 2: Status / Stashes / PRs.
+        assert_eq!(rects[1].x, 0);
+        assert_eq!(rects[2].x, 0);
+        assert!(rects[0].x > 0, "Status is in column 2");
+        assert_eq!(rects[3].x, rects[0].x);
+        assert_eq!(rects[4].x, rects[0].x);
+        assert!(rects[5].x > rects[4].x);
+        // Log row 15 draws at screen row 22, inside PRs' rect.
         t.log_cursor = 15;
-        assert_eq!(t.focus_cursor_row(&rects), 30);
+        assert_eq!(t.focus_cursor_row(&rects), 22);
         let mut term = Terminal::new(TestBackend::new(250, 65)).unwrap();
         term.draw(|f| t.render(f, f.area())).unwrap();
         let buf = term.backend().buffer().clone();
-        let row30: String = (0..rects[2].width).map(|x| buf[(x, 30)].symbol()).collect();
-        assert!(row30.contains("commit 15"), "{row30:?}");
-        assert!(rects[4].y <= 30 && 30 < rects[4].y + rects[4].height);
+        let row22: String = (0..rects[2].width).map(|x| buf[(x, 22)].symbol()).collect();
+        assert!(row22.contains("commit 15"), "{row22:?}");
+        assert!(rects[4].y <= 22 && 22 < rects[4].y + rects[4].height);
         key(&mut t, KeyCode::Right);
         assert_eq!(t.focus, Pane::Prs, "Right lands level with the cursor");
         key(&mut t, KeyCode::Char('l'));
         assert_eq!(t.focus, Pane::Diff);
         key(&mut t, KeyCode::Left);
-        assert_eq!(t.focus, Pane::Stashes, "Preview cursor on its top row");
+        assert_eq!(t.focus, Pane::Status, "Preview cursor on its top row");
         key(&mut t, KeyCode::Char('h'));
-        assert_eq!(t.focus, Pane::Status, "Stashes' row is Status' row");
+        assert_eq!(t.focus, Pane::Branches, "Status' row is Branches' row");
         key(&mut t, KeyCode::Left);
-        assert_eq!(t.focus, Pane::Status, "column 1 is the left edge");
-        // j/k stay in their column: Log's last row doesn't reach Stashes.
-        t.set_focus(Pane::Log);
+        assert_eq!(t.focus, Pane::Branches, "column 1 is the left edge");
+        // j/k stay in their column: Branches > Log; Status > Stashes > PRs.
+        t.branch_cursor = 2;
+        key(&mut t, KeyCode::Char('j'));
+        assert_eq!((t.focus, t.log_cursor), (Pane::Log, 0));
         t.log_cursor = 39;
         key(&mut t, KeyCode::Char('j'));
         assert_eq!((t.focus, t.log_cursor), (Pane::Log, 0), "wraps within Log");
+        t.set_focus(Pane::Status);
+        t.status_cursor = 5;
+        key(&mut t, KeyCode::Char('j'));
+        assert_eq!(t.focus, Pane::Stashes);
+        key(&mut t, KeyCode::Char('j'));
+        assert_eq!(t.focus, Pane::Prs);
+        key(&mut t, KeyCode::Char('k'));
+        key(&mut t, KeyCode::Char('k'));
+        assert_eq!((t.focus, t.status_cursor), (Pane::Status, 5));
     }
 
     #[test]
@@ -8005,7 +8021,7 @@ mod review_tab_tests {
         assert!(!t.review.as_ref().unwrap().split);
         press(&mut t, 't');
         assert!(t.review.as_ref().unwrap().split);
-        // 120 wide: the diff column is 88, so split falls back.
+        // 120 wide: the diff column is 84, so split falls back.
         assert!(screen(&mut t).contains("split (needs 120 cols)"));
         press(&mut t, 'q');
         assert!(t.review.is_none());
@@ -8288,7 +8304,7 @@ mod review_probes {
     }
 
     /// Scroll: `j` held through a 5k-row diff, one frame per key, in
-    /// unified and then split layout (160 wide: a 128-column diff pane).
+    /// unified and then split layout (160 wide: a 124-column diff pane).
     #[test]
     #[ignore]
     fn probe_scroll_5k_rows() {
