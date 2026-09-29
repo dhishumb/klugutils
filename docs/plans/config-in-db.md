@@ -116,6 +116,23 @@ secrets.
 - **Editing** uses the same grid: `a` add var, `Enter` edit, `d`
   delete, `y`/`p`, `S` toggle secret, `c` copy a var to another
   profile, `C` clone the whole profile.
+- **Blocks, not just single vars.** A profile must be editable as a
+  whole and by chunks:
+  - `R` opens the profile as `.env` text in the shared vim `Buffer`
+    (`KEY=value` lines, secrets shown masked unless revealed with `v`
+    first, comments allowed); `:w` parses every line, reports the count
+    added / changed / unchanged and any bad line with its number, and
+    saves. Anything can be pasted into that buffer.
+  - In the grid, `V` selects a range of vars; `y` yanks them as `.env`
+    lines to the clipboard; `d` deletes the range with confirm.
+  - `p` in the grid with multi-line clipboard text (`.env` lines) adds
+    every pair, showing `added N, replaced M`; a single-line paste edits
+    the current value as before.
+  - `c` on a selected range copies those vars to another profile
+    (picker), `S` toggles secret on the range.
+  - Secrets: masked by default, `v` reveals / hides the one under the
+    cursor (or the range); no encryption at rest — a plain row, as
+    today's HTTP auth.
 
 ### Rules held throughout
 
@@ -178,6 +195,11 @@ guards + Clear scan green.
     profile; switching profile in session A doesn't change session B.
 12. **Masking:** a secret renders as `********`; `v` reveals; `y` copies
     the real value; the render guard sees no secret text on screen.
+14. **Blocks:** pasting three `.env` lines into the grid adds three vars
+    (one replacing an existing key, reported); `V` over two vars then `y`
+    puts two `KEY=value` lines on the clipboard; raw mode `:w` with a bad
+    line (`NOEQUALS`) reports line 3 and saves nothing; a masked secret in
+    raw mode is written back unchanged unless the user replaced it.
 13. **Slim build:** `--no-default-features` compiles without the
     Settings tab; the store still works.
 
@@ -191,7 +213,7 @@ within 20 ms of v3.7.3); a Settings-tab save-to-reload round trip under
 
 Three sequential builder runs, one per phase, each briefed from its
 Design section above with the tests it owns (phase 1: 1–7, 13; phase
-2: 8–9; phase 3: 10–12). Each run: read `CLAUDE.md`,
+2: 8–9; phase 3: 10–12, 14). Each run: read `CLAUDE.md`,
 `crates/kludge-storage/CLAUDE.md`, `crates/kludge-config/CLAUDE.md`,
 `crates/kludge-tab-api/CLAUDE.md`, the phase's crates' `CLAUDE.md`, and
 this plan; do not commit; tree rules (single writer, no tree-reverting
