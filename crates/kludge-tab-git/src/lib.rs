@@ -7411,9 +7411,9 @@ mod layout_render_tests {
             }
             if (w, h) == (160, 50) {
                 let hs: Vec<u16> = rects[..5].iter().map(|r| r.height).collect();
-                // 48 rows of panes: Commits takes the two rows the
-                // header and footer don't leave.
-                assert_eq!(hs, vec![8, 5, 28, 3, 4]);
+                // 48 rows of panes in fifths, the remainder to the
+                // bottom panes.
+                assert_eq!(hs, vec![9, 9, 10, 10, 10]);
                 assert_eq!(rects[0].width, 60);
             }
         }
@@ -7500,15 +7500,17 @@ mod layout_render_tests {
         assert_eq!(rects[3].x, rects[0].x);
         assert_eq!(rects[4].x, rects[0].x);
         assert!(rects[5].x > rects[4].x);
-        // Log row 15 draws at screen row 22, inside PRs' rect.
-        t.log_cursor = 15;
-        assert_eq!(t.focus_cursor_row(&rects), 22);
+        // 40 commits want 42 of 63 rows: Branches (3) give 10 of their
+        // 31, so Log starts at y 22 and its row 30 draws at screen row
+        // 53, inside PRs' rect (the bottom third of column 2, from 43).
+        t.log_cursor = 30;
+        assert_eq!(t.focus_cursor_row(&rects), 53);
         let mut term = Terminal::new(TestBackend::new(250, 65)).unwrap();
         term.draw(|f| t.render(f, f.area())).unwrap();
         let buf = term.backend().buffer().clone();
-        let row22: String = (0..rects[2].width).map(|x| buf[(x, 22)].symbol()).collect();
-        assert!(row22.contains("commit 15"), "{row22:?}");
-        assert!(rects[4].y <= 22 && 22 < rects[4].y + rects[4].height);
+        let row53: String = (0..rects[2].width).map(|x| buf[(x, 53)].symbol()).collect();
+        assert!(row53.contains("commit 30"), "{row53:?}");
+        assert!(rects[4].y <= 53 && 53 < rects[4].y + rects[4].height);
         key(&mut t, KeyCode::Right);
         assert_eq!(t.focus, Pane::Prs, "Right lands level with the cursor");
         key(&mut t, KeyCode::Char('l'));

@@ -17,40 +17,42 @@ Branches, Log, Stashes, PRs, then the main pane).
 `layout::layout_git_is_three_column(area)` (width >= 180) says which
 mode; the renderer and the h/l keys read it.
 
-**Two columns (under 180 wide):**
+**Heights (both modes): equal shares that bend toward content.**
+`layout::balance` sizes every column's panes:
 
-- Left column width `max(34, 38%)` of the tab, capped at 60.
-- Each left pane asks for `items + 2` rows (border + rows; an empty
-  pane counts one row, so it shows its title and `no stashes` / `no open
-  PRs` / `gh not found - ...`), capped at Status 35% / Branches 25% of
-  the column, Stashes 6, PRs 8. Log takes the remainder, at least 5 —
-  but at most 60% of the column while Stashes / PRs have more items than
-  rows: the surplus goes to them (past their 6 / 8 caps) up to `items +
-  2`, and what they don't need goes back to Log.
-- When the column can't hold that, unfocused panes (Log included) give
-  up rows first, largest first, down to 3; the focused pane keeps its
-  size. Below 3 rows each the focused pane is filled first, then top to
-  bottom.
-- 160x50 with 6 files / 3 branches / 40 commits / 0 stashes / 2 PRs:
-  left 60 wide, Status 8, Branches 5, Log 30, Stashes 3, PRs 4.
-  100x30: left 38, Status 8, Branches 5, Log 10, Stashes 3, PRs 4.
+- Each pane starts with an equal share of the column height (the
+  remainder goes to the bottom panes): column 1 Branches / Log 50/50,
+  column 2 Status / Stashes / PRs in thirds, the two-column left column
+  in fifths.
+- A pane asks for `items + 2` rows (border + rows; an empty pane counts
+  one row, so it shows its title and `no stashes` / `no open PRs` / `gh
+  not found - ...`). Asking for more than its share makes it
+  **hungry**; less makes it **full**. Full panes give rows to hungry
+  ones but never drop below `max(items + 2, 25% of the column height,
+  4)` (`KEEP_PCT`, `MIN_KEEP`); the hungry receive in proportion to their
+  overflow, never past `items + 2`. Nothing hungry: the shares stay
+  equal — an empty Stashes keeps its third instead of 3 rows.
+- A column shorter than 3 rows per pane fills the focused pane first
+  (3 rows), then top to bottom; `focus` matters only there.
+- Consequence in two-column mode: a fifth (20%) is under the 25% floor,
+  so no full pane can give and the five panes stay even whatever their
+  counts (a 60-commit Log gets its fifth, and scrolls).
 
-**Three columns (180 wide and up):**
+**Two columns (under 180 wide):** left column width `max(34, 38%)` of
+the tab, capped at 60, stacking all five panes. 160x50: left 60 wide,
+10 / 10 / 10 / 10 / 10; 100x33: left 38, 6 / 6 / 7 / 7 / 7.
 
-- Column 1 `max(34, 30%)` wide: Branches content-sized, capped at 30%
-  of the height; Log takes the rest (at least 5).
-- Column 2 `max(34, 22%)`: Status content-sized (`items + 2`), capped
-  at 40% of the height and at least 4 rows (`MIN_STATUS`, so it never
-  reads as a sliver); Stashes content-sized, capped at 25%; PRs take
-  the rest, at least 5 (`MIN_PRS`). Rows PRs don't need (past `max(items
-  + 2, 5)`) go back to Status, then Stashes, up to `items + 2` each;
-  anything left stays with PRs. The same shrink order as two columns
-  when the height can't hold it. The Preview gets what's left.
-- 250x65 with 6 / 4 / 60 / 0 / 7: Branches `(0,0) 75x6`, Log `(0,6)
-  75x59`, Status `(75,0) 55x8`, Stashes `(75,8) 55x3`, PRs `(75,11)
-  55x54`, Preview `(130,0) 120x65`. With 30 files / 20 stashes / 2 PRs:
-  Status 26 / Stashes 16 / PRs 23 by the caps, then 18 rows PRs don't
-  need -> Status 32, Stashes 22, PRs 11.
+**Three columns (180 wide and up):** column 1 `max(34, 30%)` wide
+(Branches / Log), column 2 `max(34, 22%)` (Status / Stashes / PRs), the
+Preview gets the rest.
+
+- 250x65 with 6 files / 4 branches / 60 commits / 0 stashes / 7 PRs:
+  Branches `(0,0) 75x16` (held at 25%), Log `(0,16) 75x49`, Status
+  `(75,0) 55x21`, Stashes `(75,21) 55x22`, PRs `(75,43) 55x22` (nothing
+  in column 2 is hungry, so thirds), Preview `(130,0) 120x65`.
+- With 30 files / 20 stashes / 2 PRs: thirds 21 / 22 / 22; Status wants
+  32, Stashes exactly 22, PRs give 6 down to 25% -> Status 27, Stashes
+  22, PRs 16.
 
 Pane details:
 
@@ -141,6 +143,16 @@ the file whose rows are at the top (`sticky_section`) — that sticky
 header is the one "which file am I in" mechanism: when the cursor
 file's own header has scrolled away, the top row is inside that file,
 so it names it. (There is no separate title row.)
+
+Footer: ` unified | <path>` (or `split` / `split (needs 120 cols)`) on
+the left, the key hints right-aligned. `<path>` is the full repo-relative
+path of the highlighted list entry while the list has focus, of the
+cursor's section while the diff has focus; `old -> new` for a rename.
+On a narrow row the hint groups (split at two spaces) drop from the
+right first; only once none fit is the path elided from the left with
+`fit_path` (file name kept whole). A message replaces path and hints;
+the `/` prompt replaces the whole row. `render::footer_parts` is the
+pure fit.
 
 Modules: `model.rs` (section model, incl. the split layout),
 `diff.rs` (listing, fetching, `similar` diff, highlight pass, staging

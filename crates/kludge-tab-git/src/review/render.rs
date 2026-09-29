@@ -41,7 +41,7 @@ pub fn render(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
     .split(v[1]);
     render_list(ui, frame, h[0]);
     render_diff(ui, frame, h[1]);
-    frame.render_widget(Paragraph::new(status_line(ui)), v[2]);
+    frame.render_widget(Paragraph::new(status_line(ui, v[2].width)), v[2]);
 }
 
 fn title_line(ui: &ReviewUi) -> Line<'static> {
@@ -79,19 +79,7 @@ fn title_line(ui: &ReviewUi) -> Line<'static> {
     ])
 }
 
-fn status_line(ui: &ReviewUi) -> Line<'static> {
-    let mut line = status_body(ui);
-    if ui.search.is_none() {
-        let label = Span::styled(
-            format!(" {} |", ui.layout_label()),
-            Style::default().fg(Color::LightMagenta),
-        );
-        line.spans.insert(0, label);
-    }
-    line
-}
-
-fn status_body(ui: &ReviewUi) -> Line<'static> {
+fn status_line(ui: &ReviewUi, width: u16) -> Line<'static> {
     let dim = Style::default().fg(Color::DarkGray);
     if let Some(q) = &ui.search {
         return Line::from(vec![
@@ -99,32 +87,90 @@ fn status_body(ui: &ReviewUi) -> Line<'static> {
             Span::styled("_", Style::default().fg(Color::LightCyan)),
         ]);
     }
+    let label = format!(" {} | ", ui.layout_label());
+    let label_span = Span::styled(label.clone(), Style::default().fg(Color::LightMagenta));
     if let Some(m) = &ui.message {
-        return Line::from(Span::styled(
-            format!(" {m}"),
-            Style::default().fg(Color::LightYellow),
-        ));
+        return Line::from(vec![
+            label_span,
+            Span::styled(m.clone(), Style::default().fg(Color::LightYellow)),
+        ]);
     }
+    let entry = match ui.focus {
+        Focus::List => ui.doc.sections.get(ui.list_cursor),
+        Focus::Diff => ui.doc.sections.get(ui.current_section()),
+    }
+    .map(|s| &s.entry);
+    let (path, hints) = footer_parts(
+        usize::from(width),
+        label.chars().count(),
+        entry,
+        footer_hints(ui),
+    );
+    let gap = usize::from(width)
+        .saturating_sub(label.chars().count() + path.chars().count() + hints.chars().count());
+    Line::from(vec![
+        label_span,
+        Span::styled(path, Style::default().fg(Color::White)),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(hints, dim),
+    ])
+}
+
+/// The key-hint groups for the footer's right side, most useful first
+/// (the row drops them from the end when it is narrow).
+fn footer_hints(ui: &ReviewUi) -> &'static str {
     if ui.visual_range().is_some() {
-        return Line::from(Span::styled(
-            " -- VISUAL --  s / u stage / unstage the lines  V / Esc cancel",
-            dim,
-        ));
+        return "-- VISUAL --  s / u stage / unstage the lines  V / Esc cancel";
     }
-    let text = match ui.pending() {
-        Some('z') => " z: c collapse  o expand  a toggle  M all collapsed  R all expanded",
-        Some(']') => " ]: f next file",
-        Some('[') => " [: f previous file",
-        _ if ui.focus == Focus::List => " j/k file  Enter/l open  v viewed  c collapse  q close",
-        _ => {
-            if ui.doc.split() {
-                " j/k  J/K hunk  ]f/[f file  zc/zo fold  x context  v viewed  o open  s/u stage  / search  h/l scroll  t unified  q close"
-            } else {
-                " j/k  J/K hunk  ]f/[f file  zc/zo fold  x more context  v viewed  o open  s/u stage  / search  t split  h list  q close"
-            }
+    match ui.pending() {
+        Some('z') => "z: c collapse  o expand  a toggle  M all collapsed  R all expanded",
+        Some(']') => "]: f next file",
+        Some('[') => "[: f previous file",
+        _ if ui.focus == Focus::List => "j/k file  Enter/l open  v viewed  c collapse  q close",
+        _ if ui.doc.split() => {
+            "j/k  J/K hunk  ]f/[f file  zc/zo fold  x context  v viewed  o open  s/u stage  / search  h/l scroll  t unified  q close"
         }
-    };
-    Line::from(Span::styled(text, dim))
+        _ => {
+            "j/k  J/K hunk  ]f/[f file  zc/zo fold  x more context  v viewed  o open  s/u stage  / search  t split  h list  q close"
+        }
+    }
+}
+
+/// The footer's path and right-aligned hints for a row `width` wide
+/// whose first `lead` columns are taken: the entry's full path (`old ->
+/// new` for a rename) and as many hint groups (split at two spaces) as
+/// fit behind it, dropped from the right; once none fit, the path is
+/// elided from the left with [`fit_path`], the file name kept whole.
+fn footer_parts(
+    width: usize,
+    lead: usize,
+    entry: Option<&super::model::FileEntry>,
+    hints: &str,
+) -> (String, String) {
+    let room = width.saturating_sub(lead);
+    let full = entry.map_or(String::new(), |e| shown_path(e, usize::MAX));
+    let mut groups: Vec<&str> = hints.split("  ").collect();
+    while !groups.is_empty() {
+        let right = format!("{} ", groups.join("  "));
+        if full.chars().count() + 2 + right.chars().count() <= room {
+            return (full, right);
+        }
+        groups.pop();
+    }
+    let path = entry.map_or(String::new(), |e| shown_path(e, room.saturating_sub(1)));
+    (path, String::new())
+}
+
+/// `e`'s path within `room` chars: `old -> new` for a rename when it
+/// fits, else `... -> new`; the path goes through [`fit_path`].
+fn shown_path(e: &super::model::FileEntry, room: usize) -> String {
+    match &e.old_path {
+        Some(o) if o.chars().count() + 4 + e.path.chars().count() <= room => {
+            format!("{o} -> {}", e.path)
+        }
+        Some(_) => format!("... -> {}", fit_path(&e.path, room.saturating_sub(7))),
+        None => fit_path(&e.path, room),
+    }
 }
 
 fn pane(title: String, focused: bool) -> Block<'static> {
@@ -459,13 +505,7 @@ fn row_line(
             // The full path from the repo root; too wide, the directory
             // part is elided from the left and the file name kept whole.
             let room = budget.saturating_sub(mark.len() + 1 + tail.len());
-            let name = match &s.entry.old_path {
-                Some(o) if o.chars().count() + 4 + s.entry.path.chars().count() <= room => {
-                    format!("{o} -> {}", s.entry.path)
-                }
-                Some(_) => format!("... -> {}", fit_path(&s.entry.path, room.saturating_sub(7))),
-                None => fit_path(&s.entry.path, room),
-            };
+            let name = shown_path(&s.entry, room);
             let text = format!("{mark} {name}{tail}");
             let mut st = Style::default()
                 .fg(Color::LightMagenta)
@@ -1171,5 +1211,104 @@ mod tests {
             .collect();
         assert_eq!(emph.len(), 1);
         assert_eq!(emph[0].content, "1");
+    }
+
+    /// A ready commit review of `paths` (`(old, new)`; `old` is the
+    /// pre-rename path), each a one-line change.
+    fn footer_review(paths: &[(Option<&str>, &str)]) -> ReviewUi {
+        let mut ui = ReviewUi::new(ReviewTarget::Commit("abc".into()), 1, None);
+        let files = paths
+            .iter()
+            .map(|(old, p)| FileEntry {
+                status: if old.is_some() { 'R' } else { 'M' },
+                path: (*p).into(),
+                old_path: old.map(Into::into),
+                added: None,
+                deleted: None,
+                binary: false,
+                old: Side::Blob("1".into()),
+                new: Side::Blob("2".into()),
+                old_mode: "100644".into(),
+                new_mode: "100644".into(),
+            })
+            .collect();
+        ui.apply_listing(Listing {
+            files,
+            viewed: None,
+            range: None,
+        });
+        let _ = ui.take_wanted();
+        let diffs = (0..paths.len())
+            .map(|i| {
+                let d = FileDiff::compute(Arc::from("a\n"), Arc::from("b\n"));
+                (i, 0, Ok(Arc::new(d)))
+            })
+            .collect();
+        ui.merge_diffs(diffs);
+        ui
+    }
+
+    #[test]
+    fn footer_shows_the_highlighted_files_path_in_the_list() {
+        let mut ui = footer_review(&[
+            (None, "crates/one/src/lib.rs"),
+            (Some("docs/old.md"), "docs/new.md"),
+        ]);
+        press(&mut ui, 'h');
+        let buf = draw(&mut ui, 160, 30);
+        let foot = row(&buf, 29);
+        assert!(
+            foot.starts_with(" unified | crates/one/src/lib.rs "),
+            "{foot}"
+        );
+        assert!(
+            foot.trim_end().ends_with("q close"),
+            "hints on the right: {foot}"
+        );
+        press(&mut ui, 'j');
+        let foot = row(&buf_of(&mut ui), 29);
+        assert!(
+            foot.starts_with(" unified | docs/old.md -> docs/new.md "),
+            "{foot}"
+        );
+    }
+
+    fn buf_of(ui: &mut ReviewUi) -> Buffer {
+        draw(ui, 160, 30)
+    }
+
+    #[test]
+    fn footer_shows_the_cursor_sections_path_in_the_diff() {
+        let mut ui = footer_review(&[(None, "src/a.rs"), (None, "src/deep/b.rs")]);
+        let foot = row(&buf_of(&mut ui), 29);
+        assert!(foot.starts_with(" unified | src/a.rs "), "{foot}");
+        press(&mut ui, ']');
+        press(&mut ui, 'f');
+        assert_eq!(ui.current_section(), 1);
+        let foot = row(&buf_of(&mut ui), 29);
+        assert!(foot.starts_with(" unified | src/deep/b.rs "), "{foot}");
+    }
+
+    #[test]
+    fn a_narrow_footer_drops_hints_before_the_path() {
+        let path = "crates/kludge-tab-git/src/review/render.rs";
+        let mut ui = footer_review(&[(None, path)]);
+        press(&mut ui, 'h');
+        // 64 cols: the whole path and the first hint group fit.
+        let foot = row(&draw(&mut ui, 64, 30), 29);
+        assert!(foot.contains(path), "{foot}");
+        assert!(foot.trim_end().ends_with("j/k file"), "{foot}");
+        assert!(!foot.contains("Enter/l"), "{foot}");
+        // 60 cols: every hint goes before the path gives up a character.
+        let foot = row(&draw(&mut ui, 60, 30), 29);
+        assert_eq!(foot.trim_end(), format!(" unified | {path}"), "{foot}");
+        // 40 cols: no hint fits; the path loses directories, never the name.
+        let foot = row(&draw(&mut ui, 40, 30), 29);
+        assert_eq!(
+            foot.trim_end(),
+            " unified | .../src/review/render.rs",
+            "{foot}"
+        );
+        assert!(!foot.contains("j/k"), "{foot}");
     }
 }

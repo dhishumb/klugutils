@@ -4,6 +4,25 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Even spacing in the Git columns.** Every column now starts with
+  equal shares for its panes (Branches / Log halves; Status / Stashes /
+  PRs thirds; fifths in the two-column layout) and bends toward the
+  panes with more items than rows: a pane that needs less gives rows
+  away, but never below its own `items + 2`, 25% of the column or 4
+  rows. With nothing to feed, shares stay equal — an empty Stashes gets
+  its third, not 3 rows, and PRs no longer take most of the middle
+  column. In two columns the 25% floor is above a fifth, so the five
+  panes stay even.
+- **The review footer names the current file.** Its left side shows the
+  full repo-relative path of the highlighted file (list focus) or of the
+  section under the cursor (diff focus), `old -> new` for renames; the
+  key hints move to the right and drop from the right on a narrow row
+  before the path loses directories from the left.
+
 ## [3.7.2] — 2026-09-28
 
 ### Changed
