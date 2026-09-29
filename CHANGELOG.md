@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.9.0] — 2026-09-29
 
 ### Added
 
@@ -26,6 +26,12 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   running (a new session, via `ClientMsg::OpenTab`); without a server it
   still opens `$VISUAL` / `$EDITOR`. Protocol v6 — run `kludge server
   restart` after upgrading.
+
+### Upgrading
+
+Pull, check out `v3.9.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`. Wire protocol v6: the
+installer restarts a running server.
 
 ## [3.8.0] — 2026-09-29
 
