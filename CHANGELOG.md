@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.7.1] — 2026-09-28
 
 ### Changed
 
@@ -34,6 +34,11 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   <file|sha>...`; a repo with no commits and a clean tree says `nothing
   to preview` (the log of an unborn HEAD is now empty rather than an
   error); a failed load shows git's error.
+
+### Upgrading
+
+Pull, check out `v3.7.1`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`.
 
 ## [3.7.0] — 2026-09-28
 
