@@ -1,36 +1,35 @@
 //! `kludge init` — interactive first-run wizard.
 //!
 //! Walks the user through the choices that previously required
-//! hand-editing `~/.kludge/config.toml`: profile, embedding backend,
-//! optional bundled-model download. Writes the resulting config
-//! atomically and prints a one-line "what to do next" hint.
+//! hand-editing the config: profile, embedding backend, optional
+//! bundled-model download. Saves the result as config-store rows and
+//! prints a one-line "what to do next" hint.
 //!
 //! Runs before the TUI starts (same shape as `fetch_models::run`).
-//! Refuses by default if the target config already exists — the
-//! "reconfigure" UX is v2.x. Pass `--force` to overwrite anyway
-//! (the previous file is left at `<path>.bak`).
+//! Refuses by default if the `config` document already holds changes
+//! (anything but the built-in default). Pass `--force` to overwrite
+//! anyway — the previous text stays in the document's history.
 //!
 //! Why not ratatui: the wizard runs before the terminal switches
 //! into raw/alt-screen mode, so plain stdin/stdout keeps the
 //! interaction debuggable (and copyable from terminal scrollback).
 //!
-//! Side-effects this wizard performs:
+//! Side-effects this wizard performs (no files are written):
 //!
-//! 1. Writes `~/.kludge/config.toml` (or `$KLUDGE_CONFIG_PATH`).
-//! 2. If the user picked a non-default profile name: writes
-//!    `~/.kludge/profiles/<name>.toml` with the embedder overlay.
+//! 1. Saves the `config` document (through the running server when
+//!    there is one, so it reloads).
+//! 2. If the user picked a non-default profile name: saves the
+//!    `profile:<name>` document with the embedder overlay.
 //! 3. If the user opted in: invokes `kludge fetch-models` for the
 //!    chosen bundled model, reusing the existing download path.
 
-use std::{
-    fs,
-    io::{self, BufRead, Write},
-    path::PathBuf,
-};
+use std::io::{self, BufRead, Write};
 
 use color_eyre::eyre::eyre;
 use kludge_config::DEFAULT_TOML;
+use kludge_storage::doc;
 
+use crate::config_cmd::{self, CliStore};
 use crate::fetch_models;
 
 /// Embedder backends the wizard can configure. Mirrors the
@@ -73,12 +72,13 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         }
     }
 
-    let cfg_path = config_path();
-    if cfg_path.exists() && !force {
+    let cli = config_cmd::open_store(rt.clone())?;
+    let existing = cli.store.load(doc::CONFIG).map_err(|e| eyre!(e))?;
+    if customized(existing.as_deref()) && !force {
         return Err(eyre!(
-            "init: {} already exists. Edit it directly, or rerun with --force \
-             (the existing file will be moved aside to <path>.bak).",
-            cfg_path.display()
+            "init: the config document already holds your changes. Edit it with \
+             `kludge config edit`, or rerun with --force (the current text is kept \
+             in its history)."
         ));
     }
 
@@ -115,29 +115,18 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         (None, false)
     };
 
-    // Build + write the config.
-    let base = render_config(&profile, backend, bundled_model.as_deref());
-    if cfg_path.exists() && force {
-        let backup = cfg_path.with_extension("toml.bak");
-        fs::rename(&cfg_path, &backup).map_err(|e| {
-            eyre!("could not move existing config to {}: {e}", backup.display())
-        })?;
-        writeln!(stdout, "  (existing config moved to {})", backup.display())?;
+    // Build + save the rows.
+    for name in save_rows(
+        &cli,
+        &init_rows(&profile, backend, bundled_model.as_deref()),
+    )? {
+        writeln!(stdout, "  saved the `{name}` config document")?;
     }
-    if let Some(parent) = cfg_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&cfg_path, base.as_bytes())?;
-    writeln!(stdout, "  wrote {}", cfg_path.display())?;
-
-    if !profile.is_empty() {
-        let overlay_path = profile_path(&profile);
-        if let Some(parent) = overlay_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let overlay = render_profile_overlay(backend, bundled_model.as_deref());
-        fs::write(&overlay_path, overlay.as_bytes())?;
-        writeln!(stdout, "  wrote {}", overlay_path.display())?;
+    if kludge_config::Config::override_path().is_some() {
+        writeln!(
+            stdout,
+            "  note: $KLUDGE_CONFIG_PATH is set - that file wins over the store"
+        )?;
     }
 
     if do_fetch {
@@ -168,12 +157,12 @@ fn print_help() {
              kludge init [--force]\n\
          \n\
          Walks profile name -> embedding backend -> (optional) bundled-model\n\
-         download. Writes ~/.kludge/config.toml (or $KLUDGE_CONFIG_PATH).\n\
-         Refuses if the config already exists unless --force is passed\n\
-         (the existing file is moved to <path>.bak).\n\
+         download. Saves the `config` (and `profile:<name>`) documents in\n\
+         the config store. Refuses if `config` already holds changes unless\n\
+         --force is passed (the previous text stays in its history).\n\
          \n\
          options:\n  \
-             --force    Overwrite an existing config (previous saved as .bak)."
+             --force    Overwrite a customized config (previous kept in history)."
     );
 }
 
@@ -241,17 +230,42 @@ fn prompt_backend(
 
 // ── config text generation ───────────────────────────────────────
 
-fn config_path() -> PathBuf {
-    if let Ok(p) = std::env::var("KLUDGE_CONFIG_PATH") {
-        return PathBuf::from(p);
-    }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".kludge").join("config.toml")
+/// True when the `config` row holds something other than the built-in
+/// default — i.e. the user's own changes, which init must not clobber
+/// without `--force`.
+fn customized(existing: Option<&str>) -> bool {
+    existing.is_some_and(|t| t != DEFAULT_TOML)
 }
 
-fn profile_path(name: &str) -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".kludge").join("profiles").join(format!("{name}.toml"))
+/// The documents `kludge init` saves: `config`, plus `profile:<name>`
+/// when a profile was named.
+fn init_rows(
+    profile: &str,
+    backend: Backend,
+    bundled_model: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut rows = vec![(
+        doc::CONFIG.to_string(),
+        render_config(profile, backend, bundled_model),
+    )];
+    if !profile.is_empty() {
+        rows.push((
+            doc::profile(profile),
+            render_profile_overlay(backend, bundled_model),
+        ));
+    }
+    rows
+}
+
+/// Save every row (validated; through the server when one runs).
+/// Returns the names saved.
+fn save_rows(cli: &CliStore, rows: &[(String, String)]) -> color_eyre::Result<Vec<String>> {
+    let mut saved = Vec::new();
+    for (name, text) in rows {
+        config_cmd::put(cli, name, text)?;
+        saved.push(name.clone());
+    }
+    Ok(saved)
 }
 
 /// Build the base config by mutating [`DEFAULT_TOML`] in place. We
@@ -289,9 +303,9 @@ fn render_config(profile: &str, backend: Backend, bundled_model: Option<&str>) -
         // user's chosen backend. Uncomment the `[profile]` block so
         // the active profile is picked up on load.
         text = text.replace(
-            "# [profile]\n# active = \"work\"           # -> ~/.kludge/profiles/work.toml\n# dir    = \"\"               # default: ~/.kludge/profiles",
+            "# [profile]\n# active = \"work\"           # -> the profile:work document\n# dir    = \"\"               # set to read <dir>/<name>.toml files instead",
             &format!(
-                "[profile]\nactive = \"{profile}\"           # -> ~/.kludge/profiles/{profile}.toml\ndir    = \"\"               # default: ~/.kludge/profiles"
+                "[profile]\nactive = \"{profile}\"           # -> the profile:{profile} document\ndir    = \"\"               # set to read <dir>/<name>.toml files instead"
             ),
         );
     }
@@ -304,7 +318,7 @@ fn render_config(profile: &str, backend: Backend, bundled_model: Option<&str>) -
 /// [`kludge_config::Config::read`].
 fn render_profile_overlay(backend: Backend, bundled_model: Option<&str>) -> String {
     let mut out = String::new();
-    out.push_str("# Profile overlay - deep-merged on top of ~/.kludge/config.toml.\n");
+    out.push_str("# Profile overlay - deep-merged on top of the `config` document.\n");
     out.push_str("# Activated by `[profile] active` in the base file or $KLUDGE_PROFILE.\n\n");
     out.push_str("[router.embeddings]\n");
     out.push_str(&format!("backend    = \"{}\"\n", backend.as_str()));
@@ -414,9 +428,59 @@ mod tests {
     fn default_toml_has_expected_anchor_lines() {
         assert!(DEFAULT_TOML.contains("backend    = \"ollama\""));
         assert!(DEFAULT_TOML.contains("model      = \"nomic-embed-text\""));
-        assert!(DEFAULT_TOML.contains(
-            "# [profile]\n# active = \"work\"           # -> ~/.kludge/profiles/work.toml"
-        ));
+        assert!(
+            DEFAULT_TOML.contains(
+                "# [profile]\n# active = \"work\"           # -> the profile:work document"
+            )
+        );
+    }
+
+    /// Plan test 7 (init half): the wizard's rows land in the store —
+    /// `config` plus the profile overlay — valid, and init writes no file.
+    #[test]
+    fn init_seeds_rows_and_writes_no_file() {
+        let (kv, dir) = crate::config_hub::tests::temp_lance("init");
+        let cli = CliStore {
+            store: kludge_storage::ConfigStore::new(kv),
+            server: false,
+        };
+        assert!(!customized(None));
+        assert!(
+            !customized(Some(DEFAULT_TOML)),
+            "the built-in default is not a customization"
+        );
+        let rows = init_rows("work", Backend::Bundled, Some("m1"));
+        let saved = save_rows(&cli, &rows).unwrap();
+        assert_eq!(saved, ["config", "profile:work"]);
+        for (name, text) in &rows {
+            assert_eq!(
+                cli.store.load(name).unwrap().as_deref(),
+                Some(text.as_str())
+            );
+        }
+        assert!(customized(cli.store.load("config").unwrap().as_deref()));
+        // --force: overwrite, the previous text kept in history.
+        let again = init_rows("", Backend::Ollama, None);
+        save_rows(&cli, &again).unwrap();
+        assert_eq!(cli.store.history("config").unwrap()[0].text, rows[0].1);
+
+        let before: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        save_rows(&cli, &init_rows("home", Backend::Disabled, None)).unwrap();
+        let after: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(before, after, "no file appears next to the store");
+        // And the wizard has no file-writing code path left at all.
+        let src = include_str!("init.rs");
+        let (code, _) = src.split_once("#[cfg(test)]").unwrap();
+        for banned in ["fs::write", "fs::rename", "create_dir", "File::create"] {
+            assert!(!code.contains(banned), "init.rs still calls {banned}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Sanity: render_config's outputs must parse back as TOML.

@@ -441,7 +441,9 @@ impl DapSession {
 /// optional session slot in the manager.
 pub struct DapManager {
     rt: Handle,
-    config: DebugConfig,
+    /// Swapped by [`DapManager::set_config`] on a config reload; read
+    /// when a launch is picked, so a running session is unaffected.
+    config: std::sync::RwLock<DebugConfig>,
     trace: crate::trace::DapTrace,
     session: Mutex<Option<DapSession>>,
 }
@@ -456,14 +458,24 @@ impl DapManager {
         ));
         Self {
             rt,
-            config,
+            config: std::sync::RwLock::new(config),
             trace,
             session: Mutex::new(None),
         }
     }
 
-    pub fn config(&self) -> &DebugConfig {
-        &self.config
+    /// The current launch configurations (a snapshot).
+    pub fn config(&self) -> DebugConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Replace the launch configurations (config reload). The trace
+    /// file stays where it was opened.
+    pub fn set_config(&self, config: DebugConfig) {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
     }
 
     /// Cheap clone of the trace writer so the editor can grab

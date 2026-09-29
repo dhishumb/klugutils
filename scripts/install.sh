@@ -4,14 +4,14 @@
 # Two install modes:
 #
 #   default   Full install — build (or reuse) release binary, install it,
-#             seed ~/.kludge/{config.toml,db,*.example/}. Safe to re-run:
-#             config.toml is left alone if it already exists; example dirs
-#             are always refreshed (they're reference snippets, not live).
+#             print the next steps. Nothing is seeded: config lives in the
+#             database, ~/.kludge/lance is created the first time the
+#             server starts, and unsaved documents use built-in defaults. A
+#             pre-v3.8 ~/.kludge/*.toml is imported then, once, and moved
+#             to ~/.kludge/imported/. Safe to re-run.
 #
-#   --upgrade Binary-only — install the binary and stop. No config touched,
-#             no examples refreshed, no db dir created. Use this when you
-#             already have a working ~/.kludge/ and just want a newer
-#             kludge on $PATH. Pair with KLUDGE_BIN when running from a
+#   --upgrade Binary-only — install the binary and stop, without the
+#             next-steps text. Pair with KLUDGE_BIN when running from a
 #             release tarball.
 #
 # Sources for the binary (checked in order):
@@ -23,7 +23,6 @@
 #
 # Override targets:
 #   PREFIX=/usr/local      ./scripts/install.sh   # install to /usr/local/bin
-#   KLUDGE_CONFIG_DIR=...  ./scripts/install.sh   # use a different config dir
 #   SKIP_BUILD=1           ./scripts/install.sh   # reuse existing target/release/kludge
 #   KLUDGE_BIN=./kludge    ./scripts/install.sh --upgrade   # release-tarball flow
 #   KLUDGE_SKIP_SERVER_STOP=1 ./scripts/install.sh # leave a running server alone
@@ -55,7 +54,7 @@ for arg in "$@"; do
         --upgrade) MODE="upgrade" ;;
         --full)    MODE="full" ;;
         -h|--help)
-            sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -70,19 +69,10 @@ cd "$REPO_ROOT"
 
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
-CONFIG_DIR="${KLUDGE_CONFIG_DIR:-$HOME/.kludge}"
-DB_DIR="$CONFIG_DIR/db"
-CONFIG_FILE="$CONFIG_DIR/config.toml"
-DEFAULT_CONFIG="$REPO_ROOT/examples/config.default.toml"
-EXAMPLES_INDEX_SRC="$REPO_ROOT/examples/README.md"
-EXAMPLES_INDEX_DST="$CONFIG_DIR/examples.README.md"
-
-# (sample dir name in the repo, sample dir name in the config dir)
-SAMPLE_DIRS=(
-    "agents:agents.example"
-    "rules:rules.example"
-    "routing:routing.example"
-)
+KLUDGE_DIR="$HOME/.kludge"
+# Only a pre-v3.8 install has this; the halfblocks migration below edits
+# it before the new server imports it into the database.
+LEGACY_CONFIG_FILE="$KLUDGE_DIR/config.toml"
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
@@ -129,16 +119,7 @@ if [[ ! -x "$SOURCE_BIN" ]]; then
     exit 1
 fi
 
-# 2. Sanity checks for full mode. (Upgrade mode skips config seeding so
-# the default-config sentinel doesn't matter — we want this script
-# usable inside a slimmer release tarball that may not ship examples.)
-if [[ "$MODE" == "full" && ! -f "$DEFAULT_CONFIG" ]]; then
-    warn "default config missing at $DEFAULT_CONFIG"
-    warn "run from the repo root, or use --upgrade to skip config seeding"
-    exit 1
-fi
-
-# 3. Install binary.
+# 2. Install binary.
 mkdir -p "$BIN_DIR"
 install -m 755 "$SOURCE_BIN" "$BIN_DIR/kludge"
 ok "installed $BIN_DIR/kludge"
@@ -164,7 +145,7 @@ stop_running_server() {
         return
     fi
     # Mirrors crates/kludge-core/src/paths.rs. Note this is always
-    # ~/.kludge/run, not $KLUDGE_CONFIG_DIR — the runtime dir is fixed.
+    # ~/.kludge/run — the runtime dir is fixed.
     local sock
     if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
         sock="$XDG_RUNTIME_DIR/kludge/server.sock"
@@ -193,8 +174,13 @@ stop_running_server
 # "auto". Narrow on purpose: only the exact halfblocks value is
 # touched — a deliberate "kitty"/"sixel"/"iterm2" choice is never
 # changed — and KLUDGE_KEEP_IMAGE_PROTOCOL=1 skips it entirely.
+#
+# Since v3.8 the config lives in the database, so this only ever finds a
+# legacy file an upgrade from <= v3.7 left behind — edited here, then
+# imported by the new server on its first start.
 migrate_image_protocol() {
     [[ "${KLUDGE_KEEP_IMAGE_PROTOCOL:-0}" == "1" ]] && return 0
+    local CONFIG_FILE="$LEGACY_CONFIG_FILE"
     [[ -f "$CONFIG_FILE" ]] || return 0
     # Match `image_protocol = "halfblocks"` with any surrounding
     # whitespace; leave commented lines and other values untouched.
@@ -206,7 +192,7 @@ migrate_image_protocol() {
         sed -E 's/^([[:space:]]*image_protocol[[:space:]]*=[[:space:]]*)"halfblocks"/\1"auto"/' \
             "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE"
         ok "image_protocol: halfblocks → auto (v3 renders images on daemon clients)"
-        info "  keep halfblocks? set image_protocol in $CONFIG_FILE, or KLUDGE_KEEP_IMAGE_PROTOCOL=1"
+        info "  keep halfblocks? \`kludge config edit\` after the first start, or KLUDGE_KEEP_IMAGE_PROTOCOL=1"
     fi
 }
 migrate_image_protocol
@@ -220,7 +206,7 @@ else
     warn "smoke test failed — \`$BIN_DIR/kludge --version\` did not run cleanly"
 fi
 
-# 4. Upgrade mode stops here — leave configs / examples / db alone.
+# 4. Upgrade mode stops here.
 if [[ "$MODE" == "upgrade" ]]; then
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
@@ -236,39 +222,9 @@ if [[ "$MODE" == "upgrade" ]]; then
     exit 0
 fi
 
-# 5. Seed config + db dirs.
-mkdir -p "$CONFIG_DIR" "$DB_DIR"
-ok "ensured $CONFIG_DIR and $DB_DIR exist"
-
-if [[ -f "$CONFIG_FILE" ]]; then
-    info "$CONFIG_FILE already exists — leaving it alone"
-else
-    cp "$DEFAULT_CONFIG" "$CONFIG_FILE"
-    ok "wrote default config to $CONFIG_FILE"
-fi
-
-# 5b. Refresh sample dirs. These are reference snippets, not active
-# config — kludge only reads $CONFIG_FILE and rules.toml — so we
-# always overwrite to pick up new examples on subsequent install runs.
-for pair in "${SAMPLE_DIRS[@]}"; do
-    src_name="${pair%%:*}"
-    dst_name="${pair##*:}"
-    src_path="$REPO_ROOT/examples/$src_name"
-    dst_path="$CONFIG_DIR/$dst_name"
-    if [[ -d "$src_path" ]]; then
-        rm -rf "$dst_path"
-        mkdir -p "$dst_path"
-        cp -R "$src_path"/. "$dst_path"/
-        ok "refreshed $dst_path"
-    fi
-done
-
-# 5c. Drop the top-level examples README in next to them so the user
-# has an index right in the config dir.
-if [[ -f "$EXAMPLES_INDEX_SRC" ]]; then
-    cp "$EXAMPLES_INDEX_SRC" "$EXAMPLES_INDEX_DST"
-    ok "wrote examples index to $EXAMPLES_INDEX_DST"
-fi
+# 5. Nothing to seed: the server creates ~/.kludge/lance on its first
+# start, unsaved config documents use built-in defaults (and a pre-v3.8
+# ~/.kludge/*.toml once, moving the files to ~/.kludge/imported/).
 
 # 6. Tell the user what to do next.
 echo
@@ -293,17 +249,14 @@ Next steps:
                           kludge --attach <id>    reattach after a terminal dies
   - The daemon:           kludge server status | stop | restart
                           kludge --standalone     one-off, no server
-  - Read the index:       cat $EXAMPLES_INDEX_DST
-  - Edit your config:     \$EDITOR $CONFIG_FILE
-  - Set up a real chat agent:
-      cat $CONFIG_DIR/agents.example/README.md
-      copy a snippet into $CONFIG_FILE, then \`!reload\` in the chat pane
-  - Try a routing strategy:
-      cat $CONFIG_DIR/routing.example/README.md
-  - Add coder-loop rules:
-      cat $CONFIG_DIR/rules.example/README.md
+  - Edit your config:     kludge config edit            (\$EDITOR; validated)
+                          kludge config list | export [doc] | import <doc> <file>
+                          through a running server, import / edit reload it
+                          for you; otherwise \`!reload\` in the chat pane
+  - Set up a real chat agent, a routing strategy or coder-loop rules:
+      see docs/guides/agents.md, docs/guides/chat.md and docs/guides/rules.md
   - Configure repos for the Git tab:
-      set [git] repos = [...] in $CONFIG_FILE
+      set [git] repos = [...] with \`kludge config edit\`
   - Optional helpers (auto-detected):
       fzf · fd · rg          — Files-tab fuzzy search (f / /)
       rust-analyzer / gopls / pyright-langserver / typescript-language-server
@@ -317,19 +270,17 @@ one chat conversation — and a session outlives the terminal it was
 launched from, so a closed or crashed terminal reattaches with
 \`kludge --attach\`.
 
-Layout under $CONFIG_DIR:
-  config.toml          live config (loaded on every launch)
-  rules.toml           optional — your user-level coder rules
-  agents.example/      reference: chat-agent definitions
-  routing.example/     reference: router modes + [routes] patterns
-  rules.example/       reference: rules.toml shape (free-form + lints)
-  examples.README.md   index of everything in *.example/
-  db/                  embedded database (HTTP, transcripts, workspaces, …)
+Layout under $KLUDGE_DIR (created on first run):
+  lance/               the database: config documents (config, keymaps,
+                       debug, rules, profile:<name>) with history, HTTP
+                       collections, transcripts, workspaces, the index
+  models/              bundled embedding model (\`kludge fetch-models\`)
   run/                 server socket + pid (0700; \$XDG_RUNTIME_DIR/kludge
                        instead when your platform sets it)
   server.log           daemon stdout/stderr — first place to look if
                        \`kludge\` can't reach a server it just started
+  imported/            pre-v3.8 *.toml files, moved here after import
 
 Uninstall: kludge server stop && rm $BIN_DIR/kludge
-           (and $CONFIG_DIR if you want a clean slate)
+           (and $KLUDGE_DIR if you want a clean slate)
 EOF

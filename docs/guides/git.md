@@ -1,7 +1,7 @@
 # Git tab
 
-A lazygit-style browser for the repos under `[git] repos` in
-`~/.kludge/config.toml` (or whichever repo the tab you came from is
+A lazygit-style browser for the repos under `[git] repos` in the
+`config` document (or whichever repo the tab you came from is
 in). Two views: the **default view** for moving around, and the
 full-tab **review view** for reading a change.
 

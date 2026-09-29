@@ -444,7 +444,7 @@ struct ExceptionPicker {
 }
 
 /// Open F5 picker. Cursor indexes into `configs` (sourced from
-/// `~/.kludge/debug.toml`'s `[[launch]]` entries, in file order).
+/// the `debug` document's `[[launch]]` entries, in document order).
 struct DapPickerState {
     configs: Vec<LaunchConfig>,
     cursor: usize,
@@ -1845,6 +1845,20 @@ impl Tab for EditorTab {
         for buf in self.buffers.iter_mut() {
             buf.shed_caches();
         }
+    }
+
+    /// Live: the leader, line numbers, fold gutter and the reading-aid
+    /// decorations (a `:set` override is replaced by the new config).
+    fn config_changed(&mut self, config: &Arc<Config>) {
+        self.leader_char = config.editor.leader_char();
+        self.line_numbers = LineNumberMode::from_config(&config.editor.line_numbers);
+        self.fold_gutter = config.editor.fold_gutter;
+        self.render_opts = render_opts_from_config(config);
+        self.configured = render_opts_from_config(config);
+        self.set_status(
+            "config reloaded: [editor] decorations applied".into(),
+            StatusKind::Info,
+        );
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
@@ -4235,7 +4249,7 @@ impl EditorTab {
         let configs: Vec<LaunchConfig> = dap.config().launch.clone();
         if configs.is_empty() {
             self.set_status(
-                "dap: no [[launch]] entries in ~/.kludge/debug.toml".into(),
+                "dap: no [[launch]] entries in the `debug` config document".into(),
                 StatusKind::Error,
             );
             return;

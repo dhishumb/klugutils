@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use color_eyre::eyre::eyre;
-use kludge_config::{Config, NetworkConfig};
+use kludge_config::NetworkConfig;
 
 pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()> {
     let mut force = false;
@@ -38,7 +38,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         }
     }
 
-    let (cfg, warn) = Config::load_or_default();
+    let (cfg, warn) = crate::config_cmd::cli_config(rt.clone())?;
     if let Some(w) = warn {
         eprintln!("fetch-models: config warning - {w}");
     }
@@ -103,7 +103,7 @@ fn print_help() {
          USAGE:\n  \
              kludge fetch-models [--force] [--model NAME]\n\
          \n\
-         Reads `[router.embeddings.bundled]` from ~/.kludge/config.toml for\n\
+         Reads `[router.embeddings.bundled]` from the `config` document for\n\
          release_repo / release_tag / release_asset and the destination dir,\n\
          and `[network]` for proxy / ca_bundle / extra_headers.\n\
          \n\

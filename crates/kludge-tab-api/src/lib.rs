@@ -179,7 +179,7 @@ pub enum TabAction {
     /// Focus the chat input. Lets input-capturing tabs (editor with
     /// buffers open, modal popups) hand off to chat without having
     /// to switch tabs first. Bound to `<leader> i` in the editor;
-    /// users can also map it via `~/.kludge/keymaps.toml`.
+    /// users can also map it via the `keymaps` config document.
     FocusChat,
     /// Kick off background indexing of `root` (the canonical project
     /// directory). Emitted by tabs that detect a new
@@ -209,6 +209,10 @@ pub enum TabAction {
         line: Option<u32>,
         col: Option<u32>,
     },
+    /// A config document was saved (the Settings tab, phase 2): the shell
+    /// calls `Services::reload_config`, and every session's tabs then get
+    /// [`Tab::config_changed`] with the new config.
+    ConfigChanged,
 }
 
 /// Stable identity for "role" tabs the app shell needs to find by name
@@ -253,6 +257,13 @@ pub trait Tab {
     /// detached_shed_minutes`; state the user would notice (text,
     /// cursors, open files, closed folds) must stay. Default: no-op.
     fn shed_caches(&mut self) {}
+
+    /// The shared config was reloaded (`!reload`, a CLI `config import`,
+    /// a Settings-tab save). Re-read whatever can change live and say so
+    /// in the tab's own status line; what can't applies on next open.
+    /// Called on every session, on its own thread, between events.
+    /// Default: nothing to re-read.
+    fn config_changed(&mut self, _config: &std::sync::Arc<kludge_config::Config>) {}
 
     /// The app shell uses this to route role-based actions (e.g.
     /// `TabAction::OpenInEditorTab`). Default is [`TabRole::Other`];

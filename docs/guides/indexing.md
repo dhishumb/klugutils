@@ -68,7 +68,7 @@ different keys.
 
 ## Tuning
 
-Everything sits under `[coder.index]` in `~/.kludge/config.toml`:
+Everything sits under `[coder.index]` in the `config` document (`kludge config edit`):
 
 ```toml
 [coder.index]

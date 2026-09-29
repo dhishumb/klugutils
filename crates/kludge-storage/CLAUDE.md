@@ -34,9 +34,32 @@ reverses it in `tables()`, so consumers see the original names. If
 you ever browse the on-disk `~/.kludge/lance/` directly, that's why
 the `.lance` dirs are spelled `coder__sep__index__sep__chunks.lance`.
 
+## Config store (`config_store.rs`)
+
+`ConfigStore` over any `KvHandle`: the user config documents as TOML
+text, one row each in `config/docs` (key = `config` / `keymaps` /
+`debug` / `rules` / `profile:<name>`; `doc::*` consts, `is_valid_doc`
+refuses anything else). `save` pushes the *replaced* text to
+`config/history` as `<doc>/<unix_ms>` (keys strictly increasing, even
+within one millisecond) and trims to the newest 20 per document;
+`restore(doc, id)` is a save, so it makes a history entry too;
+`config/meta` holds each document's last-saved ms for `docs()` /
+`kludge config list`. `load_all` reads every document in one scan —
+startup uses it so a warm start is one query, not five.
+
+`import_legacy_files(home)` is the one-time move of pre-v3.8 files:
+only while there is no `config` row, it saves `~/.kludge/{config,
+keymaps,debug,rules}.toml` and `profiles/*.toml` and renames each into
+`~/.kludge/imported/` (never deletes, never overwrites an earlier
+import: `name.1`, ...). `config` is saved last — it is the "done"
+marker. Parsing is not this crate's job; callers (`kludge-core`'s
+`config_hub`) validate.
+
 ## Persistence-table namespacing
 
 Tables are owned by the tab that uses them:
+- `config/docs`, `config/history`, `config/meta` (the server's
+  `ConfigHub`)
 - `http/collections`, `http/history`, `http/envs`
 - `chat/transcripts`
 - `editor/workspaces`, `editor/breakpoints`

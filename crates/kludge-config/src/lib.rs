@@ -1,4 +1,5 @@
-//! User config for kludge. Loaded from `~/.kludge/config.toml` once
+//! User config for kludge. Parsed from the `config` document (the
+//! config store in LanceDB; see `kludge_storage::ConfigStore`) once
 //! at startup, then handed around as `Arc<Config>` to every consumer:
 //! the app shell, the chat / agent layer, and the tab crates that
 //! need sub-config sections (`EditorConfig`, `GitConfig`, …).
@@ -8,11 +9,7 @@
 //! per-tab crates depend on `kludge-config` directly and keeps the
 //! dependency graph acyclic.
 
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fs, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -150,10 +147,11 @@ pub struct RoleBinding {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProfileConfig {
-    /// Profile name. Resolves to `<dir>/<active>.toml`. Empty = no overlay.
+    /// Profile name: the overlay is the `profile:<active>` document.
+    /// Empty = no overlay.
     pub active: String,
-    /// Directory holding profile files. Tilde-expanded. Empty defaults to
-    /// `~/.kludge/profiles`.
+    /// Explicit directory of `<name>.toml` overlay files (tilde-expanded).
+    /// Empty (the default) = overlays live in the config store.
     pub dir: String,
 }
 
@@ -816,15 +814,11 @@ impl BundledEmbedConfig {
 }
 
 impl ProfileConfig {
-    /// Resolve `dir` against `$HOME` (handles `~/...`). Empty falls back
-    /// to `~/.kludge/profiles`.
-    pub fn resolved_dir(&self) -> PathBuf {
-        let raw = if self.dir.is_empty() {
-            "~/.kludge/profiles".into()
-        } else {
-            self.dir.clone()
-        };
-        expand_tilde(&raw)
+    /// The explicit overlay directory (tilde-expanded), or `None` when
+    /// `dir` is empty and overlays come from the `profile:<name>`
+    /// documents in the store.
+    pub fn resolved_dir(&self) -> Option<PathBuf> {
+        (!self.dir.trim().is_empty()).then(|| expand_tilde(&self.dir))
     }
 }
 
@@ -952,21 +946,23 @@ impl Default for CoderIterationConfig {
     }
 }
 
-/// Verbatim text written to `~/.kludge/config.toml` on first launch
-/// (and used by `kludge init` as the base it mutates). Exposed
+/// The built-in `config` document: what loads while none is saved (and
+/// used by `kludge init` as the base it mutates). Exposed
 /// publicly so the init wizard can reuse the commented template
 /// instead of inventing a parallel one.
 pub const DEFAULT_TOML: &str = r##"# kludge config - see docs/AGENTS.md for details.
-# Lives at ~/.kludge/config.toml. Reload at runtime with !reload.
+# Stored in kludge's database as the `config` document: edit it with
+# `kludge config edit`, or `kludge config export` / `import`. Reload at
+# runtime with !reload.
 
 # Profile overlay. When `active` is non-empty (or $KLUDGE_PROFILE is set)
-# kludge deep-merges <dir>/<active>.toml on top of this base file at
-# load time - handy for per-machine swaps like "ollama at home, Azure
+# kludge deep-merges the `profile:<active>` document on top of this base
+# at load time - handy for per-machine swaps like "ollama at home, Azure
 # gateway + bundled embedder at work". Env var wins over the value here.
 #
 # [profile]
-# active = "work"           # -> ~/.kludge/profiles/work.toml
-# dir    = ""               # default: ~/.kludge/profiles
+# active = "work"           # -> the profile:work document
+# dir    = ""               # set to read <dir>/<name>.toml files instead
 
 # Default HTTP plumbing shared by every embedder / agent that hits a
 # remote endpoint. Per-embedder / per-agent [network] blocks override
@@ -1266,55 +1262,45 @@ overlay_background = "#141620"
 "##;
 
 impl Config {
-    pub fn path() -> PathBuf {
-        if let Ok(p) = std::env::var("KLUDGE_CONFIG_PATH") {
-            return PathBuf::from(p);
-        }
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        home.join(".kludge").join("config.toml")
+    /// `$KLUDGE_CONFIG_PATH`, when set: an explicit config *file* that
+    /// wins over the store. For tests and isolated daemons only.
+    pub fn override_path() -> Option<PathBuf> {
+        std::env::var_os("KLUDGE_CONFIG_PATH")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
     }
 
-    pub fn load_or_default() -> (Self, Option<String>) {
-        let path = Self::path();
-        match Self::read(&path) {
-            Ok(out) => (
-                out.cfg,
-                if out.warnings.is_empty() {
-                    None
-                } else {
-                    Some(out.warnings.join("\n"))
-                },
-            ),
-            Err(LoadError::Missing) => match Self::write_default(&path) {
-                Ok(()) => (Self::default(), None),
-                Err(e) => (
-                    Self::default(),
-                    Some(format!("could not write default config: {e}")),
-                ),
-            },
-            Err(LoadError::Io(e)) => (
-                Self::default(),
-                Some(format!("could not read {}: {e}", path.display())),
-            ),
-            Err(LoadError::Parse(e)) => (
-                Self::default(),
-                Some(format!("invalid config {}: {e}", path.display())),
-            ),
+    /// Parse one document's text (no profile overlay), with the same
+    /// sanitizing the full load applies. `Err` is the deserializer's
+    /// message; `Ok` carries non-fatal warnings. A profile overlay is a
+    /// partial config, so it validates through this too.
+    pub fn from_toml_str(text: &str) -> Result<(Self, Vec<String>), String> {
+        let value: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
+        Self::from_value(value, Vec::new())
+    }
+
+    /// The full load over already-fetched text: parse `base`, then (when
+    /// a profile is selected via `$KLUDGE_PROFILE` or `[profile] active`)
+    /// deep-merge its overlay before deserializing. The overlay text comes
+    /// from `<[profile] dir>/<name>.toml` when `dir` is set explicitly,
+    /// else from `profile_text(name)` (the `profile:<name>` document).
+    /// Never fails: a broken base falls back to `Config::default()` with a
+    /// warning; profile failures are warnings and the base still loads.
+    pub fn load_from(
+        base: &str,
+        profile_text: &dyn Fn(&str) -> Result<Option<String>, String>,
+    ) -> (Self, Option<String>) {
+        match Self::merge_and_parse(base, profile_text) {
+            Ok((cfg, warnings)) => (cfg, (!warnings.is_empty()).then(|| warnings.join("\n"))),
+            Err(e) => (Self::default(), Some(format!("invalid config: {e}"))),
         }
     }
 
-    /// Read the base config, then (when a profile is selected via
-    /// `$KLUDGE_PROFILE` or `[profile] active`) deep-merge the matching
-    /// `<profile.dir>/<name>.toml` on top before deserialization. Profile
-    /// failures are non-fatal — surfaced as warnings, base config still
-    /// loads.
-    fn read(path: &Path) -> Result<LoadOutcome, LoadError> {
-        if !path.exists() {
-            return Err(LoadError::Missing);
-        }
-        let base_text = fs::read_to_string(path).map_err(|e| LoadError::Io(e.to_string()))?;
-        let mut value: toml::Value =
-            toml::from_str(&base_text).map_err(|e| LoadError::Parse(e.to_string()))?;
+    fn merge_and_parse(
+        base: &str,
+        profile_text: &dyn Fn(&str) -> Result<Option<String>, String>,
+    ) -> Result<(Self, Vec<String>), String> {
+        let mut value: toml::Value = toml::from_str(base).map_err(|e| e.to_string())?;
         let mut warnings: Vec<String> = Vec::new();
 
         // Profile selection: env var wins over [profile] active. Empty
@@ -1336,40 +1322,39 @@ impl Config {
             .unwrap_or_default();
 
         if let Some(name) = env_profile.or(cfg_profile_active) {
-            let dir = if cfg_profile_dir.is_empty() {
-                expand_tilde("~/.kludge/profiles")
+            let (label, text) = if cfg_profile_dir.is_empty() {
+                (format!("profile:{name}"), profile_text(&name))
             } else {
-                expand_tilde(&cfg_profile_dir)
+                let path = expand_tilde(&cfg_profile_dir).join(format!("{name}.toml"));
+                let text = fs::read_to_string(&path)
+                    .map(Some)
+                    .map_err(|e| e.to_string());
+                (path.display().to_string(), text)
             };
-            let profile_path = dir.join(format!("{name}.toml"));
-            match fs::read_to_string(&profile_path) {
-                Ok(text) => match toml::from_str::<toml::Value>(&text) {
+            match text {
+                Ok(Some(text)) => match toml::from_str::<toml::Value>(&text) {
                     Ok(overlay) => merge_value(&mut value, overlay),
-                    Err(e) => warnings
-                        .push(format!("invalid profile {}: {e}", profile_path.display())),
+                    Err(e) => warnings.push(format!("invalid profile {label}: {e}")),
                 },
-                Err(e) => warnings.push(format!(
-                    "profile overlay {} unreadable: {e}",
-                    profile_path.display()
+                Ok(None) => warnings.push(format!(
+                    "profile `{name}` has no overlay ({label} not found)"
                 )),
+                Err(e) => warnings.push(format!("profile overlay {label} unreadable: {e}")),
             }
         }
-
-        sanitize_which_key_delay(&mut value, &mut warnings);
-
-        let cfg: Config = value
-            .try_into()
-            .map_err(|e| LoadError::Parse(e.to_string()))?;
-        warnings.extend(cfg.editor.warnings());
-        Ok(LoadOutcome { cfg, warnings })
+        Self::from_value(value, warnings)
     }
 
-    fn write_default(path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, DEFAULT_TOML)?;
-        Ok(())
+    fn from_value(
+        mut value: toml::Value,
+        mut warnings: Vec<String>,
+    ) -> Result<(Self, Vec<String>), String> {
+        sanitize_which_key_delay(&mut value, &mut warnings);
+        let cfg: Config = value
+            .try_into()
+            .map_err(|e: toml::de::Error| e.to_string())?;
+        warnings.extend(cfg.editor.warnings());
+        Ok((cfg, warnings))
     }
 
     pub fn agent(&self, name: &str) -> Option<&AgentConfig> {
@@ -1431,17 +1416,6 @@ fn sanitize_which_key_delay(value: &mut toml::Value, warnings: &mut Vec<String>)
     ));
 }
 
-enum LoadError {
-    Missing,
-    Io(String),
-    Parse(String),
-}
-
-struct LoadOutcome {
-    cfg: Config,
-    warnings: Vec<String>,
-}
-
 /// Deep-merge `overlay` into `base`. Tables merge key-wise; everything else
 /// (scalars, arrays, datetimes) replaces wholesale. Array-merge semantics
 /// are intentionally not supported — config arrays are usually whole-list
@@ -1465,6 +1439,89 @@ fn merge_value(base: &mut toml::Value, overlay: toml::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_profiles(_: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// Plan test 3 (config half): the built-in default text parses to the
+    /// same config, warning-free.
+    #[test]
+    fn load_from_default_toml_is_clean() {
+        let (cfg, warn) = Config::load_from(DEFAULT_TOML, &no_profiles);
+        assert_eq!(warn, None);
+        let (direct, _) = Config::from_toml_str(DEFAULT_TOML).unwrap();
+        assert_eq!(
+            toml::Value::try_from(&cfg).unwrap(),
+            toml::Value::try_from(&direct).unwrap()
+        );
+        assert!(!cfg.agents.is_empty(), "DEFAULT_TOML ships agents");
+    }
+
+    #[test]
+    fn from_toml_str_rejects_bad_types_and_load_from_falls_back() {
+        let err = Config::from_toml_str("[editor]\ntab_width = \"x\"\n").unwrap_err();
+        assert!(
+            err.contains("tab_width") || err.contains("integer"),
+            "{err}"
+        );
+        let (cfg, warn) = Config::load_from("[editor]\ntab_width = \"x\"\n", &no_profiles);
+        assert!(warn.unwrap().starts_with("invalid config"));
+        assert_eq!(cfg.editor.tab_width, Config::default().editor.tab_width);
+    }
+
+    /// Plan test 4: a `profile:work` overlay merges exactly as the file
+    /// overlay did - tables key-wise, scalars replaced.
+    #[test]
+    fn profile_overlay_document_merges() {
+        if std::env::var_os("KLUDGE_PROFILE").is_some() {
+            return; // an ambient profile would win over [profile] active
+        }
+        let base = "[profile]\nactive = \"work\"\n\n[editor]\ntab_width = 8\nwrap = true\n\n[ui]\noverlay_background = \"#101010\"\n";
+        let lookup = |name: &str| -> Result<Option<String>, String> {
+            assert_eq!(name, "work");
+            Ok(Some(
+                "[editor]\ntab_width = 2\n\n[ui]\noverlay_background = \"none\"\n".into(),
+            ))
+        };
+        let (cfg, warn) = Config::load_from(base, &lookup);
+        assert_eq!(warn, None);
+        assert_eq!(cfg.editor.tab_width, 2, "overlay scalar wins");
+        assert!(
+            cfg.editor.wrap,
+            "base key the overlay doesn't name survives"
+        );
+        assert_eq!(cfg.ui.overlay_background, "none");
+
+        let (cfg, warn) = Config::load_from(base, &no_profiles);
+        assert!(warn.unwrap().contains("profile `work` has no overlay"));
+        assert_eq!(cfg.editor.tab_width, 8, "a missing overlay leaves the base");
+
+        let broken = |_: &str| -> Result<Option<String>, String> { Ok(Some("[[[".into())) };
+        let (cfg, warn) = Config::load_from(base, &broken);
+        assert!(warn.unwrap().contains("invalid profile profile:work"));
+        assert_eq!(cfg.editor.tab_width, 8);
+    }
+
+    #[test]
+    fn explicit_profile_dir_reads_files() {
+        if std::env::var_os("KLUDGE_PROFILE").is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kludge-profile-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("home.toml"), "[editor]\ntab_width = 3\n").unwrap();
+        let base = format!(
+            "[profile]\nactive = \"home\"\ndir = \"{}\"\n",
+            dir.display()
+        );
+        let never =
+            |_: &str| -> Result<Option<String>, String> { panic!("dir set: no store lookup") };
+        let (cfg, warn) = Config::load_from(&base, &never);
+        assert_eq!(warn, None);
+        assert_eq!(cfg.editor.tab_width, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn merge_value_overlays_scalars_and_tables() {

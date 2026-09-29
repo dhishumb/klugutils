@@ -188,8 +188,8 @@ flowchart TB
     main[kludge-core/main.rs<br/>terminal setup + run loop]
     app[kludge-core/app.rs<br/>App shell: tabs + chat + terminal + focus]
     runtime[kludge-core/runtime.rs<br/>tokio multi-thread runtime]
-    config[kludge-config<br/>~/.kludge/config.toml]
-    rules[kludge-core/rules.rs<br/>~/.kludge/rules.toml + project — incl. AST lints]
+    config[kludge-config<br/>the config document]
+    rules[kludge-core/rules.rs<br/>rules document + project file — incl. AST lints]
     storage[kludge-storage<br/>KvStore + VectorStore traits<br/>LanceStore impl + SledStore migrator]
     term[kludge-core/term.rs<br/>portable-pty + vt100 + tui-term]
 
@@ -314,8 +314,7 @@ Config files live next to the DB:
 
 | Path                                  | Purpose                            |
 | ------------------------------------- | ---------------------------------- |
-| `~/.kludge/config.toml`               | App config (chat / router / agents) |
-| `~/.kludge/rules.toml`                | User rules (system prompt + lints)  |
+| `~/.kludge/lance/` `config/docs`      | Config documents: config / keymaps / debug / rules / profile:<name> (+ `config/history`) |
 | `<repo>/.kludge/rules.toml`           | Project rules (override user)      |
 
 ## Threading model

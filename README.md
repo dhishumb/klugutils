@@ -184,8 +184,9 @@ features that need them.
 
 #### Recommended chat agents
 
-Configured in `~/.kludge/config.toml` after install. See
-`~/.kludge/agents.example/` for full templates.
+Configured in the `config` document (`kludge config edit`) after
+install. See [`docs/guides/agents.md`](docs/guides/agents.md) for full
+templates.
 
 | Agent kind   | When to use                                                          | Cost / model notes                              |
 | ------------ | -------------------------------------------------------------------- | ----------------------------------------------- |
@@ -276,12 +277,12 @@ tar xzf kludge-${VERSION}-${TRIPLE}.tar.gz
 cd kludge-${VERSION}-${TRIPLE}
 
 # 3. Install. Two modes — pick one:
-KLUDGE_BIN=./kludge ./scripts/install.sh            # first-time install (seeds ~/.kludge/)
-KLUDGE_BIN=./kludge ./scripts/install.sh --upgrade  # binary-only update (leaves config alone)
+KLUDGE_BIN=./kludge ./scripts/install.sh            # first-time install (prints next steps)
+KLUDGE_BIN=./kludge ./scripts/install.sh --upgrade  # binary-only update
 ```
 
 The install script puts `kludge` at `~/.local/bin/kludge` (no sudo).
-Override with `PREFIX=/usr/local` or `KLUDGE_CONFIG_DIR=…`.
+Override with `PREFIX=/usr/local`.
 
 Confirm:
 
@@ -298,9 +299,10 @@ kludge init
 ```
 
 The wizard mutates `DEFAULT_TOML` in place so the commented
-examples stay intact. Refuses if `~/.kludge/config.toml` already
-exists — pass `--force` to overwrite (the existing file is moved
-to `<path>.bak` first).
+examples stay intact, and saves the result as the `config` (and
+`profile:<name>`) document — no file is written. Refuses if the
+`config` document already holds your changes — pass `--force` to
+overwrite (the previous text stays in the document's history).
 
 ---
 
@@ -328,35 +330,34 @@ Override script behaviour:
 
 ```sh
 PREFIX=/usr/local      ./scripts/install.sh   # /usr/local/bin (needs sudo)
-KLUDGE_CONFIG_DIR=...  ./scripts/install.sh   # different config dir
 SKIP_BUILD=1           ./scripts/install.sh   # reuse target/release/kludge
 KLUDGE_SKIP_SERVER_STOP=1 ./scripts/install.sh # leave a running server alone
-./scripts/install.sh --upgrade                # skip config seeding (existing user)
+./scripts/install.sh --upgrade                # binary only, no next-steps text
 ./scripts/install.sh --help                   # all flags
 ```
 
 #### What `~/.kludge/` looks like after install
 
+The installer seeds nothing. The first server start creates:
+
 ```
 ~/.kludge/
-├── config.toml             live config (seeded from examples/config.default.toml on first install)
-├── keymaps.toml            optional — additive user keymap overrides
-├── debug.toml              optional — DAP [[launch]] entries
-├── rules.toml              optional — coder-loop rules (user-level)
-├── examples.README.md      index of everything in *.example/
-├── agents.example/         reference: chat-agent definitions (echo, ACP, ollama, broadcast, coder-loop)
-├── routing.example/        reference: router modes + [routes] patterns
-├── rules.example/          reference: rules.toml shape (regex + AST lints)
-├── lance/                  LanceDB store (auto-created on first launch)
+├── lance/                  LanceDB store: the config documents + everything else
+├── models/                 bundled embedding model (`kludge fetch-models`)
+├── run/                    server socket + pid (or $XDG_RUNTIME_DIR/kludge)
+├── server.log              daemon stdout/stderr
+├── imported/               pre-v3.8 *.toml files, moved here after their one-time import
 └── dap.log                 DAP + panic log (auto-created)
 ```
 
-`config.toml` is preserved across re-runs. `*.example/` directories
-are reference material — kludge only reads `config.toml` and
-`rules.toml` — so re-running the installer rewrites the examples to
-ship the latest snippets. The `lance/` store is the entire embedded
-database (HTTP collections, notes, coder index, transcripts,
-breakpoints, run records, …); auto-created on first launch.
+There is no config file. The config documents — `config`, `keymaps`,
+`debug`, `rules` and `profile:<name>` — are rows in `lance/`, each
+keeping its last 20 versions; edit them with `kludge config edit
+[doc]`, or `kludge config export [doc]` / `kludge config import <doc>
+<file>`, and `kludge config list` shows what's stored. A repo's own
+`<repo>/.kludge/rules.toml` stays a file. The `lance/` store is the
+entire embedded database (config, HTTP collections, notes, coder
+index, transcripts, breakpoints, run records, …).
 
 #### First-launch checklist
 
@@ -381,10 +382,10 @@ kludge
 !agent add a doc comment to the top of src/main.rs
 ```
 
-Edit `~/.kludge/config.toml` to wire your real agents (the bundled
+Run `kludge config edit` to wire your real agents (the bundled
 default points at the local ollama). See
-`~/.kludge/agents.example/` for a tour of options or copy a snippet
-from the "Recommended chat agents" table above.
+[`docs/guides/agents.md`](docs/guides/agents.md) for a tour of options
+or copy a snippet from the "Recommended chat agents" table above.
 
 ## First 10 minutes (guided tour)
 
@@ -442,7 +443,7 @@ plus `E:N W:N` counts in the status line.
 You need a configured git repo. The simplest config:
 
 ```toml
-# ~/.kludge/config.toml
+# kludge config edit
 [git]
 repos = ["~/source"]   # or wherever you keep code
 ```
@@ -470,8 +471,8 @@ Then:
 5. Press `Esc` to leave the input.
 6. While unfocused, press `\`. Chat collapses → normal → maximized.
 
-To wire up a real agent, edit `~/.kludge/config.toml` (the default
-file already has commented-out stubs), then `!reload` in chat. See
+To wire up a real agent, run `kludge config edit` (the default
+document already has commented-out stubs), then `!reload` in chat. See
 [`docs/guides/chat.md`](docs/guides/chat.md).
 
 ### 5. Inline terminal & process popup
@@ -867,7 +868,7 @@ screenful of the diff under the Status / Log cursor.
 | `P` / `p`            | Push / pull (`--ff-only`)               |
 | `H`                  | Open the PR popup (requires `gh`)       |
 
-Configure repos in `~/.kludge/config.toml`:
+Configure repos with `kludge config edit`:
 
 ```toml
 [git]
@@ -1132,15 +1133,15 @@ Default config ships with one in-process **echo** agent for plumbing
 tests. Real agents speak the Agent Client Protocol (ACP) — kludge
 spawns their binary and talks JSON-RPC 2.0 over stdio.
 
-Drop-in samples live in [`examples/agents/`](examples/agents/) — copy
-what you need into `~/.kludge/config.toml`:
+Drop-in samples live in [`docs/guides/agents.md`](docs/guides/agents.md)
+— paste what you need with `kludge config edit`:
 
-| File                                                                  | Use case                                            |
-| --------------------------------------------------------------------- | --------------------------------------------------- |
-| [`acp-agent.toml`](examples/agents/acp-agent.toml)                    | Generic ACP-over-stdio agent template               |
-| [`ollama-local.toml`](examples/agents/ollama-local.toml)              | Local LLM through an Ollama ACP shim                |
-| [`broadcast.toml`](examples/agents/broadcast.toml)                    | Two agents + fan-out + merge by vote                |
-| [`coder-loop.toml`](examples/agents/coder-loop.toml)                  | Wire planner / coder / reviewer for `!agent`        |
+| Sample         | Use case                                            |
+| -------------- | --------------------------------------------------- |
+| `acp-agent`    | Generic ACP-over-stdio agent template               |
+| `ollama-local` | Local LLM through an Ollama ACP shim                |
+| `broadcast`    | Two agents + fan-out + merge by vote                |
+| `coder-loop`   | Wire planner / coder / reviewer for `!agent`        |
 
 After editing the config:
 
@@ -1164,7 +1165,7 @@ After editing the config:
 | `!grep <pattern>`           | Run `rg` (or `grep -rn`); attach output               |
 | `!sh <cmd>`                 | Run `sh -c <cmd>`; attach `cmd / exit / stdout / stderr` |
 | `!ctx`                      | Dump active tab's context into the transcript         |
-| `!reload`                   | Re-read `~/.kludge/config.toml`                       |
+| `!reload`                   | Re-read the config documents                          |
 | `!cancel`                   | Send `session/cancel` to every live agent             |
 | `!save <name>` / `!load`    | Persist / restore transcripts                         |
 | `!apply [--yolo]`           | Execute the most recent plan (gates per-step on y/n)  |
@@ -1186,7 +1187,7 @@ Full reference: [`docs/guides/chat.md`](docs/guides/chat.md).
 ```sh
 ollama serve &
 ollama pull nomic-embed-text       # embedding model for the index
-# uncomment a real ACP agent in ~/.kludge/config.toml
+# uncomment a real ACP agent: kludge config edit
 cargo run
 # in chat (press i):
 !reload
@@ -1258,7 +1259,9 @@ opening it is instant.
 
 ## Configuration
 
-`~/.kludge/config.toml` is auto-created on first run. Common keys:
+The `config` document is created with defaults on first run; edit it
+with `kludge config edit` (validated before it is saved; the last 20
+versions are kept). Common keys:
 
 ```toml
 [chat]
@@ -1284,8 +1287,10 @@ description = "bounces input back; useful for plumbing tests"
 
 Override paths via:
 
-- `KLUDGE_CONFIG_PATH=…` — config location
-- `KLUDGE_DB_PATH=…`     — embedded database location
+- `KLUDGE_LANCE_PATH=…`  — embedded database location (config included)
+- `KLUDGE_CONFIG_PATH=…` — an override *file* that wins over the stored
+  `config` document (tests and isolated daemons; likewise
+  `KLUDGE_DEBUG_CONFIG` and `KLUDGE_RULES_PATH`)
 
 Full schema: [`docs/guides/config.md`](docs/guides/config.md).
 
@@ -1293,23 +1298,18 @@ Full schema: [`docs/guides/config.md`](docs/guides/config.md).
 
 | Path                            | What                                            |
 | ------------------------------- | ----------------------------------------------- |
-| `~/.kludge/config.toml`         | App config (chat, agents, routes, git repos)    |
-| `~/.kludge/rules.toml`          | Optional — coder-loop rules (user-level)        |
+| `~/.kludge/lance/`              | LanceDB store: the config documents (`config`, `keymaps`, `debug`, `rules`, `profile:<name>`, with history), HTTP, transcripts, workspaces, coder index, notes + `notes/images` blobs, `coder/runs` |
 | `<repo>/.kludge/rules.toml`     | Optional — coder-loop rules (project-level, checked in) |
-| `~/.kludge/keymaps.toml`        | Optional — additive user keymap overrides       |
-| `~/.kludge/debug.toml`          | Optional — DAP `[[launch]]` entries             |
-| `~/.kludge/examples.README.md`  | Index of everything in `*.example/`             |
-| `~/.kludge/agents.example/`     | Reference: chat-agent definitions               |
-| `~/.kludge/routing.example/`    | Reference: router modes + `[routes]` patterns   |
-| `~/.kludge/rules.example/`      | Reference: `rules.toml` shape                   |
-| `~/.kludge/lance/`              | LanceDB store (HTTP, transcripts, workspaces, coder index, notes + `notes/images` blobs, `coder/runs`) |
+| `~/.kludge/models/`             | Bundled embedding model (`kludge fetch-models`) |
+| `~/.kludge/run/`                | Server socket + pid                             |
+| `~/.kludge/server.log`          | Daemon stdout/stderr                            |
+| `~/.kludge/imported/`           | Pre-v3.8 `*.toml` files, moved here after their one-time import |
 | `~/.kludge/dap.log`             | DAP / panic log — first place to look when something misbehaves |
 
-`config.toml` and `lance/` are auto-created on first launch. The
-`*.example/` folders are only populated by the install script — if
-you ran `cargo run` without it, they won't exist; run
-`./scripts/install.sh` to drop them in (or read the snippets from
-[`examples/`](examples/) in the repo).
+`lance/` is auto-created on first launch; a config document you never
+saved loads its built-in default. Sample `[[agents]]` / routing / rules snippets are in
+[`docs/guides/agents.md`](docs/guides/agents.md) and
+[`docs/guides/rules.md`](docs/guides/rules.md).
 
 To inspect what's actually persisted, jump to the **DB tab** (tab 5)
 inside kludge — it's a read-only LanceDB browser that discovers
@@ -1360,7 +1360,7 @@ next launch. Don't delete it while kludge is running.
 
 ### Git tab says "no repos found"
 
-- `~/.kludge/config.toml` → `[git] repos = [...]` is empty or none of
+- `[git] repos = [...]` (`kludge config edit`) is empty or none of
   the listed paths actually contain a `.git`.
 - Hidden dirs, `node_modules`, `target`, `build` are skipped during
   the scan. If your repo is nested under one of those, point at it
@@ -1489,7 +1489,7 @@ Please include:
 5. **Logs**: relaunch with
    `RUST_BACKTRACE=1 RUST_LOG=kludge=debug,async_lsp=debug cargo run --release`
    and paste the relevant tail.
-6. **Config**: `~/.kludge/config.toml` if it's relevant. Redact API
+6. **Config**: `kludge config export` if it's relevant. Redact API
    keys.
 
 For visual / layout bugs, a terminal recording (`asciinema rec`) or a
@@ -1505,9 +1505,10 @@ screenshot of the broken state is gold.
 | [`docs/guides/chat.md`](docs/guides/chat.md)      | Chat pane + multi-agent setup                  |
 | [`docs/guides/coder.md`](docs/guides/coder.md)    | `!agent` coding-agent loop                     |
 | [`docs/guides/indexing.md`](docs/guides/indexing.md) | `!index` / `!search` repo RAG               |
-| [`docs/guides/rules.md`](docs/guides/rules.md)    | `rules.toml` schema                            |
+| [`docs/guides/rules.md`](docs/guides/rules.md)    | `rules` document / `rules.toml` schema         |
 | [`docs/guides/terminal.md`](docs/guides/terminal.md) | Inline shell terminal                       |
-| [`docs/guides/config.md`](docs/guides/config.md)  | Every key in `~/.kludge/config.toml`           |
+| [`docs/guides/config.md`](docs/guides/config.md)  | Every key in the `config` document             |
+| [`docs/guides/agents.md`](docs/guides/agents.md)  | Sample `[[agents]]` + routing config           |
 | [`docs/guides/keybindings.md`](docs/guides/keybindings.md) | One-page keybinding cheatsheet         |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)    | Module diagram, data flow                      |
 | [`docs/AGENTS.md`](docs/AGENTS.md)                | Multi-agent chat design + phased rollout       |

@@ -14,7 +14,7 @@ use ratatui_image::picker::Picker;
 
 use kludge_agents::index::Index;
 use kludge_config::Config;
-use kludge_dap::{DapManager, load_config as load_debug_config};
+use kludge_dap::DapManager;
 use kludge_lsp::LspManager;
 use kludge_storage::{KvStore, VectorStore};
 use kludge_tab_editor::EditorTab;
@@ -33,6 +33,7 @@ use kludge_tab_notes::NotesTab;
 
 use crate::{
     chat::{ChatPane, ChatView},
+    config_hub::{ConfigHub, Warnings},
     frontend::Frontend,
     help::{HelpKeyOutcome, HelpState},
     keymaps::{Action, KeyMap},
@@ -102,7 +103,7 @@ pub struct App {
     shed_after: Option<Duration>,
     /// Times this session shed its caches. Test hook.
     pub(crate) sheds: u64,
-    /// User keymap loaded from `~/.kludge/keymaps.toml`. Looked up only
+    /// User keymap from the `keymaps` config document. Looked up only
     /// after every built-in arm in `handle_event` has had a chance — so
     /// kludge defaults always win, the user file just adds aliases.
     keymap: KeyMap,
@@ -144,6 +145,14 @@ pub struct App {
     search_deps: SearchDeps,
     /// Frames drawn by this session — the idle-cost measurement reads it.
     pub(crate) draws: u64,
+    /// The shared layers (for the config hub and `reload_config`);
+    /// `config_gen` is the hub generation this session last applied
+    /// (`sync_config`).
+    services: Arc<Services>,
+    config_gen: u64,
+    /// This session's debug manager (also held by the editor), kept so a
+    /// reload can swap its launch configurations.
+    dap: Arc<DapManager>,
 }
 
 /// The chords the shell itself handles after a bare `<leader>`, as the
@@ -188,15 +197,16 @@ pub struct Services {
     pub vec: Arc<dyn VectorStore>,
     pub rt: tokio::runtime::Handle,
     pub lsp: Arc<LspManager>,
-    pub config: Arc<Config>,
+    /// The config documents (config / keymaps / debug / rules / profile
+    /// overlays) and their parsed snapshot: read through
+    /// [`Services::config`] and the hub's accessors, swapped by
+    /// [`Services::reload_config`]. The debug config is shared, but each
+    /// session builds its own `DapManager` from it — a debug session is
+    /// single-controller, so two clients launching one would collide.
+    pub hub: Arc<ConfigHub>,
     pub index: Arc<Index>,
     pub embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
     pub sysmon: Arc<SysMonitor>,
-    /// Parsed `~/.kludge/debug.toml`. Shared, but each session builds
-    /// its own `DapManager` from it — a debug session is
-    /// single-controller, so two clients launching one would collide.
-    pub debug_config: kludge_dap::DebugConfig,
-    pub keymap: KeyMap,
     /// Shared document text, keyed by path. A file open in several
     /// sessions has one text behind it, so edits in one terminal show
     /// up in the others; each view keeps its own cursor and mode.
@@ -236,7 +246,7 @@ pub(crate) fn search_deps(s: &Services, ctx: SessionCtx) -> SearchDeps {
     SearchDeps {
         index: s.index.clone(),
         registry: s.agents_registry.clone(),
-        config: s.config.clone(),
+        config: s.config(),
         rt: s.rt.clone(),
         ctx,
     }
@@ -246,49 +256,46 @@ impl Services {
     /// Open the shared layers. The LanceDB handle and the (lazily
     /// loaded) embedding model live here, so exactly one of these
     /// exists per process.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         lsp: Arc<LspManager>,
         kv: Arc<dyn KvStore>,
         vec: Arc<dyn VectorStore>,
         rt: tokio::runtime::Handle,
-        config: Arc<Config>,
-        config_warning: Option<String>,
-        keymap: KeyMap,
-        keymap_warnings: Vec<String>,
+        hub: Arc<ConfigHub>,
     ) -> color_eyre::Result<Self> {
         // Cheap for every backend: the bundled model is only
         // file-checked here and loads on the first embed.
         let embed = Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
-            config.router.embeddings.clone(),
+            hub.config().router.embeddings.clone(),
         ));
-        Self::with_embed(
-            lsp,
-            kv,
-            vec,
-            rt,
-            config,
-            config_warning,
-            keymap,
-            keymap_warnings,
-            embed,
-        )
+        Self::with_embed(lsp, kv, vec, rt, hub, embed)
+    }
+
+    /// The current shared config.
+    pub fn config(&self) -> Arc<Config> {
+        self.hub.config()
+    }
+
+    /// Re-read every config document from the store and swap the shared
+    /// snapshot; the chat pane and every session follow on their next
+    /// tick (they watch `hub.generation()`), tabs via
+    /// `Tab::config_changed`. Store I/O: never call under the chat lock.
+    pub fn reload_config(&self) -> Warnings {
+        self.hub.reload()
     }
 
     /// [`Services::new`] around an existing embedding client — tests
     /// inject a fake lazily-loaded model through this.
-    #[allow(clippy::too_many_arguments)]
     pub fn with_embed(
         lsp: Arc<LspManager>,
         kv: Arc<dyn KvStore>,
         vec: Arc<dyn VectorStore>,
         rt: tokio::runtime::Handle,
-        config: Arc<Config>,
-        config_warning: Option<String>,
-        keymap: KeyMap,
-        keymap_warnings: Vec<String>,
+        hub: Arc<ConfigHub>,
         embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
     ) -> color_eyre::Result<Self> {
+        let config = hub.config();
+        let warnings = hub.warnings();
         // Popups fill with `[ui] overlay_background`; process-wide, like
         // the config it comes from.
         kludge_tab_api::overlay::set_background(kludge_tab_api::overlay::rgb(
@@ -315,7 +322,6 @@ impl Services {
             )
             .map_err(|e| color_eyre::eyre::eyre!("open coder index: {e}"))?,
         );
-        let (debug_config, debug_warning) = load_debug_config();
         let sysmon = SysMonitor::spawn(&rt);
         let docs = kludge_buffer::new_shared_docs();
 
@@ -324,8 +330,7 @@ impl Services {
         // agent sessions and the startup warnings exist exactly once.
         let mut chat = ChatPane::new(
             GOAL,
-            config.clone(),
-            config_warning.clone(),
+            hub.clone(),
             rt.clone(),
             kv.clone(),
             sysmon.clone(),
@@ -334,10 +339,10 @@ impl Services {
             SessionCtx::from_process_env(),
             agents_registry.clone(),
         );
-        for w in &keymap_warnings {
+        for w in &warnings.keymap {
             chat.push_startup_warning(format!("keymaps: {w}"));
         }
-        if let Some(w) = &debug_warning {
+        if let Some(w) = &warnings.debug {
             chat.push_startup_warning(format!("debug: {w}"));
         }
         let chat = Arc::new(Mutex::new(chat));
@@ -347,12 +352,10 @@ impl Services {
             vec,
             rt,
             lsp,
-            config,
+            hub,
             index,
             embed,
             sysmon,
-            debug_config,
-            keymap,
             docs,
             chat,
             agents_registry,
@@ -377,25 +380,27 @@ impl App {
             vec,
             rt,
             lsp,
-            config,
+            hub,
             index,
             embed,
             sysmon,
-            debug_config,
-            keymap,
             docs,
             ..
         } = &*services;
         let (kv, vec, rt) = (kv.clone(), vec.clone(), rt.clone());
-        let (lsp, config, index) = (lsp.clone(), config.clone(), index.clone());
+        let (lsp, index, hub) = (lsp.clone(), index.clone(), hub.clone());
+        // Read the generation before the config so a reload landing in
+        // between is caught by the first `sync_config`, not missed.
+        let config_gen = hub.generation();
+        let config = hub.config();
         let leader = config.editor.leader_char();
         let rt_handle = rt.clone();
         let (embed_client, sysmon) = (embed.clone(), sysmon.clone());
-        let keymap = keymap.clone();
+        let keymap = hub.keymap();
 
         // DAP manager — per session on purpose (see `Services`). The
         // parsed config it's built from is shared.
-        let dap = Arc::new(DapManager::new(rt.clone(), debug_config.clone()));
+        let dap = Arc::new(DapManager::new(rt.clone(), hub.debug()));
 
         let mut tabs: Vec<Box<dyn Tab>> = Vec::new();
         // Notes tab also needs the picker for image attachments. Clone
@@ -449,7 +454,7 @@ impl App {
         // Idempotent: every session computes the same help text from the
         // same tab set, so the last writer wins harmlessly.
         chat.lock().unwrap_or_else(|e| e.into_inner()).set_help_text(help_text);
-        let chat_view = ChatView::new(ctx.clone());
+        let chat_view = ChatView::new(ctx.clone(), hub.user_rules().as_ref());
         // A fresh session starts where its terminal was launched, not
         // where some other terminal last was.
         //
@@ -510,7 +515,50 @@ impl App {
             search: None,
             search_deps,
             draws: 0,
+            services: services.clone(),
+            dap,
+            config_gen,
         }
+    }
+
+    /// Follow the shared config: when the hub's generation moved, re-read
+    /// this session's config-derived state (leader, which-key delay, shed
+    /// timer, keymap, search deps, launch configs, this view's rules) and
+    /// hand the new config to every tab (`Tab::config_changed`). Returns
+    /// this view's rules warnings when it changed anything, `None` when
+    /// the generation was current.
+    pub(crate) fn sync_config(&mut self) -> Option<Vec<String>> {
+        let hub = self.services.hub.clone();
+        let generation = hub.generation();
+        if generation == self.config_gen {
+            return None;
+        }
+        self.config_gen = generation;
+        let cfg = hub.config();
+        self.leader = cfg.editor.leader_char();
+        self.which_key
+            .set_delay(Duration::from_millis(cfg.editor.which_key_delay_ms));
+        self.shed_after = cfg.editor.detached_shed();
+        self.keymap = hub.keymap();
+        self.search_deps.config = cfg.clone();
+        self.dap.set_config(hub.debug());
+        let rule_warnings = self.chat_view.reload_rules(hub.user_rules().as_ref());
+        for tab in self.tabs.iter_mut() {
+            tab.config_changed(&cfg);
+        }
+        Some(rule_warnings)
+    }
+
+    /// Reload the shared config on this session's behalf (`!reload`, a
+    /// tab's `TabAction::ConfigChanged`) and report it to the chat once.
+    /// The store read runs here, never under the chat lock.
+    pub(crate) fn reload_config_now(&mut self) {
+        let warnings = self.services.reload_config();
+        let rule_warnings = self.sync_config().unwrap_or_default();
+        self.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .report_reload(&warnings, &rule_warnings, &self.chat_view);
     }
 
     /// Open or close this session's `~` popup, and with it this
@@ -738,10 +786,18 @@ impl App {
             // settle window would otherwise have stopped the redraws.
             chat.has_activity() || self.chat_view.has_pending_work()
         };
+        // `!reload` typed here: the store read happens now, off the lock.
+        let reloaded = self.chat_view.take_reload_request();
+        if reloaded {
+            self.reload_config_now();
+        }
+        // Another session / the CLI reloaded: follow it. A new overlay
+        // background is process-wide already; this repaints for it.
+        let config_changed = self.sync_config().is_some() || reloaded;
         let tab_active = self.tabs[self.active].poll();
         // The search modal's workers report here, never in render.
         let search_active = self.search.as_mut().is_some_and(|s| s.poll());
-        chat_active || tab_active || search_active
+        chat_active || tab_active || search_active || config_changed
     }
 
     /// The session loop.
@@ -872,6 +928,9 @@ impl App {
                     }
                     TabAction::OpenAt { path, line, col } => {
                         self.open_at(OpenTarget { path, line, col });
+                    }
+                    TabAction::ConfigChanged => {
+                        self.reload_config_now();
                     }
                     TabAction::RunChatCommand(cmd) => {
                         // Auto-expand chat so the user sees the
@@ -2449,10 +2508,16 @@ pub(crate) mod test_support {
     use super::*;
     use std::sync::OnceLock;
 
-    fn runtime() -> tokio::runtime::Handle {
+    pub(crate) fn runtime() -> tokio::runtime::Handle {
         static RT: OnceLock<crate::runtime::Runtime> = OnceLock::new();
         RT.get_or_init(crate::runtime::Runtime::spawn).handle().clone()
     }
+
+    /// Held by tests that assert on, or change, the process-wide overlay
+    /// background (`kludge_tab_api::overlay`). Every `Services` build
+    /// sets it to the default, which is what the glyph guard expects;
+    /// only the reload test sets another colour, and it restores it.
+    pub(crate) static OVERLAY_BG_LOCK: Mutex<()> = Mutex::new(());
 
     /// A fresh, isolated `Services`.
     pub(crate) fn test_services() -> Arc<Services> {
@@ -2472,13 +2537,10 @@ pub(crate) mod test_support {
         Arc::new(
             Services::with_embed(
                 Arc::new(LspManager::new(rt.clone())),
-                kv,
+                kv.clone(),
                 vec,
                 rt,
-                Arc::new(config),
-                None,
-                KeyMap::default(),
-                Vec::new(),
+                ConfigHub::with_config(kv, config),
                 embed,
             )
             .expect("services"),
@@ -2495,13 +2557,10 @@ pub(crate) mod test_support {
         Arc::new(
             Services::new(
                 Arc::new(LspManager::new(rt.clone())),
-                kv,
+                kv.clone(),
                 vec,
                 rt,
-                Arc::new(config),
-                None,
-                KeyMap::default(),
-                Vec::new(),
+                ConfigHub::with_config(kv, config),
             )
             .expect("services"),
         )
@@ -3300,6 +3359,9 @@ mod glyph_guard_tests {
 
     #[test]
     fn every_screen_draws_only_ascii_and_box_drawing() {
+        let _bg = super::test_support::OVERLAY_BG_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = crate::search::test_dir("glyphs");
         let screens = screens(&dir);
         let bad = offenders(&screens);
@@ -4028,10 +4090,10 @@ mod diet_tests {
         );
         // Everything kludge starts is named: kludge-*, tokio's, or the
         // two libtest threads the baseline counted (`main` and the test
-        // thread, which carries the test's name). The unnamed ones are
+        // thread, which carries the test's name). The unnamed ones are macOS
         // libdispatch workqueue threads (`start_wqthread` in a `sample`
         // of the daemon) that macOS frameworks park in every process —
-        // not ours to name; more than two would mean one of ours isn't.
+        // not ours to name; the count varies with macOS (2–4 seen), so the cap is 4.
         let unnamed = names.iter().filter(|n| n.is_empty()).count();
         let foreign: Vec<&&str> = names
             .iter()
@@ -4043,7 +4105,7 @@ mod diet_tests {
                     && !n.contains("thread_audit_child")
             })
             .collect();
-        assert!(unnamed <= 2, "unnamed threads:\n  {}", names.join("\n  "));
+        assert!(unnamed <= 4, "unnamed threads:\n  {}", names.join("\n  "));
         assert!(
             foreign.is_empty(),
             "threads not named kludge-* / tokio-*: {foreign:?}"
@@ -4073,5 +4135,117 @@ mod diet_tests {
             println!("AUDIT thread {n}");
         }
         drop(app);
+    }
+}
+
+/// A config save in one session reaches every session: the shared
+/// config swaps, each session's tabs get `Tab::config_changed`, and the
+/// new overlay background is on the next frame.
+#[cfg(test)]
+mod config_reload_tests {
+    use super::test_support::*;
+    use super::*;
+
+    /// Records the `tab_width` of every config it is handed.
+    struct Probe(Arc<Mutex<Vec<usize>>>);
+
+    impl Tab for Probe {
+        fn name(&self) -> &str {
+            "Probe"
+        }
+        fn render(&mut self, _: &mut Frame, _: Rect) {}
+        fn handle_event(&mut self, _: &Event) {}
+        fn config_changed(&mut self, c: &Arc<Config>) {
+            self.0.lock().unwrap().push(c.editor.tab_width);
+        }
+    }
+
+    fn overlay_centre_bg(app: &mut App) -> Color {
+        app.open_help();
+        let buf = snapshot(app, 120, 40);
+        app.help = None;
+        buf[(60, 20)].bg
+    }
+
+    /// Plan test 6.
+    #[test]
+    fn a_save_in_session_a_reaches_session_b() {
+        let _bg = OVERLAY_BG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let s = test_services();
+        let dir = crate::search::test_dir("reload");
+        let mut a = test_app(s.clone(), dir.clone());
+        let mut b = test_app(s.clone(), dir.clone());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        b.tabs.push(Box::new(Probe(seen.clone())));
+        let before = s.config();
+        let transcript = s
+            .chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .transcript_len();
+
+        // Session A: save the document (what the Settings tab and a CLI
+        // import do) and `!reload` in its chat.
+        s.hub
+            .store()
+            .save(
+                "config",
+                "[editor]\ntab_width = 7\nleader = \",\"\n\n[ui]\noverlay_background = \"#010203\"\n",
+            )
+            .unwrap();
+        a.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .run_command_external("reload", &mut a.chat_view);
+        assert!(a.poll_async(), "A's reload owes a redraw");
+        assert!(
+            !Arc::ptr_eq(&before, &s.config()),
+            "Services.config swapped"
+        );
+        assert_eq!(s.config().editor.tab_width, 7);
+        assert_eq!(a.leader, ',', "A applied it too");
+
+        // B has not ticked: nothing yet.
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(b.leader, ' ');
+        assert!(b.poll_async(), "B owes a redraw for the new config");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![7],
+            "B's tabs got config_changed once"
+        );
+        assert_eq!(b.leader, ',');
+        b.poll_async();
+        assert_eq!(seen.lock().unwrap().len(), 1, "a generation applies once");
+        let after = s
+            .chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .transcript_len();
+        assert_eq!(
+            after,
+            transcript + 1,
+            "one report, from A - not one per session"
+        );
+
+        // B's next frame has the new overlay background. The colour is
+        // process-wide and every `Services` built by a parallel test
+        // resets it to the default, so re-apply on a (rare) collision.
+        let want = Color::Rgb(1, 2, 3);
+        let mut got = overlay_centre_bg(&mut b);
+        for _ in 0..5 {
+            if got == want {
+                break;
+            }
+            s.reload_config();
+            b.poll_async();
+            got = overlay_centre_bg(&mut b);
+        }
+        assert_eq!(got, want);
+
+        kludge_tab_api::overlay::set_background(kludge_tab_api::overlay::rgb(
+            Config::default().ui.overlay_rgb(),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,6 +6,8 @@ description = "Shared types between the kludge app shell and every tab crate"
 license = "MIT"
 
 [dependencies]
+# Only for `Tab::config_changed`'s argument type; serde + toml, in-repo.
+kludge-config = { path = "../kludge-config" }
 crossterm = "0.29.0"
 ratatui = "0.30.0"
 serde_json = "1.0.149"

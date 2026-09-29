@@ -5,20 +5,20 @@
 //! - `kludge models refresh <agent>` — query the agent's models
 //!   endpoint and print discovered ids in a copy-paste-ready TOML
 //!   `models = [...]` block. The user pastes the ids they want into
-//!   `~/.kludge/config.toml` and edits multipliers/tiers/aliases
+//!   the `config` document and edits multipliers/tiers/aliases
 //!   manually — discovery doesn't overwrite the config file because
 //!   the cost metadata is human knowledge, not an API field.
 
 use std::time::Duration;
 
 use color_eyre::eyre::eyre;
-use kludge_config::{AgentConfig, Config, NetworkConfig};
+use kludge_config::{AgentConfig, NetworkConfig};
 
 pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = &args[args.len().min(1)..];
     match sub {
-        "list" => list_models(),
+        "list" => list_models(rt),
         "refresh" => match rest.first() {
             Some(name) => refresh_models(rt, name),
             None => Err(eyre!("usage: kludge models refresh <agent>")),
@@ -48,8 +48,8 @@ fn print_help() {
     );
 }
 
-fn list_models() -> color_eyre::Result<()> {
-    let (cfg, warn) = Config::load_or_default();
+fn list_models(rt: tokio::runtime::Handle) -> color_eyre::Result<()> {
+    let (cfg, warn) = crate::config_cmd::cli_config(rt)?;
     if let Some(w) = warn {
         eprintln!("models: config warning - {w}");
     }
@@ -104,7 +104,7 @@ fn list_models() -> color_eyre::Result<()> {
 }
 
 fn refresh_models(rt: tokio::runtime::Handle, name: &str) -> color_eyre::Result<()> {
-    let (cfg, warn) = Config::load_or_default();
+    let (cfg, warn) = crate::config_cmd::cli_config(rt.clone())?;
     if let Some(w) = warn {
         eprintln!("models: config warning - {w}");
     }

@@ -2836,7 +2836,7 @@ fn build_repo_error(config: &Config, repos: &[Repo]) -> Option<String> {
     }
     if config.git.repos.is_empty() {
         return Some(
-            "No repos configured. Set [git] repos = [\"~/source\", ...] in ~/.kludge/config.toml."
+            "No repos configured. Set [git] repos = [\"~/source\", ...] with `kludge config edit`."
                 .into(),
         );
     }
@@ -2849,6 +2849,30 @@ fn build_repo_error(config: &Config, repos: &[Repo]) -> Option<String> {
 impl Tab for GitTab {
     fn name(&self) -> &str {
         "Git"
+    }
+
+    /// Live: `[git] repos` is re-scanned, keeping the selected repo when
+    /// it is still listed. Agent roles apply to the next draft.
+    fn config_changed(&mut self, config: &Arc<Config>) {
+        self.config = config.clone();
+        let selected = self
+            .repo_idx
+            .and_then(|i| self.repos.get(i))
+            .map(|r| r.path.clone());
+        self.repos = discover_repos(&self.config.git.repos);
+        self.error = build_repo_error(&self.config, &self.repos);
+        let keep = selected.and_then(|p| self.repos.iter().position(|r| r.path == p));
+        // The selected repo is gone (or there was none): the new first
+        // one needs its first refresh.
+        let refresh = keep.is_none() && !self.repos.is_empty();
+        self.repo_idx = keep.or((!self.repos.is_empty()).then_some(0));
+        if refresh {
+            self.dispatch(GitOp::Refresh);
+        }
+        self.last_status_msg = Some(format!(
+            "config reloaded: {} repo(s) from [git] repos",
+            self.repos.len()
+        ));
     }
 
     fn role(&self) -> TabRole {
@@ -5272,7 +5296,7 @@ fn render_error(frame: &mut Frame, area: Rect, msg: &str) {
         )),
         Line::raw(""),
         Line::from(Span::styled(
-            "Add roots under [git] in ~/.kludge/config.toml, then press `r` to rescan.",
+            "Add roots under [git] with `kludge config edit`, then press `r` to rescan.",
             Style::default().fg(Color::DarkGray),
         )),
     ];

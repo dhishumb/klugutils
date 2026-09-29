@@ -30,7 +30,8 @@ use kludge_agents::{AgentEvent, AgentManager, Usage};
 use kludge_storage::KvStore;
 
 use kludge_config::Config;
-use crate::rules::{Rules, Severity};
+use crate::config_hub::ConfigHub;
+use crate::rules::{Rules, Severity, UserRules};
 use kludge_tab_api::{Attachment, ChatContext, SessionCtx};
 
 const TREE_TRANSCRIPTS: &str = "chat/transcripts";
@@ -130,14 +131,19 @@ pub struct ChatView {
     /// typed them, not against whichever one happened to start the
     /// server.
     ctx: SessionCtx,
+
+    /// `!reload` typed in *this* terminal: the session loop reloads the
+    /// shared config off the chat lock (store I/O) and reports back here.
+    reload_requested: bool,
 }
 
 impl ChatView {
-    pub fn new(ctx: SessionCtx) -> Self {
+    /// `user_rules` is the `rules` document's text (from the config hub).
+    pub fn new(ctx: SessionCtx, user_rules: Option<&UserRules>) -> Self {
         // Parse warnings are surfaced by `!rules` on demand; the shared
         // pane already reports them once at startup for the server's
         // own directory.
-        let (rules, _warnings) = Rules::load(&ctx);
+        let (rules, _warnings) = Rules::load(&ctx, user_rules);
         Self {
             rules,
             ctx,
@@ -145,6 +151,20 @@ impl ChatView {
             auto_follow: true,
             ..Default::default()
         }
+    }
+
+    /// Re-merge this view's rules after a config reload: the new user
+    /// document plus this terminal's project file. Returns the warnings
+    /// for the caller to report (only the session that asked does).
+    pub fn reload_rules(&mut self, user_rules: Option<&UserRules>) -> Vec<String> {
+        let (rules, warnings) = Rules::load(&self.ctx, user_rules);
+        self.rules = rules;
+        warnings
+    }
+
+    /// Whether this view asked for `!reload` since the last call.
+    pub fn take_reload_request(&mut self) -> bool {
+        std::mem::take(&mut self.reload_requested)
     }
 
     /// Queue `a` as context for this session's next turn. Per view, so
@@ -177,6 +197,10 @@ pub struct ChatPane {
     agents: AgentManager,
     config: Arc<Config>,
     config_warning: Option<String>,
+    /// The server's config documents. The pane follows
+    /// `hub.generation()` on its tick (`sync_config`).
+    hub: Arc<ConfigHub>,
+    config_gen: u64,
 
     active_broadcast: Option<BroadcastTurn>,
     muted: BTreeSet<String>,
@@ -541,8 +565,7 @@ enum Entry {
 impl ChatPane {
     pub fn new(
         goal: &str,
-        config: Arc<Config>,
-        config_warning: Option<String>,
+        hub: Arc<ConfigHub>,
         rt: Handle,
         kv: Arc<dyn KvStore>,
         sysmon: Arc<crate::sysmon::SysMonitor>,
@@ -559,6 +582,9 @@ impl ChatPane {
         // Ask mode so both resolve the same kinds.
         registry: Arc<kludge_agents::AgentRegistry>,
     ) -> Self {
+        let config = hub.config();
+        let config_warning = hub.warnings().config;
+        let config_gen = hub.generation();
         let agents = AgentManager::with_registry(
             config.clone(),
             rt.clone(),
@@ -568,7 +594,7 @@ impl ChatPane {
         let coder = Coder::new(config.clone());
         // Bootstrap load only for its parse warnings. Behaviour uses the
         // per-view rules (see `ChatView::rules`).
-        let (_, rule_warnings) = Rules::load(&ctx);
+        let (_, rule_warnings) = Rules::load(&ctx, hub.user_rules().as_ref());
         let mut transcript: Vec<Entry> = Vec::new();
         if let Some(w) = &config_warning {
             transcript.push(Entry::Error(format!("config: {w}")));
@@ -590,6 +616,8 @@ impl ChatPane {
             agents,
             config,
             config_warning,
+            hub,
+            config_gen,
             active_broadcast: None,
             muted: BTreeSet::new(),
             next_turn_id: 1,
@@ -674,6 +702,12 @@ impl ChatPane {
     /// for things like keymap-parse failures that should be surfaced
     /// without blocking startup. Same visual style as config / rules
     /// warnings (red `Error` entry).
+    /// Append a system line to the shared transcript (every attached
+    /// session sees it) — for server-side events like a CLI config import.
+    pub fn push_system(&mut self, msg: String) {
+        self.transcript.push(Entry::System(msg));
+    }
+
     pub fn push_startup_warning(&mut self, msg: String) {
         // Insert above the "<wordmark> chat ready ·" system line if it's
         // already there, so warnings cluster at the top of the
@@ -710,6 +744,7 @@ impl ChatPane {
     /// any are attached at all). The app loop calls this once per
     /// iteration, before drawing.
     pub fn tick(&mut self, view: &mut ChatView) {
+        self.sync_config();
         self.drain_agent_events();
         self.drain_apply();
         self.drain_ctx_jobs(view);
@@ -1554,7 +1589,7 @@ impl ChatPane {
         } = prepared;
         if targets.is_empty() {
             self.transcript.push(Entry::Error(
-                "no agents configured - edit ~/.kludge/config.toml then !reload".into(),
+                "no agents configured - `kludge config edit` then !reload".into(),
             ));
             return;
         }
@@ -1795,7 +1830,7 @@ impl ChatPane {
             ("attach", "queue a file / range / text as next-turn context"),
             ("detach", "clear queued attachments"),
             ("ctx", "dump the next-turn context preview"),
-            ("reload", "re-read ~/.kludge/config.toml live"),
+            ("reload", "re-read the config documents live"),
             ("reset", "reset the conversation buffer"),
             ("apply", "apply the last fenced code block"),
             ("strategy", "show / set the apply-block strategy"),
@@ -3860,21 +3895,19 @@ impl ChatPane {
 
     fn cmd_rules(&mut self, rest: &[&str], view: &mut ChatView) {
         if rest.first() == Some(&"reload") {
-            let (r, warnings) = Rules::load(&view.ctx);
+            let warnings = view.reload_rules(self.hub.user_rules().as_ref());
             for w in &warnings {
                 self.transcript.push(Entry::Error(format!("rules: {w}")));
             }
-            view.rules = r;
         }
         if view.rules.sources.is_empty() {
             self.transcript.push(Entry::System(
-                "no rules.toml found | ~/.kludge/rules.toml or <repo>/.kludge/rules.toml".into(),
+                "no rules loaded | `kludge config edit rules` or <repo>/.kludge/rules.toml".into(),
             ));
             return;
         }
         for p in &view.rules.sources {
-            self.transcript
-                .push(Entry::System(format!("source: {}", p.display())));
+            self.transcript.push(Entry::System(format!("source: {p}")));
         }
         self.transcript.push(Entry::System(format!(
             "{} text rule(s) across {} section(s); {} lint(s)",
@@ -4347,7 +4380,7 @@ impl ChatPane {
             "  @@                 ┗━ toggle sticky mode (attachments survive across turns)",
             "  @?                 ┗━ show picker help",
             "!ctx                 dump the active tab's ChatContext",
-            "!reload              re-read ~/.kludge/config.toml",
+            "!reload              re-read the config documents",
             "!reset [all]         tear down current (or every) session",
             "!apply [--yolo]      execute the most recent plan (y/n per step unless --yolo)",
             "!strategy <name>     first-good | vote | none | auto (broadcast merge)",
@@ -4805,7 +4838,7 @@ impl ChatPane {
         let listing = self.agents.list();
         if listing.is_empty() {
             self.transcript.push(Entry::System(
-                "no agents configured - edit ~/.kludge/config.toml".into(),
+                "no agents configured - `kludge config edit`".into(),
             ));
             return;
         }
@@ -4973,24 +5006,48 @@ impl ChatPane {
         }
     }
 
+    /// `!reload`: the store read happens off the chat lock, in this
+    /// session's loop (`App::poll_async`), which then calls
+    /// [`ChatPane::report_reload`].
     fn cmd_reload(&mut self, view: &mut ChatView) {
-        let (cfg, warn) = Config::load_or_default();
-        let cfg = Arc::new(cfg);
-        kludge_tab_api::overlay::set_background(kludge_tab_api::overlay::rgb(cfg.ui.overlay_rgb()));
+        view.reload_requested = true;
+    }
+
+    /// Follow the hub: when its generation moved (any session's
+    /// `!reload`, a CLI `config import`, a Settings-tab save), swap the
+    /// config into the agents / coder / router. In-memory only — the hub
+    /// already did the store read. Returns whether anything changed.
+    pub fn sync_config(&mut self) -> bool {
+        let generation = self.hub.generation();
+        if generation == self.config_gen {
+            return false;
+        }
+        self.config_gen = generation;
+        let cfg = self.hub.config();
         self.config = cfg.clone();
-        self.config_warning = warn.clone();
+        self.config_warning = self.hub.warnings().config;
         self.agents.replace_config(cfg.clone());
         self.coder.replace_config(cfg);
         self.refresh_embeddings();
-        if let Some(w) = warn {
-            self.transcript
-                .push(Entry::Error(format!("config: {w}")));
+        true
+    }
+
+    /// Report a reload to the transcript, once, from the session that
+    /// caused it: `warnings` from the hub, `rule_warnings` from this
+    /// view's re-merged rules.
+    pub fn report_reload(
+        &mut self,
+        warnings: &crate::config_hub::Warnings,
+        rule_warnings: &[String],
+        view: &ChatView,
+    ) {
+        self.sync_config();
+        for w in warnings.lines() {
+            self.transcript.push(Entry::Error(w));
         }
-        let (rules, rule_warnings) = Rules::load(&view.ctx);
-        for w in &rule_warnings {
+        for w in rule_warnings {
             self.transcript.push(Entry::Error(format!("rules: {w}")));
         }
-        view.rules = rules;
         let default = self.config.default_agent().unwrap_or_else(|| "(none)".into());
         self.transcript.push(Entry::System(format!(
             "config reloaded | default agent: {default} | router: {} | {} rule(s) | {} lint(s)",

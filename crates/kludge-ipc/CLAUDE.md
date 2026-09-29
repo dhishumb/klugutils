@@ -23,10 +23,34 @@ tab crate touches the terminal directly — every tab draws into a
 ratatui `Frame`. The server points that at a [`WireBackend`] and ships
 the resulting cell diffs.
 
+## Handshake (protocol v5)
+
+```
+client                                   server
+  Hello { protocol, cwd, shell, attach } ->
+                                         <- Welcome { sessions, client: ClientSettings }
+  (picker probe with client.image_protocol, raw mode, glyph probe)
+  Caps(TermCaps)                         ->      spawn + register the session
+                                         <- Attached { session_id }   (frames follow)
+```
+
+The client reads no config file: `ClientSettings { image_protocol }`
+in `Welcome` is what it needs before touching its tty (`halfblocks`
+means "don't probe"), so the caps it measures come *after* Welcome.
+The session is still spawned and registered before the one message
+after which frames flow (`Attached`). `ListOnly` stops at Welcome;
+`Control` sends one request after it. A `Resume` that can't work
+(unknown id, already attached) is refused before Welcome, and checked
+again after Caps.
+
+`ClientMsg::ConfigPut { doc, text }` (control only) is `kludge config
+import` / `edit` / `init` against a running server: validated, saved,
+reloaded; `ConfigPutOk { warnings }` or `Refused { reason }`.
+
 ## Modules
 
-- **`proto`** — `ClientMsg` / `ServerMsg` / `ClientOp` / `TermCaps`,
-  plus `PROTOCOL_VERSION`.
+- **`proto`** — `ClientMsg` / `ServerMsg` / `ClientOp` / `TermCaps` /
+  `ClientSettings`, plus `PROTOCOL_VERSION`.
 - **`cell`** — `WireCell` / `WireColor`, the wire form of a ratatui cell.
 - **`codec`** — `u32` length prefix + bincode body.
 - **`backend`** — `WireBackend`, the server-side ratatui backend.
@@ -38,8 +62,8 @@ the resulting cell diffs.
 
 Some terminals advance two cells for characters ratatui budgets one
 for (ambiguous width: `… — → ▾ é` ...). The client measures its tty
-once per attach (`kludge-core/src/glyph_probe.rs`, after raw mode + alt
-screen, before `Hello`): one write of `ESC[H` then `CR <glyph> ESC[6n`
+once per attach (`kludge-core/src/glyph_probe.rs`, after `Welcome`,
+raw mode + alt screen, before `Caps`): one write of `ESC[H` then `CR <glyph> ESC[6n`
 per probe char, then `CR ESC[2K`; replies are read for up to 400 ms and
 the tty is drained so no stray byte becomes a key event. `classify`
 turns the advances into `GlyphWidths { wide_ranges, borders_wide }`;
@@ -57,7 +81,9 @@ ranges skip the scan entirely. Tables are code points, not literals,
 so the glyph source-scan guard stays green. Adding the field bumped
 `PROTOCOL_VERSION` to 3. Adding `SessionInfo.buffers`, `Attach::Control`
 and the control messages (`EndSession`, `EndDetached`, `Status` →
-`Ended`, `Status(ServerStatus)`) bumped it to 4.
+`Ended`, `Status(ServerStatus)`) bumped it to 4. The split handshake
+(`Welcome { client }`, `Caps`, `Attached`) and `ConfigPut` /
+`ConfigPutOk` bumped it to 5.
 
 ## Why the cell types are mirrored
 

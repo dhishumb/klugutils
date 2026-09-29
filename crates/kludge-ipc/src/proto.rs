@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -44,6 +44,16 @@ pub struct TermCaps {
     pub glyph_widths: GlyphWidths,
 }
 
+/// Settings the client needs before it touches its tty. The server owns
+/// the config (the client reads no file), so these ride in
+/// [`ServerMsg::Welcome`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientSettings {
+    /// `[explorer] image_protocol`: `auto` / `kitty` / `sixel` / `iterm2`
+    /// / `halfblocks`. `halfblocks` means "don't probe the terminal".
+    pub image_protocol: String,
+}
+
 /// How a connecting client wants to be attached.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Attach {
@@ -57,8 +67,9 @@ pub enum Attach {
     ListOnly,
     /// Don't attach: after `Welcome`, send one control request
     /// ([`ClientMsg::EndSession`] / [`ClientMsg::EndDetached`] /
-    /// [`ClientMsg::Status`]), read the reply, disconnect. Backs
-    /// `kludge --end`, `--end-detached` and `kludge server status`.
+    /// [`ClientMsg::Status`] / [`ClientMsg::ConfigPut`]), read the reply,
+    /// disconnect. Backs `kludge --end`, `--end-detached`, `kludge server
+    /// status` and `kludge config import` against a running server.
     Control,
 }
 
@@ -128,13 +139,15 @@ pub enum ClientOp {
 /// Client → server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
-    /// Always the first message on a connection.
+    /// Always the first message on a connection. Answered with
+    /// [`ServerMsg::Welcome`] (or `Refused`). An `Attach::New` /
+    /// `Attach::Resume` client then probes its tty with the settings the
+    /// Welcome carried and sends [`ClientMsg::Caps`].
     Hello {
         protocol: u32,
         /// `CARGO_PKG_VERSION` of the client binary, for the refusal
         /// message when protocols disagree.
         binary_version: String,
-        term: TermCaps,
         /// Directory the client was launched from. Becomes the
         /// session's `SessionCtx` cwd.
         cwd: PathBuf,
@@ -142,6 +155,10 @@ pub enum ClientMsg {
         shell: String,
         attach: Attach,
     },
+    /// The terminal's capabilities, probed after `Welcome` (the probe
+    /// needs `ClientSettings::image_protocol`). The server spawns or
+    /// re-binds the session and answers [`ServerMsg::Attached`].
+    Caps(TermCaps),
     /// A terminal event read from the client's tty.
     ///
     /// `crossterm::event::Event` carries its own serde derives, and
@@ -169,6 +186,14 @@ pub enum ClientMsg {
     EndDetached,
     /// Ask for [`ServerStatus`]. Answered with [`ServerMsg::Status`].
     Status,
+    /// Save config document `doc` (control connection only): the server
+    /// validates it, saves it (history first) and reloads, so every
+    /// session sees it. Answered with [`ServerMsg::ConfigPutOk`] or
+    /// `Refused { reason }` (nothing saved).
+    ConfigPut {
+        doc: String,
+        text: String,
+    },
     /// Disconnecting for good.
     Bye,
 }
@@ -176,10 +201,15 @@ pub enum ClientMsg {
 /// Server → client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerMsg {
+    /// Reply to `Hello` once the protocol matches. Carries what the
+    /// client needs before touching its tty.
     Welcome {
-        session_id: SessionId,
         sessions: Vec<SessionInfo>,
+        client: ClientSettings,
     },
+    /// Reply to [`ClientMsg::Caps`]: the session is registered and bound
+    /// to this client; frames follow.
+    Attached { session_id: SessionId },
     /// Attach refused — protocol mismatch, unknown session id, or a
     /// session that is already attached elsewhere.
     Refused { reason: String },
@@ -217,4 +247,7 @@ pub enum ServerMsg {
     Ended { ids: Vec<SessionId> },
     /// Reply to [`ClientMsg::Status`].
     Status(ServerStatus),
+    /// Reply to [`ClientMsg::ConfigPut`]: saved and reloaded. `warnings`
+    /// are the reload's non-fatal ones (e.g. an unknown keymap action).
+    ConfigPutOk { warnings: Vec<String> },
 }

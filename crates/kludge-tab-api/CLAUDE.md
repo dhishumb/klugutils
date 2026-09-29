@@ -61,6 +61,15 @@ tab crates don't have to learn the whole app shell to compile.
   the palette and `TabAction::SwitchTab` / `CycleTab` all follow.
   Default is a no-op; keep implementations to cheap stats — it runs on
   the key path.
+- **`Tab::config_changed(&Arc<Config>)`** — the shared config was
+  reloaded (`!reload`, a CLI import, a Settings-tab save). Called on
+  every session, from `App::sync_config`, when the hub's generation
+  moved. Re-read what can change live and say so in the tab's own
+  status line (the editor: leader, line numbers, fold gutter,
+  decorations; Git: rescans `[git] repos`); the default is a no-op.
+  This is why `kludge-tab-api` depends on `kludge-config` (serde +
+  toml, in-repo). `TabAction::ConfigChanged` is the other direction:
+  a tab that saved a config document asks the shell to reload.
 - **`Tab::shed_caches()`** — drop render-only caches that rebuild on
   the next draw. The shell calls it once a session has been detached for
   `[editor] detached_shed_minutes` (`App::tick_attach`). Default no-op;

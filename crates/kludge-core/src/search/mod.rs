@@ -881,19 +881,23 @@ mod tests {
         }
     }
 
-    /// Not a gate: Semantic query → results with whatever embedder
-    /// `~/.kludge/config.toml` configures, over the index at
-    /// `KLUDGE_LANCE_PATH`, averaged over 5 queries after one warm-up.
+    /// Not a gate: Semantic query → results with whatever embedder the
+    /// `config` document in the store at `KLUDGE_LANCE_PATH` configures,
+    /// over that store's index, averaged over 5 queries after one warm-up.
     #[test]
     #[ignore]
     fn measure_semantic_query_time() {
         let root = bench_root();
-        let (cfg, _) = kludge_config::Config::load_or_default();
         let rt = crate::runtime::Runtime::spawn();
         let lance_path = std::env::var("KLUDGE_LANCE_PATH").expect("KLUDGE_LANCE_PATH");
         let lance = std::sync::Arc::new(
             kludge_storage::LanceStore::open(lance_path.into(), rt.handle().clone()).unwrap(),
         );
+        let cfg = crate::config_hub::load_snapshot(
+            &kludge_storage::ConfigStore::new(lance.clone()),
+            &crate::config_hub::Overrides::from_env(),
+        )
+        .config;
         let embed = std::sync::Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
             cfg.router.embeddings.clone(),
         ));

@@ -1,8 +1,9 @@
 //! Project + user rules layer (Phase B of the coder plan).
 //!
-//! Two on-disk files, both optional:
-//! - `~/.kludge/rules.toml` (or `$KLUDGE_RULES_PATH`) — user defaults.
-//! - `<repo>/.kludge/rules.toml` — per-project, walked up from cwd.
+//! Two sources, both optional:
+//! - the `rules` config document (or the `$KLUDGE_RULES_PATH` file) —
+//!   user defaults, handed in as text by the config store's owner.
+//! - `<repo>/.kludge/rules.toml` — per-project file, walked up from cwd.
 //!
 //! Project wins on conflicts. Free-form text rules become a system
 //! prompt block; `[[lints]]` entries fire as advisory annotations
@@ -27,8 +28,9 @@ pub struct Rules {
     /// `[agent_use]` becomes `"agent_use"`, etc.
     pub sections: BTreeMap<String, Vec<String>>,
     pub lints: Vec<LintRule>,
-    /// Where rules were loaded from. Surfaced by `!rules`.
-    pub sources: Vec<PathBuf>,
+    /// Where rules were loaded from (a document label or a file path).
+    /// Surfaced by `!rules`.
+    pub sources: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -145,34 +147,74 @@ struct LintFile {
 
 // ───────────────────────── loading ───────────────────────────────────
 
+/// The user-level rules text and where it came from (for `!rules`):
+/// the `rules` config document, or the `$KLUDGE_RULES_PATH` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserRules {
+    pub label: String,
+    pub text: String,
+}
+
+/// The built-in `rules` document: empty, the shape in comments.
+pub const DEFAULT_RULES_TOML: &str = r#"# kludge user rules (the `rules` config document). A repo's own
+# .kludge/rules.toml is merged on top. Edit with `kludge config edit rules`.
+#
+# [agent_use]
+# rules = ["Prefer small, focused diffs."]
+#
+# [code.style]
+# rules = ["No unwrap() outside tests."]
+#
+# [[lints]]
+# name     = "no-dbg"
+# message  = "remove dbg! before committing"
+# severity = "warn"
+# paths    = ["**/*.rs"]
+# deny     = 'dbg!\('
+"#;
+
+/// `$KLUDGE_RULES_PATH`, when set: an explicit user-rules file that wins
+/// over the store. For tests and isolated daemons only.
+pub fn user_rules_override() -> Option<PathBuf> {
+    std::env::var_os("KLUDGE_RULES_PATH")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
 impl Rules {
-    /// Load rules.toml from both the user and project paths. Missing
-    /// files are silently treated as empty. Parse errors return them
+    /// Validate a user `rules` document: `Err` is the TOML / schema error.
+    pub fn parse_user(text: &str) -> Result<(), String> {
+        toml::from_str::<RulesFile>(text)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Merge the user rules (`user`: the `rules` document's text, handed
+    /// in by the caller that owns the config store) with the project
+    /// file. Missing pieces are treated as empty; parse errors come back
     /// alongside the (possibly partial) merged rules so the chat can
     /// surface them as warnings.
     ///
     /// `ctx` supplies the directory the project-rules search starts
     /// from, so two daemon sessions in different repos each pick up
     /// their own `.kludge/rules.toml`.
-    pub fn load(ctx: &SessionCtx) -> (Self, Vec<String>) {
+    pub fn load(ctx: &SessionCtx, user_rules: Option<&UserRules>) -> (Self, Vec<String>) {
         let mut warnings: Vec<String> = Vec::new();
         let mut user = RulesFile::default();
-        let mut user_path: Option<PathBuf> = None;
+        let mut user_label: Option<String> = None;
         let mut project = RulesFile::default();
         let mut project_path: Option<PathBuf> = None;
 
-        if let Some(p) = user_rules_path()
-            && p.exists()
-        {
-            match std::fs::read_to_string(&p) {
-                Ok(text) => match toml::from_str::<RulesFile>(&text) {
-                    Ok(f) => {
-                        user = f;
-                        user_path = Some(p);
+        if let Some(u) = user_rules {
+            match toml::from_str::<RulesFile>(&u.text) {
+                Ok(f) => {
+                    // An empty document is "no user rules", not a source.
+                    if f.agent_use.is_some() || f.code.is_some() || !f.lints.is_empty() {
+                        user_label = Some(u.label.clone());
                     }
-                    Err(e) => warnings.push(format!("user rules.toml: {e}")),
-                },
-                Err(e) => warnings.push(format!("user rules.toml: {e}")),
+                    user = f;
+                }
+                Err(e) => warnings.push(format!("user rules ({}): {e}", u.label)),
             }
         }
 
@@ -220,11 +262,11 @@ impl Rules {
             }
         }
 
-        if let Some(p) = user_path {
-            rules.sources.push(p);
+        if let Some(l) = user_label {
+            rules.sources.push(l);
         }
         if let Some(p) = project_path {
-            rules.sources.push(p);
+            rules.sources.push(p.display().to_string());
         }
         (rules, warnings)
     }
@@ -555,13 +597,6 @@ mod ast_visitor {
 }
 
 // ───────────────────────── helpers ───────────────────────────────────
-
-fn user_rules_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("KLUDGE_RULES_PATH") {
-        return Some(PathBuf::from(p));
-    }
-    Some(dirs::home_dir()?.join(".kludge").join("rules.toml"))
-}
 
 /// Walk up from the session's directory looking for
 /// `.kludge/rules.toml`. Takes the start directory explicitly rather

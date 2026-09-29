@@ -9,8 +9,6 @@
 #     kludge              # the binary
 #     scripts/install.sh  # extended with KLUDGE_BIN support so it
 #                         # uses the bundled binary, no cargo needed
-#     examples/           # config defaults + reference snippets
-#                         # (seeded by `./scripts/install.sh`)
 #     README.md
 #     CHANGELOG.md
 #     LICENSE
@@ -66,7 +64,7 @@ if ! command -v cargo >/dev/null 2>&1; then
     warn "cargo not found on PATH — install Rust via https://rustup.rs"
     exit 1
 fi
-if [[ ! -f "Cargo.toml" || ! -f "examples/config.default.toml" ]]; then
+if [[ ! -f "Cargo.toml" || ! -f "scripts/install.sh" ]]; then
     warn "run from the repo root"
     exit 1
 fi
@@ -120,10 +118,9 @@ ok "built target/release/kludge — $built_version"
 
 # 4. Stage the tarball contents.
 rm -rf "$STAGE"
-mkdir -p "$STAGE/scripts" "$STAGE/examples"
+mkdir -p "$STAGE/scripts"
 install -m 755 target/release/kludge "$STAGE/kludge"
 install -m 755 scripts/install.sh    "$STAGE/scripts/install.sh"
-cp -R examples/. "$STAGE/examples/"
 for f in README.md CHANGELOG.md LICENSE; do
     if [[ -f "$f" ]]; then
         cp "$f" "$STAGE/$f"
@@ -136,16 +133,16 @@ done
 cat > "$STAGE/INSTALL.txt" <<EOF
 kludge $VERSION ($TRIPLE)
 
-Install (new user — seeds ~/.kludge/{config.toml,db,*.example/}):
+Install (new user — config lives in ~/.kludge/lance, created on first run):
 
   KLUDGE_BIN=./kludge ./scripts/install.sh
 
-Install (existing user — binary only, leaves config alone):
+Install (existing user — binary only):
 
   KLUDGE_BIN=./kludge ./scripts/install.sh --upgrade
 
 The script installs to ~/.local/bin/kludge by default (no sudo).
-Override with PREFIX=/usr/local or KLUDGE_CONFIG_DIR=<dir>.
+Override with PREFIX=/usr/local.
 
 First-run setup (interactive: pick profile + embedding backend +
 optional bundled-model download):

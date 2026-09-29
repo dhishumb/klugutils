@@ -370,7 +370,7 @@ pinned: true
 | `!grep <pattern>`         | Run rg/grep, queue output as attachment               |
 | `!sh <cmd>`               | Run `sh -c <cmd>`, queue output                       |
 | `!ctx`                    | Dump active tab's `ChatContext`                       |
-| `!reload`                 | Re-read `~/.kludge/config.toml`                       |
+| `!reload`                 | Re-read the config documents                          |
 | `!reset` / `!reset all`   | Tear down current / every cached session              |
 | `!apply [--yolo]`         | Execute most recent plan                              |
 | `!cancel`                 | Send `session/cancel` to every live session           |

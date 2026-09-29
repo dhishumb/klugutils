@@ -3653,6 +3653,7 @@ name = "kludge-tab-api"
 version = "3.7.3"
 dependencies = [
  "crossterm",
+ "kludge-config",
  "ratatui",
  "serde_json",
 ]

@@ -1,4 +1,4 @@
-# Rules layer (`~/.kludge/rules.toml` + `<repo>/.kludge/rules.toml`)
+# Rules layer (the `rules` document + `<repo>/.kludge/rules.toml`)
 
 Status: **live**. Loader, native lint, and integration with the
 coder loop (system-prompt injection on every planner / coder /
@@ -9,17 +9,19 @@ and the chat-command rundown.
 
 | Path                                  | Purpose                                                |
 | ------------------------------------- | ------------------------------------------------------ |
-| `~/.kludge/rules.toml`                | Your defaults across every project (user-level).       |
+| the `rules` config document           | Your defaults across every project (user-level). `kludge config edit rules`; was `~/.kludge/rules.toml` before v3.8 (imported once on upgrade). |
 | `<repo>/.kludge/rules.toml`           | Per-project rules — **checked into the repo**.         |
 
 Loaded together; **project wins** on conflicting keys. List entries
 are concatenated and de-duplicated (case-sensitive). Project lints are
-appended after user lints. Both files are optional. The user file path
-honours `$KLUDGE_RULES_PATH`; the project file is found by walking up
-from cwd looking for `.kludge/rules.toml`.
+appended after user lints. Both are optional. `$KLUDGE_RULES_PATH`
+names an override file read instead of the `rules` document (tests and
+isolated daemons); the project file is found by walking up from the
+session's cwd looking for `.kludge/rules.toml`.
 
-`!rules` lists the active merged ruleset; `!rules reload` re-reads
-both files. `!reload` does so implicitly.
+`!rules` lists the active merged ruleset; `!rules reload` re-merges
+the `rules` document with the project file. `!reload` does so
+implicitly.
 
 `!lint <path>` runs the loaded native lints over a single file in the
 worktree — handy for trying out a new lint without invoking the
@@ -223,4 +225,156 @@ paths    = ["src/**/*.rs"]
 exclude  = ["**/tests/**", "**/*_test.rs"]
 severity = "warn"
 message  = "Don't unwrap in production code."
+```
+
+## Sample files
+
+Formerly `examples/rules/`. The user sample is the shape of the `rules`
+config document (`kludge config edit rules`); the project sample goes
+in `<repo>/.kludge/rules.toml`, which stays a file checked into the
+repo.
+
+### User rules (the `rules` document)
+
+```toml
+# User-level rules — the `rules` document (kludge config import rules <file>).
+#
+# Apply across every project you launch kludge from. Project-level
+# rules (in <repo>/.kludge/rules.toml) merge on top and win on
+# conflicts. List entries from both files concat + de-dupe.
+
+# -------------------------------------------------------------------- #
+# Free-form text rules                                                 #
+# -------------------------------------------------------------------- #
+# Concatenated into the system prompt sent to every coder / planner /
+# reviewer dispatch. Section names under [code.*] and [agent_use] are
+# convention; the loader flattens all of them.
+
+[code.style]
+rules = [
+  "Prefer Result<T, E> over panicking. .unwrap() / .expect() are fine in tests only.",
+  "Iterators over manual index loops where readable.",
+  "Line length: 100. Wrap function signatures across lines past that.",
+  "No trailing whitespace. End every file with a single newline.",
+]
+
+[code.patterns]
+rules = [
+  "Reuse existing helpers before introducing new abstractions.",
+  "Avoid premature abstraction — three similar lines beats a one-call helper.",
+  "Public functions get a one-line doc comment about WHY, not WHAT.",
+]
+
+[code.tests]
+rules = [
+  "Tests live next to the code they cover (#[cfg(test)] mod tests in Rust).",
+  "Cover the WHY-non-obvious case, not coverage-for-coverage's-sake.",
+]
+
+[agent_use]
+rules = [
+  "Use the long-context agent for design discussion / multi-file refactors.",
+  "Use the surgical edit agent for focused single-file changes.",
+  "Use a local model for boilerplate / pure transformations.",
+]
+
+# -------------------------------------------------------------------- #
+# Machine-checkable lints (regex)                                      #
+# -------------------------------------------------------------------- #
+# Run after each generated diff is applied. Advisory only — the !agent
+# loop never auto-aborts. Findings render in the transcript with color
+# by severity (info=dim, warn=yellow, block=red).
+
+[[lints]]
+name      = "no-unwrap"
+deny      = '\.unwrap\('
+paths     = ["src/**/*.rs"]
+exclude   = ["**/tests/**", "**/*_test.rs", "**/test_*.rs"]
+severity  = "warn"
+message   = "Don't unwrap in production code; propagate the error."
+
+[[lints]]
+name      = "no-todo-in-commit"
+deny      = '\bTODO\b'
+paths     = ["**/*.rs", "**/*.ts", "**/*.tsx", "**/*.py", "**/*.go"]
+severity  = "info"
+message   = "Resolve TODOs before merging or convert to a tracked issue."
+
+[[lints]]
+name      = "no-console-log"
+deny      = 'console\.log\('
+paths     = ["**/*.ts", "**/*.tsx", "**/*.js"]
+exclude   = ["**/tests/**", "**/scripts/**"]
+severity  = "warn"
+message   = "Use a real logger; console.log slips into prod bundles."
+```
+
+### Project rules (`<repo>/.kludge/rules.toml`)
+
+```toml
+# Project-level rules — copy into <repo>/.kludge/rules.toml.
+#
+# Checked into the repo so every contributor (and every kludge agent
+# invocation) sees them. Merged on top of the `rules` document: project
+# wins on conflicts, list entries from both files concat + de-dupe.
+#
+# This sample is shaped for a Rust / TUI codebase, but works as a
+# starting point for anything.
+
+# -------------------------------------------------------------------- #
+# Free-form text rules                                                 #
+# -------------------------------------------------------------------- #
+
+[code.style]
+rules = [
+  "Avoid Ctrl-* shortcuts (project runs inside a terminal multiplexer).",
+  "No new external dependencies without flagging in the PR description.",
+  "Render loop never blocks on I/O; long work goes on the runtime via mpsc.",
+]
+
+[code.patterns]
+rules = [
+  "One module per tab under src/tabs/<name>/.",
+  "All new chat commands get a row in !help and the relevant guides.",
+  "Persistence trees in sled are namespaced by tab: http/collections, http/history, etc.",
+]
+
+[code.tests]
+rules = [
+  "Tests live next to the code they cover (#[cfg(test)] mod tests).",
+  "UI changes need to be exercised in a real terminal — type-check passes don't catch layout regressions.",
+]
+
+[agent_use]
+rules = [
+  "Prefer the long-context planner for cross-file refactors.",
+  "Prefer the focused-edit agent for single-file changes.",
+]
+
+# -------------------------------------------------------------------- #
+# Machine-checkable lints (regex)                                      #
+# -------------------------------------------------------------------- #
+
+[[lints]]
+name     = "no-ctrl-keybind"
+deny     = 'KeyCode::Char\([\x27"][a-z][\x27"]\).*KeyModifiers::CONTROL'
+paths    = ["src/**/*.rs"]
+severity = "warn"
+message  = "Avoid Ctrl-* keybinds; they collide with terminal multiplexers."
+
+[[lints]]
+name     = "no-blocking-io-in-render"
+deny     = '(std::fs::|std::io::stdin|std::process::Command::new\(.*\)\.output)'
+paths    = ["src/tabs/**/*.rs"]
+exclude  = ["**/tests/**"]
+severity = "warn"
+message  = "Long I/O in tab render path — push it onto the runtime instead."
+
+[[lints]]
+name     = "doc-pub-fn"
+require  = '^pub fn .+\)\s*->\s*[^{]+\s*\{'
+preceding = '^\s*(///|//!)'
+paths    = ["src/**/*.rs"]
+severity = "info"
+message  = "Public functions get a one-line doc comment (why, not what)."
 ```

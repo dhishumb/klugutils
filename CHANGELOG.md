@@ -4,6 +4,44 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Config lives in the database.** `~/.kludge/` is no longer a config
+  directory: the documents `config`, `keymaps`, `debug`, `rules` and
+  `profile:<name>` are TOML text in LanceDB (`config/docs`), stored
+  verbatim so comments survive, each with its last 20 versions
+  (`config/history`). The server reads them once at start; `!reload`
+  re-reads them, and every attached terminal follows: the editor
+  re-applies `[editor]` decorations, the Git tab rescans `[git] repos`,
+  keymaps / launch configs / rules / the overlay colour update in place.
+- **`kludge config list | export [doc] | import <doc> <file> | edit
+  [doc]`.** Import and edit validate with the document's real parser
+  (nothing is saved on an error); with a server running they save
+  through it and it reloads at once.
+- **`kludge init` saves store rows** (`config`, `profile:<name>`) and
+  writes no file; `--force` keeps the previous text in history instead
+  of a `.bak`.
+- **The thin client reads no config.** The server sends the image
+  protocol setting in `Welcome`; the handshake is now Hello -> Welcome
+  -> Caps -> Attached (protocol v5).
+- **`install.sh` seeds nothing** and `examples/` is gone from the repo:
+  the agent / routing samples are in `docs/guides/agents.md`, the rules
+  samples in `docs/guides/rules.md`, and `kludge config export` prints
+  the default config.
+
+### Upgrading
+
+The first start of the new server imports `~/.kludge/{config,keymaps,
+debug,rules}.toml` and `~/.kludge/profiles/*.toml` once and moves the
+files to `~/.kludge/imported/` (never deletes them); after that, edit
+with `kludge config edit`. A repo's `<repo>/.kludge/rules.toml` stays
+a file. The protocol changed, so run `kludge server restart` (the
+installer does it for you). `$KLUDGE_CONFIG_PATH`,
+`$KLUDGE_DEBUG_CONFIG` and `$KLUDGE_RULES_PATH` still name override
+files that win over the database — for tests and isolated daemons.
+
 ## [3.7.3] — 2026-09-28
 
 ### Changed

@@ -1,12 +1,55 @@
-# Config file (`~/.kludge/config.toml`)
+# Config (the `config` document)
 
-Loaded on startup; reload at runtime with **`!reload`** in chat.
+Since v3.8 kludge's config is not a file. It lives in the embedded
+database (`~/.kludge/lance/`) as TOML documents, one row each, with
+the last 20 versions of every document kept:
 
-Override the path with the `KLUDGE_CONFIG_PATH` env var.
+| Document         | What                                              | Was                          |
+| ---------------- | ------------------------------------------------- | ---------------------------- |
+| `config`         | This page: chat, router, agents, editor, git, ... | `~/.kludge/config.toml`      |
+| `keymaps`        | Additive global keymap entries                    | `~/.kludge/keymaps.toml`     |
+| `debug`          | DAP `[[launch]]` entries                          | `~/.kludge/debug.toml`       |
+| `rules`          | User-level coder rules                            | `~/.kludge/rules.toml`       |
+| `profile:<name>` | A profile overlay (see `[profile]` below)         | `~/.kludge/profiles/<name>.toml` |
+
+The server owns the documents and parses them at start; reload at
+runtime with **`!reload`** in chat. The text is stored verbatim, so
+comments and ordering survive.
+
+```sh
+kludge config list                   # documents, last saved (UTC), size, history depth
+kludge config edit [doc]             # $VISUAL / $EDITOR on a copy; validated, then saved
+kludge config export [doc] > f.toml  # default doc: config
+kludge config import <doc> f.toml    # `-` reads stdin
+```
+
+`import` and `edit` validate with the document's real parser (a type
+error such as `tab_width = "x"` is refused and nothing is saved). With
+a server running they save through it (`ClientMsg::ConfigPut`), and it
+reloads at once, so every attached terminal sees the change; without
+one they write the database directly.
+
+**Load order**, per document: an override file (below) -> the stored
+row -> the built-in default. Defaults are never written as rows (a
+fresh store is empty, and `kludge config export` / `edit` start from
+the built-in text), so a later release's new defaults reach every
+document you never saved. On its first start — once, while the store
+has no `config` row — the server imports a
+pre-v3.8 `~/.kludge/{config,keymaps,debug,rules}.toml` and
+`~/.kludge/profiles/*.toml`, moving each file to `~/.kludge/imported/`
+(never deleting it; one server-log line per file).
+
+**What applies live on `!reload`:** the chat's agents, router and
+coder config; the overlay background; keymaps; `[editor]` leader,
+which-key delay, line numbers, fold gutter and decorations (editor
+tabs re-read them; a `:set` override is replaced); `[git] repos` (the
+Git tab rescans); debug launch configurations; user rules. Things
+read once when a tab or model is built (`[router.embeddings]` backend,
+LSP registrations) apply on the next server start or the next open.
 
 For a guided first-time setup, run `kludge init` — it walks
 profile name → embedding backend → optional bundled-model
-download and writes a sensible default config without you having
+download and saves a sensible default config without you having
 to hand-edit. See [`init`](#init) below.
 
 ## Top-level structure
@@ -21,6 +64,17 @@ to hand-edit. See [`init`](#init) below.
 [lsp]     # language-server lifecycle
 [ui]      # overlay background
 ```
+
+## `[profile]`
+
+| Key      | Type   | Default | Effect                                                          |
+| -------- | ------ | ------- | --------------------------------------------------------------- |
+| `active` | string | `""`    | Profile to overlay: the `profile:<active>` document is deep-merged on top of `config` at load (tables key-wise, scalars and arrays replaced). `$KLUDGE_PROFILE` wins. Empty = none |
+| `dir`    | string | `""`    | Set to read overlays from `<dir>/<name>.toml` files instead of the store |
+
+A missing or unparsable overlay is a warning in the chat; the base
+still loads. Save an overlay with `kludge config import profile:work
+work.toml` (or `kludge init` with a profile name).
 
 ## `[chat]`
 
@@ -253,37 +307,40 @@ see-through in a transparent terminal and whatever is behind the window
 bleeds into its text; the opaque fill keeps it readable. An
 unparseable value behaves like `"none"`. `!reload` applies a change.
 
-## Rules files (`rules.toml`)
+## Rules (`rules` document + `rules.toml`)
 
-Separate files, loaded together with project winning. See the
-[rules guide](rules.md) for the full schema.
+Loaded together with project winning. See the [rules guide](rules.md)
+for the full schema.
 
-| Path                                   | Purpose                                |
+| Where                                  | Purpose                                |
 | -------------------------------------- | -------------------------------------- |
-| `~/.kludge/rules.toml`                 | User defaults across every project     |
-| `<repo>/.kludge/rules.toml`            | Per-project rules (checked in)         |
+| the `rules` document                   | User defaults across every project     |
+| `<repo>/.kludge/rules.toml`            | Per-project rules (a file, checked in) |
 
 ## Env var overrides
 
 | Variable               | Effect                                                |
 | ---------------------- | ----------------------------------------------------- |
-| `KLUDGE_CONFIG_PATH`   | Path to use instead of `~/.kludge/config.toml`        |
-| `KLUDGE_LANCE_PATH`    | Path to the LanceDB store instead of `~/.kludge/lance`|
+| `KLUDGE_LANCE_PATH`    | Path to the LanceDB store (config included) instead of `~/.kludge/lance` |
+| `KLUDGE_CONFIG_PATH`   | An override *file* read instead of the `config` document (missing = defaults). Tests and isolated daemons only |
+| `KLUDGE_DEBUG_CONFIG`  | Same, for the `debug` document                        |
+| `KLUDGE_RULES_PATH`    | Same, for the `rules` document                        |
+| `KLUDGE_PROFILE`       | Profile to overlay; wins over `[profile] active`      |
 | `EDITOR` / `VISUAL`    | Used by Files tab `e` / `:open` to launch your editor |
 | `SHELL`                | Used by `!` (suspend) and the inline pty terminal     |
 
 ## init
 
 ```sh
-kludge init           # interactive; refuses if config already exists
-kludge init --force   # overwrite (old file moved to <path>.bak first)
+kludge init           # interactive; refuses if `config` holds your changes
+kludge init --force   # overwrite (the previous text stays in history)
 ```
 
 The wizard prompts (defaults in `[brackets]`):
 
-1. Profile name — blank for none; non-empty writes
-   `~/.kludge/profiles/<name>.toml` as the embedder overlay and
-   uncomments `[profile] active` in the base.
+1. Profile name — blank for none; non-empty saves the
+   `profile:<name>` document as the embedder overlay and uncomments
+   `[profile] active` in the base.
 2. Embedding backend — `ollama` (default) · `openai_compat` ·
    `bundled` · `disabled`.
 3. (If `bundled`) Model name + optional `kludge fetch-models`

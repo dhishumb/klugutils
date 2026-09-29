@@ -1,0 +1,296 @@
+//! `kludge config list | export | import | edit` — the config documents
+//! from the command line.
+//!
+//! Without a server these open the store directly (and run the same
+//! first-start import + seeding the server would). With one running,
+//! reads still go straight to LanceDB (concurrent readers are fine) but
+//! a write goes through the server (`ClientMsg::ConfigPut`), so the
+//! running server saves it, reloads, and every session sees it.
+
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+use color_eyre::eyre::eyre;
+use kludge_config::Config;
+use kludge_storage::{ConfigStore, KvStore, LanceStore, doc, is_valid_doc};
+
+use crate::config_hub::{self, Overrides};
+
+/// A store opened for a CLI command.
+pub(crate) struct CliStore {
+    pub store: ConfigStore,
+    /// A server is running: writes must go through it.
+    pub server: bool,
+}
+
+/// Open the config store for a CLI command. With no server running this
+/// also does the server's first-start work (legacy import, defaults), so
+/// `kludge config export` right after an upgrade shows the imported text.
+pub(crate) fn open_store(rt: tokio::runtime::Handle) -> color_eyre::Result<CliStore> {
+    let lance = LanceStore::open_default(rt).map_err(|e| eyre!("lance open: {e}"))?;
+    let kv: Arc<dyn KvStore> = Arc::new(lance);
+    let store = ConfigStore::new(kv);
+    let server = crate::server::server_running();
+    if !server {
+        for line in config_hub::prepare_store(&store, dirs::home_dir().as_deref()) {
+            eprintln!("kludge: {line}");
+        }
+    }
+    Ok(CliStore { store, server })
+}
+
+/// The parsed config for a CLI command (`fetch-models`, `models`): the
+/// store's documents with the usual overrides, plus any warning.
+pub(crate) fn cli_config(
+    rt: tokio::runtime::Handle,
+) -> color_eyre::Result<(Config, Option<String>)> {
+    let cli = open_store(rt)?;
+    let snap = config_hub::load_snapshot(&cli.store, &Overrides::from_env());
+    Ok(((*snap.config).clone(), snap.warnings.config))
+}
+
+pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()> {
+    let sub = args.first().map(String::as_str);
+    if matches!(sub, None | Some("--help") | Some("-h") | Some("help")) {
+        print_help();
+        return Ok(());
+    }
+    let cli = open_store(rt)?;
+    match (sub, &args[1..]) {
+        (Some("list"), []) => {
+            for line in list_lines(&cli.store)? {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        (Some("export"), rest) if rest.len() <= 1 => {
+            let name = rest.first().map(String::as_str).unwrap_or(doc::CONFIG);
+            let mut out = std::io::stdout().lock();
+            out.write_all(export_text(&cli.store, name)?.as_bytes())?;
+            out.flush()?;
+            Ok(())
+        }
+        (Some("import"), [name, file]) => {
+            let text = if file == "-" {
+                let mut t = String::new();
+                std::io::stdin().read_to_string(&mut t)?;
+                t
+            } else {
+                std::fs::read_to_string(file).map_err(|e| eyre!("read {file}: {e}"))?
+            };
+            put(&cli, name, &text)?;
+            eprintln!("config: saved `{name}`{}", reload_note(&cli));
+            Ok(())
+        }
+        (Some("edit"), rest) if rest.len() <= 1 => {
+            let name = rest.first().map(String::as_str).unwrap_or(doc::CONFIG);
+            edit(&cli, name)
+        }
+        _ => {
+            print_help();
+            Err(eyre!("config: unknown or malformed subcommand - see above"))
+        }
+    }
+}
+
+fn reload_note(cli: &CliStore) -> &'static str {
+    if cli.server {
+        " (the running server reloaded it)"
+    } else {
+        ""
+    }
+}
+
+/// Save `text` as document `name`: through the running server when
+/// there is one, else validated and written to the store directly.
+pub(crate) fn put(cli: &CliStore, name: &str, text: &str) -> color_eyre::Result<()> {
+    if cli.server {
+        for w in crate::client::config_put(name, text)? {
+            eprintln!("warning: {w}");
+        }
+        return Ok(());
+    }
+    import_text(&cli.store, name, text)
+}
+
+/// `config list`: one line per document — name, last saved, size, and
+/// the number of history entries.
+pub(crate) fn list_lines(store: &ConfigStore) -> color_eyre::Result<Vec<String>> {
+    let docs = store.docs().map_err(|e| eyre!(e))?;
+    if docs.is_empty() {
+        return Ok(vec!["no config documents yet (defaults apply)".into()]);
+    }
+    let mut out = vec![format!(
+        "{:<20} {:<20} {:>8} {:>8}",
+        "DOCUMENT", "LAST SAVED (UTC)", "BYTES", "HISTORY"
+    )];
+    for d in docs {
+        let history = store.history(&d.name).map(|h| h.len()).unwrap_or(0);
+        out.push(format!(
+            "{:<20} {:<20} {:>8} {:>8}",
+            d.name,
+            d.saved_ms.map(format_utc).unwrap_or_else(|| "-".into()),
+            d.bytes,
+            history
+        ));
+    }
+    Ok(out)
+}
+
+/// `config export`: the document's text, or its built-in default when it
+/// has never been saved.
+pub(crate) fn export_text(store: &ConfigStore, name: &str) -> color_eyre::Result<String> {
+    if !is_valid_doc(name) {
+        return Err(eyre!(
+            "unknown config document `{name}` (expected config, keymaps, debug, rules or profile:<name>)"
+        ));
+    }
+    match store.load(name).map_err(|e| eyre!(e))? {
+        Some(t) => Ok(t),
+        None if doc::FIXED.contains(&name) => Ok(config_hub::default_text(name).to_string()),
+        None => Err(eyre!("no `{name}` document")),
+    }
+}
+
+/// `config import` without a server: validate with the document's real
+/// deserializer, then save (history first).
+pub(crate) fn import_text(store: &ConfigStore, name: &str, text: &str) -> color_eyre::Result<()> {
+    config_hub::validate(name, text).map_err(|e| eyre!("`{name}` not saved: {e}"))?;
+    store.save(name, text).map_err(|e| eyre!(e))
+}
+
+/// `config edit`: `$VISUAL` / `$EDITOR` on a temp copy, then import it.
+/// (Phase 2's Settings tab is the in-app editor.)
+fn edit(cli: &CliStore, name: &str) -> color_eyre::Result<()> {
+    let before = export_text(&cli.store, name)?;
+    let file = std::env::temp_dir().join(format!(
+        "kludge-{}-{}.toml",
+        name.replace(':', "-"),
+        std::process::id()
+    ));
+    std::fs::write(&file, &before)?;
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".into());
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(&file)
+        .status()
+        .map_err(|e| eyre!("run {editor}: {e}"))?;
+    if !status.success() {
+        return Err(eyre!(
+            "{editor} exited with {status}; {} left as is",
+            file.display()
+        ));
+    }
+    let after = std::fs::read_to_string(&file)?;
+    if after == before {
+        let _ = std::fs::remove_file(&file);
+        eprintln!("config: `{name}` unchanged");
+        return Ok(());
+    }
+    match put(cli, name, &after) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&file);
+            eprintln!("config: saved `{name}`{}", reload_note(cli));
+            Ok(())
+        }
+        // Keep the edit so it isn't lost to a typo.
+        Err(e) => Err(eyre!(
+            "{e}\nyour edit is kept at {} - fix it and `kludge config import {name} {}`",
+            file.display(),
+            file.display()
+        )),
+    }
+}
+
+/// `YYYY-MM-DD HH:MM:SS` for a unix-ms timestamp (UTC; no tz database).
+fn format_utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}")
+}
+
+fn print_help() {
+    eprintln!(
+        "kludge config - the config documents (stored in LanceDB)\n\
+         \n\
+         USAGE:\n  \
+             kludge config list                  Documents, last saved, size, history depth.\n  \
+             kludge config export [doc]          Print a document (default: config).\n  \
+             kludge config import <doc> <file>   Validate and save a file (`-` = stdin).\n  \
+             kludge config edit [doc]            Edit in $VISUAL / $EDITOR, validate, save.\n\
+         \n\
+         Documents: config, keymaps, debug, rules, profile:<name>.\n\
+         With a server running, import / edit save through it and it reloads.\n\
+         $KLUDGE_CONFIG_PATH / $KLUDGE_DEBUG_CONFIG / $KLUDGE_RULES_PATH name\n\
+         override files that win over the store (tests, isolated daemons)."
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(tag: &str) -> (ConfigStore, std::path::PathBuf) {
+        let (kv, dir) = crate::config_hub::tests::temp_lance(tag);
+        (ConfigStore::new(kv), dir)
+    }
+
+    /// Plan test 7 (config half): export / import round-trip a document,
+    /// byte for byte, and a bad document is refused unsaved.
+    #[test]
+    fn export_import_round_trip() {
+        let (s, dir) = store("cli-roundtrip");
+        // Never saved: export gives the built-in default.
+        assert_eq!(
+            export_text(&s, "keymaps").unwrap(),
+            config_hub::default_text("keymaps")
+        );
+        assert!(export_text(&s, "profile:none").is_err());
+        assert!(export_text(&s, "bogus").is_err());
+
+        let text = "# my keys\n[global]\n\"F2\" = \"chat.focus\"   # focus\n";
+        import_text(&s, "keymaps", text).unwrap();
+        assert_eq!(export_text(&s, "keymaps").unwrap(), text);
+        let file = dir.join("exported.toml");
+        std::fs::write(&file, export_text(&s, "keymaps").unwrap()).unwrap();
+        import_text(&s, "keymaps", &std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            export_text(&s, "keymaps").unwrap(),
+            text,
+            "file round trip is lossless"
+        );
+
+        let bad = "[editor]\ntab_width = \"x\"\n";
+        assert!(import_text(&s, "config", bad).is_err());
+        assert_eq!(s.load("config").unwrap(), None, "nothing saved");
+
+        import_text(&s, "profile:work", "[editor]\ntab_width = 4\n").unwrap();
+        let lines = list_lines(&s).unwrap();
+        assert!(lines[0].starts_with("DOCUMENT"));
+        assert!(lines.iter().any(|l| l.starts_with("keymaps")));
+        assert!(lines.iter().any(|l| l.starts_with("profile:work")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utc_formatting() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00:00");
+        assert_eq!(format_utc(1_758_000_000_000), "2025-09-16 05:20:00");
+        assert_eq!(format_utc(951_782_400_000), "2000-02-29 00:00:00");
+    }
+}

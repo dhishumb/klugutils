@@ -26,14 +26,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kludge_ipc::{
-    Attach, ClientMsg, ModelStatus, PROTOCOL_VERSION, ServerMsg, ServerStatus, SessionId,
-    SessionInfo,
+    Attach, ClientMsg, ClientSettings, ModelStatus, PROTOCOL_VERSION, ServerMsg, ServerStatus,
+    SessionId, SessionInfo, TermCaps,
 };
 use kludge_lsp::LspManager;
 use kludge_storage::{KvStore, LanceStore, VectorStore};
 
 use crate::app::Services;
-use crate::keymaps;
+use crate::config_hub::{ConfigHub, Overrides};
 use crate::paths;
 use crate::runtime::Runtime;
 use session::{SessionHandle, spawn_session};
@@ -153,8 +153,29 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
             ServerMsg::Ended { ids }
         }
         ClientMsg::Status => ServerMsg::Status(server_status(services, registry)),
+        ClientMsg::ConfigPut { doc, text } => match services.hub.put(&doc, &text) {
+            Ok(warnings) => {
+                eprintln!(
+                    "kludge server: config `{doc}` saved by `kludge config import`; reloaded"
+                );
+                // The pane and every session follow the hub's generation
+                // on their next tick; this line tells the people looking.
+                services
+                    .chat
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_system(format!("config: `{doc}` imported from the CLI | reloaded"));
+                ServerMsg::ConfigPutOk {
+                    warnings: warnings.lines(),
+                }
+            }
+            Err(reason) => ServerMsg::Refused {
+                reason: format!("config `{doc}` not saved: {reason}"),
+            },
+        },
         _ => ServerMsg::Refused {
-            reason: "expected a control request (EndSession / EndDetached / Status)".into(),
+            reason: "expected a control request (EndSession / EndDetached / Status / ConfigPut)"
+                .into(),
         },
     }
 }
@@ -356,6 +377,48 @@ pub struct ServerMeta {
     pub protocol: u32,
 }
 
+/// Build the shared layers the way the server (and standalone) starts:
+/// the runtime, LanceDB, then the config store — the one-time legacy
+/// import, defaults, and every document parsed from it — then
+/// `Services`. Nothing here reads a config file unless an override
+/// (`$KLUDGE_CONFIG_PATH` & co.) names one.
+pub fn startup_services() -> color_eyre::Result<Arc<Services>> {
+    let runtime = Runtime::spawn();
+    let rt = runtime.handle().clone();
+    let lance = Arc::new(
+        LanceStore::open_default(rt.clone())
+            .map_err(|e| color_eyre::eyre::eyre!("lance open: {e}"))?,
+    );
+    let kv: Arc<dyn KvStore> = lance.clone();
+    let vec: Arc<dyn VectorStore> = lance;
+    let hub = ConfigHub::open(
+        kv.clone(),
+        dirs::home_dir().as_deref(),
+        Overrides::from_env(),
+    );
+    let lsp = Arc::new(LspManager::new(rt.clone()));
+    Ok(Arc::new(Services::new(lsp, kv, vec, rt, hub)?))
+}
+
+/// What the client needs from the config before it touches its tty.
+fn client_settings(services: &Services) -> ClientSettings {
+    ClientSettings {
+        image_protocol: services.config().explorer.image_protocol.clone(),
+    }
+}
+
+/// Read the `Caps` an attaching client sends after `Welcome`. `None`
+/// (after refusing) when it sent anything else.
+fn read_caps(reader: &mut UnixStream, writer: &mut UnixStream) -> io::Result<Option<TermCaps>> {
+    match kludge_ipc::read_msg::<_, ClientMsg>(reader)? {
+        ClientMsg::Caps(term) => Ok(Some(term)),
+        _ => {
+            refuse(writer, "expected Caps after Welcome")?;
+            Ok(None)
+        }
+    }
+}
+
 /// Run the daemon. Blocks until the last session exits.
 pub fn serve() -> color_eyre::Result<()> {
     let sock_path = paths::socket_path()?;
@@ -382,28 +445,7 @@ pub fn serve() -> color_eyre::Result<()> {
     let listener = UnixListener::bind(&sock_path)?;
     restrict_socket(&sock_path)?;
 
-    let (config, config_warning) = kludge_config::Config::load_or_default();
-    let runtime = Runtime::spawn();
-    let rt = runtime.handle().clone();
-    let lsp = Arc::new(LspManager::new(rt.clone()));
-    let lance = Arc::new(
-        LanceStore::open_default(rt.clone())
-            .map_err(|e| color_eyre::eyre::eyre!("lance open: {e}"))?,
-    );
-    let kv: Arc<dyn KvStore> = lance.clone();
-    let vec: Arc<dyn VectorStore> = lance;
-    let (keymap, keymap_warnings) = keymaps::load();
-
-    let services = Arc::new(Services::new(
-        lsp,
-        kv,
-        vec,
-        rt,
-        Arc::new(config),
-        config_warning,
-        keymap,
-        keymap_warnings,
-    )?);
+    let services = startup_services()?;
     let registry = Arc::new(Registry::new());
 
     std::fs::write(
@@ -485,11 +527,15 @@ fn handle_connection(
     let mut reader = stream.try_clone()?;
     let mut writer = stream;
 
+    // Handshake: Hello -> Welcome(settings) -> [Caps -> Attached]. The
+    // client can't probe its terminal until it has the settings (the
+    // image-protocol probe is skipped for `halfblocks`), so its caps come
+    // after Welcome, and the session is spawned and registered before
+    // `Attached` — the one message after which frames flow.
     let hello: ClientMsg = kludge_ipc::read_msg(&mut reader)?;
     let ClientMsg::Hello {
         protocol,
         binary_version,
-        term,
         cwd,
         shell,
         attach,
@@ -515,60 +561,58 @@ fn handle_connection(
         return Ok(());
     }
 
+    // A resume that can't work is refused before the client probes.
+    if let Attach::Resume(id) = attach
+        && let Some(reason) = resume_refusal(&registry, id)
+    {
+        refuse(&mut writer, &reason)?;
+        return Ok(());
+    }
+
+    kludge_ipc::write_msg(
+        &mut writer,
+        &ServerMsg::Welcome {
+            sessions: registry.list(),
+            client: client_settings(&services),
+        },
+    )?;
+    writer.flush()?;
+
     match attach {
         Attach::Control => {
-            kludge_ipc::write_msg(
-                &mut writer,
-                &ServerMsg::Welcome {
-                    session_id: 0,
-                    sessions: registry.list(),
-                },
-            )?;
-            writer.flush()?;
             let request: ClientMsg = kludge_ipc::read_msg(&mut reader)?;
             let reply = handle_control(request, &services, &registry);
             kludge_ipc::write_msg(&mut writer, &reply)?;
             writer.flush()
         }
-        Attach::ListOnly => {
-            kludge_ipc::write_msg(
-                &mut writer,
-                &ServerMsg::Welcome {
-                    session_id: 0,
-                    sessions: registry.list(),
-                },
-            )?;
-            writer.flush()
-        }
+        Attach::ListOnly => Ok(()),
         Attach::Resume(id) => {
-            let Some(handle) = registry.get(id) else {
-                refuse(&mut writer, &format!("no session {id}"))?;
+            let Some(term) = read_caps(&mut reader, &mut writer)? else {
                 return Ok(());
             };
-            if handle.attached() {
-                refuse(
-                    &mut writer,
-                    &format!("session {id} is already attached to another client"),
-                )?;
+            // Checked again: another client may have attached while this
+            // one was probing.
+            if let Some(reason) = resume_refusal(&registry, id) {
+                refuse(&mut writer, &reason)?;
                 return Ok(());
             }
-            kludge_ipc::write_msg(
-                &mut writer,
-                &ServerMsg::Welcome {
-                    session_id: id,
-                    sessions: registry.list(),
-                },
-            )?;
+            let Some(handle) = registry.get(id) else {
+                return Ok(());
+            };
+            kludge_ipc::write_msg(&mut writer, &ServerMsg::Attached { session_id: id })?;
             handle.attach_client(reader, writer, term);
             Ok(())
         }
         Attach::New => {
+            let Some(term) = read_caps(&mut reader, &mut writer)? else {
+                return Ok(());
+            };
             let id = registry.allocate_id();
-            // Spawn and register *before* writing Welcome. Until
+            // Spawn and register *before* writing Attached. Until
             // `attach_client` runs the session has no writer, so it
-            // can't emit a frame ahead of the Welcome — and if spawning
+            // can't emit a frame ahead of Attached — and if spawning
             // panics, the client gets a closed socket (an error it can
-            // report) rather than a Welcome followed by silence.
+            // report) rather than Attached followed by silence.
             let ctx = kludge_tab_api::SessionCtx::new(cwd.clone(), shell);
             let handle = spawn_session(
                 id,
@@ -580,16 +624,21 @@ fn handle_connection(
                 shutdown,
             );
             registry.insert(handle.clone());
-            kludge_ipc::write_msg(
-                &mut writer,
-                &ServerMsg::Welcome {
-                    session_id: id,
-                    sessions: registry.list(),
-                },
-            )?;
+            kludge_ipc::write_msg(&mut writer, &ServerMsg::Attached { session_id: id })?;
             handle.attach_client(reader, writer, term);
             Ok(())
         }
+    }
+}
+
+/// Why `Attach::Resume(id)` can't proceed, if it can't.
+fn resume_refusal(registry: &Registry, id: SessionId) -> Option<String> {
+    match registry.get(id) {
+        None => Some(format!("no session {id}")),
+        Some(h) if h.attached() => Some(format!(
+            "session {id} is already attached to another client"
+        )),
+        Some(_) => None,
     }
 }
 
@@ -770,13 +819,14 @@ mod tests {
             &ClientMsg::Hello {
                 protocol: PROTOCOL_VERSION,
                 binary_version: env!("CARGO_PKG_VERSION").into(),
-                term: caps(),
                 cwd: std::env::temp_dir(),
                 shell: "sh".into(),
                 attach: Attach::New,
             },
         )
         .unwrap();
+        let _welcome: ServerMsg = kludge_ipc::read_msg(&mut stream).unwrap();
+        kludge_ipc::write_msg(&mut stream, &ClientMsg::Caps(caps())).unwrap();
         let mut reader = stream.try_clone().unwrap();
         std::thread::spawn(
             move || while kludge_ipc::read_msg::<_, ServerMsg>(&mut reader).is_ok() {},
@@ -794,6 +844,182 @@ mod tests {
         key(&mut stream, KeyCode::Enter);
         std::thread::sleep(Duration::from_secs(10));
         let _ = kludge_ipc::write_msg(&mut stream, &ClientMsg::Detach);
+    }
+
+    /// The v5 handshake: Hello -> Welcome carrying the image-protocol
+    /// setting -> Caps -> Attached, with the session registered before
+    /// Attached; list / control connections stop after Welcome.
+    #[test]
+    fn handshake_sends_settings_before_caps() {
+        let mut cfg = kludge_config::Config::default();
+        cfg.explorer.image_protocol = "halfblocks".into();
+        let services = crate::app::test_support::test_services_with(cfg);
+        let registry = Arc::new(Registry::new());
+        let dir = crate::search::test_dir("handshake");
+
+        let connect = |attach: Attach| {
+            let (server_end, mut client) = UnixStream::pair().expect("socketpair");
+            let (svc, reg) = (services.clone(), registry.clone());
+            let t = std::thread::spawn(move || {
+                handle_connection(server_end, svc, reg, Arc::new(AtomicBool::new(false)))
+            });
+            kludge_ipc::write_msg(
+                &mut client,
+                &ClientMsg::Hello {
+                    protocol: PROTOCOL_VERSION,
+                    binary_version: "test".into(),
+                    cwd: dir.clone(),
+                    shell: "sh".into(),
+                    attach,
+                },
+            )
+            .unwrap();
+            (client, t)
+        };
+
+        let (mut c, t) = connect(Attach::New);
+        let ServerMsg::Welcome { sessions, client } = kludge_ipc::read_msg(&mut c).unwrap() else {
+            panic!("expected Welcome first");
+        };
+        assert_eq!(client.image_protocol, "halfblocks");
+        assert!(sessions.is_empty());
+        assert_eq!(registry.len(), 0, "no session before Caps");
+        kludge_ipc::write_msg(&mut c, &ClientMsg::Caps(caps())).unwrap();
+        let ServerMsg::Attached { session_id } = kludge_ipc::read_msg(&mut c).unwrap() else {
+            panic!("expected Attached");
+        };
+        t.join().unwrap().unwrap();
+        assert!(
+            registry.get(session_id).is_some(),
+            "registered by the time Attached arrives"
+        );
+
+        // A list-only connection ends at Welcome.
+        let (mut l, t) = connect(Attach::ListOnly);
+        let ServerMsg::Welcome { sessions, .. } = kludge_ipc::read_msg(&mut l).unwrap() else {
+            panic!("expected Welcome");
+        };
+        assert_eq!(sessions.len(), 1);
+        t.join().unwrap().unwrap();
+
+        // Resuming a session that is attached is refused before Welcome.
+        let (mut r, t) = connect(Attach::Resume(session_id));
+        assert!(matches!(
+            kludge_ipc::read_msg::<_, ServerMsg>(&mut r).unwrap(),
+            ServerMsg::Refused { .. }
+        ));
+        t.join().unwrap().unwrap();
+
+        drop(c);
+        handle_control(
+            ClientMsg::EndSession { id: session_id },
+            &services,
+            &registry,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `kludge config import` against a running server: saved, reloaded,
+    /// announced; a bad document is refused and nothing changes.
+    #[test]
+    fn config_put_saves_and_reloads() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let g0 = services.hub.generation();
+        let bad = handle_control(
+            ClientMsg::ConfigPut {
+                doc: "config".into(),
+                text: "[editor]\ntab_width = \"x\"\n".into(),
+            },
+            &services,
+            &registry,
+        );
+        assert!(matches!(bad, ServerMsg::Refused { .. }), "{bad:?}");
+        assert_eq!(services.hub.generation(), g0);
+
+        let ok = handle_control(
+            ClientMsg::ConfigPut {
+                doc: "config".into(),
+                text: "[editor]\ntab_width = 3\n".into(),
+            },
+            &services,
+            &registry,
+        );
+        assert_eq!(ok, ServerMsg::ConfigPutOk { warnings: vec![] });
+        assert_eq!(services.hub.generation(), g0 + 1);
+        assert_eq!(services.config().editor.tab_width, 3);
+        assert_eq!(
+            services.hub.store().load("config").unwrap().as_deref(),
+            Some("[editor]\ntab_width = 3\n")
+        );
+        kludge_tab_api::overlay::set_background(kludge_tab_api::overlay::rgb(
+            kludge_config::Config::default().ui.overlay_rgb(),
+        ));
+    }
+
+    /// Measurement, not a gate: what `serve()` does between bind and
+    /// accept (`startup_services`: runtime, LanceDB, the config hub's
+    /// import + load, `Services`), median of 9, in fresh isolated HOME +
+    /// lance dirs. Cold = empty store, warm = the same store again,
+    /// upgrade = an empty store plus the four legacy files and a profile
+    /// to import. Sets HOME / KLUDGE_LANCE_PATH, so run it alone:
+    /// `CARGO_TARGET_DIR=target/probe cargo test --release -p kludge-core
+    /// -- --ignored --exact server::tests::measure_server_startup
+    /// --nocapture`.
+    #[test]
+    #[ignore]
+    fn measure_server_startup() {
+        let base = std::env::temp_dir().join(format!("kludge-startup-{}", std::process::id()));
+        let time_in = |home: &std::path::Path| {
+            // SAFETY: an ignored probe, run on its own.
+            unsafe {
+                std::env::set_var("HOME", home);
+                std::env::set_var("KLUDGE_LANCE_PATH", home.join(".kludge").join("lance"));
+            }
+            let t = std::time::Instant::now();
+            let s = startup_services().unwrap();
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            drop(s);
+            ms
+        };
+        let (mut cold, mut warm, mut upgrade) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..9 {
+            let home = base.join(format!("h{i}"));
+            std::fs::create_dir_all(&home).unwrap();
+            cold.push(time_in(&home));
+            warm.push(time_in(&home));
+            let legacy = base.join(format!("u{i}"));
+            let root = legacy.join(".kludge");
+            std::fs::create_dir_all(root.join("profiles")).unwrap();
+            std::fs::write(root.join("config.toml"), kludge_config::DEFAULT_TOML).unwrap();
+            for d in ["keymaps", "debug", "rules"] {
+                std::fs::write(
+                    root.join(format!("{d}.toml")),
+                    crate::config_hub::default_text(d),
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                root.join("profiles").join("work.toml"),
+                "[editor]\ntab_width = 4\n",
+            )
+            .unwrap();
+            upgrade.push(time_in(&legacy));
+            assert!(root.join("imported").join("config.toml").is_file());
+        }
+        let med = |v: &mut Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        for (name, v) in [
+            ("cold", &mut cold),
+            ("warm", &mut warm),
+            ("upgrade", &mut upgrade),
+        ] {
+            let m = med(v);
+            eprintln!("STARTUP {name} median {m:.1} ms  all {v:.1?}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

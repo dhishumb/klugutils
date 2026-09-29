@@ -343,7 +343,9 @@ impl WireFrontend {
             // `OpResult` outside `run_op` means the client answered an
             // op we already gave up on. Nothing to do.
             SessionInput::Client(ClientMsg::OpResult { .. }) => None,
-            SessionInput::Client(ClientMsg::Hello { .. }) => None,
+            // Handshake messages belong to the accept path, never to an
+            // attached client's stream.
+            SessionInput::Client(ClientMsg::Hello { .. } | ClientMsg::Caps(_)) => None,
             SessionInput::Client(ClientMsg::Detach) | SessionInput::Client(ClientMsg::Bye) => {
                 self.attached.store(false, Ordering::Relaxed);
                 None
@@ -351,7 +353,10 @@ impl WireFrontend {
             // Control requests only arrive on a control connection,
             // never on an attached client's stream.
             SessionInput::Client(
-                ClientMsg::EndSession { .. } | ClientMsg::EndDetached | ClientMsg::Status,
+                ClientMsg::EndSession { .. }
+                | ClientMsg::EndDetached
+                | ClientMsg::Status
+                | ClientMsg::ConfigPut { .. },
             ) => None,
         }
     }

@@ -190,7 +190,7 @@ llm_derive_profile = true   # (LLM dispatch lands in a follow-up)
   ollama would serialise prompts anyway — but the grouping is the
   substrate for future multi-stream agents.
 
-## Configuration (`~/.kludge/config.toml`)
+## Configuration (the `config` document)
 
 The `[coder]` block is already in place — all knobs documented in the
 default file.
@@ -223,7 +223,7 @@ See [`config.md`](config.md) for the full schema.
 
 ## The rules layer
 
-`~/.kludge/rules.toml` (your defaults across every project) and
+the `rules` config document (your defaults across every project) and
 `<repo>/.kludge/rules.toml` (project-specific, checked in). Project
 overrides user. Two flavours:
 

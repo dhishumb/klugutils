@@ -140,7 +140,7 @@ pub fn find_repo_root(start: &Path) -> PathBuf {
 /// `resolve_test_command`; the first match wins. Bias toward
 /// fast feedback commands (typecheck / "test smoke") rather than
 /// the full suite — the user can override per-project via
-/// `[coder.test].command` in `~/.kludge/config.toml`.
+/// `[coder.test].command` in the `config` document.
 const MARKER_TABLE: &[(&str, &[&str])] = &[
     // Cargo: `cargo check` is the fast typecheck. `cargo test`
     // is the next thing the user'd run.

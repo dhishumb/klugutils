@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use crossterm::execute;
 use kludge_ipc::{
-    Attach, ClientMsg, ClientOp, PROTOCOL_VERSION, ServerMsg, ServerStatus, SessionId, SessionInfo,
-    TermCaps,
+    Attach, ClientMsg, ClientOp, ClientSettings, PROTOCOL_VERSION, ServerMsg, ServerStatus,
+    SessionId, SessionInfo, TermCaps,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -80,23 +80,11 @@ pub fn run(mode: ClientMode) -> color_eyre::Result<()> {
     }
 }
 
-/// Placeholder capabilities for connections that never render.
-fn headless_caps() -> TermCaps {
-    TermCaps {
-        cols: 80,
-        rows: 24,
-        image_protocol: "halfblocks".into(),
-        font_size: (0, 0),
-        bracketed_paste: false,
-        glyph_widths: Default::default(),
-    }
-}
-
 /// Send one control request over an `Attach::Control` connection and
 /// return the server's reply.
 fn control(request: ClientMsg) -> color_eyre::Result<ServerMsg> {
     let mut stream = connect()?;
-    handshake(&mut stream, Attach::Control, headless_caps())?;
+    hello(&mut stream, Attach::Control)?;
     kludge_ipc::write_msg(&mut stream, &request)?;
     stream.flush()?;
     match kludge_ipc::read_msg::<_, ServerMsg>(&mut stream)? {
@@ -135,6 +123,18 @@ fn end_sessions(request: ClientMsg) -> color_eyre::Result<()> {
     Ok(())
 }
 
+/// Save config document `doc` through the running server, which
+/// validates, saves and reloads it. Returns the reload's warnings.
+pub fn config_put(doc: &str, text: &str) -> color_eyre::Result<Vec<String>> {
+    match control(ClientMsg::ConfigPut {
+        doc: doc.to_string(),
+        text: text.to_string(),
+    })? {
+        ServerMsg::ConfigPutOk { warnings } => Ok(warnings),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Ask a running server for its status.
 fn fetch_status() -> color_eyre::Result<ServerStatus> {
     match control(ClientMsg::Status)? {
@@ -149,9 +149,8 @@ pub fn list_sessions() -> color_eyre::Result<Vec<SessionInfo>> {
         return Ok(Vec::new());
     }
     let mut stream = connect()?;
-    // A list-only probe never renders, so the capabilities it reports
-    // are placeholders.
-    handshake(&mut stream, Attach::ListOnly, headless_caps()).map(|(_, sessions)| sessions)
+    // A list-only connection never renders, so it sends no caps.
+    hello(&mut stream, Attach::ListOnly).map(|(sessions, _)| sessions)
 }
 
 fn print_sessions(sessions: &[SessionInfo]) {
@@ -193,21 +192,30 @@ fn format_age(secs: u64) -> String {
     }
 }
 
-/// The full attach path: connect, handshake, then run the paint loop.
+/// The picker this client uses, built from the server's settings — the
+/// client reads no config file. `halfblocks` never touches the tty.
+pub(crate) fn picker_for(settings: &ClientSettings) -> ratatui_image::picker::Picker {
+    crate::build_picker(&settings.image_protocol)
+}
+
+/// The full attach path: connect -> Hello -> Welcome (settings) ->
+/// picker probe -> glyph probe -> Caps -> Attached, then the paint loop.
 fn attach(how: Attach) -> color_eyre::Result<()> {
-    // Probe image capabilities before entering the alternate screen —
-    // the probe writes to stdout and reads the reply, which is only
-    // meaningful against the real terminal.
-    let (config, _) = kludge_config::Config::load_or_default();
-    let picker = crate::build_picker(&config.explorer.image_protocol);
     let (cols, rows) = terminal_size();
 
     ensure_server_running()?;
     let mut stream = connect()?;
+    let (_, settings) = hello(&mut stream, how)?;
+
+    // Probe image capabilities before entering the alternate screen —
+    // the probe writes to stdout and reads the reply, which is only
+    // meaningful against the real terminal. The setting that decides
+    // whether to probe at all came with Welcome.
+    let picker = picker_for(&settings);
 
     // The glyph-width probe needs raw mode (and the alternate screen,
     // so its scribbles never reach scrollback), and its answer rides
-    // in the handshake — so the terminal comes up before `Hello`.
+    // in `Caps` — so the terminal comes up before that.
     let mut terminal = ratatui::init();
     let caps = TermCaps {
         cols,
@@ -217,8 +225,8 @@ fn attach(how: Attach) -> color_eyre::Result<()> {
         bracketed_paste: true,
         glyph_widths: crate::glyph_probe::probe(),
     };
-    let session_id = match handshake(&mut stream, how, caps) {
-        Ok((id, _)) => id,
+    let session_id = match send_caps(&mut stream, caps) {
+        Ok(id) => id,
         Err(e) => {
             ratatui::restore();
             return Err(e);
@@ -326,9 +334,11 @@ fn paint_loop(
                     return Ok(());
                 }
                 Ok(ServerMsg::Welcome { .. })
+                | Ok(ServerMsg::Attached { .. })
                 | Ok(ServerMsg::Refused { .. })
                 | Ok(ServerMsg::Ended { .. })
-                | Ok(ServerMsg::Status(_)) => {}
+                | Ok(ServerMsg::Status(_))
+                | Ok(ServerMsg::ConfigPutOk { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 // Server went away.
                 Err(TryRecvError::Disconnected) => {
@@ -413,18 +423,17 @@ fn connect() -> io::Result<UnixStream> {
     UnixStream::connect(paths::socket_path()?)
 }
 
-/// Send `Hello` and read the reply.
-fn handshake(
+/// Send `Hello` and read `Welcome`: the session list and the settings
+/// the client needs before it touches its tty.
+fn hello(
     stream: &mut UnixStream,
     attach: Attach,
-    term: TermCaps,
-) -> color_eyre::Result<(SessionId, Vec<SessionInfo>)> {
+) -> color_eyre::Result<(Vec<SessionInfo>, ClientSettings)> {
     kludge_ipc::write_msg(
         stream,
         &ClientMsg::Hello {
             protocol: PROTOCOL_VERSION,
             binary_version: env!("CARGO_PKG_VERSION").to_string(),
-            term,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             shell: std::env::var("SHELL").unwrap_or_else(|_| "sh".into()),
             attach,
@@ -432,13 +441,23 @@ fn handshake(
     )?;
     stream.flush()?;
     match kludge_ipc::read_msg::<_, ServerMsg>(stream)? {
-        ServerMsg::Welcome {
-            session_id,
-            sessions,
-        } => Ok((session_id, sessions)),
+        ServerMsg::Welcome { sessions, client } => Ok((sessions, client)),
         ServerMsg::Refused { reason } => Err(color_eyre::eyre::eyre!(reason)),
         other => Err(color_eyre::eyre::eyre!(
             "unexpected reply to Hello: {other:?}"
+        )),
+    }
+}
+
+/// Send the probed `Caps` and read `Attached`.
+fn send_caps(stream: &mut UnixStream, term: TermCaps) -> color_eyre::Result<SessionId> {
+    kludge_ipc::write_msg(stream, &ClientMsg::Caps(term))?;
+    stream.flush()?;
+    match kludge_ipc::read_msg::<_, ServerMsg>(stream)? {
+        ServerMsg::Attached { session_id } => Ok(session_id),
+        ServerMsg::Refused { reason } => Err(color_eyre::eyre::eyre!(reason)),
+        other => Err(color_eyre::eyre::eyre!(
+            "unexpected reply to Caps: {other:?}"
         )),
     }
 }
@@ -727,6 +746,31 @@ mod tests {
             session_lines(&[]),
             vec!["no kludge sessions running".to_string()]
         );
+    }
+
+    /// Plan test 5 (client half): the picker is built from the
+    /// Welcome's settings. `halfblocks` must not touch the tty (this
+    /// test has none), and yields the halfblocks protocol.
+    #[test]
+    fn picker_comes_from_the_welcome_settings() {
+        let settings = ClientSettings {
+            image_protocol: "halfblocks".into(),
+        };
+        let picker = picker_for(&settings);
+        assert_eq!(protocol_name(picker.protocol_type()), "halfblocks");
+        assert_eq!(crate::probe_plan("halfblocks"), crate::ProbePlan::Skip);
+        assert_eq!(crate::probe_plan(" HalfBlocks "), crate::ProbePlan::Skip);
+        assert_eq!(crate::probe_plan("auto"), crate::ProbePlan::Probe(None));
+        assert_eq!(crate::probe_plan(""), crate::ProbePlan::Probe(None));
+        assert_eq!(
+            crate::probe_plan("kitty"),
+            crate::ProbePlan::Probe(Some(ProtocolType::Kitty))
+        );
+        assert_eq!(
+            crate::probe_plan("iterm"),
+            crate::ProbePlan::Probe(Some(ProtocolType::Iterm2))
+        );
+        assert_eq!(crate::probe_plan("bogus"), crate::ProbePlan::Probe(None));
     }
 
     #[test]

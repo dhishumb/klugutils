@@ -1,4 +1,4 @@
-//! `~/.kludge/debug.toml` — user-defined launch configurations.
+//! The `debug` config document — user-defined launch configurations.
 //!
 //! ```toml
 //! [[launch]]
@@ -18,14 +18,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// Top-level `~/.kludge/debug.toml` shape.
+/// Top-level shape of the `debug` document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebugConfig {
     /// Whether to write every outbound + inbound DAP message and the
     /// adapter's stderr to the trace file. Default true — debugger
     /// behaviour is opaque enough that the trace is almost always
-    /// what you reach for first. Set `trace = false` in
-    /// `~/.kludge/debug.toml` if the log churn is unwanted.
+    /// what you reach for first. Set `trace = false` in the `debug`
+    /// document if the log churn is unwanted.
     #[serde(default = "default_trace")]
     pub trace: bool,
     /// Trace destination. Default `~/.kludge/dap.log`.
@@ -111,33 +111,37 @@ pub struct LaunchConfig {
     pub pre_launch: Option<String>,
 }
 
-/// Load `~/.kludge/debug.toml` or its sibling at `$KLUDGE_DEBUG_CONFIG`.
-/// Missing file → empty config (not an error — most users won't have
-/// one until they actually want to debug something).
-pub fn load_config() -> (DebugConfig, Option<String>) {
-    let path = if let Ok(p) = std::env::var("KLUDGE_DEBUG_CONFIG") {
-        PathBuf::from(p)
-    } else {
-        match dirs::home_dir() {
-            Some(h) => h.join(".kludge").join("debug.toml"),
-            None => return (DebugConfig::default(), None),
-        }
-    };
-    if !path.exists() {
-        return (DebugConfig::default(), None);
+/// The built-in `debug` document: no launch entries, the
+/// shape documented in comments.
+pub const DEFAULT_DEBUG_TOML: &str = r#"# kludge debug launch configurations (the `debug` config document).
+# Edit with `kludge config edit debug`; applies on !reload.
+#
+# trace      = true                 # DAP message trace (default true)
+# trace_path = "~/.kludge/dap.log"
+#
+# [[launch]]
+# name       = "rust: current file"
+# adapter    = "lldb-dap"           # lldb-dap | codelldb | delve | debugpy | js-debug
+# pre_launch = "cargo build --package ${cargoPackageName} 2>&1"
+# program    = "${cargoPackageDir}/target/debug/${cargoPackageName}"
+# cwd        = "${cargoPackageDir}"
+#
+# [launch.extra]
+# stopOnEntry = false
+"#;
+
+impl DebugConfig {
+    /// Parse the `debug` document's text.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
     }
-    match std::fs::read_to_string(&path) {
-        Ok(text) => match toml::from_str::<DebugConfig>(&text) {
-            Ok(cfg) => (cfg, None),
-            Err(e) => (
-                DebugConfig::default(),
-                Some(format!("debug.toml: parse: {e}")),
-            ),
-        },
-        Err(e) => (
-            DebugConfig::default(),
-            Some(format!("debug.toml: read: {e}")),
-        ),
+
+    /// `$KLUDGE_DEBUG_CONFIG`, when set: an explicit file that wins over
+    /// the store. For tests and isolated daemons only.
+    pub fn override_path() -> Option<PathBuf> {
+        std::env::var_os("KLUDGE_DEBUG_CONFIG")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
     }
 }
 
@@ -333,6 +337,18 @@ pub fn lang_for_ext(ext: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_document_parses_to_the_default_config() {
+        let c = DebugConfig::parse(DEFAULT_DEBUG_TOML).unwrap();
+        assert!(c.trace && c.launch.is_empty() && c.trace_path.is_none());
+        let c = DebugConfig::parse(
+            "[[launch]]\nname = \"a\"\nadapter = \"lldb-dap\"\nprogram = \"p\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.launch.len(), 1);
+        assert!(DebugConfig::parse("[[launch]]\nname = 1\n").is_err());
+    }
 
     #[test]
     fn parses_minimal_config() {

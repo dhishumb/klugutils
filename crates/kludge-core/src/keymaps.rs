@@ -1,4 +1,5 @@
-//! User-customisable global keymaps, loaded from `~/.kludge/keymaps.toml`.
+//! User-customisable global keymaps, parsed from the `keymaps` config
+//! document (see `kludge_storage::ConfigStore`).
 //!
 //! ## Semantics
 //!
@@ -27,11 +28,7 @@
 //! `Alt`, `Shift` are joined with `+` and may appear in any order /
 //! casing. Letter keys are case-insensitive (kludge lower-cases internally).
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    fs,
-    path::PathBuf,
-};
+use std::collections::{BTreeMap, HashMap};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::Deserialize;
@@ -93,56 +90,26 @@ struct File {
     global: BTreeMap<String, String>,
 }
 
-/// Read `~/.kludge/keymaps.toml`. If the file doesn't exist yet, write
-/// the [`DEFAULT_KEYMAPS_TOML`] template (a documented stub with every
-/// kludge built-in listed as a commented-out reference) and return an
-/// empty map. Parse errors and individual unparseable bindings come
-/// back in the `warnings` vector so the chat pane can surface them on
-/// startup.
-pub fn load() -> (KeyMap, Vec<String>) {
-    let path = path();
-    let mut warnings = Vec::new();
-    let map = match fs::read_to_string(&path) {
-        Ok(text) => parse(&text, &mut warnings),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Err(e) = write_default(&path) {
-                warnings.push(format!(
-                    "could not write default keymaps {}: {e}",
-                    path.display()
-                ));
-            }
-            KeyMap::default()
-        }
-        Err(e) => {
-            warnings.push(format!("could not read {}: {e}", path.display()));
-            KeyMap::default()
-        }
-    };
-    (map, warnings)
-}
-
-fn path() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".kludge").join("keymaps.toml");
+impl KeyMap {
+    /// Parse the `keymaps` document. A syntax error and individual
+    /// unparseable bindings come back as warnings (the chat pane surfaces
+    /// them on startup); whatever did parse is kept.
+    pub fn parse(text: &str) -> (Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let map = parse(text, &mut warnings);
+        (map, warnings)
     }
-    PathBuf::from(".kludge/keymaps.toml")
 }
 
-fn write_default(path: &std::path::Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, DEFAULT_KEYMAPS_TOML)?;
-    Ok(())
-}
-
-/// Stub written to `~/.kludge/keymaps.toml` on first run. The active
+/// The built-in `keymaps` document: what loads while none is saved, and
+/// what `kludge config edit keymaps` starts from. The active
 /// `[global]` table is empty — every kludge built-in is shown
 /// commented-out as a reference, so the user can see what's already
 /// bound and copy lines into the live section when they want to add
 /// aliases.
-const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps - additive overlay on top of the hardcoded defaults.
-# Lives at ~/.kludge/keymaps.toml. Reload requires restart (for now).
+pub const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps - additive overlay on top of the hardcoded defaults.
+# The `keymaps` config document (`kludge config edit keymaps`).
+# Applies on !reload and to new sessions.
 #
 # ── Semantics ──
 # Every key kludge has built-in keeps working. Entries here ADD extra
@@ -419,7 +386,7 @@ mod tests {
 
     #[test]
     fn default_template_parses_clean() {
-        // The stub we ship to ~/.kludge/keymaps.toml on first run must
+        // The built-in `keymaps` document must
         // round-trip through our own parser without warnings — every
         // active line in it has to be a valid `<key> = <action>` pair.
         let mut w = Vec::new();

@@ -107,19 +107,58 @@ mod tests {
         let a = ClientMsg::Hello {
             protocol: crate::proto::PROTOCOL_VERSION,
             binary_version: "2.0.1".into(),
-            term: caps(),
             cwd: "/tmp/project".into(),
             shell: "/bin/zsh".into(),
             attach: Attach::New,
         };
-        let b = ClientMsg::Detach;
+        let b = ClientMsg::Caps(caps());
+        let c = ClientMsg::Detach;
         let mut buf = Vec::new();
         write_msg(&mut buf, &a).unwrap();
         write_msg(&mut buf, &b).unwrap();
+        write_msg(&mut buf, &c).unwrap();
 
         let mut cur = Cursor::new(buf);
         assert_eq!(read_msg::<_, ClientMsg>(&mut cur).unwrap(), a);
         assert_eq!(read_msg::<_, ClientMsg>(&mut cur).unwrap(), b);
+        assert_eq!(read_msg::<_, ClientMsg>(&mut cur).unwrap(), c);
+    }
+
+    /// Plan test 5 (wire half): `Welcome` carries the client settings -
+    /// the image protocol the client probes with - and the handshake's
+    /// other new messages round-trip.
+    #[test]
+    fn welcome_carries_client_settings() {
+        use crate::proto::ClientSettings;
+        for proto in ["auto", "halfblocks", "kitty"] {
+            let msg = ServerMsg::Welcome {
+                sessions: Vec::new(),
+                client: ClientSettings {
+                    image_protocol: proto.into(),
+                },
+            };
+            let mut buf = Vec::new();
+            write_msg(&mut buf, &msg).unwrap();
+            let got = read_msg::<_, ServerMsg>(&mut Cursor::new(buf)).unwrap();
+            assert_eq!(got, msg);
+            let ServerMsg::Welcome { client, .. } = got else {
+                unreachable!()
+            };
+            assert_eq!(client.image_protocol, proto);
+        }
+        for msg in [
+            ServerMsg::Attached { session_id: 9 },
+            ServerMsg::ConfigPutOk {
+                warnings: vec!["keymaps: x".into()],
+            },
+        ] {
+            let mut buf = Vec::new();
+            write_msg(&mut buf, &msg).unwrap();
+            assert_eq!(
+                read_msg::<_, ServerMsg>(&mut Cursor::new(buf)).unwrap(),
+                msg
+            );
+        }
     }
 
     /// The control requests and their replies survive the wire.
@@ -130,6 +169,10 @@ mod tests {
             ClientMsg::EndSession { id: 7 },
             ClientMsg::EndDetached,
             ClientMsg::Status,
+            ClientMsg::ConfigPut {
+                doc: "keymaps".into(),
+                text: "[global]\n\"F2\" = \"chat.focus\"\n".into(),
+            },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();

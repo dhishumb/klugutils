@@ -81,11 +81,50 @@ Two consequences worth knowing:
 
 - Startup warnings (config / keymap / debug) are pushed **once**, by
   `Services::new`. Pushing them per session would append N copies to one
-  shared transcript.
+  shared transcript. A reload reports **once** too, from the session
+  that asked (`App::reload_config_now` -> `ChatPane::report_reload`).
+- `!reload` does no I/O under the chat lock: `cmd_reload` only sets
+  `ChatView::reload_requested`; the session loop (`poll_async`) calls
+  `Services::reload_config()` off the lock, then `report_reload`.
 - `refresh_embeddings` builds its router with `EmbeddingsRouter::from_client`
   around the shared `EmbeddingClient`. Changing `[router.embeddings]` and
   running `!reload` therefore won't swap the backend until the server
   restarts — the alternative was one ONNX model per attached client.
+
+## Config hub (`config_hub.rs`)
+
+`Services::hub: Arc<ConfigHub>` owns the `ConfigStore` and a parsed
+`Snapshot` (`Arc<Config>`, `KeyMap`, `DebugConfig`, user rules text,
+warnings). `ConfigHub::open` runs `prepare_store` (the one-time legacy
+import, a no-op once there is a `config` row; defaults are never
+written as rows) and `load_snapshot` (one `load_all` scan; per
+document: override file -> row -> built-in default, `default_text`). Startup
+is `server::startup_services()` for both the daemon and standalone:
+runtime -> LanceDB -> hub -> `Services`.
+
+Reload is pull: `hub.reload()` swaps the snapshot, re-applies the
+overlay background and bumps `generation()`. `ChatPane::sync_config`
+(top of `tick`) and `App::sync_config` (in `poll_async`) compare it;
+the App re-reads leader / which-key delay / shed timer / keymap /
+search deps / launch configs / this view's rules and calls
+`Tab::config_changed` on every tab. `hub.put(doc, text)` = validate
+(`config_hub::validate`, the real deserializers) + save + reload —
+the server's `ConfigPut` handler.
+
+`config_cmd.rs` is `kludge config list | export | import | edit`
+(`edit` = `$VISUAL`/`$EDITOR` on a temp copy; phase 2's Settings tab
+is the in-app editor). CLI commands open the store directly
+(`open_store`, which also does the first-start work when no server is
+running) and write through the server when one is (`put`).
+`cli_config` is what `fetch-models` / `models` read.
+
+Tests: `config_hub::tests` (defaults + override, profile doc, put),
+`config_cmd::tests` (export/import round trip), `init::tests::
+init_seeds_rows_and_writes_no_file`, `config_reload_tests` (a save in
+session A reaches session B: config swap, `config_changed` once, the
+overlay colour on B's next frame; holds `OVERLAY_BG_LOCK`, which the
+glyph guard also takes), `server::tests::handshake_sends_settings_
+before_caps` / `config_put_saves_and_reloads`.
 
 ## Async runtime
 
@@ -128,16 +167,17 @@ end up in terminal scrollback and are easy to debug.
 
 What it asks:
 
-1. Profile name (blank = no profile; otherwise writes
-   `~/.kludge/profiles/<name>.toml` as the embedder overlay).
+1. Profile name (blank = no profile; otherwise saves the
+   `profile:<name>` document as the embedder overlay).
 2. Embedding backend: `ollama` / `openai_compat` / `bundled` /
    `disabled`.
 3. If `bundled`: model name + whether to invoke `kludge
    fetch-models` right away (reuses `fetch_models::run`).
 
-Refuses by default if `~/.kludge/config.toml` already exists. Pass
-`--force` to overwrite — the existing file is moved aside to
-`<path>.bak` before the new one is written.
+It writes no file: the rows go into the config store (through the
+running server when there is one). Refuses by default if the `config`
+document holds anything but the built-in default. Pass `--force` to
+overwrite — the previous text stays in the document's history.
 
 Implementation notes:
 
@@ -148,8 +188,8 @@ Implementation notes:
   (`default_toml_has_expected_anchor_lines`) so a `DEFAULT_TOML`
   refactor that drifts those lines fails fast in CI.
 - "Reconfigure" (rerun on top of an existing config) is v2.x — for
-  now the workflow is "edit `config.toml` directly" or "rerun
-  `kludge init --force`".
+  now the workflow is `kludge config edit` or "rerun `kludge init
+  --force`".
 
 ## Session restore (cross-restart)
 

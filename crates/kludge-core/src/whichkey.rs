@@ -34,10 +34,8 @@ impl WhichKey {
         }
     }
 
-    // Part of the verbatim port. kludge reads `which_key_delay_ms` once
-    // in `App::new` and has no live-reload path yet, so nothing calls
-    // this — kept so the clock stays a drop-in copy of plyterm's.
-    #[allow(dead_code)]
+    // Part of the verbatim port; `App::sync_config` calls it when a
+    // reload changes `which_key_delay_ms`.
     pub fn set_delay(&mut self, delay: Duration) {
         self.delay = delay;
     }

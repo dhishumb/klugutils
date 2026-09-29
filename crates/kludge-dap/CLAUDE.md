@@ -32,7 +32,13 @@ adapters:
 
 ## Config
 
-`~/.kludge/debug.toml`. `[[launch]]` entries with `name` /
+The `debug` config document (`kludge config edit debug`; was
+`~/.kludge/debug.toml` before v3.8). `DebugConfig::parse(text)` parses
+it; `DEFAULT_DEBUG_TOML` is the built-in, all-comments default;
+`DebugConfig::override_path()` is `$KLUDGE_DEBUG_CONFIG` (tests /
+isolated daemons). A reload swaps a live manager's launches via
+`DapManager::set_config`; `config()` returns a snapshot, so a running
+session is unaffected. `[[launch]]` entries with `name` /
 `adapter` / `program` / `args` / `cwd` / `env` / `pre_launch`, plus
 a nested `[launch.extra]` table whose keys flow through verbatim
 to the DAP launch request's arguments (e.g. codelldb's `sourceMap`,
@@ -111,7 +117,7 @@ KV table `editor/breakpoints`, one JSON-encoded `Vec<u32>`
 ## Example config
 
 ```toml
-# ~/.kludge/debug.toml
+# the `debug` document
 [[launch]]
 name       = "rust: current file"
 adapter    = "lldb-dap"

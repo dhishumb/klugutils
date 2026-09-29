@@ -1,6 +1,8 @@
 mod app;
 mod chat;
 mod client;
+mod config_cmd;
+mod config_hub;
 mod fetch_models;
 mod frontend;
 mod glyph_probe;
@@ -24,9 +26,7 @@ mod whichkey;
 use std::sync::Arc;
 
 use app::App;
-use kludge_config::Config;
-use kludge_lsp::LspManager;
-use kludge_storage::{KvStore, LanceStore, SledStore, VectorStore};
+use kludge_storage::{KvStore, LanceStore, SledStore};
 use ratatui_image::picker::{Picker, ProtocolType};
 use runtime::Runtime;
 
@@ -52,6 +52,10 @@ fn main() -> color_eyre::Result<()> {
         Some("models") => {
             let runtime = Runtime::spawn();
             return models_cmd::run(runtime.handle().clone(), &args[1..]);
+        }
+        Some("config") => {
+            let runtime = Runtime::spawn();
+            return config_cmd::run(runtime.handle().clone(), &args[1..]);
         }
         Some("server") => return run_server_cmd(&args[1..]),
         Some("--list") | Some("-l") => {
@@ -110,35 +114,14 @@ fn run_standalone() -> color_eyre::Result<()> {
         );
     }
 
-    let (config, config_warning) = Config::load_or_default();
-    let picker = build_picker(&config.explorer.image_protocol);
-    let runtime = Runtime::spawn();
-    let lsp = Arc::new(LspManager::new(runtime.handle().clone()));
-
-    // LanceDB is the only live backend. One Arc satisfies both
-    // KvStore and VectorStore — coerced into two trait objects so
-    // consumers can ask for the slice they need.
-    let lance = Arc::new(
-        LanceStore::open_default(runtime.handle().clone())
-            .map_err(|e| color_eyre::eyre::eyre!("lance open: {e}"))?,
-    );
-    let kv: Arc<dyn KvStore> = lance.clone();
-    let vec: Arc<dyn VectorStore> = lance;
-    let (keymap, keymap_warnings) = keymaps::load();
-    let config = Arc::new(config);
+    // The same startup the daemon runs: LanceDB, then the config store
+    // (legacy import + defaults), then `Services`. The picker settings
+    // are handed over in-process — there is no Welcome to carry them.
+    let services: Arc<app::Services> = server::startup_services()?;
+    let picker = build_picker(&services.config().explorer.image_protocol);
     // Standalone mode: the session's context *is* the process
     // environment. Under the daemon each client reports its own.
     let ctx = kludge_tab_api::SessionCtx::from_process_env();
-    let services = Arc::new(app::Services::new(
-        lsp,
-        kv,
-        vec,
-        runtime.handle().clone(),
-        config,
-        config_warning,
-        keymap,
-        keymap_warnings,
-    )?);
     let mut app = App::new_session(services, picker, ctx);
     // `ratatui::init` enters raw mode + the alternate screen and
     // installs its restore-on-panic hook. Its `DefaultTerminal` is
@@ -208,6 +191,7 @@ fn print_help() {
              kludge --end-detached         End every session with no client attached.\n  \
              kludge --standalone           Run single-process, no server (escape hatch).\n  \
              kludge server <cmd>           start | stop | status | restart the daemon.\n  \
+             kludge config <cmd>           list | export [doc] | import <doc> <file> | edit [doc].\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
              kludge init [--force]         Interactive first-run wizard (profile + embedding backend).\n  \
@@ -382,10 +366,10 @@ fn install_tty_signal_ignores() {}
 pub(crate) fn build_picker(image_protocol: &str) -> Picker {
     use std::io::{self, Write};
 
-    let raw = image_protocol.trim().to_ascii_lowercase();
-    if raw == "halfblocks" {
-        return Picker::halfblocks();
-    }
+    let force = match probe_plan(image_protocol) {
+        ProbePlan::Skip => return Picker::halfblocks(),
+        ProbePlan::Probe(force) => force,
+    };
 
     let mut stdout = io::stdout();
     let _ = stdout.write_all(b"\x1b7");
@@ -394,14 +378,31 @@ pub(crate) fn build_picker(image_protocol: &str) -> Picker {
     let _ = stdout.write_all(b"\x1b8\x1b[J");
     let _ = stdout.flush();
 
-    match raw.as_str() {
-        "" | "auto" => {}
-        "kitty" => picker.set_protocol_type(ProtocolType::Kitty),
-        "sixel" => picker.set_protocol_type(ProtocolType::Sixel),
-        "iterm2" | "iterm" => picker.set_protocol_type(ProtocolType::Iterm2),
-        _ => {} // unknown values: log nothing, keep detected protocol
+    if let Some(p) = force {
+        picker.set_protocol_type(p);
     }
     picker
+}
+
+/// What `[explorer] image_protocol` asks of the picker probe.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ProbePlan {
+    /// `halfblocks`: never touch the tty.
+    Skip,
+    /// Probe (for the font size), then force this protocol if `Some`.
+    /// `auto`, empty and unknown values keep what was detected.
+    Probe(Option<ProtocolType>),
+}
+
+/// The pure half of [`build_picker`].
+pub(crate) fn probe_plan(image_protocol: &str) -> ProbePlan {
+    match image_protocol.trim().to_ascii_lowercase().as_str() {
+        "halfblocks" => ProbePlan::Skip,
+        "kitty" => ProbePlan::Probe(Some(ProtocolType::Kitty)),
+        "sixel" => ProbePlan::Probe(Some(ProtocolType::Sixel)),
+        "iterm2" | "iterm" => ProbePlan::Probe(Some(ProtocolType::Iterm2)),
+        _ => ProbePlan::Probe(None),
+    }
 }
 
 fn install_panic_hook() {

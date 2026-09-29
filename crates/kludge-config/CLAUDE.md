@@ -1,33 +1,45 @@
-# kludge-config — `~/.kludge/config.toml`
+# kludge-config — the `config` document's schema
 
 Owns the schema for the kludge runtime config: chat / router /
-agents / coder / explorer / notes / network.
-The crate is sync-only (file I/O via `std::fs`); profile overlay
-merge happens at load time before deserialization.
+agents / coder / explorer / notes / network. The text itself lives in
+the config store (`kludge_storage::ConfigStore`, document `config`);
+this crate is text in, `Config` out — it reads no file except an
+explicit override. Profile overlay merge happens before
+deserialization.
 
-## Path resolution
+## Parsing
 
-- `Config::path()` — `$KLUDGE_CONFIG_PATH` wins; otherwise
-  `~/.kludge/config.toml`.
-- `Config::load_or_default()` — read + merge profile overlay;
-  missing file writes `DEFAULT_TOML` and returns `Config::default()`.
+- `Config::from_toml_str(text)` — one document, no overlay, with the
+  loader's sanitizing (`which_key_delay_ms`) and editor warnings.
+  `Err` is the deserializer's message; the Settings tab / `kludge
+  config import` validate with it. A profile overlay is a partial
+  config, so it validates here too.
+- `Config::load_from(base, &profile_text)` — the full load: parse,
+  pick the profile, deep-merge its overlay, deserialize. Never fails:
+  a broken base gives `Config::default()` + a warning.
+- `Config::override_path()` — `$KLUDGE_CONFIG_PATH`, an override file
+  that wins over the store. Tests and isolated daemons only;
+  `kludge-core`'s `config_hub` does the reading.
 
 ## Profile overlay
 
-When `[profile] active` is non-empty (or `$KLUDGE_PROFILE` is
-set), the loader deep-merges `<profile.dir>/<name>.toml` on top
-of the base file before deserialization. Env var wins over the
-in-file `active`. Profile dir defaults to `~/.kludge/profiles`.
+When `[profile] active` is non-empty (or `$KLUDGE_PROFILE` is set),
+`load_from` deep-merges the overlay: the `profile:<name>` document
+(looked up through the caller's `profile_text` closure), or
+`<[profile] dir>/<name>.toml` when `dir` is set explicitly. Env var
+wins over the in-file `active`.
 
-Profile failures (file missing, bad TOML) are non-fatal —
-surfaced as warnings, base config still loads.
+Profile failures (missing, bad TOML) are non-fatal — surfaced as
+warnings, base config still loads.
 
 ## DEFAULT_TOML
 
-`pub const DEFAULT_TOML` exposes the verbatim commented template
-written on first launch. `kludge init` (in `kludge-core`) reuses
-this as the base it mutates so the init wizard's output keeps
-all the inline docs + `[[agents]]` examples intact.
+`pub const DEFAULT_TOML` is the verbatim commented template: what the
+`config` document loads while none is saved (it is never written as a
+row, so a new release's defaults reach anyone who never saved), and
+what `kludge config edit` starts from. `kludge init` (in `kludge-core`) reuses it as the base it
+mutates so the init wizard's output keeps all the inline docs +
+`[[agents]]` examples intact.
 
 If you refactor `DEFAULT_TOML` lines that `init.rs::render_config`
 keys off (`backend    = "ollama"`, `model      = "nomic-embed-text"`,
@@ -78,7 +90,9 @@ no-op.
 
 ## Reload
 
-`!reload` from chat re-runs `Config::load_or_default()` and
-re-wires the router / agents. Per-tab config snapshots (HTTP
-collections, editor workspaces, breakpoints) live in their own
-KV namespaces and are NOT touched by `!reload`.
+`!reload` from chat (and a CLI `config import` through the server)
+calls `Services::reload_config()`: the hub re-reads the store and
+re-runs `load_from`, the chat re-wires the router / agents, and tabs
+get `Tab::config_changed`. Per-tab data (HTTP collections, editor
+workspaces, breakpoints) live in their own KV namespaces and are NOT
+touched by `!reload`.

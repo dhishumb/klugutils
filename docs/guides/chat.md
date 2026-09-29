@@ -41,7 +41,7 @@ The default config ships with one in-process **echo** agent so you can
 sanity-check the plumbing. Real agents live behind ACP — kludge spawns
 their binary and speaks JSON-RPC 2.0 over stdio.
 
-1. Edit `~/.kludge/config.toml`. The default file already has stubs
+1. Run `kludge config edit`. The default document already has stubs
    for claude / aider / opencode / copilot / ollama-local. Uncomment
    one (or write your own):
 
@@ -245,7 +245,7 @@ streams. Transcripts are stored as JSON in the LanceDB
 | `!grep <pattern>`     | Run rg/grep, queue output as attachment               |
 | `!sh <cmd>`           | Run `sh -c <cmd>`, queue output                       |
 | `!ctx`                | Dump the active tab's ChatContext                     |
-| `!reload`             | Re-read `~/.kludge/config.toml`                       |
+| `!reload`             | Re-read the config documents                          |
 | `!reset` / `!reset all` | Tear down current / every cached session            |
 | `!apply [--yolo]`     | Execute most recent plan                              |
 | `!cancel`             | Send `session/cancel` to every live session           |

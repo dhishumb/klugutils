@@ -88,7 +88,7 @@ gh release create v${VERSION} \
 ### 7. Build + upload the platform tarball
 
 `scripts/release.sh` builds for the host triple, packages the
-tarball (binary + `scripts/install.sh` + `examples/` + READMEs),
+tarball (binary + `scripts/install.sh` + READMEs),
 generates a SHA-256, and uploads to the release you just created.
 
 ```sh

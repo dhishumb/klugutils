@@ -59,7 +59,7 @@ one consistent interface:
 | Bundled tarball       | `flate2` 1 + `tar` 0.4      | `kludge fetch-models` extracts the bundled-embedder release asset. Both transitively from lance — zero added bytes. |
 | Async runtime        | `tokio` 1                   | Worker thread for HTTP / LSP / DAP / pty / coder loop; LanceDB calls `block_on` against this |
 | Serialization        | `serde` + `serde_json`      | Request/response models, payloads      |
-| TOML config          | `toml` 0.8                  | `~/.kludge/config.toml`, `keymaps.toml`, `debug.toml`, `rules.toml` |
+| TOML config          | `toml` 0.8                  | The `config` / `keymaps` / `debug` / `rules` / `profile:<name>` documents, stored as TOML text in LanceDB (`kludge_storage::ConfigStore`); `<repo>/.kludge/rules.toml` stays a file |
 | Syntax highlighting  | `syntect` 5                 | Files-tab text preview                  |
 | Inline images        | `ratatui-image` 10 + `image`| Files-tab image preview                 |
 | SVG rasterization    | `resvg` 0.47                | Files-tab SVG preview                   |
@@ -91,7 +91,7 @@ kludge-storage/          # KvStore + VectorStore traits + LanceStore impl + (leg
 kludge-buffer/           # vim-modal Buffer (shared by editor / git / notes inline edits)
 kludge-lsp/              # async-lsp wrapper, server actor, lang registry
 kludge-dap/              # DAP client — protocol, framing, manager actor, config
-kludge-config/           # ~/.kludge/config.toml parsing
+kludge-config/           # `config` document schema + parsing (text in, `Config` out)
 kludge-agents/           # ACP/ollama/echo/copilot/aider router + EmbeddingClient + coder Index
 kludge-tab-explorer/     # core (files / yazi-style)
 kludge-tab-editor/       # core (multi-buffer + splits + LSP + breakpoints)
@@ -139,7 +139,7 @@ are touched:
   pre_launch, vscode-js-debug parent/child sessions
 - [`kludge-buffer`](crates/kludge-buffer/CLAUDE.md) — vim-modal Buffer
   shared by editor / git / notes / PR inline editors
-- [`kludge-config`](crates/kludge-config/CLAUDE.md) — `~/.kludge/config.toml`
+- [`kludge-config`](crates/kludge-config/CLAUDE.md) — the `config` document
   schema, profile overlay, `DEFAULT_TOML`
 - [`kludge-tab-api`](crates/kludge-tab-api/CLAUDE.md) — Tab trait,
   TabAction, ChatContext, Attachment, HelpSection, TabRole
@@ -202,11 +202,34 @@ logs to `~/.kludge/server.log`.
 | `LanceStore`, tokio runtime | `App` and every tab instance |
 | `LspManager` — one server per (lang, root) | tty size, `Picker`, cwd, `$SHELL` |
 | `Index` + `EmbeddingClient` (the ONNX model) | chat input line, scroll, `@`-picker |
-| `SysMonitor`, `Config` | editor buffers/splits, explorer cwd, git cursors |
+| `SysMonitor`, `ConfigHub` (the config documents + parsed `Config`) | editor buffers/splits, explorer cwd, git cursors |
 | `ChatPane` — one transcript, one set of agents | `ChatView` — see below |
 
 `DapManager` is deliberately **per session**: a debug session is
 single-controller, so two clients launching one would collide.
+
+### Config lives in the database
+
+`~/.kludge/` holds no config file (v3.8+): `lance/`, `models/`, `run/`,
+`server.log`, `imported/`. The documents `config`, `keymaps`, `debug`,
+`rules` and `profile:<name>` are rows of `config/docs` (TOML text,
+verbatim) with 20 versions of history in `config/history`, owned by
+`ConfigStore` (`kludge-storage`) behind `Services::hub`
+(`kludge-core/src/config_hub.rs`). The server reads them once at start
+(after a one-time import of legacy `~/.kludge/*.toml`, moved to
+`imported/`); nothing else reads a config file. The thin client gets
+what it needs from `Welcome { client: ClientSettings }`; CLI commands
+(`config`, `init`, `fetch-models`, `models`) open the store directly
+and write through the server (`ClientMsg::ConfigPut`) when one runs.
+`$KLUDGE_CONFIG_PATH` / `$KLUDGE_DEBUG_CONFIG` / `$KLUDGE_RULES_PATH`
+are override *files* for tests and isolated daemons only.
+
+Reload is pull, not push: `Services::reload_config()` swaps the hub's
+snapshot and bumps `hub.generation()`; the `ChatPane` (on `tick`) and
+every session's `App` (`sync_config` in `poll_async`) compare it and
+apply, and tabs get `Tab::config_changed`. Store I/O runs in the
+session loop, never under the chat lock — `!reload` only sets a flag
+on the view.
 
 ### Rules for working on this
 
@@ -271,7 +294,7 @@ only; `no_ctrl_or_alt_in_added_keys` enforces it.
 
 What stays Alt-aware on purpose: the inline terminal encodes Alt+key
 as an ESC prefix for the user's shell (`term.rs`), the `kludge-ipc`
-codec carries every modifier, and `keymaps.toml` accepts `alt+` /
+codec carries every modifier, and the `keymaps` document accepts `alt+` /
 `ctrl+` for the *user's* own bindings.
 
 | Key            | Action                                  |
@@ -319,12 +342,14 @@ tab.
 Per-tab keys (vim motions, ex commands, fold chords, …) live in each
 tab's `CLAUDE.md` and source.
 
-User-keymap additions go in `~/.kludge/keymaps.toml` — additive only;
+User-keymap additions go in the `keymaps` config document (`kludge
+config edit keymaps`) — additive only;
 built-ins always win for plain letters/digits. User globals on an
 F-key (or a Ctrl/Alt chord, if you want one) fire even from
 input-capturing tabs, so F2 →
-`chat.focus` works from inside an editor buffer. See the file's
-in-line comments for the full action list.
+`chat.focus` works from inside an editor buffer. See the document's
+in-line comments (`kludge config export keymaps`) for the full action
+list.
 
 There is no hint bar. The full reference is the `?` modal: browse by
 category with `j`/`k` and `h`/`l`, or press `/` to fuzzy-search every

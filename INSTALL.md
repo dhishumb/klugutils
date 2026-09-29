@@ -160,13 +160,13 @@ bad `[router.embeddings]` backend. `kludge --standalone` runs
 single-process and will surface the same error inline.
 
 **`fetch-models: needs both release_tag and release_asset`** —
-your `~/.kludge/config.toml` was written by v2.0 (or earlier) and
-left those fields empty. Either:
+your config was written by v2.0 (or earlier) and left those fields
+empty. Either:
 
-- `kludge init --force` to regenerate (moves the old config to
-  `<path>.bak` first), OR
+- `kludge init --force` to regenerate (the old text stays in the
+  `config` document's history), OR
 - pass `kludge fetch-models --tag models-v1` once, OR
-- hand-edit `[router.embeddings.bundled]` to add
+- `kludge config edit` and add to `[router.embeddings.bundled]`
   `release_tag = "models-v1"` and
   `release_asset = "kludge-models-bge-small-en-v1.5.tar.gz"`.
 
@@ -192,11 +192,37 @@ or `[router.embeddings.bundled] model_dir = "..."` in config.
 
 **"connect to localhost:11434"-style errors after picking
 `bundled`** — your config is still on `backend = "ollama"`. Confirm
-with `grep -A2 'router.embeddings\]' ~/.kludge/config.toml`. Should
+with `kludge config export | grep -A2 'router.embeddings\]'`. Should
 read `backend = "bundled"`. If not, re-run `kludge init --force`
-or edit by hand.
+or `kludge config edit`.
 
-**Embedder works locally but not at work** — different
-`~/.kludge/` between the two machines. `~/.kludge/config.toml` +
-`~/.kludge/models/` are the load-bearing pieces; copy both across
-if you want symmetric behavior.
+**Embedder works locally but not at work** — different config
+between the two machines. The `config` document + `~/.kludge/models/`
+are the load-bearing pieces: `kludge config export > config.toml` on
+one, `kludge config import config config.toml` on the other, and copy
+the models directory across.
+
+## Where config lives (v3.8+)
+
+Config is not a file any more. The documents `config`, `keymaps`,
+`debug`, `rules` and `profile:<name>` are rows in the database at
+`~/.kludge/lance/`, each with its last 20 versions kept. The install
+seeds nothing; the first server start creates the database, and a
+document you never saved loads its built-in default.
+
+```sh
+kludge config list                  # documents, last saved, history depth
+kludge config edit [doc]            # $EDITOR on a copy; validated before saving
+kludge config export [doc] > f.toml
+kludge config import <doc> f.toml   # through a running server: saved + reloaded
+```
+
+Upgrading from v3.7 or earlier: on its first start the new server
+imports `~/.kludge/{config,keymaps,debug,rules}.toml` and
+`~/.kludge/profiles/*.toml`, once, and moves the files to
+`~/.kludge/imported/` (never deletes them). A repo's own
+`<repo>/.kludge/rules.toml` stays a file.
+
+`$KLUDGE_CONFIG_PATH`, `$KLUDGE_DEBUG_CONFIG` and `$KLUDGE_RULES_PATH`
+still name override *files* that win over the database — meant for
+tests and isolated daemons, not everyday use.
