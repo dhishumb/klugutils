@@ -4,25 +4,46 @@ A lazygit-style browser for any repo configured under `[git]
 repos`. The header shows the active repo and current branch; below it,
 lazygit's shape: a **left column** of stacked panes — Status (files),
 Branches, Log (commits), Stashes, PRs — and the **Preview** as the main
-pane on the right, full height. `Enter` on a Status file, Log commit,
-PR or stash opens the full-tab **review view** (`src/review/`).
+pane on the right, full height. From 180 columns the left column splits
+in two (Status / Branches / Log, then Stashes / PRs). `Enter` on a
+Status file, Log commit, PR or stash opens the full-tab **review view**
+(`src/review/`).
 
 ## Default view
 
 Geometry is the pure `layout::layout_git(area, PaneCounts, focus) ->
-Vec<Rect>` (five left panes top to bottom, then the main pane):
+Vec<Rect>`: six rects in the same order in both modes (Status,
+Branches, Log, Stashes, PRs, then the main pane).
+`layout::layout_git_is_three_column(area)` (width >= 180) says which
+mode; the renderer and the h/l keys read it.
+
+**Two columns (under 180 wide):**
 
 - Left column width `max(34, 38%)` of the tab, capped at 60.
 - Each left pane asks for `items + 2` rows (border + rows; an empty
   pane counts one row, so it shows its title and `no stashes` / `no open
   PRs` / `gh not found - ...`), capped at Status 35% / Branches 25% of
-  the column, Stashes 6, PRs 8. Log takes the remainder, at least 5.
+  the column, Stashes 6, PRs 8. Log takes the remainder, at least 5 —
+  but at most 60% of the column while Stashes / PRs have more items than
+  rows: the surplus goes to them (past their 6 / 8 caps) up to `items +
+  2`, and what they don't need goes back to Log.
 - When the column can't hold that, unfocused panes (Log included) give
   up rows first, largest first, down to 3; the focused pane keeps its
   size. Below 3 rows each the focused pane is filled first, then top to
   bottom.
 - 160x50 with 6 files / 3 branches / 40 commits / 0 stashes / 2 PRs:
   left 60 wide, Status 8, Branches 5, Log 30, Stashes 3, PRs 4.
+  100x30: left 38, Status 8, Branches 5, Log 10, Stashes 3, PRs 4.
+
+**Three columns (180 wide and up):**
+
+- Column 1 `max(34, 30%)` wide: Status / Branches / Log by the same
+  rules (Status 35% / Branches 25% caps, Log takes the rest, the same
+  shrink order). Column 2 `max(34, 22%)`: Stashes content-sized, capped
+  at 40% of the height; PRs take the rest. The Preview gets what's left.
+- 250x65 with 6 / 4 / 60 / 0 / 7: Status `(0,0) 75x8`, Branches
+  `(0,8) 75x6`, Log `(0,14) 75x51`, Stashes `(75,0) 55x3`, PRs `(75,3)
+  55x62`, Preview `(130,0) 120x65`.
 
 Pane details:
 
@@ -41,14 +62,40 @@ Pane details:
   show `gh: <first stderr line>`. 20 s timeout.
 - **Stashes** (left, above PRs): `git stash list` on every refresh.
 - **Preview** (main pane, right, full height): the existing
-  `DiffView`, now unfolded by default, showing the first screenful of the Status file's / Log
-  commit's diff. It follows the cursor through the same 120 ms
-  debounced auto-load as before. `D` still focuses it and every old
-  Diff-pane key (`]`/`[`, `s`/`u` hunk staging, `za`/`zM`/`zR`, `gb`)
-  still works there.
-- `O` / `Z` focus the PRs / Stashes panes. `l` from any left pane
-  focuses the Preview; `h` from the Preview returns to the left pane
-  focused last (`last_left`); `h` in the left column stays put.
+  `DiffView`, unfolded by default, showing the diff of
+  `preview_source` — the Status file or Log commit selected **last**
+  (`PreviewSource::Status(idx)` / `Log(idx)`). A cursor move in Status
+  or Log (or focusing one of them) updates it through the 120 ms
+  debounced auto-load; focusing Branches / Stashes / PRs leaves it
+  alone. After a refresh it stays on its row (clamped with the cursor)
+  and reloads only when that row now names a different file / commit
+  (`preview_key`) or Status / Log is focused. With nothing selected yet
+  (repo open) or its row gone, it falls back to the focused Status
+  cursor, else the Log cursor (the head commit on open), else the first
+  Status file. Bodies: `loading <path|sha>...` only while a load is in
+  flight (`loading <repo>...` until the first refresh lands); `nothing
+  to preview` when the repo has no commits and a clean tree (`cmd::log`
+  returns an empty list for an unborn HEAD); a failed load shows git's
+  error. `D` still focuses it and every old Diff-pane key (`]`/`[`,
+  `s`/`u` hunk staging, `za`/`zM`/`zR`, `gb`) still works there.
+- **Pane navigation.** `S B L O Z` / `D` focus a pane directly, as
+  before. `j` / `k` (`Down` / `Up`) move the cursor; on a pane's last
+  row `j` focuses the pane below on its first row, on its first row `k`
+  focuses the pane above on its last row (`layout::next_pane(focus,
+  cursor, len, dir, three)`). An empty pane is on its first and last row
+  at once, so empty Stashes / PRs are always entered (cursor on the
+  placeholder). With no pane beyond (Status top, PRs bottom — or a
+  column's end with three columns) the cursor wraps inside the pane as
+  before. Order: Status > Branches > Log > Stashes > PRs; with three
+  columns `j` / `k` stay in their column (Status > Branches > Log;
+  Stashes > PRs). `h` / `l` (`Left` / `Right`): two columns — any left
+  pane -> Preview, Preview -> the left pane focused last (`last_left`),
+  `h` in the left column stays put; three columns — column 1 <-> column
+  2 <-> Preview, landing on the pane whose rows cover the current
+  cursor's screen row (`layout::pane_at_row`; `cursor_screen_row` for
+  the lists, the diff cursor for the Preview), else the column's top
+  pane. The tab records the panes' area at render (`body_area`) so keys
+  can rebuild the rects.
   `H` / `T` still open the PR / stash popups (create / approve /
   comment / threads; new / apply / pop / drop).
 
@@ -252,8 +299,8 @@ redraw, instead of sitting on `Loading...` until the next keypress.
 | `R`            | Refresh status / branches / log         |
 | `B` / `S` / `L` / `D` | Focus Branches / Status / Log / Preview |
 | `O` / `Z`      | Focus PRs / Stashes                     |
-| `h` / `l`      | Preview -> last left pane / left column -> Preview |
-| `j` / `k`      | Move cursor in the focused pane         |
+| `h` / `l` (`Left` / `Right`) | Two columns: Preview -> last left pane / left column -> Preview. Three (>= 180 cols): column 1 <-> column 2 <-> Preview, landing level with the cursor row |
+| `j` / `k` (`Down` / `Up`) | Move the cursor; past a pane's last / first row, into the pane below / above (within the column when there are three) |
 | `Enter` (Status / Log / PRs / Stashes) | Open the review view on that file / commit / PR / stash |
 
 ## Preview pane (the old Diff pane)

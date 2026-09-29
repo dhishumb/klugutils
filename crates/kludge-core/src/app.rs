@@ -3040,12 +3040,17 @@ mod glyph_guard_tests {
             prs: 0,
         };
         let rects = layout_git(panes, counts, Some(LeftPane::Files));
-        let want: Vec<u16> = rects[..5].iter().map(|r| r.y).collect();
+        // Column 0 here; a second (three-column) column is checked by
+        // its corners.
+        let want: Vec<u16> = rects[..5].iter().filter(|r| r.x == 0).map(|r| r.y).collect();
         assert_eq!(
             tops, want,
             "pane tops at {}x{}",
             buf.area.width, buf.area.height
         );
+        for r in rects[..5].iter().filter(|r| r.x != 0) {
+            assert_eq!(buf[(r.x, r.y)].symbol(), "\u{250c}", "pane at {r:?}");
+        }
         let main = rects[5];
         assert_eq!(
             buf[(main.x, main.y)].symbol(),
@@ -3081,8 +3086,8 @@ mod glyph_guard_tests {
             out.push(("git:status".into(), buf));
             // Both proportions of the lazygit-shaped layout: the 34-col
             // minimum column on a small terminal, the 60-col cap on a
-            // big one.
-            for (w, h) in [(100u16, 30u16), (160, 50)] {
+            // big one — and the three-column layout from 180 cols.
+            for (w, h) in [(100u16, 30u16), (160, 50), (250, 65)] {
                 let buf = snapshot(&mut app, w, h);
                 assert_git_panes_match_layout(&buf);
                 out.push((format!("git:status@{w}x{h}"), buf));

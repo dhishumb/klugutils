@@ -371,6 +371,17 @@ pub async fn log(repo: PathBuf, n: usize) -> Result<Vec<Commit>, String> {
         .await
         .map_err(|e| format!("spawn git: {e}"))?;
     if !out.status.success() {
+        // A repo with no commits yet (unborn HEAD) has an empty log.
+        let head = Command::new("git")
+            .args(["rev-parse", "--verify", "-q", "HEAD"])
+            .current_dir(&repo)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        if head.is_ok_and(|s| s.code() == Some(1)) {
+            return Ok(Vec::new());
+        }
         return Err(format!(
             "git log failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()

@@ -46,6 +46,8 @@ use git::{
 const LOG_COUNT: usize = 50;
 /// The PR pane re-runs `gh pr list` at most this often (or on `R`).
 const PR_REFRESH_EVERY: Duration = Duration::from_secs(60);
+/// The Preview's body when no Status file or Log commit exists.
+const NOTHING_TO_PREVIEW: &str = "nothing to preview";
 
 /// State of the default view's PR pane.
 #[derive(Default)]
@@ -84,6 +86,17 @@ pub struct GitTab {
     /// Preview returns to it.
     last_left: Pane,
     diff: DiffView,
+    /// What the Preview shows: the Status file or Log commit selected
+    /// last. Focusing Branches / Stashes / PRs leaves it alone.
+    preview_source: Option<PreviewSource>,
+    /// Identity of what the Preview holds or is loading (`preview_key`),
+    /// so a refresh reloads only when the source now names something else.
+    preview_key: Option<String>,
+    /// A repo was just opened and its first refresh hasn't landed.
+    preview_awaits_refresh: bool,
+    /// The panes' area at the last render, so keys can find which pane
+    /// sits beside which (`layout_git` is pure).
+    body_area: Rect,
 
     dropdown_open: bool,
     dropdown_cursor: usize,
@@ -116,7 +129,7 @@ pub struct GitTab {
     /// Debounced auto-load trigger: when the cursor moves in Status or
     /// Log (or one of those panes gains focus, or Refresh completes
     /// with new entries), this is set to `Instant::now() + ~120ms`.
-    /// `drain` fires `focused_diff_request` once we reach that instant,
+    /// `drain` fires `load_preview` once we reach that instant,
     /// so holding `j`/`k` coalesces into a single load for the final
     /// position instead of N flashing-through dispatches.
     pending_auto_diff: Option<std::time::Instant>,
@@ -423,7 +436,14 @@ enum PendingConfirm {
     Checkout(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// The Status row or Log row the Preview shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewSource {
+    Status(usize),
+    Log(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pane {
     Branches,
     Status,
@@ -447,6 +467,17 @@ impl Pane {
             Pane::Stashes => Some(L::Stashes),
             Pane::Prs => Some(L::Prs),
             Pane::Diff => None,
+        }
+    }
+
+    fn from_left(p: layout::LeftPane) -> Pane {
+        use layout::LeftPane as L;
+        match p {
+            L::Files => Pane::Status,
+            L::Branches => Pane::Branches,
+            L::Commits => Pane::Log,
+            L::Stashes => Pane::Stashes,
+            L::Prs => Pane::Prs,
         }
     }
 }
@@ -479,6 +510,10 @@ impl GitTab {
                 "(preview)",
                 "Move to a file in Status or a commit in Log to preview it; Enter opens the review.",
             ),
+            preview_source: None,
+            preview_key: None,
+            preview_awaits_refresh: false,
+            body_area: Rect::default(),
             dropdown_open: false,
             dropdown_cursor: 0,
             tx,
@@ -510,7 +545,9 @@ impl GitTab {
             ahead_behind: None,
             gh_program: "gh",
         };
-        if tab.repo_idx.is_some() {
+        if let Some(name) = tab.current_repo().map(|r| r.name.clone()) {
+            tab.diff.set("(preview)", &format!("loading {name}..."));
+            tab.preview_awaits_refresh = true;
             tab.dispatch(GitOp::Refresh);
         }
         tab
@@ -579,17 +616,16 @@ impl GitTab {
                             clamp_cursor(&mut self.branch_cursor, self.branches.len());
                             clamp_cursor(&mut self.status_cursor, self.status.len());
                             clamp_cursor(&mut self.log_cursor, self.commits.len());
-                            // First population — auto-load the diff
-                            // for whatever the cursor lands on.
-                            if matches!(self.focus, Pane::Status | Pane::Log) {
-                                self.schedule_auto_diff();
-                            }
+                            self.preview_after_refresh();
                         }
                         GitOutcome::Diff { label, body } => {
                             self.diff.set(label, &body);
                         }
                         GitOutcome::Error(msg) => {
                             self.last_status_msg = Some(msg);
+                            if std::mem::take(&mut self.preview_awaits_refresh) {
+                                self.diff.set("(preview)", NOTHING_TO_PREVIEW);
+                            }
                         }
                         GitOutcome::Done(msg) => {
                             self.last_status_msg = Some(msg);
@@ -744,10 +780,9 @@ impl GitTab {
                             }
                         }
                         Ok(s) => s,
-                        Err(e) => {
-                            let _ = tx.send(GitOutcome::Error(e));
-                            return;
-                        }
+                        // Into the preview, so it doesn't sit on
+                        // `loading ...` after a failed load.
+                        Err(e) => e,
                     };
                     let _ = tx.send(GitOutcome::Diff { label, body });
                 });
@@ -755,13 +790,9 @@ impl GitTab {
             GitOp::LoadShow { sha } => {
                 self.rt.spawn(async move {
                     let label = format!("show: {sha}");
-                    let body = match gitcmd::show(repo.path.clone(), sha).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = tx.send(GitOutcome::Error(e));
-                            return;
-                        }
-                    };
+                    let body = gitcmd::show(repo.path.clone(), sha)
+                        .await
+                        .unwrap_or_else(|e| e);
                     let _ = tx.send(GitOutcome::Diff { label, body });
                 });
             }
@@ -1671,7 +1702,12 @@ impl GitTab {
         self.branch_cursor = 0;
         self.status_cursor = 0;
         self.log_cursor = 0;
-        self.diff.set("(preview)", "Loading...");
+        let name = self.repos[idx].name.clone();
+        self.diff.set("(preview)", &format!("loading {name}..."));
+        self.preview_source = None;
+        self.preview_key = None;
+        self.preview_awaits_refresh = true;
+        self.pending_auto_diff = None;
         self.last_status_msg = None;
         self.review = None;
         self.pr_pane = PrPane::default();
@@ -1681,10 +1717,32 @@ impl GitTab {
         self.dispatch(GitOp::Refresh);
     }
 
-    fn focused_diff_request(&mut self) {
-        match self.focus {
-            Pane::Status => {
-                if let Some(f) = self.status.get(self.status_cursor).cloned() {
+    /// `preview_key` for `src`: what a load of it would show, `None`
+    /// when the row no longer exists.
+    fn preview_key_of(&self, src: PreviewSource) -> Option<String> {
+        match src {
+            PreviewSource::Status(i) => self.status.get(i).map(|f| {
+                let staged = !f.is_unstaged() && f.is_staged();
+                format!("file:{staged}:{}", f.path)
+            }),
+            PreviewSource::Log(i) => self
+                .commits
+                .get(i)
+                .map(|c| format!("commit:{}", c.sha_short)),
+        }
+    }
+
+    /// Load `preview_source` into the Preview, or say there is nothing.
+    fn load_preview(&mut self) {
+        let Some(src) = self.preview_source else {
+            self.preview_key = None;
+            self.diff.set("(preview)", NOTHING_TO_PREVIEW);
+            return;
+        };
+        self.preview_key = self.preview_key_of(src);
+        match src {
+            PreviewSource::Status(i) => {
+                if let Some(f) = self.status.get(i).cloned() {
                     // Pick which diff to show. If the file has unstaged
                     // changes, that's what the user wants to see (the
                     // working-tree state). If it's *only* staged
@@ -1698,26 +1756,74 @@ impl GitTab {
                     } else {
                         format!("diff: {}", f.path)
                     };
-                    // Show "loading…" immediately so the user gets
-                    // feedback while the async git command runs.
-                    self.diff.set(label, "loading...");
+                    // Say what is loading while the async git command runs.
+                    self.diff.set(label, &format!("loading {}...", f.path));
                     self.dispatch(GitOp::LoadDiff {
                         path: f.path,
                         staged,
                     });
                 }
             }
-            Pane::Log => {
-                if let Some(c) = self.commits.get(self.log_cursor).cloned() {
+            PreviewSource::Log(i) => {
+                if let Some(c) = self.commits.get(i).cloned() {
                     let label = format!("show: {}", c.sha_short);
-                    self.diff.set(label, "loading...");
+                    self.diff.set(label, &format!("loading {}...", c.sha_short));
                     self.dispatch(GitOp::LoadShow {
                         sha: c.sha_short,
                     });
                 }
             }
-            _ => {}
         }
+    }
+
+    /// After a refresh: keep the preview on the row it showed (clamped
+    /// with the cursors); when that row is gone or nothing was selected
+    /// yet, fall back to the focused Status cursor, else the Log cursor
+    /// (the head commit on open), else the first Status file;
+    /// and reload only when what it names changed — or, as before, when
+    /// Status / Log is focused.
+    fn preview_after_refresh(&mut self) {
+        let first = std::mem::take(&mut self.preview_awaits_refresh);
+        let fallback = if self.focus == Pane::Status && !self.status.is_empty() {
+            // The focused pane's cursor counts as a selection.
+            Some(PreviewSource::Status(self.status_cursor))
+        } else if !self.commits.is_empty() {
+            Some(PreviewSource::Log(self.log_cursor))
+        } else if !self.status.is_empty() {
+            Some(PreviewSource::Status(self.status_cursor))
+        } else {
+            None
+        };
+        self.preview_source = match self.preview_source {
+            Some(PreviewSource::Status(_)) if !self.status.is_empty() => {
+                Some(PreviewSource::Status(self.status_cursor))
+            }
+            Some(PreviewSource::Log(_)) if !self.commits.is_empty() => {
+                Some(PreviewSource::Log(self.log_cursor))
+            }
+            _ => fallback,
+        };
+        let key = self.preview_source.and_then(|s| self.preview_key_of(s));
+        let focused_list = matches!(self.focus, Pane::Status | Pane::Log);
+        if key.is_none() {
+            self.pending_auto_diff = None;
+            if first || self.preview_key.is_some() {
+                self.load_preview();
+            }
+        } else if first || key != self.preview_key || focused_list {
+            self.schedule_auto_diff();
+        }
+    }
+
+    /// The Preview follows a cursor move (or focus) in Status / Log.
+    fn preview_follow(&mut self, pane: Pane) {
+        let src = match pane {
+            Pane::Status if !self.status.is_empty() => PreviewSource::Status(self.status_cursor),
+            Pane::Log if !self.commits.is_empty() => PreviewSource::Log(self.log_cursor),
+            _ => return,
+        };
+        self.preview_source = Some(src);
+        self.schedule_auto_diff();
     }
 
     fn stage_at_cursor(&mut self) {
@@ -2133,25 +2239,69 @@ impl GitTab {
         }
     }
 
+    /// The focused left pane's `(cursor, len)`.
+    fn cursor_len(&self, pane: Pane) -> (usize, usize) {
+        match pane {
+            Pane::Branches => (self.branch_cursor, self.branches.len()),
+            Pane::Status => (self.status_cursor, self.status.len()),
+            Pane::Log => (self.log_cursor, self.commits.len()),
+            Pane::Prs => (self.pr_pane.cursor, self.pr_pane.list.len()),
+            Pane::Stashes => (self.stash_cursor, self.stash_pane.len()),
+            Pane::Diff => (0, 0),
+        }
+    }
+
+    fn cursor_mut(&mut self, pane: Pane) -> Option<&mut usize> {
+        match pane {
+            Pane::Branches => Some(&mut self.branch_cursor),
+            Pane::Status => Some(&mut self.status_cursor),
+            Pane::Log => Some(&mut self.log_cursor),
+            Pane::Prs => Some(&mut self.pr_pane.cursor),
+            Pane::Stashes => Some(&mut self.stash_cursor),
+            Pane::Diff => None,
+        }
+    }
+
     fn move_cursor(&mut self, delta: i32) {
         let pane = self.focus;
-        let (cursor, len) = match pane {
-            Pane::Branches => (&mut self.branch_cursor, self.branches.len()),
-            Pane::Status => (&mut self.status_cursor, self.status.len()),
-            Pane::Log => (&mut self.log_cursor, self.commits.len()),
-            Pane::Prs => (&mut self.pr_pane.cursor, self.pr_pane.list.len()),
-            Pane::Stashes => (&mut self.stash_cursor, self.stash_pane.len()),
-            Pane::Diff => return,
+        let (old, len) = self.cursor_len(pane);
+        let Some(cursor) = self.cursor_mut(pane) else {
+            return;
         };
         if len == 0 {
             *cursor = 0;
             return;
         }
-        let old = *cursor;
-        let new = (*cursor as i32 + delta).rem_euclid(len as i32) as usize;
+        let new = (old as i32 + delta).rem_euclid(len as i32) as usize;
         *cursor = new;
-        if old != new && matches!(pane, Pane::Status | Pane::Log) {
-            self.schedule_auto_diff();
+        if old != new {
+            self.preview_follow(pane);
+        }
+    }
+
+    /// `j` / `k` in the left column: past a pane's last (first) row,
+    /// focus the pane below (above) on its first (last) row — empty
+    /// panes included; else move within the pane.
+    fn step_vertical(&mut self, dir: layout::Dir) {
+        let Some(lp) = self.focus.left_pane() else {
+            return;
+        };
+        let (cursor, len) = self.cursor_len(self.focus);
+        let three = layout::layout_git_is_three_column(self.body_area);
+        match layout::next_pane(lp, cursor, len, dir, three) {
+            Some(next) => {
+                let pane = Pane::from_left(next);
+                let (_, n) = self.cursor_len(pane);
+                let land = match dir {
+                    layout::Dir::Down => 0,
+                    layout::Dir::Up => n.saturating_sub(1),
+                };
+                if let Some(c) = self.cursor_mut(pane) {
+                    *c = land;
+                }
+                self.set_focus(pane);
+            }
+            None => self.move_cursor(if dir == layout::Dir::Down { 1 } else { -1 }),
         }
     }
 
@@ -2165,10 +2315,10 @@ impl GitTab {
     }
 
     /// Called from `drain` once per loop tick (via `Tab::poll`). If a
-    /// pending auto-diff dispatch has reached its scheduled instant, fire
-    /// it. Latency budget is "next loop tick" (the event loop polls with a
-    /// 100ms timeout so the user sees the result within ~100ms of debounce
-    /// expiry). Returns whether the debounce expired (state changed).
+    /// pending auto-diff dispatch has reached its scheduled instant, load
+    /// `preview_source` — whatever pane is focused by then, since the
+    /// source only changes on a Status / Log move. Latency budget is
+    /// "next loop tick". Returns whether the debounce expired.
     fn fire_auto_diff_if_ready(&mut self) -> bool {
         let Some(when) = self.pending_auto_diff else {
             return false;
@@ -2177,29 +2327,65 @@ impl GitTab {
             return false;
         }
         self.pending_auto_diff = None;
-        // Only auto-load if the current focus is a list pane — by the
-        // time we fire, the user might have moved on (to Diff /
-        // Branches / etc.) and we shouldn't surprise them with a stale
-        // load.
-        if matches!(self.focus, Pane::Status | Pane::Log) {
-            self.focused_diff_request();
-        }
+        self.load_preview();
         true
     }
 
-    /// Move focus one column to the right (geometric): any left-column
-    /// pane -> Preview.
+    /// The panes as the last render laid them out.
+    fn pane_rects(&self) -> Vec<Rect> {
+        layout::layout_git(self.body_area, self.pane_counts(), self.focus.left_pane())
+    }
+
+    /// Screen row of the focused pane's cursor (the Preview's included).
+    fn focus_cursor_row(&self, rects: &[Rect]) -> u16 {
+        match self.focus.left_pane() {
+            Some(lp) => {
+                let (cursor, _) = self.cursor_len(self.focus);
+                layout::cursor_screen_row(rects[lp as usize], cursor)
+            }
+            None => {
+                let r = rects[5];
+                r.y + 1 + (self.diff.cursor_row() as u16).min(r.height.saturating_sub(3))
+            }
+        }
+    }
+
+    /// Move focus one column to the right (geometric). Two columns: any
+    /// left pane -> Preview. Three: Status / Branches / Log -> the
+    /// Stashes / PRs pane level with the cursor row -> Preview.
     fn focus_right(&mut self) {
-        if self.focus != Pane::Diff {
+        let Some(lp) = self.focus.left_pane() else {
+            return;
+        };
+        let three = layout::layout_git_is_three_column(self.body_area);
+        if three && layout::column_of(lp, true) == 0 {
+            let rects = self.pane_rects();
+            let row = self.focus_cursor_row(&rects);
+            self.set_focus(Pane::from_left(layout::pane_at_row(&rects, 1, row)));
+        } else {
             self.set_focus(Pane::Diff);
         }
     }
 
-    /// Move focus one column to the left (geometric): Preview -> the
-    /// left-column pane focused last.
+    /// Move focus one column to the left (geometric). Two columns:
+    /// Preview -> the left pane focused last. Three: Preview -> the
+    /// Stashes / PRs pane level with the cursor row -> the Status /
+    /// Branches / Log pane level with it.
     fn focus_left(&mut self) {
-        if self.focus == Pane::Diff {
-            self.set_focus(self.last_left);
+        let three = layout::layout_git_is_three_column(self.body_area);
+        let col = self
+            .focus
+            .left_pane()
+            .map(|lp| layout::column_of(lp, three));
+        match (three, col) {
+            (false, None) => self.set_focus(self.last_left),
+            (true, None | Some(1)) => {
+                let rects = self.pane_rects();
+                let row = self.focus_cursor_row(&rects);
+                let to = if col.is_none() { 1 } else { 0 };
+                self.set_focus(Pane::from_left(layout::pane_at_row(&rects, to, row)));
+            }
+            _ => {}
         }
     }
 
@@ -2209,8 +2395,8 @@ impl GitTab {
         }
         let changed = self.focus != pane;
         self.focus = pane;
-        if changed && matches!(pane, Pane::Status | Pane::Log) {
-            self.schedule_auto_diff();
+        if changed {
+            self.preview_follow(pane);
         }
     }
 }
@@ -2988,8 +3174,8 @@ impl Tab for GitTab {
             KeyCode::Char('D') => self.set_focus(Pane::Diff),
             KeyCode::Char('O') => self.set_focus(Pane::Prs),
             KeyCode::Char('Z') => self.set_focus(Pane::Stashes),
-            KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
+            KeyCode::Char('j') | KeyCode::Down => self.step_vertical(layout::Dir::Down),
+            KeyCode::Char('k') | KeyCode::Up => self.step_vertical(layout::Dir::Up),
             KeyCode::Char('s') => self.stage_at_cursor(),
             KeyCode::Char('u') => self.unstage_at_cursor(),
             KeyCode::Char('A') => {
@@ -3124,8 +3310,8 @@ impl Tab for GitTab {
         }
         match self.focus {
             Pane::Status => vec![
-                ("l Right", "-> Preview"),
-                ("j/k", "cursor"),
+                ("h/l Left/Right", "move between columns / Preview"),
+                ("j/k Down/Up", "cursor; past the edge -> pane below / above"),
                 ("Enter", "review the file's changes"),
                 ("s/u/d", "stage/unstage/discard"),
                 ("A/U", "stage all / unstage all"),
@@ -3136,8 +3322,8 @@ impl Tab for GitTab {
                 ("r/R", "repo/refresh"),
             ],
             Pane::Branches => vec![
-                ("l Right", "-> Preview"),
-                ("j/k", "cursor"),
+                ("h/l Left/Right", "move between columns / Preview"),
+                ("j/k Down/Up", "cursor; past the edge -> pane below / above"),
                 ("Enter", "checkout"),
                 ("L", "-> Log"),
                 ("c", "commit"),
@@ -3146,8 +3332,8 @@ impl Tab for GitTab {
                 ("r/R", "repo/refresh"),
             ],
             Pane::Log => vec![
-                ("l Right", "-> Preview"),
-                ("j/k", "cursor"),
+                ("h/l Left/Right", "move between columns / Preview"),
+                ("j/k Down/Up", "cursor; past the edge -> pane below / above"),
                 ("Enter", "review the commit"),
                 ("B", "-> Branches"),
                 ("c", "commit"),
@@ -3158,17 +3344,20 @@ impl Tab for GitTab {
                 ("r/R", "repo/refresh"),
             ],
             Pane::Prs => vec![
-                ("j/k", "select PR"),
+                ("j/k Down/Up", "select PR; past the top -> pane above"),
                 ("Enter", "review the PR (base..head)"),
                 ("H", "PR popup (create / approve / comment)"),
                 ("R", "refresh (gh pr list)"),
-                ("l Right", "-> Preview"),
+                ("h/l Left/Right", "move between columns / Preview"),
             ],
             Pane::Stashes => vec![
-                ("j/k", "select stash"),
+                (
+                    "j/k Down/Up",
+                    "select stash; past the edge -> pane below / above",
+                ),
                 ("Enter", "review the stash"),
                 ("T", "stash popup (new / apply / pop / drop)"),
-                ("l Right", "-> Preview"),
+                ("h/l Left/Right", "move between columns / Preview"),
             ],
             Pane::Diff => vec![
                 ("j/k g/G PgDn/PgUp", "scroll"),
@@ -3191,19 +3380,16 @@ impl Tab for GitTab {
                     ("R", "Refresh status / branches / log for the active repo"),
                     (
                         "h / l (Left / Right)",
-                        "Move pane focus geometrically: any left-column pane (Status / Branches / Log / Stashes / PRs, top to bottom) -> Preview; `h` from the Preview returns to the left pane last active.",
+                        "Move pane focus geometrically. Under 180 cols: any left-column pane -> Preview; `h` from the Preview returns to the left pane last active. From 180 cols (three columns): Status / Branches / Log <-> Stashes / PRs <-> Preview, landing on the pane level with the cursor row.",
                     ),
                     (
                         "B / S / L / D",
                         "Direct shortcut: focus Branches, Status, Log, Preview",
                     ),
-                    (
-                        "O / Z",
-                        "Focus the PRs / Stashes pane (left column, bottom)",
-                    ),
+                    ("O / Z", "Focus the PRs / Stashes pane"),
                     (
                         "j / k (Down / Up)",
-                        "Move cursor within the focused pane; the Preview follows Status / Log",
+                        "Move the cursor; past a pane's last / first row, focus the pane below / above (Status > Branches > Log > Stashes > PRs; within a column when there are three). The Preview shows the Status file / Log commit selected last.",
                     ),
                     (
                         "Enter (Status)",
@@ -3415,7 +3601,8 @@ impl GitTab {
     }
 
     fn render_panes(&mut self, frame: &mut Frame, area: Rect) {
-        let r = layout::layout_git(area, self.pane_counts(), self.focus.left_pane());
+        self.body_area = area;
+        let r = self.pane_rects();
         self.render_status(frame, r[0]);
         self.render_branches(frame, r[1]);
         self.render_log(frame, r[2]);
@@ -5332,6 +5519,13 @@ impl DiffView {
         self.scroll = 0;
     }
 
+    /// The cursor's row within the viewport (visible lines from `scroll`).
+    pub fn cursor_row(&self) -> usize {
+        (self.scroll.min(self.cursor)..self.cursor)
+            .filter(|&i| self.is_visible(i))
+            .count()
+    }
+
     fn is_visible(&self, idx: usize) -> bool {
         match self.hunk_of.get(idx).copied().flatten() {
             Some(h) => !self.folded.contains(&h),
@@ -7236,6 +7430,123 @@ mod layout_render_tests {
         t.focus_left();
         assert!(t.focus == Pane::Stashes, "h in the left column stays put");
     }
+
+    fn key(t: &mut GitTab, code: KeyCode) {
+        t.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn stashes(n: usize) -> Vec<crate::git::cmd::Stash> {
+        (0..n)
+            .map(|idx| crate::git::cmd::Stash {
+                idx,
+                branch: "main".into(),
+                message: format!("wip {idx}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn j_past_the_last_log_row_enters_empty_stashes_then_prs() {
+        let mut t = populated();
+        t.set_focus(Pane::Log);
+        t.log_cursor = 39;
+        key(&mut t, KeyCode::Char('j'));
+        assert_eq!(t.focus, Pane::Stashes, "empty Stashes are entered");
+        assert_eq!(t.stash_cursor, 0);
+        key(&mut t, KeyCode::Down);
+        assert_eq!((t.focus, t.pr_pane.cursor), (Pane::Prs, 0));
+        key(&mut t, KeyCode::Char('k'));
+        assert_eq!((t.focus, t.stash_cursor), (Pane::Stashes, 0));
+        key(&mut t, KeyCode::Up);
+        assert_eq!((t.focus, t.log_cursor), (Pane::Log, 39), "last row of Log");
+    }
+
+    #[test]
+    fn k_from_the_first_pr_lands_on_the_last_stash() {
+        let mut t = populated();
+        t.stash_pane = stashes(3);
+        t.set_focus(Pane::Prs);
+        t.pr_pane.cursor = 0;
+        key(&mut t, KeyCode::Char('k'));
+        assert_eq!((t.focus, t.stash_cursor), (Pane::Stashes, 2));
+        // Inside a pane j/k just move.
+        key(&mut t, KeyCode::Char('k'));
+        assert_eq!((t.focus, t.stash_cursor), (Pane::Stashes, 1));
+        // Status -> Branches at Status' last row, landing on row 0.
+        t.set_focus(Pane::Status);
+        t.status_cursor = 5;
+        t.branch_cursor = 2;
+        key(&mut t, KeyCode::Char('j'));
+        assert_eq!((t.focus, t.branch_cursor), (Pane::Branches, 0));
+        key(&mut t, KeyCode::Char('k'));
+        assert_eq!((t.focus, t.status_cursor), (Pane::Status, 5));
+    }
+
+    fn draw(t: &mut GitTab, w: u16, h: u16) {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| t.render(f, f.area())).unwrap();
+    }
+
+    #[test]
+    fn three_columns_move_left_right_by_cursor_row() {
+        let mut t = populated();
+        t.set_focus(Pane::Log);
+        draw(&mut t, 250, 65);
+        let rects = t.pane_rects();
+        assert_eq!(rects[4].x, rects[3].x, "Stashes / PRs share column 2");
+        assert!(rects[3].x > 0 && rects[5].x > rects[4].x);
+        // Log row 15 draws at screen row 30, inside PRs' rect.
+        t.log_cursor = 15;
+        assert_eq!(t.focus_cursor_row(&rects), 30);
+        let mut term = Terminal::new(TestBackend::new(250, 65)).unwrap();
+        term.draw(|f| t.render(f, f.area())).unwrap();
+        let buf = term.backend().buffer().clone();
+        let row30: String = (0..rects[2].width).map(|x| buf[(x, 30)].symbol()).collect();
+        assert!(row30.contains("commit 15"), "{row30:?}");
+        assert!(rects[4].y <= 30 && 30 < rects[4].y + rects[4].height);
+        key(&mut t, KeyCode::Right);
+        assert_eq!(t.focus, Pane::Prs, "Right lands level with the cursor");
+        key(&mut t, KeyCode::Char('l'));
+        assert_eq!(t.focus, Pane::Diff);
+        key(&mut t, KeyCode::Left);
+        assert_eq!(t.focus, Pane::Stashes, "Preview cursor on its top row");
+        key(&mut t, KeyCode::Char('h'));
+        assert_eq!(t.focus, Pane::Status, "Stashes' row is Status' row");
+        key(&mut t, KeyCode::Left);
+        assert_eq!(t.focus, Pane::Status, "column 1 is the left edge");
+        // j/k stay in their column: Log's last row doesn't reach Stashes.
+        t.set_focus(Pane::Log);
+        t.log_cursor = 39;
+        key(&mut t, KeyCode::Char('j'));
+        assert_eq!((t.focus, t.log_cursor), (Pane::Log, 0), "wraps within Log");
+    }
+
+    #[test]
+    fn under_180_cols_right_goes_to_the_preview() {
+        let mut t = populated();
+        t.set_focus(Pane::Log);
+        draw(&mut t, 179, 50);
+        key(&mut t, KeyCode::Right);
+        assert_eq!(t.focus, Pane::Diff);
+        key(&mut t, KeyCode::Left);
+        assert_eq!(t.focus, Pane::Log);
+    }
+
+    #[test]
+    fn focusing_side_panes_keeps_the_preview_source() {
+        let mut t = populated();
+        t.set_focus(Pane::Log);
+        t.log_cursor = 3;
+        key(&mut t, KeyCode::Char('j'));
+        assert_eq!(t.preview_source, Some(PreviewSource::Log(4)));
+        key(&mut t, KeyCode::Char('B'));
+        key(&mut t, KeyCode::Char('j'));
+        key(&mut t, KeyCode::Char('O'));
+        key(&mut t, KeyCode::Char('Z'));
+        assert_eq!(t.preview_source, Some(PreviewSource::Log(4)));
+        key(&mut t, KeyCode::Char('S'));
+        assert_eq!(t.preview_source, Some(PreviewSource::Status(0)));
+    }
 }
 
 #[cfg(test)]
@@ -7347,6 +7658,67 @@ mod review_tab_tests {
                     + "\n"
             })
             .collect()
+    }
+
+    fn preview_text(t: &GitTab) -> String {
+        t.diff
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn preview_loads_the_head_commit_with_branches_focused() {
+        let Some(d) = repo("preview-head") else {
+            return;
+        };
+        let mut t = tab_on(&d, Arc::new(MemKv::default()));
+        assert!(
+            preview_text(&t).starts_with("loading "),
+            "{}",
+            preview_text(&t)
+        );
+        t.set_focus(Pane::Branches);
+        let head = git(&d, &["rev-parse", "--short", "HEAD"]).unwrap();
+        let ok = wait(&mut t, 10, |t| {
+            t.diff.label().starts_with("show: ") && preview_text(t).contains("+a line 1")
+        });
+        assert!(ok, "{} | {}", t.diff.label(), preview_text(&t));
+        assert!(t.diff.label().contains(head.trim()), "{}", t.diff.label());
+        assert_eq!(t.focus, Pane::Branches);
+        assert_eq!(t.preview_source, Some(PreviewSource::Log(0)));
+        // Moving through Branches / Stashes / PRs leaves it.
+        press(&mut t, 'j');
+        press(&mut t, 'O');
+        for _ in 0..30 {
+            t.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t.pending_auto_diff.is_none());
+        assert!(t.diff.label().contains(head.trim()), "{}", t.diff.label());
+        assert!(preview_text(&t).contains("+a line 1"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn empty_repo_previews_nothing() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let d = std::env::temp_dir().join(format!("kludge-git-empty-{nanos}"));
+        std::fs::create_dir_all(&d).unwrap();
+        if git(&d, &["init", "-q", "-b", "main"]).is_none() {
+            return;
+        }
+        let mut t = tab_on(&d, Arc::new(MemKv::default()));
+        t.set_focus(Pane::Branches);
+        let ok = wait(&mut t, 10, |t| preview_text(t) == NOTHING_TO_PREVIEW);
+        assert!(ok, "{:?} | {:?}", preview_text(&t), t.last_status_msg);
+        assert!(t.commits.is_empty() && t.preview_source.is_none());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     fn review_ready(t: &GitTab) -> bool {

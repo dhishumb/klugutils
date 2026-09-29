@@ -4,6 +4,37 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Three columns on a wide Git tab.** From 180 columns the Git tab
+  lays out Status / Branches / Log in one column (30%, at least 34),
+  Stashes / PRs in a second (22%, at least 34; Stashes up to 40% of the
+  height, PRs take the rest) and the Preview in the rest — on 250
+  columns that is 75 / 55 / 120 instead of a 60-column strip and a
+  190-column preview. Under 180 columns the two-column layout is
+  unchanged, except that Log stops at 60% of the column while Stashes /
+  PRs have more entries than rows; they get the surplus.
+- **Arrow and `j` / `k` navigation across Git panes.** `j` / `Down` on
+  a pane's last row moves to the pane below (Status > Branches > Log >
+  Stashes > PRs), landing on its first row; `k` / `Up` on the first row
+  moves to the pane above, landing on its last row. Empty Stashes / PRs
+  are entered too. With three columns `j` / `k` stay in their column
+  and `h` / `l` / `Left` / `Right` move column 1 <-> column 2 <->
+  Preview, landing on the pane level with the cursor. The `S B L O Z`
+  letters still work.
+
+### Fixed
+
+- **The Git preview no longer sits on `Loading...`.** It shows the
+  Status file or Log commit selected last, loads the head commit when a
+  repo opens (or the focused Status file), and keeps showing it while
+  Branches / Stashes / PRs are focused. An in-flight load says `loading
+  <file|sha>...`; a repo with no commits and a clean tree says `nothing
+  to preview` (the log of an unborn HEAD is now empty rather than an
+  error); a failed load shows git's error.
+
 ## [3.7.0] — 2026-09-28
 
 ### Added
