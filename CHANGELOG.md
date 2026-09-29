@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.8.0] — 2026-09-29
 
 ### Changed
 
@@ -41,6 +41,14 @@ a file. The protocol changed, so run `kludge server restart` (the
 installer does it for you). `$KLUDGE_CONFIG_PATH`,
 `$KLUDGE_DEBUG_CONFIG` and `$KLUDGE_RULES_PATH` still name override
 files that win over the database — for tests and isolated daemons.
+
+### Upgrading
+
+Pull, check out `v3.8.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`. The first server start
+imports `~/.kludge/{config,keymaps,debug,rules}.toml` into the
+database and moves them to `~/.kludge/imported/`. Wire protocol v5:
+the installer restarts a running server.
 
 ## [3.7.3] — 2026-09-28
 
