@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.10.0] — 2026-09-29
 
 ### Added
 
@@ -53,6 +53,13 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   front, and follows writes from other sessions.
 - Wire protocol v7 (`EnvPut` / `EnvPutOk`) — run `kludge server
   restart` after upgrading.
+
+### Upgrading
+
+Pull, check out `v3.10.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`. The first start seeds the
+five profiles and migrates the HTTP tab's environments. Wire protocol
+v7: the installer restarts a running server.
 
 ## [3.9.0] — 2026-09-29
 
