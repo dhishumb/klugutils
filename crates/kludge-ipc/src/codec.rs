@@ -151,6 +151,11 @@ mod tests {
             ServerMsg::ConfigPutOk {
                 warnings: vec!["keymaps: x".into()],
             },
+            ServerMsg::EnvPutOk {
+                added: 2,
+                replaced: 1,
+                unchanged: 0,
+            },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -172,6 +177,10 @@ mod tests {
             ClientMsg::ConfigPut {
                 doc: "keymaps".into(),
                 text: "[global]\n\"F2\" = \"chat.focus\"\n".into(),
+            },
+            ClientMsg::EnvPut {
+                profile: "dev".into(),
+                text: "DB_URL=postgres://x\nexport API_TOKEN=\"t\"\n".into(),
             },
         ] {
             let mut buf = Vec::new();

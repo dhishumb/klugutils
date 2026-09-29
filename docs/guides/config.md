@@ -68,6 +68,7 @@ to hand-edit. See [`init`](#init) below.
 [editor]  # editor tab, plus the detached-session cache shed
 [lsp]     # language-server lifecycle
 [ui]      # overlay background
+[env]     # the environment profile a session starts on
 ```
 
 ## `[profile]`
@@ -311,6 +312,16 @@ own palette. An overlay cleared to the *default* background is
 see-through in a transparent terminal and whatever is behind the window
 bleeds into its text; the opaque fill keeps it readable. An
 unparseable value behaves like `"none"`. `!reload` applies a change.
+
+## `[env]`
+
+| Key      | Type   | Default   | Effect |
+| -------- | ------ | --------- | ------ |
+| `active` | string | `"local"` | The environment profile a **new** session starts on (empty = `local`). Each session then keeps its own: `s` in the Settings tab or `E` in the HTTP tab switches that terminal only, shown as `env:<name>` in the tab bar |
+
+The profiles themselves (`KEY=value` sets, secrets, `.env` import /
+export) are not config: they live in the `env/profiles` table. See
+[env.md](env.md).
 
 ## Rules (`rules` document + `rules.toml`)
 

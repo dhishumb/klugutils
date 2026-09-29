@@ -14,6 +14,7 @@
 //! construction.
 
 mod config_store;
+mod env_store;
 mod sled_store;
 mod lance_store;
 mod traits;
@@ -23,6 +24,13 @@ pub use config_store::{
     META_TABLE, doc, is_valid_doc,
 };
 
+pub use env_store::{
+    DEFAULT_PROFILES, Dotenv, DotenvError, ENV_HISTORY_KEEP, ENV_HISTORY_TABLE, ENV_META_TABLE,
+    ENV_PROFILES_TABLE, EnvHistoryEntry, EnvProfile, EnvStore, EnvVar, MASK, MergeCounts,
+    MigrationReport, RawCounts, SHARED_PROFILE, SetOutcome, dotenv_line,
+    generation as env_generation, is_secret_key, is_valid_key, is_valid_profile_name, parse_dotenv,
+    to_dotenv,
+};
 pub use lance_store::LanceStore;
 pub use sled_store::SledStore;
 pub use traits::{

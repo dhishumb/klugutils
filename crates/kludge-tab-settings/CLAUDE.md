@@ -2,7 +2,8 @@
 
 Tab 7. The config documents (`config`, `keymaps`, `debug`, `rules`,
 `profile:<name>`) edited in place, over `kludge-storage`'s
-`ConfigStore`. Gated by the `tab-settings` cargo feature on
+`ConfigStore`, and the environment profiles over its `EnvStore`
+(`env.rs`, plan phase 3). Gated by the `tab-settings` cargo feature on
 `kludge-core` (default-on); `TabRole::Other`. Plan:
 `docs/plans/config-in-db.md` phase 2. User guide:
 `docs/guides/settings.md`.
@@ -24,10 +25,10 @@ Tab 7. The config documents (`config`, `keymaps`, `debug`, `rules`,
 
 - **Left: the tree** (`Node`): Config -> the four fixed documents,
   `profiles/` -> every `profile:<name>` row in the store, then
-  Environments -> `local dev qa prod sandbox`. The environments are
-  **placeholders** until plan phase 3 (the env store): selecting one
-  shows a `phase 3` note, nothing else.
-- **Right: the open document** as a property grid, raw mode or history.
+  Environments -> every `EnvStore` profile (`Node::Env(String)`; the
+  session's active one drawn `name *`).
+- **Right: the open document** as a property grid, raw mode or
+  history — or the open profile (`env: <name>`, see Environments).
 
 ## The grid (`grid.rs`, pure)
 
@@ -116,6 +117,57 @@ unified-diff preview. `Enter` validates the version and restores it
 (`ConfigStore::restore` — itself a save, so it makes a history entry),
 then reloads like a save. Refused while the grid has unsaved edits.
 
+## Environments (`env.rs`)
+
+`SettingsTab::env: Option<EnvDoc>` replaces the document on the right
+(`loaded` is `None` then). `EnvDoc { saved, work, revealed, cursor,
+scroll, anchor }`: grid edits change `work` (dirty = `work.vars !=
+saved.vars`, `[+]`), `w` saves it (`io::Job::EnvSave`); raw `:w` saves
+at once; `c` / `C` / `n` / `D` write other rows directly (`EnvCopy`,
+`EnvCreate` (refuses an existing name), `EnvRemove`). Rows are `KEY
+value [secret]`.
+
+Keys (grid focus): `j/k g/G PgUp/PgDn`, `h` tree, `a` add (key prompt
+checked with `is_valid_key`, then value; a secret-looking key's value
+is typed as `*`s), `Enter` edit (a hidden secret opens an **empty**
+insert-mode buffer; empty result = keep), `d` delete (confirm), `y`
+yank (the real value; on a range, `to_dotenv` lines), `p` paste (one
+line -> the value; more -> `parse_dotenv` + `merge_pairs`, `added N,
+replaced M`; any bad line refuses the paste), `V` toggle the range
+anchor (`Esc` clears; `captures_input` while a range is up), `S`
+toggle secret (range: all on if any off), `v` reveal / hide (range
+likewise; per view, never stored), `c` copy to another profile
+(`Mode::EnvPick`). Profile keys (grid or tree focus): `s` posts
+`TabAction::SetEnv(name)` (the shell's `env_changed` then marks it),
+`I` path -> `EnvReadFile` (read + parse off-thread) -> confirm with
+counts -> merged into `work`, `E` path (prefilled `<name>.env`) ->
+`EnvWriteFile` (real values), `C` clone, `n` new, `D` delete (confirm),
+`R` raw, `u` history, `w` save. Relative paths resolve in
+`SessionCtx::cwd` (`SettingsTab::new` takes the ctx; `with_clip` has
+none and refuses them); `~/` is `$HOME`.
+
+Raw mode (`Mode::EnvRaw { buffer, masked }`): `masked_dotenv(revealed)`
+in the vim buffer (`sh` highlighting); `:w` / `:wq` / `:x` intercepted
+like the TOML raw mode; `parse_dotenv` errors -> `not saved: line N:
+...` in the modeline and status, nothing sent; else
+`replace_from_pairs(pairs, masked)` (a key left as exactly `********`
+keeps its stored value) and `added a, changed c, unchanged u, removed
+r` in the status.
+
+History reuses `Mode::History` with each version rendered as
+fully-masked `.env` text (`history_current` is the masked working copy),
+so the diff never shows a secret; `Enter` -> `EnvRestore`.
+
+Following other writers: `poll` -> `env_follow_store` re-opens a
+**clean** profile in `Mode::Grid` when `env_generation()` moved; an
+`EnvOpened` whose vars equal `saved` is ignored (our own save coming
+back), a dirty one only warns.
+
+Secrets never reach the screen: grid `********` (until `v`), raw mode
+masks, history masked, hidden-edit buffer starts empty, secret prompt
+input as `*`s, status lines and `chat_context` name keys and counts,
+never values.
+
 ## Rules held
 
 - **No store I/O on the session thread or in `render`.** `render` only
@@ -130,8 +182,10 @@ then reloads like a save. Refused while the grid has unsaved edits.
   default_text }` (plain fns) at construction.
 - **Clipboard** is `arboard` in the server process (as the editor and
   Git tabs); tests inject a `Clip`.
-- **ASCII only.** Popups (inline edit, prompts, confirm) clear through
-  `overlay::clear`; the grid, raw mode and history are not overlays.
+- **ASCII only.** Popups (inline edit, prompts, confirm, the copy
+  picker) clear through `overlay::clear`; the grid, raw mode and
+  history are not overlays. The confirm popup grows to fit (wrapped) a
+  long message.
 
 ## Tests
 
@@ -142,10 +196,18 @@ original bytes, `line_of`, `locate_error`); `tests.rs` (plan 8: edit
 compare outside the changed line; plan 9: raw `tab_width = "x"` ->
 `line 4:` and the row unchanged, syntax error line, `:wq`; folding;
 filter on values; `[1, 2]` stored as an array; `Y` byte-identical;
-`y`/`p`; history restore adds an entry; default docs; the tree and the
-env placeholder; reload elsewhere; ASCII in every state).
+`y`/`p`; history restore adds an entry; default docs; the tree opens
+documents and profiles; reload elsewhere; ASCII in every state) and the
+env tests (plan 12 masking: `********`, `v`, real `y`, hidden edit;
+plan 14 blocks: 3-line paste `added 2, replaced 1`, `V`+`y` two lines,
+raw `NOEQUALS` -> `line 3` and nothing saved, masks keep secrets; `c`
+range copy; `E` then `I` round trip; `s` -> `SetEnv`; `a` / `d` range /
+`S` / `C` / `n` / `D`; following another writer + history restore;
+every env state ASCII and free of the secret).
 `kludge-core`: `config_reload_tests::a_settings_tab_save_reaches_every_session`,
-the glyph guard's `settings:grid` / `settings:raw` / `settings:history`,
+the glyph guard's `settings:grid` / `settings:raw` / `settings:history`
+/ `settings:env-grid` / `settings:env-raw` (asserting the secret's
+absence), `env_tests::settings_s_in_session_a_leaves_b_alone`,
 `server::tests::open_tab_brings_the_named_tab_forward`.
 
 Measurement probes (`#[ignore]`, release): `measure_open_on_a_300_line_config`

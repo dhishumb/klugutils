@@ -22,6 +22,8 @@ const SETTINGS_TAB: &str = "Settings";
 /// A store opened for a CLI command.
 pub(crate) struct CliStore {
     pub store: ConfigStore,
+    /// The LanceDB handle the store is over (the env CLI shares it).
+    pub kv: Arc<dyn KvStore>,
     /// A server is running: writes must go through it.
     pub server: bool,
 }
@@ -32,14 +34,14 @@ pub(crate) struct CliStore {
 pub(crate) fn open_store(rt: tokio::runtime::Handle) -> color_eyre::Result<CliStore> {
     let lance = LanceStore::open_default(rt).map_err(|e| eyre!("lance open: {e}"))?;
     let kv: Arc<dyn KvStore> = Arc::new(lance);
-    let store = ConfigStore::new(kv);
+    let store = ConfigStore::new(kv.clone());
     let server = crate::server::server_running();
     if !server {
         for line in config_hub::prepare_store(&store, dirs::home_dir().as_deref()) {
             eprintln!("kludge: {line}");
         }
     }
-    Ok(CliStore { store, server })
+    Ok(CliStore { store, kv, server })
 }
 
 /// The parsed config for a CLI command (`fetch-models`, `models`): the
@@ -224,7 +226,7 @@ fn edit(cli: &CliStore, name: &str) -> color_eyre::Result<()> {
 }
 
 /// `YYYY-MM-DD HH:MM:SS` for a unix-ms timestamp (UTC; no tz database).
-fn format_utc(ms: u64) -> String {
+pub(crate) fn format_utc(ms: u64) -> String {
     let secs = ms / 1000;
     let (days, rem) = (secs / 86_400, secs % 86_400);
     let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);

@@ -39,6 +39,37 @@ pub struct Config {
     pub search: SearchConfig,
     pub ui: UiConfig,
     pub lsp: LspConfig,
+    /// Environment profiles (the `env/profiles` store): which one a new
+    /// session starts on.
+    pub env: EnvConfig,
+}
+
+/// Name of the profile a session starts on when `[env] active` is empty.
+pub const DEFAULT_ENV_PROFILE: &str = "local";
+
+/// `[env]` - environment profiles (`KEY=value` sets, `{{KEY}}` in HTTP).
+/// The active profile is per session; this is only the starting one.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvConfig {
+    /// The profile each new session starts on. Empty = `local`.
+    pub active: String,
+}
+
+impl Default for EnvConfig {
+    fn default() -> Self {
+        Self {
+            active: DEFAULT_ENV_PROFILE.into(),
+        }
+    }
+}
+
+impl EnvConfig {
+    /// `active`, or `local` when empty.
+    pub fn starting_profile(&self) -> &str {
+        let a = self.active.trim();
+        if a.is_empty() { DEFAULT_ENV_PROFILE } else { a }
+    }
 }
 
 /// `[lsp]` — language-server lifecycle.
@@ -878,6 +909,7 @@ impl Default for Config {
             search: SearchConfig::default(),
             ui: UiConfig::default(),
             lsp: LspConfig::default(),
+            env: EnvConfig::default(),
         }
     }
 }
@@ -1258,6 +1290,14 @@ ask_agent = ""
 # whatever is behind the window bleed through its text. Hex colour
 # "#rrggbb", or "none" to keep overlays transparent.
 overlay_background = "#141620"
+
+# Environment profiles: named KEY=value sets (base URLs, connection
+# strings, tokens) the HTTP tab substitutes as {{KEY}}. Edit them in the
+# Settings tab (Environments) or `kludge env import`. The active profile
+# is per session (the tab bar shows env:<name>); this is where a new
+# session starts. See docs/guides/env.md.
+[env]
+active = "local"
 
 "##;
 
@@ -1722,6 +1762,19 @@ mod tests {
         assert_eq!(cfg.editor.tab_width, d.tab_width);
         assert_eq!(cfg.editor.fold_gutter, d.fold_gutter);
         assert!(cfg.editor.warnings().is_empty());
+    }
+
+    /// `[env] active`: DEFAULT_TOML agrees with the struct; empty means
+    /// `local`.
+    #[test]
+    fn env_active_defaults_to_local() {
+        let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML must parse");
+        assert_eq!(cfg.env.active, EnvConfig::default().active);
+        assert_eq!(Config::default().env.starting_profile(), "local");
+        let cfg: Config = toml::from_str("[env]\nactive = \"dev\"\n").unwrap();
+        assert_eq!(cfg.env.starting_profile(), "dev");
+        let cfg: Config = toml::from_str("[env]\nactive = \" \"\n").unwrap();
+        assert_eq!(cfg.env.starting_profile(), "local");
     }
 
     #[test]

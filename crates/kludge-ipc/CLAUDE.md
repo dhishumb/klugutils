@@ -23,7 +23,7 @@ tab crate touches the terminal directly — every tab draws into a
 ratatui `Frame`. The server points that at a [`WireBackend`] and ships
 the resulting cell diffs.
 
-## Handshake (protocol v6)
+## Handshake (protocol v7)
 
 ```
 client                                   server
@@ -47,6 +47,13 @@ again after Caps.
 import` / `init` (and `edit` without a server) against a running
 server: validated, saved, reloaded; `ConfigPutOk { warnings }` or
 `Refused { reason }`.
+
+`ClientMsg::EnvPut { profile, text }` (v7, control only) is `kludge env
+import` against a running server: the `.env` text is parsed (a bad line
+refuses it, by number), merged into the profile (created when missing)
+and saved; `EnvPutOk { added, replaced, unchanged }` or `Refused {
+reason }`. Sessions pick the change up through the env store's
+generation counter, not a message.
 
 `ClientMsg::OpenTab { name }` (v6, attached clients) is sent right
 after `Attached` by `kludge config edit` with a server running
@@ -91,7 +98,7 @@ so the glyph source-scan guard stays green. Adding the field bumped
 and the control messages (`EndSession`, `EndDetached`, `Status` →
 `Ended`, `Status(ServerStatus)`) bumped it to 4. The split handshake
 (`Welcome { client }`, `Caps`, `Attached`) and `ConfigPut` /
-`ConfigPutOk` bumped it to 5.
+`ConfigPutOk` bumped it to 5; `OpenTab` to 6; `EnvPut` / `EnvPutOk` to 7.
 
 ## Why the cell types are mirrored
 

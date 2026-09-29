@@ -8,11 +8,15 @@ underneath.
 ## Persisted state
 
 - `http/collections` — collection tree (rooted requests).
-- `http/envs` — environment variable sets.
-- `http/meta` — last-active env id + small misc.
 - `http/history` — append-only request history (capped at 1024).
+- Environments are **not** the tab's any more: they are the shared
+  environment profiles in `kludge_storage::EnvStore` (`env/profiles`),
+  also edited by the Settings tab. The old `http/envs` rows were moved
+  there once by `EnvStore::migrate_http_envs`; `http/meta`'s
+  `active_env` is no longer written or read (the active profile is per
+  session).
 
-All four are KV-only — no vector embeddings. Slots themselves are
+All are KV-only — no vector embeddings. Slots themselves are
 in-memory; their backing collection request (referenced via
 `SidebarRef`) is what survives across restarts.
 
@@ -85,9 +89,36 @@ per-message-deflate negotiation, reconnect-on-drop.
 
 `{{var}}` interpolation runs over URL, headers, params, body
 (all variants including GraphQL query + variables), auth fields,
-and cookies. Order: collection-level vars merge over env vars,
-which merge over headers (in the order written). `{{var}}` hover
-hint in the footer shows the resolved value while editing.
+and cookies. Resolution (`merged_vars_map`): collection vars, then the
+`shared` profile (when it exists and isn't the active one), then the
+session's active profile — later wins. `resolve_vars(text)` is the
+same map, public for tests. `{{var}}` hover hint in the footer shows
+the resolved value while editing — `********` for a secret.
+
+Profiles come from `EnvStore`: `envs: Vec<Env>` is every profile (the
+working copy; vars as `KvPair { secret }` so the Vars sub-tab reuses
+the generic key/value editor), `env_active` is this session's name,
+given by the shell through `Tab::env_changed` (at session start and
+after `TabAction::SetEnv`). Loads run on a `kludge-http-env` thread
+(`refresh_envs`) and merge in `poll` (`merge_envs`); nothing loads
+before the first `env_changed`, and since `poll` runs only for the tab
+in front, a session that never opens HTTP never reads the profiles. A
+load older than the tab's last write (`env_writes`) or one landing
+while a Vars cell is being edited is dropped and asked for again; a
+moved `env_generation()` asks for one. Writes (`save_env`: vars edits,
+script `mut:env` updates; `save_env_cookies`: the jar, no history) go
+through the store synchronously on the key path, like the tab's other
+KV writes.
+
+`E` opens the environment picker (an `overlay::clear` popup: name, var
+and secret counts, `*` on the active one; `j/k`, `Enter` posts
+`TabAction::SetEnv`, `Esc`/`q`/`E` closes; captures input while open).
+`v` creates a profile (name checked with `is_valid_profile_name`) and
+posts `SetEnv` for it. In the Vars sub-tab a secret value draws as
+`********` (one `*` per char while its value is edited); `Space` on an
+env var says profile vars are always on (profiles have no disabled
+flag). The env name is never a value, so the chat context and history
+record it as before.
 
 ## Pre / post scripts
 

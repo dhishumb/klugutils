@@ -31,10 +31,11 @@ tab; `kludge config edit` then falls back to `$VISUAL` / `$EDITOR`.
 - **Config** — the four documents, then `profiles/` with every profile
   overlay stored so far. A document you never saved shows its built-in
   default, titled `(built-in default)`; saving it makes it a row.
-- **Environments** — `local`, `dev`, `qa`, `prod`, `sandbox`. These are
-  placeholders today: environment profiles (`KEY=value` sets for HTTP
-  `{{KEY}}`, `.env` import / export, masked secrets) arrive in a later
-  release.
+- **Environments** — every environment profile in the store (`local`,
+  `dev`, `qa`, `prod`, `sandbox` to start, then your own). The one
+  active in this terminal is marked `*`. Opening one shows its vars;
+  see [Environment profiles](#environment-profiles) below and the full
+  guide, [env.md](env.md).
 
 `h` / `l` move between the tree and the grid; in the tree `j` / `k`
 move and `l` / `Enter` open. Opening another document with unsaved
@@ -111,9 +112,38 @@ text it replaces becomes a history entry too and nothing is lost. `Esc`
 or `q` goes back. Restoring is refused while the grid has unsaved
 edits.
 
+## Environment profiles
+
+A profile opens as a grid of `KEY  value  [secret]` rows. Secrets show
+as `********` until `v` reveals them in this view; `y` copies the real
+value either way. Grid edits change a working copy (`[+]`) that `w`
+saves, with history (`u`) like a document.
+
+```
++ Settings ---------+ env: dev [+] | active in this session ------+
+| Environments      |  BASE_URL   https://dev.example              |
+|   local           |  API_TOKEN  ********                [secret] |
+|   dev *           |  DB_URL     postgres://db.dev/app            |
++-------------------+----------------------------------------------+
+```
+
+| Key | Action |
+| --- | --- |
+| `a` / `Enter` / `d` | Add / edit / delete (confirm) a var |
+| `y` / `p` | Yank the real value / paste: one line into the value, `.env` lines add every pair (`added N, replaced M`) |
+| `V` | Select a range (`j` / `k`); then `y` yanks `KEY=value` lines, `d` deletes, `S` toggles secret, `v` reveals, `c` copies to another profile |
+| `S` / `v` | Toggle secret / reveal-hide the var |
+| `c` | Copy the var to another profile (picker) |
+| `C` / `n` / `D` | Clone / new / delete a profile |
+| `s` | Make this profile this terminal's (`env:<name>` in the tab bar) |
+| `I` / `E` | Import / export a `.env` file (path prompt; import shows counts and asks) |
+| `R` | Raw `.env` text in the vim buffer; `:w` parses every line (`not saved: line N: ...` on a bad one); a secret left as `********` keeps its value |
+| `u` / `w` | History / save |
+
 ## From the command line
 
 `kludge config edit` with a server running opens a new session with
 this tab in front; without one it opens `$VISUAL` / `$EDITOR` on a
 copy. `kludge config list | export | import` are unchanged — see
-[config.md](config.md).
+[config.md](config.md). Profiles have `kludge env list | import |
+export` — see [env.md](env.md).

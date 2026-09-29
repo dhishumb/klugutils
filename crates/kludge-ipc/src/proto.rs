@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -67,9 +67,10 @@ pub enum Attach {
     ListOnly,
     /// Don't attach: after `Welcome`, send one control request
     /// ([`ClientMsg::EndSession`] / [`ClientMsg::EndDetached`] /
-    /// [`ClientMsg::Status`] / [`ClientMsg::ConfigPut`]), read the reply,
-    /// disconnect. Backs `kludge --end`, `--end-detached`, `kludge server
-    /// status` and `kludge config import` against a running server.
+    /// [`ClientMsg::Status`] / [`ClientMsg::ConfigPut`] /
+    /// [`ClientMsg::EnvPut`]), read the reply, disconnect. Backs `kludge
+    /// --end`, `--end-detached`, `kludge server status`, `kludge config
+    /// import` and `kludge env import` against a running server.
     Control,
 }
 
@@ -194,6 +195,17 @@ pub enum ClientMsg {
         doc: String,
         text: String,
     },
+    /// Merge `.env` text into environment profile `profile` (control
+    /// connection only; created when missing): existing keys are
+    /// overwritten, secret-looking keys flagged, history kept. `kludge
+    /// env import` sends this when a server runs, so every session's
+    /// HTTP tab re-reads the profile. Answered with
+    /// [`ServerMsg::EnvPutOk`] or `Refused { reason }` (bad lines, by
+    /// number; nothing saved).
+    EnvPut {
+        profile: String,
+        text: String,
+    },
     /// Bring the tab called `name` forward in this client's session (an
     /// attached client only, sent right after `Attached`): `kludge
     /// config edit` opens the Settings tab this way. An unknown name
@@ -257,4 +269,10 @@ pub enum ServerMsg {
     /// Reply to [`ClientMsg::ConfigPut`]: saved and reloaded. `warnings`
     /// are the reload's non-fatal ones (e.g. an unknown keymap action).
     ConfigPutOk { warnings: Vec<String> },
+    /// Reply to [`ClientMsg::EnvPut`]: saved.
+    EnvPutOk {
+        added: usize,
+        replaced: usize,
+        unchanged: usize,
+    },
 }

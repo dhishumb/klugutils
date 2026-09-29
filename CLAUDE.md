@@ -199,6 +199,7 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge --end-detached`  | End every session with no client attached       |
 | `kludge server start\|stop\|status\|restart` | Manage the daemon; `status` prints sessions, bundled-model residency, thread count |
 | `kludge config edit`     | A new session with the Settings tab in front (`ClientMsg::OpenTab`); `$EDITOR` when no server runs |
+| `kludge env list\|import <profile> <file\|->\|export <profile>` | Environment profiles (`EnvStore`); `import` goes through the server (`ClientMsg::EnvPut`) when one runs |
 
 Socket lives at `$XDG_RUNTIME_DIR/kludge/server.sock`, falling back to
 `~/.kludge/run/server.sock` (mode 0600 — an attached session reaches the
@@ -214,6 +215,7 @@ logs to `~/.kludge/server.log`.
 | `Index` + `EmbeddingClient` (the ONNX model) | chat input line, scroll, `@`-picker |
 | `SysMonitor`, `ConfigHub` (the config documents + parsed `Config`) | editor buffers/splits, explorer cwd, git cursors |
 | `ChatPane` — one transcript, one set of agents | `ChatView` — see below |
+| the environment profiles (`env/profiles` rows) | the **active** profile (`App::env_active`, `env:<name>` in the tab bar) |
 
 `DapManager` is deliberately **per session**: a debug session is
 single-controller, so two clients launching one would collide.

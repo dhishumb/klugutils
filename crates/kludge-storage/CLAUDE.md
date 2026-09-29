@@ -55,13 +55,60 @@ import: `name.1`, ...). `config` is saved last — it is the "done"
 marker. Parsing is not this crate's job; callers (`kludge-core`'s
 `config_hub`) validate.
 
+## Env store (`env_store.rs`)
+
+`EnvStore` over any `KvHandle`: the environment profiles, one JSON row
+per profile in `env/profiles` (key = name) — `EnvProfile { name, vars:
+Vec<EnvVar { key, value, secret }>, cookies: Vec<serde_json::Value> }`,
+vars in order, cookies opaque (the HTTP tab's `StoredCookie`s). Names
+are `is_valid_profile_name` (`[A-Za-z0-9._-]`, 1..=64). `save` pushes
+the replaced profile to `env/history` as `<name>/<unix_ms>` only when
+the **vars** changed (a cookie-only change is not a version;
+`set_cookies` writes just the jar), 20 kept, keys strictly increasing;
+`restore(name, id)` puts that version's vars back (keeping the jar) and
+is itself a save. `env/meta` holds `saved/<name>` (unix ms) and the
+`http_migrated` marker. `load_all` / `list` order: `DEFAULT_PROFILES`
+(`local dev qa prod sandbox`) first, then by name. `SHARED_PROFILE`
+(`shared`) is the `{{KEY}}` fallback the HTTP tab reads.
+
+Every write bumps a process-wide `env_generation()` counter. Tabs that
+cache profiles (HTTP, Settings) compare it on `poll` and re-read, so a
+write from another session, tab, or a CLI import through the server
+reaches them without a message.
+
+`prepare()` = `seed_defaults()` (the five empty profiles, only while
+the table is empty) + `migrate_http_envs()` (once, marked in
+`env/meta`): each `http/envs` row (`vars` as `[{key, value, enabled}]`
+or the oldest `{key: value}` map) merges into the same-named profile —
+the HTTP value wins a conflict, reported in `MigrationReport::conflicts`
+— or becomes a new profile; disabled vars are skipped and reported; the
+old rows are left in place. `server::startup_services` runs it and logs
+the lines; the CLI runs it when no server is up.
+
+Pure `.env` helpers: `parse_dotenv` (`KEY=value`, `export KEY=value`,
+`"double"` with `\n \t \r \" \\ \$`, `'single'` literal, whole-line
+and after-whitespace `#` comments, blank lines; bad lines as
+`DotenvError { line, message }`; a repeated key keeps its first
+position and last value) and `to_dotenv` / `dotenv_line` (double-quote
+only when needed; `parse_dotenv(to_dotenv(v))` round-trips).
+`is_secret_key` is the plan's regex
+`(?i)(secret|password|passwd|token|api[_-]?key|conn(ection)?[_-]?str|dsn)`,
+applied to keys that arrive without a flag (`EnvVar::new`, `set` on a
+new key, merges, migration). `EnvProfile::masked_dotenv(revealed)` /
+`replace_from_pairs(pairs, masked)` are the raw-mode pair: a value
+still exactly `MASK` (`********`) on a masked key keeps the stored
+value. Secrets are plain rows — no encryption at rest.
+
 ## Persistence-table namespacing
 
 Tables are owned by the tab that uses them:
 - `config/docs`, `config/history`, `config/meta` (the server's
   `ConfigHub`; the Settings tab and the CLI write through
   `ConfigStore` too)
-- `http/collections`, `http/history`, `http/envs`
+- `env/profiles`, `env/history`, `env/meta` (`EnvStore`: the HTTP and
+  Settings tabs, `kludge env`, the server's `EnvPut`)
+- `http/collections`, `http/history`, `http/meta`; `http/envs` is the
+  pre-env-store table, read once by `migrate_http_envs` and left as is
 - `chat/transcripts`
 - `editor/workspaces`, `editor/breakpoints`
 - `coder/index/chunks` (vector), `coder/index/meta`

@@ -110,7 +110,11 @@ A single binary with (eight tabs as of v1.0.0):
   `debug`, `rules`, profile overlays) as a property grid with types,
   folds, add / delete / yank / paste and a filter; a raw-TOML mode that
   validates with the real parser before it saves; history with
-  restore. A save reloads every attached terminal.
+  restore. A save reloads every attached terminal. Also the
+  **environment profiles** (`local` / `dev` / `qa` / `prod` /
+  `sandbox` / yours): `KEY=value` sets for HTTP `{{KEY}}`, masked
+  secrets, range edits, `.env` import / export and a raw `.env` mode;
+  each terminal picks its own (`env:<name>` in the tab bar).
 - **Chat pane** — always-on assistant at the bottom. Pluggable
   backends (ACP / ollama / claude / aider / copilot / echo /
   broadcast). Rules- or embeddings-based routing. `@`-picker
@@ -504,7 +508,7 @@ jump to [Troubleshooting](#troubleshooting).
 
 ```
 +---------------------------------------------------+
-| [1 Files] [2 HTTP] [3 Editor] [4 Git] [5 DB]      |  tab bar
+| [1 Files] [2 HTTP] [3 Editor] ...     env:local   |  tab bar
 +---------------------------------------------------+
 |                                                   |
 |             active tab body                       |
@@ -514,6 +518,10 @@ jump to [Troubleshooting](#troubleshooting).
 | assistant: ...                                    |  (collapsible)
 +---------------------------------------------------+
 ```
+
+The tab bar's `env:<name>` is this terminal's active environment
+profile (see [Tab 7 — Settings](#tab-7--settings)): what `{{KEY}}`
+resolves from in the HTTP tab. Each terminal has its own.
 
 Press `?` at any time for the keybinding modal — it always knows the
 current bindings, including any chord/widget context. From a tab that
@@ -677,8 +685,13 @@ Body kinds: `None` / `Raw` / `JSON` / `Form` / `Multipart` / `GraphQL`.
   Bottom input bar: `i` to type, `Enter` to send, `Esc` to leave
   input mode, `x` to close the socket.
 
-Collections, environments, history, and OAuth tokens persist into
-LanceDB under `http/*` tables.
+Collections, history, and OAuth tokens persist into LanceDB under
+`http/*` tables. `{{KEY}}` resolves from the terminal's active
+**environment profile** (`env:<name>` in the tab bar; `E` picks one,
+`v` makes a new one), falling back to a `shared` profile — the
+profiles are shared with the Settings tab and secrets show as
+`********` in the Vars view. See
+[`docs/guides/env.md`](docs/guides/env.md).
 
 Detail: [`docs/guides/http.md`](docs/guides/http.md).
 
@@ -1096,8 +1109,8 @@ lines injected so existing image-only notes render correctly.
 The config documents, edited in place (addon, feature `tab-settings`,
 default-on). Left: a tree of documents — `config`, `keymaps`, `debug`,
 `rules`, and every `profile:<name>` overlay — plus the environment
-profiles (`local`, `dev`, `qa`, `prod`, `sandbox`; placeholders until
-environment profiles land). Right: the open document as a property
+profiles (`local`, `dev`, `qa`, `prod`, `sandbox`, and any you add;
+the one active in this terminal is marked `*`). Right: the open document as a property
 grid, one row per table and per `key = value` with its type (`str int
 float bool arr tbl date`). Edits change only the value's text; the
 document's comments and layout are kept byte for byte. `kludge config
@@ -1117,6 +1130,34 @@ edit` opens this tab when a server is running. Full guide:
 | `w`            | Validate, save (history kept), reload every session |
 | `R`            | Raw TOML (`:w` validates + saves, `line N: <error>` on a bad one; `:wq`; `q` / `Esc` back) |
 | `u`            | History: versions with `+a -d` and a diff; `Enter` restores |
+
+### Environment profiles
+
+Named `KEY=value` sets (base URLs, connection strings, tokens) that the
+HTTP tab substitutes as `{{KEY}}`. Each terminal has its own active
+profile, shown as `env:<name>` in the tab bar; a new one starts on
+`[env] active` (`local`). Open a profile in the tree to edit it as a
+`KEY  value  [secret]` grid. Keys whose names look like secrets
+(`TOKEN`, `PASSWORD`, `API_KEY`, `DSN`, ...) are masked as `********`
+everywhere; `v` reveals one in this view, `y` copies the real value.
+Stored as plain rows — no encryption at rest. Full guide:
+[`docs/guides/env.md`](docs/guides/env.md).
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `a` / `Enter` / `d` | Add / edit / delete a var          |
+| `y` / `p`      | Yank the value / paste (one line into the value; `.env` lines add every pair) |
+| `V`            | Range select; then `y` (as `.env` lines), `d`, `S`, `v`, `c` |
+| `S` / `v`      | Toggle secret / reveal-hide             |
+| `c` / `C`      | Copy vars to another profile / clone the profile |
+| `n` / `D`      | New / delete a profile                  |
+| `s`            | Use this profile in this terminal       |
+| `I` / `E`      | Import / export a `.env` file           |
+| `R`            | Raw `.env` mode (`:w` parses every line; a bad one is reported by number, nothing saved) |
+| `u` / `w`      | History / save                          |
+
+From a shell: `kludge env list`, `kludge env export <profile>`,
+`kludge env import <profile> <file|->`.
 
 
 
@@ -1536,6 +1577,8 @@ screenshot of the broken state is gold.
 | [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)        | Earlier user guide; this README is the up-to-date one |
 | [`docs/guides/files.md`](docs/guides/files.md)    | Files-tab walkthrough                          |
 | [`docs/guides/http.md`](docs/guides/http.md)      | HTTP-tab walkthrough                           |
+| [`docs/guides/env.md`](docs/guides/env.md)        | Environment profiles, secrets, `.env` import / export |
+| [`docs/guides/settings.md`](docs/guides/settings.md) | Settings tab                                |
 | [`docs/guides/chat.md`](docs/guides/chat.md)      | Chat pane + multi-agent setup                  |
 | [`docs/guides/coder.md`](docs/guides/coder.md)    | `!agent` coding-agent loop                     |
 | [`docs/guides/indexing.md`](docs/guides/indexing.md) | `!index` / `!search` repo RAG               |

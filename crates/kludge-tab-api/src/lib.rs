@@ -213,6 +213,12 @@ pub enum TabAction {
     /// calls `Services::reload_config`, and every session's tabs then get
     /// [`Tab::config_changed`] with the new config.
     ConfigChanged,
+    /// Make environment profile `name` the active one for *this session*
+    /// (the HTTP tab's env picker, the Settings tab's `s`). The shell
+    /// stores it on its `App`, shows `env:<name>` in the tab bar and calls
+    /// [`Tab::env_changed`] on every tab of the session; other sessions
+    /// keep their own.
+    SetEnv(String),
 }
 
 /// Stable identity for "role" tabs the app shell needs to find by name
@@ -264,6 +270,11 @@ pub trait Tab {
     /// Called on every session, on its own thread, between events.
     /// Default: nothing to re-read.
     fn config_changed(&mut self, _config: &std::sync::Arc<kludge_config::Config>) {}
+
+    /// This session's active environment profile is now `name` (at
+    /// session start, and after a [`TabAction::SetEnv`]). Re-read what
+    /// depends on it - off the render path. Default: nothing.
+    fn env_changed(&mut self, _name: &str) {}
 
     /// The app shell uses this to route role-based actions (e.g.
     /// `TabAction::OpenInEditorTab`). Default is [`TabRole::Other`];

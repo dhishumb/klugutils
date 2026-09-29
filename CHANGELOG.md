@@ -4,6 +4,56 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Environment profiles.** Named `KEY=value` sets (base URLs,
+  connection strings, tokens) in LanceDB (`env/profiles`, last 20
+  versions each in `env/history`), seeded with `local`, `dev`, `qa`,
+  `prod`, `sandbox`. The HTTP tab's `{{KEY}}` resolves from the
+  terminal's **active** profile, falling back to a `shared` profile when
+  there is one. The active profile is per session — switching in one
+  terminal leaves the others alone — and shows in the tab bar as
+  `env:<name>`; a new session starts on `[env] active` (`"local"`).
+- **Settings tab: Environments.** A profile opens as a `KEY  value
+  [secret]` grid: `a` add, `Enter` edit, `d` delete, `y` yank (the real
+  value), `p` paste (one line into the value; `.env` lines add every
+  pair — `added N, replaced M`), `V` range select (then `y` as `.env`
+  lines, `d`, `S`, `v`, `c`), `S` toggle secret, `v` reveal / hide, `c`
+  copy to another profile, `C` clone, `n` new, `D` delete, `s` use it in
+  this terminal, `I` / `E` import / export a `.env` file, `R` raw `.env`
+  mode in the vim buffer (`:w` parses every line and reports a bad one
+  by number, saving nothing; a secret left as `********` keeps its
+  value), `u` history, `w` save.
+- **Secrets are masked.** A var is secret when marked, or when it
+  arrives with a key like `*TOKEN*`, `*PASSWORD*`, `API_KEY`, `DSN`,
+  `*CONNECTION_STRING*`; it draws as `********` in the Settings grid,
+  raw mode, history, the HTTP tab's Vars view and its `{{KEY}}` hint,
+  and never in the tab bar or a status line. Stored as plain rows — no
+  encryption at rest.
+- **`kludge env list | import <profile> <file|-> | export <profile>`.**
+  With a server running, `import` saves through it
+  (`ClientMsg::EnvPut`) and every session re-reads the profile.
+- **HTTP environment picker.** `E` in the HTTP tab lists every profile
+  and sets this terminal's (`TabAction::SetEnv`); `v` creates one.
+- `[env] active` in the `config` document; `Tab::env_changed` and
+  `TabAction::SetEnv` in `kludge-tab-api`.
+
+### Changed
+
+- **The HTTP tab's environments moved into the profiles.** On the first
+  start, each `http/envs` env merges into the same-named profile (the
+  HTTP value wins a conflict; the server log says which) or becomes a
+  new one; disabled vars are skipped (logged). The old rows stay put.
+  The HTTP tab no longer remembers a server-wide active env (`http/meta`
+  `active_env`): the active profile is per session. `Space` on a profile
+  var no longer disables it (profiles have no disabled vars).
+- The HTTP tab reads the profiles off-thread, the first time it is in
+  front, and follows writes from other sessions.
+- Wire protocol v7 (`EnvPut` / `EnvPutOk`) — run `kludge server
+  restart` after upgrading.
+
 ## [3.9.0] — 2026-09-29
 
 ### Added

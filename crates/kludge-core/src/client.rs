@@ -139,6 +139,22 @@ pub fn config_put(doc: &str, text: &str) -> color_eyre::Result<Vec<String>> {
     }
 }
 
+/// Merge `.env` text into environment profile `profile` through the
+/// running server. Returns `(added, replaced, unchanged)`.
+pub fn env_put(profile: &str, text: &str) -> color_eyre::Result<(usize, usize, usize)> {
+    match control(ClientMsg::EnvPut {
+        profile: profile.to_string(),
+        text: text.to_string(),
+    })? {
+        ServerMsg::EnvPutOk {
+            added,
+            replaced,
+            unchanged,
+        } => Ok((added, replaced, unchanged)),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Ask a running server for its status.
 fn fetch_status() -> color_eyre::Result<ServerStatus> {
     match control(ClientMsg::Status)? {
@@ -349,7 +365,8 @@ fn paint_loop(
                 | Ok(ServerMsg::Refused { .. })
                 | Ok(ServerMsg::Ended { .. })
                 | Ok(ServerMsg::Status(_))
-                | Ok(ServerMsg::ConfigPutOk { .. }) => {}
+                | Ok(ServerMsg::ConfigPutOk { .. })
+                | Ok(ServerMsg::EnvPutOk { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 // Server went away.
                 Err(TryRecvError::Disconnected) => {

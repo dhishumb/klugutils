@@ -441,7 +441,8 @@ mod tests {
     fn init_seeds_rows_and_writes_no_file() {
         let (kv, dir) = crate::config_hub::tests::temp_lance("init");
         let cli = CliStore {
-            store: kludge_storage::ConfigStore::new(kv),
+            store: kludge_storage::ConfigStore::new(kv.clone()),
+            kv,
             server: false,
         };
         assert!(!customized(None));

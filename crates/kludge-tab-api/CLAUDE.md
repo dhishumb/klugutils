@@ -70,6 +70,14 @@ tab crates don't have to learn the whole app shell to compile.
   This is why `kludge-tab-api` depends on `kludge-config` (serde +
   toml, in-repo). `TabAction::ConfigChanged` is the other direction:
   a tab that saved a config document asks the shell to reload.
+- **`Tab::env_changed(&str)`** — this session's active environment
+  profile is now `name`: called on every tab of the session by
+  `App::new_session` (the `[env] active` start) and `App::set_env`
+  (after a `TabAction::SetEnv`). Default no-op; the HTTP tab re-reads
+  its profiles (off the render path), the Settings tab marks the active
+  one. `TabAction::SetEnv(name)` is the other direction: the HTTP
+  picker and the Settings tab's `s` ask the shell to switch. Per
+  session by design — another session's tabs never hear it.
 - **`Tab::shed_caches()`** — drop render-only caches that rebuild on
   the next draw. The shell calls it once a session has been detached for
   `[editor] detached_shed_minutes` (`App::tick_attach`). Default no-op;

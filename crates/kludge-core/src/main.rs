@@ -3,6 +3,7 @@ mod chat;
 mod client;
 mod config_cmd;
 mod config_hub;
+mod env_cmd;
 mod fetch_models;
 mod frontend;
 mod glyph_probe;
@@ -56,6 +57,10 @@ fn main() -> color_eyre::Result<()> {
         Some("config") => {
             let runtime = Runtime::spawn();
             return config_cmd::run(runtime.handle().clone(), &args[1..]);
+        }
+        Some("env") => {
+            let runtime = Runtime::spawn();
+            return env_cmd::run(runtime.handle().clone(), &args[1..]);
         }
         Some("server") => return run_server_cmd(&args[1..]),
         Some("--list") | Some("-l") => {
@@ -192,6 +197,7 @@ fn print_help() {
              kludge --standalone           Run single-process, no server (escape hatch).\n  \
              kludge server <cmd>           start | stop | status | restart the daemon.\n  \
              kludge config <cmd>           list | export [doc] | import <doc> <file> | edit [doc].\n  \
+             kludge env <cmd>              list | import <profile> <file|-> | export <profile>.\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
              kludge init [--force]         Interactive first-run wizard (profile + embedding backend).\n  \

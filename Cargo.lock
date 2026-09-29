@@ -3643,6 +3643,7 @@ dependencies = [
  "dirs 5.0.1",
  "futures",
  "lancedb",
+ "regex",
  "serde",
  "serde_json",
  "sled",

@@ -1,5 +1,5 @@
 use super::*;
-use kludge_storage::{KvStore, StorageResult};
+use kludge_storage::{EnvStore, KvStore, StorageResult};
 use ratatui::{Terminal, backend::TestBackend};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -435,11 +435,12 @@ fn a_never_saved_document_shows_its_default_and_saves_nothing_until_edited() {
 }
 
 #[test]
-fn the_tree_opens_documents_and_environment_placeholders() {
+fn the_tree_opens_documents_and_environments() {
     let kv: KvHandle = Arc::new(MemKv::default());
     ConfigStore::new(kv.clone())
         .save("profile:work", "[editor]\ntab_width = 3\n")
         .unwrap();
+    EnvStore::new(kv.clone()).seed_defaults().unwrap();
     let mut f = fx_with(kv, Some(DOC));
     let s = screen(&mut f.tab);
     for want in [
@@ -457,12 +458,14 @@ fn the_tree_opens_documents_and_environment_placeholders() {
     settle(&mut f.tab);
     assert_eq!(f.tab.loaded.as_ref().unwrap().name, "profile:work");
     keys(&mut f.tab, "hjl");
+    settle(&mut f.tab);
     let s = screen(&mut f.tab);
-    assert!(s.contains("phase 3"), "{s}");
+    assert!(s.contains("env: local"), "{s}");
     assert!(f.tab.loaded.is_none());
+    assert_eq!(f.tab.env.as_ref().unwrap().name, "local");
 
     // Unsaved edits ask before another document opens.
-    keys(&mut f.tab, "kl");
+    keys(&mut f.tab, "hkl");
     settle(&mut f.tab);
     keys(&mut f.tab, "j\ncc7\n");
     keys(&mut f.tab, "hkl");
@@ -579,4 +582,430 @@ fn measure_open_on_a_300_line_config() {
     );
     assert!(samples[samples.len() / 2] < Duration::from_millis(20));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// -- environment profiles (plan phase 3) ------------------------------------
+
+const SECRET: &str = "s3cr3t-Value-42";
+
+/// A tab with the five seeded profiles, `dev` holding a plain var and a
+/// secret, opened on `dev` with the grid focused.
+fn env_fx() -> Fx {
+    let kv: KvHandle = Arc::new(MemKv::default());
+    let env = EnvStore::new(kv.clone());
+    env.seed_defaults().unwrap();
+    let mut dev = env.load("dev").unwrap().unwrap();
+    dev.set("BASE_URL", "http://dev.example");
+    dev.set("API_TOKEN", SECRET);
+    env.save(&dev).unwrap();
+    let mut f = fx_with(kv, Some(DOC));
+    f.tab.open_env("dev");
+    f.tab.focus = Focus::Grid;
+    settle(&mut f.tab);
+    assert_eq!(f.tab.env.as_ref().map(|d| d.name.as_str()), Some("dev"));
+    f
+}
+
+fn env_store(f: &Fx) -> EnvStore {
+    f.tab.env_store.clone()
+}
+
+fn work_var(f: &Fx, key: &str) -> Option<String> {
+    f.tab
+        .env
+        .as_ref()
+        .and_then(|d| d.work.get(key))
+        .map(|v| v.value.clone())
+}
+
+fn no_secret(s: &str) {
+    assert!(!s.contains(SECRET), "the secret is on screen:\n{s}");
+}
+
+/// Plan test 12: a secret renders as `********`; `v` reveals and hides;
+/// `y` copies the real value; the status line never shows it.
+#[test]
+fn secrets_are_masked_revealed_and_yanked_real() {
+    let mut f = env_fx();
+    let s = screen(&mut f.tab);
+    assert!(s.contains("API_TOKEN") && s.contains("********"), "{s}");
+    assert!(
+        s.contains("[secret]") && s.contains("http://dev.example"),
+        "{s}"
+    );
+    no_secret(&s);
+    assert!(
+        f.tab
+            .env
+            .as_ref()
+            .unwrap()
+            .work
+            .get("API_TOKEN")
+            .unwrap()
+            .secret,
+        "flagged by name"
+    );
+    keys(&mut f.tab, "j");
+    keys(&mut f.tab, "y");
+    assert_eq!(*f.clip.0.lock().unwrap(), SECRET, "y copies the real value");
+    no_secret(&screen(&mut f.tab));
+    keys(&mut f.tab, "v");
+    let s = screen(&mut f.tab);
+    assert!(s.contains(SECRET) && s.contains("[secret, shown]"), "{s}");
+    keys(&mut f.tab, "v");
+    no_secret(&screen(&mut f.tab));
+    // Editing a hidden secret starts empty; Esc keeps the stored value.
+    keys(&mut f.tab, "\n");
+    no_secret(&screen(&mut f.tab));
+    keys(&mut f.tab, "\x1b\x1b");
+    assert_eq!(work_var(&f, "API_TOKEN").as_deref(), Some(SECRET));
+    assert!(!f.tab.env.as_ref().unwrap().dirty());
+    // ... and Enter sets a new one without drawing it anywhere but the
+    // edit buffer.
+    keys(&mut f.tab, "\nrotated\n");
+    assert_eq!(work_var(&f, "API_TOKEN").as_deref(), Some("rotated"));
+    let s = screen(&mut f.tab);
+    assert!(!s.contains("rotated"), "{s}");
+    assert!(f.tab.status_text().unwrap().contains("API_TOKEN set"));
+}
+
+/// Plan test 14: three pasted `.env` lines add three vars, one replacing
+/// an existing key (reported); `V` over two then `y` yanks two lines;
+/// raw `:w` with `NOEQUALS` on line 3 saves nothing; a masked secret is
+/// written back unchanged unless replaced.
+#[test]
+fn blocks_paste_range_yank_and_raw_mode() {
+    let mut f = env_fx();
+    *f.clip.0.lock().unwrap() =
+        "# from a teammate\nBASE_URL=http://new\nDB_URL=postgres://x\nexport DB_PASSWORD='pw'\n"
+            .into();
+    keys(&mut f.tab, "p");
+    assert_eq!(f.tab.status_text(), Some("added 2, replaced 1 | w to save"));
+    let d = f.tab.env.as_ref().unwrap();
+    assert_eq!(d.work.vars.len(), 4);
+    assert_eq!(work_var(&f, "BASE_URL").as_deref(), Some("http://new"));
+    assert!(
+        f.tab
+            .env
+            .as_ref()
+            .unwrap()
+            .work
+            .get("DB_PASSWORD")
+            .unwrap()
+            .secret
+    );
+    // A single line pastes into the current value.
+    *f.clip.0.lock().unwrap() = "http://single\n".into();
+    keys(&mut f.tab, "gp");
+    assert_eq!(work_var(&f, "BASE_URL").as_deref(), Some("http://single"));
+    // A bad block changes nothing.
+    *f.clip.0.lock().unwrap() = "A=1\nnope\n".into();
+    keys(&mut f.tab, "p");
+    assert!(f.tab.status_text().unwrap().contains("line 2"));
+    assert!(f.tab.env.as_ref().unwrap().work.get("A").is_none());
+
+    // V over two vars, y: two KEY=value lines (real values).
+    keys(&mut f.tab, "gVjy");
+    assert_eq!(
+        *f.clip.0.lock().unwrap(),
+        format!("BASE_URL=http://single\nAPI_TOKEN={SECRET}\n")
+    );
+    assert!(
+        f.tab.env.as_ref().unwrap().anchor.is_none(),
+        "the range ends"
+    );
+    keys(&mut f.tab, "w");
+    settle(&mut f.tab);
+    assert_eq!(env_store(&f).load("dev").unwrap().unwrap().vars.len(), 4);
+
+    // Raw mode: secrets masked; a bad line 3 saves nothing.
+    keys(&mut f.tab, "R");
+    let s = screen(&mut f.tab);
+    assert!(s.contains("API_TOKEN=********"), "{s}");
+    no_secret(&s);
+    assert!(!s.contains("DB_PASSWORD=pw"), "{s}");
+    let before = env_store(&f).load("dev").unwrap().unwrap();
+    // Line 3 (DB_URL) becomes NOEQUALS.
+    keys(&mut f.tab, "ggjjccNOEQUALS\x1b:w\n");
+    assert!(f.tab.captures_input(), "still in raw mode");
+    let st = f.tab.status_text().unwrap().to_string();
+    assert!(st.contains("not saved") && st.contains("line 3"), "{st}");
+    settle(&mut f.tab);
+    assert_eq!(
+        env_store(&f).load("dev").unwrap().unwrap(),
+        before,
+        "nothing saved"
+    );
+    // Fix it (DB_URL back), change BASE_URL, leave both secrets masked.
+    keys(
+        &mut f.tab,
+        "ggjjccDB_URL=postgres://y\x1bggccBASE_URL=http://raw\x1b:w\n",
+    );
+    settle(&mut f.tab);
+    let st = f.tab.status_text().unwrap().to_string();
+    assert!(
+        st.contains("changed 2") && st.contains("unchanged 2"),
+        "{st}"
+    );
+    let after = env_store(&f).load("dev").unwrap().unwrap();
+    assert_eq!(
+        after.get("API_TOKEN").unwrap().value,
+        SECRET,
+        "masked = kept"
+    );
+    assert_eq!(after.get("DB_PASSWORD").unwrap().value, "pw");
+    assert_eq!(after.get("BASE_URL").unwrap().value, "http://raw");
+    // Replacing the mask stores the new value.
+    keys(&mut f.tab, "ggjccAPI_TOKEN=typed-over\x1b:wq\n");
+    settle(&mut f.tab);
+    assert!(!f.tab.captures_input(), ":wq went back to the grid");
+    assert_eq!(
+        env_store(&f)
+            .load("dev")
+            .unwrap()
+            .unwrap()
+            .get("API_TOKEN")
+            .unwrap()
+            .value,
+        "typed-over"
+    );
+    assert!(
+        env_store(&f).history("dev").unwrap().len() >= 3,
+        "saves kept history"
+    );
+}
+
+/// Masked secrets survive a raw `:w` that doesn't touch them, even when
+/// the rest of the text is rewritten.
+#[test]
+fn raw_write_keeps_stored_secrets_behind_masks() {
+    let mut f = env_fx();
+    keys(&mut f.tab, "R");
+    keys(&mut f.tab, "GoNEW=1\x1b:wq\n");
+    settle(&mut f.tab);
+    let p = env_store(&f).load("dev").unwrap().unwrap();
+    assert_eq!(p.get("API_TOKEN").unwrap().value, SECRET);
+    assert_eq!(p.get("NEW").unwrap().value, "1");
+    assert!(p.get("API_TOKEN").unwrap().secret);
+}
+
+/// `c` on a `V` range copies those vars into the picked profile.
+#[test]
+fn range_copy_to_another_profile() {
+    let mut f = env_fx();
+    keys(&mut f.tab, "Vjc");
+    assert!(screen(&mut f.tab).contains("copy 2 vars to"));
+    // The picker lists the others: local qa prod sandbox -> qa.
+    keys(&mut f.tab, "j\n");
+    settle(&mut f.tab);
+    assert_eq!(
+        f.tab.status_text(),
+        Some("copied 2 vars to qa: added 2, replaced 0")
+    );
+    let qa = env_store(&f).load("qa").unwrap().unwrap();
+    assert_eq!(qa.get("API_TOKEN").unwrap().value, SECRET);
+    assert!(
+        qa.get("API_TOKEN").unwrap().secret,
+        "a copied secret stays secret"
+    );
+    assert_eq!(qa.get("BASE_URL").unwrap().value, "http://dev.example");
+}
+
+/// `E` then `I` round-trips a profile through a `.env` file.
+#[test]
+fn export_then_import_round_trips() {
+    let mut f = env_fx();
+    let dir = std::env::temp_dir().join(format!("kludge-settings-env-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("dev.env");
+    let _ = std::fs::remove_file(&file);
+    // The prompt starts with `dev.env`; replace it with an absolute path.
+    keys(&mut f.tab, "E");
+    for _ in 0.."dev.env".len() {
+        press(&mut f.tab, KeyCode::Backspace);
+    }
+    keys(&mut f.tab, &format!("{}\n", file.display()));
+    settle(&mut f.tab);
+    assert!(
+        f.tab
+            .status_text()
+            .unwrap()
+            .starts_with("exported 2 vars to")
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains(&format!("API_TOKEN={SECRET}")),
+        "E writes real values"
+    );
+
+    // Into `qa`: confirm with counts, then w.
+    f.tab.open_env("qa");
+    settle(&mut f.tab);
+    keys(&mut f.tab, &format!("I{}\n", file.display()));
+    settle(&mut f.tab);
+    assert!(f.tab.captures_input(), "confirm first");
+    let s = screen(&mut f.tab);
+    assert!(s.contains("added 2, replaced 0"), "{s}");
+    keys(&mut f.tab, "yw");
+    settle(&mut f.tab);
+    let dev = env_store(&f).load("dev").unwrap().unwrap();
+    let qa = env_store(&f).load("qa").unwrap().unwrap();
+    assert_eq!(qa.vars, dev.vars, "round trip, secret flags included");
+    // Relative paths need the session's directory.
+    keys(&mut f.tab, "Irelative.env\n");
+    assert!(f.tab.status_text().unwrap().contains("absolute path"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `s` asks the shell for this session's profile; `env_changed` marks it.
+#[test]
+fn s_sets_the_session_profile() {
+    let mut f = env_fx();
+    keys(&mut f.tab, "s");
+    match f.tab.take_pending_action() {
+        Some(TabAction::SetEnv(n)) => assert_eq!(n, "dev"),
+        _ => panic!("s posts SetEnv"),
+    }
+    f.tab.env_changed("dev");
+    let s = screen(&mut f.tab);
+    assert!(
+        s.contains("active in this session") && s.contains("dev *"),
+        "{s}"
+    );
+    assert_eq!(
+        f.tab.status_text(),
+        Some("env:dev is active in this session")
+    );
+}
+
+/// `a` adds (secret by name, typed hidden), `d` on a range deletes after
+/// a confirm, `S` toggles secret, `n` / `C` / `D` manage profiles.
+#[test]
+fn add_delete_secret_and_profile_ops() {
+    let mut f = env_fx();
+    keys(&mut f.tab, "aDB_PASSWORD\n");
+    keys(&mut f.tab, "hunter2");
+    let s = screen(&mut f.tab);
+    assert!(s.contains("*******_") && !s.contains("hunter2"), "{s}");
+    keys(&mut f.tab, "\n");
+    assert!(
+        f.tab
+            .env
+            .as_ref()
+            .unwrap()
+            .work
+            .get("DB_PASSWORD")
+            .unwrap()
+            .secret
+    );
+    keys(&mut f.tab, "gS");
+    assert!(
+        f.tab
+            .env
+            .as_ref()
+            .unwrap()
+            .work
+            .get("BASE_URL")
+            .unwrap()
+            .secret
+    );
+    keys(&mut f.tab, "S");
+    assert!(
+        !f.tab
+            .env
+            .as_ref()
+            .unwrap()
+            .work
+            .get("BASE_URL")
+            .unwrap()
+            .secret
+    );
+    keys(&mut f.tab, "Vjd");
+    assert!(screen(&mut f.tab).contains("delete 2 vars (BASE_URL, API_TOKEN)?"));
+    keys(&mut f.tab, "y");
+    assert_eq!(f.tab.env.as_ref().unwrap().work.vars.len(), 1);
+    keys(&mut f.tab, "w");
+    settle(&mut f.tab);
+    assert_eq!(env_store(&f).load("dev").unwrap().unwrap().vars.len(), 1);
+
+    keys(&mut f.tab, "C");
+    for _ in 0.."dev-copy".len() {
+        press(&mut f.tab, KeyCode::Backspace);
+    }
+    keys(&mut f.tab, "dev2\n");
+    settle(&mut f.tab);
+    assert_eq!(f.tab.env.as_ref().unwrap().name, "dev2");
+    assert_eq!(env_store(&f).load("dev2").unwrap().unwrap().vars.len(), 1);
+    assert!(screen(&mut f.tab).contains("dev2"));
+    keys(&mut f.tab, "nscratch\n");
+    settle(&mut f.tab);
+    assert_eq!(f.tab.env.as_ref().unwrap().name, "scratch");
+    keys(&mut f.tab, "Dy");
+    settle(&mut f.tab);
+    assert!(env_store(&f).load("scratch").unwrap().is_none());
+    assert!(
+        !f.tab.env_names.contains(&"scratch".to_string()),
+        "gone from the tree"
+    );
+    keys(&mut f.tab, "nbad/name\n");
+    assert!(f.tab.status_text().unwrap().contains("bad profile name"));
+}
+
+/// Another writer's save reaches a clean profile grid; history lists the
+/// versions with every secret masked and restores one.
+#[test]
+fn follows_other_writers_and_restores_history() {
+    let mut f = env_fx();
+    let store = env_store(&f);
+    let mut p = store.load("dev").unwrap().unwrap();
+    p.set("FROM_ELSEWHERE", "1");
+    store.save(&p).unwrap();
+    settle(&mut f.tab);
+    f.tab.poll();
+    settle(&mut f.tab);
+    assert_eq!(work_var(&f, "FROM_ELSEWHERE").as_deref(), Some("1"));
+    keys(&mut f.tab, "u");
+    settle(&mut f.tab);
+    let s = screen(&mut f.tab);
+    assert!(s.contains("history: env dev"), "{s}");
+    no_secret(&s);
+    keys(&mut f.tab, "\n");
+    settle(&mut f.tab);
+    assert!(
+        work_var(&f, "FROM_ELSEWHERE").is_none(),
+        "restored the older version"
+    );
+    assert_eq!(f.tab.status_text(), Some("restored env dev"));
+}
+
+/// Every env state is ASCII and shows no secret text.
+#[test]
+fn every_env_state_is_ascii_and_secret_free() {
+    let mut f = env_fx();
+    let mut shots = vec![screen(&mut f.tab)];
+    keys(&mut f.tab, "Vj");
+    shots.push(screen(&mut f.tab));
+    keys(&mut f.tab, "c");
+    shots.push(screen(&mut f.tab));
+    keys(&mut f.tab, "\x1bj\n");
+    shots.push(screen(&mut f.tab));
+    keys(&mut f.tab, "\x1b\x1bd");
+    shots.push(screen(&mut f.tab));
+    keys(&mut f.tab, "nR");
+    shots.push(screen(&mut f.tab));
+    keys(&mut f.tab, "q");
+    keys(&mut f.tab, "I");
+    shots.push(screen(&mut f.tab));
+    keys(&mut f.tab, "\x1bu");
+    settle(&mut f.tab);
+    shots.push(screen(&mut f.tab));
+    keys(&mut f.tab, "\x1b");
+    for s in &shots {
+        no_secret(s);
+        assert!(
+            s.chars()
+                .all(|c| c.is_ascii() || ('\u{2500}'..='\u{259F}').contains(&c)),
+            "{s}"
+        );
+    }
 }

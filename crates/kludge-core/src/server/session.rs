@@ -364,7 +364,8 @@ impl WireFrontend {
                 ClientMsg::EndSession { .. }
                 | ClientMsg::EndDetached
                 | ClientMsg::Status
-                | ClientMsg::ConfigPut { .. },
+                | ClientMsg::ConfigPut { .. }
+                | ClientMsg::EnvPut { .. },
             ) => None,
         }
     }

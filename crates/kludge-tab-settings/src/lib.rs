@@ -12,21 +12,28 @@
 //! parsers live, so the shell hands it a [`DocSchema`]: the real
 //! validator and the built-in default text for each document.
 //!
+//! The same tab edits the **environment profiles** (`env.rs`): the
+//! `EnvStore`'s `KEY=value` sets, as a masked grid, a raw `.env` buffer,
+//! `.env` import / export and history; `s` makes one this session's
+//! active profile (`TabAction::SetEnv`).
+//!
 //! All store I/O runs on worker threads (`io`) and is merged in
 //! `Tab::poll`; `render` drains nothing.
 
+mod env;
 pub mod grid;
 mod io;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use kludge_buffer::{Buffer, ESC_DIRTY_MSG, EditOutcome, StatusKind};
-use kludge_storage::{ConfigStore, HistoryEntry, KvHandle, doc};
-use kludge_tab_api::{ChatContext, HelpSection, Tab, TabAction};
+use kludge_storage::{ConfigStore, EnvStore, HistoryEntry, KvHandle, doc};
+use kludge_tab_api::{ChatContext, HelpSection, SessionCtx, Tab, TabAction};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -37,10 +44,6 @@ use ratatui::{
 use toml_edit::DocumentMut;
 
 use grid::{Path, Row, RowKind};
-
-/// The environment profiles the tree lists. Placeholders until the
-/// environment store lands (plan phase 3).
-pub const ENVIRONMENTS: [&str; 5] = ["local", "dev", "qa", "prod", "sandbox"];
 
 /// What the tab needs from the shell about each document's schema. The
 /// parsers for `keymaps` and `rules` live in `kludge-core`, which no tab
@@ -95,7 +98,7 @@ pub fn live_note(name: &str) -> &'static str {
 enum Node {
     Header(&'static str, u16),
     Doc(String),
-    Env(&'static str),
+    Env(String),
 }
 
 impl Node {
@@ -104,13 +107,13 @@ impl Node {
     }
 }
 
-fn build_tree(profiles: &[String]) -> Vec<Node> {
+fn build_tree(profiles: &[String], envs: &[String]) -> Vec<Node> {
     let mut t = vec![Node::Header("Config", 0)];
     t.extend(doc::FIXED.iter().map(|d| Node::Doc(d.to_string())));
     t.push(Node::Header("profiles/", 2));
     t.extend(profiles.iter().map(|p| Node::Doc(doc::profile(p))));
     t.push(Node::Header("Environments", 0));
-    t.extend(ENVIRONMENTS.iter().map(|e| Node::Env(e)));
+    t.extend(envs.iter().map(|e| Node::Env(e.clone())));
     t
 }
 
@@ -169,12 +172,16 @@ enum PromptKind {
     AddValue { table: Path, key: String },
     AddTable,
     Filter,
+    /// Environment profiles (`env.rs`).
+    Env(env::EnvPrompt),
 }
 
 enum ConfirmKind {
     Delete(Path),
     /// Leave unsaved edits and open tree node `idx`.
     Discard(usize),
+    /// Environment profiles (`env.rs`).
+    Env(env::EnvConfirm),
 }
 
 struct HistRow {
@@ -206,6 +213,26 @@ enum Mode {
         /// Unified diff current -> the selected version.
         preview: Vec<String>,
     },
+    /// Inline edit of an environment var's value.
+    EnvEdit {
+        key: String,
+        /// The var is a hidden secret: the buffer started empty and an
+        /// empty result keeps the stored value.
+        hidden: bool,
+        buffer: Box<Buffer>,
+    },
+    /// The profile as `.env` text in the vim buffer; `masked` are the keys
+    /// written as `********`.
+    EnvRaw {
+        buffer: Box<Buffer>,
+        masked: HashSet<String>,
+    },
+    /// `c`: pick the profile to copy `keys` into.
+    EnvPick {
+        keys: Vec<String>,
+        names: Vec<String>,
+        cursor: usize,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -217,6 +244,19 @@ enum Focus {
 /// The Settings tab.
 pub struct SettingsTab {
     store: ConfigStore,
+    env_store: EnvStore,
+    /// Where relative `I` / `E` paths resolve: the session's directory.
+    cwd: Option<PathBuf>,
+    /// Profile names for the tree (from the env store).
+    env_names: Vec<String>,
+    /// The open environment profile (instead of a config document).
+    env: Option<env::EnvDoc>,
+    /// Ask for this profile on the next `poll`.
+    want_env: Option<String>,
+    /// This session's active profile (`Tab::env_changed`).
+    env_active: String,
+    /// `kludge_storage::env_generation()` when the open profile was read.
+    env_gen: u64,
     schema: DocSchema,
     clip: Box<dyn Clip>,
     tx: Sender<io::Done>,
@@ -232,8 +272,6 @@ pub struct SettingsTab {
     tree_cursor: usize,
     focus: Focus,
     loaded: Option<Loaded>,
-    /// An environment placeholder is on the right instead of a document.
-    env_view: Option<&'static str>,
     folded: HashSet<Path>,
     filter: String,
     cursor: usize,
@@ -250,18 +288,32 @@ pub struct SettingsTab {
 }
 
 impl SettingsTab {
-    /// A Settings tab over the config store in `kv`, using the system
-    /// clipboard.
-    pub fn new(kv: KvHandle, schema: DocSchema) -> Self {
-        Self::with_clip(kv, schema, Box::new(SystemClip))
+    /// A Settings tab over the config and env stores in `kv`, using the
+    /// system clipboard; relative `.env` paths resolve in `ctx`'s directory.
+    pub fn new(kv: KvHandle, schema: DocSchema, ctx: &SessionCtx) -> Self {
+        let mut t = Self::with_clip(kv, schema, Box::new(SystemClip));
+        t.cwd = Some(ctx.cwd_buf());
+        t
     }
 
-    /// [`SettingsTab::new`] with a given clipboard (tests).
+    /// [`SettingsTab::new`] with a given clipboard and no session
+    /// directory (tests; relative paths are refused).
     pub fn with_clip(kv: KvHandle, schema: DocSchema, clip: Box<dyn Clip>) -> Self {
         let (tx, rx) = channel();
-        let tree = build_tree(&[]);
+        let env_names: Vec<String> = kludge_storage::DEFAULT_PROFILES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let tree = build_tree(&[], &env_names);
         Self {
-            store: ConfigStore::new(kv),
+            store: ConfigStore::new(kv.clone()),
+            env_store: EnvStore::new(kv),
+            cwd: None,
+            env_names,
+            env: None,
+            want_env: None,
+            env_active: kludge_storage::DEFAULT_PROFILES[0].to_string(),
+            env_gen: kludge_storage::env_generation(),
             schema,
             clip,
             tx,
@@ -274,7 +326,6 @@ impl SettingsTab {
             tree,
             focus: Focus::Grid,
             loaded: None,
-            env_view: None,
             folded: HashSet::new(),
             filter: String::new(),
             cursor: 0,
@@ -290,7 +341,7 @@ impl SettingsTab {
 
     /// True while store work is in flight or queued.
     pub fn busy(&self) -> bool {
-        self.in_flight > 0 || self.want_open.is_some()
+        self.in_flight > 0 || self.want_open.is_some() || self.want_env.is_some()
     }
 
     /// The status line's text, if any (tests).
@@ -313,11 +364,15 @@ impl SettingsTab {
 
     fn run(&mut self, job: io::Job) {
         self.in_flight += 1;
-        io::spawn(&self.store, &self.tx, job);
+        let stores = io::Stores {
+            config: self.store.clone(),
+            env: self.env_store.clone(),
+        };
+        io::spawn(&stores, &self.tx, job);
     }
 
     fn open_doc(&mut self, name: &str) {
-        self.env_view = None;
+        self.env = None;
         self.want_open = Some(name.to_string());
         if let Some(i) = self
             .tree
@@ -380,13 +435,16 @@ impl SettingsTab {
     /// Open tree node `idx`, asking first when that would drop unsaved
     /// grid edits.
     fn open_node(&mut self, idx: usize) {
-        let dirty = self.loaded.as_ref().is_some_and(|l| l.dirty);
+        let dirty = self.loaded.as_ref().is_some_and(|l| l.dirty)
+            || self.env.as_ref().is_some_and(env::EnvDoc::dirty);
         let same = matches!(
             (&self.tree.get(idx), &self.loaded),
             (Some(Node::Doc(d)), Some(l)) if *d == l.name
+        ) || matches!(
+            (&self.tree.get(idx), &self.env),
+            (Some(Node::Env(e)), Some(d)) if *e == d.name
         );
         if same {
-            self.env_view = None;
             self.focus = Focus::Grid;
             return;
         }
@@ -395,6 +453,7 @@ impl SettingsTab {
                 .loaded
                 .as_ref()
                 .map(|l| l.name.clone())
+                .or_else(|| self.env.as_ref().map(|d| format!("env {}", d.name)))
                 .unwrap_or_default();
             self.mode = Mode::Confirm {
                 kind: ConfirmKind::Discard(idx),
@@ -413,9 +472,8 @@ impl SettingsTab {
             }
             Some(Node::Env(e)) => {
                 self.tree_cursor = idx;
-                self.env_view = Some(e);
-                self.loaded = None;
-                self.focus = Focus::Tree;
+                self.open_env(&e);
+                self.focus = Focus::Grid;
             }
             _ => {}
         }
@@ -430,13 +488,13 @@ impl SettingsTab {
                 took,
             } => {
                 self.last_open = Some(took);
-                let chosen = self.tree.get(self.tree_cursor).cloned();
-                self.tree = build_tree(&profiles);
-                self.tree_cursor = chosen
-                    .and_then(|n| self.tree.iter().position(|m| *m == n))
-                    .unwrap_or(1);
+                self.rebuild_tree(Some(profiles), None);
                 if self.opening.as_deref() == Some(doc.as_str()) {
                     self.opening = None;
+                }
+                // A profile was picked while this read was in flight.
+                if self.env.is_some() || self.want_env.is_some() {
+                    return;
                 }
                 let text = match text {
                     Ok(t) => t,
@@ -531,7 +589,30 @@ impl SettingsTab {
                 }
                 Err(e) => self.set_error(format!("restore failed: {e}")),
             },
+            other => self.merge_env(other),
         }
+    }
+
+    /// Rebuild the tree with new profile-document and / or env names,
+    /// keeping the cursor on the same node.
+    fn rebuild_tree(&mut self, profiles: Option<Vec<String>>, envs: Option<Vec<String>>) {
+        let chosen = self.tree.get(self.tree_cursor).cloned();
+        let profiles = profiles.unwrap_or_else(|| {
+            self.tree
+                .iter()
+                .filter_map(|n| match n {
+                    Node::Doc(d) => d.strip_prefix(doc::PROFILE_PREFIX).map(str::to_string),
+                    _ => None,
+                })
+                .collect()
+        });
+        if let Some(e) = envs {
+            self.env_names = e;
+        }
+        self.tree = build_tree(&profiles, &self.env_names);
+        self.tree_cursor = chosen
+            .and_then(|n| self.tree.iter().position(|m| *m == n))
+            .unwrap_or(1);
     }
 
     // -- grid actions ---------------------------------------------------
@@ -756,6 +837,15 @@ impl SettingsTab {
         self.mode = Mode::Raw { buffer };
     }
 
+    /// The text the history diff compares against: the document, or the
+    /// open profile as `.env` text with every secret masked.
+    fn history_current(&self) -> String {
+        match &self.env {
+            Some(d) => d.work.masked_dotenv(&HashSet::new()).0,
+            None => self.current_text().unwrap_or_default(),
+        }
+    }
+
     fn open_history(&mut self) {
         let Some(l) = &self.loaded else { return };
         let name = l.name.clone();
@@ -775,6 +865,17 @@ impl SettingsTab {
             return;
         }
         let tree = self.focus == Focus::Tree;
+        if self.env.is_some() {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down if tree => self.move_tree(1),
+                KeyCode::Char('k') | KeyCode::Up if tree => self.move_tree(-1),
+                KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter if tree => {
+                    self.open_node(self.tree_cursor)
+                }
+                _ => self.env_key(key, tree),
+            }
+            return;
+        }
         match key.code {
             KeyCode::Char('j') | KeyCode::Down if tree => self.move_tree(1),
             KeyCode::Char('k') | KeyCode::Up if tree => self.move_tree(-1),
@@ -881,6 +982,7 @@ impl SettingsTab {
 
     fn finish_prompt(&mut self, kind: PromptKind, input: String) {
         match kind {
+            PromptKind::Env(p) => self.env_finish_prompt(p, input),
             PromptKind::Filter => {
                 self.filter = input.trim().to_string();
                 self.clamp_cursor();
@@ -956,8 +1058,12 @@ impl SettingsTab {
                     l.doc = l.saved.parse().unwrap_or_default();
                     l.rebuild();
                 }
+                if let Some(d) = self.env.as_mut() {
+                    d.work = d.saved.clone();
+                }
                 self.open_node_now(idx);
             }
+            ConfirmKind::Env(c) => self.env_confirm(c),
         }
     }
 
@@ -1064,7 +1170,7 @@ impl SettingsTab {
         preview: Vec<String>,
         key: KeyEvent,
     ) {
-        let current = self.current_text().unwrap_or_default();
+        let current = self.history_current();
         let moved = |c: usize, rows: &Vec<HistRow>| {
             rows.get(c)
                 .map(|r| diff_preview(&current, &r.entry.text))
@@ -1089,6 +1195,10 @@ impl SettingsTab {
                     cursor,
                     preview,
                 };
+            }
+            KeyCode::Enter if cursor < rows.len() && self.env.is_some() => {
+                let entry = rows.swap_remove(cursor).entry;
+                self.env_restore(entry.id);
             }
             KeyCode::Enter if cursor < rows.len() => {
                 let dirty = self.loaded.as_ref().is_some_and(|l| l.dirty);
@@ -1150,10 +1260,13 @@ impl SettingsTab {
                         Some(p) => (format!("    {p}"), Style::default()),
                         None => (format!("  {d}"), Style::default()),
                     },
-                    Node::Env(e) => (format!("  {e}"), Style::default().fg(Color::DarkGray)),
+                    Node::Env(e) if *e == self.env_active => {
+                        (format!("  {e} *"), Style::default().fg(Color::LightYellow))
+                    }
+                    Node::Env(e) => (format!("  {e}"), Style::default()),
                 };
                 let is_open = matches!(n, Node::Doc(d) if Some(d.as_str()) == open)
-                    || matches!(n, Node::Env(e) if self.env_view == Some(*e));
+                    || matches!(n, Node::Env(e) if self.env.as_ref().is_some_and(|d| d.name == *e));
                 if is_open {
                     style = style.fg(Color::Cyan).add_modifier(Modifier::BOLD);
                 }
@@ -1167,6 +1280,10 @@ impl SettingsTab {
     }
 
     fn render_grid(&mut self, frame: &mut Frame, area: Rect) {
+        if self.env.is_some() {
+            self.render_env_grid(frame, area);
+            return;
+        }
         let focused = self.focus == Focus::Grid;
         let mut title = String::from(" ");
         if let Some(l) = &self.loaded {
@@ -1177,8 +1294,6 @@ impl SettingsTab {
             if !l.stored {
                 title.push_str(" (built-in default)");
             }
-        } else if let Some(e) = self.env_view {
-            title.push_str(&format!("env: {e}"));
         } else {
             title.push_str("loading");
         }
@@ -1197,23 +1312,6 @@ impl SettingsTab {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        if let Some(e) = self.env_view {
-            let p = Paragraph::new(vec![
-                Line::from(format!("Environment profile `{e}`")),
-                Line::from(""),
-                Line::styled(
-                    "phase 3: environment profiles (KEY=value sets, .env import/export,",
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Line::styled(
-                    "masked secrets) are not built yet.",
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ])
-            .wrap(Wrap { trim: false });
-            frame.render_widget(p, inner);
-            return;
-        }
         let Some(l) = &self.loaded else {
             frame.render_widget(Paragraph::new("loading..."), inner);
             return;
@@ -1284,7 +1382,11 @@ impl SettingsTab {
         cursor: usize,
         preview: &[String],
     ) {
-        let name = self.loaded.as_ref().map(|l| l.name.as_str()).unwrap_or("");
+        let name = match (&self.loaded, &self.env) {
+            (Some(l), _) => l.name.clone(),
+            (None, Some(d)) => format!("env {}", d.name),
+            _ => String::new(),
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .title(format!(" history: {name} | Enter restore, Esc back "))
@@ -1355,7 +1457,10 @@ impl SettingsTab {
             None => (
                 match self.mode {
                     Mode::Raw { .. } => ":w validate + save | :wq save + back | :q / q / Esc back",
+                    Mode::EnvRaw { .. } => ":w parse + save (******** keeps a secret) | :wq save + back | :q / q / Esc back",
                     Mode::History { .. } => "j/k move | Enter restore | Esc back",
+                    Mode::EnvPick { .. } => "j/k move | Enter copy there | Esc cancel",
+                    _ if self.env.is_some() => "a add | Enter edit | d del | y/p | V range | S secret | v reveal | c copy | s use | I/E .env | R raw | w save",
                     _ => "Enter edit | a/A add | d del | y/p/Y yank/paste | w save | R raw | u history | / filter | ? help",
                 }
                 .to_string(),
@@ -1532,11 +1637,19 @@ impl Tab for SettingsTab {
             self.run(io::Job::Open { doc: d });
             changed = true;
         }
+        if let Some(name) = self.want_env.take() {
+            self.env_gen = kludge_storage::env_generation();
+            self.run(io::Job::EnvOpen { name });
+            changed = true;
+        }
         while let Ok(done) = self.rx.try_recv() {
             self.in_flight = self.in_flight.saturating_sub(1);
             self.merge(done);
             changed = true;
         }
+        // A profile written elsewhere (another session, the HTTP tab, a
+        // CLI import through the server): follow it while clean.
+        self.env_follow_store();
         changed || self.in_flight > 0
     }
 
@@ -1554,13 +1667,59 @@ impl Tab for SettingsTab {
         self.render_tree(frame, tree);
         let mode = std::mem::replace(&mut self.mode, Mode::Grid);
         match &mode {
-            Mode::Raw { .. } | Mode::History { .. } => {}
+            Mode::Raw { .. } | Mode::EnvRaw { .. } | Mode::History { .. } => {}
             _ => self.render_grid(frame, right),
         }
         let mode = match mode {
             Mode::Raw { mut buffer } => {
                 buffer.render_with_focus(frame, right, true);
                 Mode::Raw { buffer }
+            }
+            Mode::EnvRaw { mut buffer, masked } => {
+                buffer.render_with_focus(frame, right, true);
+                Mode::EnvRaw { buffer, masked }
+            }
+            Mode::EnvEdit {
+                key,
+                hidden,
+                mut buffer,
+            } => {
+                let r = popup(right, 80, 5);
+                kludge_tab_api::overlay::clear(frame, r);
+                let [title, body] =
+                    Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(r);
+                let what = if hidden {
+                    format!(" new value for {key} (secret, hidden) | Enter set, Esc keep")
+                } else {
+                    format!(" edit {key} | Enter apply, Esc cancel")
+                };
+                frame.render_widget(
+                    Paragraph::new(Line::styled(
+                        what,
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    title,
+                );
+                buffer.render_with_focus(frame, body, true);
+                Mode::EnvEdit {
+                    key,
+                    hidden,
+                    buffer,
+                }
+            }
+            Mode::EnvPick {
+                keys,
+                names,
+                cursor,
+            } => {
+                self.render_env_pick(frame, right, &keys, &names, cursor);
+                Mode::EnvPick {
+                    keys,
+                    names,
+                    cursor,
+                }
             }
             Mode::History {
                 rows,
@@ -1603,6 +1762,13 @@ impl Tab for SettingsTab {
                     }
                     PromptKind::AddTable => " new table (a.b for nested) ".to_string(),
                     PromptKind::Filter => " filter keys and values ".to_string(),
+                    PromptKind::Env(p) => env::prompt_label(p),
+                };
+                let shown = match &kind {
+                    PromptKind::Env(p) if env::prompt_hides_input(p) => {
+                        "*".repeat(input.chars().count())
+                    }
+                    _ => input.clone(),
                 };
                 let r = popup(right, 70, 3);
                 kludge_tab_api::overlay::clear(frame, r);
@@ -1612,11 +1778,15 @@ impl Tab for SettingsTab {
                     .border_style(Style::default().fg(Color::Cyan));
                 let inner = block.inner(r);
                 frame.render_widget(block, r);
-                frame.render_widget(Paragraph::new(format!("{input}_")), inner);
+                frame.render_widget(Paragraph::new(format!("{shown}_")), inner);
                 Mode::Prompt { kind, input }
             }
             Mode::Confirm { kind, msg } => {
-                let r = popup(right, 70, 4);
+                // Long messages (an import's path and counts) wrap.
+                let w = (right.width * 70 / 100).max(20).saturating_sub(2).max(1) as usize;
+                // Word wrap loses some of each line: allow a fifth more.
+                let extra = (msg.chars().count() * 6 / 5).div_ceil(w).saturating_sub(1) as u16;
+                let r = popup(right, 70, 4 + extra);
                 kludge_tab_api::overlay::clear(frame, r);
                 let block = Block::default()
                     .borders(Borders::ALL)
@@ -1631,7 +1801,8 @@ impl Tab for SettingsTab {
                             "y confirms, any other key cancels",
                             Style::default().fg(Color::DarkGray),
                         ),
-                    ]),
+                    ])
+                    .wrap(Wrap { trim: false }),
                     inner,
                 );
                 Mode::Confirm { kind, msg }
@@ -1653,7 +1824,10 @@ impl Tab for SettingsTab {
                             self.filter = input.clone();
                         }
                     }
-                    Mode::Raw { buffer, .. } | Mode::Edit { buffer, .. } => {
+                    Mode::Raw { buffer, .. }
+                    | Mode::Edit { buffer, .. }
+                    | Mode::EnvRaw { buffer, .. }
+                    | Mode::EnvEdit { buffer, .. } => {
                         buffer.handle_event(event);
                     }
                     _ => {}
@@ -1663,7 +1837,7 @@ impl Tab for SettingsTab {
             _ => return,
         };
         // A new key replaces the last message, as vim's command line does.
-        if !matches!(self.mode, Mode::Raw { .. }) {
+        if !matches!(self.mode, Mode::Raw { .. } | Mode::EnvRaw { .. }) {
             self.status = None;
         }
         match std::mem::replace(&mut self.mode, Mode::Grid) {
@@ -1677,15 +1851,39 @@ impl Tab for SettingsTab {
                 cursor,
                 preview,
             } => self.history_key(rows, cursor, preview, key),
+            Mode::EnvEdit {
+                key: k,
+                hidden,
+                buffer,
+            } => self.env_edit_key(k, hidden, buffer, key),
+            Mode::EnvRaw { buffer, masked } => self.env_raw_key(buffer, masked, event),
+            Mode::EnvPick {
+                keys,
+                names,
+                cursor,
+            } => self.env_pick_key(keys, names, cursor, key),
         }
     }
 
     fn captures_input(&self) -> bool {
-        !matches!(self.mode, Mode::Grid) || self.z_pending
+        !matches!(self.mode, Mode::Grid)
+            || self.z_pending
+            || self.env.as_ref().is_some_and(|d| d.anchor.is_some())
     }
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
         self.pending.take()
+    }
+
+    fn env_changed(&mut self, name: &str) {
+        let from_here = self.env.as_ref().is_some_and(|d| d.set_active_asked);
+        self.env_active = name.to_string();
+        if let Some(d) = self.env.as_mut() {
+            d.set_active_asked = false;
+        }
+        if from_here {
+            self.set_status(format!("env:{name} is active in this session"));
+        }
     }
 
     fn config_changed(&mut self, _config: &Arc<kludge_config::Config>) {
@@ -1760,6 +1958,41 @@ impl Tab for SettingsTab {
                 ],
             },
             HelpSection {
+                title: "Settings - environments",
+                bindings: vec![
+                    (
+                        "a",
+                        "Add a var (key, then value; secret-looking keys are masked)",
+                    ),
+                    (
+                        "Enter",
+                        "Edit the value (a hidden secret starts empty: Esc keeps it)",
+                    ),
+                    ("d", "Delete the var, or the V range (y to confirm)"),
+                    ("y", "Yank the real value; on a V range, KEY=value lines"),
+                    (
+                        "p",
+                        "Paste: one line -> the value; .env lines -> add every pair",
+                    ),
+                    ("V", "Start / extend a range (j/k); Esc clears it"),
+                    ("S", "Toggle secret on the var or range"),
+                    ("v", "Reveal / hide the var or range (this view only)"),
+                    ("c", "Copy the var or range to another profile (picker)"),
+                    ("C / n / D", "Clone / new / delete a profile"),
+                    (
+                        "s",
+                        "Use this profile in this session (env:<name> in the tab bar)",
+                    ),
+                    ("I / E", "Import / export a .env file (path prompt)"),
+                    (
+                        "R",
+                        "Raw .env text in the vim buffer; :w parses, bad lines by number",
+                    ),
+                    ("u", "History of the profile"),
+                    ("w", "Save the profile (history kept)"),
+                ],
+            },
+            HelpSection {
                 title: "Settings - history",
                 bindings: vec![
                     ("j/k", "Move; the diff shows what restoring would change"),
@@ -1771,6 +2004,21 @@ impl Tab for SettingsTab {
     }
 
     fn chat_context(&self) -> Option<ChatContext> {
+        if let Some(d) = &self.env {
+            // Names and counts only - never a value.
+            return Some(ChatContext {
+                kind: "settings",
+                summary: format!(
+                    "Settings tab: environment profile `{}` ({} vars, {} secret){}; active in this session: {}",
+                    d.name,
+                    d.work.vars.len(),
+                    d.work.vars.iter().filter(|v| v.secret).count(),
+                    if d.dirty() { " (unsaved edits)" } else { "" },
+                    self.env_active
+                ),
+                attachments: Vec::new(),
+            });
+        }
         let l = self.loaded.as_ref()?;
         let row = self
             .current_row()

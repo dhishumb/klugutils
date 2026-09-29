@@ -1,9 +1,10 @@
 # HTTP tab
 
-A Bruno-style HTTP client. Collections, requests, environments, and
-pre/post scripts persist in the LanceDB store under
-`~/.kludge/lance/` (KV tables `http/collections`, `http/envs`,
-`http/meta`, `http/history`).
+A Bruno-style HTTP client. Collections, requests and pre/post scripts
+persist in the LanceDB store under `~/.kludge/lance/` (KV tables
+`http/collections`, `http/history`). Environments are kludge's shared
+**environment profiles** (`env/profiles`, also edited in the Settings
+tab) — see [env.md](env.md).
 
 ## Layout
 
@@ -424,25 +425,31 @@ Four sub-tabs: **Body · Headers · Cookies · Logs**.
 env. On every send, kludge picks the matching cookies (exact-or-suffix
 domain match, expiry-aware) and injects them as a single `Cookie:`
 header — unless you set one explicitly under Headers, in which case
-yours wins. The jar lives in the `http/envs` LanceDB table alongside
-the env's vars, so it survives restarts.
+yours wins. The jar lives in the environment profile's row alongside
+its vars, so it survives restarts.
 
 ## Environments
 
-The sidebar footer shows the current active env (`env: dev 1/3`).
+Environments are the environment profiles ([env.md](env.md)): the
+same `local` / `dev` / `qa` / `prod` / `sandbox` (and yours) the
+Settings tab edits. Each terminal has its own active profile, shown in
+the tab bar (`env:dev`) and the sidebar footer (`env: dev 2/5`).
 
 | Key (any pane) | Action                              |
 | -------------- | ----------------------------------- |
-| `v`            | Create a new env (prompt for name)  |
-| `E`            | Cycle the active env forward        |
+| `v`            | Create a new profile (prompt for name) and use it here |
+| `E`            | Pick this terminal's profile: `j` / `k`, `Enter` uses it, `Esc` closes |
 
 ### Variables
 
 Edit them under the **Vars** request sub-tab. The KV editor is the same
-as Headers / Params: `j/k` to move, `a` to add, `Space` to toggle, `e`
-or `Enter` to edit a row, `Tab` while editing to swap key↔value, `dd`
-to delete. Variable edits **persist immediately** to the `http/envs`
-LanceDB table on every commit — no `S` save needed for env edits.
+as Headers / Params: `j/k` to move, `a` to add, `e` or `Enter` to edit
+a row, `Tab` while editing to swap key↔value, `dd` to delete (profile
+vars have no on/off toggle). Edits **persist immediately** to the
+profile on every commit — no `S` save needed — and every other
+terminal and the Settings tab see them. A secret var shows as
+`********`; mark / unmark secrets, import `.env` files and edit whole
+blocks in the Settings tab.
 
 Once defined, a variable substitutes anywhere `{{name}}` appears at
 send time:
@@ -464,8 +471,10 @@ Body (JSON):   { "user": "{{user_id}}", "ts": "{{now}}" }
 
 …and switch entire deploys with one `E`.
 
-The active env name is persisted across runs in the `http/meta`
-LanceDB table, so kludge re-opens on the env you were last using.
+A `{{name}}` the active profile doesn't have falls back to a profile
+called `shared`, when there is one, then to the collection's vars. A
+new terminal starts on `[env] active` (`local`); switching is per
+terminal and not remembered across sessions.
 
 ## Curl import
 
@@ -521,9 +530,12 @@ LanceDB KV tables used:
 | Table              | Holds                                              |
 | ------------------ | -------------------------------------------------- |
 | `http/collections` | Per collection: `{ name, vars, requests: [...] }`  |
-| `http/envs`        | Per env: `{ name, vars, cookies }`                 |
 | `http/history`     | Per send: `{ ts, method, url, status, elapsed_ms, size_bytes, … }` (cap 1024) |
-| `http/meta`        | `active_env`                                       |
+| `env/profiles`     | The environment profiles (shared; see [env.md](env.md)) |
+
+The pre-profile `http/envs` rows were merged into the profiles once, on
+the first start of the version that introduced them, and left in
+place.
 
 Old per-request entries from earlier kludge versions are migrated into a
 synthetic `default` collection on first read.

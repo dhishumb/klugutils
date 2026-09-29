@@ -173,9 +173,31 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
                 reason: format!("config `{doc}` not saved: {reason}"),
             },
         },
+        ClientMsg::EnvPut { profile, text } => {
+            let store = kludge_storage::EnvStore::new(services.kv.clone());
+            match crate::env_cmd::import_text(&store, &profile, &text) {
+                // Every session's HTTP / Settings tab follows the env
+                // store's generation on its next poll.
+                Ok(c) => {
+                    eprintln!(
+                        "kludge server: env `{profile}` imported by `kludge env import` (added {}, replaced {})",
+                        c.added, c.replaced
+                    );
+                    ServerMsg::EnvPutOk {
+                        added: c.added,
+                        replaced: c.replaced,
+                        unchanged: c.unchanged,
+                    }
+                }
+                Err(e) => ServerMsg::Refused {
+                    reason: e.to_string(),
+                },
+            }
+        }
         _ => ServerMsg::Refused {
-            reason: "expected a control request (EndSession / EndDetached / Status / ConfigPut)"
-                .into(),
+            reason:
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut)"
+                    .into(),
         },
     }
 }
@@ -396,6 +418,13 @@ pub fn startup_services() -> color_eyre::Result<Arc<Services>> {
         dirs::home_dir().as_deref(),
         Overrides::from_env(),
     );
+    // Environment profiles: seed the five defaults on the first start and
+    // move the HTTP tab's old `http/envs` rows over, once. A warm start
+    // is two small reads. (Here, not in `Services::new`, so the log lines
+    // print before any TUI owns the terminal.)
+    for line in kludge_storage::EnvStore::new(kv.clone()).prepare() {
+        eprintln!("kludge: {line}");
+    }
     let lsp = Arc::new(LspManager::new(rt.clone()));
     Ok(Arc::new(Services::new(lsp, kv, vec, rt, hub)?))
 }
@@ -1018,6 +1047,51 @@ mod tests {
         kludge_tab_api::overlay::set_background(kludge_tab_api::overlay::rgb(
             kludge_config::Config::default().ui.overlay_rgb(),
         ));
+    }
+
+    /// `kludge env import` against a running server: merged into the
+    /// profile (created when missing), the generation moves so sessions
+    /// re-read; a bad line is refused with its number, nothing saved.
+    #[test]
+    fn env_put_merges_into_the_profile() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let store = kludge_storage::EnvStore::new(services.kv.clone());
+        store.prepare(); // what `startup_services` does
+        let bad = handle_control(
+            ClientMsg::EnvPut {
+                profile: "dev".into(),
+                text: "A=1\nNOEQUALS\n".into(),
+            },
+            &services,
+            &registry,
+        );
+        match bad {
+            ServerMsg::Refused { reason } => assert!(reason.contains("line 2"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(store.load("dev").unwrap().unwrap().vars.is_empty());
+        let g = kludge_storage::env_generation();
+        let ok = handle_control(
+            ClientMsg::EnvPut {
+                profile: "dev".into(),
+                text: "DB_URL=postgres://x\nexport API_TOKEN=t\n".into(),
+            },
+            &services,
+            &registry,
+        );
+        assert_eq!(
+            ok,
+            ServerMsg::EnvPutOk {
+                added: 2,
+                replaced: 0,
+                unchanged: 0
+            }
+        );
+        assert!(kludge_storage::env_generation() > g);
+        let dev = store.load("dev").unwrap().unwrap();
+        assert_eq!(dev.get("DB_URL").unwrap().value, "postgres://x");
+        assert!(dev.get("API_TOKEN").unwrap().secret);
     }
 
     /// Measurement, not a gate: what `serve()` does between bind and

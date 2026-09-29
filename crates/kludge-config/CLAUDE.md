@@ -85,6 +85,12 @@ no-op.
   it; `Services::new` and `!reload` hand the result to
   `kludge_tab_api::overlay::set_background`. `DEFAULT_TOML` is an
   `r##"..."##` literal because this value contains `"#`.
+- `[env]` — `active` (default `"local"`): the environment profile a
+  **new** session starts on (`EnvConfig::starting_profile()`, empty =
+  `local`). Read once per session by `App::new_session`; each session
+  then keeps its own (`App::env_active`), so a reload doesn't move
+  running sessions. The profiles are `kludge_storage::EnvStore` rows,
+  not config.
 - `[network]` — proxy / ca_bundle / extra_headers shared across
   every HTTP-style call (overridable per embedder / per agent).
 

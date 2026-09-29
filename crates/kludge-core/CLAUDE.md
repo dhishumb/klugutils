@@ -138,6 +138,43 @@ overlay colour on B's next frame; holds `OVERLAY_BG_LOCK`, which the
 glyph guard also takes), `server::tests::handshake_sends_settings_
 before_caps` / `config_put_saves_and_reloads`.
 
+## Environment profiles (per session)
+
+`App::env_active` is this session's active profile — per session by
+the "for whom?" rule: switching in one terminal must not move another's
+`{{KEY}}` substitution. `App::new_session` starts it at `[env] active`
+(`EnvConfig::starting_profile`) and calls `Tab::env_changed` on every
+tab; `TabAction::SetEnv(name)` (the HTTP tab's `E` picker, the Settings
+tab's `s`) goes through `App::set_env`, which sets it and calls
+`env_changed` on this session's tabs only. `render_tab_bar` draws
+`env:<name>` (a name, never a value) left of the wordmark.
+
+The profiles themselves are `kludge_storage::EnvStore` rows.
+`server::startup_services` runs `EnvStore::prepare()` (seed the five
+defaults on the first start, migrate `http/envs` once) and logs its
+lines before any TUI owns the terminal; `Services::new` does not, so
+test `Services` start with an empty env table (tests call `prepare`
+when they want the seed). Cross-session freshness is pull, like the
+config hub: `env_generation()` moves on every write and the HTTP /
+Settings tabs re-read on `poll`.
+
+`env_cmd.rs` is `kludge env list | import <profile> <file|-> | export
+<profile>`: reads straight from LanceDB; `import` goes through the
+server (`ClientMsg::EnvPut` -> `env_cmd::import_text`, shared with the
+CLI's no-server path) when one runs. `import_text` refuses a text with
+any bad line, by number, and saves nothing.
+
+Tests: `env_tests::http_substitutes_from_this_sessions_profile` (plan
+11: two sessions, `SetEnv` in A, `{{DB_URL}}` / `shared` fallback in
+each, the tab bar, a store write reaching B; runs in the slim
+`--no-default-features --features tab-http` build too),
+`the_http_picker_sets_the_session_profile`,
+`settings_s_in_session_a_leaves_b_alone`, `env_cmd::tests`,
+`server::tests::env_put_merges_into_the_profile`, and the glyph guard's
+`settings:env-grid` / `settings:env-raw` / `http:env-vars` /
+`http:env-picker` states, each asserting the seeded secret's text is on
+no cell (`GUARD_DUMP=<prefix>` prints the matching screens).
+
 ## Async runtime
 
 Sits on a dedicated thread (`runtime.rs`). The TUI event loop
