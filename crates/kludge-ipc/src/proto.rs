@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -193,6 +193,13 @@ pub enum ClientMsg {
     ConfigPut {
         doc: String,
         text: String,
+    },
+    /// Bring the tab called `name` forward in this client's session (an
+    /// attached client only, sent right after `Attached`): `kludge
+    /// config edit` opens the Settings tab this way. An unknown name
+    /// does nothing.
+    OpenTab {
+        name: String,
     },
     /// Disconnecting for good.
     Bye,

@@ -200,6 +200,7 @@ flowchart TB
         git[kludge-tab-git]
         db[kludge-tab-db]
         notes[kludge-tab-notes]
+        settings[kludge-tab-settings]
     end
 
     subgraph chat[kludge-core/chat.rs]
@@ -233,6 +234,8 @@ flowchart TB
     editor --> buffer
     git --> buffer
     notes --> buffer
+    settings --> buffer
+    settings --> storage
     chat --> agents
     chat --> rules
     chat --> storage

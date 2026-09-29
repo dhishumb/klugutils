@@ -23,7 +23,7 @@ tab crate touches the terminal directly — every tab draws into a
 ratatui `Frame`. The server points that at a [`WireBackend`] and ships
 the resulting cell diffs.
 
-## Handshake (protocol v5)
+## Handshake (protocol v6)
 
 ```
 client                                   server
@@ -44,8 +44,16 @@ after which frames flow (`Attached`). `ListOnly` stops at Welcome;
 again after Caps.
 
 `ClientMsg::ConfigPut { doc, text }` (control only) is `kludge config
-import` / `edit` / `init` against a running server: validated, saved,
-reloaded; `ConfigPutOk { warnings }` or `Refused { reason }`.
+import` / `init` (and `edit` without a server) against a running
+server: validated, saved, reloaded; `ConfigPutOk { warnings }` or
+`Refused { reason }`.
+
+`ClientMsg::OpenTab { name }` (v6, attached clients) is sent right
+after `Attached` by `kludge config edit` with a server running
+(`ClientMode::NewWithTab("Settings")`): `WireFrontend::absorb` parks
+it and `App::run` takes it through `Frontend::take_open_tab` between
+events, bringing that tab forward by name (`App::activate_named`; an
+unknown name, e.g. a slim build, does nothing).
 
 ## Modules
 

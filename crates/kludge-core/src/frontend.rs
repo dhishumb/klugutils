@@ -68,6 +68,12 @@ pub trait Frontend {
         false
     }
 
+    /// A tab the client asked to bring forward (`ClientMsg::OpenTab`),
+    /// once. Standalone has no client to ask.
+    fn take_open_tab(&mut self) -> Option<String> {
+        None
+    }
+
     /// True once this frontend can never produce input again (the tty
     /// closed, or the session was told to shut down), so the loop
     /// should exit even though the user never pressed `q`.

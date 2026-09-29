@@ -16,9 +16,14 @@ The server owns the documents and parses them at start; reload at
 runtime with **`!reload`** in chat. The text is stored verbatim, so
 comments and ordering survive.
 
+**In the app:** the **Settings tab** (tab 7) edits every document as a
+property grid or as raw TOML, validates before it saves, reloads every
+terminal on save and restores earlier versions. See
+[settings.md](settings.md).
+
 ```sh
 kludge config list                   # documents, last saved (UTC), size, history depth
-kludge config edit [doc]             # $VISUAL / $EDITOR on a copy; validated, then saved
+kludge config edit [doc]             # the Settings tab (server running), else $VISUAL / $EDITOR on a copy
 kludge config export [doc] > f.toml  # default doc: config
 kludge config import <doc> f.toml    # `-` reads stdin
 ```

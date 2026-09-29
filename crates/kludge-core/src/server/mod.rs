@@ -919,6 +919,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `kludge config edit` against a running server: a client that sends
+    /// `OpenTab { "Settings" }` after `Attached` gets that tab in front.
+    #[cfg(feature = "tab-settings")]
+    #[test]
+    fn open_tab_brings_the_named_tab_forward() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let dir = crate::search::test_dir("open-tab");
+        let (server_end, mut c) = UnixStream::pair().expect("socketpair");
+        let (svc, reg) = (services.clone(), registry.clone());
+        let t = std::thread::spawn(move || {
+            handle_connection(server_end, svc, reg, Arc::new(AtomicBool::new(false)))
+        });
+        kludge_ipc::write_msg(
+            &mut c,
+            &ClientMsg::Hello {
+                protocol: PROTOCOL_VERSION,
+                binary_version: "test".into(),
+                cwd: dir.clone(),
+                shell: "sh".into(),
+                attach: Attach::New,
+            },
+        )
+        .unwrap();
+        let _welcome: ServerMsg = kludge_ipc::read_msg(&mut c).unwrap();
+        kludge_ipc::write_msg(&mut c, &ClientMsg::Caps(caps())).unwrap();
+        let ServerMsg::Attached { session_id } = kludge_ipc::read_msg(&mut c).unwrap() else {
+            panic!("expected Attached");
+        };
+        t.join().unwrap().unwrap();
+        kludge_ipc::write_msg(
+            &mut c,
+            &ClientMsg::OpenTab {
+                name: "Settings".into(),
+            },
+        )
+        .unwrap();
+        let mut reader = c.try_clone().unwrap();
+        std::thread::spawn(
+            move || while kludge_ipc::read_msg::<_, ServerMsg>(&mut reader).is_ok() {},
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let active = loop {
+            let tab = registry
+                .list()
+                .into_iter()
+                .find(|s| s.id == session_id)
+                .map(|s| s.active_tab)
+                .unwrap_or_default();
+            if tab == "Settings" || std::time::Instant::now() > deadline {
+                break tab;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(active, "Settings");
+        handle_control(
+            ClientMsg::EndSession { id: session_id },
+            &services,
+            &registry,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `kludge config import` against a running server: saved, reloaded,
     /// announced; a bad document is refused and nothing changes.
     #[test]

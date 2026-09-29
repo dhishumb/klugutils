@@ -250,6 +250,7 @@ fn run_session(
         next_op_id: 1,
         finished: false,
         redraw_pending: true,
+        open_tab: None,
     };
     app.run(&mut fe)
 }
@@ -301,6 +302,8 @@ struct WireFrontend {
     finished: bool,
     /// A full repaint is owed (fresh attach or resize).
     redraw_pending: bool,
+    /// A `ClientMsg::OpenTab` waiting for the app loop.
+    open_tab: Option<String>,
 }
 
 impl WireFrontend {
@@ -343,6 +346,11 @@ impl WireFrontend {
             // `OpResult` outside `run_op` means the client answered an
             // op we already gave up on. Nothing to do.
             SessionInput::Client(ClientMsg::OpResult { .. }) => None,
+            // Delivered to the app by `take_open_tab`, between events.
+            SessionInput::Client(ClientMsg::OpenTab { name }) => {
+                self.open_tab = Some(name);
+                None
+            }
             // Handshake messages belong to the accept path, never to an
             // attached client's stream.
             SessionInput::Client(ClientMsg::Hello { .. } | ClientMsg::Caps(_)) => None,
@@ -494,6 +502,10 @@ impl Frontend for WireFrontend {
 
     fn redraw_requested(&mut self) -> bool {
         std::mem::take(&mut self.redraw_pending)
+    }
+
+    fn take_open_tab(&mut self) -> Option<String> {
+        self.open_tab.take()
     }
 
     fn finished(&self) -> bool {

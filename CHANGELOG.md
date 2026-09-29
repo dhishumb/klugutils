@@ -4,6 +4,29 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Settings tab (tab 7).** The config documents (`config`, `keymaps`,
+  `debug`, `rules`, `profile:<name>`) edited in place: a tree of
+  documents; a property grid over `toml_edit` with a type per row
+  (`str int float bool arr tbl date`), foldable tables (`zc` / `zo` /
+  `za`), inline edit (`Enter`), add property / table (`a` / `A`, the
+  value parsed as TOML), delete with confirm (`d`), yank / paste a value
+  (`y` / `p`), yank the document (`Y`) and a key-and-value filter (`/`)
+  — comments and layout survive every edit; raw TOML mode (`R`) in the
+  vim buffer, where `:w` validates with the document's real parser and
+  reports `line N: <error>` without saving; history (`u`) with `+a -d`
+  counts, a diff and restore. `w` saves (history kept) and reloads
+  every attached terminal; the status line says what applied live.
+  Environment profiles are listed as placeholders for the next phase.
+  Addon feature `tab-settings`, default-on.
+- **`kludge config edit` opens the Settings tab** when a server is
+  running (a new session, via `ClientMsg::OpenTab`); without a server it
+  still opens `$VISUAL` / `$EDITOR`. Protocol v6 — run `kludge server
+  restart` after upgrading.
+
 ## [3.8.0] — 2026-09-29
 
 ### Changed

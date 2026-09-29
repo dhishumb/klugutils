@@ -41,6 +41,11 @@ one consistent interface:
   vector-search over the coder index.
 - **Tab 6 — Notes (addon).** Markdown notes persisted as rows in the
   `notes/items` vector table. Inline editor, vector search.
+- **Tab 7 — Settings (addon).** The config documents (`config`,
+  `keymaps`, `debug`, `rules`, `profile:<name>`) as a property grid
+  over `toml_edit` (comments survive), a raw-TOML mode validated by the
+  real parsers, and history with restore. A save reloads every
+  session. Environment profiles join it in plan phase 3.
 - **Bottom chat pane.** Always-on chat agent that routes to ollama /
   ACP-backed agents (claude / aider / copilot). Can dispatch typed
   commands to the active tab.
@@ -60,6 +65,7 @@ one consistent interface:
 | Async runtime        | `tokio` 1                   | Worker thread for HTTP / LSP / DAP / pty / coder loop; LanceDB calls `block_on` against this |
 | Serialization        | `serde` + `serde_json`      | Request/response models, payloads      |
 | TOML config          | `toml` 0.8                  | The `config` / `keymaps` / `debug` / `rules` / `profile:<name>` documents, stored as TOML text in LanceDB (`kludge_storage::ConfigStore`); `<repo>/.kludge/rules.toml` stays a file |
+| TOML editing         | `toml_edit` 0.22            | The Settings tab's property grid (comments and order survive an edit). Already in the tree via `toml` — zero added bytes. |
 | Syntax highlighting  | `syntect` 5                 | Files-tab text preview                  |
 | Inline images        | `ratatui-image` 10 + `image`| Files-tab image preview                 |
 | SVG rasterization    | `resvg` 0.47                | Files-tab SVG preview                   |
@@ -99,12 +105,13 @@ kludge-tab-git/          # core (lazygit-flavored + gh PRs)
 kludge-tab-http/         # addon, feature `tab-http` (default-on)
 kludge-tab-db/           # addon, feature `tab-db` (default-on)
 kludge-tab-notes/        # addon, feature `tab-notes` (default-on)
+kludge-tab-settings/     # addon, feature `tab-settings` (default-on)
 kludge-agent-azure-oauth/ # addon, feature `agent-azure` (default-OFF) — Azure OpenAI via APIM + OAuth
 vendor/edtui/            # edtui 0.11.3 (MIT) with KLUDGE-PATCH hunks — a workspace member, so its tests run too
 ```
 
 Addon tab crates are pulled in via `optional = true` deps on `kludge-core`,
-gated by `tab-http` / `tab-db` / `tab-notes` features. Every crate lives
+gated by `tab-http` / `tab-db` / `tab-notes` / `tab-settings` features. Every crate lives
 in this repo — kludge has no cross-repo path dependencies, so it builds
 anywhere it's cloned. `cargo check
 -p kludge-core --no-default-features` produces a slim build of just the
@@ -155,6 +162,8 @@ are touched:
   vector search
 - [`kludge-tab-notes`](crates/kludge-tab-notes/CLAUDE.md) — Notes
   tab, backlinks, image attachments
+- [`kludge-tab-settings`](crates/kludge-tab-settings/CLAUDE.md) —
+  Settings tab: config property grid, raw mode, history
 - [`kludge-agent-azure-oauth`](crates/kludge-agent-azure-oauth/CLAUDE.md) —
   Azure OpenAI via APIM + OAuth (reference addon-agent shape)
 
@@ -163,16 +172,16 @@ See `docs/ARCHITECTURE.md` for the module diagram and data flow.
 ## Layout
 
 ```
-+--------------------------------------------------------+
-| [1 Files] [2 HTTP] [3 Editor] [4 Git] [5 DB] [6 Notes] |  tab bar
-+--------------------------------------------------------+
-|                                                        |
-|             active tab body                            |
-|                                                        |
-+--------------------------------------------------------+
-| > chat input                                           |  chat agent
-| assistant: ...                                         |  (collapsible)
-+--------------------------------------------------------+
++---------------------------------------------------------------------+
+| [1 Files] [2 HTTP] [3 Editor] [4 Git] [5 DB] [6 Notes] [7 Settings] |  tab bar
++---------------------------------------------------------------------+
+|                                                                     |
+|             active tab body                                         |
+|                                                                     |
++---------------------------------------------------------------------+
+| > chat input                                                        |  chat agent
+| assistant: ...                                                      |  (collapsible)
++---------------------------------------------------------------------+
 ```
 
 ## Client / server
@@ -189,6 +198,7 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge --end <id>`      | End a session for good (not just detach)        |
 | `kludge --end-detached`  | End every session with no client attached       |
 | `kludge server start\|stop\|status\|restart` | Manage the daemon; `status` prints sessions, bundled-model residency, thread count |
+| `kludge config edit`     | A new session with the Settings tab in front (`ClientMsg::OpenTab`); `$EDITOR` when no server runs |
 
 Socket lives at `$XDG_RUNTIME_DIR/kludge/server.sock`, falling back to
 `~/.kludge/run/server.sock` (mode 0600 — an attached session reaches the
@@ -223,6 +233,9 @@ what it needs from `Welcome { client: ClientSettings }`; CLI commands
 and write through the server (`ClientMsg::ConfigPut`) when one runs.
 `$KLUDGE_CONFIG_PATH` / `$KLUDGE_DEBUG_CONFIG` / `$KLUDGE_RULES_PATH`
 are override *files* for tests and isolated daemons only.
+The in-app editor is the Settings tab (`kludge-tab-settings`): it
+saves through `ConfigStore::save` and posts `TabAction::ConfigChanged`,
+which the session turns into `reload_config_now`.
 
 Reload is pull, not push: `Services::reload_config()` swaps the hub's
 snapshot and bumps `hub.generation()`; the `ChatPane` (on `tick`) and

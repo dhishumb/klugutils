@@ -51,6 +51,7 @@ The name is on purpose.
 - [Tab 4 — Git](#tab-4--git)
 - [Tab 5 — DB](#tab-5--db)
 - [Tab 6 — Notes](#tab-6--notes)
+- [Tab 7 — Settings](#tab-7--settings)
 - [The chat pane](#the-chat-pane)
 - [Inline terminal](#inline-terminal)
 - [System / process popup](#system--process-popup)
@@ -105,6 +106,11 @@ A single binary with (eight tabs as of v1.0.0):
   Master-password unlock, grouped browse + search, tap to copy with
   auto-clearing clipboard.
   without leaving kludge.
+- **Settings tab** — the config documents (`config`, `keymaps`,
+  `debug`, `rules`, profile overlays) as a property grid with types,
+  folds, add / delete / yank / paste and a filter; a raw-TOML mode that
+  validates with the real parser before it saves; history with
+  restore. A save reloads every attached terminal.
 - **Chat pane** — always-on assistant at the bottom. Pluggable
   backends (ACP / ollama / claude / aider / copilot / echo /
   broadcast). Rules- or embeddings-based routing. `@`-picker
@@ -352,9 +358,10 @@ The installer seeds nothing. The first server start creates:
 
 There is no config file. The config documents — `config`, `keymaps`,
 `debug`, `rules` and `profile:<name>` — are rows in `lance/`, each
-keeping its last 20 versions; edit them with `kludge config edit
-[doc]`, or `kludge config export [doc]` / `kludge config import <doc>
-<file>`, and `kludge config list` shows what's stored. A repo's own
+keeping its last 20 versions; edit them in the Settings tab (tab 7, or
+`kludge config edit [doc]`, which opens it when a server runs and
+`$EDITOR` otherwise), or `kludge config export [doc]` / `kludge config
+import <doc> <file>`, and `kludge config list` shows what's stored. A repo's own
 `<repo>/.kludge/rules.toml` stays a file. The `lance/` store is the
 entire embedded database (config, HTTP collections, notes, coder
 index, transcripts, breakpoints, run records, …).
@@ -1084,6 +1091,33 @@ On chat startup, kludge runs a one-shot migration: any note with
 attachments but no body refs gets `![alt](kludge://image/<id>)`
 lines injected so existing image-only notes render correctly.
 
+## Tab 7 — Settings
+
+The config documents, edited in place (addon, feature `tab-settings`,
+default-on). Left: a tree of documents — `config`, `keymaps`, `debug`,
+`rules`, and every `profile:<name>` overlay — plus the environment
+profiles (`local`, `dev`, `qa`, `prod`, `sandbox`; placeholders until
+environment profiles land). Right: the open document as a property
+grid, one row per table and per `key = value` with its type (`str int
+float bool arr tbl date`). Edits change only the value's text; the
+document's comments and layout are kept byte for byte. `kludge config
+edit` opens this tab when a server is running. Full guide:
+[`docs/guides/settings.md`](docs/guides/settings.md).
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `j` / `k`, `h` / `l` | Move; tree / grid                 |
+| `Enter`        | Edit the value inline (arrays and inline tables open raw mode); fold a table |
+| `zc` / `zo` / `za` | Fold / unfold / toggle a table      |
+| `a` / `A`      | Add a property (key, then a TOML value) / a table |
+| `d`            | Delete (confirm)                        |
+| `y` / `p`      | Yank the value / paste the clipboard into it |
+| `Y`            | Yank the whole document                 |
+| `/`            | Filter keys and values                  |
+| `w`            | Validate, save (history kept), reload every session |
+| `R`            | Raw TOML (`:w` validates + saves, `line N: <error>` on a bad one; `:wq`; `q` / `Esc` back) |
+| `u`            | History: versions with `+a -d` and a diff; `Enter` restores |
+
 
 
 ## The chat pane
@@ -1260,8 +1294,8 @@ opening it is instant.
 ## Configuration
 
 The `config` document is created with defaults on first run; edit it
-with `kludge config edit` (validated before it is saved; the last 20
-versions are kept). Common keys:
+in the Settings tab or with `kludge config edit` (validated before it
+is saved; the last 20 versions are kept). Common keys:
 
 ```toml
 [chat]

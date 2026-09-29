@@ -55,6 +55,9 @@ fn terminal_size() -> (u16, u16) {
 pub enum ClientMode {
     /// Start a new session (auto-spawning a server if needed).
     New,
+    /// Start a new session with the tab called `name` in front
+    /// (`kludge config edit` -> `Settings`).
+    NewWithTab(String),
     /// Re-attach to an existing session.
     Attach(SessionId),
     /// Print the session list and exit.
@@ -73,8 +76,9 @@ pub fn run(mode: ClientMode) -> color_eyre::Result<()> {
             print_sessions(&sessions);
             Ok(())
         }
-        ClientMode::New => attach(Attach::New),
-        ClientMode::Attach(id) => attach(Attach::Resume(id)),
+        ClientMode::New => attach(Attach::New, None),
+        ClientMode::NewWithTab(name) => attach(Attach::New, Some(name)),
+        ClientMode::Attach(id) => attach(Attach::Resume(id), None),
         ClientMode::End(id) => end_sessions(ClientMsg::EndSession { id }),
         ClientMode::EndDetached => end_sessions(ClientMsg::EndDetached),
     }
@@ -200,7 +204,8 @@ pub(crate) fn picker_for(settings: &ClientSettings) -> ratatui_image::picker::Pi
 
 /// The full attach path: connect -> Hello -> Welcome (settings) ->
 /// picker probe -> glyph probe -> Caps -> Attached, then the paint loop.
-fn attach(how: Attach) -> color_eyre::Result<()> {
+/// `open_tab` is sent right after `Attached` (`ClientMsg::OpenTab`).
+fn attach(how: Attach, open_tab: Option<String>) -> color_eyre::Result<()> {
     let (cols, rows) = terminal_size();
 
     ensure_server_running()?;
@@ -232,6 +237,12 @@ fn attach(how: Attach) -> color_eyre::Result<()> {
             return Err(e);
         }
     };
+    if let Some(name) = open_tab
+        && let Err(e) = kludge_ipc::write_msg(&mut stream, &ClientMsg::OpenTab { name })
+    {
+        ratatui::restore();
+        return Err(e.into());
+    }
 
     let reader = match stream.try_clone() {
         Ok(r) => r,

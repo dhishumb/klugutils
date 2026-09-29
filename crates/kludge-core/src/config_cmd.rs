@@ -16,6 +16,9 @@ use kludge_storage::{ConfigStore, KvStore, LanceStore, doc, is_valid_doc};
 
 use crate::config_hub::{self, Overrides};
 
+/// The Settings tab's name, for `kludge config edit` against a server.
+const SETTINGS_TAB: &str = "Settings";
+
 /// A store opened for a CLI command.
 pub(crate) struct CliStore {
     pub store: ConfigStore,
@@ -84,6 +87,20 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         }
         (Some("edit"), rest) if rest.len() <= 1 => {
             let name = rest.first().map(String::as_str).unwrap_or(doc::CONFIG);
+            if cli.server {
+                // The in-app editor: a new session with the Settings tab
+                // in front. `$EDITOR` stays the no-server path.
+                if !is_valid_doc(name) {
+                    return Err(eyre!("unknown config document `{name}`"));
+                }
+                if name != doc::CONFIG {
+                    eprintln!("config: opening the Settings tab - pick `{name}` in its tree");
+                }
+                drop(cli);
+                return crate::client::run(crate::client::ClientMode::NewWithTab(
+                    SETTINGS_TAB.into(),
+                ));
+            }
             edit(&cli, name)
         }
         _ => {
@@ -159,8 +176,8 @@ pub(crate) fn import_text(store: &ConfigStore, name: &str, text: &str) -> color_
     store.save(name, text).map_err(|e| eyre!(e))
 }
 
-/// `config edit`: `$VISUAL` / `$EDITOR` on a temp copy, then import it.
-/// (Phase 2's Settings tab is the in-app editor.)
+/// `config edit` with no server running: `$VISUAL` / `$EDITOR` on a temp
+/// copy, then import it. (With a server, the Settings tab opens instead.)
 fn edit(cli: &CliStore, name: &str) -> color_eyre::Result<()> {
     let before = export_text(&cli.store, name)?;
     let file = std::env::temp_dir().join(format!(
@@ -232,7 +249,7 @@ fn print_help() {
              kludge config list                  Documents, last saved, size, history depth.\n  \
              kludge config export [doc]          Print a document (default: config).\n  \
              kludge config import <doc> <file>   Validate and save a file (`-` = stdin).\n  \
-             kludge config edit [doc]            Edit in $VISUAL / $EDITOR, validate, save.\n\
+             kludge config edit [doc]            The Settings tab (server running), else\n                                      $VISUAL / $EDITOR; validate, save.\n\
          \n\
          Documents: config, keymaps, debug, rules, profile:<name>.\n\
          With a server running, import / edit save through it and it reloads.\n\

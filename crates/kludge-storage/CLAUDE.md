@@ -59,7 +59,8 @@ marker. Parsing is not this crate's job; callers (`kludge-core`'s
 
 Tables are owned by the tab that uses them:
 - `config/docs`, `config/history`, `config/meta` (the server's
-  `ConfigHub`)
+  `ConfigHub`; the Settings tab and the CLI write through
+  `ConfigStore` too)
 - `http/collections`, `http/history`, `http/envs`
 - `chat/transcripts`
 - `editor/workspaces`, `editor/breakpoints`

@@ -30,6 +30,8 @@ use kludge_tab_db::DbTab;
 use kludge_tab_http::HttpTab;
 #[cfg(feature = "tab-notes")]
 use kludge_tab_notes::NotesTab;
+#[cfg(feature = "tab-settings")]
+use kludge_tab_settings::{DocSchema, SettingsTab};
 
 use crate::{
     chat::{ChatPane, ChatView},
@@ -438,6 +440,16 @@ impl App {
             embed_client.clone(),
             rt.clone(),
             notes_picker,
+        )));
+        // The config documents. The keymap / rules parsers live here in
+        // core, so the tab gets the hub's validator and defaults.
+        #[cfg(feature = "tab-settings")]
+        tabs.push(Box::new(SettingsTab::new(
+            kv.clone(),
+            DocSchema {
+                validate: crate::config_hub::validate,
+                default_text: crate::config_hub::default_text,
+            },
         )));
         // Silence unused-when-feature-off lints for inputs that only
         // some tabs consume.
@@ -873,78 +885,13 @@ impl App {
                 // Handling an action changes state (and a suspend/fzf op
                 // leaves the client's screen scribbled), so keep drawing.
                 last_change = std::time::Instant::now();
-                match action {
-                    TabAction::SuspendAndRun { program, args, cwd } => {
-                        let out = fe.run_op(ClientOp::SuspendAndRun { program, args, cwd })?;
-                        self.tabs[self.active].after_resume(out.success);
-                    }
-                    TabAction::FzfSelect {
-                        producer,
-                        fzf_args,
-                        cwd,
-                    } => {
-                        let out = fe.run_op(ClientOp::FzfSelect {
-                            producer,
-                            fzf_args,
-                            cwd,
-                        })?;
-                        self.tabs[self.active].fzf_selected(out.stdout);
-                    }
-                    TabAction::OpenInEditorTab(path) => {
-                        if let Some(&idx) = self.roles.get(&TabRole::Editor) {
-                            self.tabs[idx].open_path(&path);
-                            self.activate(idx);
-                        }
-                    }
-                    TabAction::OpenHelp => {
-                        self.open_help();
-                    }
-                    TabAction::SwitchTab(idx) => {
-                        if idx < self.tabs.len() {
-                            self.activate(idx);
-                        }
-                    }
-                    TabAction::CycleTab(delta) => {
-                        let n = self.tabs.len() as i32;
-                        if n > 0 {
-                            let next = (self.active as i32 + delta).rem_euclid(n) as usize;
-                            self.activate(next);
-                        }
-                    }
-                    TabAction::FocusChat => {
-                        self.focus_chat();
-                    }
-                    TabAction::CycleChat => {
-                        self.cycle_chat_state();
-                    }
-                    TabAction::CycleTerminal => {
-                        self.cycle_terminal_state();
-                    }
-                    TabAction::IndexProject(root) => {
-                        self.chat.lock().unwrap_or_else(|e| e.into_inner()).start_background_index(root);
-                    }
-                    TabAction::OpenSearch { mode, query } => {
-                        self.open_search(mode, query);
-                    }
-                    TabAction::OpenAt { path, line, col } => {
-                        self.open_at(OpenTarget { path, line, col });
-                    }
-                    TabAction::ConfigChanged => {
-                        self.reload_config_now();
-                    }
-                    TabAction::RunChatCommand(cmd) => {
-                        // Auto-expand chat so the user sees the
-                        // resulting transcript without having to
-                        // hunt for it. `focus_chat` cycles to the
-                        // pre-collapsed state too, which is what we
-                        // want when the chord fires from elsewhere.
-                        self.focus_chat();
-                        self.chat
-                            .lock()
-                            .unwrap()
-                            .run_command_external(&cmd, &mut self.chat_view);
-                    }
-                }
+                self.perform_action(action, fe)?;
+            }
+            // `kludge config edit` against a running server: the client
+            // asked for a tab by name right after attaching.
+            if let Some(name) = fe.take_open_tab() {
+                self.activate_named(&name);
+                last_change = std::time::Instant::now();
             }
         }
         // Last-mile session checkpoint. Done after the loop exits so
@@ -954,6 +901,95 @@ impl App {
         self.checkpoint_session();
         fe.leave()?;
         Ok(())
+    }
+
+    /// Perform one `TabAction` the active tab posted.
+    pub(crate) fn perform_action(
+        &mut self,
+        action: TabAction,
+        fe: &mut dyn Frontend,
+    ) -> std::io::Result<()> {
+        match action {
+            TabAction::SuspendAndRun { program, args, cwd } => {
+                let out = fe.run_op(ClientOp::SuspendAndRun { program, args, cwd })?;
+                self.tabs[self.active].after_resume(out.success);
+            }
+            TabAction::FzfSelect {
+                producer,
+                fzf_args,
+                cwd,
+            } => {
+                let out = fe.run_op(ClientOp::FzfSelect {
+                    producer,
+                    fzf_args,
+                    cwd,
+                })?;
+                self.tabs[self.active].fzf_selected(out.stdout);
+            }
+            TabAction::OpenInEditorTab(path) => {
+                if let Some(&idx) = self.roles.get(&TabRole::Editor) {
+                    self.tabs[idx].open_path(&path);
+                    self.activate(idx);
+                }
+            }
+            TabAction::OpenHelp => {
+                self.open_help();
+            }
+            TabAction::SwitchTab(idx) => {
+                if idx < self.tabs.len() {
+                    self.activate(idx);
+                }
+            }
+            TabAction::CycleTab(delta) => {
+                let n = self.tabs.len() as i32;
+                if n > 0 {
+                    let next = (self.active as i32 + delta).rem_euclid(n) as usize;
+                    self.activate(next);
+                }
+            }
+            TabAction::FocusChat => {
+                self.focus_chat();
+            }
+            TabAction::CycleChat => {
+                self.cycle_chat_state();
+            }
+            TabAction::CycleTerminal => {
+                self.cycle_terminal_state();
+            }
+            TabAction::IndexProject(root) => {
+                self.chat.lock().unwrap_or_else(|e| e.into_inner()).start_background_index(root);
+            }
+            TabAction::OpenSearch { mode, query } => {
+                self.open_search(mode, query);
+            }
+            TabAction::OpenAt { path, line, col } => {
+                self.open_at(OpenTarget { path, line, col });
+            }
+            TabAction::ConfigChanged => {
+                self.reload_config_now();
+            }
+            TabAction::RunChatCommand(cmd) => {
+                // Auto-expand chat so the user sees the
+                // resulting transcript without having to
+                // hunt for it. `focus_chat` cycles to the
+                // pre-collapsed state too, which is what we
+                // want when the chord fires from elsewhere.
+                self.focus_chat();
+                self.chat
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .run_command_external(&cmd, &mut self.chat_view);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring the tab called `name` forward (`ClientMsg::OpenTab`). An
+    /// unknown name (a slim build without that tab) does nothing.
+    pub(crate) fn activate_named(&mut self, name: &str) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.name() == name) {
+            self.activate(idx);
+        }
     }
 
     /// The tab currently in front, for the `kludge --list` summary.
@@ -3281,6 +3317,26 @@ mod glyph_guard_tests {
             out.push(("db:notes-table".into(), settle(&mut app, 1, |_| true)));
         }
 
+        // Settings: the property grid on `config`, raw mode, and history
+        // (two saved versions, so there is an entry and a diff). The
+        // text is ASCII on purpose: raw mode shows the user's own text.
+        if let Some(settings) = tab_named(&app, "Settings") {
+            let store = app.services.hub.store();
+            let v1 = "# guard\n[editor]\ntab_width = 4 # spaces\nwrap = false\n\n[[agents]]\nname = \"guard\"\nkind = \"ollama\"\n";
+            store.save("config", v1).unwrap();
+            store.save("config", &v1.replace("= 4", "= 2")).unwrap();
+            app.active = settings;
+            let buf = settle(&mut app, 3, |t| t.contains("tab_width") && t.contains("[[agents]]"));
+            out.push(("settings:grid".into(), buf));
+            press(&mut app, KeyCode::Char('R'), NONE);
+            out.push(("settings:raw".into(), snapshot(&mut app, W, H)));
+            type_str(&mut app, ":q!\n");
+            press(&mut app, KeyCode::Char('u'), NONE);
+            let buf = settle(&mut app, 3, |t| t.contains("history: config") && t.contains("+1 -1"));
+            out.push(("settings:history".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+        }
+
         app.open_at(OpenTarget {
             path: dir.join("src/main.rs"),
             line: Some(3),
@@ -4165,6 +4221,154 @@ mod config_reload_tests {
         let buf = snapshot(app, 120, 40);
         app.help = None;
         buf[(60, 20)].bg
+    }
+
+    /// A frontend with no terminal: for driving `perform_action`.
+    struct NoTty;
+
+    impl Frontend for NoTty {
+        fn draw(&mut self, _: &mut App) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn next_event(&mut self, _: Duration) -> std::io::Result<Option<Event>> {
+            Ok(None)
+        }
+        fn run_op(&mut self, _: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
+            Ok(Default::default())
+        }
+    }
+
+    fn screen_text(app: &mut App) -> String {
+        let buf = snapshot(app, 120, 40);
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    /// Tick `app` until its active tab posts an action, then perform it
+    /// the way `App::run` does.
+    fn run_next_action(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll_async();
+            if let Some(action) = app.tabs[app.active].take_pending_action() {
+                app.perform_action(action, &mut NoTty).unwrap();
+                return;
+            }
+            assert!(Instant::now() < deadline, "no action posted");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Session A's Settings tab: edit `editor.tab_width`, `w`.
+    #[cfg(feature = "tab-settings")]
+    fn save_tab_width_from_settings(a: &mut App, width: char) {
+        let idx = a.tabs.iter().position(|t| t.name() == "Settings").unwrap();
+        a.activate(idx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Until the document is in: the body says `loading...` before.
+        while screen_text(a).contains("loading...") {
+            a.poll_async();
+            assert!(Instant::now() < deadline, "the Settings tab never loaded");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Filter to the row, then edit it inline and save.
+        for key in "/tab_width\nj\ncc".chars().chain([width, '\n', 'w']) {
+            let code = if key == '\n' { KeyCode::Enter } else { KeyCode::Char(key) };
+            press(a, code, KeyModifiers::NONE);
+        }
+    }
+
+    /// Plan test 6 with the Settings tab as the saver: `w` there reloads
+    /// the shared config, its status line says so, and session B's tabs
+    /// - the editor among them - get `config_changed`.
+    #[cfg(feature = "tab-settings")]
+    #[test]
+    fn a_settings_tab_save_reaches_every_session() {
+        let _bg = OVERLAY_BG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let s = test_services();
+        s.hub
+            .store()
+            .save("config", "# mine\n[editor]\ntab_width = 4\n")
+            .unwrap();
+        s.reload_config();
+        let dir = crate::search::test_dir("settings-save");
+        let mut a = test_app(s.clone(), dir.clone());
+        let mut b = test_app(s.clone(), dir.clone());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        b.tabs.push(Box::new(Probe(seen.clone())));
+
+        save_tab_width_from_settings(&mut a, '7');
+        run_next_action(&mut a);
+        assert_eq!(s.config().editor.tab_width, 7, "Services.config swapped");
+        assert_eq!(
+            s.hub.store().load("config").unwrap().as_deref(),
+            Some("# mine\n[editor]\ntab_width = 7\n")
+        );
+        let text = screen_text(&mut a);
+        assert!(text.contains("saved config | reloaded | live:"), "{text}");
+
+        assert!(b.poll_async(), "B owes a redraw for the new config");
+        assert_eq!(*seen.lock().unwrap(), vec![7], "B's tabs got config_changed");
+        let editor = b.roles[&TabRole::Editor];
+        b.active = editor;
+        let text = screen_text(&mut b);
+        assert!(text.contains("config reloaded"), "B's editor heard it:\n{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Measurement: a Settings-tab save to the reload landing in another
+    /// session (`w` -> store write -> `ConfigChanged` -> hub reload -> B's
+    /// `config_changed`). Target under 100 ms. Run with
+    /// `CARGO_TARGET_DIR=target/probe cargo test --release -p kludge-core
+    /// -- --ignored --nocapture measure_settings`.
+    #[cfg(feature = "tab-settings")]
+    #[test]
+    #[ignore]
+    fn measure_settings_save_to_reload() {
+        let _bg = OVERLAY_BG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let s = test_services();
+        // The built-in config (~300 lines; `tab_width = 2`) as a row.
+        let base = kludge_config::DEFAULT_TOML.to_string();
+        s.hub.store().save("config", &base).unwrap();
+        s.reload_config();
+        let dir = crate::search::test_dir("settings-measure");
+        let mut a = test_app(s.clone(), dir.clone());
+        let mut b = test_app(s.clone(), dir.clone());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        b.tabs.push(Box::new(Probe(seen.clone())));
+        let mut samples = Vec::new();
+        for (i, w) in ['3', '5', '6', '8', '9', '3', '5', '6', '8', '9'].into_iter().enumerate() {
+            // Only the `w` onward is timed; the edit keys are the user's.
+            let idx = a.tabs.iter().position(|t| t.name() == "Settings").unwrap();
+            a.activate(idx);
+            if i == 0 {
+                save_tab_width_from_settings(&mut a, w);
+            } else {
+                // The cursor is still on tab_width.
+                for key in ['\n', 'c', 'c', w, '\n'] {
+                    let code = if key == '\n' { KeyCode::Enter } else { KeyCode::Char(key) };
+                    press(&mut a, code, KeyModifiers::NONE);
+                }
+            }
+            let t0 = Instant::now();
+            if i > 0 {
+                press(&mut a, KeyCode::Char('w'), KeyModifiers::NONE);
+            }
+            run_next_action(&mut a);
+            b.poll_async();
+            samples.push(t0.elapsed());
+            assert_eq!(seen.lock().unwrap().last().copied(), w.to_digit(10).map(|d| d as usize));
+        }
+        samples.sort();
+        println!(
+            "settings save -> reload in another session ({} lines): median {:?}, max {:?}",
+            base.lines().count(),
+            samples[samples.len() / 2],
+            samples[samples.len() - 1]
+        );
+        assert!(samples[samples.len() / 2] < Duration::from_millis(100));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Plan test 6.

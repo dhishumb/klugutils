@@ -112,13 +112,25 @@ search deps / launch configs / this view's rules and calls
 the server's `ConfigPut` handler.
 
 `config_cmd.rs` is `kludge config list | export | import | edit`
-(`edit` = `$VISUAL`/`$EDITOR` on a temp copy; phase 2's Settings tab
-is the in-app editor). CLI commands open the store directly
-(`open_store`, which also does the first-start work when no server is
-running) and write through the server when one is (`put`).
+(`edit` with a server running attaches a new session with the Settings
+tab in front — `ClientMsg::OpenTab` — else `$VISUAL`/`$EDITOR` on a
+temp copy). The Settings tab (`kludge-tab-settings`, registered in
+`App::new_session` behind `tab-settings`) gets `DocSchema { validate:
+config_hub::validate, default_text: config_hub::default_text }`,
+saves through its own `ConfigStore` over `Services::kv` and posts
+`TabAction::ConfigChanged`. `App::perform_action` is the one place a
+`TabAction` is performed (`App::run` calls it for the active tab's
+pending action; tests drive it with a no-tty `Frontend`).
+
+CLI commands open the store directly (`open_store`, which also does
+the first-start work when no server is running) and write through the
+server when one is (`put`).
 `cli_config` is what `fetch-models` / `models` read.
 
 Tests: `config_hub::tests` (defaults + override, profile doc, put),
+`config_reload_tests::a_settings_tab_save_reaches_every_session`
+(the Settings tab as the saver: `w` -> `ConfigChanged` -> reload ->
+another session's editor gets `config_changed`),
 `config_cmd::tests` (export/import round trip), `init::tests::
 init_seeds_rows_and_writes_no_file`, `config_reload_tests` (a save in
 session A reaches session B: config swap, `config_changed` once, the
