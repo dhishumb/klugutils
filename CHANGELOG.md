@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.12.0] — 2026-09-29
 
 ### Added
 
@@ -52,6 +52,12 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 - `kludge_tab_api::ProfileGrid::single` (one section under its own
   label) and `Tab::profile_note` (a tab's addition to the tab bar's
   `profile:<name>`).
+
+### Upgrading
+
+Pull, check out `v3.12.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`. Wire protocol v9: the
+installer restarts a running server.
 
 ## [3.11.0] — 2026-09-29
 
