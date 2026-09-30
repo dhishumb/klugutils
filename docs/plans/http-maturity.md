@@ -72,6 +72,11 @@ a key (or watch).
     against an example (review-view renderer).
   - **Streaming:** chunked and SSE responses render as they arrive with
     an elapsed counter and `Esc` to stop.
+  - **Scripts stay external.** Pre/post scripts keep running through
+    the `node` / `python` on `$PATH`; no embedded engine. The buffer
+    editor gives them the JS / Python grammar, and the active profile's
+    env section is in their environment. Assertions and `x` extract sit
+    beside scripts for the cases that don't need one.
   - **Per-profile connection settings:** timeout, follow-redirects,
     proxy and TLS verify live on the profile's http section as
     reserved keys (`_timeout_ms`, `_proxy`, `_tls_verify`, `_redirects`).
