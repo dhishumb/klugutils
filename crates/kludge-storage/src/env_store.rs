@@ -622,9 +622,13 @@ mod tests {
             "1",
             "the data lives in the profile"
         );
-        let before = generation();
+        // `generation()` is process-wide and other tests bump it in
+        // parallel, so check the store itself rather than the counter.
+        let rows_before = kv.iter(ENV_PROFILES_TABLE, 0, usize::MAX).unwrap().len();
+        let saved_before = s.saved_ms("dev");
         assert!(s.prepare().is_empty(), "second prepare is a no-op");
-        assert_eq!(generation(), before, "and writes nothing");
+        assert_eq!(kv.iter(ENV_PROFILES_TABLE, 0, usize::MAX).unwrap().len(), rows_before);
+        assert_eq!(s.saved_ms("dev"), saved_before, "and writes nothing");
 
         // A marker already set from an earlier version: the rows left
         // behind then are removed on this run.
