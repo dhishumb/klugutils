@@ -13,7 +13,7 @@
 //! | `get` / `post` / `put` / `patch` / `delete` / `head` / `options` | method, `url`, `body` (which body block is live), `auth` |
 //! | `params:query` | params (the URL keeps no query) |
 //! | `headers` | headers |
-//! | `auth:bearer` / `auth:basic` / `auth:apikey` | auth |
+//! | `auth:bearer` / `auth:basic` / `auth:apikey` | auth (`auth: inherit` = `AuthKind::Inherit`) |
 //! | `body:json` / `body:text` / `body:xml` / `body:sparql` | body (JSON / Raw with a content type) |
 //! | `body:form-urlencoded` / `body:multipart-form` | form rows / multipart parts (`@file(..)` = a file part) |
 //! | `body:graphql` / `body:graphql:vars` | GraphQL query / variables |
@@ -22,14 +22,19 @@
 //! | `settings` | ignored |
 //! | anything else (`vars:*`, `assert`, `tests`, `params:path`, other auth modes) | kept in the notes as `[bru <name>] not imported` + its text |
 //!
-//! `folder.bru` gives a folder's order (`meta seq`); `collection.bru`'s
-//! `vars:pre-request` become the collection's vars. An environment file
-//! is `vars { k: v }` plus `vars:secret [ a, b ]`.
+//! `folder.bru` gives a folder's order (`meta seq`) and, like
+//! `collection.bru`, the auth (`auth { mode }` + `auth:<mode>`), headers
+//! and `vars:pre-request` its requests inherit (`parse_settings` /
+//! `settings_text`, also the tree's `e` editor). An environment file is
+//! `vars { k: v }` plus `vars:secret [ a, b ]`.
 
 use std::path::Path;
 
 use super::{Imported, ImportedEnv, blank_request, content_hash, kv, rel_path, split_query};
-use crate::{ApiKeyLocation, AuthKind, BodyKind, Collection, KvPair, MultipartRow, SavedRequest};
+use crate::inherit::FolderSettings;
+use crate::{
+    ApiKeyLocation, Auth, AuthKind, BodyKind, Collection, KvPair, MultipartRow, SavedRequest,
+};
 
 const METHOD_BLOCKS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options"];
 const MAX_DEPTH: usize = 32;
@@ -267,35 +272,10 @@ pub(crate) fn parse_bru(text: &str, fallback_name: &str) -> BruRequest {
         r.body_variables = find("body:graphql:vars").map(text_of).unwrap_or_default();
     }
 
-    let mut inherits_auth = false;
-    match auth_mode.as_str() {
-        "bearer" => {
-            r.auth.kind = AuthKind::Bearer;
-            r.auth.bearer_token = find("auth:bearer")
-                .and_then(|b| dict_get(b, "token"))
-                .unwrap_or_default();
-        }
-        "basic" => {
-            r.auth.kind = AuthKind::Basic;
-            if let Some(b) = find("auth:basic") {
-                r.auth.basic_username = dict_get(b, "username").unwrap_or_default();
-                r.auth.basic_password = dict_get(b, "password").unwrap_or_default();
-            }
-        }
-        "apikey" => {
-            r.auth.kind = AuthKind::ApiKey;
-            if let Some(b) = find("auth:apikey") {
-                r.auth.api_key_name = dict_get(b, "key").unwrap_or_default();
-                r.auth.api_key_value = dict_get(b, "value").unwrap_or_default();
-                r.auth.api_key_in = match dict_get(b, "placement").as_deref() {
-                    Some("queryparams") | Some("query") => ApiKeyLocation::Query,
-                    _ => ApiKeyLocation::Header,
-                };
-            }
-        }
-        "inherit" => inherits_auth = true,
-        "none" => {}
-        other => notes.push(format!("[bru] auth mode `{other}` not imported")),
+    let inherits_auth = auth_mode == "inherit";
+    match auth_from(&bs, &auth_mode) {
+        Ok(a) => r.auth = a,
+        Err(why) => notes.push(why),
     }
 
     if let Some(s) = find("script:pre-request") {
@@ -347,6 +327,131 @@ pub(crate) fn parse_bru(text: &str, fallback_name: &str) -> BruRequest {
         request: r,
         seq,
         inherits_auth,
+    }
+}
+
+/// The auth for `mode` from its `auth:<mode>` block (`inherit` ->
+/// `AuthKind::Inherit`, `none` -> none). An unknown mode is an error
+/// line for the notes.
+fn auth_from(bs: &[Block], mode: &str) -> Result<Auth, String> {
+    let find = |name: &str| bs.iter().find(|b| b.name == name);
+    let mut a = Auth::default();
+    match mode {
+        "bearer" => {
+            a.kind = AuthKind::Bearer;
+            a.bearer_token = find("auth:bearer")
+                .and_then(|b| dict_get(b, "token"))
+                .unwrap_or_default();
+        }
+        "basic" => {
+            a.kind = AuthKind::Basic;
+            if let Some(b) = find("auth:basic") {
+                a.basic_username = dict_get(b, "username").unwrap_or_default();
+                a.basic_password = dict_get(b, "password").unwrap_or_default();
+            }
+        }
+        "apikey" => {
+            a.kind = AuthKind::ApiKey;
+            if let Some(b) = find("auth:apikey") {
+                a.api_key_name = dict_get(b, "key").unwrap_or_default();
+                a.api_key_value = dict_get(b, "value").unwrap_or_default();
+                a.api_key_in = match dict_get(b, "placement").as_deref() {
+                    Some("queryparams") | Some("query") => ApiKeyLocation::Query,
+                    _ => ApiKeyLocation::Header,
+                };
+            }
+        }
+        "inherit" => a.kind = AuthKind::Inherit,
+        "none" | "" => {}
+        other => return Err(format!("[bru] auth mode `{other}` not imported")),
+    }
+    Ok(a)
+}
+
+/// A `collection.bru` / `folder.bru` (or the tree's `e` editor text):
+/// `auth { mode }` + `auth:<mode>`, `headers`, `vars:pre-request` (or
+/// `vars`). Returns the settings and a note per block not understood.
+pub(crate) fn parse_settings(text: &str) -> (FolderSettings, Vec<String>) {
+    let bs = blocks(text);
+    let mut out = FolderSettings::default();
+    let mut notes = Vec::new();
+    let mode = bs
+        .iter()
+        .find(|b| b.name == "auth")
+        .and_then(|b| dict_get(b, "mode"))
+        .unwrap_or_default();
+    match auth_from(&bs, &mode) {
+        Ok(a) => out.auth = a,
+        Err(why) => notes.push(why),
+    }
+    for b in &bs {
+        match b.name.as_str() {
+            "headers" => out.headers = pairs(b),
+            "vars:pre-request" | "vars" => out.vars = pairs(b),
+            "meta" | "docs" | "auth" | "settings" => {}
+            n if AUTH_READ.contains(&n) => {}
+            other if !b.lines.iter().all(|l| l.trim().is_empty()) => {
+                notes.push(format!("block `{other}` not imported"))
+            }
+            _ => {}
+        }
+    }
+    (out, notes)
+}
+
+/// `s` as `.bru` blocks (the inverse of [`parse_settings`]; `meta` is
+/// the caller's).
+pub(crate) fn settings_text(s: &FolderSettings) -> String {
+    let mut out = String::new();
+    let mode = match s.auth.kind {
+        AuthKind::Bearer => "bearer",
+        AuthKind::Basic => "basic",
+        AuthKind::ApiKey => "apikey",
+        AuthKind::None | AuthKind::Inherit | AuthKind::OAuth2 => "none",
+    };
+    push_dict(&mut out, "auth", &[("mode".into(), mode.into(), true)]);
+    push_auth(&mut out, &s.auth);
+    push_dict(&mut out, "headers", &kv_rows(&s.headers));
+    push_dict(&mut out, "vars:pre-request", &kv_rows(&s.vars));
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
+    out
+}
+
+fn push_auth(out: &mut String, a: &Auth) {
+    match a.kind {
+        AuthKind::Bearer => push_dict(
+            out,
+            "auth:bearer",
+            &[("token".into(), one_line(&a.bearer_token), true)],
+        ),
+        AuthKind::Basic => push_dict(
+            out,
+            "auth:basic",
+            &[
+                ("username".into(), one_line(&a.basic_username), true),
+                ("password".into(), one_line(&a.basic_password), true),
+            ],
+        ),
+        AuthKind::ApiKey => push_dict(
+            out,
+            "auth:apikey",
+            &[
+                ("key".into(), one_line(&a.api_key_name), true),
+                ("value".into(), one_line(&a.api_key_value), true),
+                (
+                    "placement".into(),
+                    match a.api_key_in {
+                        ApiKeyLocation::Header => "header",
+                        ApiKeyLocation::Query => "queryparams",
+                    }
+                    .into(),
+                    true,
+                ),
+            ],
+        ),
+        AuthKind::None | AuthKind::Inherit | AuthKind::OAuth2 => {}
     }
 }
 
@@ -423,25 +528,20 @@ pub fn read_folder(root: &Path) -> Result<Imported, String> {
     walk(root, root, "", 0, &ignore, &mut imp, &mut inherit)?;
     if inherit > 0 {
         imp.notes.push(format!(
-            "{inherit} request(s) inherit the collection's auth: imported with none (inheritance is not supported yet)"
+            "{inherit} request(s) inherit their folder's or the collection's auth"
         ));
     }
 
-    // Collection-level file: its vars become the collection's.
+    // Collection-level file: auth, headers and vars every request inherits.
     let cfile = root.join("collection.bru");
     if cfile.is_file() {
         let text = super::read_text(&cfile)?;
-        let bs = blocks(&text);
-        for b in &bs {
-            match b.name.as_str() {
-                "vars:pre-request" => imp.collection.vars = pairs(b),
-                "meta" | "docs" => {}
-                other if !b.lines.iter().all(|l| l.trim().is_empty()) => imp.notes.push(format!(
-                    "collection.bru: block `{other}` not imported (collection-level settings are not supported yet)"
-                )),
-                _ => {}
-            }
-        }
+        let (set, notes) = parse_settings(&text);
+        imp.collection.auth = set.auth;
+        imp.collection.headers = set.headers;
+        imp.collection.vars = set.vars;
+        imp.notes
+            .extend(notes.into_iter().map(|n| format!("collection.bru: {n}")));
     }
 
     let env_dir = root.join("environments");
@@ -554,6 +654,14 @@ fn walk(
     for (_, n, p) in sub {
         let path = super::join_folder(folder, &n);
         imp.collection.folders.push(path.clone());
+        if let Ok(text) = std::fs::read_to_string(p.join("folder.bru")) {
+            let (set, notes) = parse_settings(&text);
+            imp.notes
+                .extend(notes.into_iter().map(|x| format!("{path}/folder.bru: {x}")));
+            if !set.is_empty() {
+                imp.collection.folder_settings.insert(path.clone(), set);
+            }
+        }
         walk(root, &p, &path, depth + 1, ignore, imp, inherit)?;
     }
     Ok(())
@@ -660,6 +768,7 @@ pub fn to_bru(r: &SavedRequest, seq: usize) -> String {
         AuthKind::Bearer => "bearer",
         AuthKind::Basic => "basic",
         AuthKind::ApiKey => "apikey",
+        AuthKind::Inherit => "inherit",
         AuthKind::None | AuthKind::OAuth2 => "none",
     };
     push_dict(
@@ -676,39 +785,7 @@ pub fn to_bru(r: &SavedRequest, seq: usize) -> String {
         push_dict(&mut out, "params:query", &params);
     }
     push_dict(&mut out, "headers", &kv_rows(&r.headers));
-    match r.auth.kind {
-        AuthKind::Bearer => push_dict(
-            &mut out,
-            "auth:bearer",
-            &[("token".into(), one_line(&r.auth.bearer_token), true)],
-        ),
-        AuthKind::Basic => push_dict(
-            &mut out,
-            "auth:basic",
-            &[
-                ("username".into(), one_line(&r.auth.basic_username), true),
-                ("password".into(), one_line(&r.auth.basic_password), true),
-            ],
-        ),
-        AuthKind::ApiKey => push_dict(
-            &mut out,
-            "auth:apikey",
-            &[
-                ("key".into(), one_line(&r.auth.api_key_name), true),
-                ("value".into(), one_line(&r.auth.api_key_value), true),
-                (
-                    "placement".into(),
-                    match r.auth.api_key_in {
-                        ApiKeyLocation::Header => "header",
-                        ApiKeyLocation::Query => "queryparams",
-                    }
-                    .into(),
-                    true,
-                ),
-            ],
-        ),
-        AuthKind::None | AuthKind::OAuth2 => {}
-    }
+    push_auth(&mut out, &r.auth);
     match r.body_kind {
         BodyKind::Json => push_text(&mut out, "body:json", &r.body),
         BodyKind::Raw => push_text(&mut out, &format!("body:{body}"), &r.body),
@@ -797,10 +874,14 @@ pub fn export_folder(c: &Collection, dir: &Path) -> Result<usize, String> {
         serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n",
     )
     .map_err(|e| io(e, &mf))?;
-    if !c.vars.is_empty() {
+    if !c.vars.is_empty() || !c.headers.is_empty() || !c.auth.is_unset() {
         let mut t = String::new();
         push_dict(&mut t, "meta", &[("name".into(), one_line(&c.name), true)]);
-        push_dict(&mut t, "vars:pre-request", &kv_rows(&c.vars));
+        t.push_str(&settings_text(&FolderSettings {
+            auth: c.auth.clone(),
+            headers: c.headers.clone(),
+            vars: c.vars.clone(),
+        }));
         let p = dir.join("collection.bru");
         std::fs::write(&p, t.trim_end().to_string() + "\n").map_err(|e| io(e, &p))?;
     }
@@ -822,6 +903,9 @@ pub fn export_folder(c: &Collection, dir: &Path) -> Result<usize, String> {
                 ("seq".into(), seq.to_string(), true),
             ],
         );
+        if let Some(set) = c.folder_settings.get(f).filter(|s| !s.is_empty()) {
+            t.push_str(&settings_text(set));
+        }
         let p = d.join("folder.bru");
         std::fs::write(&p, t.trim_end().to_string() + "\n").map_err(|e| io(e, &p))?;
     }

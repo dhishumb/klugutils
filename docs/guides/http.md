@@ -108,7 +108,9 @@ says `[linked]`.
 | Key             | Action                                       |
 | --------------- | -------------------------------------------- |
 | `j` / `k`, `g` / `G` | Move over the tree                      |
-| `Enter` / `l` / `o` | Collection / folder: fold · Request: open it in its request tab (focuses it if already open) |
+| `Enter`         | Collection / folder: **run** its requests (after `y/n`, [Runner](#runner)) · Request: open it in its request tab (focuses it if already open) |
+| `l` / `o`       | Collection / folder: fold · Request: open it (like `Enter`) |
+| `e`             | Collection / folder: edit what its requests inherit - auth, headers, vars ([Inheritance](#inheritance)) |
 | `Right`         | Focus the request pane                        |
 | `a`             | Save the working request as a new one in the cursor's folder |
 | `n` / `N`       | New (blank) request / new folder in the cursor's folder |
@@ -147,7 +149,8 @@ from a shell) imports a collection; the format is detected:
 
 | Source | Detected by | Becomes |
 | --- | --- | --- |
-| Bruno collection folder | a directory with `bruno.json` | folders, `.bru` requests (params, headers, JSON / text / XML / form / multipart / GraphQL bodies, bearer / basic / API-key auth, pre / post scripts, docs as notes), `collection.bru`'s vars; `environments/<name>.bru` into profile `<name>`'s `[http]` part |
+| Bruno collection folder | a directory with `bruno.json` | folders, `.bru` requests (params, headers, JSON / text / XML / form / multipart / GraphQL bodies, bearer / basic / API-key / `inherit` auth, pre / post scripts, docs as notes), `collection.bru`'s and each `folder.bru`'s auth, headers and vars (what the requests inherit); `environments/<name>.bru` into profile `<name>`'s `[http]` part |
+| A curl command | a file whose text starts with `curl` (what `kludge http import --curl` writes) | one request in the `curl` collection (made when missing), named `METHOD /path` |
 | Postman v2.1 export | a `.json` with `info.schema` | folders, requests (query in params, disabled rows kept), raw / urlencoded / formdata / GraphQL bodies, bearer / basic / API-key auth (inherited from a folder), pre-request / test scripts, the collection's `variable` list |
 | OpenAPI 3 (YAML or JSON) | `openapi:` | one request per operation, the first tag as folder, `{{baseUrl}}` (the first server, a collection var) + the path with `{id}` as `{{id}}`, query / header parameters with their example, the JSON example as body, bearer / basic / API-key security as `{{token}}` / `{{username}}` / `{{apiKey}}` |
 
@@ -160,6 +163,11 @@ are kept in the request's notes, marked `[bru <block>] not imported`.
 Bruno scripts use Bruno's `bru` / `req` API: they are imported as the
 request's JavaScript pre / post scripts and run through `node` like any
 kludge script (the API is not emulated).
+
+`kludge http import --curl '<command>'` (or `--curl -` to read it from
+stdin) adds one request to the `curl` collection: the command is
+written to a temp file and imported like a path, through the running
+server when there is one.
 
 ### Linked folders
 
@@ -179,7 +187,55 @@ watch_linked = true
 ```
 
 the HTTP tab watches its linked folders and re-reads one shortly after
-its files change, without a key (while the tab is open).
+its files change, without a key (while the tab is open). A refresh takes
+the collection's and folders' inherited auth and headers from the
+folder's `collection.bru` / `folder.bru` (the files are the source);
+the collection's vars stay kludge's.
+
+### Inheritance
+
+A collection and each folder carry **auth, headers and vars** that the
+requests inside inherit. `e` on a collection or folder row opens them in
+the vim buffer as `.bru` text - the blocks of Bruno's `collection.bru` /
+`folder.bru`, which the import reads and the export writes:
+
+```
+auth {
+  mode: bearer
+}
+
+auth:bearer {
+  token: {{token}}
+}
+
+headers {
+  X-Team: core
+}
+
+vars:pre-request {
+  baseUrl: https://api.example.com
+}
+```
+
+`auth mode` is `none`, `bearer`, `basic` or `apikey` (with its
+`auth:<mode>` block); a `~` in front of a header or var disables it.
+`:w` saves (a block it doesn't know is refused and nothing is saved),
+`:wq` saves and closes, `:q!` discards. A collection's `vars` are the
+same vars as its grid (`v`).
+
+How a send resolves them, outermost first (later wins):
+
+| What | Order |
+| --- | --- |
+| `{{KEY}}` | collection vars < folder vars (outer to inner) < `shared` profile < the active profile (`[http]` over `[env]` within each) |
+| Headers | collection < folder (outer to inner) < the request, by name (any case); only enabled rows; an enabled request header of the same name replaces the inherited one |
+| Auth | the request's own, unless it is **Inherit**: then the innermost folder that sets one, else the collection's, else none |
+
+The request pane shows what is inherited, dimmed: under the request's
+own rows on the Headers sub-tab (`X-Team  core  (from api)`), and on
+the Auth sub-tab when the kind is `Inherit` (`Bearer (from users)` with
+its fields; secrets as `********`). Renaming or deleting a folder
+carries or drops its settings.
 
 ## URL bar
 
@@ -196,8 +252,8 @@ Methods: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS.
 
 ## Request pane
 
-The request body has six sub-tabs: **Params · Headers · Body · Auth ·
-Settings · Scripts**.
+The request body has seven sub-tabs: **Params · Headers · Body · Auth ·
+Settings · Scripts · Assert**.
 
 | Key              | Action                          |
 | ---------------- | ------------------------------- |
@@ -338,6 +394,7 @@ forward (`T` cycles back) through:
 | Kind     | What it does                                                                       |
 | -------- | ---------------------------------------------------------------------------------- |
 | None     | No auth header / param.                                                            |
+| Inherit  | The folder's auth, else the collection's ([Inheritance](#inheritance)); shown dimmed with where it comes from. |
 | Bearer   | Adds `Authorization: Bearer <token>`.                                              |
 | Basic    | Adds `Authorization: Basic <base64(user:pass)>`.                                   |
 | API key  | Adds `<name>: <value>` either as a header or query param (toggle in-place).        |
@@ -430,6 +487,61 @@ To run a script kludge needs the matching binary on `$PATH`:
 - JS: `node`
 - Python: `python3`
 
+**Scripts stay external.** There is no embedded JavaScript engine: a
+script is a `node -e` / `python3 -c` child with the terminal's profile
+`[env]` part in its environment (plus `KLUDGE_CTX`), edited in the vim
+buffer with the JS / Python grammar. For what doesn't need a script, the
+[Assert sub-tab](#assert) checks a response and `x` in the response
+view ([Response tools](#response-tools)) copies a value into a profile
+var.
+
+### Assert
+
+One check per line; `#` lines and blank lines are skipped. `e` / `Enter`
+edits them in the vim buffer (`:wq` applies). They run on the send
+worker with every response (after the post script) and in the
+[runner](#runner); each line then shows `ok` or `FAIL` (with what it
+got), and the status line says `checks 3/4`.
+
+```
+check    = subject op [value]
+subject  = status | time | size | body | body<path> | headers.<name> | header.<name>
+path     = ( .key | [N] | ["key with spaces"] )*      e.g. body.data.items[0]["first name"]
+op       = == | != | < | <= | > | >= | contains | !contains | matches | !matches | exists | !exists
+value    = a JSON literal (200, "text", true, null) or bare text to the end of the line;
+           a number may end in ms or s (time < 2s)
+```
+
+| Subject | Is |
+| --- | --- |
+| `status` | the status code (a number) |
+| `time` | ms from the request going out to the last byte |
+| `size` | body bytes |
+| `body` | the body text |
+| `body.a[0].b` | the JSON value at that path (missing = the check fails, `!exists` passes) |
+| `headers.<name>` | the first header of that name, any case |
+
+`==` / `!=` compare JSON values (a string also equals the bare text, so
+`headers.x-count == 5` works); `<` `<=` `>` `>=` compare numbers (a
+string that is a number counts); `contains` is a substring of text, a
+member of an array or a key of an object; `matches` is a regex over the
+text form (compiled once per run). Examples:
+
+```
+status == 200
+time < 500ms
+headers.content-type contains json
+headers.x-request-id matches ^\d+$
+body.items[0].id exists
+body.data.name == "Ada"
+body.errors !exists
+```
+
+The body is never parsed whole for this: a path is found by scanning
+each container on it once and only the value there is parsed - 20
+checks on a 100 KB body take about 0.5 ms (release; a
+`serde_json::Value` of that body alone is 0.75 ms).
+
 ### Settings
 
 Per-request knobs that aren't a header or body:
@@ -447,6 +559,22 @@ Per-request knobs that aren't a header or body:
 | `e` / `Enter`   | Edit the cursor row's number (digits / `Esc`)   |
 
 These persist with `S` along with the rest of the request.
+
+**Per-profile connection settings.** Reserved keys in a profile's
+`[http]` part (the active profile's, else `shared`'s) override these
+for every request sent with it:
+
+| Key | Value | Does |
+| --- | --- | --- |
+| `_timeout_ms` | ms (`0` = none) | the timeout (headers and body; an SSE body has none) |
+| `_redirects` | `true` / `false` / N | follow redirects (up to N) or not |
+| `_proxy` | a URL, `http://proxy:3128` | send through that proxy |
+| `_tls_verify` | `false` / `no` / `off` / `0` | accept any certificate |
+
+The Settings sub-tab says what the profile sets (`profile dev sets:
+timeout 5000 ms, proxy http://proxy:3128`); a value that doesn't parse
+is ignored and named there. They are ordinary vars otherwise. `yc`
+copies them as `--max-time`, `-x` and `-k`.
 
 ### Script mutation contract
 
@@ -492,7 +620,57 @@ print(json.dumps({"set_vars": {"token": token}}))
 
 While in-flight the response status line shows a `... sending` chip.
 When the response lands you get a colored badge with status code,
-elapsed ms, and size.
+elapsed ms, size and, when the request has checks, `checks n/m`.
+
+### Streaming
+
+A `text/event-stream` (SSE) body, or a chunked body with no length that
+is still arriving 300 ms after its headers, renders as it arrives: the
+status line shows ` streaming 200 OK | 3.2 s | 14 KB | 12 event(s)  Esc
+stops`, and the cursor follows the tail while it is on the last line
+(move it up to read; `G` follows again). `Esc` from any pane stops the
+read; what arrived stays as the response (`| stopped`; no post script or
+checks for it). A body that ends by itself is laid out again - a
+chunked JSON body comes back pretty and foldable. An event stream has
+no body deadline; the timeout still bounds its headers. Closing the
+request tab stops it too. Each chunk is appended in place (no re-layout)
+and a frame draws only the rows on screen: about 0.4 ms per chunk and
+frame in release, however long the stream has run.
+
+### Runner
+
+`Enter` on a collection or folder in the tree asks `run N request(s) in
+api/users in order (sends them all)? (y/n)`; `y` runs them in tree order
+(each folder's subfolders, then its requests) on one worker. Each step
+is a full send - inheritance, the pre / post scripts, the checks - and a
+script's `set_vars` reach the steps after it (and the profile).
+WebSocket requests are skipped. The table takes the request and
+response panes:
+
+```
++- run api/users | 3 request(s) | 2 passed 1 failed | total 412 ms | run 2/2 -+
+| #   result  method  request                  status  time      checks      |
+| 1   PASS    GET     list users               200     120 ms    2/2         |
+| 2   FAIL    POST    create user              500     80 ms     0/1         |
+|       x status == 201  got 500                                             |
+| 3   ...     GET     get user                 -       -         -           |
+| j/k row  Enter open  H/L run  Esc cancel  gr reopens                       |
+```
+
+A step passes when it got a response and every check passed; with no
+checks, when its status is below 400. `ERR` is a request that failed
+(its error under it). Steps don't stream (an event-stream step ends at
+its timeout, as an error) and aren't added to the request history;
+their `Set-Cookie`s reach the jar.
+
+| Key (run view) | Action |
+| --- | --- |
+| `j` / `k`, `g` / `G` | Move between the steps |
+| `Enter` | Open the step's request in its tab |
+| `H` / `L` | Older / newer run (the last 20 are kept, per session) |
+| `Esc` | Cancel the run while it goes (the rest are skipped); else close |
+| `q` | Close (a run keeps going) |
+| `gr` (anywhere) | Reopen the latest run |
 
 ## WebSocket
 
@@ -568,6 +746,21 @@ In the response pane `y`, `Y` and `s` are the view's (the URL yank chord
 and send are theirs everywhere else); `s` sends as before until there
 is a response to save. Each request tab keeps its own view: cursor,
 folds, search and full size.
+
+### Response tools
+
+| Key | Action |
+| --- | --- |
+| `.` | A JSON path filter line (`.data.items[0]`, `.items[3]["a b"]`): `Enter` narrows the view to that value, laid out like a response (source key order kept; found on a worker without parsing the body into a tree); `.` alone or `Esc` goes back to the whole body; the title says `filter .data.items[0]` |
+| `x` | Extract the JSON value on the cursor line into a profile var: a form with the key (the line's own), the value (a string unquoted, an object / array compact) and the part (`http` / `env`); `Enter` saves it to the HTTP profile - a secret-looking key is kept secret |
+| `e` | Save the response as a named example on its (saved) request - status, headers, body, up to 2 MB; a name already used is replaced |
+| `D` | Diff the response against the request's newest example: a unified diff (3 lines of context, `@@` hunks) in the body's place, computed on a worker. `n` / `N` next / previous hunk, `<` / `>` another example, `j` / `k` / `PgDn` / `gg` / `G`, `D` / `q` / `Esc` back |
+| `yc` | Copy the request as a curl command ([cURL](#curl-import)) |
+
+`x` and `.` are the view's only on a JSON body (elsewhere `x` closes the
+request tab). The diff is kludge's own (the Git review view's renderer
+belongs to the Git tab, which a tab can't reach); like the body it draws
+only the rows on screen.
 
 ### Cookie jar
 
@@ -668,9 +861,24 @@ part in their environment.
 
 ## Curl import
 
-Press `I` from any pane but the Collections sidebar (where `I` imports
-a collection) to import a `curl …` command from the system clipboard. kludge tokenises with shell-words rules, then maps the
-flags it recognises onto the request:
+cURL works both ways:
+
+- **`yc`** copies the request as a `curl` command - exactly what a send
+  would put on the wire: `{{KEY}}` resolved (secrets included - it is a
+  command to run), the inherited headers and auth, the jar's cookies
+  for the URL, and the profile's connection keys (`--max-time`, `-L` /
+  `--max-redirs`, `-k`, `-x`). Multi-line with `\` continuations. From
+  any pane but the Collections tree (where `y` yanks the request).
+- **Paste** a `curl ...` command into the URL field (`e` on the URL,
+  then your terminal's paste) and it fills the whole request instead of
+  landing in the URL.
+- **`I`** from any pane but the Collections sidebar (where `I` imports
+  a collection) imports one from the system clipboard.
+- **`kludge http import --curl '<command>'`** adds it to the `curl`
+  collection.
+
+kludge tokenises with shell-words rules, then maps the flags it
+recognises onto the request:
 
 | Curl flag                           | Maps to                                  |
 | ----------------------------------- | ---------------------------------------- |
@@ -683,6 +891,7 @@ flags it recognises onto the request:
 | `-G`                                | Body becomes query params                |
 | `-L` / `--location`                 | Settings → Follow redirects = true       |
 | `--max-time <s>`                    | Settings → Timeout (s × 1000)            |
+| `-F name=value` / `-F name=@path`   | Multipart part (text / file)             |
 | `-A` / `--user-agent`               | `User-Agent` header                      |
 | `-e` / `--referer`                  | `Referer` header                         |
 
@@ -719,7 +928,7 @@ LanceDB KV tables used:
 
 | Table              | Holds                                              |
 | ------------------ | -------------------------------------------------- |
-| `http/collections` | Per collection: `{ name, vars, folders, linked_path, requests: [{ folder, source_path, source_hash, ... }] }` |
+| `http/collections` | Per collection: `{ name, vars, auth, headers, folder_settings: { <folder>: { auth, headers, vars } }, folders, linked_path, requests: [{ folder, source_path, source_hash, asserts, examples, ... }] }` |
 | `http/history`     | Per send: `{ ts, method, url, status, elapsed_ms, size_bytes, … }` (cap 1024) |
 | `env/profiles`     | The profiles (shared; see [profiles.md](profiles.md)) |
 
@@ -742,6 +951,7 @@ Anywhere in the HTTP tab except the response pane (where `y` / `Y` /
 | `yh`  | Host (with port if present)                 |
 | `yp`  | Path (with leading slash)                   |
 | `yq`  | Query string (no leading `?`)               |
+| `yc`  | The request as a `curl` command ([Curl import](#curl-import)) |
 
 The status line confirms each yank (`yanked host · api.example.com…`)
 and reports empty pieces (`yank query: nothing to copy (URL has no

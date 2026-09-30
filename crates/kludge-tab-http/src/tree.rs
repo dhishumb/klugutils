@@ -96,7 +96,8 @@ pub(crate) enum TreeIo {
     Refreshed {
         name: String,
         started: Instant,
-        result: Result<(Imported, Vec<String>), String>,
+        /// Boxed: a collection (with its inherited auth) is large.
+        result: Result<Box<(Imported, Vec<String>)>, String>,
     },
     Loaded {
         tag: u64,
@@ -179,7 +180,7 @@ impl TreeState {
     }
 }
 
-fn parent_of(folder: &str) -> &str {
+pub(crate) fn parent_of(folder: &str) -> &str {
     folder.rsplit_once('/').map_or("", |(p, _)| p)
 }
 
@@ -492,6 +493,13 @@ impl HttpTab {
             KeyCode::Char('I') => self.start_import(),
             KeyCode::Char('X') => self.start_export(),
             KeyCode::Char('R') => self.refresh_cursor_collection(),
+            // A collection / folder: `Enter` runs it (after y/n), `e`
+            // edits what its requests inherit. A request keeps `Enter`.
+            KeyCode::Enter => match self.cursor_target() {
+                Some(t @ (TreeTarget::Collection(_) | TreeTarget::Folder(..))) => self.ask_run(t),
+                _ => return false,
+            },
+            KeyCode::Char('e') => self.start_settings_edit(),
             _ => return false,
         }
         true
@@ -821,6 +829,10 @@ impl HttpTab {
                         *f = n;
                     }
                 }
+                c.folder_settings = std::mem::take(&mut c.folder_settings)
+                    .into_iter()
+                    .map(|(f, s)| (moved(&f).unwrap_or(f), s))
+                    .collect();
                 for r in c.requests.iter_mut() {
                     if let Some(n) = moved(&r.folder) {
                         r.folder = n;
@@ -1012,6 +1024,7 @@ impl HttpTab {
                 let before = c.requests.len();
                 c.requests.retain(|r| !inside(&r.folder));
                 c.folders.retain(|f| !inside(f));
+                c.folder_settings.retain(|f, _| !inside(f));
                 let gone = before - c.requests.len();
                 self.restore_refs(keys, &|k| k);
                 self.save_or_status(col);
@@ -1187,7 +1200,7 @@ impl HttpTab {
                 let result = import::bruno::read_folder(&path).map(|mut imp| {
                     let mut lines = std::mem::take(&mut imp.notes);
                     lines.extend(import::merge_envs(&store, &imp.envs));
-                    (imp, lines)
+                    Box::new((imp, lines))
                 });
                 let _ = tx.send(TreeIo::Refreshed {
                     name: name2,
@@ -1234,7 +1247,8 @@ impl HttpTab {
     pub(crate) fn drain_tree(&mut self) -> bool {
         // A form, the picker and the delete question hold row indexes: a
         // reload or a refresh merge waits until they close.
-        let held = self.tree.captures() || matches!(self.prompt, Some(Prompt::TreeDelete(_)));
+        let held = self.tree.captures()
+            || matches!(self.prompt, Some(Prompt::TreeDelete(_) | Prompt::Run(_)));
         let mut changed = false;
         while let Ok(msg) = self.tree.rx.try_recv() {
             changed = true;
@@ -1279,7 +1293,10 @@ impl HttpTab {
                         continue;
                     }
                     match result {
-                        Ok((imp, lines)) => self.merge_refresh(&name, imp, &lines, started),
+                        Ok(b) => {
+                            let (imp, lines) = *b;
+                            self.merge_refresh(&name, imp, &lines, started)
+                        }
                         Err(e) => self
                             .set_status(format!("refresh {name} failed: {e}"), StatusKind::Error),
                     }

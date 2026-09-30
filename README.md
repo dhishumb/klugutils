@@ -722,6 +722,33 @@ an OpenAPI 3 file, detected by content. A Bruno folder can stay
 when its files change, and kludge never writes into it - `X` exports a
 collection to a new Bruno folder.
 
+**Inheritance.** A collection and each folder carry auth, headers and
+vars their requests inherit: `e` on one in the tree edits them as
+`.bru` text (a Bruno folder's `collection.bru` / `folder.bru` import
+them). A request whose auth is `Inherit` uses the innermost folder's,
+else the collection's; inherited headers go out unless the request sets
+the same name; folder vars sit between the collection's and the
+profile's. The request pane shows what is inherited dimmed, `(from
+<folder>)`.
+
+**Checks and the runner.** The `Assert` sub-tab holds one check per
+line - `status == 200`, `time < 500ms`, `body.items[0].id exists`,
+`headers.x-id matches ^\d+$` - run with every response (the status line
+says `checks 3/4`). `Enter` on a folder or collection (then `y`) runs its
+requests in order and shows a pass / fail table with the total time;
+`Esc` cancels, `gr` reopens the results (the last 20 runs are kept).
+
+**cURL and response tools.** `yc` copies the request as a `curl` command
+(vars and secrets resolved); a `curl` pasted into the URL field fills
+the request, and `kludge http import --curl '<cmd>'` adds one to a
+`curl` collection. In the response: `.` narrows JSON to a path
+(`.data.items[0]`), `x` puts the value on the line into a profile var,
+`e` saves the response as a named example and `D` diffs the current one
+against it. Chunked and SSE bodies render as they arrive (an elapsed
+counter; `Esc` stops). A profile's `[http]` part can set `_timeout_ms`,
+`_redirects`, `_proxy` and `_tls_verify` for every request. Scripts stay
+external: `node` / `python3` from `$PATH`.
+
 Collections, history, and OAuth tokens persist into LanceDB under
 `http/*` tables. `{{KEY}}` resolves from the terminal's **HTTP
 profile** - its `[http]` part, then its `[env]` part - falling back to

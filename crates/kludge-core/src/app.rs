@@ -3708,6 +3708,68 @@ mod glyph_guard_tests {
             assert!(screen_text(&buf).contains("save response body"));
             out.push(("http:save-response-form".into(), buf));
             press(&mut app, KeyCode::Esc, NONE);
+
+            // HTTP-maturity pass 3: the example diff, a streaming body, the
+            // Assert sub-tab and the runner's table.
+            let changed = body.replace("\"item 4\"", "\"item four\"");
+            let tab = app.tabs[http].as_any_mut().unwrap();
+            let h = tab.downcast_mut::<HttpTab>().unwrap();
+            h.show_diff_sample(&changed);
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("diff: example sample") && t.contains("@@ -"),
+                "{t}"
+            );
+            out.push(("http:example-diff".into(), buf));
+            press(&mut app, KeyCode::Char('q'), NONE);
+            let tab = app.tabs[http].as_any_mut().unwrap();
+            let h = tab.downcast_mut::<HttpTab>().unwrap();
+            h.show_stream(
+                vec![("content-type".into(), "text/event-stream".into())],
+                &[
+                    "event: tick\ndata: {\"n\":1}\n\n",
+                    "event: tick\ndata: {\"n\":2}\n\n",
+                ],
+            );
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("streaming 200") && t.contains("2 event(s)") && t.contains("Esc stops"),
+                "{t}"
+            );
+            out.push(("http:streaming-response".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('q'), NONE);
+            let tab = app.tabs[http].as_any_mut().unwrap();
+            let h = tab.downcast_mut::<HttpTab>().unwrap();
+            h.show_response(
+                200,
+                vec![("content-type".into(), "application/json".into())],
+                &body,
+            );
+            h.show_checks(
+                "# smoke\nstatus == 200\nbody.items[0].id exists\nheaders.x-request-id exists\ntime < 500ms",
+            );
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("last response: 3/4 passed") && t.contains("FAIL"),
+                "{t}"
+            );
+            out.push(("http:assert-subtab".into(), buf));
+            let tab = app.tabs[http].as_any_mut().unwrap();
+            let h = tab.downcast_mut::<HttpTab>().unwrap();
+            h.show_run_sample("pf");
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("1 passed 1 failed")
+                    && t.contains("PASS")
+                    && t.contains("x status == 200"),
+                "{t}"
+            );
+            out.push(("http:runner-table".into(), buf));
             press(&mut app, KeyCode::Char('q'), NONE);
         }
 

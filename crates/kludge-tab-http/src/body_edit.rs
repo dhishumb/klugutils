@@ -26,6 +26,8 @@ use crate::{BodyKind, EditTarget, HttpTab, ScriptLang, StatusKind, json};
 /// An open multi-line field editor.
 pub(crate) struct BodyEdit {
     pub target: EditTarget,
+    /// `EditTarget::Inherited`: whose settings these are.
+    pub settings: Option<crate::inherit::SettingsFor>,
     pub buffer: Box<Buffer>,
     /// The field holds JSON: `:w` validates it.
     pub json: bool,
@@ -64,6 +66,7 @@ impl HttpTab {
             EditTarget::BodyVariables => &self.body_variables,
             EditTarget::PreScript => &self.pre_script,
             EditTarget::PostScript => &self.post_script,
+            EditTarget::Asserts => &self.asserts,
             _ => return None,
         })
     }
@@ -74,6 +77,7 @@ impl HttpTab {
             EditTarget::BodyVariables => &mut self.body_variables,
             EditTarget::PreScript => &mut self.pre_script,
             EditTarget::PostScript => &mut self.post_script,
+            EditTarget::Asserts => &mut self.asserts,
             _ => return None,
         })
     }
@@ -92,6 +96,8 @@ impl HttpTab {
             EditTarget::BodyVariables => ("json", true, "variables"),
             EditTarget::PreScript => (lang_ext(self.pre_lang), false, "pre-request"),
             EditTarget::PostScript => (lang_ext(self.post_lang), false, "post-response"),
+            EditTarget::Asserts => ("txt", false, "checks"),
+            EditTarget::Inherited => ("bru", false, "settings"),
             _ => ("txt", false, "field"),
         }
     }
@@ -109,9 +115,35 @@ impl HttpTab {
         buffer.syntax_ext = Some(ext.to_string());
         self.body_edit = Some(BodyEdit {
             target,
+            settings: None,
             buffer,
             json,
             ext,
+        });
+    }
+
+    /// The tree's `e`: a collection's / folder's settings as `.bru` text.
+    pub(crate) fn open_settings_editor(
+        &mut self,
+        target: crate::inherit::SettingsFor,
+        text: String,
+    ) {
+        let label = if target.folder.is_empty() {
+            target.col.clone()
+        } else {
+            format!("{}/{}", target.col, target.folder)
+        };
+        let mut buffer = Box::new(Buffer::scratch_host_persisted(
+            format!("[{label} settings.bru]"),
+            text,
+        ));
+        buffer.syntax_ext = Some("txt".to_string());
+        self.body_edit = Some(BodyEdit {
+            target: EditTarget::Inherited,
+            settings: Some(target),
+            buffer,
+            json: false,
+            ext: "bru",
         });
     }
 
@@ -180,6 +212,25 @@ impl HttpTab {
     /// dirty when it changed), validated when it is JSON.
     fn body_edit_write(&mut self, mut ed: BodyEdit, close: bool) {
         let text = ed.buffer.text();
+        if let Some(set) = ed.settings.clone() {
+            match self.apply_settings_text(&set, &text) {
+                Ok(msg) => {
+                    self.set_status(msg, StatusKind::Info);
+                    if close {
+                        return;
+                    }
+                    ed.buffer.original_text = text;
+                    ed.buffer.dirty = false;
+                    ed.buffer.set_status_info("saved");
+                }
+                Err(why) => {
+                    ed.buffer.status = Some((why.clone(), BufStatus::Error));
+                    self.set_status(why, StatusKind::Error);
+                }
+            }
+            self.body_edit = Some(ed);
+            return;
+        }
         let target = ed.target;
         let changed = self.field_text(target).is_some_and(|t| t != text);
         if let Some(f) = self.field_mut(target) {

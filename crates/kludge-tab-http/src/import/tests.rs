@@ -119,7 +119,7 @@ fn bruno_folder_imports_tree_bodies_headers_and_profile_vars() {
         "{}",
         create.notes
     );
-    assert_eq!(create.auth.kind, AuthKind::None, "inherit: none for now");
+    assert_eq!(create.auth.kind, AuthKind::Inherit, "auth: inherit");
     assert!(
         rep.lines.iter().any(|l| l.contains("1 request(s) inherit")),
         "{:?}",
@@ -523,4 +523,116 @@ fn probe_bruno_import_and_refresh_of_200_requests() {
     assert!(mi < std::time::Duration::from_millis(200), "import {mi:?}");
     assert!(mr < std::time::Duration::from_millis(100), "refresh {mr:?}");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Pass 3: `collection.bru` / `folder.bru` auth, headers and vars land as
+/// the collection's and the folder's settings; `auth: inherit` requests
+/// resolve through them (innermost wins; a request's own header wins by
+/// name); an export writes them back and re-reads equal.
+#[test]
+fn bruno_collection_and_folder_settings_are_inherited() {
+    use crate::inherit;
+    let kv = store();
+    let dir = scratch_dir("bruno-inherit").join("inherit-api");
+    copy_dir(&fixture("bruno-inherit"), &dir);
+    let rep = import_into_store(&kv, &dir, false).unwrap();
+    assert!(
+        rep.lines.iter().any(|l| l.contains("2 request(s) inherit")),
+        "{:?}",
+        rep.lines
+    );
+    assert!(
+        !rep.lines.iter().any(|l| l.contains("not imported")),
+        "{:?}",
+        rep.lines
+    );
+    let c = load_collections(&*kv).remove(0);
+    // The collection level.
+    assert_eq!(c.auth.kind, AuthKind::Bearer);
+    assert_eq!(c.auth.bearer_token, "{{token}}");
+    let hk: Vec<(&str, &str, bool)> = c
+        .headers
+        .iter()
+        .map(|h| (h.key.as_str(), h.value.as_str(), h.enabled))
+        .collect();
+    assert_eq!(
+        hk,
+        vec![
+            ("X-Team", "core", true),
+            ("X-Env", "{{env}}", true),
+            ("X-Off", "1", false)
+        ]
+    );
+    let vars: Vec<(&str, &str)> = c
+        .vars
+        .iter()
+        .map(|v| (v.key.as_str(), v.value.as_str()))
+        .collect();
+    assert_eq!(vars, vec![("baseUrl", "http://api.test"), ("env", "dev")]);
+    // The folder level.
+    let f = c.folder_settings.get("users").expect("users/folder.bru");
+    assert_eq!(f.auth.kind, AuthKind::Basic);
+    assert_eq!(
+        (
+            f.auth.basic_username.as_str(),
+            f.auth.basic_password.as_str()
+        ),
+        ("ada", "{{pw}}")
+    );
+    assert_eq!(f.headers.len(), 2);
+    assert_eq!(f.vars[0].key, "pw");
+
+    // Requests: inherit / none / inherit at the root.
+    let list = req(&c, "list");
+    let me = req(&c, "me");
+    let ping = req(&c, "ping");
+    assert_eq!(
+        (list.auth.kind, me.auth.kind, ping.auth.kind),
+        (AuthKind::Inherit, AuthKind::None, AuthKind::Inherit)
+    );
+    let (headers, auth) = inherit::effective(Some(&c), &list.folder, &list.headers, &list.auth);
+    assert_eq!(
+        auth.kind,
+        AuthKind::Basic,
+        "the folder's auth beats the collection's"
+    );
+    let h: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|h| (h.key.as_str(), h.value.as_str()))
+        .collect();
+    assert_eq!(
+        h,
+        vec![
+            ("X-Env", "{{env}}"),
+            ("X-Folder", "users"),
+            ("X-Team", "users-team")
+        ]
+    );
+    let (headers, auth) = inherit::effective(Some(&c), &ping.folder, &ping.headers, &ping.auth);
+    assert_eq!(auth.kind, AuthKind::Bearer, "the collection's at the root");
+    let h: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|h| (h.key.as_str(), h.value.as_str()))
+        .collect();
+    assert_eq!(h, vec![("X-Env", "{{env}}"), ("X-Team", "mine")]);
+    assert_eq!(
+        inherit::effective(Some(&c), &me.folder, &me.headers, &me.auth)
+            .1
+            .kind,
+        AuthKind::None,
+        "an explicit none stays none"
+    );
+    let v = inherit::vars_for(&c, "users");
+    assert_eq!(v.last().unwrap(), &("pw".to_string(), "s3cret".to_string()));
+    assert_eq!(inherit::auth_for(&c, "users").unwrap().1, "users");
+
+    // Export writes collection.bru / folder.bru with them; a re-read agrees.
+    let out = scratch_dir("bruno-inherit-export").join("out");
+    bruno::export_folder(&c, &out).unwrap();
+    let again = bruno::read_folder(&out).unwrap().collection;
+    assert_eq!(again.auth, c.auth);
+    assert_eq!(again.headers, c.headers);
+    assert_eq!(again.vars, c.vars);
+    assert_eq!(again.folder_settings, c.folder_settings);
+    assert_eq!(req(&again, "list").auth.kind, AuthKind::Inherit);
 }

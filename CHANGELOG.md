@@ -4,6 +4,64 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **HTTP tab: cURL both ways.** `yc` copies the request as a `curl`
+  command - what a send puts on the wire: `{{KEY}}` and secrets
+  resolved, inherited headers and auth, the jar's cookies, the profile's
+  connection keys (`-k`, `-x`, `--max-time`). A `curl ...` pasted into
+  the URL field fills the whole request (`-F` parts now read too);
+  `kludge http import --curl '<cmd>'` (or `--curl -`, or a file holding
+  one) adds it to a `curl` collection, named `METHOD /path`.
+- **HTTP tab: inheritance.** A collection and each folder carry auth,
+  headers and vars. A request's new `Inherit` auth uses the innermost
+  folder's, else the collection's; inherited headers are sent unless the
+  request sets the name; vars resolve collection < folders (outer to
+  inner) < `shared` < the active profile. The request pane shows them
+  dimmed `(from <folder>)`. `e` on a collection / folder row edits them
+  as `.bru` text. The Bruno import reads `collection.bru` /
+  `folder.bru` (auth, headers, vars) and `auth: inherit`, which pass 1
+  only logged; export writes them back.
+- **HTTP tab: assertions and the runner.** An `Assert` sub-tab: one
+  check per line (`subject op [value]`: `status`, `time`, `size`,
+  `body`, `body.path`, `headers.<name>`; `==` `!=` `<` `<=` `>` `>=`
+  `contains` `!contains` `matches` `!matches` `exists` `!exists`), run
+  on the send worker; each line shows ok / FAIL and the status line
+  `checks n/m`. `Enter` on a folder or collection in the tree (then `y`;
+  `l` / `o` still fold) runs its requests in tree order on a worker - a
+  script's `set_vars` reach the next step - with a pass / fail table and
+  the total time; `Esc` cancels, `H` / `L` walk the kept runs (20 per
+  session), `gr` reopens, `Enter` opens a step's request.
+- **HTTP tab: response tools.** `.` a JSON path filter line
+  (`.data.items[0]`, source key order kept, laid out on a worker); `x`
+  extracts the JSON value on the line into a profile var (form: key,
+  value, http / env); `e` saves the response as a named example on the
+  request (up to 2 MB); `D` diffs the response against the newest
+  example (a unified diff with hunks, `n` / `N`, `<` / `>` other
+  examples) on a worker.
+- **HTTP tab: streaming.** A `text/event-stream` body, or a chunked one
+  still arriving after 300 ms, renders as it arrives with an elapsed
+  counter, bytes and SSE event count; the cursor follows the tail. `Esc`
+  stops it and keeps what arrived. An event stream has no body deadline.
+- **HTTP tab: per-profile connection settings.** `_timeout_ms`,
+  `_redirects` (`true` / `false` / N), `_proxy` and `_tls_verify` in a
+  profile's `[http]` part (the active one, else `shared`) override every
+  request's Settings; the Settings sub-tab says what the profile sets.
+
+### Changed
+
+- **HTTP tab:** one reqwest client per connection setting, reused
+  across sends (it used to be built per send: ~0.1 s in a debug build,
+  seconds the first time - the TLS root store). The timeout now bounds
+  the headers and the body from when the request goes out, not the
+  client build; an SSE body has no deadline.
+- **HTTP tab:** `Enter` on a collection or folder in the tree runs it
+  (after `y`); `l` / `o` fold as before. The auth kinds cycle `None ->
+  Inherit -> Bearer -> ...`; new requests (`n`) still start at `None`
+  unless imported with `inherit`.
+
 ## [3.13.0] — 2026-09-30
 
 ### Added

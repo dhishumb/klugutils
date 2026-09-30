@@ -43,6 +43,7 @@ macro_rules! request_of {
             post_script: $s.post_script.clone(),
             pre_lang: $s.pre_lang,
             post_lang: $s.post_lang,
+            asserts: $s.asserts.clone(),
             ..$crate::SavedRequest::default()
         }
     };
@@ -80,15 +81,25 @@ macro_rules! fill_from_request {
         $d.post_script = r.post_script.clone();
         $d.pre_lang = r.pre_lang;
         $d.post_lang = r.post_lang;
+        $d.asserts = r.asserts.clone();
     }};
 }
 
+mod asserts;
 mod body_edit;
 mod coll_vars;
+mod conn;
+mod curl;
+#[cfg(test)]
+mod extras_tests;
 pub mod import;
+mod inherit;
 mod json;
 mod profiles;
+mod resp_tools;
 mod response;
+mod runner;
+mod stream;
 mod tabs;
 #[cfg(test)]
 mod test_support;
@@ -96,13 +107,16 @@ mod tree;
 use profiles::{ProfFocus, ProfIo, SideView};
 use tree::{TreeState, TreeTarget};
 
-const REQUEST_TABS: &[&str] = &["Params", "Headers", "Body", "Auth", "Settings", "Scripts"];
+const REQUEST_TABS: &[&str] = &[
+    "Params", "Headers", "Body", "Auth", "Settings", "Scripts", "Assert",
+];
 const RESPONSE_TABS: &[&str] = &["Body", "Headers", "Cookies", "Logs"];
 /// The `g` prefix's second keys (the which-key sheet).
 const G_CHORDS: &[(&str, &str)] = &[
     ("g t", "next request tab"),
     ("g T", "previous request tab"),
     ("g g", "top (the pane's g)"),
+    ("g r", "the runner's results"),
 ];
 const METHODS: &[&str] =
     &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "WS"];
@@ -152,6 +166,7 @@ macro_rules! with_http_slot_fields {
             ; post_script: take
             ; pre_lang: copy
             ; post_lang: copy
+            ; asserts: take
             ; current: opt
             ; dirty: copy
             ; edit_target: opt
@@ -179,6 +194,7 @@ macro_rules! with_http_slot_fields {
             ; resp_view: take
             ; script_logs: take
             ; send_rx: opt
+            ; send_abort: opt
             ; oauth_rx: opt
         }
     };
@@ -386,6 +402,29 @@ pub struct SavedRequest {
     /// The content hash of `source_path` when it was last read.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_hash: String,
+    /// The Assert sub-tab: one check per line (`status == 200`, ...;
+    /// grammar in `asserts.rs`). `#` lines and blank lines are skipped.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asserts: String,
+    /// Responses saved with `e` in the response pane, oldest first
+    /// (`D` diffs the current response against one).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<Example>,
+}
+
+/// A response saved as a named example on its request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct Example {
+    pub name: String,
+    #[serde(default)]
+    pub status: u16,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub body: String,
+    /// Unix seconds.
+    #[serde(default)]
+    pub saved_at: i64,
 }
 
 fn default_timeout_ms() -> u64 { 30_000 }
@@ -490,6 +529,14 @@ pub struct Auth {
     pub oauth: OAuth2State,
 }
 
+impl Auth {
+    /// No auth of its own to give (`None` or `Inherit`): a folder or
+    /// collection with this passes its parent's through.
+    pub fn is_unset(&self) -> bool {
+        matches!(self.kind, AuthKind::None | AuthKind::Inherit)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct OAuth2State {
     #[serde(default)]
@@ -557,6 +604,9 @@ impl OAuthGrant {
 pub enum AuthKind {
     #[default]
     None,
+    /// Use the innermost folder's auth, else the collection's (see
+    /// `inherit.rs`); none when neither sets one.
+    Inherit,
     Bearer,
     Basic,
     ApiKey,
@@ -567,6 +617,7 @@ impl AuthKind {
     fn label(self) -> &'static str {
         match self {
             Self::None => "None",
+            Self::Inherit => "Inherit",
             Self::Bearer => "Bearer",
             Self::Basic => "Basic",
             Self::ApiKey => "API key",
@@ -575,7 +626,8 @@ impl AuthKind {
     }
     fn next(self) -> Self {
         match self {
-            Self::None => Self::Bearer,
+            Self::None => Self::Inherit,
+            Self::Inherit => Self::Bearer,
             Self::Bearer => Self::Basic,
             Self::Basic => Self::ApiKey,
             Self::ApiKey => Self::OAuth2,
@@ -585,7 +637,8 @@ impl AuthKind {
     fn prev(self) -> Self {
         match self {
             Self::None => Self::OAuth2,
-            Self::Bearer => Self::None,
+            Self::Inherit => Self::None,
+            Self::Bearer => Self::Inherit,
             Self::Basic => Self::Bearer,
             Self::ApiKey => Self::Basic,
             Self::OAuth2 => Self::ApiKey,
@@ -632,6 +685,16 @@ pub struct Collection {
     /// not linked.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub linked_path: String,
+    /// Auth every request set to `Inherit` gets unless a folder sets one.
+    #[serde(default, skip_serializing_if = "Auth::is_unset")]
+    pub auth: Auth,
+    /// Headers every request gets unless it (or a folder) sets the name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<KvPair>,
+    /// Per folder (by path): the auth, headers and vars its requests
+    /// inherit (`inherit.rs`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub folder_settings: BTreeMap<String, inherit::FolderSettings>,
 }
 
 impl Collection {
@@ -734,29 +797,31 @@ enum Prompt {
     TreeDelete(TreeTarget),
     /// `x` on a request tab with unsaved edits (y / n).
     CloseTab,
+    /// `Enter` on a collection / folder: run its requests (y / n).
+    Run(TreeTarget),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum KvWhich {
     Headers,
     Params,
     Form,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum KvColumn {
     Key,
     Value,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MultipartColumn {
     Name,
     Value,
     ContentType,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum OAuthField {
     Grant,
     TokenUrl,
@@ -839,7 +904,7 @@ fn oauth_visible_fields(grant: OAuthGrant) -> Vec<OAuthField> {
     v
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EditTarget {
     Url,
     Body,
@@ -865,6 +930,11 @@ enum EditTarget {
     OAuth(OAuthField),
     SettingsTimeout,
     SettingsMaxRedirects,
+    /// The Assert sub-tab's checks (the vim buffer).
+    Asserts,
+    /// A collection's / folder's inherited settings (the tree's `e`; the
+    /// buffer knows which, `BodyEdit::settings`).
+    Inherited,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -901,11 +971,17 @@ struct DoneResponse {
     size_bytes: usize,
     /// The body laid out for the view (built on the send worker).
     doc: Arc<response::RespDoc>,
+    /// The Assert sub-tab's checks, run on the send worker.
+    checks: Vec<asserts::Outcome>,
+    /// `Esc` stopped a streamed body: what arrived is all there is.
+    stopped: bool,
 }
 
 enum ResponseState {
     None,
     Pending { method: String, url: String },
+    /// A chunked / SSE body arriving (`stream.rs`).
+    Streaming(stream::Streaming),
     Done(DoneResponse),
     Error(String),
 }
@@ -932,6 +1008,16 @@ struct ScriptLogs {
 }
 
 enum SendMsg {
+    /// A streamed response's status and headers (the body follows).
+    Head {
+        status: u16,
+        status_text: String,
+        headers: Vec<(String, String)>,
+        /// When the send started (the elapsed counter's zero).
+        started: Instant,
+    },
+    /// More of a streamed body.
+    Chunk(String),
     Done {
         response: DoneResponse,
         pre_log: ScriptOutput,
@@ -1033,6 +1119,8 @@ pub struct HttpTab {
     post_script: String,
     pre_lang: ScriptLang,
     post_lang: ScriptLang,
+    /// The Assert sub-tab's text (one check per line).
+    asserts: String,
     current: Option<SidebarRef>,
     dirty: bool,
 
@@ -1069,7 +1157,15 @@ pub struct HttpTab {
     resp_view: response::RespView,
     script_logs: ScriptLogs,
     send_rx: Option<mpsc::Receiver<SendMsg>>,
+    /// The send's task, so `Esc` can stop a streamed body.
+    send_abort: Option<tokio::task::AbortHandle>,
     oauth_rx: Option<mpsc::Receiver<OAuthMsg>>,
+
+    /// Folder / collection runs (`Enter` on one in the tree) and their
+    /// kept results.
+    runner: runner::Runner,
+    /// What `resp_form`'s Enter does.
+    resp_form_kind: resp_tools::RespFormKind,
 
     /// A multi-line field open in the vim buffer (over the request pane).
     body_edit: Option<body_edit::BodyEdit>,
@@ -1172,6 +1268,7 @@ struct RequestSlot {
     post_script: String,
     pre_lang: ScriptLang,
     post_lang: ScriptLang,
+    asserts: String,
     current: Option<SidebarRef>,
     dirty: bool,
     edit_target: Option<EditTarget>,
@@ -1199,6 +1296,7 @@ struct RequestSlot {
     resp_view: response::RespView,
     script_logs: ScriptLogs,
     send_rx: Option<mpsc::Receiver<SendMsg>>,
+    send_abort: Option<tokio::task::AbortHandle>,
     oauth_rx: Option<mpsc::Receiver<OAuthMsg>>,
 }
 
@@ -1279,6 +1377,7 @@ impl HttpTab {
             post_script: String::new(),
             pre_lang: ScriptLang::Js,
             post_lang: ScriptLang::Js,
+            asserts: String::new(),
             current: None,
             dirty: false,
             sidebar_cursor: 0,
@@ -1305,7 +1404,10 @@ impl HttpTab {
             resp_view: response::RespView::default(),
             script_logs: ScriptLogs::default(),
             send_rx: None,
+            send_abort: None,
             oauth_rx: None,
+            runner: runner::Runner::new(),
+            resp_form_kind: resp_tools::RespFormKind::Save,
             body_edit: None,
             resp_form: None,
             resp_io: None,
@@ -1369,6 +1471,10 @@ impl HttpTab {
     /// last slot is never actually removed — it just resets to
     /// `default()` so the empty state still works.
     fn close_active_slot(&mut self) {
+        // A send still going (a stream) goes with its tab.
+        if let Some(h) = self.send_abort.take() {
+            h.abort();
+        }
         if self.slots.len() <= 1 {
             // Last slot — reset instead of remove so the tab still
             // has a slot to live in.
@@ -1420,7 +1526,112 @@ impl HttpTab {
             elapsed_ms: 0,
             size_bytes: body.len(),
             doc,
+            checks: Vec::new(),
+            stopped: false,
         });
+    }
+
+    /// The Assert sub-tab's `text`, run against the response on show (as a
+    /// send would on its worker). For kludge-core's glyph guard.
+    #[doc(hidden)]
+    pub fn show_checks(&mut self, text: &str) {
+        self.asserts = text.to_string();
+        if let ResponseState::Done(d) = &mut self.response {
+            d.checks = asserts::run(
+                text,
+                &asserts::Resp {
+                    status: d.status,
+                    time_ms: d.elapsed_ms,
+                    size: d.size_bytes,
+                    headers: &d.headers,
+                    body: &d.body,
+                },
+            );
+        }
+        self.focused = Pane::Request;
+        self.request_tab = REQUEST_TABS
+            .iter()
+            .position(|t| *t == "Assert")
+            .unwrap_or(0);
+    }
+
+    /// A streamed response with `chunks` arrived so far (nothing sent).
+    /// For kludge-core's glyph guard.
+    #[doc(hidden)]
+    pub fn show_stream(&mut self, headers: Vec<(String, String)>, chunks: &[&str]) {
+        self.stream_head(200, "OK".into(), headers, Instant::now());
+        for c in chunks {
+            self.stream_chunk(c);
+        }
+    }
+
+    /// A finished run of the active collection's requests with `states`
+    /// (`p` pass, `f` a failed check, `e` an error), nothing sent. For
+    /// kludge-core's glyph guard.
+    #[doc(hidden)]
+    pub fn show_run_sample(&mut self, states: &str) {
+        let Some(c) = self.collections.first() else {
+            return;
+        };
+        let mut rows = Vec::new();
+        for (r, st) in c.requests.iter().zip(states.chars()) {
+            let (state, status, error, checks) = match st {
+                'p' => (
+                    runner::RowState::Pass,
+                    Some(200),
+                    None,
+                    vec![asserts::Outcome {
+                        line: "status == 200".into(),
+                        pass: true,
+                        detail: String::new(),
+                    }],
+                ),
+                'f' => (
+                    runner::RowState::Fail,
+                    Some(500),
+                    None,
+                    vec![asserts::Outcome {
+                        line: "status == 200".into(),
+                        pass: false,
+                        detail: "got 500".into(),
+                    }],
+                ),
+                _ => (
+                    runner::RowState::Error,
+                    None,
+                    Some("request: connection refused".to_string()),
+                    Vec::new(),
+                ),
+            };
+            rows.push(runner::RunRow {
+                name: r.name.clone(),
+                method: r.method.clone(),
+                key: (c.name.clone(), r.folder.clone(), r.name.clone()),
+                state,
+                status,
+                ms: 42,
+                checks,
+                error,
+            });
+        }
+        self.runner.show_sample(c.name.clone(), rows);
+    }
+
+    /// The response diffed against an example body `old` (laid out here,
+    /// not on a worker). For kludge-core's glyph guard.
+    #[doc(hidden)]
+    pub fn show_diff_sample(&mut self, old: &str) {
+        let Some(new) = self.base_doc() else { return };
+        let old =
+            response::RespDoc::build(old, &[("content-type".into(), "application/json".into())]);
+        let d = resp_tools::diff_docs(
+            &old.text,
+            &new.text,
+            "example sample (status 200)",
+            "current (status 200)",
+        );
+        self.resp_view.diff = Some(resp_tools::DiffView::ready("sample", d));
+        self.focused = Pane::Response;
     }
 
     fn flat_rows(&self) -> Vec<SidebarRow> {
@@ -1777,47 +1988,7 @@ impl HttpTab {
             }
         };
 
-        // Apply to the editor.
-        self.method_idx = METHODS
-            .iter()
-            .position(|m| m.eq_ignore_ascii_case(&parsed.method))
-            .unwrap_or(0);
-        self.url = parsed.url;
-        self.params = parsed.params;
-        self.headers = parsed.headers;
-        if let Some(body) = parsed.body {
-            self.body_kind = parsed.body_kind.unwrap_or(BodyKind::Raw);
-            self.body = body;
-            if let Some(ct) = parsed.body_content_type {
-                self.body_content_type = ct;
-            }
-        }
-        if let Some(form) = parsed.body_form {
-            self.body_kind = BodyKind::Form;
-            self.body_form = form;
-        }
-        if let (Some(u), Some(p)) = (parsed.basic_user, parsed.basic_pass) {
-            self.auth.kind = AuthKind::Basic;
-            self.auth.basic_username = u;
-            self.auth.basic_password = p;
-        }
-        if let Some(t) = parsed.timeout_ms {
-            self.timeout_ms = t;
-        }
-        if parsed.follow_redirects {
-            self.follow_redirects = true;
-        }
-        self.dirty = true;
-        self.set_status(
-            format!(
-                "curl imported | {} {} | {} header(s) | {} param(s)",
-                METHODS[self.method_idx],
-                if self.url.is_empty() { "(no url)" } else { self.url.as_str() },
-                self.headers.len(),
-                self.params.len()
-            ),
-            StatusKind::Info,
-        );
+        self.apply_curl(parsed);
     }
 
     fn submit_prompt(&mut self) {
@@ -1960,6 +2131,7 @@ impl HttpTab {
             }
             Prompt::TreeDelete(t) => self.tree_delete(t),
             Prompt::CloseTab => self.close_tab_now(),
+            Prompt::Run(t) => self.start_run(t),
         }
     }
 
@@ -1994,6 +2166,11 @@ impl HttpTab {
             return;
         }
 
+        if self.runner.view.is_some() {
+            self.run_view_key(key.code);
+            return;
+        }
+
         if let Some(target) = self.edit_target {
             self.handle_edit_key(target, key.code);
             return;
@@ -2004,8 +2181,8 @@ impl HttpTab {
             return;
         }
 
-        // A `/` query being typed in the response view owns the keys.
-        if self.resp_view.input.is_some() {
+        // A `/` query or a `.` filter being typed owns the keys.
+        if self.resp_view.input.is_some() || self.resp_view.filter_input.is_some() {
             self.resp_key(*key);
             return;
         }
@@ -2019,6 +2196,7 @@ impl HttpTab {
             match key.code {
                 KeyCode::Char('t') => return self.cycle_tab(1),
                 KeyCode::Char('T') => return self.cycle_tab(-1),
+                KeyCode::Char('r') => return self.open_runs(),
                 KeyCode::Esc => return,
                 KeyCode::Char('g') => {
                     self.route_key(*key);
@@ -2040,6 +2218,10 @@ impl HttpTab {
     /// One key past the popups, editors and prefixes: the sidebar views,
     /// the tab's globals, then the focused pane.
     fn route_key(&mut self, key: KeyEvent) {
+        // `Esc` stops a streamed body from any pane.
+        if key.code == KeyCode::Esc && self.stop_stream() {
+            return;
+        }
         if self.dd_pending {
             self.dd_pending = false;
             if matches!(key.code, KeyCode::Char('d')) {
@@ -2074,6 +2256,10 @@ impl HttpTab {
                 }
                 KeyCode::Char('q') => {
                     self.copy_url_part(UrlPart::Query);
+                    return;
+                }
+                KeyCode::Char('c') => {
+                    self.copy_as_curl();
                     return;
                 }
                 _ => {} // fall through; non-yank key cancels the chord
@@ -2234,6 +2420,11 @@ impl HttpTab {
                 "Auth" => self.handle_auth_normal(code),
                 "Settings" => self.handle_settings_normal(code),
                 "Scripts" => self.handle_scripts_normal_key(code),
+                "Assert" => {
+                    if matches!(code, KeyCode::Char('e') | KeyCode::Enter) {
+                        self.start_edit(EditTarget::Asserts);
+                    }
+                }
                 _ => {}
             },
         }
@@ -2509,7 +2700,7 @@ impl HttpTab {
             return;
         }
         let n_fields = match self.auth.kind {
-            AuthKind::None => 0,
+            AuthKind::None | AuthKind::Inherit => 0,
             AuthKind::Bearer => 1,
             AuthKind::Basic => 2,
             AuthKind::ApiKey => 3,
@@ -2741,6 +2932,7 @@ impl HttpTab {
                 | EditTarget::BodyVariables
                 | EditTarget::PreScript
                 | EditTarget::PostScript
+                | EditTarget::Asserts
         ) {
             self.open_body_editor(target);
             return;
@@ -2769,7 +2961,10 @@ impl HttpTab {
             EditTarget::AuthApiKeyName => self.auth.api_key_name.as_str(),
             EditTarget::AuthApiKeyValue => self.auth.api_key_value.as_str(),
             EditTarget::OAuth(f) => self.oauth_field_buf(f)?.as_str(),
-            EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => return None,
+            EditTarget::SettingsTimeout
+            | EditTarget::SettingsMaxRedirects
+            | EditTarget::Asserts
+            | EditTarget::Inherited => return None,
             EditTarget::KvCell { which, row, column } => {
                 self.kv_cell_buf(which, row, column)?.as_str()
             }
@@ -2816,7 +3011,10 @@ impl HttpTab {
             EditTarget::AuthApiKeyName => self.auth.api_key_name.len(),
             EditTarget::AuthApiKeyValue => self.auth.api_key_value.len(),
             EditTarget::OAuth(f) => self.oauth_field_buf(f).map(|s| s.len()).unwrap_or(0),
-            EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => 0,
+            EditTarget::SettingsTimeout
+            | EditTarget::SettingsMaxRedirects
+            | EditTarget::Asserts
+            | EditTarget::Inherited => 0,
             EditTarget::KvCell { which, row, column } => self
                 .kv_cell_buf(which, row, column)
                 .map(|s| s.len())
@@ -2940,6 +3138,8 @@ impl HttpTab {
             EditTarget::OAuth(_) => self.edit_oauth_field(code),
             EditTarget::SettingsTimeout => self.edit_settings_number(code, true),
             EditTarget::SettingsMaxRedirects => self.edit_settings_number(code, false),
+            // In the vim buffer, never the one-line editor.
+            EditTarget::Asserts | EditTarget::Inherited => self.edit_target = None,
         }
     }
 
@@ -2978,6 +3178,10 @@ impl HttpTab {
     /// stray copied newline doesn't truncate the field at insert.
     fn insert_pasted_text(&mut self, text: &str) {
         let Some(target) = self.edit_target else { return };
+        // A `curl ...` pasted into the URL field fills the whole request.
+        if target == EditTarget::Url && self.paste_curl_into_url(text) {
+            return;
+        }
         let allow_newline = matches!(
             target,
             EditTarget::Body
@@ -3061,7 +3265,10 @@ impl HttpTab {
             }
             // Numeric cells don't accept paste (would corrupt the
             // parse). Skip.
-            EditTarget::SettingsTimeout | EditTarget::SettingsMaxRedirects => {}
+            EditTarget::SettingsTimeout
+            | EditTarget::SettingsMaxRedirects
+            | EditTarget::Asserts
+            | EditTarget::Inherited => {}
         }
     }
 
@@ -3367,7 +3574,7 @@ impl HttpTab {
                 KeyCode::Enter => self.submit_prompt(),
                 _ => {}
             },
-            Prompt::TreeDelete(_) | Prompt::CloseTab => match code {
+            Prompt::TreeDelete(_) | Prompt::CloseTab | Prompt::Run(_) => match code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.submit_prompt(),
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.prompt = None,
                 _ => {}
@@ -3600,18 +3807,19 @@ impl HttpTab {
         self.close_history();
     }
 
-    /// Build the variable map used at send time. Collection vars are
-    /// the base; env vars override on conflicts.
+    /// Build the variable map used at send time, lowest first: the
+    /// collection's vars, its folders' (outer to inner, `inherit.rs`),
+    /// then the profiles (`active_env_vars_map`).
     fn merged_vars_map(&self) -> BTreeMap<String, String> {
+        let folder = self.current_place().map(|(_, f)| f).unwrap_or_default();
+        self.vars_map_for(self.active_collection_idx(), &folder)
+    }
+
+    /// The `{{KEY}}` map for a request in `folder` of collection `col`.
+    fn vars_map_for(&self, col: Option<usize>, folder: &str) -> BTreeMap<String, String> {
         let mut out: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(idx) = self.active_collection_idx() {
-            if let Some(c) = self.collections.get(idx) {
-                for p in &c.vars {
-                    if p.enabled && !p.key.is_empty() {
-                        out.insert(p.key.clone(), p.value.clone());
-                    }
-                }
-            }
+        if let Some(c) = col.and_then(|i| self.collections.get(i)) {
+            out.extend(inherit::vars_for(c, folder));
         }
         for (k, v) in self.active_env_vars_map() {
             out.insert(k, v);
@@ -3619,9 +3827,72 @@ impl HttpTab {
         out
     }
 
+    /// Everything a send of the live request needs (the working copy,
+    /// inheritance applied).
+    fn live_job(&self) -> SendJob {
+        let (col, folder) = match self.current_place() {
+            Some((c, f)) => (Some(c), f),
+            None => (None, String::new()),
+        };
+        let mut r = request_of!(self);
+        r.folder = folder;
+        self.job_for(col, &r)
+    }
+
+    /// A send job for request `r` of collection `col`: its inherited
+    /// headers and auth, the `{{KEY}}` map, the cookies for its URL, the
+    /// connection (the profile's reserved keys), its scripts and checks.
+    fn job_for(&self, col: Option<usize>, r: &SavedRequest) -> SendJob {
+        let c = col.and_then(|i| self.collections.get(i));
+        let (headers, auth) = inherit::effective(c, &r.folder, &r.headers, &r.auth);
+        let env_vars = self.vars_map_for(col, &r.folder);
+        let env_name = self
+            .active_env
+            .and_then(|i| self.envs.get(i))
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        let url = r.url.trim().to_string();
+        let cookies = self.cookies_for_url(&apply_vars(&url, &env_vars));
+        let script = |code: &str, lang: ScriptLang| {
+            (!code.trim().is_empty()).then(|| ScriptSpec {
+                lang,
+                code: code.to_string(),
+            })
+        };
+        SendJob {
+            state: WorkingState {
+                method: r.method.clone(),
+                url,
+                headers,
+                params: r.params.clone(),
+                body: r.body.clone(),
+                body_kind: r.body_kind,
+                body_content_type: r.body_content_type.clone(),
+                body_variables: r.body_variables.clone(),
+                body_form: r.body_form.clone(),
+                body_multipart: r.body_multipart.clone(),
+                auth,
+            },
+            cookies,
+            conn: self.conn_for(r.timeout_ms, r.follow_redirects, r.max_redirects),
+            env_name,
+            env_vars,
+            pre_script: script(&r.pre_script, r.pre_lang),
+            post_script: script(&r.post_script, r.post_lang),
+            child_env: self.ctx.child_env(),
+            checks: r.asserts.clone(),
+        }
+    }
+
     fn send_request(&mut self) {
-        if matches!(self.response, ResponseState::Pending { .. }) {
-            self.set_status("send already in flight".into(), StatusKind::Info);
+        if matches!(
+            self.response,
+            ResponseState::Pending { .. } | ResponseState::Streaming(_)
+        ) {
+            self.set_status(
+                "send already in flight (Esc stops a stream)".into(),
+                StatusKind::Info,
+            );
             return;
         }
         let url_raw = self.url.trim().to_string();
@@ -3637,39 +3908,11 @@ impl HttpTab {
             return;
         }
 
-        let env_vars = self.merged_vars_map();
-        let env_name = self
-            .active_env
-            .and_then(|i| self.envs.get(i))
-            .map(|e| e.name.clone())
-            .unwrap_or_default();
-        let cookies_to_send = self.cookies_for_url(&apply_vars(&url_raw, &env_vars));
-        let headers = self.headers.clone();
-        let params = self.params.clone();
-        let body = self.body.clone();
-        let body_kind = self.body_kind;
-        let body_content_type = self.body_content_type.clone();
-        let body_form = self.body_form.clone();
-        let body_multipart = self.body_multipart.clone();
-        let auth = self.auth.clone();
-        let method = METHODS[self.method_idx].to_string();
-        let pre_script = if self.pre_script.trim().is_empty() {
-            None
-        } else {
-            Some(ScriptSpec {
-                lang: self.pre_lang,
-                code: self.pre_script.clone(),
-            })
-        };
-        let post_script = if self.post_script.trim().is_empty() {
-            None
-        } else {
-            Some(ScriptSpec {
-                lang: self.post_lang,
-                code: self.post_script.clone(),
-            })
-        };
-
+        let job = self.live_job();
+        for n in &job.conn.notes {
+            self.set_status(format!("profile {n} (ignored)"), StatusKind::Error);
+        }
+        let method = job.state.method.clone();
         let (tx, rx) = mpsc::channel::<SendMsg>();
         self.send_rx = Some(rx);
         self.response = ResponseState::Pending {
@@ -3677,22 +3920,11 @@ impl HttpTab {
             url: url_raw.clone(),
         };
         self.script_logs = ScriptLogs::default();
-        self.set_status(format!("sending: {method} {url_raw}"), StatusKind::Info);
-
-        let timeout_ms = self.timeout_ms;
-        let follow_redirects = self.follow_redirects;
-        let max_redirects = self.max_redirects;
-        let body_variables = self.body_variables.clone();
-        let child_env = self.ctx.child_env();
-        self.rt.spawn(async move {
-            run_send_pipeline(
-                tx, method, url_raw, headers, params, body, body_kind, body_content_type,
-                body_variables, body_form, body_multipart, auth, cookies_to_send, timeout_ms,
-                follow_redirects, max_redirects, env_name, env_vars, pre_script,
-                post_script, child_env,
-            )
-            .await;
-        });
+        if job.conn.notes.is_empty() {
+            self.set_status(format!("sending: {method} {url_raw}"), StatusKind::Info);
+        }
+        let task = self.rt.spawn(run_send_pipeline(tx, job));
+        self.send_abort = Some(task.abort_handle());
     }
 
     /// Open (or replace) a WebSocket session against `url`. The
@@ -3858,25 +4090,51 @@ impl HttpTab {
         }
     }
 
-    /// Merge a finished send. Returns whether a result arrived.
+    /// Merge a send's messages: a streamed head and chunks, then the
+    /// result. Returns whether anything arrived.
     fn drain_send(&mut self) -> bool {
-        let Some(rx) = self.send_rx.as_ref() else {
-            return false;
-        };
-        match rx.try_recv() {
-            Ok(msg) => match msg {
+        let mut any = false;
+        while let Some(rx) = self.send_rx.as_ref() {
+            let msg = match rx.try_recv() {
+                Ok(m) => m,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.send_rx = None;
+                    self.send_abort = None;
+                    break;
+                }
+            };
+            any = true;
+            match msg {
+                SendMsg::Head {
+                    status,
+                    status_text,
+                    headers,
+                    started,
+                } => self.stream_head(status, status_text, headers, started),
+                SendMsg::Chunk(text) => self.stream_chunk(&text),
                 SendMsg::Done {
                     response,
                     pre_log,
                     post_log,
                     env_updates,
                 } => {
+                    let (passed, total) = asserts::tally(&response.checks);
+                    let checks = if total > 0 {
+                        format!(" | checks {passed}/{total}")
+                    } else {
+                        String::new()
+                    };
                     self.set_status(
                         format!(
-                            "{} {} | {} ms",
+                            "{} {} | {} ms{checks}",
                             response.status, response.status_text, response.elapsed_ms
                         ),
-                        StatusKind::Info,
+                        if passed < total {
+                            StatusKind::Error
+                        } else {
+                            StatusKind::Info
+                        },
                     );
                     self.apply_set_cookies(&response.url, &response.headers);
                     self.append_history(
@@ -3886,8 +4144,14 @@ impl HttpTab {
                         response.elapsed_ms,
                         response.size_bytes,
                     );
-                    self.resp_view =
-                        response::RespView::for_doc(&response.doc, self.resp_view.full);
+                    // A stream that ended keeps its place when the text is
+                    // what was shown (not re-laid out as JSON).
+                    let keep =
+                        matches!(self.response, ResponseState::Streaming(_)) && !response.doc.json;
+                    if !keep {
+                        self.resp_view =
+                            response::RespView::for_doc(&response.doc, self.resp_view.full);
+                    }
                     self.response = ResponseState::Done(response);
                     self.script_logs = ScriptLogs {
                         pre: pre_log,
@@ -3895,6 +4159,7 @@ impl HttpTab {
                     };
                     self.apply_env_updates(env_updates);
                     self.send_rx = None;
+                    self.send_abort = None;
                 }
                 SendMsg::Error {
                     message,
@@ -3910,15 +4175,11 @@ impl HttpTab {
                     };
                     self.apply_env_updates(env_updates);
                     self.send_rx = None;
+                    self.send_abort = None;
                 }
-            },
-            Err(mpsc::TryRecvError::Empty) => return false,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.send_rx = None;
-                return false;
             }
         }
-        true
+        any
     }
 
     /// Merge sends that finished in request tabs that aren't in front
@@ -4173,6 +4434,24 @@ impl HttpTab {
                     ),
                     Span::styled(" ? (y/n) ", Style::default().fg(Color::DarkGray)),
                 ]),
+                Prompt::Run(target) => Line::from(vec![
+                    Span::styled(
+                        " run ",
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::LightYellow)
+                            .bold(),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        self.run_label(target),
+                        Style::default().fg(Color::LightYellow).bold(),
+                    ),
+                    Span::styled(
+                        " in order (sends them all)? (y/n) ",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
                 Prompt::CloseTab => Line::from(vec![
                     Span::styled(
                         " close tab ",
@@ -4250,6 +4529,7 @@ impl Tab for HttpTab {
             || self.coll_vars_capture()
             || self.prof_raw.is_some()
             || self.profiles_capture()
+            || self.runner.view.is_some()
             || self.ws_session.as_ref().map(|s| s.editing).unwrap_or(false)
     }
 
@@ -4326,6 +4606,9 @@ impl Tab for HttpTab {
         }
         let saved = self.drain_resp_io();
         let others = self.drain_background_sends();
+        let run = self.drain_run();
+        let tools = self.drain_resp_tools();
+        let tick = self.stream_tick() || self.run_tick();
         self.save_strip_if_quiet();
         // Another session (or the Settings tab, or a CLI import through
         // the server) wrote a profile: re-read. Nothing loads before the
@@ -4335,7 +4618,7 @@ impl Tab for HttpTab {
         {
             self.refresh_envs();
         }
-        send || oauth || ws || env || prof || tree || saved || others
+        send || oauth || ws || env || prof || tree || saved || others || run || tools || tick
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
@@ -4354,7 +4637,9 @@ impl Tab for HttpTab {
         };
 
         // `f`: the response takes the whole tab (status line + pane).
-        if self.resp_view.full {
+        if self.resp_view.full && self.runner.view.is_some() {
+            self.render_runs(frame, body);
+        } else if self.resp_view.full {
             let v = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(body);
             self.render_response_status(frame, v[0]);
             self.render_response_pane(frame, v[1]);
@@ -4376,15 +4661,24 @@ impl Tab for HttpTab {
 
             self.render_strip(frame, right[0]);
             self.render_url_bar(frame, right[1]);
-            if self.body_edit.is_some() {
+            if self.runner.view.is_some() {
+                // A run's table in place of the request and response panes.
+                let r = Rect {
+                    height: right[4].bottom().saturating_sub(right[2].y),
+                    ..right[2]
+                };
+                self.render_runs(frame, r);
+            } else if self.body_edit.is_some() {
                 // A multi-line field in the vim buffer, the size of the
                 // request pane.
                 self.render_body_edit(frame, right[2]);
             } else {
                 self.render_request_pane(frame, right[2]);
             }
-            self.render_response_status(frame, right[3]);
-            self.render_response_pane(frame, right[4]);
+            if self.runner.view.is_none() {
+                self.render_response_status(frame, right[3]);
+                self.render_response_pane(frame, right[4]);
+            }
             // `R` in the Profiles view: the raw `.env` buffer over the
             // request / response panes (not an overlay: no popup clear).
             if let Some((buffer, _)) = self.prof_raw.as_mut() {
@@ -4464,7 +4758,9 @@ impl Tab for HttpTab {
         }
         if self.prompt.is_some() {
             return match self.prompt.as_ref().unwrap() {
-                Prompt::TreeDelete(_) | Prompt::CloseTab => vec![("y/n", "confirm/cancel")],
+                Prompt::TreeDelete(_) | Prompt::CloseTab | Prompt::Run(_) => {
+                    vec![("y/n", "confirm/cancel")]
+                }
                 _ => vec![("Enter", "submit"), ("Esc", "cancel")],
             };
         }
@@ -4513,6 +4809,7 @@ impl Tab for HttpTab {
                     ("Bksp", "del digit"),
                 ],
                 EditTarget::OAuth(_) => vec![("Esc/Enter", "stop"), ("type", "input")],
+                EditTarget::Asserts | EditTarget::Inherited => vec![("Esc", "stop")],
             };
         }
         let mut v = vec![
@@ -4525,6 +4822,8 @@ impl Tab for HttpTab {
             ("v", "+profile"),
             ("E", "profiles"),
             ("Y/y...", "yank url/parts"),
+            ("yc", "copy as curl"),
+            ("gr", "runner results"),
         ];
         match self.focused {
             Pane::Sidebar if self.side_view == SideView::Profiles => {
@@ -4545,7 +4844,7 @@ impl Tab for HttpTab {
             Pane::Sidebar => {
                 v.push(("H/L", "collections/profiles"));
                 v.push(("j/k", "nav"));
-                v.push(("Enter/o/l", "open in a tab"));
+                v.push(("Enter/o/l", "open (l/o fold a folder)"));
                 v.push(("Right", "request pane"));
                 v.push(("n/N", "+req/+folder"));
                 v.push(("c/r/m/d", "clone/rename/move/del"));
@@ -4554,6 +4853,8 @@ impl Tab for HttpTab {
                 v.push(("I/X", "import/export"));
                 v.push(("R", "refresh linked"));
                 v.push(("v", "collection vars"));
+                v.push(("Enter", "run folder/collection"));
+                v.push(("e", "inherited settings"));
             }
             Pane::Url => {
                 v.push(("h/l", "method/url (then pane)"));
@@ -4626,6 +4927,9 @@ impl Tab for HttpTab {
                         v.push(("e/Enter", "edit"));
                         v.push(("t", "lang"));
                     }
+                    "Assert" => {
+                        v.push(("e/Enter", "edit checks"));
+                    }
                     _ => {}
                 }
             }
@@ -4638,6 +4942,10 @@ impl Tab for HttpTab {
                 v.push(("y/V/Y/yh", "copy line/lines/body/headers"));
                 v.push(("o", "open in Editor"));
                 v.push(("s", "save body (after a response)"));
+                v.push((".", "JSON filter"));
+                v.push(("x", "extract to profile var"));
+                v.push(("e/D", "save example / diff"));
+                v.push(("Esc", "stop a stream"));
             }
         }
         v
@@ -4736,6 +5044,18 @@ impl Tab for HttpTab {
                     ),
                     ("Y", "Yank full URL to clipboard"),
                     ("yh / yp / yq / yy", "Yank host / path / query / full URL"),
+                    (
+                        "yc",
+                        "Copy the request as a curl command (vars and secrets resolved, inherited headers and auth, profile connection keys)",
+                    ),
+                    (
+                        "paste curl",
+                        "A `curl ...` pasted into the URL field fills the whole request",
+                    ),
+                    (
+                        "gr",
+                        "The runner's results (the latest run; H / L older / newer)",
+                    ),
                     ("'", "Open request history overlay"),
                     ("Esc", "Stop editing / cancel prompt"),
                 ],
@@ -4747,7 +5067,7 @@ impl Tab for HttpTab {
                     ("g / G", "Top / bottom"),
                     (
                         "Enter / l / o",
-                        "Collection / folder: fold | Request: open in its request tab (focus it if open, at most 12)",
+                        "Request: open in its request tab (focus it if open, at most 12) | Collection / folder: l / o fold, Enter runs",
                     ),
                     ("Right", "Focus the request pane"),
                     (
@@ -4790,6 +5110,32 @@ impl Tab for HttpTab {
                         "The collection's vars in the grid under the tree (w save, r revert, h back)",
                     ),
                     ("H / L", "Switch the sidebar: Collections | Profiles"),
+                    (
+                        "Enter (collection / folder)",
+                        "Run every request in it, in order (y to confirm): pass/fail table, total time; Esc cancels",
+                    ),
+                    ("l / o (collection / folder)", "Fold (Enter runs it now)"),
+                    (
+                        "e (collection / folder)",
+                        "Edit what its requests inherit - auth, headers, vars - as .bru text (:w saves)",
+                    ),
+                ],
+            },
+            HelpSection {
+                title: "HTTP - runner",
+                bindings: vec![
+                    ("j / k, g / G", "Move between the steps"),
+                    ("Enter", "Open the step's request in its tab"),
+                    (
+                        "H / L",
+                        "Older / newer run (the last 20 are kept this session)",
+                    ),
+                    ("Esc", "Cancel the run while it goes; else close"),
+                    ("q", "Close (a run keeps going; gr reopens)"),
+                    (
+                        "pass",
+                        "A response and every check passed; with no checks, a status below 400",
+                    ),
                 ],
             },
             HelpSection {
@@ -4884,6 +5230,26 @@ impl Tab for HttpTab {
                         "Edit focused script in the vim buffer (js / py grammar)",
                     ),
                     ("(Scripts) t", "Toggle js / python"),
+                    (
+                        "(Assert) e / Enter",
+                        "Edit the checks, one per line: status == 200, time < 500ms, body.items[0].id exists, headers.x-id matches ^\\d+$",
+                    ),
+                    (
+                        "(Assert) grammar",
+                        "subject op [value] | subjects: status time size body body.path headers.<name> | ops: == != < <= > >= contains !contains matches !matches exists !exists",
+                    ),
+                    (
+                        "(Auth) Inherit",
+                        "Use the folder's auth, else the collection's (shown dimmed, from <folder>)",
+                    ),
+                    (
+                        "(Headers) dimmed rows",
+                        "Inherited from the folder / collection (from <folder>); a header of the same name here wins",
+                    ),
+                    (
+                        "(Settings) profile keys",
+                        "_timeout_ms _redirects _proxy _tls_verify in the profile's http part override these",
+                    ),
                 ],
             },
             HelpSection {
@@ -4910,6 +5276,23 @@ impl Tab for HttpTab {
                         "s",
                         "Save the body to a new file (path form; send is s elsewhere)",
                     ),
+                    (
+                        ".",
+                        "JSON filter line: .data.items[0] narrows the view (. or Esc: the whole body)",
+                    ),
+                    (
+                        "x",
+                        "Extract the JSON value on the line into a profile var (key, value, http/env)",
+                    ),
+                    ("e", "Save the response as a named example on the request"),
+                    (
+                        "D",
+                        "Diff the response against the newest example (n/N hunk, < / > example, D/q back)",
+                    ),
+                    (
+                        "Esc (streaming)",
+                        "Stop a chunked / SSE body; what arrived stays",
+                    ),
                 ],
             },
             HelpSection {
@@ -4921,7 +5304,7 @@ impl Tab for HttpTab {
                     ),
                     (
                         "{{name}} order",
-                        "collection vars < `shared` profile < active profile; http part before env",
+                        "collection vars < folder vars (outer to inner) < `shared` profile < active profile; http part before env",
                     ),
                     (
                         "Collection vars",
@@ -4940,6 +5323,10 @@ impl Tab for HttpTab {
                     ("Context", "$KLUDGE_CTX = JSON {phase, request, env[, response]}"),
                     ("Mutations", "stdout JSON: set_vars/set_headers/set_url/set_method/set_body"),
                     ("Logs", "Captured stdout/stderr appear in response Logs sub-tab"),
+                    (
+                        "External",
+                        "No embedded engine: node / python3 from $PATH, with the profile's env part in their environment",
+                    ),
                 ],
             },
         ]
@@ -5212,8 +5599,77 @@ impl HttpTab {
                 frame.render_widget(block, v[1]);
                 self.render_settings(frame, inner);
             }
+            "Assert" => {
+                let inner = block.inner(v[1]);
+                frame.render_widget(block, v[1]);
+                self.render_asserts(frame, inner);
+            }
             _ => {}
         }
+    }
+
+    /// The Assert sub-tab: each check with the last response's result.
+    fn render_asserts(&self, frame: &mut Frame, area: Rect) {
+        let dim = Style::default().fg(Color::DarkGray);
+        let results: &[asserts::Outcome] = match &self.response {
+            ResponseState::Done(d) => &d.checks,
+            _ => &[],
+        };
+        let (passed, total) = asserts::tally(results);
+        let mut lines: Vec<Line<'static>> = vec![Line::from(vec![
+            Span::styled("checks, one per line (e / Enter edits)", dim.italic()),
+            Span::styled(
+                if total > 0 {
+                    format!("   last response: {passed}/{total} passed")
+                } else {
+                    String::new()
+                },
+                Style::default().fg(if passed < total {
+                    Color::LightRed
+                } else {
+                    Color::LightGreen
+                }),
+            ),
+        ])];
+        if self.asserts.trim().is_empty() {
+            lines.push(Line::raw(""));
+            for ex in [
+                "status == 200",
+                "time < 500ms",
+                "headers.content-type contains json",
+                "body.items[0].id exists",
+                "body.data.name == \"Ada\"",
+                "headers.x-id matches ^\\d+$",
+            ] {
+                lines.push(Line::styled(format!("  e.g. {ex}"), dim));
+            }
+            lines.push(Line::styled(
+                "  subjects: status time size body[.path] headers.<name> | ops: == != < <= > >= contains matches exists !exists",
+                dim,
+            ));
+        }
+        for raw in self.asserts.lines() {
+            let t = raw.trim();
+            if t.is_empty() || t.starts_with('#') {
+                lines.push(Line::styled(format!("      {raw}"), dim));
+                continue;
+            }
+            let hit = results.iter().find(|o| o.line == t);
+            let (mark, color) = match hit {
+                Some(o) if o.pass => ("ok  ", Color::LightGreen),
+                Some(_) => ("FAIL", Color::LightRed),
+                None => ("  - ", Color::DarkGray),
+            };
+            let mut spans = vec![
+                Span::styled(format!(" {mark} "), Style::default().fg(color).bold()),
+                Span::raw(t.to_string()),
+            ];
+            if let Some(o) = hit.filter(|o| !o.pass) {
+                spans.push(Span::styled(format!("   {}", o.detail), dim));
+            }
+            lines.push(Line::from(spans));
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
     }
 
     fn render_kv_table(&self, frame: &mut Frame, area: Rect, which: KvWhich) {
@@ -5222,6 +5678,36 @@ impl HttpTab {
             KvWhich::Params => &self.params,
             KvWhich::Form => &self.body_form,
         };
+        let inherited = if which == KvWhich::Headers {
+            self.live_inherited_headers()
+        } else {
+            Vec::new()
+        };
+        let inherited_lines = || -> Vec<Line<'static>> {
+            let dim = Style::default().fg(Color::DarkGray);
+            inherited
+                .iter()
+                .map(|(h, from)| {
+                    Line::from(vec![
+                        Span::styled(format!("       {:<20} ", h.key), dim),
+                        Span::styled(h.value.clone(), dim),
+                        Span::styled(format!("  (from {from})"), dim.italic()),
+                    ])
+                })
+                .collect()
+        };
+        if pairs.is_empty() && !inherited.is_empty() {
+            let mut rows = vec![
+                Line::styled(
+                    "(no headers of its own - 'a' adds one; these are inherited)",
+                    Style::default().fg(Color::DarkGray).italic(),
+                ),
+                Line::raw(""),
+            ];
+            rows.extend(inherited_lines());
+            frame.render_widget(Paragraph::new(rows).wrap(Wrap { trim: false }), area);
+            return;
+        }
         if pairs.is_empty() {
             let p = Paragraph::new(vec![
                 Line::from(vec![
@@ -5326,6 +5812,7 @@ impl HttpTab {
             }
             rows.push(Line::from(spans));
         }
+        rows.extend(inherited_lines());
 
         let p = Paragraph::new(rows).wrap(Wrap { trim: false });
         frame.render_widget(p, area);
@@ -5542,6 +6029,35 @@ impl HttpTab {
             },
         ]));
 
+        // The profile's reserved keys win over these.
+        let conn = self.live_conn();
+        let dim = Style::default().fg(Color::DarkGray);
+        lines.push(Line::raw(""));
+        if conn.from_profile.is_empty() {
+            lines.push(Line::styled(
+                format!(
+                    "  profile keys {} (in its http part) override these",
+                    conn::KEYS.join(" ")
+                ),
+                dim.italic(),
+            ));
+        } else {
+            lines.push(Line::styled(
+                format!(
+                    "  profile {} sets: {}",
+                    self.env_active,
+                    conn.from_profile.join(", ")
+                ),
+                Style::default().fg(Color::LightCyan),
+            ));
+        }
+        for n in &conn.notes {
+            lines.push(Line::styled(
+                format!("  ignored: {n}"),
+                Style::default().fg(Color::LightRed),
+            ));
+        }
+
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
     }
 
@@ -5740,6 +6256,7 @@ impl HttpTab {
     fn render_auth(&self, frame: &mut Frame, area: Rect) {
         let kinds = [
             AuthKind::None,
+            AuthKind::Inherit,
             AuthKind::Bearer,
             AuthKind::Basic,
             AuthKind::ApiKey,
@@ -5755,9 +6272,54 @@ impl HttpTab {
         let editing = self.edit_target;
         let lines: Vec<Line<'static>> = match self.auth.kind {
             AuthKind::None => vec![Line::from(Span::styled(
-                "(no auth) | press `t` to cycle: None -> Bearer -> Basic -> API key",
+                "(no auth) | press `t` to cycle: None -> Inherit -> Bearer -> Basic -> API key",
                 Style::default().fg(Color::DarkGray).italic(),
             ))],
+            AuthKind::Inherit => {
+                let dim = Style::default().fg(Color::DarkGray);
+                match self.live_inherited_auth() {
+                    Some((a, from)) => {
+                        let mut v = vec![Line::from(vec![
+                            Span::styled(format!("{} ", a.kind.label()), dim.bold()),
+                            Span::styled(format!("(from {from})"), dim.italic()),
+                        ])];
+                        let show = |label: &str, value: &str, secret: bool| {
+                            let value = if secret && !value.is_empty() {
+                                MASK.to_string()
+                            } else {
+                                value.to_string()
+                            };
+                            Line::styled(format!("  {label:<10} {value}"), dim)
+                        };
+                        match a.kind {
+                            AuthKind::Bearer => v.push(show(
+                                "Token",
+                                &a.bearer_token,
+                                !a.bearer_token.contains("{{"),
+                            )),
+                            AuthKind::Basic => {
+                                v.push(show("Username", &a.basic_username, false));
+                                v.push(show("Password", &a.basic_password, true));
+                            }
+                            AuthKind::ApiKey => {
+                                v.push(show("Key name", &a.api_key_name, false));
+                                v.push(show(
+                                    "Value",
+                                    &a.api_key_value,
+                                    !a.api_key_value.contains("{{"),
+                                ));
+                                v.push(show("Send in", a.api_key_in.label(), false));
+                            }
+                            _ => {}
+                        }
+                        v
+                    }
+                    None => vec![Line::styled(
+                        "(inherits: no folder or collection auth - e on one in the tree sets it)",
+                        dim.italic(),
+                    )],
+                }
+            }
             AuthKind::Bearer => vec![auth_field_line(
                 "Token",
                 &self.auth.bearer_token,
@@ -5975,6 +6537,7 @@ impl HttpTab {
                 Span::raw(" "),
                 Span::styled(url.clone(), Style::default().fg(Color::LightCyan)),
             ]),
+            ResponseState::Streaming(st) => Self::stream_status_line(st),
             ResponseState::Done(d) => {
                 let status_bg = if d.status < 300 {
                     Color::LightGreen
@@ -5985,7 +6548,7 @@ impl HttpTab {
                 } else {
                     Color::LightRed
                 };
-                Line::from(vec![
+                let mut line = Line::from(vec![
                     Span::styled(
                         format!(" {} {} ", d.status, d.status_text),
                         Style::default().fg(Color::Black).bg(status_bg).bold(),
@@ -6000,7 +6563,28 @@ impl HttpTab {
                         format_size(d.size_bytes),
                         Style::default().fg(Color::LightCyan),
                     ),
-                ])
+                ]);
+                let (passed, total) = asserts::tally(&d.checks);
+                if total > 0 {
+                    line.push_span(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
+                    line.push_span(Span::styled(
+                        format!("checks {passed}/{total}"),
+                        Style::default()
+                            .fg(if passed < total {
+                                Color::LightRed
+                            } else {
+                                Color::LightGreen
+                            })
+                            .bold(),
+                    ));
+                }
+                if d.stopped {
+                    line.push_span(Span::styled(
+                        " | stopped",
+                        Style::default().fg(Color::LightYellow),
+                    ));
+                }
+                line
             }
             ResponseState::Error(e) => Line::from(vec![
                 Span::styled(
@@ -6207,7 +6791,12 @@ impl HttpTab {
             .highlight_style(Style::default().fg(Color::LightMagenta).bold());
         frame.render_widget(tabs, v[0]);
 
-        // The Body of a finished response: the windowed view.
+        // `D`: the diff against an example, in the body's place.
+        if RESPONSE_TABS[self.response_tab] == "Body" && self.resp_view.diff.is_some() {
+            self.render_diff(frame, v[1]);
+            return;
+        }
+        // The Body of a finished (or streaming) response: the windowed view.
         if RESPONSE_TABS[self.response_tab] == "Body"
             && let Some(doc) = self.resp_doc()
         {
@@ -6237,6 +6826,19 @@ impl HttpTab {
                 e.clone(),
                 Style::default().fg(Color::LightRed),
             ))],
+            (ResponseState::Streaming(st), "Headers", _) => st
+                .headers
+                .iter()
+                .map(|(k, v)| {
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{}: ", k),
+                            Style::default().fg(Color::LightBlue).bold(),
+                        ),
+                        Span::styled(v.clone(), Style::default().fg(Color::LightYellow)),
+                    ])
+                })
+                .collect(),
             (ResponseState::Done(d), "Headers", _) => d
                 .headers
                 .iter()
@@ -7012,6 +7614,8 @@ struct ParsedCurl {
     basic_pass: Option<String>,
     timeout_ms: Option<u64>,
     follow_redirects: bool,
+    /// `-F name=value` / `-F name=@path` parts.
+    multipart: Vec<MultipartRow>,
 }
 
 /// Components of a URL the way the yank chord wants them. Host
@@ -7084,6 +7688,7 @@ fn parse_curl(input: &str) -> Option<ParsedCurl> {
     let mut timeout_ms: Option<u64> = None;
     let mut follow_redirects = false;
     let mut force_get = false;
+    let mut multipart: Vec<MultipartRow> = Vec::new();
 
     let mut i = 0;
     while i < tokens.len() {
@@ -7142,6 +7747,22 @@ fn parse_curl(input: &str) -> Option<ParsedCurl> {
                         enabled: true,
                         secret: false,
                     });
+                    i += 2;
+                    continue;
+                }
+            }
+            "-F" | "--form" => {
+                if let Some(v) = next() {
+                    if let Some((k, val)) = v.split_once('=') {
+                        let file = val.strip_prefix('@');
+                        multipart.push(MultipartRow {
+                            enabled: true,
+                            name: k.to_string(),
+                            value: file.unwrap_or(val).to_string(),
+                            is_file: file.is_some(),
+                            content_type: String::new(),
+                        });
+                    }
                     i += 2;
                     continue;
                 }
@@ -7261,7 +7882,7 @@ fn parse_curl(input: &str) -> Option<ParsedCurl> {
     if method.is_empty() {
         if force_get {
             method = "GET".into();
-        } else if body_text.is_some() || !data_urlencoded.is_empty() {
+        } else if body_text.is_some() || !data_urlencoded.is_empty() || !multipart.is_empty() {
             method = "POST".into();
         } else {
             method = "GET".into();
@@ -7317,6 +7938,7 @@ fn parse_curl(input: &str) -> Option<ParsedCurl> {
         basic_pass,
         timeout_ms,
         follow_redirects,
+        multipart,
     })
 }
 
@@ -7458,42 +8080,42 @@ fn load_collections(kv: &dyn KvStore) -> Vec<Collection> {
 
 // ---- send pipeline (runs on tokio runtime thread) -----------------------
 
-async fn run_send_pipeline(
-    tx: mpsc::Sender<SendMsg>,
-    method: String,
-    url: String,
-    headers: Vec<KvPair>,
-    params: Vec<KvPair>,
-    body: String,
-    body_kind: BodyKind,
-    body_content_type: String,
-    body_variables: String,
-    body_form: Vec<KvPair>,
-    body_multipart: Vec<MultipartRow>,
-    auth: Auth,
-    cookies_to_send: Vec<(String, String)>,
-    timeout_ms: u64,
-    follow_redirects: bool,
-    max_redirects: u32,
+/// Everything one send needs, snapshotted off the tab (a request tab's
+/// send, or one step of a runner).
+struct SendJob {
+    state: WorkingState,
+    cookies: Vec<(String, String)>,
+    conn: conn::Conn,
     env_name: String,
     env_vars: BTreeMap<String, String>,
     pre_script: Option<ScriptSpec>,
     post_script: Option<ScriptSpec>,
     child_env: Vec<(String, String)>,
-) {
-    let mut state = WorkingState {
-        method,
-        url,
-        headers,
-        params,
-        body,
-        body_kind,
-        body_content_type,
-        body_variables,
-        body_form,
-        body_multipart,
-        auth,
-    };
+    /// The Assert sub-tab's text.
+    checks: String,
+}
+
+/// Run `job` and send its result; a streamed body's head and chunks go
+/// ahead of it on the same channel.
+async fn run_send_pipeline(tx: mpsc::Sender<SendMsg>, job: SendJob) {
+    let msg = execute(job, Some(&tx)).await;
+    let _ = tx.send(msg);
+}
+
+/// The pre script, the send, the post script and the checks. `stream`
+/// gets a chunked / SSE body as it arrives (`stream.rs`).
+async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMsg {
+    let SendJob {
+        mut state,
+        cookies,
+        conn,
+        env_name,
+        env_vars,
+        pre_script,
+        post_script,
+        child_env,
+        checks,
+    } = job;
     let mut env_updates: Vec<(String, String)> = Vec::new();
 
     let pre_log = if let Some(spec) = pre_script {
@@ -7516,21 +8138,12 @@ async fn run_send_pipeline(
         ScriptOutput::default()
     };
 
-    let send_started = Instant::now();
-    let send_outcome = perform_send(
-        &state,
-        &env_vars,
-        &cookies_to_send,
-        timeout_ms,
-        follow_redirects,
-        max_redirects,
-    )
-    .await;
+    let send_outcome = perform_send(&state, &env_vars, &cookies, &conn, stream).await;
 
     match send_outcome {
         Ok(resp) => {
-            let elapsed_ms = send_started.elapsed().as_millis();
             let DoneResponseRaw {
+                elapsed_ms,
                 status,
                 status_text,
                 headers,
@@ -7560,6 +8173,17 @@ async fn run_send_pipeline(
             } else {
                 ScriptOutput::default()
             };
+            // The checks, here on the worker.
+            let checks = asserts::run(
+                &checks,
+                &asserts::Resp {
+                    status,
+                    time_ms: elapsed_ms,
+                    size: size_bytes,
+                    headers: &headers,
+                    body: &body,
+                },
+            );
 
             let final_resp = DoneResponse {
                 method: state.method.clone(),
@@ -7572,23 +8196,22 @@ async fn run_send_pipeline(
                 elapsed_ms,
                 size_bytes,
                 doc,
+                checks,
+                stopped: false,
             };
-            let _ = tx.send(SendMsg::Done {
+            SendMsg::Done {
                 response: final_resp,
                 pre_log,
                 post_log,
                 env_updates,
-            });
+            }
         }
-        Err(message) => {
-            let post_log = ScriptOutput::default();
-            let _ = tx.send(SendMsg::Error {
-                message,
-                pre_log,
-                post_log,
-                env_updates,
-            });
-        }
+        Err(message) => SendMsg::Error {
+            message,
+            pre_log,
+            post_log: ScriptOutput::default(),
+            env_updates,
+        },
     }
 }
 
@@ -7609,6 +8232,8 @@ struct WorkingState {
 }
 
 struct DoneResponseRaw {
+    /// From the request going out to the last byte.
+    elapsed_ms: u128,
     status: u16,
     status_text: String,
     headers: Vec<(String, String)>,
@@ -7622,9 +8247,8 @@ async fn perform_send(
     state: &WorkingState,
     env_vars: &BTreeMap<String, String>,
     cookies_to_send: &[(String, String)],
-    timeout_ms: u64,
-    follow_redirects: bool,
-    max_redirects: u32,
+    conn: &conn::Conn,
+    stream: Option<&mpsc::Sender<SendMsg>>,
 ) -> Result<DoneResponseRaw, String> {
     // GraphQL body kind always POSTs — the user's method picker is
     // ignored for the wire request. Keeps the picker non-modal:
@@ -7639,16 +8263,7 @@ async fn perform_send(
         .parse::<reqwest::Method>()
         .map_err(|e| format!("bad method: {e}"))?;
     let final_url = apply_vars(&state.url, env_vars);
-    let mut builder = reqwest::Client::builder();
-    if timeout_ms > 0 {
-        builder = builder.timeout(std::time::Duration::from_millis(timeout_ms));
-    }
-    builder = builder.redirect(if follow_redirects {
-        reqwest::redirect::Policy::limited(max_redirects.max(1) as usize)
-    } else {
-        reqwest::redirect::Policy::none()
-    });
-    let client = builder.build().map_err(|e| format!("client: {e}"))?;
+    let client = conn.client()?;
     let mut req_b = client.request(parsed_method, &final_url);
 
     // params (query string)
@@ -7662,7 +8277,8 @@ async fn perform_send(
     // auth — applied first so user headers can override.
     let mut auth_headers: Vec<(String, String)> = Vec::new();
     match state.auth.kind {
-        AuthKind::None => {}
+        // `Inherit` was resolved by `inherit::effective`; left over = none.
+        AuthKind::None | AuthKind::Inherit => {}
         AuthKind::Bearer => {
             let token = apply_vars(&state.auth.bearer_token, env_vars);
             if !token.is_empty() {
@@ -7836,10 +8452,22 @@ async fn perform_send(
         }
     }
     let req = req_b.build().map_err(|e| format!("build: {e}"))?;
-    let resp = client
-        .execute(req)
-        .await
-        .map_err(|e| format!("request: {e}"))?;
+    // The timeout bounds the headers and (unless it streams as SSE) the
+    // body; the client itself only bounds the connect.
+    // The clock starts here: a client build (TLS roots, once) is not the
+    // server's time.
+    let started = Instant::now();
+    let deadline = (conn.timeout_ms > 0)
+        .then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(conn.timeout_ms));
+    let timed_out = || format!("request: timed out after {} ms", conn.timeout_ms);
+    let exec = client.execute(req);
+    let mut resp = match deadline {
+        Some(d) => tokio::time::timeout_at(d, exec)
+            .await
+            .map_err(|_| timed_out())?,
+        None => exec.await,
+    }
+    .map_err(|e| format!("request: {e}"))?;
     let status = resp.status();
     let headers: Vec<(String, String)> = resp
         .headers()
@@ -7851,18 +8479,58 @@ async fn perform_send(
             )
         })
         .collect();
-    let bytes = resp.bytes().await.map_err(|e| format!("body: {e}"))?;
-    let size_bytes = bytes.len();
-    let truncated = size_bytes > RESPONSE_BODY_LIMIT;
-    let slice = if truncated {
-        &bytes[..RESPONSE_BODY_LIMIT]
-    } else {
-        &bytes[..]
+    let sse = stream::is_event_stream(&headers);
+    let unsized_body = resp.content_length().is_none();
+    let mut out = stream::BodyReader::new(RESPONSE_BODY_LIMIT);
+    let head_at = Instant::now();
+    let send_head = |tx: &mpsc::Sender<SendMsg>| {
+        let _ = tx.send(SendMsg::Head {
+            status: status.as_u16(),
+            status_text: status.canonical_reason().unwrap_or("").to_string(),
+            headers: headers.clone(),
+            started,
+        });
     };
-    let body = String::from_utf8_lossy(slice).into_owned();
+    // An event stream shows its head at once and has no body deadline.
+    if let Some(tx) = stream
+        && sse
+    {
+        out.streaming = true;
+        send_head(tx);
+    }
+    loop {
+        let next = resp.chunk();
+        let chunk = match deadline {
+            Some(d) if !(sse && out.streaming) => tokio::time::timeout_at(d, next)
+                .await
+                .map_err(|_| timed_out())?,
+            _ => next.await,
+        }
+        .map_err(|e| format!("body: {e}"))?;
+        let Some(bytes) = chunk else { break };
+        out.push(&bytes);
+        if let Some(tx) = stream {
+            if !out.streaming && unsized_body && head_at.elapsed() >= stream::STREAM_AFTER {
+                out.streaming = true;
+                send_head(tx);
+            }
+            // Nobody listening (the tab closed, the session ended): stop
+            // reading - an event stream would otherwise never end.
+            if out.streaming
+                && let Some(text) = out.take_text()
+                && tx.send(SendMsg::Chunk(text)).is_err()
+            {
+                return Err("stopped: nobody is reading the stream".into());
+            }
+        }
+    }
+    let size_bytes = out.total;
+    let truncated = size_bytes > RESPONSE_BODY_LIMIT;
+    let body = String::from_utf8_lossy(&out.bytes).into_owned();
     // Laid out here, on the worker: pretty JSON, line index, folds.
     let doc = Arc::new(response::RespDoc::build(&body, &headers));
     Ok(DoneResponseRaw {
+        elapsed_ms: started.elapsed().as_millis(),
         status: status.as_u16(),
         status_text: status.canonical_reason().unwrap_or("").to_string(),
         headers,

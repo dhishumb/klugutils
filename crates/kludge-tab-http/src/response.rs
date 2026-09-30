@@ -34,6 +34,7 @@ use crate::{HttpTab, Pane, RESPONSE_TABS, ResponseState, StatusKind, json, pane_
 const MAX_HITS: usize = 10_000;
 
 /// A response body laid out for the view.
+#[derive(Clone)]
 pub(crate) struct RespDoc {
     /// What is shown: the pretty JSON, or the body as received.
     pub text: String,
@@ -88,6 +89,35 @@ impl RespDoc {
             json: false,
             ext,
         }
+    }
+
+    /// An empty body that a stream appends to (`ext` for `o` / `s`).
+    pub(crate) fn empty(ext: &'static str) -> Self {
+        Self {
+            text: String::new(),
+            starts: vec![0],
+            folds: Vec::new(),
+            json: false,
+            ext,
+        }
+    }
+
+    /// Append streamed `text` (no re-layout). Returns how many lines it
+    /// completed that start with `data:` (SSE events).
+    pub(crate) fn append(&mut self, text: &str) -> usize {
+        let base = self.text.len();
+        self.text.push_str(text);
+        let mut events = 0;
+        for (i, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                let start = self.starts.last().copied().unwrap_or(0) as usize;
+                if self.text[start..].starts_with("data:") {
+                    events += 1;
+                }
+                self.starts.push((base + i + 1) as u32);
+            }
+        }
+        events
     }
 
     /// Number of lines.
@@ -158,6 +188,12 @@ pub(crate) struct RespView {
     pub height: usize,
     /// Rows the last frame built (test hook: never more than the window).
     pub built: Cell<usize>,
+    /// `.`: a JSON path being typed.
+    pub filter_input: Option<String>,
+    /// The `.` filter in force (its body replaces the response's).
+    pub filter: Option<crate::resp_tools::Filter>,
+    /// `D`: the diff against an example, in the body's place.
+    pub diff: Option<crate::resp_tools::DiffView>,
 }
 
 impl RespView {
@@ -426,8 +462,17 @@ fn cut(
 impl HttpTab {
     /// The finished response's laid-out body, if any.
     pub(crate) fn resp_doc(&self) -> Option<Arc<RespDoc>> {
+        if let Some(f) = self.resp_view.filter.as_ref().and_then(|f| f.doc.clone()) {
+            return Some(f);
+        }
+        self.base_doc()
+    }
+
+    /// The response's own laid-out body (a stream's so far), unfiltered.
+    pub(crate) fn base_doc(&self) -> Option<Arc<RespDoc>> {
         match &self.response {
             ResponseState::Done(d) => Some(d.doc.clone()),
+            ResponseState::Streaming(s) => Some(s.doc.clone()),
             _ => None,
         }
     }
@@ -435,12 +480,27 @@ impl HttpTab {
     /// Whether the response view is taking keys it would otherwise not
     /// see (full size - `q` closes it - or a `/` query being typed).
     pub(crate) fn resp_captures(&self) -> bool {
-        self.resp_view.full || self.resp_view.input.is_some() || self.resp_form.is_some()
+        self.resp_view.full
+            || self.resp_view.input.is_some()
+            || self.resp_view.filter_input.is_some()
+            || self.resp_view.diff.is_some()
+            || self.resp_form.is_some()
     }
 
     /// A key for the response pane (not WS). Returns whether it was used.
     pub(crate) fn resp_key(&mut self, key: KeyEvent) -> bool {
         let code = key.code;
+        if self.resp_view.filter_input.is_some() {
+            self.filter_input_key(key);
+            return true;
+        }
+        // A streamed body: `Esc` stops it.
+        if code == KeyCode::Esc && self.stop_stream() {
+            return true;
+        }
+        if self.resp_view.diff.is_some() && self.diff_key(code) {
+            return true;
+        }
         let view = &mut self.resp_view;
         // A `/` query being typed owns every key.
         if let Some(q) = view.input.as_mut() {
@@ -480,6 +540,10 @@ impl HttpTab {
                     self.copy_headers();
                     return true;
                 }
+                ('y', KeyCode::Char('c')) => {
+                    self.copy_as_curl();
+                    return true;
+                }
                 _ => {}
             }
         }
@@ -507,6 +571,14 @@ impl HttpTab {
             }
             KeyCode::Char('Y') => {
                 self.copy_body();
+                return true;
+            }
+            KeyCode::Char('D') if matches!(self.response, ResponseState::Done(_)) => {
+                self.start_diff();
+                return true;
+            }
+            KeyCode::Char('e') if matches!(self.response, ResponseState::Done(_)) => {
+                self.start_save_example();
                 return true;
             }
             KeyCode::Char('y')
@@ -558,10 +630,12 @@ impl HttpTab {
                 }
             }
             KeyCode::Esc => {
-                if view.anchor.take().is_none() {
-                    view.search = None;
+                if view.anchor.take().is_none() && view.search.take().is_none() {
+                    self.clear_filter();
                 }
             }
+            KeyCode::Char('.') if doc.json => self.start_filter(),
+            KeyCode::Char('x') if doc.json => self.start_extract(&doc),
             KeyCode::Char('y') => {
                 let (a, b) = view.yank_range();
                 let had_range = view.anchor.take().is_some();
@@ -641,6 +715,7 @@ impl HttpTab {
     fn start_save_response(&mut self, doc: &RespDoc) {
         let default = format!("response.{}", doc.ext);
         self.resp_form = Some(Form::new("save response body", "save").field("path", &default));
+        self.resp_form_kind = crate::resp_tools::RespFormKind::Save;
     }
 
     /// A key while the save form is open.
@@ -651,26 +726,29 @@ impl HttpTab {
         match form.handle_key(&key) {
             FormOutcome::Continue => self.resp_form = Some(form),
             FormOutcome::Cancel => {}
-            FormOutcome::Submit => {
-                let raw = form.value(0).trim().to_string();
-                if raw.is_empty() {
-                    self.set_status("a path, please".into(), StatusKind::Error);
-                    self.resp_form = Some(form);
-                    return;
-                }
-                let Some(doc) = self.resp_doc() else { return };
-                let path = self.ctx.cwd().join(&raw);
-                let (tx, rx) = std::sync::mpsc::channel();
-                let started = std::thread::Builder::new()
-                    .name("kludge-http-save".into())
-                    .spawn(move || {
-                        let _ = tx.send(write_new(&path, &doc.text));
-                    });
-                match started {
-                    Ok(_) => self.resp_io = Some(rx),
-                    Err(e) => self.set_status(format!("save: {e}"), StatusKind::Error),
-                }
-            }
+            FormOutcome::Submit => self.submit_resp_form(form),
+        }
+    }
+
+    /// `s`'s form: write the body to a new file, off the key path.
+    pub(crate) fn submit_save_form(&mut self, form: &Form) {
+        let raw = form.value(0).trim().to_string();
+        if raw.is_empty() {
+            self.set_status("a path, please".into(), StatusKind::Error);
+            self.resp_form = Some(form.clone());
+            return;
+        }
+        let Some(doc) = self.resp_doc() else { return };
+        let path = self.ctx.cwd().join(&raw);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("kludge-http-save".into())
+            .spawn(move || {
+                let _ = tx.send(write_new(&path, &doc.text));
+            });
+        match started {
+            Ok(_) => self.resp_io = Some(rx),
+            Err(e) => self.set_status(format!("save: {e}"), StatusKind::Error),
         }
     }
 
@@ -702,6 +780,9 @@ impl HttpTab {
         if let (Some(s), Some((i, n))) = (&v.search, v.search_count()) {
             title.push_str(&format!("| /{} {i}/{n} ", s.query));
         }
+        if let Some(f) = &v.filter {
+            title.push_str(&format!("| filter {} ", f.path));
+        }
         if v.full {
             title.push_str("| full size: f/q back ");
         }
@@ -711,7 +792,7 @@ impl HttpTab {
             .border_style(Style::default().fg(border));
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let prompt = self.resp_view.input.is_some();
+        let prompt = self.resp_view.input.is_some() || self.resp_view.filter_input.is_some();
         let h = (inner.height as usize).saturating_sub(prompt as usize);
         self.resp_view.scroll_to_cursor(doc, h);
         let v = &self.resp_view;
@@ -791,6 +872,25 @@ impl HttpTab {
             ..inner
         };
         frame.render_widget(Paragraph::new(lines), body_area);
+        if let Some(q) = &v.filter_input {
+            let r = Rect {
+                y: inner.y + h as u16,
+                height: 1,
+                ..inner
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("filter ", Style::default().fg(Color::LightMagenta)),
+                    Span::raw(q.clone()),
+                    Span::styled("_", Style::default().fg(Color::LightMagenta)),
+                    Span::styled(
+                        "  Enter apply (. = all) | Esc cancel",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ])),
+                r,
+            );
+        }
         if let Some(q) = &v.input {
             let r = Rect {
                 y: inner.y + h as u16,

@@ -213,6 +213,7 @@ fn print_help() {
              kludge config <cmd>           list | export [doc] | import <doc> <file> | edit [doc].\n  \
              kludge profile <cmd>          list | import <name> <file|-> [--http|--env] | export <name> [--http|--env|--all].\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
+             kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
              kludge init [--force]         Interactive first-run wizard (config overlay + embedding backend).\n  \

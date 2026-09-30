@@ -23,6 +23,9 @@ shell-words = "1"
 base64 = "0.22"
 sha2 = "0.10"
 similar = "2"
+# The Assert sub-tab's `matches` (already in the tree: kludge-profiles,
+# kludge-core; same major).
+regex = "1"
 arboard = "3"
 # WebSocket client for the WS pseudo-method. rustls-only to match
 # the rest of the workspace (no native-tls anywhere). No URL crate

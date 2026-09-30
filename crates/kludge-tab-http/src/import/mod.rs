@@ -53,6 +53,9 @@ pub enum Format {
     Bruno,
     Postman,
     OpenApi,
+    /// A file holding one `curl` command (`kludge http import --curl`
+    /// writes one): a request added to the `curl` collection.
+    Curl,
 }
 
 impl Format {
@@ -62,6 +65,7 @@ impl Format {
             Format::Bruno => "Bruno",
             Format::Postman => "Postman v2.1",
             Format::OpenApi => "OpenAPI 3",
+            Format::Curl => "curl",
         }
     }
 }
@@ -151,7 +155,7 @@ pub fn detect(path: &Path) -> Result<Format, String> {
     let text = read_text(path)?;
     detect_text(&text).ok_or_else(|| {
         format!(
-            "{}: not a Postman v2.1 collection or an OpenAPI 3 document",
+            "{}: not a Postman v2.1 collection, an OpenAPI 3 document or a curl command",
             path.display()
         )
     })
@@ -159,6 +163,10 @@ pub fn detect(path: &Path) -> Result<Format, String> {
 
 fn detect_text(text: &str) -> Option<Format> {
     let t = text.trim_start();
+    let t1 = t.trim_start_matches("$ ");
+    if t1.starts_with("curl ") || t1.starts_with("curl\t") || t1.starts_with("curl\\") {
+        return Some(Format::Curl);
+    }
     if t.starts_with('{') {
         let v: serde_json::Value = serde_json::from_str(t).ok()?;
         if v.pointer("/info/schema").and_then(|s| s.as_str()).is_some() {
@@ -194,6 +202,19 @@ pub fn read(path: &Path) -> Result<(Format, Imported), String> {
         Format::Bruno => bruno::read_folder(path)?,
         Format::Postman => postman::parse(&read_text(path)?)?,
         Format::OpenApi => openapi::parse(&read_text(path)?)?,
+        Format::Curl => {
+            let text = read_text(path)?;
+            let parsed = crate::parse_curl(text.trim())
+                .ok_or_else(|| format!("{}: not a curl command kludge reads", path.display()))?;
+            Imported {
+                collection: Collection {
+                    name: CURL_COLLECTION.into(),
+                    requests: vec![crate::curl::request_from(parsed)],
+                    ..Collection::default()
+                },
+                ..Imported::default()
+            }
+        }
     };
     Ok((format, imported))
 }
@@ -245,6 +266,9 @@ pub fn import_into_store(
         ));
     }
     let existing = crate::load_collections(&**kv);
+    if format == Format::Curl {
+        return add_curl_request(kv, existing, imp);
+    }
     let mut lines = std::mem::take(&mut imp.notes);
     lines.extend(merge_envs(&EnvStore::new(kv.clone()), &imp.envs));
 
@@ -289,6 +313,47 @@ pub fn import_into_store(
         linked: link,
         refreshed: None,
         lines,
+    })
+}
+
+/// Where `kludge http import --curl` puts its requests.
+pub const CURL_COLLECTION: &str = "curl";
+
+/// A curl import: its one request into the `curl` collection (made when
+/// missing), named `METHOD /path` (made unique there).
+fn add_curl_request(
+    kv: &std::sync::Arc<dyn KvStore>,
+    existing: Vec<Collection>,
+    imp: Imported,
+) -> Result<ImportReport, String> {
+    let mut c = existing
+        .into_iter()
+        .find(|c| c.name == CURL_COLLECTION)
+        .unwrap_or_else(|| Collection {
+            name: CURL_COLLECTION.into(),
+            ..Collection::default()
+        });
+    let mut added = 0;
+    let mut name = String::new();
+    for mut r in imp.collection.requests {
+        let taken: Vec<String> = c.requests.iter().map(|r| r.name.clone()).collect();
+        r.name = unique_name(&r.name, &taken);
+        name.clone_from(&r.name);
+        c.requests.push(r);
+        added += 1;
+    }
+    c.normalize();
+    save_row(&**kv, &c)?;
+    Ok(ImportReport {
+        collection: c.name.clone(),
+        format: Format::Curl.label(),
+        requests: added,
+        folders: 0,
+        linked: false,
+        refreshed: None,
+        lines: vec![format!(
+            "request `{name}` added to the {CURL_COLLECTION} collection"
+        )],
     })
 }
 
@@ -395,12 +460,17 @@ pub fn merge_linked(old: &Collection, fresh: Collection) -> (Collection, Refresh
         .enumerate()
         .filter_map(|(i, r)| r.as_ref().map(|r| (r.source_path.clone(), i)))
         .collect();
+    // What requests inherit comes from the folder's `collection.bru` /
+    // `folder.bru` (the files are the source); the vars stay kludge's.
     let mut out = Collection {
         name: old.name.clone(),
         vars: old.vars.clone(),
         linked_path: old.linked_path.clone(),
         requests: Vec::with_capacity(old.requests.len()),
         folders: Vec::new(),
+        auth: fresh.auth,
+        headers: fresh.headers,
+        folder_settings: fresh.folder_settings,
     };
     let mut kept_folders: Vec<String> = Vec::new();
     for r in &old.requests {

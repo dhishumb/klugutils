@@ -44,7 +44,9 @@ Collections view:
 | Key | Does |
 | --- | --- |
 | `j/k g/G` | move |
-| `Enter` / `l` / `o` | collection / folder: fold; request: open in its request tab (`open_request_tab`) |
+| `Enter` | collection / folder: run it (`Prompt::Run`, `y/n`; `runner.rs`); request: open in its request tab (`open_request_tab`) |
+| `l` / `o` | collection / folder: fold; request: open |
+| `e` | collection / folder: its inherited settings as `.bru` text (`inherit.rs`) |
 | `Right` | the request pane (`l` keeps the tree meaning) |
 | `a` | save the working request as a new one in the cursor's folder (footer prompt) |
 | `n` / `N` | new request / folder in the cursor's folder (form) |
@@ -60,8 +62,8 @@ Collections view:
 | `v` | the collection's vars grid (below) |
 | `H` / `L` | Collections / Profiles |
 
-Shadowed in the Collections view only: global `y` (URL yank chord; `Y`
-still works), `I` (curl from clipboard) and `v` (new profile). `E` stays
+Shadowed in the Collections view only: global `y` (URL yank chord and
+`yc`; `Y` still works), `I` (curl from clipboard) and `v` (new profile). `E` stays
 "focus Profiles" everywhere, which is why export is `X`. Names are asked
 in `kludge_tab_api::Form`; a refused name keeps the form open with the
 reason. Open requests are `SidebarRef` indexes, so every op captures
@@ -316,8 +318,8 @@ per-message-deflate negotiation, reconnect-on-drop.
 `{{var}}` interpolation runs over URL, headers, params, body
 (all variants including GraphQL query + variables), auth fields,
 and cookies. Resolution (`merged_vars_map` over `active_env_vars_map`),
-lowest first so later wins: collection vars, the `shared` profile's
-`env` then `http` part (when it exists and isn't the active one), the
+lowest first so later wins: collection vars, folder vars (outer to
+inner, `inherit.rs`), the `shared` profile's `env` then `http` part (when it exists and isn't the active one), the
 active profile's `env` then `http` part — so `http` beats `env` and the
 active profile beats `shared`. `resolve_vars(text)` is the same map,
 public for tests. `{{var}}` hover hint in the footer shows the resolved
@@ -385,7 +387,8 @@ record it as before.
 
 Pre/post scripts run with the session's child env
 (`SessionCtx::child_env`, the active profile's `env` part; the tab
-keeps the ctx it was built with), `KLUDGE_CTX` set after it.
+keeps the ctx it was built with), `KLUDGE_CTX` set after it. Scripts
+stay external (`node` / `python3` on `$PATH`, no embedded engine).
 
 Pass 2 tests: `nav_tests` (plan test 4: `Right` / `Left` / `h` / `l` /
 `]` / `[` across the areas, the URL bar via `k` / `j`, `Tab` sub-tabs and
@@ -426,6 +429,117 @@ env` (skips without `python3`); the glyph guard's `http:sidebar-profiles`
 / `http:profile-add-form` / `http:sidebar-profiles-http-differs` /
 `http:sidebar-collections-ops` / `http:import-form` / `http:move-picker`
 in `kludge-core`.
+
+## Everyday extras (HTTP-maturity pass 3)
+
+**Inheritance** (`inherit.rs`). `Collection` gained `auth`, `headers`
+and `folder_settings: BTreeMap<folder path, FolderSettings { auth,
+headers, vars }>` (all skipped when empty, so old rows load and save
+unchanged); `AuthKind::Inherit` is new (serde `inherit`; the default
+stays `None`). Resolution, outermost first: vars = collection < folders
+(outer to inner) < `shared` < active profile (`vars_map_for`, used by
+`merged_vars_map`); headers = collection < folders < the request, by name
+any case, enabled rows only, an enabled request header replacing the
+inherited one (`effective`); auth = the request's unless `Inherit`, then
+the innermost folder that sets one, else the collection's (`auth_for`).
+`live_job` / `job_for(col, &SavedRequest) -> SendJob` is the one place
+a send (a request tab's, a runner step's, `yc`'s) is snapshotted, so
+all three agree. Drawn dimmed `(from <label>)` on Headers and Auth. `e`
+in the tree -> `open_settings_editor` (a `BodyEdit` with `settings:
+Some(SettingsFor)`), `:w` -> `bruno::parse_settings` (refuses unknown
+blocks) -> `apply_settings_text` -> `save_collection`. Folder rename /
+delete re-key / drop `folder_settings`. Bruno: `parse_settings` /
+`settings_text` are the `collection.bru` / `folder.bru` reader and
+writer (import, export, the editor); `merge_linked` takes the fresh
+auth / headers / folder settings (the files are the source) and keeps
+kludge's vars.
+
+**Checks** (`asserts.rs`): `SavedRequest::asserts` (text, a slot field,
+in `request_of!` / `fill_from_request!`), the `Assert` sub-tab (last in
+`REQUEST_TABS`, so the old indexes hold), edited in the vim buffer
+(`EditTarget::Asserts`). Grammar in the module doc: `subject op
+[value]`; subjects `status` `time` `size` `body` `body<path>`
+`headers.<name>`; ops `== != < <= > >= contains !contains matches
+!matches exists !exists`. `run` happens in `execute` on the send worker
+after the post script; `DoneResponse::checks` carries the outcomes. Body
+paths go through `json::Index` (each container on the path scanned once,
+only the value parsed) - a `serde_json::Value` of a 100 KB body alone
+is 0.75 ms, most of the 1 ms gate (`probe_asserts`).
+
+**Runner** (`runner.rs`): `ask_run` -> `Prompt::Run` -> `start_run`:
+one `SendJob` per request (`requests_in_order`, the tree's order
+ignoring folds) and a `run_all` task that awaits `execute` for each,
+feeding script `set_vars` into the next step. `RunMsg` rows merge in
+`poll` (`drain_run`, cookies and env updates applied as they land);
+`Esc` aborts the task (`AbortHandle`). `Runner` is per tab (per session):
+the last 20 `RunReport`s, the view (`render_runs`, drawn instead of the
+request + response panes; `captures_input` while open), `gr` reopens.
+`run_tick` asks for a redraw every 250 ms only while a run shows.
+
+**cURL** (`curl.rs`): `to_curl(state, vars, cookies, conn)` renders a
+`SendJob`; `yc` in the global `y` chord and in the response view's.
+`parse_curl` (lib.rs) gained `-F`; `apply_curl` is shared by `I` and a
+URL-field paste (`paste_curl_into_url`, in `insert_pasted_text`).
+`import::Format::Curl` (a file starting `curl`) adds a request to the
+`curl` collection (`add_curl_request`); `kludge http import --curl`
+writes the command to a temp file and imports that path, so the server
+route (`ClientMsg::HttpImport`) needed no new message.
+
+**Response tools** (`resp_tools.rs`): `RespView` gained `filter_input`,
+`filter` (its doc replaces the body: `resp_doc()` is filtered,
+`base_doc()` isn't) and `diff`. `.` -> `run_filter` on a
+`kludge-http-filter` thread (`json::value_range` finds the slice, no
+tree); `x` -> `start_extract` (`value_at`: the line's key and value) ->
+the compact `Form` -> `EnvProfile::set` + `save_env`; `e` -> example
+form -> `SavedRequest::examples` (+ `save_collection`, 2 MB cap); `D` ->
+`diff_docs` (`similar`, unified, 3 lines of context) on a
+`kludge-http-diff` thread, drawn windowed by `render_diff`. The Git
+review renderer is in `kludge-tab-git` and `kludge-tab-api` doesn't
+expose it, so this is a local unified diff. `resp_form_kind` says what
+`resp_form`'s Enter does (`Save` / `Example` / `Extract`). Filter and
+diff results merge in `poll` (`drain_resp_tools`).
+
+**Streaming** (`stream.rs`): `perform_send` reads the body by chunks
+(`BodyReader`); an SSE response (or one with no length still arriving
+after 300 ms) sends `SendMsg::Head` then `SendMsg::Chunk`s (whole UTF-8
+characters) ahead of `Done`. `drain_send` loops over every message;
+`ResponseState::Streaming` holds an `Arc<RespDoc>` appended in place
+(`RespDoc::append`, `Arc::make_mut`; no re-layout), the cursor follows
+the tail. `stop_stream` (`Esc`, any pane) aborts the task through
+`send_abort` (a slot field) and keeps what arrived; closing the tab
+aborts too, and a dropped receiver ends the read. The timeout bounds
+the headers and, except for SSE, the body - from when the request goes
+out, not the client build. `poll` ticks every 250 ms while streaming.
+
+**Connection settings** (`conn.rs`): `Conn::resolve(request settings,
+profile lookup)` over the reserved `[http]` keys `_timeout_ms`,
+`_redirects`, `_proxy`, `_tls_verify` (active profile, else `shared`).
+`Conn::client()` caches one `reqwest::Client` per setting tuple
+process-wide (the old code built one per send: ~0.1 s debug, seconds the
+first time for the TLS roots).
+
+Keys added: `yc` (not in the Collections tree); `gr`; tree `Enter` (run,
+collection / folder) and `e`; Assert `e` / `Enter`; response `.`, `x`
+(JSON body only - else the global close-tab `x`), `e`, `D` (`E` stays
+"focus Profiles"), `Esc` stops a stream; the run view's `j/k g/G Enter
+H/L Esc q`; the diff's `n/N < > D q`.
+
+Pass 3 tests: `extras_tests` (curl both ways incl. the `--curl` import;
+inherited auth + headers on the wire via a local server; a 3-request
+folder run's table, `H`, `Enter`, `gr`; `Esc` cancels a run; `x`; the
+filter, `e`, `D`; SSE incremental + the counter + `Esc`; a slow chunked
+JSON streams then lays out; `_timeout_ms`; the Assert sub-tab after a
+send; the tree's `e` + folder rename), `import::tests::bruno_collection_
+and_folder_settings_are_inherited` (fixture `bruno-inherit`),
+`asserts::tests`, `inherit::tests`, `conn::tests`, `curl::tests`
+(round trip through `parse_curl`), `json::tests::value_range_...`,
+`resp_tools::tests`, `stream::tests`; probes `probe_asserts`,
+`probe_stream_frames` (`#[ignore]`, release); the glyph guard's
+`http:example-diff` / `http:streaming-response` / `http:assert-subtab` /
+`http:runner-table` (via `show_diff_sample` / `show_stream` /
+`show_checks` / `show_run_sample`, `#[doc(hidden)]`). Test sends go to
+`test_support::serve` (a std-thread HTTP/1.1 server on 127.0.0.1:0) on
+`net_rt()` (a 2-worker runtime).
 
 ## Pre / post scripts
 
