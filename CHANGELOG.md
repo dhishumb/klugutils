@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.14.0] — 2026-09-30
 
 ### Added
 
@@ -61,6 +61,11 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   (after `y`); `l` / `o` fold as before. The auth kinds cycle `None ->
   Inherit -> Bearer -> ...`; new requests (`n`) still start at `None`
   unless imported with `inherit`.
+
+### Upgrading
+
+Pull, check out `v3.14.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`.
 
 ## [3.13.0] — 2026-09-30
 
