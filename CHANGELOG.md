@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.15.1] — 2026-09-30
 
 ### Added
 
@@ -51,6 +51,12 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 - IPC protocol v10: `ClientMsg::BundleImport` / `ClientMsg::DbOp` and
   their replies (a running v9 server is refused with the usual
   restart message).
+
+### Upgrading
+
+Pull, check out `v3.15.1`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`. Wire protocol v10: the
+installer restarts a running server.
 
 ## [3.15.0] — 2026-09-30
 
