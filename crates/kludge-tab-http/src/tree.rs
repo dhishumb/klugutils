@@ -368,7 +368,7 @@ impl HttpTab {
 
     // -- refs that survive a re-sort ------------------------------------------
 
-    fn ref_key(&self, r: SidebarRef) -> Option<RefKey> {
+    pub(crate) fn ref_key(&self, r: SidebarRef) -> Option<RefKey> {
         match r {
             SidebarRef::Collection { col } => {
                 Some(RefKey::Collection(self.collections.get(col)?.name.clone()))
@@ -385,7 +385,7 @@ impl HttpTab {
         }
     }
 
-    fn resolve_key(&self, k: &RefKey) -> Option<SidebarRef> {
+    pub(crate) fn resolve_key(&self, k: &RefKey) -> Option<SidebarRef> {
         match k {
             RefKey::Collection(n) => self
                 .collections
@@ -668,9 +668,9 @@ impl HttpTab {
                 }
                 let req = self.collections[col].requests.len() - 1;
                 self.select_req(col, req);
-                if !self.dirty {
-                    self.load_selected();
-                }
+                // Into its own request tab: a dirty working copy stays in
+                // the tab it is in.
+                self.open_request_tab(col, req);
                 self.set_status(format!("new request: {v0}"), StatusKind::Info);
                 Ok(())
             }

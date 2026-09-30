@@ -30,24 +30,46 @@ The sidebar has two views across its top, **Collections | Profiles**:
 `H` / `L` in the sidebar switch them, and `E` from any pane jumps to
 Profiles (see [Profiles](#profiles) below).
 
-Four focusable panes: **Sidebar · URL · Request · Response**. The active
-pane gets a magenta border. Method/URL fields highlight inverse when
-focused.
+Three areas: the **sidebar**, the **request** (the URL bar on top of
+the request pane) and the **response**. The focused pane gets a magenta
+border. Method/URL fields highlight inverse when focused. Above the URL
+bar, the **request tabs** strip (see [Request tabs](#request-tabs)).
 
-## Pane focus
+## Navigation
 
-| Key  | Action                                            |
-| ---- | ------------------------------------------------- |
-| `]`  | Cycle focus forward (sidebar → URL → req → resp) |
-| `[`  | Cycle focus backward                              |
+| Key                    | Action                                                 |
+| ---------------------- | ------------------------------------------------------ |
+| `]` / `[`              | Next / previous area: sidebar -> request -> response, wrapping |
+| `Right` / `Left`       | The same, without wrapping                             |
+| `l` / `h`              | The same in the request and response panes (see below for the sidebar and URL bar) |
+| `k` / `Up` at the top of the request pane | Up to the URL bar                   |
+| `j` / `Down` in the URL bar | Back down to the request pane                     |
+| `Tab` / `S-Tab`        | Next / previous sub-tab of the request or response pane |
 
-`Tab` is reserved for app-level tab cycling, so the HTTP tab uses
-`]`/`[` instead.
+Where `h` / `l` already meant something they keep it:
+
+| Where | `h` / `Left` | `l` / `Right` |
+| ----- | ------------ | ------------- |
+| Collections tree | `h`: nothing (the left edge); `Left`: nothing | `l`: fold / open the row (the tree's); `Right`: the request pane |
+| Collection vars grid | back to the tree | the grid's own |
+| Profiles list | nothing | the grid below |
+| Profiles grid | back to the list | the grid's own, else the request pane |
+| URL bar | method, then (on the method) the sidebar | URL field, then (on the URL) the response |
+| Request pane | the sidebar | the response |
+| Response pane | the request pane | nothing (the right edge) |
+
+A field being edited keeps every key: in the one-line editors
+(URL, key / value cells, auth fields, the compact forms) the arrows
+move the cursor, and the vim buffer (body, scripts) is vim. `Tab` in
+the sidebar and URL bar still cycles kludge's tabs (`Alt+Tab` works
+everywhere). `g` is a prefix now: `gt` / `gT` switch request tabs and
+`gg` does what `g` did (top of the list).
 
 ## Cursor editing in text fields
 
-Every editable text field (URL, body, auth, KV cells, scripts) supports
-cursor-based editing:
+Every one-line text field (URL, Content-Type, auth, KV cells, settings)
+supports cursor-based editing (the body and scripts open in the vim
+buffer instead, see [The body editor](#the-body-editor)):
 
 | Key                  | Action                                  |
 | -------------------- | --------------------------------------- |
@@ -86,8 +108,8 @@ says `[linked]`.
 | Key             | Action                                       |
 | --------------- | -------------------------------------------- |
 | `j` / `k`, `g` / `G` | Move over the tree                      |
-| `Enter` / `l`   | Collection / folder: fold · Request: load     |
-| `o`             | Load the request into a new slot              |
+| `Enter` / `l` / `o` | Collection / folder: fold · Request: open it in its request tab (focuses it if already open) |
+| `Right`         | Focus the request pane                        |
 | `a`             | Save the working request as a new one in the cursor's folder |
 | `n` / `N`       | New (blank) request / new folder in the cursor's folder |
 | `c`             | Clone the request (suggests `<name> copy`)    |
@@ -177,13 +199,12 @@ Methods: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS.
 The request body has six sub-tabs: **Params · Headers · Body · Auth ·
 Settings · Scripts**.
 
-| Key   | Action                          |
-| ----- | ------------------------------- |
-| `H`   | Previous sub-tab                |
-| `L`   | Next sub-tab                    |
+| Key              | Action                          |
+| ---------------- | ------------------------------- |
+| `S-Tab` / `H`    | Previous sub-tab                |
+| `Tab` / `L`      | Next sub-tab                    |
 
-(Capital — lowercase `h`/`l` is reserved for column nav inside KV
-tables.)
+`h` / `l` move to the sidebar / response ([Navigation](#navigation)).
 
 ### Params, Headers (KV tables)
 
@@ -197,7 +218,7 @@ Disabled rows are skipped on send.
 | `Space`      | Toggle the cursor row's enabled flag                    |
 | `a`          | Add a new row (drops you into editing the key)          |
 | `dd`         | Delete the cursor row                                   |
-| `e` / `Enter` | Edit the cursor row (key field first)                  |
+| `e` / `Enter` | Edit the cursor row (key field first; `l` no longer does) |
 | `Tab`        | (while editing) swap key ↔ value                        |
 | `Esc` / `Enter` | (while editing) commit and stop                      |
 
@@ -230,7 +251,7 @@ forward (`T` cycles back) through:
 | ------ | -------------------------------------------------------------------------------------- |
 | None   | No body is sent. No `Content-Type` is auto-added.                                     |
 | Raw    | Free-form text body. Press `c` to edit the `Content-Type`; `e`/`Enter` edits the body. |
-| JSON   | Same multi-line editor as Raw; `Content-Type: application/json` is auto-set.          |
+| JSON   | The same editor, with JSON checks; `Content-Type: application/json` is auto-set.      |
 | Form   | KV table (same UX as Headers / Params). Sent as `application/x-www-form-urlencoded`.  |
 | Multipart | Multi-part form-data. Each part is text or a file path. Boundary auto-set by reqwest.  |
 | GraphQL | Split-pane query + variables JSON. Send auto-forces POST + `application/json` and wraps as `{"query":..., "variables":...}`. |
@@ -239,9 +260,7 @@ forward (`T` cycles back) through:
 | ------------------------ | ----------------------------------------------- |
 | `t` / `T`                | Cycle kind forward / back                       |
 | (Raw) `c`                | Edit Content-Type                               |
-| (Raw / JSON) `e` / `Enter` | Start editing the body                        |
-| (editing body) `Enter`   | Insert a newline                                |
-| (editing) `Esc`          | Stop editing                                    |
+| (Raw / JSON / GraphQL) `e` / `Enter` | Open the body in the editor (below) |
 | (Form) `a` / `dd` / `Space` / `e` / `Enter` / `j` / `k` | Same KV editor as Headers/Params |
 | (Multipart) `a` / `dd` / `Space` / `e` / `Enter` / `j` / `k` | Add / delete / toggle / edit a part |
 | (Multipart) `f` | Toggle the cursor row between text and file part |
@@ -249,6 +268,31 @@ forward (`T` cycles back) through:
 | (Multipart-edit) `Tab` | Cycle Name → Value → Content-Type within the row |
 | (GraphQL) `q` / `Enter` | Edit the query                                 |
 | (GraphQL) `v`            | Edit the variables JSON                         |
+
+#### The body editor
+
+The body, the GraphQL query and variables and both scripts open in
+kludge's vim buffer (the one the Editor tab and Notes use), drawn the
+size of the request pane with a hint row on top. The grammar follows the
+content: JSON, GraphQL, JavaScript / Python for scripts, and for a Raw
+body its `Content-Type` (`json`, `xml`, `html`, `javascript`, `yaml`,
+else plain text).
+
+| Key          | Action                                                     |
+| ------------ | ---------------------------------------------------------- |
+| vim keys     | Edit (`i`, `o`, `dd`, `p`, `u`, ...); a paste lands as pasted |
+| `=`          | (normal mode) Re-indent JSON at 2 spaces, key order kept    |
+| `:w`         | Apply the text to the request (its tab turns dirty: `+`)    |
+| `:wq` / `:x` | Apply and close                                             |
+| `q` / `Esc` / `:q` | Close when nothing is unapplied                       |
+| `:q!`        | Close, dropping the unapplied text                          |
+
+A JSON body (or GraphQL variables) that doesn't parse is still applied
+- `{"id": {{ID}}}` is legitimate - and the status line says where the
+first error is: `body saved, but it is not valid JSON: line 2 col 9:
+expected value`. `=` on invalid JSON refuses with the same position.
+`S` still saves the request to its collection. (`=` replaces the text
+in one step; `u` does not undo it.)
 
 #### GraphQL
 
@@ -369,7 +413,7 @@ Each block has a language tag (`[js]` / `[python]`).
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
 | `j` / `k`      | Switch focus between pre and post                   |
-| `e` / `Enter`  | Edit the focused script                             |
+| `e` / `Enter`  | Edit the focused script in the vim buffer (js / py grammar) |
 | `t`            | Toggle language for the focused script (js/python)  |
 
 When you press `s` (send), the worker:
@@ -483,10 +527,16 @@ Four sub-tabs: **Body · Headers · Cookies · Logs**.
 
 | Key                  | Action                          |
 | -------------------- | ------------------------------- |
-| `h` / `l` / `H` / `L` | Cycle sub-tab forward/back     |
+| `Tab` / `S-Tab`, `L` / `H` | Cycle sub-tab forward/back |
+| `h` / `Left`         | Back to the request pane        |
+| `f`                  | Full size: the response takes the whole tab (`f` / `q` / `Esc` back) |
 
-- **Body** — JSON gets pretty-printed when `Content-Type: …json`. Larger
-  responses (>256 KB) truncate with a footer note.
+- **Body** — a scrollable view. JSON (by `Content-Type`, or a body that
+  starts with `{` / `[` and parses) is pretty-printed at 2 spaces with
+  its key order kept, coloured, and foldable; anything else is shown as
+  it came. Bodies up to 16 MB are kept (a bigger one is cut, with a
+  note). The view is windowed: each frame lays out only the rows on
+  screen, so a 2 MB body scrolls as fast as a small one.
 - **Headers** — flat `name: value` list.
 - **Cookies** — the active env's cookie jar grouped by domain. Each
   entry shows `name = value`, expiry-relative-to-now (`exp in 2h` /
@@ -494,6 +544,30 @@ Four sub-tabs: **Body · Headers · Cookies · Logs**.
   Already-expired cookies render crossed-out so you can see them
   before the next send drops them.
 - **Logs** — pre/post script stdout & stderr with exit codes.
+
+### The body view
+
+| Key                        | Action                                      |
+| -------------------------- | ------------------------------------------- |
+| `j` / `k`, `PgDn` / `PgUp` | Move the cursor line                        |
+| `gg` / `G`                 | Top / bottom                                |
+| `za` / `zo` / `zc`         | Toggle / open / close the JSON block here   |
+| `zM` / `zR`                | Close / open every block                    |
+| `zh` / `zl`                | Scroll left / right (long lines are cut, not wrapped) |
+| `/`                        | Search the whole body (a query with a capital is exact, else any case); `Enter` runs it |
+| `n` / `N`                  | Next / previous match; the title says `/query 3/17` |
+| `V`                        | Start / stop a line selection               |
+| `y`                        | Copy the selection, else the line (a closed block: all of it) |
+| `yh`                       | Copy the response headers                   |
+| `Y`                        | Copy the whole body (as shown)              |
+| `o`                        | Open the body in the Editor tab as a scratch buffer (`:w <path>` there saves it) |
+| `s`                        | Save the body to a file: a path form (relative to where the session started); never overwrites |
+| `Esc`                      | Clear the selection, then the search        |
+
+In the response pane `y`, `Y` and `s` are the view's (the URL yank chord
+and send are theirs everywhere else); `s` sends as before until there
+is a response to save. Each request tab keeps its own view: cursor,
+folds, search and full size.
 
 ### Cookie jar
 
@@ -658,7 +732,8 @@ synthetic `default` collection on first read.
 
 ## Yank chord
 
-Anywhere in the HTTP tab (any focus):
+Anywhere in the HTTP tab except the response pane (where `y` / `Y` /
+`yh` copy the response, see [The body view](#the-body-view)):
 
 | Key   | Yanks to clipboard                          |
 | ----- | ------------------------------------------- |
@@ -672,20 +747,34 @@ The status line confirms each yank (`yanked host · api.example.com…`)
 and reports empty pieces (`yank query: nothing to copy (URL has no
 query)`).
 
-## Multi-slot (swap-on-switch)
+## Request tabs
 
-The HTTP tab can hold multiple in-progress requests at once:
+Several requests can be open at once, in the strip above the URL bar:
 
-| Key | Action                                          |
-| --- | ----------------------------------------------- |
-| `}` | Cycle to the next slot                          |
-| `{` | Cycle to the previous slot                      |
-| `x` | Close the active slot (last one resets to default) |
+```
+ 1 GET list users   2 POST create user+   3 GET /health   gt/gT tabs | x close
+```
 
-When you switch slots, the current live state (URL, headers, body,
-response, …) is snapshotted into a `RequestSlot` and the target
-slot's snapshot is restored. Persistence is one source of truth —
-no risk of two slots diverging on the same saved request.
+| Key                 | Action                                           |
+| ------------------- | ------------------------------------------------ |
+| `Enter` / `o` / `l` (sidebar) | Open the request in a tab: the one it is already in, the active tab if it is blank, else a new one (at most 12) |
+| `gt` / `gT`, `}` / `{` | Next / previous tab (wrapping)                 |
+| `x`                 | Close the tab; with unsaved edits it asks first (`y/n`). The last one resets to blank |
+
+`+` marks a tab with unsaved edits (`S` saves). The response, its view,
+the sub-tabs and the cursors belong to the tab, and a send that finishes
+in a tab you have left is merged in the background. A chip shows the
+request's name, or the URL's path for an unsaved request. When the
+strip is wider than the pane it scrolls to keep the active tab in view
+(`<` / `>` say there are more).
+
+The strip is per session and is saved for the directory the session
+started in (`http/tabs`, like the Editor's auto-workspace): the
+requests, their order, the active one, and each dirty tab's unsaved
+working copy. It is written when the strip changes, two seconds after
+you stop typing, and when the session ends; a new session started in
+the same directory opens with it. A request deleted in the meantime is
+dropped (its unsaved copy, if any, stays as an unsaved tab).
 
 ## Help overlay
 

@@ -683,6 +683,37 @@ impl EditorTab {
         }
     }
 
+    /// Append a scratch buffer labelled `[name]` (made unique) holding
+    /// `text` with the `ext` grammar, and focus it. Clean, so `:q`
+    /// closes it; `:w <path>` saves it.
+    pub fn open_scratch_text(&mut self, name: &str, text: &str, ext: &str) {
+        let taken = |l: &str| self.buffers.iter().any(|b| b.path.to_string_lossy() == l);
+        let mut label = format!("[{name}]");
+        let mut n = 2;
+        while taken(&label) {
+            label = format!("[{name} {n}]");
+            n += 1;
+        }
+        let ext = (!ext.is_empty()).then(|| ext.to_string());
+        let mut buf = Buffer::scratch_with_text(label, text, ext);
+        buf.set_folding(true);
+        self.buffers.push(buf);
+        self.workspace_dirty = true;
+        let buf_idx = self.buffers.len() - 1;
+        match self.layout.take() {
+            None => {
+                let id = self.alloc_leaf_id();
+                self.set_layout(SplitTree::Leaf(Leaf { id, buf: buf_idx }));
+            }
+            Some(mut tree) => {
+                if let Some(leaf) = find_leaf_mut(&mut tree, self.active_leaf) {
+                    leaf.buf = buf_idx;
+                }
+                self.layout = Some(tree);
+            }
+        }
+    }
+
     fn active_buf_idx(&self) -> Option<usize> {
         self.layout
             .as_ref()
@@ -2246,6 +2277,11 @@ impl Tab for EditorTab {
             }
             EditOutcome::Command(cmd) => self.handle_command(&cmd),
         }
+    }
+
+    /// `TabAction::OpenScratch`: `text` in a new scratch buffer.
+    fn open_scratch(&mut self, name: &str, text: &str, ext: &str) {
+        self.open_scratch_text(name, text, ext);
     }
 
     fn open_path(&mut self, path: &Path) {

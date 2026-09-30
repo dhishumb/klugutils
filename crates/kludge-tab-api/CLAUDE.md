@@ -79,6 +79,22 @@ tab crates don't have to learn the whole app shell to compile.
   the HTTP sidebar's Profiles view and the Settings tab's `s` ask the
   shell to switch. Per session by design — another session's tabs
   never hear it. (Was `env_changed` / `SetEnv` before v3.11.)
+- **`TabAction::OpenScratch { name, text, ext }`** — open `text` in the
+  `Editor`-role tab as an unnamed scratch buffer labelled `[name]` (made
+  unique), highlighted as `ext`, and bring it forward. The shell routes
+  it by role to **`Tab::open_scratch(name, text, ext)`** (default no-op;
+  the editor's `open_scratch_text`, over `Buffer::scratch_with_text`: a
+  clean buffer, `:w <path>` saves it). A build without the editor drops
+  it. Posted by the HTTP response view's `o`.
+- **`Tab::claims_tab_key()`** — when true, a plain `Tab` / `Shift+Tab`
+  goes to the tab instead of cycling kludge's tabs (`Alt+Tab` still
+  cycles). The HTTP tab claims it while its request or response pane
+  has focus, for their sub-tabs. Called on the key path: no I/O.
+  Default `false`, so every other tab keeps the old behaviour.
+- **`Tab::checkpoint()`** — the session is ending: persist what a later
+  session in the same place should find (the HTTP request strip). The
+  shell calls it on every tab from `App::checkpoint_session`, before the
+  editor's auto-workspace flush. Default no-op.
 - **`Tab::profile_note()`** — text the shell appends to the tab bar's
   `profile:<name>` (after a space) while it is `Some`: the HTTP tab's
   `http:<name>` when its `{{KEY}}` profile is pinned to another one.

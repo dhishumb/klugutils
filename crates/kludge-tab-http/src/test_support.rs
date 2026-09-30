@@ -131,3 +131,47 @@ pub(crate) fn settle(t: &mut crate::HttpTab, done: impl Fn(&crate::HttpTab) -> b
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
+
+/// A clipboard in memory; clones share the text.
+#[derive(Clone, Default)]
+pub(crate) struct MemClip(pub std::sync::Arc<Mutex<String>>);
+
+impl kludge_tab_api::Clip for MemClip {
+    fn get(&mut self) -> Result<String, String> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    fn set(&mut self, t: &str) -> Result<(), String> {
+        *self.0.lock().unwrap() = t.to_string();
+        Ok(())
+    }
+}
+
+/// Press `code` (no modifiers).
+pub(crate) fn press(t: &mut crate::HttpTab, code: crossterm::event::KeyCode) {
+    use crossterm::event::{Event, KeyEvent, KeyModifiers};
+    use kludge_tab_api::Tab;
+    t.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+/// A tab over `kv` whose collection `api` holds requests `r1`..`rN`.
+pub(crate) fn tab_with_requests(
+    rt: &tokio::runtime::Runtime,
+    kv: std::sync::Arc<dyn KvStore>,
+    n: usize,
+) -> crate::HttpTab {
+    let mut c = crate::Collection {
+        name: "api".into(),
+        ..crate::Collection::default()
+    };
+    for i in 1..=n {
+        let mut r = crate::import::blank_request(&format!("r{i}"), "GET");
+        r.url = format!("https://example.invalid/r{i}");
+        c.requests.push(r);
+    }
+    crate::import::save_row(&*kv, &c).unwrap();
+    crate::HttpTab::new(
+        kv,
+        rt.handle().clone(),
+        &kludge_tab_api::SessionCtx::default(),
+    )
+}

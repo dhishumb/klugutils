@@ -333,7 +333,7 @@ codec carries every modifier, and the `keymaps` document accepts `alt+` /
 | `F1`           | Same modal — works from input-capturing tabs, where a bare `?` is typed |
 | `<leader> ?`   | Same modal — the chord the editor answers too |
 | `q`            | Quit (when chat not focused)            |
-| `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input) |
+| `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input and doesn't `claims_tab_key()` — the HTTP tab claims it for its sub-tabs; use `<leader> N` / digits there) |
 | `1`..`9`       | Jump to tab N (when active tab doesn't capture input) |
 | `<leader> 1`..`9` | Jump to tab N — the shell's leader, or the editor's in normal mode |
 | `F4`           | Open the cross-app command palette (works from anywhere) |

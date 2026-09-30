@@ -670,8 +670,29 @@ Detail: [`docs/guides/files.md`](docs/guides/files.md).
 
 A request builder: collection sidebar on the left, method + URL bar on
 top, tabs in the middle for params / headers / body / auth, response
-pane (status / headers / body) underneath. Multiple request slots
-open at once across the top (`]` / `[` to cycle).
+pane (status / headers / body) underneath. `]` / `[` (or `Right` /
+`Left`, `l` / `h`) move between the sidebar, the request and the
+response; `Tab` / `S-Tab` switch the sub-tabs of the request or response
+pane.
+
+**Request tabs.** `Enter` / `o` on a request opens it in a tab in the
+strip above the URL bar (or focuses the tab it is already in), up to
+12; `gt` / `gT` switch, `x` closes (asking when it has unsaved edits,
+marked `+`). The strip comes back in the next session started in the
+same directory.
+
+**Editors.** The body, GraphQL query and variables and the scripts open
+in kludge's vim buffer, the size of the request pane, highlighted as
+JSON / GraphQL / JavaScript / Python / by `Content-Type`: `=` re-indents
+JSON at 2 spaces, `:w` applies (a JSON body that doesn't parse is still
+applied and the status says where), `:q` / `Esc` close.
+
+**Response view.** `f` gives the response the whole tab. JSON is
+pretty-printed (key order kept) and folds with `za` / `zM` / `zR`; `/`
+searches the whole body (`n` / `N`, the count in the title); `y` copies
+the line (or a `V` selection), `Y` the body, `yh` the headers; `o`
+opens the body in the Editor tab as a scratch buffer, `s` saves it to a
+file. The view is windowed, so a 2 MB response scrolls like a small one.
 
 Body kinds: `None` / `Raw` / `JSON` / `Form` / `Multipart` / `GraphQL`.
 `t` / `T` cycles forward / backward.

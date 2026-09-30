@@ -235,7 +235,17 @@ store is memory-only — unsaved work still dies with the server.
 - **`Buffer::scratch_host_persisted(label, initial_text)`** —
   in-memory only, no file path. Caller persists via its own
   storage (e.g. Notes upserts to LanceDB on `:wq`). Used by Notes,
-  Git commit message, PR body.
+  Git commit message, PR body, the HTTP tab's body / script editor.
+- **`Buffer::scratch_with_text(label, text, ext)`** — an ordinary
+  scratch (like `:enew`) that starts clean with `text` and the `ext`
+  grammar; `:w <path>` saves it. The Editor's `TabAction::OpenScratch`.
+
+`Buffer::set_text_edited(text)` replaces the whole text as an edit (the
+HTTP body editor's `=` reformat): cursor clamped, `dirty` against the
+saved text, folds / highlighting refreshed. It is one step and not
+undoable - edtui's undo capture is `pub(crate)`. `folds::HiddenRows`
+re-exports edtui's type for hosts that walk visible rows themselves (the
+HTTP response view).
 
 ## Decorations (`src/decorations.rs`)
 

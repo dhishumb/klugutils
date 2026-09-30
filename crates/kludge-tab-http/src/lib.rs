@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use crossterm::event::{Event, KeyCode};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -20,9 +20,76 @@ use kludge_tab_api::{
     Attachment, ChatContext, Clip, HelpSection, ProfileGrid, SessionCtx, Tab, TabAction,
 };
 
+/// A `SavedRequest` from a request tab's fields: the live ones (`self`)
+/// or a parked slot's - both have the same field names.
+macro_rules! request_of {
+    ($s:expr) => {
+        $crate::SavedRequest {
+            method: $crate::METHODS[$s.method_idx.min($crate::METHODS.len() - 1)].to_string(),
+            url: $s.url.clone(),
+            headers: $s.headers.clone(),
+            params: $s.params.clone(),
+            body: $s.body.clone(),
+            body_kind: $s.body_kind,
+            body_content_type: $s.body_content_type.clone(),
+            body_form: $s.body_form.clone(),
+            body_multipart: $s.body_multipart.clone(),
+            body_variables: $s.body_variables.clone(),
+            auth: $s.auth.clone(),
+            timeout_ms: $s.timeout_ms,
+            follow_redirects: $s.follow_redirects,
+            max_redirects: $s.max_redirects,
+            pre_script: $s.pre_script.clone(),
+            post_script: $s.post_script.clone(),
+            pre_lang: $s.pre_lang,
+            post_lang: $s.post_lang,
+            ..$crate::SavedRequest::default()
+        }
+    };
+}
+
+/// Copy a `SavedRequest`'s fields into a request tab's (the inverse of
+/// `request_of!`).
+macro_rules! fill_from_request {
+    ($d:expr, $r:expr) => {{
+        let r = $r;
+        $d.method_idx = $crate::METHODS
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(&r.method))
+            .unwrap_or(0);
+        $d.url = r.url.clone();
+        $d.headers = r.headers.clone();
+        $d.params = r.params.clone();
+        $d.body = r.body.clone();
+        $d.body_kind = r.body_kind;
+        $d.body_content_type = r.body_content_type.clone();
+        $d.body_form = r.body_form.clone();
+        $d.body_multipart = r.body_multipart.clone();
+        $d.body_variables = r.body_variables.clone();
+        $d.auth = r.auth.clone();
+        $d.timeout_ms = r.timeout_ms;
+        $d.follow_redirects = r.follow_redirects;
+        $d.max_redirects = r.max_redirects;
+        // Backward-compat: requests saved before body kinds had a single
+        // text body. Treat any non-empty body with kind unset as Raw so
+        // the user sees / edits what was saved.
+        if r.body_kind == $crate::BodyKind::None && !r.body.is_empty() {
+            $d.body_kind = $crate::BodyKind::Raw;
+        }
+        $d.pre_script = r.pre_script.clone();
+        $d.post_script = r.post_script.clone();
+        $d.pre_lang = r.pre_lang;
+        $d.post_lang = r.post_lang;
+    }};
+}
+
+mod body_edit;
 mod coll_vars;
 pub mod import;
+mod json;
 mod profiles;
+mod response;
+mod tabs;
 #[cfg(test)]
 mod test_support;
 mod tree;
@@ -31,6 +98,12 @@ use tree::{TreeState, TreeTarget};
 
 const REQUEST_TABS: &[&str] = &["Params", "Headers", "Body", "Auth", "Settings", "Scripts"];
 const RESPONSE_TABS: &[&str] = &["Body", "Headers", "Cookies", "Logs"];
+/// The `g` prefix's second keys (the which-key sheet).
+const G_CHORDS: &[(&str, &str)] = &[
+    ("g t", "next request tab"),
+    ("g T", "previous request tab"),
+    ("g g", "top (the pane's g)"),
+];
 const METHODS: &[&str] =
     &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "WS"];
 
@@ -38,7 +111,9 @@ const TREE_COLLECTIONS: &str = "http/collections";
 const TREE_HISTORY: &str = "http/history";
 const HISTORY_LIMIT: usize = 1024;
 
-const RESPONSE_BODY_LIMIT: usize = 256 * 1024;
+/// Response bodies are kept up to this size (the view is windowed, so a
+/// big one costs memory, not frame time).
+const RESPONSE_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 // ───────────────────────────────────────────────────────────────────
 // Slot-sync field list (Phase 6b lite).
@@ -101,6 +176,7 @@ macro_rules! with_http_slot_fields {
             ; url_field: copy
             ; script_field: copy
             ; response: take
+            ; resp_view: take
             ; script_logs: take
             ; send_rx: opt
             ; oauth_rx: opt
@@ -656,6 +732,8 @@ enum Prompt {
     NewEnv(String),
     /// `d` in the tree: delete this (y / n).
     TreeDelete(TreeTarget),
+    /// `x` on a request tab with unsaved edits (y / n).
+    CloseTab,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -821,6 +899,8 @@ struct DoneResponse {
     truncated: bool,
     elapsed_ms: u128,
     size_bytes: usize,
+    /// The body laid out for the view (built on the send worker).
+    doc: Arc<response::RespDoc>,
 }
 
 enum ResponseState {
@@ -984,9 +1064,24 @@ pub struct HttpTab {
     script_field: ScriptField,
 
     response: ResponseState,
+    /// The response view (cursor, folds, search, full size) of the
+    /// active request tab.
+    resp_view: response::RespView,
     script_logs: ScriptLogs,
     send_rx: Option<mpsc::Receiver<SendMsg>>,
     oauth_rx: Option<mpsc::Receiver<OAuthMsg>>,
+
+    /// A multi-line field open in the vim buffer (over the request pane).
+    body_edit: Option<body_edit::BodyEdit>,
+    /// `s` in the response view: the path form.
+    resp_form: Option<kludge_tab_api::Form>,
+    /// The `s` write, off the key path.
+    resp_io: Option<mpsc::Receiver<Result<String, String>>>,
+    /// `g` pressed: `gt` / `gT` switch request tabs, `gg` is the old `g`.
+    g_pending: bool,
+    /// The last key that may have edited a tab; the strip is saved once
+    /// they have been quiet for a moment (`tabs::save_strip_if_quiet`).
+    strip_touched: Option<Instant>,
 
     prompt: Option<Prompt>,
     dd_pending: bool,
@@ -1101,9 +1196,23 @@ struct RequestSlot {
     url_field: UrlField,
     script_field: ScriptField,
     response: ResponseState,
+    resp_view: response::RespView,
     script_logs: ScriptLogs,
     send_rx: Option<mpsc::Receiver<SendMsg>>,
     oauth_rx: Option<mpsc::Receiver<OAuthMsg>>,
+}
+
+impl RequestSlot {
+    /// An empty request tab with the request defaults (`Default` would
+    /// give a 0 ms timeout and no redirects).
+    fn fresh() -> Self {
+        Self {
+            timeout_ms: default_timeout_ms(),
+            follow_redirects: default_follow_redirects(),
+            max_redirects: default_max_redirects(),
+            ..Self::default()
+        }
+    }
 }
 
 enum OAuthMsg {
@@ -1128,7 +1237,7 @@ impl HttpTab {
         let expanded = vec![true; collections.len()];
         let env_store = EnvStore::new(kv.clone());
 
-        Self {
+        let mut t = Self {
             kv,
             rt,
             collections,
@@ -1193,17 +1302,25 @@ impl HttpTab {
             url_field: UrlField::Method,
             script_field: ScriptField::Pre,
             response: ResponseState::None,
+            resp_view: response::RespView::default(),
             script_logs: ScriptLogs::default(),
             send_rx: None,
             oauth_rx: None,
+            body_edit: None,
+            resp_form: None,
+            resp_io: None,
+            g_pending: false,
+            strip_touched: None,
             prompt: None,
             dd_pending: false,
             yank_pending: false,
             status: None,
-            slots: vec![RequestSlot::default()],
+            slots: vec![RequestSlot::fresh()],
             active_slot: 0,
             ws_session: None,
-        }
+        };
+        t.restore_strip();
+        t
     }
 
     // -----------------------------------------------------------------
@@ -1242,7 +1359,7 @@ impl HttpTab {
     /// visible in its own slot while opening a new one.
     fn new_slot(&mut self) {
         self.save_active_into_slot();
-        self.slots.push(RequestSlot::default());
+        self.slots.push(RequestSlot::fresh());
         let new_idx = self.slots.len() - 1;
         self.load_from_slot(new_idx);
     }
@@ -1257,7 +1374,7 @@ impl HttpTab {
             // has a slot to live in.
             let idx = self.active_slot;
             if let Some(slot) = self.slots.get_mut(idx) {
-                *slot = RequestSlot::default();
+                *slot = RequestSlot::fresh();
             }
             // Wipe the live fields too.
             self.load_from_slot(idx);
@@ -1285,6 +1402,27 @@ impl HttpTab {
         self.switch_slot(next);
     }
 
+    /// Show `body` (with `headers` and `status`) as the active request
+    /// tab's response, as if a send had just returned it. Nothing is sent:
+    /// for tests and kludge-core's glyph guard.
+    #[doc(hidden)]
+    pub fn show_response(&mut self, status: u16, headers: Vec<(String, String)>, body: &str) {
+        let doc = Arc::new(response::RespDoc::build(body, &headers));
+        self.resp_view = response::RespView::for_doc(&doc, self.resp_view.full);
+        self.response = ResponseState::Done(DoneResponse {
+            method: METHODS[self.method_idx].to_string(),
+            url: self.url.clone(),
+            status,
+            status_text: "OK".into(),
+            headers,
+            body: body.to_string(),
+            truncated: false,
+            elapsed_ms: 0,
+            size_bytes: body.len(),
+            doc,
+        });
+    }
+
     fn flat_rows(&self) -> Vec<SidebarRow> {
         self.tree_rows()
     }
@@ -1293,16 +1431,31 @@ impl HttpTab {
         self.flat_rows().get(self.sidebar_cursor).copied()
     }
 
+    /// `]` / `[`: sidebar -> request -> response, wrapping. The URL bar
+    /// is the top of the request area (`k` at the top of the request
+    /// pane goes up to it, `j` comes back down).
     fn cycle_focus(&mut self, forward: bool) {
-        let order = [Pane::Sidebar, Pane::Url, Pane::Request, Pane::Response];
-        let i = order.iter().position(|p| *p == self.focused).unwrap_or(0);
-        let next = if forward {
-            (i + 1) % order.len()
-        } else {
-            (i + order.len() - 1) % order.len()
+        self.focused = match (self.focused, forward) {
+            (Pane::Sidebar, true) => Pane::Request,
+            (Pane::Url | Pane::Request, true) => Pane::Response,
+            (Pane::Response, true) => Pane::Sidebar,
+            (Pane::Sidebar, false) => Pane::Response,
+            (Pane::Response, false) => Pane::Request,
+            (Pane::Url | Pane::Request, false) => Pane::Sidebar,
         };
-        self.focused = order[next];
         self.edit_target = None;
+    }
+
+    /// `Left` / `Right` / `h` / `l` at the pane level: the same order as
+    /// `[` / `]`, without wrapping.
+    fn move_focus(&mut self, right: bool) {
+        let at_edge = matches!(
+            (self.focused, right),
+            (Pane::Sidebar, false) | (Pane::Response, true)
+        );
+        if !at_edge {
+            self.cycle_focus(right);
+        }
     }
 
     fn set_status(&mut self, msg: String, kind: StatusKind) {
@@ -1443,22 +1596,18 @@ impl HttpTab {
         }
     }
 
-    /// Sidebar `o` (and `Shift+Enter`) — keep the current request
-    /// in its own slot and load the selected request into a fresh
-    /// one. Pattern: `o`pen in new slot. Mirrors how the editor's
-    /// `:tabnew <path>` differs from `:e <path>`.
-    fn load_selected_in_new_slot(&mut self) {
-        // Only fork a slot if the cursor is actually on a request
-        // row. Collections just toggle their expanded state —
-        // forking for that would litter slots.
-        if !matches!(self.cursor_row(), Some(SidebarRow::Request { .. })) {
-            self.load_selected();
-            return;
+    /// Sidebar `Enter` / `l` / `o`: a collection or folder folds; a
+    /// request opens in its request tab (`tabs::open_request_tab`).
+    fn open_selected(&mut self) {
+        match self.cursor_row() {
+            Some(SidebarRow::Request { col, req }) => self.open_request_tab(col, req),
+            Some(_) => self.load_selected(),
+            None => {}
         }
-        self.new_slot();
-        self.load_selected();
     }
 
+    /// Fold the collection / folder under the cursor, or load the request
+    /// under it into the active tab.
     fn load_selected(&mut self) {
         let Some(row) = self.cursor_row() else {
             return;
@@ -1478,45 +1627,29 @@ impl HttpTab {
                     self.sidebar_cursor = total.saturating_sub(1);
                 }
             }
-            SidebarRow::Request { col, req } => {
-                let r = &self.collections[col].requests[req];
-                self.method_idx = METHODS
-                    .iter()
-                    .position(|m| m.eq_ignore_ascii_case(&r.method))
-                    .unwrap_or(0);
-                self.url = r.url.clone();
-                self.headers = r.headers.clone();
-                self.params = r.params.clone();
-                self.body = r.body.clone();
-                self.body_kind = r.body_kind;
-                self.body_content_type = r.body_content_type.clone();
-                self.body_form = r.body_form.clone();
-                self.body_multipart = r.body_multipart.clone();
-                self.body_variables = r.body_variables.clone();
-                self.auth = r.auth.clone();
-                self.timeout_ms = r.timeout_ms;
-                self.follow_redirects = r.follow_redirects;
-                self.max_redirects = r.max_redirects;
-                // Backward-compat: requests saved before body kinds had a
-                // single text body. Treat any non-empty body with kind
-                // unset as Raw so the user sees / edits what was saved.
-                if r.body_kind == BodyKind::None && !r.body.is_empty() {
-                    self.body_kind = BodyKind::Raw;
-                }
-                self.pre_script = r.pre_script.clone();
-                self.post_script = r.post_script.clone();
-                self.pre_lang = r.pre_lang;
-                self.post_lang = r.post_lang;
-                self.headers_cursor = 0;
-                self.params_cursor = 0;
-                self.form_cursor = 0;
-                self.auth_cursor = 0;
-                self.current = Some(SidebarRef::Request { col, req });
-                self.dirty = false;
-                let label = format!("{}/{}", self.collections[col].name, r.name);
-                self.set_status(format!("loaded: {label}"), StatusKind::Info);
-            }
+            SidebarRow::Request { col, req } => self.load_request(col, req),
         }
+    }
+
+    /// Load request `(col, req)` into the active tab's live fields.
+    fn load_request(&mut self, col: usize, req: usize) {
+        let Some(r) = self
+            .collections
+            .get(col)
+            .and_then(|c| c.requests.get(req))
+            .cloned()
+        else {
+            return;
+        };
+        fill_from_request!(self, &r);
+        self.headers_cursor = 0;
+        self.params_cursor = 0;
+        self.form_cursor = 0;
+        self.auth_cursor = 0;
+        self.current = Some(SidebarRef::Request { col, req });
+        self.dirty = false;
+        let label = format!("{}/{}", self.collections[col].name, r.name);
+        self.set_status(format!("loaded: {label}"), StatusKind::Info);
     }
 
     fn save_current(&mut self) {
@@ -1826,6 +1959,7 @@ impl HttpTab {
                 self.set_status(format!("profile:{name} (new)"), StatusKind::Info);
             }
             Prompt::TreeDelete(t) => self.tree_delete(t),
+            Prompt::CloseTab => self.close_tab_now(),
         }
     }
 
@@ -1850,6 +1984,16 @@ impl HttpTab {
             return;
         }
 
+        if self.body_edit.is_some() {
+            self.body_edit_event(event);
+            return;
+        }
+
+        if self.resp_form.is_some() {
+            self.resp_form_key(*key);
+            return;
+        }
+
         if let Some(target) = self.edit_target {
             self.handle_edit_key(target, key.code);
             return;
@@ -1860,6 +2004,42 @@ impl HttpTab {
             return;
         }
 
+        // A `/` query being typed in the response view owns the keys.
+        if self.resp_view.input.is_some() {
+            self.resp_key(*key);
+            return;
+        }
+
+        // `g` is a prefix: `gt` / `gT` switch request tabs, `gg` (or `g`
+        // then any other key) is the `g` the pane had (top), `Esc`
+        // cancels. Not while a grid in the sidebar is mid-chord.
+        let grid_busy = self.profiles_capture() || self.coll_vars_capture();
+        if self.g_pending {
+            self.g_pending = false;
+            match key.code {
+                KeyCode::Char('t') => return self.cycle_tab(1),
+                KeyCode::Char('T') => return self.cycle_tab(-1),
+                KeyCode::Esc => return,
+                KeyCode::Char('g') => {
+                    self.route_key(*key);
+                    return;
+                }
+                _ => self.route_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)),
+            }
+        } else if key.code == KeyCode::Char('g')
+            && key.modifiers == KeyModifiers::NONE
+            && !grid_busy
+            && self.ws_session.as_ref().is_none_or(|s| !s.editing)
+        {
+            self.g_pending = true;
+            return;
+        }
+        self.route_key(*key);
+    }
+
+    /// One key past the popups, editors and prefixes: the sidebar views,
+    /// the tab's globals, then the focused pane.
+    fn route_key(&mut self, key: KeyEvent) {
         if self.dd_pending {
             self.dd_pending = false;
             if matches!(key.code, KeyCode::Char('d')) {
@@ -1868,6 +2048,12 @@ impl HttpTab {
                 }
                 return;
             }
+        }
+
+        // The response view (not WS) shadows the globals it rebinds:
+        // `y` / `Y` copy the body, `s` saves it, `o` opens it.
+        if self.focused == Pane::Response && self.ws_session.is_none() && self.resp_key(key) {
+            return;
         }
 
         // `y`-prefix chord: copy a part of the current URL.
@@ -1898,7 +2084,7 @@ impl HttpTab {
         // `S`, `I`, `E`, `y`, `p`, `v`, ... which mean other things here.
         if self.focused == Pane::Sidebar
             && self.side_view == SideView::Profiles
-            && self.profiles_key(*key)
+            && self.profiles_key(key)
         {
             return;
         }
@@ -1906,7 +2092,7 @@ impl HttpTab {
         // shadow the globals of the same letter there.
         if self.focused == Pane::Sidebar
             && self.side_view == SideView::Collections
-            && self.tree_key(*key)
+            && self.tree_key(key)
         {
             return;
         }
@@ -1914,17 +2100,18 @@ impl HttpTab {
         match key.code {
             KeyCode::Char(']') => self.cycle_focus(true),
             KeyCode::Char('[') => self.cycle_focus(false),
-            // Slot cycling — `}`/`{` (shift versions of pane cycle).
-            // Mirrors vim's familiar bracket-pair convention.
-            KeyCode::Char('}') => self.cycle_slot(1),
-            KeyCode::Char('{') => self.cycle_slot(-1),
-            // Close the active slot. Last slot resets to default
-            // (the tab always has at least one slot to live in).
-            KeyCode::Char('x') => self.close_active_slot(),
+            // Request tabs: `}` / `{` like `gt` / `gT`.
+            KeyCode::Char('}') => self.cycle_tab(1),
+            KeyCode::Char('{') => self.cycle_tab(-1),
+            // Close the active request tab (asks when it has unsaved
+            // edits). The last one resets to blank.
+            KeyCode::Char('x') => self.close_tab_key(),
             KeyCode::Char('S') => self.save_current(),
             KeyCode::Char('s') => self.send_request(),
             KeyCode::Char('A') => self.start_new_collection(),
-            KeyCode::Char('v') => self.start_new_env(),
+            // In a GraphQL body `v` edits the variables (the global `v`
+            // used to shadow it).
+            KeyCode::Char('v') if !self.graphql_body_focused() => self.start_new_env(),
             // `E` from anywhere: the sidebar's Profiles view.
             KeyCode::Char('E') => self.focus_profiles(),
             KeyCode::Char('I') => self.import_curl_from_clipboard(),
@@ -1963,21 +2150,28 @@ impl HttpTab {
             }
             KeyCode::Char('a') => self.start_new_request(),
             KeyCode::Char('H') | KeyCode::Char('L') => self.toggle_side_view(),
-            // `Enter` / `l` — load in the current slot (in-place
-            // replace of the live state). `Shift+Enter` (where the
-            // terminal reports it) and `o` — open the selected
-            // request in a fresh slot, leaving the current slot's
-            // state intact.
-            KeyCode::Enter | KeyCode::Char('l') => self.load_selected(),
-            KeyCode::Char('o') => self.load_selected_in_new_slot(),
+            // `Enter` / `l` / `o`: fold a collection or folder; open a
+            // request in its request tab (a new one unless it is open or
+            // this one is blank). `l` keeps this tree meaning - `Right`
+            // is the pane move.
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Char('o') => self.open_selected(),
+            KeyCode::Right => self.move_focus(true),
             _ => {}
         }
     }
 
     fn handle_url_normal_key(&mut self, code: KeyCode) {
         match code {
-            KeyCode::Char('h') | KeyCode::Left => self.url_field = UrlField::Method,
-            KeyCode::Char('l') | KeyCode::Right => self.url_field = UrlField::Url,
+            // `h` / `l` pick method / URL; past either end they move pane.
+            KeyCode::Char('h') | KeyCode::Left => match self.url_field {
+                UrlField::Url => self.url_field = UrlField::Method,
+                UrlField::Method => self.move_focus(false),
+            },
+            KeyCode::Char('l') | KeyCode::Right => match self.url_field {
+                UrlField::Method => self.url_field = UrlField::Url,
+                UrlField::Url => self.move_focus(true),
+            },
+            KeyCode::Char('j') | KeyCode::Down => self.focused = Pane::Request,
             KeyCode::Char(' ') | KeyCode::Char('m') => {
                 self.method_idx = (self.method_idx + 1) % METHODS.len();
                 self.dirty = true;
@@ -1995,14 +2189,43 @@ impl HttpTab {
         }
     }
 
+    fn graphql_body_focused(&self) -> bool {
+        self.focused == Pane::Request
+            && REQUEST_TABS[self.request_tab] == "Body"
+            && self.body_kind == BodyKind::GraphQL
+    }
+
+    /// Whether `k` / `Up` in the request pane is at the top of what the
+    /// sub-tab shows (so it goes up to the URL bar).
+    fn request_at_top(&self) -> bool {
+        match REQUEST_TABS[self.request_tab] {
+            "Headers" => self.headers_cursor == 0,
+            "Params" => self.params_cursor == 0,
+            "Body" => match self.body_kind {
+                BodyKind::Form => self.form_cursor == 0,
+                BodyKind::Multipart => self.multipart_cursor == 0,
+                _ => true,
+            },
+            "Auth" => self.auth_cursor == 0,
+            "Settings" => self.settings_cursor == 0,
+            "Scripts" => self.script_field == ScriptField::Pre,
+            _ => true,
+        }
+    }
+
     fn handle_request_key(&mut self, code: KeyCode) {
         match code {
-            KeyCode::Char('H') => {
+            KeyCode::Char('H') | KeyCode::BackTab => {
                 self.request_tab =
                     (self.request_tab + REQUEST_TABS.len() - 1) % REQUEST_TABS.len();
             }
-            KeyCode::Char('L') => {
+            KeyCode::Char('L') | KeyCode::Tab => {
                 self.request_tab = (self.request_tab + 1) % REQUEST_TABS.len();
+            }
+            KeyCode::Char('h') | KeyCode::Left => self.move_focus(false),
+            KeyCode::Char('l') | KeyCode::Right => self.move_focus(true),
+            KeyCode::Char('k') | KeyCode::Up if self.request_at_top() => {
+                self.focused = Pane::Url;
             }
             _ => match REQUEST_TABS[self.request_tab] {
                 "Headers" => self.handle_kv_normal(KvWhich::Headers, code),
@@ -2073,7 +2296,7 @@ impl HttpTab {
             }
             KeyCode::Char('a') => self.add_kv_row(which),
             KeyCode::Char('d') => self.dd_pending = true,
-            KeyCode::Char('e') | KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+            KeyCode::Char('e') | KeyCode::Enter => {
                 if len > 0 {
                     self.start_edit(EditTarget::KvCell {
                         which,
@@ -2450,22 +2673,25 @@ impl HttpTab {
         }
     }
 
+    /// The response pane's keys `resp_key` left: pane moves (and, for a
+    /// WS session, its transcript keys).
     fn handle_response_key(&mut self, code: KeyCode) {
         // WS sessions own the response pane completely. Bypass the
         // normal tab-cycling so `H` / `L` don't reach the
         // RESPONSE_TABS bar (it isn't drawn in WS mode).
         if self.ws_session.is_some() {
+            if matches!(code, KeyCode::Char('h') | KeyCode::Left)
+                && self.ws_session.as_ref().is_some_and(|s| !s.editing)
+            {
+                self.move_focus(false);
+                return;
+            }
             self.handle_ws_response_key(code);
             return;
         }
         match code {
-            KeyCode::Char('H') | KeyCode::Char('h') | KeyCode::Left => {
-                self.response_tab =
-                    (self.response_tab + RESPONSE_TABS.len() - 1) % RESPONSE_TABS.len();
-            }
-            KeyCode::Char('L') | KeyCode::Char('l') | KeyCode::Right => {
-                self.response_tab = (self.response_tab + 1) % RESPONSE_TABS.len();
-            }
+            KeyCode::Char('h') | KeyCode::Left => self.move_focus(false),
+            KeyCode::Char('l') | KeyCode::Right => self.move_focus(true),
             _ => {}
         }
     }
@@ -2508,6 +2734,17 @@ impl HttpTab {
 
     /// Begin editing `target`, parking the cursor at end-of-buffer.
     fn start_edit(&mut self, target: EditTarget) {
+        // Multi-line fields open in the vim buffer, not the one-line editor.
+        if matches!(
+            target,
+            EditTarget::Body
+                | EditTarget::BodyVariables
+                | EditTarget::PreScript
+                | EditTarget::PostScript
+        ) {
+            self.open_body_editor(target);
+            return;
+        }
         self.edit_target = Some(target);
         self.edit_cursor = self.edit_buf_len(target);
     }
@@ -3030,7 +3267,7 @@ impl HttpTab {
                     });
                 }
             }
-            KeyCode::Char('e') | KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+            KeyCode::Char('e') | KeyCode::Enter => {
                 if !self.body_multipart.is_empty() {
                     self.start_edit(EditTarget::MultipartCell {
                         row: self.multipart_cursor,
@@ -3130,7 +3367,7 @@ impl HttpTab {
                 KeyCode::Enter => self.submit_prompt(),
                 _ => {}
             },
-            Prompt::TreeDelete(_) => match code {
+            Prompt::TreeDelete(_) | Prompt::CloseTab => match code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.submit_prompt(),
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.prompt = None,
                 _ => {}
@@ -3649,6 +3886,8 @@ impl HttpTab {
                         response.elapsed_ms,
                         response.size_bytes,
                     );
+                    self.resp_view =
+                        response::RespView::for_doc(&response.doc, self.resp_view.full);
                     self.response = ResponseState::Done(response);
                     self.script_logs = ScriptLogs {
                         pre: pre_log,
@@ -3680,6 +3919,23 @@ impl HttpTab {
             }
         }
         true
+    }
+
+    /// Merge sends that finished in request tabs that aren't in front
+    /// (their channel is parked in the slot): each tab in turn is brought
+    /// up, drained and put back. Returns whether any arrived.
+    fn drain_background_sends(&mut self) -> bool {
+        let active = self.active_slot;
+        let mut any = false;
+        for i in 0..self.slots.len() {
+            if i == active || self.slots[i].send_rx.is_none() {
+                continue;
+            }
+            self.switch_slot(i);
+            any |= self.drain_send();
+            self.switch_slot(active);
+        }
+        any
     }
 
     /// Merge a finished OAuth token fetch. Returns whether a result arrived.
@@ -3917,6 +4173,16 @@ impl HttpTab {
                     ),
                     Span::styled(" ? (y/n) ", Style::default().fg(Color::DarkGray)),
                 ]),
+                Prompt::CloseTab => Line::from(vec![
+                    Span::styled(
+                        " close tab ",
+                        Style::default().fg(Color::Black).bg(Color::LightRed).bold(),
+                    ),
+                    Span::styled(
+                        " it has unsaved edits (S saves) - close anyway? (y/n) ",
+                        Style::default().fg(Color::LightRed),
+                    ),
+                ]),
             };
             frame.render_widget(Paragraph::new(line), area);
             return;
@@ -3977,6 +4243,8 @@ impl Tab for HttpTab {
 
     fn captures_input(&self) -> bool {
         self.edit_target.is_some()
+            || self.body_edit.is_some()
+            || self.resp_captures()
             || self.prompt.is_some()
             || self.tree.captures()
             || self.coll_vars_capture()
@@ -3987,6 +4255,30 @@ impl Tab for HttpTab {
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
         self.pending.take()
+    }
+
+    /// `Tab` / `S-Tab` switch the sub-tabs of the request / response pane.
+    fn claims_tab_key(&self) -> bool {
+        matches!(self.focused, Pane::Request | Pane::Response) && self.ws_session.is_none()
+    }
+
+    /// The request strip, for the next session in this directory.
+    fn checkpoint(&mut self) {
+        self.save_strip();
+    }
+
+    /// `g` pending: its second keys for the shell's which-key sheet.
+    fn which_key(&self) -> Option<kludge_tab_api::WhichKeySheet> {
+        if !self.g_pending {
+            return None;
+        }
+        Some(kludge_tab_api::WhichKeySheet {
+            level: "http/g".into(),
+            title: "g  http".into(),
+            footer: "Esc  cancel".into(),
+            entries: kludge_tab_api::which_key_rows(G_CHORDS, &[], &["g"]),
+            pin: false,
+        })
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -4032,6 +4324,9 @@ impl Tab for HttpTab {
         if tree {
             self.sync_coll_vars();
         }
+        let saved = self.drain_resp_io();
+        let others = self.drain_background_sends();
+        self.save_strip_if_quiet();
         // Another session (or the Settings tab, or a CLI import through
         // the server) wrote a profile: re-read. Nothing loads before the
         // shell has named this session's profile.
@@ -4040,7 +4335,7 @@ impl Tab for HttpTab {
         {
             self.refresh_envs();
         }
-        send || oauth || ws || env || prof || tree
+        send || oauth || ws || env || prof || tree || saved || others
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
@@ -4058,30 +4353,43 @@ impl Tab for HttpTab {
             (area, None)
         };
 
-        let cols =
-            Layout::horizontal([Constraint::Percentage(25), Constraint::Fill(1)]).split(body);
+        // `f`: the response takes the whole tab (status line + pane).
+        if self.resp_view.full {
+            let v = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(body);
+            self.render_response_status(frame, v[0]);
+            self.render_response_pane(frame, v[1]);
+        } else {
+            let cols =
+                Layout::horizontal([Constraint::Percentage(25), Constraint::Fill(1)]).split(body);
 
-        self.render_sidebar(frame, cols[0]);
-        let right_area = cols[1];
+            self.render_sidebar(frame, cols[0]);
+            let right_area = cols[1];
 
-        let right = Layout::vertical([
-            Constraint::Length(1),   // slot bar
-            Constraint::Length(3),   // URL bar
-            Constraint::Fill(1),     // request pane
-            Constraint::Length(1),   // response status
-            Constraint::Fill(1),     // response pane
-        ])
-        .split(cols[1]);
+            let right = Layout::vertical([
+                Constraint::Length(1), // request tabs
+                Constraint::Length(3), // URL bar
+                Constraint::Fill(1),   // request pane
+                Constraint::Length(1), // response status
+                Constraint::Fill(1),   // response pane
+            ])
+            .split(cols[1]);
 
-        self.render_slot_bar(frame, right[0]);
-        self.render_url_bar(frame, right[1]);
-        self.render_request_pane(frame, right[2]);
-        self.render_response_status(frame, right[3]);
-        self.render_response_pane(frame, right[4]);
-        // `R` in the Profiles view: the raw `.env` buffer over the
-        // request / response panes (not an overlay: no popup clear).
-        if let Some((buffer, _)) = self.prof_raw.as_mut() {
-            buffer.render_with_focus(frame, right_area, true);
+            self.render_strip(frame, right[0]);
+            self.render_url_bar(frame, right[1]);
+            if self.body_edit.is_some() {
+                // A multi-line field in the vim buffer, the size of the
+                // request pane.
+                self.render_body_edit(frame, right[2]);
+            } else {
+                self.render_request_pane(frame, right[2]);
+            }
+            self.render_response_status(frame, right[3]);
+            self.render_response_pane(frame, right[4]);
+            // `R` in the Profiles view: the raw `.env` buffer over the
+            // request / response panes (not an overlay: no popup clear).
+            if let Some((buffer, _)) = self.prof_raw.as_mut() {
+                buffer.render_with_focus(frame, right_area, true);
+            }
         }
 
         if let Some(footer_area) = footer {
@@ -4097,6 +4405,7 @@ impl Tab for HttpTab {
         }
         self.render_coll_vars_popup(frame, area);
         self.render_tree_popup(frame, area);
+        self.render_resp_form(frame, area);
     }
 
     fn handle_event(&mut self, event: &Event) {
@@ -4108,9 +4417,23 @@ impl Tab for HttpTab {
         // works for URL / body / headers / params / auth fields.
         // Outside edit mode, pastes are silently dropped (a feature:
         // a stray paste in browse mode won't disturb the cursor).
+        self.strip_touched = Some(Instant::now());
         if let Event::Paste(text) = event {
             if let Some((buffer, _)) = self.prof_raw.as_mut() {
                 buffer.handle_event(event);
+                return;
+            }
+            // Into the body / script editor, lines intact.
+            if self.body_edit.is_some() {
+                self.body_edit_event(event);
+                return;
+            }
+            if let Some(f) = self.resp_form.as_mut() {
+                f.paste(text);
+                return;
+            }
+            if let Some(q) = self.resp_view.input.as_mut() {
+                q.push_str(text.lines().next().unwrap_or(""));
                 return;
             }
             if self
@@ -4141,9 +4464,21 @@ impl Tab for HttpTab {
         }
         if self.prompt.is_some() {
             return match self.prompt.as_ref().unwrap() {
-                Prompt::TreeDelete(_) => vec![("y/n", "confirm/cancel")],
+                Prompt::TreeDelete(_) | Prompt::CloseTab => vec![("y/n", "confirm/cancel")],
                 _ => vec![("Enter", "submit"), ("Esc", "cancel")],
             };
+        }
+        if self.body_edit.is_some() {
+            return vec![
+                (":w", "apply"),
+                (":wq", "apply + close"),
+                ("=", "format JSON"),
+                ("q/Esc", "close (clean)"),
+                (":q!", "discard"),
+            ];
+        }
+        if self.resp_view.input.is_some() {
+            return vec![("Enter", "search"), ("Esc", "cancel")];
         }
         if let Some(t) = self.edit_target {
             return match t {
@@ -4181,7 +4516,9 @@ impl Tab for HttpTab {
             };
         }
         let mut v = vec![
-            ("[/]", "pane"),
+            ("[/] h/l", "pane"),
+            ("gt/gT", "request tab"),
+            ("x", "close tab"),
             ("s", "send"),
             ("S", "save"),
             ("A", "+coll"),
@@ -4208,7 +4545,8 @@ impl Tab for HttpTab {
             Pane::Sidebar => {
                 v.push(("H/L", "collections/profiles"));
                 v.push(("j/k", "nav"));
-                v.push(("Enter/o", "open"));
+                v.push(("Enter/o/l", "open in a tab"));
+                v.push(("Right", "request pane"));
                 v.push(("n/N", "+req/+folder"));
                 v.push(("c/r/m/d", "clone/rename/move/del"));
                 v.push(("J/K", "reorder"));
@@ -4218,12 +4556,14 @@ impl Tab for HttpTab {
                 v.push(("v", "collection vars"));
             }
             Pane::Url => {
-                v.push(("h/l", "method/url"));
+                v.push(("h/l", "method/url (then pane)"));
+                v.push(("j", "request pane"));
                 v.push(("Space", "method"));
                 v.push(("e/Enter", "edit"));
             }
             Pane::Request => {
-                v.push(("H/L", "section"));
+                v.push(("Tab/H/L", "section"));
+                v.push(("k (top)", "URL bar"));
                 match REQUEST_TABS[self.request_tab] {
                     "Headers" | "Params" => {
                         v.push(("j/k", "row"));
@@ -4289,7 +4629,16 @@ impl Tab for HttpTab {
                     _ => {}
                 }
             }
-            Pane::Response => v.push(("h/l", "section")),
+            Pane::Response => {
+                v.push(("Tab/H/L", "section"));
+                v.push(("f", "full size"));
+                v.push(("j/k gg/G", "scroll"));
+                v.push(("za/zM/zR", "folds"));
+                v.push(("/ n/N", "search"));
+                v.push(("y/V/Y/yh", "copy line/lines/body/headers"));
+                v.push(("o", "open in Editor"));
+                v.push(("s", "save body (after a response)"));
+            }
         }
         v
     }
@@ -4359,7 +4708,20 @@ impl Tab for HttpTab {
             HelpSection {
                 title: "HTTP - focus & global",
                 bindings: vec![
-                    ("] / [", "Cycle focused pane"),
+                    (
+                        "] / [",
+                        "Cycle the pane: sidebar -> request -> response (wraps)",
+                    ),
+                    (
+                        "Left / Right, h / l",
+                        "The same move without wrapping (in a field being edited they move the cursor)",
+                    ),
+                    ("gt / gT, } / {", "Next / previous request tab"),
+                    (
+                        "x",
+                        "Close the request tab (asks when it has unsaved edits; + marks them)",
+                    ),
+                    ("gg", "What g did before (top); g is now a prefix"),
                     ("s", "Send request"),
                     ("S", "Save current request"),
                     ("A", "New collection"),
@@ -4385,8 +4747,9 @@ impl Tab for HttpTab {
                     ("g / G", "Top / bottom"),
                     (
                         "Enter / l / o",
-                        "Collection / folder: fold | Request: load (o: in a new slot)",
+                        "Collection / folder: fold | Request: open in its request tab (focus it if open, at most 12)",
                     ),
+                    ("Right", "Focus the request pane"),
                     (
                         "a",
                         "Save the working request as a new one in the cursor's folder",
@@ -4466,7 +4829,11 @@ impl Tab for HttpTab {
             HelpSection {
                 title: "HTTP - URL bar",
                 bindings: vec![
-                    ("h / l", "Focus method / URL"),
+                    (
+                        "h / l",
+                        "Focus method / URL (past either end: the next pane)",
+                    ),
+                    ("j", "Down to the request pane (k at its top comes back)"),
                     ("Space / m", "Cycle method forward"),
                     ("M", "Cycle method back"),
                     ("e / Enter", "Edit URL"),
@@ -4475,7 +4842,8 @@ impl Tab for HttpTab {
             HelpSection {
                 title: "HTTP - request pane",
                 bindings: vec![
-                    ("H / L", "Cycle request sub-tab"),
+                    ("Tab / S-Tab, H / L", "Cycle request sub-tab"),
+                    ("k (at the top)", "Up to the URL bar"),
                     ("(KV) j/k", "Move row"),
                     ("(KV) a", "Add row"),
                     ("(KV) dd", "Delete row"),
@@ -4485,7 +4853,19 @@ impl Tab for HttpTab {
                     ("(KV-edit) Esc / Enter", "Commit & stop"),
                     ("(Body) t / T", "Cycle kind: None / Raw / JSON / Form / Multipart"),
                     ("(Body Raw) c", "Edit Content-Type"),
-                    ("(Body Raw/JSON) e / Enter", "Edit body (multiline)"),
+                    (
+                        "(Body Raw/JSON/GraphQL) e / Enter",
+                        "Edit the body in the vim buffer (grammar by content type)",
+                    ),
+                    (
+                        "(body editor) :w / :wq",
+                        "Apply to the request (JSON checked: position of the first error, still saved)",
+                    ),
+                    (
+                        "(body editor) =",
+                        "Re-indent JSON at 2 spaces (key order kept)",
+                    ),
+                    ("(body editor) q / Esc / :q!", "Close when clean / discard"),
                     ("(Body Form) a / dd / Space / e / Enter", "KV editor"),
                     ("(Body Multipart) a / dd / Space / e / Enter", "Part editor"),
                     ("(Body Multipart) f", "Toggle file / text"),
@@ -4499,14 +4879,37 @@ impl Tab for HttpTab {
                     ("(Auth OAuth) g", "Generate auth URL -> clipboard (AuthCode)"),
                     ("(Auth OAuth) o", "Clear stored access / refresh tokens"),
                     ("(Scripts) j/k", "Switch pre / post"),
-                    ("(Scripts) e / Enter", "Edit focused script"),
+                    (
+                        "(Scripts) e / Enter",
+                        "Edit focused script in the vim buffer (js / py grammar)",
+                    ),
                     ("(Scripts) t", "Toggle js / python"),
                 ],
             },
             HelpSection {
                 title: "HTTP - response pane",
                 bindings: vec![
-                    ("h / l / H / L", "Body | Headers | Cookies | Logs"),
+                    ("Tab / S-Tab, H / L", "Body | Headers | Cookies | Logs"),
+                    ("h / Left", "Back to the request pane"),
+                    ("f", "Full size (f / q / Esc back)"),
+                    ("j / k, PgDn / PgUp, gg / G", "Move / scroll the body"),
+                    ("za / zo / zc", "Toggle / open / close the JSON fold here"),
+                    ("zM / zR", "Close / open every fold"),
+                    ("zh / zl", "Scroll left / right"),
+                    (
+                        "/",
+                        "Search the whole body (smart case), count in the title",
+                    ),
+                    ("n / N", "Next / previous match"),
+                    ("V", "Select lines (y copies them, Esc clears)"),
+                    ("y", "Copy the line (a closed fold: the whole block)"),
+                    ("yh", "Copy the headers"),
+                    ("Y", "Copy the body"),
+                    ("o", "Open the body in the Editor tab as a scratch buffer"),
+                    (
+                        "s",
+                        "Save the body to a new file (path form; send is s elsewhere)",
+                    ),
                 ],
             },
             HelpSection {
@@ -4713,56 +5116,6 @@ impl HttpTab {
                 Line::from(spans)
             }
         }
-    }
-
-    fn render_slot_bar(&self, frame: &mut Frame, area: Rect) {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        for (i, slot) in self.slots.iter().enumerate() {
-            // The active slot's data lives on the tab, not in
-            // `slots[active_slot]` — read from there instead.
-            let (method_idx, url_str, dirty) = if i == self.active_slot {
-                (self.method_idx, self.url.as_str(), self.dirty)
-            } else {
-                (slot.method_idx, slot.url.as_str(), slot.dirty)
-            };
-            let method = METHODS.get(method_idx).copied().unwrap_or("GET");
-            // Pull just the path / first significant piece of the
-            // URL so the chip stays compact. Fall back to "(new)"
-            // for an empty slot.
-            let label = if url_str.is_empty() {
-                "(new)".to_string()
-            } else {
-                let trimmed = url_str.trim();
-                // Strip scheme + host for display so the chip is
-                // short. If there's no `/` after the scheme, show
-                // the URL verbatim (e.g. `{{HOST}}`).
-                let after_scheme = trimmed.split_once("://").map(|t| t.1).unwrap_or(trimmed);
-                let path_part = after_scheme.split_once('/').map(|t| format!("/{}", t.1)).unwrap_or_else(|| after_scheme.to_string());
-                let mut cap: String = path_part.chars().take(28).collect();
-                if path_part.chars().count() > 28 {
-                    cap.push_str("...");
-                }
-                cap
-            };
-            let active = i == self.active_slot;
-            let chip_style = if active {
-                Style::default().fg(Color::Black).bg(Color::LightCyan).bold()
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            let dirty_mark = if dirty { "*" } else { "" };
-            spans.push(Span::styled(
-                format!(" {method} {label}{dirty_mark} "),
-                chip_style,
-            ));
-            spans.push(Span::raw(" "));
-        }
-        // Trailing hint so users know the chips are interactive.
-        spans.push(Span::styled(
-            "[ ] cycle | x close | o new",
-            Style::default().fg(Color::DarkGray),
-        ));
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn render_url_bar(&self, frame: &mut Frame, area: Rect) {
@@ -5837,7 +6190,7 @@ impl HttpTab {
         lines
     }
 
-    fn render_response_pane(&self, frame: &mut Frame, area: Rect) {
+    fn render_response_pane(&mut self, frame: &mut Frame, area: Rect) {
         // WebSocket sessions take over the whole response pane —
         // tabs / cookies / logs make no sense for a streaming
         // connection.
@@ -5853,6 +6206,14 @@ impl HttpTab {
             .style(Style::default().fg(Color::DarkGray))
             .highlight_style(Style::default().fg(Color::LightMagenta).bold());
         frame.render_widget(tabs, v[0]);
+
+        // The Body of a finished response: the windowed view.
+        if RESPONSE_TABS[self.response_tab] == "Body"
+            && let Some(doc) = self.resp_doc()
+        {
+            self.render_resp_body(frame, v[1], &doc);
+            return;
+        }
 
         let block = Block::default()
             .borders(Borders::ALL)
@@ -5876,30 +6237,6 @@ impl HttpTab {
                 e.clone(),
                 Style::default().fg(Color::LightRed),
             ))],
-            (ResponseState::Done(d), "Body", _) => {
-                let mut lines: Vec<Line<'static>> = d
-                    .body
-                    .lines()
-                    .map(|l| Line::from(Span::raw(l.to_string())))
-                    .collect();
-                if d.truncated {
-                    lines.push(Line::from(Span::styled(
-                        format!(
-                            "... (truncated; showing first {} of {})",
-                            format_size(RESPONSE_BODY_LIMIT),
-                            format_size(d.size_bytes)
-                        ),
-                        Style::default().fg(Color::DarkGray).italic(),
-                    )));
-                }
-                if lines.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        "(empty body)",
-                        Style::default().fg(Color::DarkGray).italic(),
-                    )));
-                }
-                lines
-            }
             (ResponseState::Done(d), "Headers", _) => d
                 .headers
                 .iter()
@@ -7079,18 +7416,6 @@ fn apply_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
     prev
 }
 
-fn pretty_json(body: &str, headers: &[(String, String)]) -> Option<String> {
-    let is_json = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("content-type")
-            && v.to_ascii_lowercase().contains("json")
-    });
-    if !is_json {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    serde_json::to_string_pretty(&value).ok()
-}
-
 fn load_collections(kv: &dyn KvStore) -> Vec<Collection> {
     let mut out: Vec<Collection> = Vec::new();
     let mut legacy_default: Option<Collection> = None;
@@ -7212,6 +7537,7 @@ async fn run_send_pipeline(
                 body,
                 truncated,
                 size_bytes,
+                doc,
             } = resp;
 
             let post_log = if let Some(spec) = post_script {
@@ -7245,6 +7571,7 @@ async fn run_send_pipeline(
                 truncated,
                 elapsed_ms,
                 size_bytes,
+                doc,
             };
             let _ = tx.send(SendMsg::Done {
                 response: final_resp,
@@ -7288,6 +7615,7 @@ struct DoneResponseRaw {
     body: String,
     truncated: bool,
     size_bytes: usize,
+    doc: Arc<response::RespDoc>,
 }
 
 async fn perform_send(
@@ -7532,7 +7860,8 @@ async fn perform_send(
         &bytes[..]
     };
     let body = String::from_utf8_lossy(slice).into_owned();
-    let body = pretty_json(&body, &headers).unwrap_or(body);
+    // Laid out here, on the worker: pretty JSON, line index, folds.
+    let doc = Arc::new(response::RespDoc::build(&body, &headers));
     Ok(DoneResponseRaw {
         status: status.as_u16(),
         status_text: status.canonical_reason().unwrap_or("").to_string(),
@@ -7540,6 +7869,7 @@ async fn perform_send(
         body,
         truncated,
         size_bytes,
+        doc,
     })
 }
 
@@ -8247,5 +8577,164 @@ mod poll_tests {
         assert_eq!(status(&t), None);
         assert!(t.poll());
         assert_eq!(status(&t), Some("oauth failed: denied"));
+    }
+}
+
+/// Plan test 4: pane navigation.
+#[cfg(test)]
+mod nav_tests {
+    use std::sync::Arc;
+
+    use crossterm::event::KeyCode;
+    use kludge_storage::KvStore;
+    use kludge_tab_api::Tab;
+
+    use super::*;
+    use crate::test_support::{MemKv, keys, press, tab_with_requests};
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
+    fn tab(rt: &tokio::runtime::Runtime) -> HttpTab {
+        let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+        tab_with_requests(rt, kv, 2)
+    }
+
+    #[test]
+    fn arrows_and_brackets_walk_sidebar_request_response() {
+        let rt = rt();
+        let mut t = tab(&rt);
+        assert_eq!(t.focused, Pane::Sidebar);
+        press(&mut t, KeyCode::Right);
+        assert_eq!(t.focused, Pane::Request, "Right: sidebar -> request");
+        press(&mut t, KeyCode::Right);
+        assert_eq!(t.focused, Pane::Response, "Right again: the response");
+        press(&mut t, KeyCode::Right);
+        assert_eq!(t.focused, Pane::Response, "the right edge stays");
+        press(&mut t, KeyCode::Left);
+        assert_eq!(t.focused, Pane::Request);
+        keys(&mut t, "h");
+        assert_eq!(t.focused, Pane::Sidebar, "h is Left at the pane level");
+        press(&mut t, KeyCode::Left);
+        assert_eq!(t.focused, Pane::Sidebar, "the left edge stays");
+
+        // `]` / `[`: the same order, wrapping.
+        keys(&mut t, "]");
+        assert_eq!(t.focused, Pane::Request);
+        keys(&mut t, "]");
+        assert_eq!(t.focused, Pane::Response);
+        keys(&mut t, "]");
+        assert_eq!(t.focused, Pane::Sidebar);
+        keys(&mut t, "[");
+        assert_eq!(t.focused, Pane::Response);
+        keys(&mut t, "[[");
+        assert_eq!(t.focused, Pane::Sidebar);
+
+        // The URL bar is the top of the request area.
+        keys(&mut t, "]k");
+        assert_eq!(t.focused, Pane::Url, "k at the top of Params goes up");
+        keys(&mut t, "j");
+        assert_eq!(t.focused, Pane::Request);
+        keys(&mut t, "k");
+        assert!(t.focused == Pane::Url && t.url_field == UrlField::Method);
+        keys(&mut t, "l");
+        assert!(t.focused == Pane::Url && t.url_field == UrlField::Url);
+        keys(&mut t, "l");
+        assert_eq!(
+            t.focused,
+            Pane::Response,
+            "past the URL field: the response"
+        );
+        keys(&mut t, "[khh");
+        assert_eq!(t.focused, Pane::Sidebar, "past the method: the sidebar");
+    }
+
+    #[test]
+    fn tab_switches_sub_tabs_and_the_shell_lets_it() {
+        let rt = rt();
+        let mut t = tab(&rt);
+        assert!(!t.claims_tab_key(), "the sidebar leaves Tab to the shell");
+        press(&mut t, KeyCode::Right);
+        assert!(t.claims_tab_key());
+        assert_eq!(REQUEST_TABS[t.request_tab], "Params");
+        press(&mut t, KeyCode::Tab);
+        assert_eq!(REQUEST_TABS[t.request_tab], "Headers");
+        press(&mut t, KeyCode::Tab);
+        assert_eq!(REQUEST_TABS[t.request_tab], "Body");
+        press(&mut t, KeyCode::BackTab);
+        assert_eq!(REQUEST_TABS[t.request_tab], "Headers");
+        press(&mut t, KeyCode::Right);
+        press(&mut t, KeyCode::Tab);
+        assert_eq!(RESPONSE_TABS[t.response_tab], "Headers");
+    }
+
+    #[test]
+    fn an_edited_field_swallows_arrows_and_h_l() {
+        let rt = rt();
+        let mut t = tab(&rt);
+        // The URL in the one-line editor: arrows move its cursor.
+        keys(&mut t, "]kle");
+        assert!(t.edit_target == Some(EditTarget::Url));
+        keys(&mut t, "abc");
+        press(&mut t, KeyCode::Left);
+        press(&mut t, KeyCode::Left);
+        keys(&mut t, "hl");
+        assert_eq!(t.focused, Pane::Url);
+        assert_eq!(t.url, "ahlbc");
+        assert!(t.captures_input());
+        press(&mut t, KeyCode::Esc);
+
+        // A header cell.
+        keys(&mut t, "jLa");
+        assert!(matches!(t.edit_target, Some(EditTarget::KvCell { .. })));
+        press(&mut t, KeyCode::Right);
+        press(&mut t, KeyCode::Left);
+        keys(&mut t, "hl");
+        assert_eq!(
+            (t.focused, t.headers[0].key.as_str()),
+            (Pane::Request, "hl")
+        );
+        press(&mut t, KeyCode::Esc);
+
+        // The body in the vim buffer.
+        keys(&mut t, "L");
+        t.body_kind = BodyKind::Json;
+        keys(&mut t, "e");
+        assert!(t.body_edit.is_some() && t.captures_input());
+        press(&mut t, KeyCode::Left);
+        press(&mut t, KeyCode::Right);
+        keys(&mut t, "hl][");
+        assert!(t.body_edit.is_some(), "the buffer keeps its keys");
+        assert_eq!(t.focused, Pane::Request);
+    }
+
+    #[test]
+    fn in_the_tree_l_opens_and_right_moves() {
+        let rt = rt();
+        let mut t = tab(&rt);
+        keys(&mut t, "jl");
+        assert_eq!(
+            t.focused,
+            Pane::Sidebar,
+            "l on a request keeps its tree meaning"
+        );
+        assert!(matches!(
+            t.current,
+            Some(SidebarRef::Request { req: 0, .. })
+        ));
+        keys(&mut t, "gg");
+        keys(&mut t, "l");
+        assert_eq!(t.tree_rows().len(), 1, "l on the collection folds it");
+        keys(&mut t, "h");
+        assert_eq!(
+            t.focused,
+            Pane::Sidebar,
+            "h has no tree meaning: the left edge"
+        );
+        press(&mut t, KeyCode::Right);
+        assert_eq!(t.focused, Pane::Request);
     }
 }

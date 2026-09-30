@@ -273,6 +273,16 @@ pub enum TabAction {
     /// calls [`Tab::profile_changed`] on every tab of the session; other
     /// sessions keep their own.
     SetProfile(String),
+    /// Open `text` in the [`TabRole::Editor`] tab as an unnamed scratch
+    /// buffer labelled `[name]`, highlighted as `ext` (`json`, `xml`,
+    /// `txt`, ...), and bring it forward. `:w <path>` saves it. Posted by
+    /// the HTTP tab's response view (`o`); routed by role like
+    /// [`TabAction::OpenAt`], so a build without the editor ignores it.
+    OpenScratch {
+        name: String,
+        text: String,
+        ext: String,
+    },
 }
 
 /// Stable identity for "role" tabs the app shell needs to find by name
@@ -351,6 +361,24 @@ pub trait Tab {
     fn captures_input(&self) -> bool {
         false
     }
+
+    /// When true, a plain `Tab` / `Shift+Tab` goes to the tab instead of
+    /// cycling the top-level tabs (`Alt+Tab` still cycles). The HTTP tab
+    /// claims it while its request or response pane has focus, to switch
+    /// that pane's sub-tabs. Cheap, no I/O. Default: `false`.
+    fn claims_tab_key(&self) -> bool {
+        false
+    }
+
+    /// Persist per-session state that a later session in the same place
+    /// should find again (the HTTP tab's request strip). Called by the
+    /// shell when the session ends. Default: nothing to save.
+    fn checkpoint(&mut self) {}
+
+    /// Open `text` as an unnamed scratch buffer labelled `[name]` with
+    /// the `ext` grammar ([`TabAction::OpenScratch`]). Only the Editor
+    /// tab implements it; the default ignores the request.
+    fn open_scratch(&mut self, _name: &str, _text: &str, _ext: &str) {}
 
     /// Polled by the app shell after each event. If `Some`, the shell
     /// performs the action and may invoke `after_resume` afterwards.

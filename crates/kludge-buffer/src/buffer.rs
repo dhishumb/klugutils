@@ -354,6 +354,19 @@ impl Buffer {
         b
     }
 
+    /// An unnamed scratch buffer labelled `label` holding `text`, clean,
+    /// with the `ext` grammar. `:w <path>` saves it like `:enew`'s. Used
+    /// for text another tab hands the Editor (`TabAction::OpenScratch`).
+    pub fn scratch_with_text(label: String, text: &str, ext: Option<String>) -> Self {
+        let mut b = Self::scratch(label);
+        b.editor = EditorState::new(Lines::from(text));
+        b.decor_dirty = true;
+        b.last_sent_text = text.to_string();
+        b.original_text = text.to_string();
+        b.syntax_ext = ext;
+        b
+    }
+
     /// Extract the current text. Cheap (clones the rope-style Lines
     /// and serialises). Used by host-persisted buffers to read the
     /// buffer's content out of band of the save flow.
@@ -424,6 +437,23 @@ impl Buffer {
         self.text_rev += 1;
         self.decor_dirty = true;
         self.last_sent_text = text.to_string();
+        clamp_cursor_to(&mut self.editor, text);
+        if let Some(doc) = self.lsp.as_mut() {
+            doc.did_change(text.to_string());
+        }
+        self.refresh_folds();
+    }
+
+    /// Replace the whole text as an edit (a host's reformat: the HTTP
+    /// tab's `=`): the cursor is clamped, `dirty` compares against the
+    /// saved text, folds and highlighting refresh. Not undoable with `u`
+    /// (edtui's undo capture is private to it).
+    pub fn set_text_edited(&mut self, text: &str) {
+        self.editor.lines = Lines::from(text);
+        self.text_rev += 1;
+        self.decor_dirty = true;
+        self.last_sent_text = text.to_string();
+        self.dirty = text != self.original_text;
         clamp_cursor_to(&mut self.editor, text);
         if let Some(doc) = self.lsp.as_mut() {
             doc.did_change(text.to_string());

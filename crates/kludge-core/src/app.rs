@@ -712,6 +712,11 @@ impl App {
     /// latest snapshot. Errors are swallowed inside `session::save`
     /// — a failed write shouldn't keep the user from quitting.
     fn checkpoint_session(&mut self) {
+        // Per-session state a later session in the same place restores
+        // (the HTTP tab's request strip).
+        for tab in self.tabs.iter_mut() {
+            tab.checkpoint();
+        }
         // Flush the editor's current auto-workspace so `editor/workspaces`
         // reflects the latest buffer set + layout — that's what `:wload`
         // and a re-attach read back. The old cross-restart `session/v1`
@@ -1008,6 +1013,12 @@ impl App {
             }
             TabAction::SetProfile(name) => {
                 self.set_profile(&name);
+            }
+            TabAction::OpenScratch { name, text, ext } => {
+                if let Some(&idx) = self.roles.get(&TabRole::Editor) {
+                    self.tabs[idx].open_scratch(&name, &text, &ext);
+                    self.activate(idx);
+                }
             }
             TabAction::RunChatCommand(cmd) => {
                 // Auto-expand chat so the user sees the
@@ -1602,6 +1613,11 @@ impl App {
             KeyCode::Char('\\') => self.cycle_chat_state(),
             KeyCode::Char('`') => self.cycle_terminal_state(),
             KeyCode::Char('!') => self.pending_shell = true,
+            // A tab can take plain Tab / S-Tab for its own sub-tabs (the
+            // HTTP request / response panes); Alt+Tab still cycles.
+            KeyCode::Tab | KeyCode::BackTab if self.tabs[self.active].claims_tab_key() => {
+                self.tabs[self.active].handle_event(evt)
+            }
             KeyCode::Tab => self.activate((self.active + 1) % self.tabs.len()),
             KeyCode::BackTab => {
                 self.activate((self.active + self.tabs.len() - 1) % self.tabs.len())
@@ -3405,19 +3421,31 @@ mod glyph_guard_tests {
             type_str(&mut app, "guard\n");
             press(&mut app, KeyCode::Char('a'), NONE);
             type_str(&mut app, "ping\n");
+            // `]` -> the request pane, `k` up to the URL bar, `l` the URL.
             press(&mut app, KeyCode::Char(']'), NONE);
+            press(&mut app, KeyCode::Char('k'), NONE);
             press(&mut app, KeyCode::Char('l'), NONE);
             press(&mut app, KeyCode::Char('e'), NONE);
             type_str(&mut app, "https://example.invalid/api/items?q=1&limit=20\n");
-            press(&mut app, KeyCode::Char(']'), NONE);
+            press(&mut app, KeyCode::Char('j'), NONE);
             out.push(("http:params".into(), settle(&mut app, 1, |_| true)));
             press(&mut app, KeyCode::Char('L'), NONE);
             press(&mut app, KeyCode::Char('L'), NONE);
             press(&mut app, KeyCode::Char('t'), NONE);
             press(&mut app, KeyCode::Char('t'), NONE);
+            // The body in the vim buffer, over the request pane.
             press(&mut app, KeyCode::Char('e'), NONE);
+            press(&mut app, KeyCode::Char('i'), NONE);
             type_str(&mut app, "{\"name\": \"guard\",\n \"n\": 1}");
             press(&mut app, KeyCode::Esc, NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("edit body.json (json)"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("http:body-editor".into(), buf));
+            type_str(&mut app, ":wq\n");
             out.push(("http:body".into(), settle(&mut app, 1, |_| true)));
         }
 
@@ -3579,7 +3607,8 @@ mod glyph_guard_tests {
             type_str(&mut app, "admin\n");
             press(&mut app, KeyCode::Char('n'), NONE);
             type_str(&mut app, "stats\n");
-            press(&mut app, KeyCode::Char('g'), NONE);
+            // `g` is a prefix now (`gt` / `gT`): `gg` is the old `g`.
+            type_str(&mut app, "gg");
             let buf = snapshot(&mut app, W, H);
             let t = screen_text(&buf);
             assert!(
@@ -3609,6 +3638,77 @@ mod glyph_guard_tests {
             );
             out.push(("http:move-picker".into(), buf));
             press(&mut app, KeyCode::Esc, NONE);
+
+            // The request strip: `ping` (dirty) and `stats` open; Enter on
+            // `ping` focuses its tab.
+            press(&mut app, KeyCode::Char('j'), NONE);
+            press(&mut app, KeyCode::Enter, NONE);
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains(" 1 GET ping+ ") && t.contains(" 2 GET stats "),
+                "{t}"
+            );
+            out.push(("http:request-strip".into(), buf));
+
+            // A 400-line JSON response, full size (`f`), then a search.
+            let body = format!(
+                "{{\"items\":[{}]}}",
+                (0..100)
+                    .map(|i| format!("{{\"id\":{i},\"name\":\"item {i}\"}}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let tab = app.tabs[http].as_any_mut().unwrap();
+            let h = tab.downcast_mut::<HttpTab>().unwrap();
+            h.show_response(
+                200,
+                vec![("content-type".into(), "application/json".into())],
+                &body,
+            );
+            press(&mut app, KeyCode::Char('['), NONE);
+            press(&mut app, KeyCode::Char('j'), NONE);
+            press(&mut app, KeyCode::Char('z'), NONE);
+            press(&mut app, KeyCode::Char('a'), NONE);
+            press(&mut app, KeyCode::Char('z'), NONE);
+            press(&mut app, KeyCode::Char('R'), NONE);
+            press(&mut app, KeyCode::Char('f'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("full size: f/q back") && t.contains("\"items\": ["),
+                "{t}"
+            );
+            out.push(("http:response-full".into(), buf));
+            type_str(&mut app, "/item 4");
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("/item 4_"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("http:response-search-input".into(), buf));
+            press(&mut app, KeyCode::Enter, NONE);
+            press(&mut app, KeyCode::Char('n'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("/item 4 2/11"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("http:response-search".into(), buf));
+            // Folded, and the save form.
+            press(&mut app, KeyCode::Char('z'), NONE);
+            press(&mut app, KeyCode::Char('M'), NONE);
+            out.push(("http:response-folded".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Char('z'), NONE);
+            press(&mut app, KeyCode::Char('R'), NONE);
+            press(&mut app, KeyCode::Char('s'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(screen_text(&buf).contains("save response body"));
+            out.push(("http:save-response-form".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('q'), NONE);
         }
 
         app.open_at(OpenTarget {
@@ -4544,6 +4644,48 @@ mod config_reload_tests {
             assert!(Instant::now() < deadline, "no action posted");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// `TabAction::OpenScratch` (the HTTP response view's `o`): the text
+    /// in a scratch buffer in the Editor tab, which comes forward.
+    #[test]
+    fn open_scratch_lands_in_the_editor() {
+        let dir = crate::search::test_dir("scratch");
+        let mut a = test_app(test_services(), dir.clone());
+        let action = TabAction::OpenScratch {
+            name: "response 200 GET /x".into(),
+            text: "{\n  \"a\": 1\n}".into(),
+            ext: "json".into(),
+        };
+        a.perform_action(action, &mut NoTty).unwrap();
+        let ed = a.roles[&TabRole::Editor];
+        assert_eq!(a.active, ed);
+        assert_eq!(a.tabs[ed].open_buffers(), 1);
+        let t = screen_text(&mut a);
+        assert!(
+            t.contains("\"a\": 1") && t.contains("response 200 GET /x"),
+            "{t}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tab that claims `Tab` (the HTTP request / response panes) gets
+    /// it; elsewhere `Tab` still cycles the top-level tabs.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn a_claimed_tab_key_stays_in_the_tab() {
+        let dir = crate::search::test_dir("tabkey");
+        let mut a = test_app(test_services(), dir.clone());
+        let http = a.tabs.iter().position(|t| t.name() == "HTTP").unwrap();
+        a.activate(http);
+        press(&mut a, KeyCode::Tab, KeyModifiers::NONE);
+        assert_ne!(a.active, http, "the sidebar leaves Tab to the shell");
+        a.activate(http);
+        press(&mut a, KeyCode::Char(']'), KeyModifiers::NONE);
+        press(&mut a, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(a.active, http, "the request pane keeps Tab");
+        assert!(screen_text(&mut a).contains("Headers"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Session A's Settings tab: edit `editor.tab_width`, `w`.

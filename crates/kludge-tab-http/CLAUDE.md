@@ -17,6 +17,10 @@ underneath.
   rows off-thread (`drain_tree` / `adopt_collections`, refs re-pointed by
   name, a load older than the tab's own last write dropped).
 - `http/history` — append-only request history (capped at 1024).
+- `http/tabs` — the request strip, one row per session directory (key =
+  `SessionCtx::cwd`): each tab's request by `(collection, folder, name)`,
+  its working copy when dirty (or when it has no request), its sub-tabs,
+  and the active index. See [Request tabs](#request-tabs-tabsrs).
 - Environments are **not** the tab's any more: they are the shared
   profiles in `kludge_storage::EnvStore` (`env/profiles`), also edited
   by the Settings tab. The old `http/envs` rows were moved into the
@@ -26,8 +30,8 @@ underneath.
   session).
 
 All are KV-only — no vector embeddings. Slots themselves are
-in-memory; their backing collection request (referenced via
-`SidebarRef`) is what survives across restarts.
+in-memory (their responses are never saved); the strip row is what a
+later session in the same directory restores.
 
 ## Collections tree (`tree.rs`)
 
@@ -40,7 +44,8 @@ Collections view:
 | Key | Does |
 | --- | --- |
 | `j/k g/G` | move |
-| `Enter` / `l` | collection / folder: fold; request: load (`o`: new slot) |
+| `Enter` / `l` / `o` | collection / folder: fold; request: open in its request tab (`open_request_tab`) |
+| `Right` | the request pane (`l` keeps the tree meaning) |
 | `a` | save the working request as a new one in the cursor's folder (footer prompt) |
 | `n` / `N` | new request / folder in the cursor's folder (form) |
 | `c` | clone the request (form, `<name> copy`) |
@@ -95,18 +100,164 @@ collection's vars in `ProfileGrid::single` (`[vars]`, one section): `v`
 focuses, the grid's keys edit, `w` saves (a disabled var keeps its flag),
 `r` reverts, `h` / `Esc` back.
 
+## Navigation
+
+Three areas: the sidebar, the request (the URL bar is its top: `k` /
+`Up` at the top of the request pane goes up, `j` / `Down` in the URL bar
+comes back - `request_at_top`) and the response. `]` / `[` cycle them
+wrapping (`cycle_focus`); `Right` / `Left` do the same without wrapping
+(`move_focus`), and `l` / `h` too wherever they had no meaning of their
+own. The resolution (plan test 4, `nav_tests`):
+
+| Where | `h` / `Left` | `l` / `Right` |
+| ----- | ------------ | ------------- |
+| Collections tree | `h`, `Left`: nothing (left edge) | `l`: the tree's fold / open; `Right`: request pane |
+| Collection vars grid | back to the tree (as before) | the grid's own |
+| Profiles list | nothing | the grid (as before) |
+| Profiles grid | back to the list (as before) | the grid's own, else the request pane |
+| URL bar | method, then from the method the sidebar | URL field, then from the URL the response |
+| Request pane | sidebar | response |
+| Response pane | request pane | nothing (right edge) |
+
+The key / value and multipart tables lost `l` / `Right` as an alias for
+edit (`e` / `Enter` remain). Nothing that is being edited sees any of
+this: the one-line editors (`edit_target`), the tree / save forms, the
+profile grids' popups and the body buffer run before `route_key`.
+
+`Tab` / `S-Tab` switch the request / response sub-tabs. The shell only
+hands a plain `Tab` to a tab whose `Tab::claims_tab_key()` is true (the
+HTTP tab: request or response focused, no WS session); elsewhere it
+cycles kludge's tabs, and `Alt+Tab` always does.
+
+`g` is a prefix (`g_pending`, reported through `Tab::which_key` for the
+sheet): `gt` / `gT` switch request tabs, `gg` and `g<other>` run the
+`g` the pane had (top) - the leader's replay pattern - and `Esc`
+cancels. Not armed while a sidebar grid is mid-chord. `]t` / `[t` from
+the plan are **not** bound: `]` already moves focus at once, and `]` then
+`t` (focus the request pane, cycle the body kind) is a real sequence, so
+`t` after `]` can't mean "tab".
+
+`handle_key` runs the popups / editors / prefixes, then `route_key`: the
+response view (`resp_key`) when the response is focused, the URL yank
+chord, the sidebar views, the globals, then the focused pane's handler.
+The global `v` (new profile) yields to a GraphQL body (`v` = edit the
+variables - it used to be shadowed).
+
+## Request tabs (`tabs.rs`)
+
+Each tab is a `RequestSlot` (the swap-on-switch model below): the live
+fields on `HttpTab` are the active tab's, `switch_slot` parks them and
+loads another. `open_request_tab(col, req)` (sidebar `Enter` / `o` / `l`,
+a new request from `n`) focuses the tab that has the request, reuses a
+blank active tab (no request, no URL, clean, no response) or opens a new
+one - refused past `MAX_TABS` (12). `gt` / `gT` / `}` / `{` ->
+`cycle_tab`, `x` -> `close_tab_key` (a dirty tab asks: `Prompt::CloseTab`,
+`y/n`). The strip (`render_strip`) shows ` N METHOD name+ ` chips - the
+request's name, else the URL path, else `(new)` - scrolled to keep the
+active chip in view with `<` / `>` markers.
+
+The response, `resp_view`, the sub-tabs and the cursors are slot fields,
+so they follow the active tab. A send parks its `send_rx` in the slot
+when you switch away; `drain_background_sends` (in `poll`) brings each
+such tab up, drains it and puts it back, so cookies / history / the
+response land without switching back.
+
+**Persistence** (per session, like the editor's auto-workspace):
+`save_strip` writes the `http/tabs` row for `ctx.cwd()` when a tab opens
+or closes, from `poll` two seconds after the last key - edits and tab
+switches, so `gt` is not a store write per press (`strip_touched`,
+`save_strip_if_quiet`) - and on `Tab::checkpoint` (session end);
+`restore_strip` runs in `HttpTab::new`. Requests are keyed by name
+(`RefKey`), so a tab never re-points at another request; a request gone
+since is dropped unless the tab had a draft. Two sessions in the same
+directory: last writer wins, like the auto-workspace.
+
+`request_of!` / `fill_from_request!` (lib.rs, top) copy between a
+`SavedRequest` and a tab's fields - the live ones or a parked slot's,
+which share field names - so saving, loading and the strip can't drift.
+`RequestSlot::fresh()` is the empty tab (`Default` would give a 0 ms
+timeout and no redirects - the old `new_slot` did).
+
 ## Slot model
 
-Up to N request "slots" open at once (tab-bar across the top).
 Each slot is a full `RequestSlot` snapshot (URL, method, headers,
-body, response, cursors). The live working copy sits on `HttpTab`
-itself; switching slots calls `save_active_into_slot` then
+body, response, response view, cursors). The live working copy sits on
+`HttpTab` itself; switching slots calls `save_active_into_slot` then
 `load_from_slot`.
 
-The 35-field sync is macro-driven (`with_http_slot_fields!`) so
+The per-slot sync is macro-driven (`with_http_slot_fields!`) so
 adding a per-slot field is a single line — save and load can't
 drift. Each entry is tagged `copy` / `take` / `opt` to pick the
 move semantic.
+
+## Editors (`body_edit.rs`)
+
+`start_edit` sends the multi-line targets (`Body`, `BodyVariables`,
+`PreScript`, `PostScript`) to `open_body_editor` instead of the one-line
+editor: a `Buffer::scratch_host_persisted` in `body_edit` (tab-level; it
+captures input, so the tab can't switch under it), drawn over the request
+pane with a hint row (`render_body_edit`). Grammar (`syntax_ext`):
+`json` for a JSON body / GraphQL variables, `graphql` for the query,
+`js` / `py` for scripts by lang, a Raw body by `Content-Type`
+(`json` / `xml` / `html` / `js` / `yaml` / `txt`). Keys follow the
+Profiles raw mode: `:w` writes the text into the field (`body_edit_write`:
+the tab turns dirty when it changed), `:wq` / `:x` write and close, `q`
+/ `Esc` (`handle_event_closing_on_esc`) / `:q` close when clean, `:q!`
+discards; `=` in settled normal mode re-indents JSON
+(`json::pretty`, into `Buffer::set_text_edited` - one step, not
+undoable). JSON fields are checked on `:w` with `json::error_at`
+(`line L col C: message` from serde_json) and **saved anyway**: a
+`{{VAR}}` placeholder makes a body invalid JSON legitimately. A paste
+goes to the buffer.
+
+`json.rs`: `pretty` validates with `serde_json::from_str::<IgnoredAny>`
+and re-indents the source bytes at 2 spaces, emitting the line starts and
+the object / array folds in the same pass. It keeps key order and copies
+numbers as written - `serde_json::to_string_pretty` over a `Value` (no
+`preserve_order` feature here) re-sorts keys and normalises `1.5e3`. For
+ordered input with plain numbers the output equals serde_json's
+(`matches_serde_pretty_for_ordered_input`). The response view's JSON
+used to be `to_string_pretty` (re-sorted); it is `json::pretty` now.
+
+## Response view (`response.rs`)
+
+`RespDoc` (in `DoneResponse::doc`, an `Arc`) is built on the send
+worker in `perform_send`: the display text (pretty JSON, or the body as
+it came), `starts` (byte offset of each line) and the JSON folds; the
+body limit is 16 MB (`RESPONSE_BODY_LIMIT`, was 256 KB). `RespView` is a
+slot field (reset by `drain_send`, keeping `full`): cursor, top,
+`hscroll`, a `kludge_buffer::folds::FoldState` (the editor's fold model,
+so `za` / `zo` / `zc` / `zM` / `zR` behave the same) and its
+`HiddenRows`, the `V` anchor, the `Search`, the `/` input, `full`, a
+pending `z` / `y`.
+
+**Windowed, never materialised as lines** (the Git review view's
+`Document::rows` shape): `RespView::rows(doc, n)` walks the visible rows
+from `top` with `HiddenRows::next_visible`, building only `n`
+(`built` counts them; plan test 7 checks it equals the window), and
+`render_resp_body` slices each row out of the text by its offsets, cuts
+it to the width after `hscroll`, and colours JSON tokens
+(`json_segments`) or the search hits of that row (a binary search in the
+hit list). `scroll_to_cursor` (in render: the only `&mut` it takes is
+the viewport) keeps the cursor in view with `visible_between`. Every
+body is windowed, not only those over 2 MB.
+
+`resp_key` runs first for a focused response pane (not WS): `f` full
+size (`HttpTab::render` then draws the status line + response over the
+whole body area; `captures_input` is true so `q` / `Esc` reach it), `H`
+/ `L` / `Tab` / `S-Tab` sub-tabs, `Y` body, `y` + `h` headers; on Body:
+`j` / `k` / `PgDn` / `PgUp` / `g` (via `gg`) / `G`, `z` + `a o c M R h
+l`, `/` (the input captures; `search` runs over the whole text - ASCII
+lowering keeps byte offsets, a capital makes it exact, 10k hits kept -
+and jumps, opening folds that hide the hit), `n` / `N`, `V`, `Esc`
+(selection, then search), `y` (selection or line, a closed fold's whole
+block; then `h` within the chord means headers), `o`
+(`TabAction::OpenScratch { name: "response <status> <method> <path>",
+text, ext }`), `s` (the compact path `Form`, `resp_form`; `write_new` on a
+`kludge-http-save` thread with `create_new`, relative to `ctx.cwd()`,
+merged by `drain_resp_io` in `poll`). Keys it doesn't take fall through,
+so with no response yet `s` still sends. Copies go through `self.clip`
+(`Clip`, arboard in the app, `MemClip` in tests).
 
 ## Body kinds
 
@@ -201,7 +352,7 @@ for the tab bar while they differ; the sidebar title says `Profiles
 views, `SideView::{Collections, Profiles}`, named in its border title
 (`Collections | Profiles (http: ...)`, the open one highlighted); `H` / `L` in the
 sidebar switch (the sidebar had no `H`/`L`; `[`/`]` stay pane cycling,
-`Tab` stays the shell's), and `E` from any pane calls `focus_profiles`
+`Tab` in the sidebar stays the shell's), and `E` from any pane calls `focus_profiles`
 (sidebar focus, Profiles view, list focus, cursor on the active
 profile). The view is a list (`prof_cursor` into `envs`; `*` = this
 session's; `Nh Me` var counts; at most a third of the height) above the
@@ -235,6 +386,27 @@ record it as before.
 Pre/post scripts run with the session's child env
 (`SessionCtx::child_env`, the active profile's `env` part; the tab
 keeps the ctx it was built with), `KLUDGE_CTX` set after it.
+
+Pass 2 tests: `nav_tests` (plan test 4: `Right` / `Left` / `h` / `l` /
+`]` / `[` across the areas, the URL bar via `k` / `j`, `Tab` sub-tabs and
+`claims_tab_key`, arrows and `h` / `l` inside the one-line editors, a
+cell and the body buffer, the tree's `l`), `tabs::tests` (plan test 5:
+three tabs, `gt` / `gT`, Enter focusing an open one, `x` with the
+response following, the dirty `+` and its `y/n`, the strip restored in
+a new session in the same directory and not in another; the 12 cap and
+the scrolled strip), `body_edit::tests` (plan test 6: `=` on
+`{"a":1,"b":[1,2]}`, `:w` / `:q`, a multi-line paste, invalid JSON saved
+with its position, the grammars), `response::tests` (plan test 7: a
+5.6k-line JSON full size, `built` == the window, `za` / `zM` / `zR`, `/`
+with `n` / `N` and the count, a hit in a closed fold, `y` / `Y` / `yh` /
+`Vjy`, `o`'s `OpenScratch`, `q`; `s` through the form and its refusal to
+overwrite; a plain-text body; the `#[ignore]` release probe
+`probe_two_mb_response`), `json::tests`. In kludge-core:
+`open_scratch_lands_in_the_editor`, `a_claimed_tab_key_stays_in_the_tab`
+and the glyph guard's `http:body-editor` / `http:request-strip` /
+`http:response-full` / `http:response-search-input` /
+`http:response-search` / `http:response-folded` /
+`http:save-response-form`.
 
 Tests: `import::tests` (plan tests 1-2: the Bruno fixture's tree,
 bodies, headers and profile vars; a linked re-import updating one

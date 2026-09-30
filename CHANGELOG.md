@@ -4,6 +4,65 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **HTTP tab: request tabs.** `Enter` / `o` / `l` on a request in the
+  sidebar opens it in a tab in the strip above the URL bar - the tab
+  that already has it, the active one when blank, else a new one (at
+  most 12). `gt` / `gT` (and `}` / `{`) switch, `x` closes (asking first
+  when the tab has unsaved edits, marked `+`). Each tab keeps its own
+  response, response view and sub-tabs; a send that finishes in a tab
+  you left is merged in the background. The strip is saved per session
+  directory (`http/tabs`: the requests, their order, the active one, each
+  dirty tab's working copy) when it changes, two seconds after typing
+  stops and when the session ends, and a new session in that directory
+  opens with it.
+- **HTTP tab: navigation.** `Right` / `Left` (and `l` / `h` in the request
+  and response panes) move between the sidebar, the request and the
+  response, like `]` / `[` without wrapping; `k` at the top of the
+  request pane goes up to the URL bar and `j` comes back; `Tab` / `S-Tab`
+  switch the request / response sub-tabs (the shell leaves `Tab` to a
+  tab that claims it: `Tab::claims_tab_key`; `Alt+Tab` still cycles).
+  Fields being edited keep every key.
+- **HTTP tab: the body editor.** The body, GraphQL query and variables
+  and the pre / post scripts open in the shared vim `Buffer`, the size of
+  the request pane, with the grammar by content (JSON, GraphQL, JS,
+  Python, or a Raw body's `Content-Type`). `=` re-indents JSON at 2
+  spaces keeping key order, a paste lands intact, `:w` / `:wq` apply to
+  the request, `q` / `Esc` / `:q` close when clean, `:q!` discards. A JSON
+  field that doesn't parse is still applied and the status gives the
+  line and column of the first error.
+- **HTTP tab: the response view.** `f` gives the response the whole tab
+  (`f` / `q` back). JSON is pretty-printed at 2 spaces with its key order
+  (it used to be re-sorted) and folds with `za` / `zo` / `zc` / `zM` /
+  `zR` (the editor's fold model); `/` searches the whole body (smart
+  case, `n` / `N`, `/query 3/17` in the title); `V` selects lines, `y`
+  copies them or the line, `Y` the body, `yh` the headers; `zh` / `zl`
+  scroll sideways; `o` opens the body in the Editor tab as a scratch
+  buffer (`TabAction::OpenScratch`); `s` saves it to a new file (a path
+  form; never overwrites). The view is windowed - each frame lays out
+  only its rows - and bodies up to 16 MB are kept (was 256 KB). Release
+  probe on a 2.1 MB JSON (386k lines): open full size 17 ms, a scroll
+  frame 0.46 ms, a search 4.6 ms.
+
+### Changed
+
+- HTTP tab: `]` / `[` cycle three areas (sidebar, request, response); the
+  URL bar is reached with `k` from the top of the request pane. `g` is a
+  prefix (`gt` / `gT`); `gg` does what `g` did. In the response pane
+  `h` / `l` move panes (the sub-tabs are `Tab` / `H` / `L`), and `y`,
+  `Y`, `s` and `o` are the view's. In key / value and multipart tables `l`
+  / `Right` no longer start editing (`e` / `Enter` do). A new request
+  made with `n` opens in its own request tab.
+
+### Fixed
+
+- HTTP tab: `v` in a GraphQL body edits the variables (the global `v`,
+  new profile, used to take it). A new request tab starts with the
+  request defaults (30 s timeout, redirects followed) instead of none.
+
 ## [3.12.0] — 2026-09-29
 
 ### Added

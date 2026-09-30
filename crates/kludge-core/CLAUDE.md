@@ -303,6 +303,17 @@ auto-workspace before snapshotting the project root, closing the
 "open project, edit a file, quit without project-switching" gap
 that pre-v2 lost.
 
+## Tab keys a tab can claim
+
+`Tab::claims_tab_key()` (kludge-tab-api) lets a tab take a plain `Tab` /
+`Shift+Tab` for its own use — the HTTP tab switches request / response
+sub-tabs with it. The shell checks it before its tab-cycling arm; every
+other route to a tab (`<leader> N`, digits, palette, `F3` search →
+OpenAt) is unaffected. `TabAction::OpenScratch { name, text, ext }`
+opens text in the Editor as a scratch buffer with a grammar (the HTTP
+response `o`); `Tab::checkpoint()` runs on every tab at session end so
+per-session state (the HTTP request-tab strip) is flushed.
+
 ## Command palette (`F4`)
 
 `End this session` (keymap action `session.end`) ends the session for

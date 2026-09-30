@@ -9,7 +9,10 @@
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
-use edtui::{HiddenRows, Lines, RowIndex};
+/// The hidden-row set a [`FoldState`] yields, for hosts that walk visible
+/// rows themselves (the HTTP tab's response view).
+pub use edtui::HiddenRows;
+use edtui::{Lines, RowIndex};
 
 /// One foldable block. `start` is the header row, which stays visible
 /// when the fold is closed; `end` is inclusive. Both 0-based.
