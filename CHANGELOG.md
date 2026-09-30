@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.15.0] — 2026-09-30
 
 ### Added
 
@@ -29,6 +29,11 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   it is on, and confirm even then.
 - **`Tab::claims_digit_key`**: a tab can take plain `1`..`9` for itself
   (the Cloud tab's views); `<leader> N` still jumps tabs.
+
+### Upgrading
+
+Pull, check out `v3.15.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`.
 
 ## [3.14.0] — 2026-09-30
 
