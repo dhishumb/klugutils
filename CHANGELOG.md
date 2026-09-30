@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.11.0] — 2026-09-29
 
 ### Added
 
@@ -72,6 +72,13 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   restart` after upgrading.
 - `kludge-tab-http` depends on `kludge-buffer` (the raw `.env` mode);
   `kludge-tab-api` on `kludge-profiles`.
+
+### Upgrading
+
+Pull, check out `v3.11.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`. Rename `[env]` to
+`[profiles]` in config when convenient (the old name still loads with a
+warning). Wire protocol v8: the installer restarts a running server.
 
 ## [3.10.0] — 2026-09-29
 
