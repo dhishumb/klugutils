@@ -52,6 +52,29 @@ a key (or watch).
   the headers; `o` opens the body in the Editor tab as a scratch buffer;
   `s` saves the body to a file (path prompt). Large bodies (> 2 MB)
   are windowed like the review view, never materialised as lines.
+- **Everyday extras (third pass).**
+  - **cURL both ways:** `yc` copies the request as a `curl` command
+    (secrets substituted, profile vars resolved); pasting a `curl`
+    command into the URL field, or `kludge http import --curl`, creates
+    a request.
+  - **Inheritance:** a collection or folder carries its own auth,
+    headers and vars; requests inherit unless overridden, shown dimmed
+    in the request pane with `(from <folder>)`.
+  - **Assertions and a runner:** an `Assert` sub-tab with one line per
+    check (`status == 200`, `body.items[0].id exists`, `headers.x-id
+    matches ^\d+$`, `time < 500ms`); `Enter` on a folder or collection
+    runs every request in order with a pass/fail table and total time,
+    off the render path, cancellable with `Esc`; results kept per run.
+  - **Response tools:** a JSON path filter line (`.data.items[0]`)
+    narrows the pretty view; `x` on a JSON value extracts it into a
+    profile var (prompt for key and section); `e` saves the response as
+    a named example on the request, `E` diffs the current response
+    against an example (review-view renderer).
+  - **Streaming:** chunked and SSE responses render as they arrive with
+    an elapsed counter and `Esc` to stop.
+  - **Per-profile connection settings:** timeout, follow-redirects,
+    proxy and TLS verify live on the profile's http section as
+    reserved keys (`_timeout_ms`, `_proxy`, `_tls_verify`, `_redirects`).
 - **Rules held.** ASCII only (both guards); all I/O (import, refresh,
   watch events, send) off the render path and merged in `poll`;
   per-session tab strips and cursors; collections remain shared rows;
@@ -103,7 +126,11 @@ frame; `R` refresh of a linked 200-request folder under 100 ms.
 
 ## Builder brief
 
-Two runs: (1) import + tree ops + linked refresh/watch + `kludge http
+Three runs (the third: cURL, inheritance, assertions + runner, response
+tools, streaming, per-profile connection settings — tests: cURL
+round-trip, inherited auth reaches the sent request, a 3-request folder
+run yields a pass/fail table, `x` extracts into a var, SSE fixture
+renders incrementally, `_timeout_ms` is honoured). The first two: (1) import + tree ops + linked refresh/watch + `kludge http
 import` (tests 1–3, 8, 9-part); (2) navigation, request tabs, editors,
 response view (tests 4–7, 9-part, measurements). Each: read `CLAUDE.md`,
 `crates/kludge-tab-http/CLAUDE.md`, `crates/kludge-buffer/CLAUDE.md`,
