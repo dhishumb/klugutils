@@ -4,6 +4,55 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **HTTP tab: import collections.** `I` in the Collections sidebar (a
+  compact form: path, link y/n) or `kludge http import <path>
+  [--link]` imports a Bruno collection folder (`bruno.json`, `.bru`
+  requests with params / headers / bodies / bearer, basic and API-key
+  auth / scripts / docs, `folder.bru` order, `collection.bru` vars), a
+  Postman v2.1 export or an OpenAPI 3 file (YAML or JSON; one request per
+  operation, `{{baseUrl}}` from the first server, examples as bodies),
+  detected by content. Bruno `environments/<name>.bru` go into the
+  `[http]` part of the same-named profile (created when missing; keys the
+  profile already has are kept, and the import says how many). Blocks
+  kludge does not map are kept in the request's notes. With a server
+  running, the CLI imports through it (`ClientMsg::HttpImport`, protocol
+  9) and every session's HTTP tab re-reads its collections.
+- **Linked Bruno folders.** Imported with link, a collection remembers
+  its folder and each request its file and hash: `R` re-reads it (a
+  changed file updates its request, keeping its timeout / redirect
+  settings and OAuth tokens; new files add, removed files remove;
+  requests made in kludge and the request history stay) and says
+  `refreshed <name>: +a ~u -d`. `[http] watch_linked = true` watches the
+  linked folders and refreshes without a key. kludge never writes into a
+  linked folder; `X` exports a collection to a new Bruno folder
+  (import -> export -> import gives the same collection).
+- **HTTP tab: folders and tree operations.** Collections hold nested
+  folders. In the sidebar: `n` / `N` new request / folder, `c` clone
+  (`<name> copy`), `r` rename (collection, folder or request), `m` move
+  a request to another folder or collection (a picker), `d` delete (a
+  folder with its requests, after `y/n`), `J` / `K` reorder among
+  siblings, `y` / `p` copy a request into any collection. Names are
+  asked for in the compact form. Open requests keep pointing at the
+  right one through every change (and through another session's).
+- **HTTP tab: collection vars in the sidebar.** The request pane's Vars
+  sub-tab is gone; on a collection row (or after `v` from any row in
+  it) the sidebar shows the collection's vars in the shared grid, one
+  `[vars]` section (`a` / `Enter` / `d` / `y` / `p` / `V` / `S`, `w`
+  save, `r` revert).
+- **HTTP tab: the HTTP profile can differ from the app profile.** The
+  HTTP profile (`{{KEY}}`, cookies) follows the terminal's app profile
+  by default; in the sidebar's Profiles list `Enter` pins another one
+  for this terminal (`*`; the tab bar reads `profile:dev http:qa`, the
+  sidebar title `Profiles (http: qa)`), `p` sets the app profile (`@`),
+  `=` follows again. Per session, not saved across restarts.
+- `kludge_tab_api::ProfileGrid::single` (one section under its own
+  label) and `Tab::profile_note` (a tab's addition to the tab bar's
+  `profile:<name>`).
+
 ## [3.11.0] — 2026-09-29
 
 ### Added

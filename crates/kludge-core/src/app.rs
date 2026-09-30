@@ -430,7 +430,12 @@ impl App {
             docs.clone(),
         )));
         #[cfg(feature = "tab-http")]
-        tabs.push(Box::new(HttpTab::new(kv.clone(), rt.clone(), &ctx)));
+        {
+            let mut http = HttpTab::new(kv.clone(), rt.clone(), &ctx);
+            // `[http] watch_linked`; reloads arrive via `config_changed`.
+            http.config_changed(&config);
+            tabs.push(Box::new(http));
+        }
         tabs.push(Box::new(EditorTab::new(
             lsp,
             config.clone(),
@@ -1314,7 +1319,15 @@ impl App {
         // profile and the wordmark sigil when the terminal is wide
         // enough; otherwise let the tabs take it all. The profile is a
         // name, never a value.
-        let env = format!(" profile:{} ", self.profile_active);
+        // A tab may add to it: the HTTP tab's `http:<name>` while its
+        // `{{KEY}}` profile differs from this one.
+        let notes: String = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.profile_note())
+            .map(|n| format!(" {n}"))
+            .collect();
+        let env = format!(" profile:{}{notes} ", self.profile_active);
         let env_w = env.chars().count() as u16;
         let mark_w = WORDMARK.chars().count() as u16 + 1;
         let (tabs_area, env_area, mark_area) = if area.width > env_w + mark_w + 20 {
@@ -3480,6 +3493,10 @@ mod glyph_guard_tests {
             dev.set(Section::Http, "API_TOKEN", SECRET);
             dev.set(Section::Env, "RUST_LOG", "debug");
             env.save(&dev).unwrap();
+            // A second profile: the HTTP tab's pinned-profile screen.
+            let mut qa = kludge_storage::EnvProfile::new("qa");
+            qa.set(Section::Http, "BASE_URL", "https://qa.example.invalid");
+            env.save(&qa).unwrap();
         }
         if let Some(settings) = tab_named(&app, "Settings") {
             app.active = settings;
@@ -3519,7 +3536,7 @@ mod glyph_guard_tests {
             app.set_profile("dev");
             press(&mut app, KeyCode::Char('E'), NONE);
             let buf = settle(&mut app, 3, |t| {
-                t.contains("Collections | Profiles")
+                t.contains("Profiles (http: follows app)")
                     && t.contains("API_TOKEN")
                     && t.contains("********")
             });
@@ -3539,6 +3556,59 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Esc, NONE);
             no_secret("tab bar", &snapshot(&mut app, W, H));
             assert!(screen_text(&snapshot(&mut app, W, H)).contains("profile:dev"));
+
+            // The HTTP profile pinned to another one: the sidebar title and
+            // the tab bar say so.
+            press(&mut app, KeyCode::Char('j'), NONE);
+            press(&mut app, KeyCode::Enter, NONE);
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("Profiles (http: qa)") && t.contains("profile:dev http:qa"),
+                "{t}"
+            );
+            no_secret("http:sidebar-profiles-http-differs", &buf);
+            out.push(("http:sidebar-profiles-http-differs".into(), buf));
+            press(&mut app, KeyCode::Char('='), NONE);
+
+            // The Collections tree: a folder with a request in it, the
+            // collection's vars grid (cursor on the collection row).
+            press(&mut app, KeyCode::Char('H'), NONE);
+            press(&mut app, KeyCode::Char('g'), NONE);
+            press(&mut app, KeyCode::Char('N'), NONE);
+            type_str(&mut app, "admin\n");
+            press(&mut app, KeyCode::Char('n'), NONE);
+            type_str(&mut app, "stats\n");
+            press(&mut app, KeyCode::Char('g'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("admin/") && t.contains("stats") && t.contains("collection: guard"),
+                "{t}"
+            );
+            out.push(("http:sidebar-collections-ops".into(), buf));
+            // The import form.
+            press(&mut app, KeyCode::Char('I'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("import: Bruno folder"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("http:import-form".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            // The move picker.
+            press(&mut app, KeyCode::Char('j'), NONE);
+            press(&mut app, KeyCode::Char('j'), NONE);
+            press(&mut app, KeyCode::Char('m'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("move stats to"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("http:move-picker".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
         }
 
         app.open_at(OpenTarget {
@@ -3645,6 +3715,7 @@ mod glyph_guard_tests {
             "git:review-commit-split@160x50",
             "git:review-split-fallback@100x30",
             "notes:editor",
+            "http:move-picker",
             "help",
             "palette",
             "search",
@@ -4811,7 +4882,8 @@ mod env_tests {
     }
 
     /// `E` in the HTTP tab: the sidebar's Profiles view lists the store's
-    /// profiles, and `Enter` sets this session's.
+    /// profiles. `Enter` pins session A's HTTP profile only (the tab bar
+    /// says `http:<name>`), `p` sets A's app profile; B sees neither.
     #[cfg(feature = "tab-http")]
     #[test]
     fn the_http_sidebar_sets_the_session_profile() {
@@ -4835,15 +4907,33 @@ mod env_tests {
                 .collect()
         };
         assert!(
-            text.contains("Collections | Profiles") && text.contains("* local"),
+            text.contains("Profiles (http: follows app)") && text.contains("*@ local"),
             "{text}"
         );
-        // local dev qa prod sandbox shared -> dev.
+        // local dev qa prod sandbox shared -> dev: the HTTP profile only.
         press(&mut a, KeyCode::Char('j'), KeyModifiers::NONE);
         press(&mut a, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(a.tabs[a.active].take_pending_action().is_none());
+        assert_eq!(a.profile_active, "local");
+        let ta = tab_bar(&mut a);
+        assert!(ta.contains("profile:local http:dev"), "{ta}");
+        assert_eq!(http_resolve(&mut a, "{{DB_URL}}"), "postgres://dev-db");
+        let mut b = b;
+        let tb = tab_bar(&mut b);
+        assert!(
+            tb.contains("profile:local") && !tb.contains("http:"),
+            "{tb}"
+        );
+        assert_eq!(http_resolve(&mut b, "{{DB_URL}}"), "postgres://local-db");
+        // `=` re-links, `p` sets the app profile; both move.
+        press(&mut a, KeyCode::Char('='), KeyModifiers::NONE);
+        assert!(!tab_bar(&mut a).contains("http:"));
+        press(&mut a, KeyCode::Char('p'), KeyModifiers::NONE);
         let action = a.tabs[a.active].take_pending_action().expect("SetProfile");
         a.perform_action(action, &mut NoTty).unwrap();
         assert_eq!(a.profile_active, "dev");
+        assert_eq!(http_resolve(&mut a, "{{DB_URL}}"), "postgres://dev-db");
+        assert!(!tab_bar(&mut a).contains("http:"));
         assert_eq!(b.profile_active, "local");
         let _ = std::fs::remove_dir_all(&dir);
     }

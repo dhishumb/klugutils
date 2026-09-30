@@ -71,6 +71,10 @@ no-op.
   block, and `editor_decoration_defaults` — that test keeps the three
   in agreement.
 - `[explorer]`, `[notes]` — per-tab.
+- `[http]` — `watch_linked` (default `false`): the HTTP tab watches
+  collections linked to Bruno folders and re-reads one when its files
+  change (`R` re-reads either way). Read through `Tab::config_changed`
+  (kludge-core calls it once when it builds the tab).
 - `[lsp]` — `idle_shutdown_minutes` (10; 0 = never). `LspConfig::
   idle_shutdown()` gives the `Option<Duration>`; `Services::with_embed`
   hands it to `LspManager::set_idle_shutdown` and starts the reaper.

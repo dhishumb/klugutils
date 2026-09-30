@@ -20,11 +20,16 @@ use kludge_tab_api::{
     Attachment, ChatContext, Clip, HelpSection, ProfileGrid, SessionCtx, Tab, TabAction,
 };
 
+mod coll_vars;
+pub mod import;
 mod profiles;
+#[cfg(test)]
+mod test_support;
+mod tree;
 use profiles::{ProfFocus, ProfIo, SideView};
+use tree::{TreeState, TreeTarget};
 
-const REQUEST_TABS: &[&str] =
-    &["Params", "Headers", "Body", "Auth", "Vars", "Settings", "Scripts"];
+const REQUEST_TABS: &[&str] = &["Params", "Headers", "Body", "Auth", "Settings", "Scripts"];
 const RESPONSE_TABS: &[&str] = &["Body", "Headers", "Cookies", "Logs"];
 const METHODS: &[&str] =
     &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "WS"];
@@ -196,7 +201,7 @@ impl Default for ScriptField {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScriptLang {
     Js,
@@ -228,7 +233,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KvPair {
     #[serde(default)]
     pub key: String,
@@ -253,7 +258,7 @@ impl KvPair {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct SavedRequest {
     pub name: String,
     pub method: String,
@@ -288,13 +293,30 @@ pub struct SavedRequest {
     pub follow_redirects: bool,
     #[serde(default = "default_max_redirects")]
     pub max_redirects: u32,
+    /// GraphQL variables (JSON text) for a `GraphQL` body.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body_variables: String,
+    /// The folder the request sits in: `""` = the collection's root,
+    /// `a/b` = folder `b` inside `a` (see `Collection::folders`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
+    /// Free text: an import's docs and the blocks it could not map.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    /// In a linked collection: the file this came from, relative to the
+    /// collection's `linked_path`. Empty = made in kludge.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_path: String,
+    /// The content hash of `source_path` when it was last read.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_hash: String,
 }
 
 fn default_timeout_ms() -> u64 { 30_000 }
 fn default_follow_redirects() -> bool { true }
 fn default_max_redirects() -> u32 { 10 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BodyKind {
     #[default]
@@ -346,7 +368,7 @@ impl BodyKind {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Default, Debug)]
+#[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq)]
 pub struct MultipartRow {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -372,7 +394,7 @@ impl MultipartRow {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct Auth {
     #[serde(default)]
     pub kind: AuthKind,
@@ -392,7 +414,7 @@ pub struct Auth {
     pub oauth: OAuth2State,
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct OAuth2State {
     #[serde(default)]
     pub grant: OAuthGrant,
@@ -428,7 +450,7 @@ pub struct OAuth2State {
     pub last_code_verifier: String,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OAuthGrant {
     #[default]
@@ -454,7 +476,7 @@ impl OAuthGrant {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthKind {
     #[default]
@@ -495,7 +517,7 @@ impl AuthKind {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiKeyLocation {
     #[default]
@@ -518,13 +540,50 @@ impl ApiKeyLocation {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct Collection {
     pub name: String,
     #[serde(default)]
     pub requests: Vec<SavedRequest>,
     #[serde(default)]
     pub vars: Vec<KvPair>,
+    /// Every folder as a `/`-separated path, in display order (a
+    /// folder's children follow their order here). Requests name theirs
+    /// in `SavedRequest::folder`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
+    /// A linked Bruno folder (canonical path): `R` re-reads it. Empty =
+    /// not linked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub linked_path: String,
+}
+
+impl Collection {
+    /// Make `folders` list every folder a request names, with its
+    /// parents, each once.
+    pub fn normalize(&mut self) {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut out: Vec<String> = Vec::with_capacity(self.folders.len());
+        let mut add = |f: &str, out: &mut Vec<String>| {
+            let mut acc = String::new();
+            for seg in f.split('/').filter(|s| !s.is_empty()) {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(seg);
+                if seen.insert(acc.clone()) {
+                    out.push(acc.clone());
+                }
+            }
+        };
+        for f in &self.folders {
+            add(f, &mut out);
+        }
+        for r in &self.requests {
+            add(&r.folder, &mut out);
+        }
+        self.folders = out;
+    }
 }
 
 /// The tab's copy of one profile (the rows live in
@@ -595,11 +654,8 @@ enum Prompt {
     NewRequest(String),
     NewCollection(String),
     NewEnv(String),
-    Rename {
-        input: String,
-        target: SidebarRef,
-    },
-    DeleteConfirm(SidebarRef),
+    /// `d` in the tree: delete this (y / n).
+    TreeDelete(TreeTarget),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -607,7 +663,6 @@ enum KvWhich {
     Headers,
     Params,
     Form,
-    CollectionVars,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -734,16 +789,24 @@ enum EditTarget {
     SettingsMaxRedirects,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SidebarRef {
     Collection { col: usize },
     Request { col: usize, req: usize },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SidebarRow {
     Collection { col: usize },
-    Request { col: usize, req: usize },
+    /// `folder` indexes `Collection::folders`.
+    Folder {
+        col: usize,
+        folder: usize,
+    },
+    Request {
+        col: usize,
+        req: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -824,8 +887,9 @@ pub struct HttpTab {
     envs: Vec<Env>,
     active_env: Option<usize>,
     env_store: EnvStore,
-    /// This session's active profile, from `Tab::profile_changed` (the
-    /// shell owns it: one per session, not per server).
+    /// This session's HTTP profile (`{{KEY}}`, cookies, history): the
+    /// app profile (`Tab::profile_changed`, the shell's: one per session)
+    /// unless `http_override` pins another.
     env_active: String,
     /// Set by the first `profile_changed`: until then nothing is loaded.
     env_ready: bool,
@@ -860,6 +924,18 @@ pub struct HttpTab {
     prof_io: Option<mpsc::Receiver<ProfIo>>,
     /// The clipboard for the grid's `y` / `p` (tests inject one).
     clip: Box<dyn Clip>,
+    /// The Collections tree: folds, forms, the move picker, the yank
+    /// slot, file jobs and the linked-folder watcher.
+    tree: TreeState,
+    /// The collection-vars grid under the tree.
+    coll_vars: Option<coll_vars::CollVars>,
+    /// This session's app profile (the tab bar's, whose `env` part the
+    /// session's processes get), from `Tab::profile_changed`.
+    app_profile: String,
+    /// The HTTP profile (`{{KEY}}`, cookies) when it does not follow the
+    /// app profile: `Enter` in the Profiles list sets it, `=` clears it.
+    /// Per session, not persisted.
+    http_override: Option<String>,
 
     focused: Pane,
     edit_target: Option<EditTarget>,
@@ -885,7 +961,6 @@ pub struct HttpTab {
     response_tab: usize,
     headers_cursor: usize,
     params_cursor: usize,
-    coll_vars_cursor: usize,
     form_cursor: usize,
     auth_cursor: usize,
     settings_cursor: usize,
@@ -1076,6 +1151,10 @@ impl HttpTab {
             prof_raw: None,
             prof_io: None,
             clip: Box::new(profiles::SystemClip),
+            tree: TreeState::new(),
+            coll_vars: None,
+            app_profile: kludge_storage::DEFAULT_PROFILES[0].to_string(),
+            http_override: None,
             focused: Pane::Sidebar,
             edit_target: None,
             edit_cursor: 0,
@@ -1098,7 +1177,6 @@ impl HttpTab {
             response_tab: 0,
             headers_cursor: 0,
             params_cursor: 0,
-            coll_vars_cursor: 0,
             form_cursor: 0,
             auth_cursor: 0,
             settings_cursor: 0,
@@ -1208,19 +1286,7 @@ impl HttpTab {
     }
 
     fn flat_rows(&self) -> Vec<SidebarRow> {
-        let mut rows = Vec::new();
-        for (ci, c) in self.collections.iter().enumerate() {
-            rows.push(SidebarRow::Collection { col: ci });
-            if self.expanded.get(ci).copied().unwrap_or(false) {
-                for ri in 0..c.requests.len() {
-                    rows.push(SidebarRow::Request {
-                        col: ci,
-                        req: ri,
-                    });
-                }
-            }
-        }
-        rows
+        self.tree_rows()
     }
 
     fn cursor_row(&self) -> Option<SidebarRow> {
@@ -1243,25 +1309,11 @@ impl HttpTab {
         self.status = Some((msg, kind));
     }
 
+    /// Re-read every collection row (refs to open requests re-pointed
+    /// by name, so a re-sort keeps them).
     fn refresh_collections(&mut self) {
-        let prev_expanded: BTreeMap<String, bool> = self
-            .collections
-            .iter()
-            .zip(self.expanded.iter())
-            .map(|(c, e)| (c.name.clone(), *e))
-            .collect();
-        self.collections = load_collections(&*self.kv);
-        self.expanded = self
-            .collections
-            .iter()
-            .map(|c| prev_expanded.get(&c.name).copied().unwrap_or(true))
-            .collect();
-        let total = self.flat_rows().len();
-        if total == 0 {
-            self.sidebar_cursor = 0;
-        } else if self.sidebar_cursor >= total {
-            self.sidebar_cursor = total - 1;
-        }
+        let cols = load_collections(&*self.kv);
+        self.adopt_collections(cols);
     }
 
     /// Ask for a fresh copy of every profile, read on its own thread and
@@ -1331,6 +1383,7 @@ impl HttpTab {
             .put(TREE_COLLECTIONS, c.name.as_bytes(), &bytes)
             .map_err(|e| e.to_string())?;
         let _ = self.kv.flush();
+        self.note_own_write();
         Ok(())
     }
 
@@ -1373,6 +1426,7 @@ impl HttpTab {
     fn cursor_collection(&self) -> Option<usize> {
         match self.cursor_row()? {
             SidebarRow::Collection { col } => Some(col),
+            SidebarRow::Folder { col, .. } => Some(col),
             SidebarRow::Request { col, .. } => Some(col),
         }
     }
@@ -1382,23 +1436,6 @@ impl HttpTab {
         for (i, r) in rows.iter().enumerate() {
             if let SidebarRow::Collection { col } = r
                 && self.collections[*col].name == name
-            {
-                self.sidebar_cursor = i;
-                return;
-            }
-        }
-    }
-
-    fn select_request(&mut self, col: usize, req_name: &str) {
-        if col >= self.expanded.len() {
-            return;
-        }
-        self.expanded[col] = true;
-        let rows = self.flat_rows();
-        for (i, r) in rows.iter().enumerate() {
-            if let SidebarRow::Request { col: c, req } = r
-                && *c == col
-                && self.collections[*c].requests[*req].name == req_name
             {
                 self.sidebar_cursor = i;
                 return;
@@ -1434,6 +1471,13 @@ impl HttpTab {
                     self.sidebar_cursor = total.saturating_sub(1);
                 }
             }
+            SidebarRow::Folder { col, folder } => {
+                self.toggle_folder(col, folder);
+                let total = self.flat_rows().len();
+                if self.sidebar_cursor >= total {
+                    self.sidebar_cursor = total.saturating_sub(1);
+                }
+            }
             SidebarRow::Request { col, req } => {
                 let r = &self.collections[col].requests[req];
                 self.method_idx = METHODS
@@ -1448,6 +1492,7 @@ impl HttpTab {
                 self.body_content_type = r.body_content_type.clone();
                 self.body_form = r.body_form.clone();
                 self.body_multipart = r.body_multipart.clone();
+                self.body_variables = r.body_variables.clone();
                 self.auth = r.auth.clone();
                 self.timeout_ms = r.timeout_ms;
                 self.follow_redirects = r.follow_redirects;
@@ -1493,6 +1538,7 @@ impl HttpTab {
             r.body_content_type = self.body_content_type.clone();
             r.body_form = self.body_form.clone();
             r.body_multipart = self.body_multipart.clone();
+            r.body_variables = self.body_variables.clone();
             r.auth = self.auth.clone();
             r.timeout_ms = self.timeout_ms;
             r.follow_redirects = self.follow_redirects;
@@ -1641,33 +1687,6 @@ impl HttpTab {
         );
     }
 
-    fn start_rename(&mut self) {
-        let Some(row) = self.cursor_row() else { return };
-        let (target, current_name) = match row {
-            SidebarRow::Collection { col } => (
-                SidebarRef::Collection { col },
-                self.collections[col].name.clone(),
-            ),
-            SidebarRow::Request { col, req } => (
-                SidebarRef::Request { col, req },
-                self.collections[col].requests[req].name.clone(),
-            ),
-        };
-        self.prompt = Some(Prompt::Rename {
-            input: current_name,
-            target,
-        });
-    }
-
-    fn start_delete(&mut self) {
-        let Some(row) = self.cursor_row() else { return };
-        let target = match row {
-            SidebarRow::Collection { col } => SidebarRef::Collection { col },
-            SidebarRow::Request { col, req } => SidebarRef::Request { col, req },
-        };
-        self.prompt = Some(Prompt::DeleteConfirm(target));
-    }
-
     fn submit_prompt(&mut self) {
         let Some(prompt) = self.prompt.take() else {
             return;
@@ -1688,8 +1707,7 @@ impl HttpTab {
                 }
                 let c = Collection {
                     name: name.clone(),
-                    requests: Vec::new(),
-                    vars: Vec::new(),
+                    ..Collection::default()
                 };
                 self.collections.push(c);
                 self.expanded.push(true);
@@ -1716,10 +1734,19 @@ impl HttpTab {
                     );
                     return;
                 };
+                let folder = match self.cursor_row() {
+                    Some(SidebarRow::Folder { col, folder }) => {
+                        self.collections[col].folders[folder].clone()
+                    }
+                    Some(SidebarRow::Request { col, req }) => {
+                        self.collections[col].requests[req].folder.clone()
+                    }
+                    _ => String::new(),
+                };
                 if self.collections[col]
                     .requests
                     .iter()
-                    .any(|r| r.name.eq_ignore_ascii_case(&name))
+                    .any(|r| r.folder == folder && r.name.eq_ignore_ascii_case(&name))
                 {
                     self.set_status(format!("exists: {name}"), StatusKind::Error);
                     return;
@@ -1743,6 +1770,9 @@ impl HttpTab {
                     timeout_ms: self.timeout_ms,
                     follow_redirects: self.follow_redirects,
                     max_redirects: self.max_redirects,
+                    body_variables: self.body_variables.clone(),
+                    folder,
+                    ..SavedRequest::default()
                 };
                 self.collections[col].requests.push(req);
                 let req_idx = self.collections[col].requests.len() - 1;
@@ -1754,9 +1784,8 @@ impl HttpTab {
                 self.expanded[col] = true;
                 self.current = Some(SidebarRef::Request { col, req: req_idx });
                 self.dirty = false;
-                self.refresh_collections();
                 let col_name = self.collections[col].name.clone();
-                self.select_request(col, &name);
+                self.select_req(col, req_idx);
                 self.set_status(format!("saved: {col_name}/{name}"), StatusKind::Info);
             }
             Prompt::NewEnv(input) => {
@@ -1796,121 +1825,7 @@ impl HttpTab {
                 self.pending = Some(TabAction::SetProfile(name.clone()));
                 self.set_status(format!("profile:{name} (new)"), StatusKind::Info);
             }
-            Prompt::Rename { input, target } => {
-                let new_name = input.trim().to_string();
-                if new_name.is_empty() {
-                    return;
-                }
-                match target {
-                    SidebarRef::Collection { col } => {
-                        if col >= self.collections.len() {
-                            return;
-                        }
-                        let old_name = self.collections[col].name.clone();
-                        if new_name == old_name {
-                            return;
-                        }
-                        if self
-                            .collections
-                            .iter()
-                            .any(|c| c.name.eq_ignore_ascii_case(&new_name))
-                        {
-                            self.set_status(
-                                format!("exists: {new_name}"),
-                                StatusKind::Error,
-                            );
-                            return;
-                        }
-                        self.collections[col].name = new_name.clone();
-                        if let Err(e) = self.save_collection(col) {
-                            self.set_status(
-                                format!("save failed: {e}"),
-                                StatusKind::Error,
-                            );
-                            self.collections[col].name = old_name;
-                            return;
-                        }
-                        let _ = self.kv.delete(TREE_COLLECTIONS, old_name.as_bytes());
-                        let _ = self.kv.flush();
-                        self.refresh_collections();
-                        self.select_collection(&new_name);
-                        self.set_status(format!("renamed -> {new_name}"), StatusKind::Info);
-                    }
-                    SidebarRef::Request { col, req } => {
-                        if col >= self.collections.len()
-                            || req >= self.collections[col].requests.len()
-                        {
-                            return;
-                        }
-                        let old_name = self.collections[col].requests[req].name.clone();
-                        if new_name == old_name {
-                            return;
-                        }
-                        if self.collections[col]
-                            .requests
-                            .iter()
-                            .any(|r| r.name.eq_ignore_ascii_case(&new_name))
-                        {
-                            self.set_status(
-                                format!("exists: {new_name}"),
-                                StatusKind::Error,
-                            );
-                            return;
-                        }
-                        self.collections[col].requests[req].name = new_name.clone();
-                        if let Err(e) = self.save_collection(col) {
-                            self.set_status(
-                                format!("save failed: {e}"),
-                                StatusKind::Error,
-                            );
-                            self.collections[col].requests[req].name = old_name;
-                            return;
-                        }
-                        self.refresh_collections();
-                        self.select_request(col, &new_name);
-                        self.set_status(format!("renamed -> {new_name}"), StatusKind::Info);
-                    }
-                }
-            }
-            Prompt::DeleteConfirm(target) => match target {
-                SidebarRef::Collection { col } => {
-                    if col >= self.collections.len() {
-                        return;
-                    }
-                    let name = self.collections[col].name.clone();
-                    let _ = self.kv.delete(TREE_COLLECTIONS, name.as_bytes());
-                    let _ = self.kv.flush();
-                    if matches!(self.current, Some(SidebarRef::Request { col: c, .. }) if c == col)
-                        || matches!(self.current, Some(SidebarRef::Collection { col: c }) if c == col)
-                    {
-                        self.current = None;
-                    }
-                    self.refresh_collections();
-                    self.set_status(format!("deleted: {name}"), StatusKind::Info);
-                }
-                SidebarRef::Request { col, req } => {
-                    if col >= self.collections.len()
-                        || req >= self.collections[col].requests.len()
-                    {
-                        return;
-                    }
-                    let req_name = self.collections[col].requests[req].name.clone();
-                    self.collections[col].requests.remove(req);
-                    if let Err(e) = self.save_collection(col) {
-                        self.set_status(
-                            format!("save failed: {e}"),
-                            StatusKind::Error,
-                        );
-                        return;
-                    }
-                    if matches!(self.current, Some(SidebarRef::Request { col: c, req: r }) if c == col && r == req)
-                    {
-                        self.current = None;
-                    }
-                    self.refresh_collections();
-                    self.set_status(format!("deleted: {req_name}"), StatusKind::Info);
-                }
-            },
+            Prompt::TreeDelete(t) => self.tree_delete(t),
         }
     }
 
@@ -1922,6 +1837,11 @@ impl HttpTab {
 
         if self.prompt.is_some() {
             self.handle_prompt_key(key.code);
+            return;
+        }
+
+        if self.tree.captures() {
+            self.tree_popup_key(*key);
             return;
         }
 
@@ -1943,10 +1863,8 @@ impl HttpTab {
         if self.dd_pending {
             self.dd_pending = false;
             if matches!(key.code, KeyCode::Char('d')) {
-                match self.focused {
-                    Pane::Sidebar => self.start_delete(),
-                    Pane::Request => self.delete_kv_row_in_focus(),
-                    _ => {}
+                if self.focused == Pane::Request {
+                    self.delete_kv_row_in_focus();
                 }
                 return;
             }
@@ -1981,6 +1899,14 @@ impl HttpTab {
         if self.focused == Pane::Sidebar
             && self.side_view == SideView::Profiles
             && self.profiles_key(*key)
+        {
+            return;
+        }
+        // The Collections tree's keys (`c r m d n N J K y p I X R v w`)
+        // shadow the globals of the same letter there.
+        if self.focused == Pane::Sidebar
+            && self.side_view == SideView::Collections
+            && self.tree_key(*key)
         {
             return;
         }
@@ -2036,8 +1962,6 @@ impl HttpTab {
                 }
             }
             KeyCode::Char('a') => self.start_new_request(),
-            KeyCode::Char('r') => self.start_rename(),
-            KeyCode::Char('d') => self.dd_pending = true,
             KeyCode::Char('H') | KeyCode::Char('L') => self.toggle_side_view(),
             // `Enter` / `l` — load in the current slot (in-place
             // replace of the live state). `Shift+Enter` (where the
@@ -2083,7 +2007,6 @@ impl HttpTab {
             _ => match REQUEST_TABS[self.request_tab] {
                 "Headers" => self.handle_kv_normal(KvWhich::Headers, code),
                 "Params" => self.handle_kv_normal(KvWhich::Params, code),
-                "Vars" => self.handle_vars_normal(code),
                 "Body" => self.handle_body_normal(code),
                 "Auth" => self.handle_auth_normal(code),
                 "Settings" => self.handle_settings_normal(code),
@@ -2098,7 +2021,6 @@ impl HttpTab {
             KvWhich::Headers => self.headers.len(),
             KvWhich::Params => self.params.len(),
             KvWhich::Form => self.body_form.len(),
-            KvWhich::CollectionVars => self.active_collection_vars_len(),
         }
     }
 
@@ -2107,7 +2029,6 @@ impl HttpTab {
             KvWhich::Headers => self.headers_cursor,
             KvWhich::Params => self.params_cursor,
             KvWhich::Form => self.form_cursor,
-            KvWhich::CollectionVars => self.coll_vars_cursor,
         }
     }
 
@@ -2116,7 +2037,6 @@ impl HttpTab {
             KvWhich::Headers => self.headers_cursor = c,
             KvWhich::Params => self.params_cursor = c,
             KvWhich::Form => self.form_cursor = c,
-            KvWhich::CollectionVars => self.coll_vars_cursor = c,
         }
     }
 
@@ -2124,27 +2044,7 @@ impl HttpTab {
         match self.current {
             Some(SidebarRef::Request { col, .. }) => Some(col),
             Some(SidebarRef::Collection { col }) => Some(col),
-            None => match self.cursor_row() {
-                Some(SidebarRow::Collection { col }) => Some(col),
-                Some(SidebarRow::Request { col, .. }) => Some(col),
-                None => None,
-            },
-        }
-    }
-
-    fn active_collection_vars_len(&self) -> usize {
-        self.active_collection_idx()
-            .and_then(|i| self.collections.get(i))
-            .map(|c| c.vars.len())
-            .unwrap_or(0)
-    }
-
-    fn save_active_collection_vars(&mut self) {
-        let Some(idx) = self.active_collection_idx() else {
-            return;
-        };
-        if let Err(e) = self.save_collection(idx) {
-            self.set_status(format!("collection save failed: {e}"), StatusKind::Error);
+            None => self.cursor_collection(),
         }
     }
 
@@ -2218,22 +2118,6 @@ impl HttpTab {
                 });
                 self.dirty = true;
             }
-            KvWhich::CollectionVars => {
-                let Some(idx) = self.active_collection_idx() else {
-                    self.set_status(
-                        "no collection | load a request first (or select one in the sidebar)".into(),
-                        StatusKind::Info,
-                    );
-                    return;
-                };
-                self.collections[idx].vars.push(KvPair::new());
-                self.coll_vars_cursor = self.collections[idx].vars.len() - 1;
-                self.start_edit(EditTarget::KvCell {
-                    which,
-                    row: self.coll_vars_cursor,
-                    column: KvColumn::Key,
-                });
-            }
         }
     }
 
@@ -2255,7 +2139,6 @@ impl HttpTab {
         let which = match REQUEST_TABS[self.request_tab] {
             "Headers" => KvWhich::Headers,
             "Params" => KvWhich::Params,
-            "Vars" => KvWhich::CollectionVars,
             "Body" if self.body_kind == BodyKind::Form => KvWhich::Form,
             _ => return,
         };
@@ -2286,16 +2169,6 @@ impl HttpTab {
                     self.form_cursor = self.body_form.len().saturating_sub(1);
                 }
             }
-            KvWhich::CollectionVars => {
-                if let Some(idx) = self.active_collection_idx() {
-                    self.collections[idx].vars.remove(cur);
-                    self.save_active_collection_vars();
-                    if self.coll_vars_cursor >= self.collections[idx].vars.len() {
-                        self.coll_vars_cursor =
-                            self.collections[idx].vars.len().saturating_sub(1);
-                    }
-                }
-            }
         }
     }
 
@@ -2319,21 +2192,7 @@ impl HttpTab {
                     self.dirty = true;
                 }
             }
-            KvWhich::CollectionVars => {
-                if let Some(idx) = self.active_collection_idx()
-                    && let Some(p) = self.collections[idx].vars.get_mut(row)
-                {
-                    p.enabled = !p.enabled;
-                    self.save_active_collection_vars();
-                }
-            }
         }
-    }
-
-    /// The Vars sub-tab: the collection's vars (profiles live in the
-    /// sidebar's Profiles view since v3.11).
-    fn handle_vars_normal(&mut self, code: KeyCode) {
-        self.handle_kv_normal(KvWhich::CollectionVars, code);
     }
 
     fn handle_settings_normal(&mut self, code: KeyCode) {
@@ -2795,10 +2654,6 @@ impl HttpTab {
             KvWhich::Headers => self.headers.get(row),
             KvWhich::Params => self.params.get(row),
             KvWhich::Form => self.body_form.get(row),
-            KvWhich::CollectionVars => self
-                .active_collection_idx()
-                .and_then(|i| self.collections.get(i))
-                .and_then(|c| c.vars.get(row)),
         }?;
         Some(match column {
             KvColumn::Key => &pair.key,
@@ -2816,12 +2671,6 @@ impl HttpTab {
             KvWhich::Headers => self.headers.get_mut(row),
             KvWhich::Params => self.params.get_mut(row),
             KvWhich::Form => self.body_form.get_mut(row),
-            KvWhich::CollectionVars => {
-                let i = self.active_collection_idx()?;
-                self.collections
-                    .get_mut(i)
-                    .and_then(|c| c.vars.get_mut(row))
-            }
         }?;
         Some(match column {
             KvColumn::Key => &mut pair.key,
@@ -3053,9 +2902,6 @@ impl HttpTab {
         match code {
             KeyCode::Esc | KeyCode::Enter => {
                 self.edit_target = None;
-                if which == KvWhich::CollectionVars {
-                    self.save_active_collection_vars();
-                }
                 return;
             }
             KeyCode::Tab | KeyCode::BackTab => {
@@ -3072,7 +2918,6 @@ impl HttpTab {
             }
             _ => {}
         }
-        let dirty_track = which != KvWhich::CollectionVars;
         let cursor = self.edit_cursor;
         let buf: Option<&mut String> = match which {
             KvWhich::Headers => self.headers.get_mut(row).map(|p| match column {
@@ -3087,15 +2932,6 @@ impl HttpTab {
                 KvColumn::Key => &mut p.key,
                 KvColumn::Value => &mut p.value,
             }),
-            KvWhich::CollectionVars => {
-                let idx = self.active_collection_idx();
-                idx.and_then(|i| self.collections.get_mut(i)).and_then(|c| {
-                    c.vars.get_mut(row).map(|p| match column {
-                        KvColumn::Key => &mut p.key,
-                        KvColumn::Value => &mut p.value,
-                    })
-                })
-            }
         };
         let Some(buf) = buf else {
             self.edit_target = None;
@@ -3142,7 +2978,7 @@ impl HttpTab {
             _ => {}
         }
         self.edit_cursor = new_cursor;
-        if mutated && dirty_track {
+        if mutated {
             self.dirty = true;
         }
     }
@@ -3294,16 +3130,7 @@ impl HttpTab {
                 KeyCode::Enter => self.submit_prompt(),
                 _ => {}
             },
-            Prompt::Rename { input, .. } => match code {
-                KeyCode::Char(c) => input.push(c),
-                KeyCode::Backspace => {
-                    input.pop();
-                }
-                KeyCode::Esc => self.prompt = None,
-                KeyCode::Enter => self.submit_prompt(),
-                _ => {}
-            },
-            Prompt::DeleteConfirm(_) => match code {
+            Prompt::TreeDelete(_) => match code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => self.submit_prompt(),
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.prompt = None,
                 _ => {}
@@ -3343,9 +3170,14 @@ impl HttpTab {
         apply_vars(text, &self.merged_vars_map())
     }
 
-    /// This session's active profile name (tests).
+    /// This session's HTTP profile name (`{{KEY}}`; tests).
     pub fn active_env_name(&self) -> &str {
         &self.env_active
+    }
+
+    /// The app profile this session's shell last gave (tests).
+    pub fn app_profile_name(&self) -> &str {
+        &self.app_profile
     }
 
     /// True while a profile load is in flight or wanted (tests settle on it).
@@ -4073,21 +3905,14 @@ impl HttpTab {
                     input,
                     "  (Enter save | Esc cancel)",
                 ),
-                Prompt::Rename { input, target } => prompt_line(
-                    " rename ",
-                    Color::LightYellow,
-                    Some(self.target_name(*target)),
-                    input,
-                    "",
-                ),
-                Prompt::DeleteConfirm(target) => Line::from(vec![
+                Prompt::TreeDelete(target) => Line::from(vec![
                     Span::styled(
                         " delete ",
                         Style::default().fg(Color::Black).bg(Color::LightRed).bold(),
                     ),
                     Span::raw(" "),
                     Span::styled(
-                        self.target_name(*target),
+                        self.tree_delete_label(target),
                         Style::default().fg(Color::LightRed).bold(),
                     ),
                     Span::styled(" ? (y/n) ", Style::default().fg(Color::DarkGray)),
@@ -4143,22 +3968,6 @@ impl HttpTab {
         };
         frame.render_widget(Paragraph::new(line), area);
     }
-
-    fn target_name(&self, t: SidebarRef) -> String {
-        match t {
-            SidebarRef::Collection { col } => self
-                .collections
-                .get(col)
-                .map(|c| c.name.clone())
-                .unwrap_or_default(),
-            SidebarRef::Request { col, req } => self
-                .collections
-                .get(col)
-                .and_then(|c| c.requests.get(req))
-                .map(|r| r.name.clone())
-                .unwrap_or_default(),
-        }
-    }
 }
 
 impl Tab for HttpTab {
@@ -4169,6 +3978,8 @@ impl Tab for HttpTab {
     fn captures_input(&self) -> bool {
         self.edit_target.is_some()
             || self.prompt.is_some()
+            || self.tree.captures()
+            || self.coll_vars_capture()
             || self.prof_raw.is_some()
             || self.profiles_capture()
             || self.ws_session.as_ref().map(|s| s.editing).unwrap_or(false)
@@ -4187,10 +3998,24 @@ impl Tab for HttpTab {
     /// `poll` - which runs only while this tab is in front, so a session
     /// that never opens HTTP never reads them.
     fn profile_changed(&mut self, name: &str) {
-        self.env_active = name.to_string();
+        self.app_profile = name.to_string();
+        if self.http_override.is_none() {
+            self.env_active = name.to_string();
+        }
         self.env_ready = true;
         self.resolve_active_env();
         self.env_reload_wanted = true;
+    }
+
+    /// ` http:<name>` for the tab bar while the HTTP profile differs from
+    /// the app profile.
+    fn profile_note(&self) -> Option<String> {
+        (self.env_active != self.app_profile).then(|| format!("http:{}", self.env_active))
+    }
+
+    /// `[http] watch_linked` may have changed.
+    fn config_changed(&mut self, config: &Arc<kludge_config::Config>) {
+        self.tree.watch_linked = config.http.watch_linked;
     }
 
 
@@ -4203,6 +4028,10 @@ impl Tab for HttpTab {
         let ws = self.drain_ws();
         let env = self.merge_envs();
         let prof = self.drain_prof_io();
+        let tree = self.drain_tree();
+        if tree {
+            self.sync_coll_vars();
+        }
         // Another session (or the Settings tab, or a CLI import through
         // the server) wrote a profile: re-read. Nothing loads before the
         // shell has named this session's profile.
@@ -4211,7 +4040,7 @@ impl Tab for HttpTab {
         {
             self.refresh_envs();
         }
-        send || oauth || ws || env || prof
+        send || oauth || ws || env || prof || tree
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
@@ -4266,6 +4095,8 @@ impl Tab for HttpTab {
         if let Some(g) = &self.prof_grid {
             g.render_popup(frame, area);
         }
+        self.render_coll_vars_popup(frame, area);
+        self.render_tree_popup(frame, area);
     }
 
     fn handle_event(&mut self, event: &Event) {
@@ -4289,10 +4120,14 @@ impl Tab for HttpTab {
             {
                 return;
             }
+            if self.tree_paste(text) || self.coll_vars_paste(text) {
+                return;
+            }
             self.insert_pasted_text(text);
             return;
         }
         self.handle_key(event);
+        self.sync_coll_vars();
     }
 
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
@@ -4306,7 +4141,7 @@ impl Tab for HttpTab {
         }
         if self.prompt.is_some() {
             return match self.prompt.as_ref().unwrap() {
-                Prompt::DeleteConfirm(_) => vec![("y/n", "confirm/cancel")],
+                Prompt::TreeDelete(_) => vec![("y/n", "confirm/cancel")],
                 _ => vec![("Enter", "submit"), ("Esc", "cancel")],
             };
         }
@@ -4358,17 +4193,29 @@ impl Tab for HttpTab {
             Pane::Sidebar if self.side_view == SideView::Profiles => {
                 v.push(("H/L", "collections/profiles"));
                 v.push(("j/k", "nav"));
-                v.push(("Enter", "use here"));
+                v.push(("Enter", "http profile here"));
+                v.push(("p", "app profile"));
+                v.push(("=", "http follows app"));
                 v.push(("l", "edit vars"));
                 v.push(("w", "save"));
+            }
+            Pane::Sidebar if self.coll_vars_focused() => {
+                v.push(("a/Enter/d", "add/edit/del var"));
+                v.push(("y/p", "yank/paste"));
+                v.push(("w/r", "save/revert"));
+                v.push(("h/Esc", "back to the tree"));
             }
             Pane::Sidebar => {
                 v.push(("H/L", "collections/profiles"));
                 v.push(("j/k", "nav"));
                 v.push(("Enter/o", "open"));
-                v.push(("a", "+req"));
-                v.push(("r", "rename"));
-                v.push(("dd", "del"));
+                v.push(("n/N", "+req/+folder"));
+                v.push(("c/r/m/d", "clone/rename/move/del"));
+                v.push(("J/K", "reorder"));
+                v.push(("y/p", "yank/paste req"));
+                v.push(("I/X", "import/export"));
+                v.push(("R", "refresh linked"));
+                v.push(("v", "collection vars"));
             }
             Pane::Url => {
                 v.push(("h/l", "method/url"));
@@ -4378,7 +4225,7 @@ impl Tab for HttpTab {
             Pane::Request => {
                 v.push(("H/L", "section"));
                 match REQUEST_TABS[self.request_tab] {
-                    "Headers" | "Params" | "Vars" => {
+                    "Headers" | "Params" => {
                         v.push(("j/k", "row"));
                         v.push(("a", "add"));
                         v.push(("dd", "del"));
@@ -4516,9 +4363,15 @@ impl Tab for HttpTab {
                     ("s", "Send request"),
                     ("S", "Save current request"),
                     ("A", "New collection"),
-                    ("v", "New profile (active in this session)"),
+                    (
+                        "v",
+                        "New profile, made this session's app profile (in the Collections sidebar: the collection's vars)",
+                    ),
                     ("E", "Focus the sidebar's Profiles view"),
-                    ("I", "Import curl from clipboard"),
+                    (
+                        "I",
+                        "Import curl from clipboard (in the Collections sidebar: import a collection)",
+                    ),
                     ("Y", "Yank full URL to clipboard"),
                     ("yh / yp / yq / yy", "Yank host / path / query / full URL"),
                     ("'", "Open request history overlay"),
@@ -4530,10 +4383,49 @@ impl Tab for HttpTab {
                 bindings: vec![
                     ("j / k", "Cursor up/down"),
                     ("g / G", "Top / bottom"),
-                    ("Enter / l / o", "Collection: expand | Request: load"),
-                    ("a", "New request in cursor's collection"),
-                    ("r", "Rename selection"),
-                    ("dd", "Delete selection (with confirm)"),
+                    (
+                        "Enter / l / o",
+                        "Collection / folder: fold | Request: load (o: in a new slot)",
+                    ),
+                    (
+                        "a",
+                        "Save the working request as a new one in the cursor's folder",
+                    ),
+                    (
+                        "n / N",
+                        "New request / folder in the cursor's folder (name form)",
+                    ),
+                    ("c", "Clone the request (name form, `<name> copy`)"),
+                    ("r", "Rename the collection / folder / request"),
+                    (
+                        "m",
+                        "Move the request to another folder or collection (picker)",
+                    ),
+                    (
+                        "d",
+                        "Delete the collection / folder / request (y to confirm)",
+                    ),
+                    (
+                        "J / K",
+                        "Move the request or folder down / up among its siblings",
+                    ),
+                    (
+                        "y / p",
+                        "Yank the request / paste it at the cursor (any collection)",
+                    ),
+                    (
+                        "I",
+                        "Import a Bruno folder, Postman v2.1 or OpenAPI 3 file (path; link y/n)",
+                    ),
+                    ("X", "Export the collection to a new Bruno folder"),
+                    (
+                        "R",
+                        "Re-read a linked collection's folder (refreshed: +added ~updated -removed)",
+                    ),
+                    (
+                        "v",
+                        "The collection's vars in the grid under the tree (w save, r revert, h back)",
+                    ),
                     ("H / L", "Switch the sidebar: Collections | Profiles"),
                 ],
             },
@@ -4541,11 +4433,19 @@ impl Tab for HttpTab {
                 title: "HTTP - sidebar profiles",
                 bindings: {
                     let mut b: Vec<(&'static str, &'static str)> = vec![
-                        ("j / k", "(list) Move between profiles (* = active here)"),
+                        (
+                            "j / k",
+                            "(list) Move between profiles (* = HTTP profile, @ = app profile)",
+                        ),
                         (
                             "Enter",
-                            "(list) Use the profile in this session (profile:<name>)",
+                            "(list) The HTTP profile for {{KEY}} in this session (stops following the app)",
                         ),
+                        (
+                            "p",
+                            "(list) The app profile (tab bar profile:<name>, spawned env); http follows unless pinned",
+                        ),
+                        ("=", "(list) The HTTP profile follows the app profile again"),
                         (
                             "l / Right",
                             "(list) Edit the profile's vars in the grid below",
@@ -4620,7 +4520,10 @@ impl Tab for HttpTab {
                         "{{name}} order",
                         "collection vars < `shared` profile < active profile; http part before env",
                     ),
-                    ("Vars sub-tab", "The collection's vars (a / dd / e)"),
+                    (
+                        "Collection vars",
+                        "v in the Collections sidebar: the grid under the tree (a / Enter / d / w)",
+                    ),
                     (
                         "Profiles",
                         "The sidebar's Profiles view (E, or H/L in the sidebar); shared with Settings",
@@ -4645,7 +4548,7 @@ impl HttpTab {
         let (border_color, _) = pane_colors(self.focused == Pane::Sidebar);
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(self.side_tabs_title())
+            .title(self.side_tabs_title(area.width))
             .border_style(Style::default().fg(border_color));
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -4654,9 +4557,18 @@ impl HttpTab {
             return;
         }
 
-        let split = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
+        let vars_h = self.coll_vars_height(inner.height.saturating_sub(1));
+        let split = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(vars_h),
+            Constraint::Length(1),
+        ])
+        .split(inner);
         let list_area = split[0];
-        let env_area = split[1];
+        let env_area = split[2];
+        if vars_h > 0 {
+            self.render_coll_vars(frame, split[1]);
+        }
 
         let rows = self.flat_rows();
         if rows.is_empty() {
@@ -4701,7 +4613,7 @@ impl HttpTab {
             _ => "(none)",
         };
         let env_line = Line::from(vec![
-            Span::styled("profile: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("http: ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 env_label.to_string(),
                 Style::default().fg(Color::LightYellow).bold(),
@@ -4733,13 +4645,50 @@ impl HttpTab {
                         format!("  ({})", c.requests.len()),
                         Style::default().fg(Color::DarkGray),
                     ),
+                    Span::styled(
+                        if c.linked_path.is_empty() {
+                            ""
+                        } else {
+                            "  [linked]"
+                        },
+                        Style::default().fg(Color::LightBlue),
+                    ),
+                ])
+            }
+            SidebarRow::Folder { col, folder } => {
+                let c = &self.collections[col];
+                let f = &c.folders[folder];
+                let open = !self.tree.collapsed.contains(&(c.name.clone(), f.clone()));
+                let inside = format!("{f}/");
+                let n = c
+                    .requests
+                    .iter()
+                    .filter(|r| r.folder == *f || r.folder.starts_with(&inside))
+                    .count();
+                let leaf = f.rsplit('/').next().unwrap_or(f);
+                Line::from(vec![
+                    Span::raw("  ".repeat(self.row_depth(row))),
+                    Span::styled(
+                        if open { "- " } else { "+ " },
+                        Style::default().fg(Color::LightMagenta),
+                    ),
+                    Span::styled(
+                        format!("{leaf}/"),
+                        Style::default().fg(Color::LightBlue).bold(),
+                    ),
+                    Span::styled(format!("  ({n})"), Style::default().fg(Color::DarkGray)),
                 ])
             }
             SidebarRow::Request { col, req } => {
                 let r = &self.collections[col].requests[req];
                 let is_current =
                     self.current == Some(SidebarRef::Request { col, req });
-                let prefix = if is_current { "  * " } else { "  > " };
+                let indent = "  ".repeat(self.row_depth(row).saturating_sub(1));
+                let prefix = if is_current {
+                    format!("{indent}  * ")
+                } else {
+                    format!("{indent}  > ")
+                };
                 let prefix_color = if is_current {
                     Color::LightGreen
                 } else {
@@ -4905,11 +4854,6 @@ impl HttpTab {
                 frame.render_widget(block, v[1]);
                 self.render_kv_table(frame, inner, KvWhich::Params);
             }
-            "Vars" => {
-                let inner = block.inner(v[1]);
-                frame.render_widget(block, v[1]);
-                self.render_vars(frame, inner);
-            }
             "Settings" => {
                 let inner = block.inner(v[1]);
                 frame.render_widget(block, v[1]);
@@ -4924,17 +4868,6 @@ impl HttpTab {
             KvWhich::Headers => &self.headers,
             KvWhich::Params => &self.params,
             KvWhich::Form => &self.body_form,
-            KvWhich::CollectionVars => match self.active_collection_idx() {
-                Some(i) if i < self.collections.len() => &self.collections[i].vars,
-                _ => {
-                    let lines = vec![Line::from(Span::styled(
-                        "(no collection | load a request or select one in the sidebar)",
-                        Style::default().fg(Color::DarkGray).italic(),
-                    ))];
-                    frame.render_widget(Paragraph::new(lines), area);
-                    return;
-                }
-            },
         };
         if pairs.is_empty() {
             let p = Paragraph::new(vec![
@@ -5176,39 +5109,6 @@ impl HttpTab {
 
         let p = Paragraph::new(rows).wrap(Wrap { trim: false });
         frame.render_widget(p, area);
-    }
-
-    /// The Vars sub-tab: the collection's vars.
-    fn render_vars(&self, frame: &mut Frame, area: Rect) {
-        self.render_collection_vars(frame, area);
-    }
-
-    fn render_collection_vars(&self, frame: &mut Frame, area: Rect) {
-        let Some(idx) = self.active_collection_idx() else {
-            let lines = vec![Line::from(Span::styled(
-                "(no collection | load a request or select one in the sidebar)",
-                Style::default().fg(Color::DarkGray).italic(),
-            ))];
-            frame.render_widget(Paragraph::new(lines), area);
-            return;
-        };
-        if idx >= self.collections.len() {
-            return;
-        }
-        let header = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
-        let title = Line::from(vec![
-            Span::styled("collection: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                self.collections[idx].name.clone(),
-                Style::default().fg(Color::Cyan).bold(),
-            ),
-            Span::styled(
-                "    (collection vars | profile vars override; profiles: E)",
-                Style::default().fg(Color::DarkGray).italic(),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(title), header[0]);
-        self.render_kv_table(frame, header[1], KvWhich::CollectionVars);
     }
 
     fn render_settings(&self, frame: &mut Frame, area: Rect) {
@@ -7197,17 +7097,17 @@ fn load_collections(kv: &dyn KvStore) -> Vec<Collection> {
     let mut legacy_keys: Vec<Vec<u8>> = Vec::new();
 
     for (k, v) in kv.iter(TREE_COLLECTIONS, 0, usize::MAX).unwrap_or_default() {
-        if let Ok(c) = serde_json::from_slice::<Collection>(&v) {
-            if !c.name.is_empty() {
-                out.push(c);
-                continue;
-            }
+        if let Ok(mut c) = serde_json::from_slice::<Collection>(&v)
+            && !c.name.is_empty()
+        {
+            c.normalize();
+            out.push(c);
+            continue;
         }
         if let Ok(r) = serde_json::from_slice::<SavedRequest>(&v) {
             let bucket = legacy_default.get_or_insert_with(|| Collection {
                 name: "default".into(),
-                requests: Vec::new(),
-                vars: Vec::new(),
+                ..Collection::default()
             });
             bucket.requests.push(r);
             legacy_keys.push(k);
@@ -7972,69 +7872,7 @@ mod poll_tests {
         assert!(!t.poll(), "nothing queued -> nothing to draw");
     }
 
-    /// An in-memory `KvStore`, for the env store.
-    #[derive(Default)]
-    struct MemKv(std::sync::Mutex<Rows>);
-
-    type Rows = BTreeMap<(String, Vec<u8>), Vec<u8>>;
-
-    impl KvStore for MemKv {
-        fn get(&self, t: &str, k: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .get(&(t.to_string(), k.to_vec()))
-                .cloned())
-        }
-        fn put(&self, t: &str, k: &[u8], v: &[u8]) -> StorageResult<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .insert((t.to_string(), k.to_vec()), v.to_vec());
-            Ok(())
-        }
-        fn delete(&self, t: &str, k: &[u8]) -> StorageResult<()> {
-            self.0.lock().unwrap().remove(&(t.to_string(), k.to_vec()));
-            Ok(())
-        }
-        fn iter(
-            &self,
-            t: &str,
-            skip: usize,
-            limit: usize,
-        ) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|((tt, _), _)| tt == t)
-                .skip(skip)
-                .take(limit)
-                .map(|((_, k), v)| (k.clone(), v.clone()))
-                .collect())
-        }
-        fn iter_keys(&self, t: &str, skip: usize, limit: usize) -> StorageResult<Vec<Vec<u8>>> {
-            Ok(self
-                .iter(t, skip, limit)?
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect())
-        }
-        fn len(&self, t: &str) -> StorageResult<usize> {
-            Ok(self.iter(t, 0, usize::MAX)?.len())
-        }
-        fn clear(&self, _: &str) -> StorageResult<()> {
-            Ok(())
-        }
-        fn tables(&self) -> StorageResult<Vec<String>> {
-            Ok(Vec::new())
-        }
-        fn flush(&self) -> StorageResult<()> {
-            Ok(())
-        }
-    }
+    use crate::test_support::MemKv;
 
     fn settle_envs(t: &mut HttpTab) {
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
@@ -8200,10 +8038,10 @@ mod poll_tests {
         assert_eq!(store.history("dev").unwrap().len(), versions);
     }
 
-    /// The sidebar: `H`/`L` switch Collections | Profiles, `Enter` posts
+    /// The sidebar: `H`/`L` switch Collections | Profiles, `p` posts
     /// `SetProfile` (the profile moves only when the shell calls back),
     /// `l` enters the grid, `a` adds through the compact form, `w`
-    /// saves; the Vars sub-tab no longer shows profile vars.
+    /// saves; the request pane has no Vars sub-tab.
     #[test]
     fn the_sidebar_profiles_view_sets_edits_and_saves() {
         let rt = rt();
@@ -8213,16 +8051,16 @@ mod poll_tests {
         assert_eq!(t.side_view, SideView::Profiles);
         assert_eq!(t.prof_cursor, 1, "starts on this session's profile (dev)");
         let s = screen(&mut t, 160, 40);
-        assert!(s.contains("Collections | Profiles"), "{s}");
-        assert!(s.contains("* dev"), "{s}");
-        keys(&mut t, "j\n");
+        assert!(s.contains("Profiles (http: follows app)"), "{s}");
+        assert!(s.contains("*@ dev"), "{s}");
+        keys(&mut t, "jp");
         match t.take_pending_action() {
             Some(TabAction::SetProfile(n)) => assert_eq!(n, "qa"),
-            _ => panic!("Enter posts SetProfile"),
+            _ => panic!("p posts SetProfile"),
         }
         assert_eq!(t.active_env_name(), "dev", "the shell decides");
         t.profile_changed("qa");
-        assert!(screen(&mut t, 160, 40).contains("* qa"));
+        assert!(screen(&mut t, 160, 40).contains("*@ qa"));
 
         keys(&mut t, "k");
         assert_eq!(t.prof_grid.as_ref().unwrap().name, "dev");
@@ -8255,12 +8093,49 @@ mod poll_tests {
         keys(&mut t, "\x1b");
         assert_eq!(t.prof_focus, ProfFocus::List);
 
-        // The request pane's Vars sub-tab is the collection's only.
-        t.focused = Pane::Request;
-        t.request_tab = REQUEST_TABS.iter().position(|n| *n == "Vars").unwrap();
-        t.side_view = SideView::Collections;
+        // No Vars sub-tab: collection vars live in the sidebar now.
+        assert!(!REQUEST_TABS.contains(&"Vars"));
+    }
+
+    /// Two selections per session: `Enter` pins the HTTP profile (`*`,
+    /// the tab bar's note, `{{KEY}}`), `p` sets the app profile (`@`;
+    /// the HTTP one follows while linked), `=` re-links.
+    #[test]
+    fn enter_pins_the_http_profile_p_sets_the_app_one_and_equals_relinks() {
+        let rt = rt();
+        let (mut t, _, _) = dev_tab(&rt);
+        assert_eq!(t.profile_note(), None, "linked: nothing to add");
+        keys(&mut t, "Ej\n");
+        assert_eq!(t.active_env_name(), "qa");
+        assert_eq!(t.app_profile_name(), "dev");
+        assert!(
+            t.take_pending_action().is_none(),
+            "Enter leaves the app profile"
+        );
+        assert_eq!(t.profile_note().as_deref(), Some("http:qa"));
+        assert_eq!(t.resolve_vars("{{HOST}}"), "{{HOST}}", "qa has no HOST");
         let s = screen(&mut t, 160, 40);
-        assert!(!s.contains("API_TOKEN") && !s.contains("scope:"), "{s}");
+        assert!(s.contains("Profiles (http: qa)"), "{s}");
+        assert!(s.contains(" @ dev") && s.contains("*  qa"), "{s}");
+        // The app moving (Settings `s`, another tab) leaves a pinned one.
+        t.profile_changed("prod");
+        assert_eq!(t.active_env_name(), "qa");
+        // `=`: follow the app again.
+        keys(&mut t, "=");
+        assert_eq!(t.active_env_name(), "prod");
+        assert_eq!(t.profile_note(), None);
+        assert!(screen(&mut t, 160, 40).contains("Profiles (http: follows app)"));
+        // `p` on dev: the shell calls back; linked, both move.
+        keys(&mut t, "k");
+        assert_eq!(t.prof_cursor, 1);
+        keys(&mut t, "p");
+        match t.take_pending_action() {
+            Some(TabAction::SetProfile(n)) => assert_eq!(n, "dev"),
+            _ => panic!("p posts SetProfile"),
+        }
+        t.profile_changed("dev");
+        assert_eq!((t.app_profile_name(), t.active_env_name()), ("dev", "dev"));
+        assert_eq!(t.resolve_vars("{{HOST}}"), "dev.example");
     }
 
     /// `E` from any pane jumps to the sidebar's Profiles view.

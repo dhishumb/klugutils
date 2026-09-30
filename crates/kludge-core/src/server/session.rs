@@ -365,7 +365,8 @@ impl WireFrontend {
                 | ClientMsg::EndDetached
                 | ClientMsg::Status
                 | ClientMsg::ConfigPut { .. }
-                | ClientMsg::EnvPut { .. },
+                | ClientMsg::EnvPut { .. }
+                | ClientMsg::HttpImport { .. },
             ) => None,
         }
     }

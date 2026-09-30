@@ -29,3 +29,11 @@ arboard = "3"
 # feature; the user-typed URL is passed through verbatim.
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# OpenAPI 3 YAML import. Already in every build (syntect's YAML syntax
+# loader pulls it in), so it adds no crate.
+yaml-rust = "0.4"
+# `[http] watch_linked`: a watcher on linked Bruno folders. Same version
+# and features as kludge-core's (the coder index), so no new crate.
+notify = { version = "6", default-features = false, features = ["macos_fsevent"] }
+# `[http] watch_linked` is read from the shared config (`Tab::config_changed`).
+kludge-config = { path = "../kludge-config" }

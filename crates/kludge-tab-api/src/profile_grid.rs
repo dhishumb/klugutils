@@ -143,6 +143,9 @@ pub struct ProfileGrid {
     popup: Option<Popup>,
     z_pending: bool,
     note: Option<(String, bool)>,
+    /// [`ProfileGrid::single`]: the one part shown, its label and the
+    /// owner's kind for the title (`collection`).
+    only: Option<(Section, String, String)>,
 }
 
 fn plural(n: usize, one: &str) -> String {
@@ -222,6 +225,33 @@ impl ProfileGrid {
             popup: None,
             z_pending: false,
             note: None,
+            only: None,
+        }
+    }
+
+    /// One part only, headed `[label]` and titled `<owner>: <name>` - the
+    /// HTTP tab's collection vars. The profile-level keys (`I`, `E`, `n`,
+    /// `C`, `D`) are not the grid's there (they come back `Ignored`), and
+    /// a multi-line paste lands every pair in that part.
+    pub fn single(p: EnvProfile, section: Section, owner: &str, label: &str) -> Self {
+        let mut g = Self::new(p);
+        g.only = Some((section, label.to_string(), owner.to_string()));
+        g
+    }
+
+    fn sections(&self) -> Vec<Section> {
+        match &self.only {
+            Some((s, _, _)) => vec![*s],
+            None => Section::ALL.to_vec(),
+        }
+    }
+
+    /// The name a part is shown under (`http`, `env`, or the
+    /// [`ProfileGrid::single`] label).
+    pub fn label_of(&self, s: Section) -> String {
+        match &self.only {
+            Some((_, label, _)) => label.clone(),
+            None => s.label().to_string(),
         }
     }
 
@@ -265,7 +295,7 @@ impl ProfileGrid {
     /// The rows in display order, folds applied.
     pub fn rows(&self) -> Vec<GridRow> {
         let mut out = Vec::new();
-        for s in Section::ALL {
+        for s in self.sections() {
             out.push(GridRow::Header(s));
             if !self.folded.contains(&s) {
                 out.extend((0..self.work.vars(s).len()).map(|i| GridRow::Var(s, i)));
@@ -289,6 +319,9 @@ impl ProfileGrid {
 
     /// The section the cursor is in (`env` when nothing is there).
     pub fn current_section(&self) -> Section {
+        if let Some((s, _, _)) = &self.only {
+            return *s;
+        }
         self.current_row().map_or(Section::Env, GridRow::section)
     }
 
@@ -384,6 +417,9 @@ impl ProfileGrid {
             KeyCode::Char('p') => self.paste(clip),
             KeyCode::Char('S') => self.toggle_secret(),
             KeyCode::Char('v') => self.toggle_reveal(),
+            KeyCode::Char('I' | 'E' | 'n' | 'C' | 'D') if self.only.is_some() => {
+                return GridOutcome::Ignored;
+            }
             KeyCode::Char('I') => {
                 let f = Form::new(format!("import a .env file into {}", self.name), "import")
                     .field("path", "")
@@ -442,7 +478,7 @@ impl ProfileGrid {
 
     fn start_add(&mut self) {
         let s = self.current_section();
-        let f = Form::new(format!("add var under [{}]", s.label()), "add")
+        let f = Form::new(format!("add var under [{}]", self.label_of(s)), "add")
             .field("key", "")
             .field("value", "")
             .mask_when(0, 1, is_secret_key);
@@ -465,12 +501,17 @@ impl ProfileGrid {
         }
         let f = if hidden {
             Form::new(
-                format!("new value for {} [{}] (secret, hidden)", v.key, s.label()),
+                format!(
+                    "new value for {} [{}] (secret, hidden)",
+                    v.key,
+                    self.label_of(s)
+                ),
                 "set (empty keeps it)",
             )
             .masked_field("value", "")
         } else {
-            Form::new(format!("edit {} [{}]", v.key, s.label()), "set").field("value", &v.value)
+            Form::new(format!("edit {} [{}]", v.key, self.label_of(s)), "set")
+                .field("value", &v.value)
         };
         self.popup = Some(Popup::Form(
             FormKind::Edit {
@@ -490,7 +531,7 @@ impl ProfileGrid {
         }
         let keys: Vec<String> = sel.iter().map(|(_, v)| v.key.clone()).collect();
         let msg = if keys.len() == 1 {
-            format!("delete `{}` from [{}]?", keys[0], sel[0].0.label())
+            format!("delete `{}` from [{}]?", keys[0], self.label_of(sel[0].0))
         } else {
             format!(
                 "delete {} ({})?",
@@ -531,7 +572,7 @@ impl ProfileGrid {
             let (s, v) = &sel[0];
             (
                 v.value.clone(),
-                format!("the value of {} [{}]", v.key, s.label()),
+                format!("the value of {} [{}]", v.key, self.label_of(*s)),
             )
         };
         match clip.set(&text) {
@@ -562,7 +603,8 @@ impl ProfileGrid {
         }
         let (mut added, mut replaced) = (0, 0);
         for s in Section::ALL {
-            let c = self.work.merge_pairs(s, parsed.pairs(s));
+            let into = self.only.as_ref().map_or(s, |(o, _, _)| *o);
+            let c = self.work.merge_pairs(into, parsed.pairs(s));
             added += c.added;
             replaced += c.replaced;
         }
@@ -681,7 +723,10 @@ impl ProfileGrid {
                     return keep(self, FormKind::Add(s), f, why);
                 }
                 if self.work.get(s, &k).is_some() {
-                    let why = format!("{k} exists in [{}] | Esc, then Enter edits it", s.label());
+                    let why = format!(
+                        "{k} exists in [{}] | Esc, then Enter edits it",
+                        self.label_of(s)
+                    );
                     return keep(self, FormKind::Add(s), f, why);
                 }
                 let value = f.value(1).to_string();
@@ -691,7 +736,7 @@ impl ProfileGrid {
                 let secret = self.work.get(s, &k).is_some_and(|v| v.secret);
                 self.info(format!(
                     "added {k} to [{}]{} | w to save",
-                    s.label(),
+                    self.label_of(s),
                     if secret { " (secret)" } else { "" }
                 ));
                 GridOutcome::Handled
@@ -851,7 +896,8 @@ impl ProfileGrid {
 
     /// Draw the grid (its border, title and rows) into `area`.
     pub fn render(&mut self, frame: &mut Frame, area: Rect, view: GridView) {
-        let mut title = format!(" profile: {}", self.name);
+        let owner = self.only.as_ref().map_or("profile", |(_, _, o)| o.as_str());
+        let mut title = format!(" {owner}: {}", self.name);
         if self.dirty() {
             title.push_str(" [+]");
         }
@@ -907,7 +953,7 @@ impl ProfileGrid {
                     let marker = if folded { "+" } else { "-" };
                     Line::from(vec![
                         Span::styled(
-                            format!("{marker} [{}]", s.label()),
+                            format!("{marker} [{}]", self.label_of(s)),
                             Style::default()
                                 .fg(Color::Yellow)
                                 .add_modifier(Modifier::BOLD),
@@ -961,7 +1007,13 @@ impl ProfileGrid {
             }
             lines.push(line);
         }
-        if self.work.var_count() == 0 && lines.len() + 2 < h {
+        if self.work.var_count() == 0 && lines.len() + 2 < h && self.only.is_some() {
+            lines.push(Line::from(""));
+            lines.push(Line::styled(
+                "a add, p paste KEY=value lines",
+                Style::default().fg(Color::DarkGray),
+            ));
+        } else if self.work.var_count() == 0 && lines.len() + 2 < h {
             lines.push(Line::from(""));
             lines.push(Line::styled(
                 "a add, p paste .env lines, I import a .env file",
@@ -1106,6 +1158,39 @@ mod tests {
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// `single`: one section under its own label, the profile-level keys
+    /// left to the host, a multi-line paste into that section.
+    #[test]
+    fn a_single_section_grid_is_one_part_with_its_own_label() {
+        let mut p = EnvProfile::new("api");
+        p.set(Section::Http, "HOST", "x");
+        let mut g = ProfileGrid::single(p, Section::Http, "collection", "vars");
+        assert_eq!(
+            g.rows(),
+            [
+                GridRow::Header(Section::Http),
+                GridRow::Var(Section::Http, 0)
+            ]
+        );
+        let text = draw(&mut g, 70, 8);
+        assert!(
+            text.contains("collection: api") && text.contains("- [vars]  1 var"),
+            "{text}"
+        );
+        assert!(!text.contains("[env]"));
+        let mut clip = MemClip::default();
+        for c in ['I', 'E', 'n', 'C', 'D'] {
+            assert_eq!(g.handle_key(k(c), &mut clip), GridOutcome::Ignored, "{c}");
+        }
+        keys(&mut g, &mut clip, "a");
+        assert!(draw(&mut g, 80, 12).contains("add var under [vars]"));
+        g.handle_key(code(KeyCode::Esc), &mut clip);
+        clip.0 = "# [env]\nA=1\nB=2\n".into();
+        keys(&mut g, &mut clip, "p");
+        assert_eq!(g.work.http.len(), 3, "markers or not, into the one part");
+        assert!(g.work.env.is_empty());
     }
 
     #[test]

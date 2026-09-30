@@ -79,6 +79,10 @@ tab crates don't have to learn the whole app shell to compile.
   the HTTP sidebar's Profiles view and the Settings tab's `s` ask the
   shell to switch. Per session by design — another session's tabs
   never hear it. (Was `env_changed` / `SetEnv` before v3.11.)
+- **`Tab::profile_note()`** — text the shell appends to the tab bar's
+  `profile:<name>` (after a space) while it is `Some`: the HTTP tab's
+  `http:<name>` when its `{{KEY}}` profile is pinned to another one.
+  Called every render; no I/O. Default `None`.
 - **`form`** — the compact form popup (`Form`, `FormOutcome`): one or
   more single-line fields in a `fields + 3`-row box (borders, a hint
   line: `Enter <verb>   Tab next field   Esc cancel`), centred, 52..=76
@@ -108,7 +112,11 @@ tab crates don't have to learn the whole app shell to compile.
   markers. `render(frame, area, view)` + `render_popup(frame, area)`;
   `captures_input()` while a popup, a `V` range or a pending `z` is up.
   Used by the Settings tab and the HTTP tab's sidebar - neither depends
-  on the other. The model it edits is `kludge-profiles` (pure: serde +
+  on the other. `ProfileGrid::single(p, section, owner, label)` shows one
+  part only, headed `[label]` and titled `<owner>: <name>` (the HTTP
+  tab's collection vars: `collection: api`, `[vars]`); there `I` / `E` /
+  `n` / `C` / `D` come back `Ignored` and a multi-line paste lands every
+  pair in that part. `label_of(section)` is the name forms use. The model it edits is `kludge-profiles` (pure: serde +
   regex), which is why this crate depends on it; `kludge-storage`
   (LanceDB) and `kludge-buffer` (a cycle: it depends on this crate) stay
   out, so raw mode's vim buffer is the hosts'.

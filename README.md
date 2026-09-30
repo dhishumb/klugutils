@@ -688,13 +688,29 @@ Body kinds: `None` / `Raw` / `JSON` / `Form` / `Multipart` / `GraphQL`.
   Bottom input bar: `i` to type, `Enter` to send, `Esc` to leave
   input mode, `x` to close the socket.
 
+Collections hold folders and requests. In the sidebar: `n` / `N` new
+request / folder, `c` clone, `r` rename, `m` move (a picker), `d`
+delete, `J` / `K` reorder, `y` / `p` copy a request into any
+collection, `v` the collection's vars (a grid under the tree).
+**Import** with `I` (or `kludge http import <path> [--link]`): a Bruno
+collection folder (its `environments/*.bru` into the same-named
+profiles' `[http]` part, existing keys kept), a Postman v2.1 export or
+an OpenAPI 3 file, detected by content. A Bruno folder can stay
+**linked**: `R` re-reads it (`refreshed <name>: +added ~updated
+-removed`, your history kept), `[http] watch_linked = true` re-reads it
+when its files change, and kludge never writes into it - `X` exports a
+collection to a new Bruno folder.
+
 Collections, history, and OAuth tokens persist into LanceDB under
-`http/*` tables. `{{KEY}}` resolves from the terminal's active
-**profile** (`profile:<name>` in the tab bar) - its `[http]` part, then
-its `[env]` part - falling back to a `shared` profile. The sidebar's
-**Profiles** view (`E` from anywhere, or `H` / `L` in the sidebar)
-lists them, `Enter` uses one, and the grid below edits it - the same
-grid as the Settings tab; secrets show as `********`. See
+`http/*` tables. `{{KEY}}` resolves from the terminal's **HTTP
+profile** - its `[http]` part, then its `[env]` part - falling back to
+a `shared` profile, then the collection's vars. The HTTP profile
+follows the app profile (`profile:<name>` in the tab bar) unless you
+pin another: in the sidebar's **Profiles** view (`E` from anywhere, or
+`H` / `L` in the sidebar) `Enter` pins the HTTP profile (the tab bar
+then shows `profile:dev http:qa`), `p` sets the app profile, `=`
+follows again, and the grid below edits the vars - the same grid as the
+Settings tab; secrets show as `********`. See
 [`docs/guides/profiles.md`](docs/guides/profiles.md).
 
 Detail: [`docs/guides/http.md`](docs/guides/http.md).

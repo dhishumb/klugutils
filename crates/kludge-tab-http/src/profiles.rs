@@ -107,22 +107,62 @@ impl HttpTab {
         self.clip = clip;
     }
 
-    /// The sidebar border's title: ` Collections | Profiles `, the open
-    /// one highlighted.
-    pub(crate) fn side_tabs_title(&self) -> Line<'static> {
+    /// The sidebar border's title: ` Collections | Profiles (http: X) `,
+    /// the open one highlighted; `X` is `follows app` or the HTTP
+    /// profile's name. Shortened (`Coll`, then no Collections) to fit
+    /// `width` columns.
+    pub(crate) fn side_tabs_title(&self, width: u16) -> Line<'static> {
         let on = Style::default().fg(Color::LightMagenta).bold();
         let off = Style::default().fg(Color::DarkGray);
         let (c, p) = match self.side_view {
             SideView::Collections => (on, off),
             SideView::Profiles => (off, on),
         };
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("Collections", c),
-            Span::styled(" | ", off),
-            Span::styled("Profiles", p),
-            Span::raw(" "),
-        ])
+        let http = match &self.http_override {
+            Some(n) if *n != self.app_profile => n.clone(),
+            Some(n) => format!("{n}, pinned"),
+            None => "follows app".to_string(),
+        };
+        let prof = format!("Profiles (http: {http})");
+        // Longest first; the Collections view keeps its own name before
+        // the http note, the Profiles view the note before "Collections".
+        // (collection label, profiles label, padded with a space each side)
+        let mut tries: Vec<(Option<&str>, String, bool)> = vec![
+            (Some("Collections"), prof.clone(), true),
+            (Some("Coll"), prof.clone(), true),
+        ];
+        if self.side_view == SideView::Profiles {
+            tries.push((None, prof.clone(), true));
+            tries.push((None, prof.clone(), false));
+        }
+        tries.push((Some("Collections"), "Profiles".into(), true));
+        tries.push((Some("Coll"), "Profiles".into(), true));
+        let room = width.saturating_sub(2) as usize;
+        let fits = |(coll, p, pad): &(Option<&str>, String, bool)| {
+            coll.map_or(0, |c| c.len() + 3) + p.len() + if *pad { 2 } else { 0 } <= room
+        };
+        let (coll, p_text, pad) = tries.iter().find(|t| fits(t)).cloned().unwrap_or((
+            Some("Coll"),
+            "Profiles".into(),
+            true,
+        ));
+        let edge = if pad { " " } else { "" };
+        let mut spans = vec![Span::raw(edge)];
+        if let Some(coll) = coll {
+            spans.push(Span::styled(coll, c));
+            spans.push(Span::styled(" | ", off));
+        }
+        spans.push(Span::styled(p_text, p));
+        spans.push(Span::raw(edge));
+        Line::from(spans)
+    }
+
+    /// Set (or, with `None`, un-pin) this session's HTTP profile and
+    /// re-resolve the `{{KEY}}` profile.
+    pub(crate) fn set_http_profile(&mut self, name: Option<String>) {
+        self.env_active = name.clone().unwrap_or_else(|| self.app_profile.clone());
+        self.http_override = name;
+        self.resolve_active_env();
     }
 
     /// `H` / `L` in the sidebar.
@@ -240,12 +280,46 @@ impl HttpTab {
                     self.prof_focus = ProfFocus::Grid;
                 }
             }
+            // `Enter`: the HTTP profile only (`{{KEY}}`, cookies); it stops
+            // following the app profile until `=`.
             KeyCode::Enter => {
                 let Some(name) = self.envs.get(self.prof_cursor).map(|e| e.name.clone()) else {
                     return true;
                 };
+                self.set_http_profile(Some(name.clone()));
+                let msg = if name == self.app_profile {
+                    format!("http:{name} (pinned; = follows the app profile again)")
+                } else {
+                    format!(
+                        "http:{name} for {{{{KEY}}}} here | app stays profile:{}",
+                        self.app_profile
+                    )
+                };
+                self.set_status(msg, StatusKind::Info);
+            }
+            // `p`: the app profile (tab bar, spawned env) - the shell's.
+            KeyCode::Char('p') => {
+                let Some(name) = self.envs.get(self.prof_cursor).map(|e| e.name.clone()) else {
+                    return true;
+                };
                 self.pending = Some(TabAction::SetProfile(name.clone()));
-                self.set_status(format!("profile:{name} (this session)"), StatusKind::Info);
+                let tail = if self.http_override.is_none() {
+                    " (http follows)"
+                } else {
+                    ""
+                };
+                self.set_status(
+                    format!("profile:{name} (this session){tail}"),
+                    StatusKind::Info,
+                );
+            }
+            KeyCode::Char('=') => {
+                self.set_http_profile(None);
+                let msg = format!(
+                    "http follows the app profile (profile:{})",
+                    self.app_profile
+                );
+                self.set_status(msg, StatusKind::Info);
             }
             KeyCode::Char('n') => self.start_new_env(),
             _ => return false,
@@ -324,7 +398,7 @@ impl HttpTab {
         self.set_status(format!("reverted {name}"), StatusKind::Info);
     }
 
-    fn resolve_path(&self, input: &str) -> Result<PathBuf, String> {
+    pub(crate) fn resolve_path(&self, input: &str) -> Result<PathBuf, String> {
         let t = input.trim();
         if t.is_empty() {
             return Err("no path given".into());
@@ -499,7 +573,7 @@ impl HttpTab {
         self.resolve_active_env();
         self.sync_prof_grid();
         let note = if name == self.env_active {
-            " (still active here until Enter picks another)"
+            " (still the HTTP profile here until Enter picks another)"
         } else {
             ""
         };
@@ -635,12 +709,13 @@ impl HttpTab {
             .skip(start)
             .take(list_h as usize)
             .map(|(i, e)| {
-                let mark = if e.name == self.env_active { "*" } else { " " };
+                let http = if e.name == self.env_active { "*" } else { " " };
+                let app = if e.name == self.app_profile { "@" } else { " " };
                 let w = area.width as usize;
                 let counts = format!("{}h {}e", e.http.len(), e.env.len());
-                let name_w = w.saturating_sub(counts.len() + 4).max(1);
+                let name_w = w.saturating_sub(counts.len() + 5).max(1);
                 let name = kludge_tab_api::profile_grid::clip_to(&e.name, name_w);
-                let text = format!("{mark} {name:<name_w$} {counts} ");
+                let text = format!("{http}{app} {name:<name_w$} {counts} ");
                 let style = if i == self.prof_cursor && list_focus {
                     Style::default()
                         .bg(Color::LightMagenta)

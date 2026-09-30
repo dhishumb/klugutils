@@ -13,7 +13,7 @@ view and in the Settings tab) — see [profiles.md](profiles.md).
 │              │ GET v  https://api.example.com/users   ⏎ │
 │              ├───────────────────────────────────────────┤
 │ ▾ users      │ [Params] [Headers] [Body] [Auth]          │
-│   ● list     │         [Vars] [Scripts]                  │
+│   ● list     │         [Settings] [Scripts]              │
 │   ▸ create   │                                           │
 │ ▸ orders     │   on  key                  value          │
 │              │  [x]  limit                50             │
@@ -21,7 +21,7 @@ view and in the Settings tab) — see [profiles.md](profiles.md).
 │              │ 200 OK · 142ms · 4.1 KB                   │
 │              │ [Body] [Headers] [Cookies] [Logs]         │
 │              │ {                                         │
-│ profile: dev │   "users": [...]                          │
+│ http: dev    │   "users": [...]                          │
 └──────────────┴───────────────────────────────────────────┘
    sidebar (25%)        request + response (Fill)
 ```
@@ -62,22 +62,102 @@ position; mid-string insert / delete works as you'd expect.
 
 ## Sidebar — collections + requests
 
-The sidebar renders collections as headers with their requests indented
-underneath. The currently-loaded request is marked `*`; an unsaved-edits
-indicator `[+]` appears when you've changed any field.
+The Collections view is a tree: collections, their folders (nested as
+deep as you like) and requests. The currently-loaded request is marked
+`*`; `[+]` means unsaved edits; a collection linked to a Bruno folder
+says `[linked]`.
+
+```
+┌ Collections | Profiles ────┐
+│- users-api  (3)  [linked]  │
+│  - users/  (2)             │
+│    > GET    list users     │
+│    * POST   create user    │
+│  - admin/  (1)             │
+│    > GET    stats          │
+│┌ collection: users-api ───┐│
+││- [vars]  1 var           ││
+││  region  eu              ││
+│└──────────────────────────┘│
+│http: dev  E:profiles       │
+└────────────────────────────┘
+```
 
 | Key             | Action                                       |
 | --------------- | -------------------------------------------- |
-| `j` / `k`       | Cursor up / down (over flattened tree)       |
-| `g` / `G`       | Top / bottom                                 |
-| `Enter` / `l` / `o` | Collection: expand / collapse · Request: load |
-| `a`             | New request inside the cursor's collection   |
+| `j` / `k`, `g` / `G` | Move over the tree                      |
+| `Enter` / `l`   | Collection / folder: fold · Request: load     |
+| `o`             | Load the request into a new slot              |
+| `a`             | Save the working request as a new one in the cursor's folder |
+| `n` / `N`       | New (blank) request / new folder in the cursor's folder |
+| `c`             | Clone the request (suggests `<name> copy`)    |
+| `r`             | Rename the collection, folder or request      |
+| `m`             | Move the request to another folder or collection (a picker) |
+| `d`             | Delete the collection, folder (with its requests) or request, after `y/n` |
+| `J` / `K`       | Move the request (or folder) down / up among its siblings |
+| `y` / `p`       | Yank the request / paste it at the cursor - into any collection (an in-tab slot, not the clipboard) |
+| `I`             | Import a collection (below)                   |
+| `X`             | Export the collection to a new Bruno folder   |
+| `R`             | Re-read a linked collection's folder          |
+| `v`             | Edit the collection's vars (the grid under the tree) |
 | `A` (any pane)  | New collection                               |
-| `r`             | Rename the cursor entry                      |
-| `dd`            | Delete the cursor entry (with `y/n` confirm) |
 | `S` (any pane)  | Save the currently-loaded request            |
 
-`a` requires a collection to exist first — press `A` to create one.
+Names are asked for in a small form (`Enter` confirms, `Esc` cancels);
+a name already used in that folder is refused and the form stays open.
+In the Collections view `y`, `I` and `v` are the tree's (elsewhere they
+are the URL yank chord, curl import and new profile); `Y` still copies
+the URL, and `E` still jumps to Profiles, which is why export is `X`.
+
+### Collection vars
+
+On a collection row the lower part of the sidebar shows the
+collection's vars (`[vars]`, the lowest layer of `{{name}}`). `v` from
+any row of the collection focuses the grid: `a` add, `Enter` edit, `d`
+delete, `y` / `p`, `V` range, `S` secret, `v` reveal, `w` save, `r`
+revert, `h` / `Esc` back to the tree. (The request pane no longer has
+a Vars sub-tab.)
+
+### Import
+
+`I` in the Collections view (or `kludge http import <path> [--link]`
+from a shell) imports a collection; the format is detected:
+
+| Source | Detected by | Becomes |
+| --- | --- | --- |
+| Bruno collection folder | a directory with `bruno.json` | folders, `.bru` requests (params, headers, JSON / text / XML / form / multipart / GraphQL bodies, bearer / basic / API-key auth, pre / post scripts, docs as notes), `collection.bru`'s vars; `environments/<name>.bru` into profile `<name>`'s `[http]` part |
+| Postman v2.1 export | a `.json` with `info.schema` | folders, requests (query in params, disabled rows kept), raw / urlencoded / formdata / GraphQL bodies, bearer / basic / API-key auth (inherited from a folder), pre-request / test scripts, the collection's `variable` list |
+| OpenAPI 3 (YAML or JSON) | `openapi:` | one request per operation, the first tag as folder, `{{baseUrl}}` (the first server, a collection var) + the path with `{id}` as `{{id}}`, query / header parameters with their example, the JSON example as body, bearer / basic / API-key security as `{{token}}` / `{{username}}` / `{{apiKey}}` |
+
+The collection gets the source's name (`name (2)` if taken). An
+environment's keys that the profile already has are **kept** (the
+import says how many, and how many had a different value); new keys
+are added, secret ones (`vars:secret`) empty. Bruno blocks kludge does
+not map (`tests`, `assert`, `vars:pre-request`, other auth modes, ...)
+are kept in the request's notes, marked `[bru <block>] not imported`.
+Bruno scripts use Bruno's `bru` / `req` API: they are imported as the
+request's JavaScript pre / post scripts and run through `node` like any
+kludge script (the API is not emulated).
+
+### Linked folders
+
+With `link: y` (or `--link`) a Bruno folder stays linked: the collection
+remembers the folder and each request its file and content hash. `R`
+re-reads it - a changed file updates its request (its timeout /
+redirect settings and OAuth tokens stay), a new file adds one, a removed
+file removes it, requests you made in kludge stay - and the status line
+says `refreshed <name>: +added ~updated -removed`. Your request history
+is untouched. kludge never writes into a linked folder; `X` exports to
+a new, empty one (the round trip import -> export -> import gives the
+same collection). With
+
+```toml
+[http]
+watch_linked = true
+```
+
+the HTTP tab watches its linked folders and re-reads one shortly after
+its files change, without a key (while the tab is open).
 
 ## URL bar
 
@@ -94,8 +174,8 @@ Methods: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS.
 
 ## Request pane
 
-The request body has seven sub-tabs: **Params · Headers · Body · Auth ·
-Vars · Scripts · Settings**.
+The request body has six sub-tabs: **Params · Headers · Body · Auth ·
+Settings · Scripts**.
 
 | Key   | Action                          |
 | ----- | ------------------------------- |
@@ -105,7 +185,7 @@ Vars · Scripts · Settings**.
 (Capital — lowercase `h`/`l` is reserved for column nav inside KV
 tables.)
 
-### Params, Headers, Vars (KV tables)
+### Params, Headers (KV tables)
 
 Each row is `[on] key value`, where `[on]` is the enabled toggle.
 Disabled rows are skipped on send.
@@ -123,11 +203,9 @@ Disabled rows are skipped on send.
 
 Headers / Params persist only when you press `S` to save the request.
 
-The Vars sub-tab edits the current request's **collection** vars
-(per collection), persisted immediately on commit — no `S` save
-needed. They are the base at send time; the active profile's vars
-override them on conflicts. Profiles themselves are edited in the
-sidebar's Profiles view (they used to be a Vars scope before v3.11).
+Collection vars are edited in the sidebar (see [Collection
+vars](#collection-vars)); they are the base at send time and the HTTP
+profile's vars override them.
 
 ### Recursive variable substitution
 
@@ -433,15 +511,22 @@ The sidebar's **Profiles** view holds kludge's profiles
 / `sandbox` (and yours) the Settings tab edits. Each profile has an
 `[http]` part (what `{{KEY}}` resolves, first) and an `[env]` part (the
 environment of what this terminal spawns, and the `{{KEY}}` fallback).
-Each terminal has its own active profile, shown in the tab bar
-(`profile:dev`), marked `*` in the list and named in the Collections
-view's footer (`profile: dev`).
+Each terminal has two selections. The **app profile** is the tab bar's
+`profile:dev` (its `[env]` part is what this terminal spawns; Settings
+`s` sets it too), marked `@` in the list. The **HTTP profile** is what
+`{{KEY}}` and the cookie jar use, marked `*` and named in the
+Collections view's footer (`http: dev`); by default it **follows the
+app profile**. `Enter` pins a different one for this terminal - the tab
+bar then reads `profile:dev http:qa` and the sidebar title `Profiles
+(http: qa)` - and `=` makes it follow the app profile again (`Profiles
+(http: follows app)`). The pin lasts while the session does; it is not
+saved across restarts.
 
 ```
-┌ Collections | Profiles ──────────┐
-│  local                     0h 0e │
-│* dev                       2h 1e │
-│  qa                        0h 0e │
+┌ Profiles (http: follows app) ────┐
+│   local                    0h 0e │
+│*@ dev                      2h 1e │
+│   qa                       0h 0e │
 │┌ profile: dev | active here ────┐│
 ││- [http]  2 vars                ││
 ││  HOST       dev.example        ││
@@ -457,13 +542,15 @@ view's footer (`profile: dev`).
 | `E` (any pane) | Focus the sidebar's Profiles view (on this terminal's profile) |
 | `H` / `L` (sidebar) | Switch Collections / Profiles |
 | `j` / `k`, `g` / `G` | (list) Move; refused while the grid has unsaved edits |
-| `Enter` | (list) Use the profile in this terminal |
+| `Enter` | (list) Use it as this terminal's HTTP profile (`*`; pinned) |
+| `p` | (list) Make it this terminal's app profile (`@`, the tab bar's) |
+| `=` | (list) The HTTP profile follows the app profile again |
 | `l` / `Right` | (list) Edit its vars in the grid below |
 | `h` / `Left` / `Esc` | (grid) Back to the list |
 | `n` | New profile (name form) |
 | `w` / `r` | Save the grid's edits (history kept) / revert them |
 | `R` | Raw `.env` text of both parts, over the request / response panes |
-| `v` (any pane but the grid) | Create a new profile (prompt) and use it here |
+| `v` (any pane but the grid and the Collections sidebar) | Create a new profile (prompt) and make it this terminal's app profile |
 
 The grid is the one the Settings tab uses - `a` add under the cursor's
 section (a compact `key` / `value` form), `Enter` edit, `d` delete, `y`
@@ -494,7 +581,8 @@ Authorization: Bearer {{token}}        (Auth → Bearer)
 Body (JSON):   { "user": "{{user_id}}", "ts": "{{now}}" }
 ```
 
-…and switch entire deploys with `E`, `j`, `Enter`.
+…and switch entire deploys with `E`, `j`, `p` (or pin just the HTTP
+side with `Enter`).
 
 Within the active profile the `[http]` part wins over `[env]`; a
 `{{name}}` the active profile doesn't have falls back to a profile
@@ -506,8 +594,8 @@ part in their environment.
 
 ## Curl import
 
-Press `I` from any pane to import a `curl …` command from the system
-clipboard. kludge tokenises with shell-words rules, then maps the
+Press `I` from any pane but the Collections sidebar (where `I` imports
+a collection) to import a `curl …` command from the system clipboard. kludge tokenises with shell-words rules, then maps the
 flags it recognises onto the request:
 
 | Curl flag                           | Maps to                                  |
@@ -557,7 +645,7 @@ LanceDB KV tables used:
 
 | Table              | Holds                                              |
 | ------------------ | -------------------------------------------------- |
-| `http/collections` | Per collection: `{ name, vars, requests: [...] }`  |
+| `http/collections` | Per collection: `{ name, vars, folders, linked_path, requests: [{ folder, source_path, source_hash, ... }] }` |
 | `http/history`     | Per send: `{ ts, method, url, status, elapsed_ms, size_bytes, … }` (cap 1024) |
 | `env/profiles`     | The profiles (shared; see [profiles.md](profiles.md)) |
 

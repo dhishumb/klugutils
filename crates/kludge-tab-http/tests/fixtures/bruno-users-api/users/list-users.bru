@@ -1,0 +1,25 @@
+meta {
+  name: list users
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/users?page=1&limit=20
+  body: none
+  auth: none
+}
+
+params:query {
+  page: 1
+  limit: 20
+  ~sort: name
+}
+
+headers {
+  Accept: application/json
+}
+
+settings {
+  encodeUrl: true
+}

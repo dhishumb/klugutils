@@ -39,6 +39,8 @@ pub struct Config {
     pub search: SearchConfig,
     pub ui: UiConfig,
     pub lsp: LspConfig,
+    /// `[http]` - the HTTP tab.
+    pub http: HttpConfig,
     /// Profiles (the `env/profiles` store): which one a new session
     /// starts on. `[env]` is the deprecated spelling (accepted with a
     /// load warning, see `migrate_env_table`).
@@ -75,6 +77,15 @@ impl ProfilesConfig {
         let a = self.active.trim();
         if a.is_empty() { DEFAULT_PROFILE } else { a }
     }
+}
+
+/// `[http]` - the HTTP tab.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HttpConfig {
+    /// Re-read a linked Bruno folder when its files change (a watcher per
+    /// session with the HTTP tab open). Off: `R` in the sidebar re-reads.
+    pub watch_linked: bool,
 }
 
 /// `[lsp]` — language-server lifecycle.
@@ -914,6 +925,7 @@ impl Default for Config {
             search: SearchConfig::default(),
             ui: UiConfig::default(),
             lsp: LspConfig::default(),
+            http: HttpConfig::default(),
             profiles: ProfilesConfig::default(),
         }
     }
@@ -1267,6 +1279,13 @@ detached_shed_minutes = 5
 # Stop a server after this many minutes with no file of its open in any
 # session; the next file you open starts it again. 0 = keep running.
 idle_shutdown_minutes = 10
+
+# HTTP tab.
+[http]
+# A collection imported as a link to a Bruno folder (`I` with link: y,
+# or `kludge http import <dir> --link`) re-reads on `R`. true also
+# watches the folder and re-reads it when its files change.
+watch_linked = false
 
 # Files tab - three-pane yazi-style explorer.
 [explorer]

@@ -3751,8 +3751,10 @@ dependencies = [
  "crossterm",
  "futures-util",
  "kludge-buffer",
+ "kludge-config",
  "kludge-storage",
  "kludge-tab-api",
+ "notify",
  "ratatui",
  "reqwest",
  "serde",
@@ -3763,6 +3765,7 @@ dependencies = [
  "similar",
  "tokio",
  "tokio-tungstenite",
+ "yaml-rust",
 ]
 
 [[package]]

@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -215,6 +215,17 @@ pub enum ClientMsg {
         section: String,
         text: String,
     },
+    /// Import a collection into the HTTP tab's store (control connection
+    /// only): `path` (absolute, resolved on the client) is a Bruno folder,
+    /// a Postman v2.1 export or an OpenAPI 3 file; `link` keeps a Bruno
+    /// folder linked (`R` re-reads it). `kludge http import` sends this
+    /// when a server runs, so every session's HTTP tab re-reads its
+    /// collections. Answered with [`ServerMsg::HttpImportOk`] or `Refused
+    /// { reason }` (nothing saved).
+    HttpImport {
+        path: PathBuf,
+        link: bool,
+    },
     /// Bring the tab called `name` forward in this client's session (an
     /// attached client only, sent right after `Attached`): `kludge
     /// config edit` opens the Settings tab this way. An unknown name
@@ -284,4 +295,8 @@ pub enum ServerMsg {
         replaced: usize,
         unchanged: usize,
     },
+    /// Reply to [`ClientMsg::HttpImport`]: saved. `summary` is one line
+    /// (`imported <name> (Bruno): 3 request(s), 2 folder(s)`), `lines`
+    /// the profile merges and parser notes.
+    HttpImportOk { summary: String, lines: Vec<String> },
 }

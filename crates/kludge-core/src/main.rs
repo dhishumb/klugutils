@@ -9,6 +9,8 @@ mod glyph_probe;
 #[cfg(test)]
 mod glyph_scan;
 mod help;
+#[cfg(feature = "tab-http")]
+mod http_cmd;
 mod init;
 mod keymaps;
 mod models_cmd;
@@ -62,6 +64,17 @@ fn main() -> color_eyre::Result<()> {
         Some(word @ ("profile" | "env")) => {
             let runtime = Runtime::spawn();
             return profile_cmd::run(runtime.handle().clone(), &args[1..], word);
+        }
+        #[cfg(feature = "tab-http")]
+        Some("http") => {
+            let runtime = Runtime::spawn();
+            return http_cmd::run(runtime.handle().clone(), &args[1..]);
+        }
+        #[cfg(not(feature = "tab-http"))]
+        Some("http") => {
+            return Err(color_eyre::eyre::eyre!(
+                "this kludge was built without the HTTP tab (feature tab-http)"
+            ));
         }
         Some("server") => return run_server_cmd(&args[1..]),
         Some("--list") | Some("-l") => {
@@ -199,6 +212,7 @@ fn print_help() {
              kludge server <cmd>           start | stop | status | restart the daemon.\n  \
              kludge config <cmd>           list | export [doc] | import <doc> <file> | edit [doc].\n  \
              kludge profile <cmd>          list | import <name> <file|-> [--http|--env] | export <name> [--http|--env|--all].\n  \
+             kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
              kludge init [--force]         Interactive first-run wizard (config overlay + embedding backend).\n  \

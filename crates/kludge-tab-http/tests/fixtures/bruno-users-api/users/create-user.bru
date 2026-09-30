@@ -1,0 +1,37 @@
+meta {
+  name: create user
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/users
+  body: json
+  auth: inherit
+}
+
+headers {
+  Content-Type: application/json
+  ~X-Debug: 1
+}
+
+body:json {
+  {
+    "name": "Ada",
+    "roles": ["admin", "dev"]
+  }
+}
+
+script:pre-request {
+  req.setHeader("X-Trace", "1");
+}
+
+tests {
+  test("created", function() {
+    expect(res.status).to.equal(201);
+  });
+}
+
+docs {
+  Creates a user.
+}

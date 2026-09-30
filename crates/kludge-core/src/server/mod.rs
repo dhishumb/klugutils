@@ -203,11 +203,42 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
                 },
             }
         }
+        ClientMsg::HttpImport { path, link } => http_import(services, &path, link),
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / HttpImport)"
                     .into(),
         },
+    }
+}
+
+/// `ClientMsg::HttpImport`: the same store step as the CLI's direct path.
+/// Every session's HTTP tab follows the collections generation (and the
+/// env store's, for imported environments) on its next poll.
+#[cfg(feature = "tab-http")]
+fn http_import(services: &Services, path: &std::path::Path, link: bool) -> ServerMsg {
+    match kludge_tab_http::import::import_into_store(&services.kv, path, link) {
+        Ok(rep) => {
+            eprintln!(
+                "kludge server: {} (`kludge http import {}`)",
+                rep.summary(),
+                path.display()
+            );
+            ServerMsg::HttpImportOk {
+                summary: rep.summary(),
+                lines: rep.lines,
+            }
+        }
+        Err(reason) => ServerMsg::Refused {
+            reason: format!("not imported: {reason}"),
+        },
+    }
+}
+
+#[cfg(not(feature = "tab-http"))]
+fn http_import(_: &Services, _: &std::path::Path, _: bool) -> ServerMsg {
+    ServerMsg::Refused {
+        reason: "this kludge was built without the HTTP tab (feature tab-http)".into(),
     }
 }
 
@@ -1056,6 +1087,47 @@ mod tests {
         kludge_tab_api::overlay::set_background(kludge_tab_api::overlay::rgb(
             kludge_config::Config::default().ui.overlay_rgb(),
         ));
+    }
+
+    /// `kludge http import` against a running server: the collection row
+    /// is written through the server's store and the collections
+    /// generation moves (every session's HTTP tab re-reads); a bad path is
+    /// refused with nothing saved.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn http_import_saves_through_the_server() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let bad = handle_control(
+            ClientMsg::HttpImport {
+                path: "/no/such/kludge/folder".into(),
+                link: false,
+            },
+            &services,
+            &registry,
+        );
+        assert!(matches!(bad, ServerMsg::Refused { .. }), "{bad:?}");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kludge-tab-http/tests/fixtures/postman-v21.json");
+        let g = kludge_tab_http::import::collections_generation();
+        let ok = handle_control(
+            ClientMsg::HttpImport {
+                path: fixture,
+                link: false,
+            },
+            &services,
+            &registry,
+        );
+        match ok {
+            ServerMsg::HttpImportOk { summary, .. } => assert!(
+                summary.starts_with("imported Petstore (Postman) (Postman v2.1): 3 request(s)"),
+                "{summary}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(kludge_tab_http::import::collections_generation() > g);
+        let rows = services.kv.iter("http/collections", 0, usize::MAX).unwrap();
+        assert!(rows.iter().any(|(k, _)| k == b"Petstore (Postman)"));
     }
 
     /// `kludge profile import` against a running server: merged into the

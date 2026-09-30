@@ -160,6 +160,22 @@ pub fn env_put(
     }
 }
 
+/// Import a collection into the HTTP store through the running server.
+/// Returns the summary line and the notes.
+#[cfg(feature = "tab-http")]
+pub fn http_import(
+    path: &std::path::Path,
+    link: bool,
+) -> color_eyre::Result<(String, Vec<String>)> {
+    match control(ClientMsg::HttpImport {
+        path: path.to_path_buf(),
+        link,
+    })? {
+        ServerMsg::HttpImportOk { summary, lines } => Ok((summary, lines)),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Ask a running server for its status.
 fn fetch_status() -> color_eyre::Result<ServerStatus> {
     match control(ClientMsg::Status)? {
@@ -371,7 +387,8 @@ fn paint_loop(
                 | Ok(ServerMsg::Ended { .. })
                 | Ok(ServerMsg::Status(_))
                 | Ok(ServerMsg::ConfigPutOk { .. })
-                | Ok(ServerMsg::EnvPutOk { .. }) => {}
+                | Ok(ServerMsg::EnvPutOk { .. })
+                | Ok(ServerMsg::HttpImportOk { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 // Server went away.
                 Err(TryRecvError::Disconnected) => {

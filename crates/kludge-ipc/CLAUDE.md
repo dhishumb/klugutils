@@ -23,7 +23,7 @@ tab crate touches the terminal directly — every tab draws into a
 ratatui `Frame`. The server points that at a [`WireBackend`] and ships
 the resulting cell diffs.
 
-## Handshake (protocol v8)
+## Handshake (protocol v9)
 
 ```
 client                                   server
@@ -55,6 +55,15 @@ parsed (a bad line refuses it, by number), merged into part `section`
 the profile (created when missing) and saved; `EnvPutOk { added,
 replaced, unchanged }` or `Refused { reason }`. Sessions pick the change
 up through the env store's generation counter, not a message.
+
+`ClientMsg::HttpImport { path, link }` (v9, control only) is `kludge
+http import` against a running server: `path` is absolute (resolved in
+the client's cwd, never the server's); the server runs
+`kludge_tab_http::import::import_into_store` on its store and answers
+`HttpImportOk { summary, lines }` or `Refused { reason }` (a build
+without `tab-http` refuses). Sessions follow through the collections
+generation (`import::collections_generation`) and, for environments, the
+env store's.
 
 `ClientMsg::OpenTab { name }` (v6, attached clients) is sent right
 after `Attached` by `kludge config edit` with a server running
@@ -101,7 +110,8 @@ and the control messages (`EndSession`, `EndDetached`, `Status` →
 (`Welcome { client }`, `Caps`, `Attached`) and `ConfigPut` /
 `ConfigPutOk` bumped it to 5; `OpenTab` to 6; `EnvPut` / `EnvPutOk` to 7;
 `EnvPut.section` and the session child env on `ClientOp::ShellSuspend` /
-`SuspendAndRun` (`env`, applied by whichever process runs the op) to 8.
+`SuspendAndRun` (`env`, applied by whichever process runs the op) to 8;
+`HttpImport` / `HttpImportOk` to 9.
 
 ## Why the cell types are mirrored
 

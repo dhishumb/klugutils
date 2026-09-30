@@ -330,6 +330,13 @@ pub trait Tab {
     /// - off the render path. Default: nothing.
     fn profile_changed(&mut self, _name: &str) {}
 
+    /// Appended to the tab bar's `profile:<name>` (after a space) while
+    /// it says something: the HTTP tab's `http:<name>` when its `{{KEY}}`
+    /// profile differs from the app one. Cheap, no I/O. Default: nothing.
+    fn profile_note(&self) -> Option<String> {
+        None
+    }
+
     /// The app shell uses this to route role-based actions (e.g.
     /// `TabAction::OpenInEditorTab`). Default is [`TabRole::Other`];
     /// the editor / explorer / git tabs override.

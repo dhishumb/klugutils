@@ -1,0 +1,133 @@
+//! Test helpers shared by the crate's test modules.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use kludge_storage::{KvStore, StorageResult};
+
+type Rows = BTreeMap<(String, Vec<u8>), Vec<u8>>;
+
+/// An in-memory `KvStore`.
+#[derive(Default)]
+pub(crate) struct MemKv(Mutex<Rows>);
+
+impl KvStore for MemKv {
+    fn get(&self, t: &str, k: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .get(&(t.to_string(), k.to_vec()))
+            .cloned())
+    }
+    fn put(&self, t: &str, k: &[u8], v: &[u8]) -> StorageResult<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert((t.to_string(), k.to_vec()), v.to_vec());
+        Ok(())
+    }
+    fn delete(&self, t: &str, k: &[u8]) -> StorageResult<()> {
+        self.0.lock().unwrap().remove(&(t.to_string(), k.to_vec()));
+        Ok(())
+    }
+    fn iter(&self, t: &str, skip: usize, limit: usize) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((tt, _), _)| tt == t)
+            .skip(skip)
+            .take(limit)
+            .map(|((_, k), v)| (k.clone(), v.clone()))
+            .collect())
+    }
+    fn iter_keys(&self, t: &str, skip: usize, limit: usize) -> StorageResult<Vec<Vec<u8>>> {
+        Ok(self
+            .iter(t, skip, limit)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect())
+    }
+    fn len(&self, t: &str) -> StorageResult<usize> {
+        Ok(self.iter(t, 0, usize::MAX)?.len())
+    }
+    fn clear(&self, _: &str) -> StorageResult<()> {
+        Ok(())
+    }
+    fn tables(&self) -> StorageResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    fn flush(&self) -> StorageResult<()> {
+        Ok(())
+    }
+}
+
+/// Copy `src` (a fixture folder) to `dst`, recursively.
+pub(crate) fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for e in std::fs::read_dir(src).unwrap().flatten() {
+        let to = dst.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &to);
+        } else {
+            std::fs::copy(e.path(), &to).unwrap();
+        }
+    }
+}
+
+/// A fixture under `tests/fixtures`.
+pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// Draw `t` into a `w` x `h` test terminal; the screen as text.
+pub(crate) fn screen(t: &mut crate::HttpTab, w: u16, h: u16) -> String {
+    use kludge_tab_api::Tab;
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+    term.draw(|f| t.render(f, f.area())).unwrap();
+    let b = term.backend().buffer();
+    (0..b.area.height)
+        .map(|y| {
+            (0..b.area.width)
+                .map(|x| b[(x, y)].symbol())
+                .collect::<String>()
+                + "\n"
+        })
+        .collect()
+}
+
+/// Type `s`: `\n` Enter, `\t` Tab, `\x1b` Esc, `\x08` Backspace.
+pub(crate) fn keys(t: &mut crate::HttpTab, s: &str) {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use kludge_tab_api::Tab;
+    for c in s.chars() {
+        let code = match c {
+            '\n' => KeyCode::Enter,
+            '\t' => KeyCode::Tab,
+            '\x1b' => KeyCode::Esc,
+            '\x08' => KeyCode::Backspace,
+            c => KeyCode::Char(c),
+        };
+        t.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+}
+
+/// Poll `t` until `done` holds (10 s at most); whether it did.
+pub(crate) fn settle(t: &mut crate::HttpTab, done: impl Fn(&crate::HttpTab) -> bool) -> bool {
+    use kludge_tab_api::Tab;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        t.poll();
+        if done(t) {
+            return true;
+        }
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}

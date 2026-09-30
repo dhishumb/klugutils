@@ -156,6 +156,10 @@ mod tests {
                 replaced: 1,
                 unchanged: 0,
             },
+            ServerMsg::HttpImportOk {
+                summary: "imported api (Bruno): 3 request(s), 2 folder(s)".into(),
+                lines: vec!["profile `dev` [http]: +2 new".into()],
+            },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -182,6 +186,10 @@ mod tests {
                 profile: "dev".into(),
                 section: "env".into(),
                 text: "DB_URL=postgres://x\nexport API_TOKEN=\"t\"\n".into(),
+            },
+            ClientMsg::HttpImport {
+                path: "/tmp/api".into(),
+                link: true,
             },
         ] {
             let mut buf = Vec::new();
