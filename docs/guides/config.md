@@ -316,6 +316,16 @@ see-through in a transparent terminal and whatever is behind the window
 bleeds into its text; the opaque fill keeps it readable. An
 unparseable value behaves like `"none"`. `!reload` applies a change.
 
+## `[cloud]`
+
+| Key            | Type | Default | Effect |
+| -------------- | ---- | ------- | ------ |
+| `allow_writes` | bool | `false` | Let the Cloud tab put and delete (`P` / `D`: an S3 object, a DynamoDB item). Off, it is read-only and says so when you try; on, every write still asks `y/n`. Applies live on a reload |
+
+The credentials and endpoints are not config: they come from the active
+profile's `env` part (`AWS_REGION`, `AWS_ACCESS_KEY_ID`, ...,
+`VALKEY_URL`). See [cloud.md](cloud.md).
+
 ## `[profiles]`
 
 | Key      | Type   | Default   | Effect |

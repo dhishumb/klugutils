@@ -201,6 +201,7 @@ flowchart TB
         db[kludge-tab-db]
         notes[kludge-tab-notes]
         settings[kludge-tab-settings]
+        cloud[kludge-tab-cloud<br/>Valkey / S3 / DynamoDB]
     end
 
     subgraph chat[kludge-core/chat.rs]
@@ -236,6 +237,7 @@ flowchart TB
     notes --> buffer
     settings --> buffer
     settings --> storage
+    cloud --> storage
     chat --> agents
     chat --> rules
     chat --> storage

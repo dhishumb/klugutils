@@ -17,11 +17,13 @@ path = "src/main.rs"
 # Default features mirror the current monolithic build. Each addon tab
 # is wired to its own crate so `--no-default-features` produces a slim
 # build of just the core tabs (Explorer, Editor, Git).
-default = ["tab-http", "tab-db", "tab-notes", "tab-settings", "bundled-embeddings"]
+default = ["tab-http", "tab-db", "tab-notes", "tab-settings", "tab-cloud", "bundled-embeddings"]
 tab-http      = ["dep:kludge-tab-http"]
 tab-db        = ["dep:kludge-tab-db"]
 tab-notes     = ["dep:kludge-tab-notes"]
 tab-settings  = ["dep:kludge-tab-settings"]
+# Tab 8: Valkey / S3 / DynamoDB (no AWS SDK; SigV4 + RESP in-crate).
+tab-cloud     = ["dep:kludge-tab-cloud"]
 # Forward the in-process ONNX embedder feature to kludge-agents. Opt out
 # with `--no-default-features` to drop the ~50MB ORT native lib.
 bundled-embeddings = ["kludge-agents/bundled-embeddings"]
@@ -49,6 +51,7 @@ kludge-tab-http     = { path = "../kludge-tab-http",  optional = true }
 kludge-tab-db       = { path = "../kludge-tab-db",    optional = true }
 kludge-tab-notes    = { path = "../kludge-tab-notes", optional = true }
 kludge-tab-settings = { path = "../kludge-tab-settings", optional = true }
+kludge-tab-cloud    = { path = "../kludge-tab-cloud", optional = true }
 kludge-agents       = { path = "../kludge-agents", default-features = false }
 kludge-agent-azure-oauth = { path = "../kludge-agent-azure-oauth", optional = true }
 

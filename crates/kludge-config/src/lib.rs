@@ -41,6 +41,8 @@ pub struct Config {
     pub lsp: LspConfig,
     /// `[http]` - the HTTP tab.
     pub http: HttpConfig,
+    /// `[cloud]` - the Cloud tab (Valkey / S3 / DynamoDB).
+    pub cloud: CloudConfig,
     /// Profiles (the `env/profiles` store): which one a new session
     /// starts on. `[env]` is the deprecated spelling (accepted with a
     /// load warning, see `migrate_env_table`).
@@ -86,6 +88,15 @@ pub struct HttpConfig {
     /// Re-read a linked Bruno folder when its files change (a watcher per
     /// session with the HTTP tab open). Off: `R` in the sidebar re-reads.
     pub watch_linked: bool,
+}
+
+/// `[cloud]` - the Cloud tab.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudConfig {
+    /// Let the tab put and delete (S3 objects, DynamoDB items). Off, the
+    /// tab is read-only; on, every write still asks `y/n` first.
+    pub allow_writes: bool,
 }
 
 /// `[lsp]` — language-server lifecycle.
@@ -926,6 +937,7 @@ impl Default for Config {
             ui: UiConfig::default(),
             lsp: LspConfig::default(),
             http: HttpConfig::default(),
+            cloud: CloudConfig::default(),
             profiles: ProfilesConfig::default(),
         }
     }
@@ -1286,6 +1298,13 @@ idle_shutdown_minutes = 10
 # or `kludge http import <dir> --link`) re-reads on `R`. true also
 # watches the folder and re-reads it when its files change.
 watch_linked = false
+
+# Cloud tab - Valkey / S3 / DynamoDB, with the active profile's
+# credentials (AWS_REGION + AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, or
+# CLOUD_USER / CLOUD_PASSWORD; VALKEY_URL for Valkey). Read-only unless
+# allow_writes = true; every put / delete asks y/n even then.
+[cloud]
+allow_writes = false
 
 # Files tab - three-pane yazi-style explorer.
 [explorer]

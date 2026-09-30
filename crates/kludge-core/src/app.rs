@@ -24,6 +24,8 @@ use kludge_tab_api::{
     WK_COL_GAP, which_key_layout, which_key_rows, wk_transition,
 };
 use kludge_tab_git::GitTab;
+#[cfg(feature = "tab-cloud")]
+use kludge_tab_cloud::CloudTab;
 #[cfg(feature = "tab-db")]
 use kludge_tab_db::DbTab;
 #[cfg(feature = "tab-http")]
@@ -471,6 +473,14 @@ impl App {
             },
             &ctx,
         )));
+        // Tab 8: Valkey / S3 / DynamoDB. No I/O until it is in front;
+        // `[cloud] allow_writes` arrives via `config_changed`.
+        #[cfg(feature = "tab-cloud")]
+        {
+            let mut cloud = CloudTab::new(kv.clone(), rt.clone(), &ctx);
+            cloud.config_changed(&config);
+            tabs.push(Box::new(cloud));
+        }
         // Every tab learns the session's starting profile before the
         // first key (the HTTP tab loads its vars from it).
         let profile_active = config.profiles.starting_profile().to_string();
@@ -1341,21 +1351,33 @@ impl App {
         let env = format!(" profile:{}{notes} ", self.profile_active);
         let env_w = env.chars().count() as u16;
         let mark_w = WORDMARK.chars().count() as u16 + 1;
-        let (tabs_area, env_area, mark_area) = if area.width > env_w + mark_w + 20 {
-            let chunks = Layout::horizontal([
-                Constraint::Fill(1),
-                Constraint::Length(env_w),
-                Constraint::Length(mark_w),
-            ])
-            .split(area);
-            (chunks[0], Some(chunks[1]), Some(chunks[2]))
-        } else if area.width > env_w + 20 {
-            let chunks =
-                Layout::horizontal([Constraint::Fill(1), Constraint::Length(env_w)]).split(area);
-            (chunks[0], Some(chunks[1]), None)
-        } else {
-            (area, None, None)
-        };
+        // The tabs' own width (`Tabs` pads each title by one a side and
+        // puts a one-cell divider between them): the wordmark yields
+        // when all of them wouldn't fit beside it (eight tabs at 120
+        // columns), the profile stays.
+        let tabs_w: u16 = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!(" {} {} ", i + 1, t.name()).chars().count() as u16 + 2)
+            .sum::<u16>()
+            + self.tabs.len().saturating_sub(1) as u16;
+        let (tabs_area, env_area, mark_area) =
+            if area.width > env_w + mark_w + 20 && area.width >= tabs_w + env_w + mark_w {
+                let chunks = Layout::horizontal([
+                    Constraint::Fill(1),
+                    Constraint::Length(env_w),
+                    Constraint::Length(mark_w),
+                ])
+                .split(area);
+                (chunks[0], Some(chunks[1]), Some(chunks[2]))
+            } else if area.width > env_w + 20 {
+                let chunks = Layout::horizontal([Constraint::Fill(1), Constraint::Length(env_w)])
+                    .split(area);
+                (chunks[0], Some(chunks[1]), None)
+            } else {
+                (area, None, None)
+            };
         let tabs = Tabs::new(titles)
             .select(self.active)
             .block(Block::new())
@@ -1621,6 +1643,11 @@ impl App {
             KeyCode::Tab => self.activate((self.active + 1) % self.tabs.len()),
             KeyCode::BackTab => {
                 self.activate((self.active + self.tabs.len() - 1) % self.tabs.len())
+            }
+            // A tab can take plain digits for its own views (Cloud's
+            // `1`..`3`); `<leader> N` still jumps.
+            KeyCode::Char(c @ '1'..='9') if self.tabs[self.active].claims_digit_key(c) => {
+                self.tabs[self.active].handle_event(evt)
             }
             KeyCode::Char(c @ '1'..='9') => {
                 let idx = (c as usize) - ('1' as usize);
@@ -3784,6 +3811,119 @@ mod glyph_guard_tests {
         out.push(("editor+sidebar".into(), snapshot(&mut app, W, H)));
         press(&mut app, KeyCode::Esc, NONE);
 
+        // Cloud: every view not configured (no keys in the profile), then
+        // the three views over the mocks - lists, details, the filter
+        // form, the account-login stub, a write's confirm and put form.
+        #[cfg(feature = "tab-cloud")]
+        if let Some(cloud) = tab_named(&app, "Cloud") {
+            use kludge_tab_cloud::auth::CloudEnv;
+            use kludge_tab_cloud::mock::{Mocks, configured_env};
+            let install = |app: &mut App, env: CloudEnv, writes: bool| -> Mocks {
+                let mocks = Mocks::sample();
+                let t = app.tabs[cloud].as_any_mut().unwrap();
+                let c = t.downcast_mut::<CloudTab>().unwrap();
+                c.install_for_tests(mocks.backends(), env);
+                c.set_allow_writes(writes);
+                mocks
+            };
+            app.active = cloud;
+            // Eight tabs fit the bar at 120 columns (the wordmark yields).
+            let bar = row_text(&snapshot(&mut app, W, H), 0);
+            assert!(
+                bar.contains(" 8 Cloud ") && bar.contains("profile:"),
+                "{bar}"
+            );
+            install(&mut app, CloudEnv::new("guard", vec![], vec![]), false);
+            for (d, name) in [('1', "valkey"), ('2', "s3"), ('3', "dynamo")] {
+                press(&mut app, KeyCode::Char(d), NONE);
+                assert_eq!(app.active, cloud, "{d} is a Cloud view, not a tab jump");
+                let buf = settle(&mut app, 2, |t| t.contains("not configured"));
+                assert!(
+                    screen_text(&buf).contains("creds:not configured"),
+                    "{}",
+                    screen_text(&buf)
+                );
+                out.push((format!("cloud:{name}-not-configured"), buf));
+            }
+            install(
+                &mut app,
+                CloudEnv::new(
+                    "work",
+                    vec![
+                        ("CLOUD_USER".into(), "me".into()),
+                        ("CLOUD_PASSWORD".into(), "pw".into()),
+                        ("AWS_REGION".into(), "eu-west-1".into()),
+                    ],
+                    vec![],
+                ),
+                false,
+            );
+            press(&mut app, KeyCode::Char('2'), NONE);
+            let buf = settle(&mut app, 3, |t| {
+                t.contains("account login flow not specified yet")
+            });
+            out.push(("cloud:account-login-stub".into(), buf));
+
+            let _mocks = install(&mut app, configured_env("dev"), true);
+            press(&mut app, KeyCode::Char('1'), NONE);
+            let _ = settle(&mut app, 3, |t| t.contains("keys  match *  6"));
+            press(&mut app, KeyCode::Char('j'), NONE);
+            press(&mut app, KeyCode::Enter, NONE);
+            let buf = settle(&mut app, 3, |t| t.contains("role = admin"));
+            out.push(("cloud:valkey".into(), buf));
+            press(&mut app, KeyCode::Char('h'), NONE);
+            press(&mut app, KeyCode::Char('/'), NONE);
+            type_str(&mut app, "user");
+            out.push(("cloud:valkey-filter-form".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('2'), NONE);
+            out.push((
+                "cloud:s3-buckets".into(),
+                settle(&mut app, 3, |t| t.contains("buckets  2")),
+            ));
+            type_str(&mut app, "j\n");
+            let buf = settle(&mut app, 3, |t| t.contains("s3://logs/  3"));
+            out.push(("cloud:s3-objects".into(), buf));
+            type_str(&mut app, "j\n");
+            let buf = settle(&mut app, 3, |t| t.contains("\"level\": \"info\""));
+            out.push(("cloud:s3-object".into(), buf));
+            press(&mut app, KeyCode::Char('h'), NONE);
+            press(&mut app, KeyCode::Char('D'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("delete s3://logs/config.json?"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:s3-delete-confirm-form".into(), buf));
+            press(&mut app, KeyCode::Char('n'), NONE);
+            press(&mut app, KeyCode::Char('P'), NONE);
+            out.push(("cloud:s3-put-form".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('3'), NONE);
+            out.push((
+                "cloud:dynamo-tables".into(),
+                settle(&mut app, 3, |t| t.contains("tables  2")),
+            ));
+            type_str(&mut app, "j\n");
+            let buf = settle(&mut app, 3, |t| t.contains("users  3"));
+            out.push(("cloud:dynamo-items".into(), buf));
+            press(&mut app, KeyCode::Enter, NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("\"name\": \"Ada\""),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:dynamo-item".into(), buf));
+            for (name, buf) in out.iter().filter(|(n, _)| n.starts_with("cloud:")) {
+                assert!(
+                    !screen_text(buf).contains("mock-secret-do-not-show"),
+                    "{name} shows the secret"
+                );
+            }
+        }
+
         app.active = 0;
         press(&mut app, KeyCode::F(1), NONE);
         assert!(app.help.is_some(), "F1 opens help");
@@ -5253,6 +5393,39 @@ mod env_tests {
         store.save(&dev).unwrap();
         settle_child_env(&mut a);
         assert_eq!(a.ctx.child_env()[0].1, "moved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, feature = "tab-cloud"))]
+mod cloud_tests {
+    use super::test_support::*;
+    use super::*;
+
+    /// The Cloud tab claims `1`..`3` for its views (`Tab::claims_digit_key`);
+    /// other digits and `<leader> N` still jump tabs.
+    #[test]
+    fn cloud_takes_one_to_three_and_other_digits_still_jump() {
+        let dir = crate::search::test_dir("cloud-digits");
+        let mut a = test_app(test_services(), dir.clone());
+        let cloud = a.tabs.iter().position(|t| t.name() == "Cloud").unwrap();
+        assert_eq!(
+            cloud,
+            a.tabs.len() - 1,
+            "Cloud is the last tab (8 in the default build)"
+        );
+        a.activate(cloud);
+        press(&mut a, KeyCode::Char('2'), KeyModifiers::NONE);
+        assert_eq!(a.active, cloud, "2 is the S3 view here");
+        press(&mut a, KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut a, KeyCode::Char('1'), KeyModifiers::NONE);
+        assert_eq!(a.active, 0, "<leader> 1 still jumps");
+        a.activate(cloud);
+        press(&mut a, KeyCode::Char('4'), KeyModifiers::NONE);
+        assert_eq!(a.active, 3, "4 is not a Cloud view: the tab jump");
+        // Elsewhere digits jump as before.
+        press(&mut a, KeyCode::Char('1'), KeyModifiers::NONE);
+        assert_eq!(a.active, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

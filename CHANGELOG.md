@@ -4,6 +4,32 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Cloud tab (tab 8): Valkey, S3 and DynamoDB.** Three views (`1` /
+  `2` / `3`, `]` / `[`), each a list and a detail: Valkey keys from
+  `SCAN` (`/` sets the `MATCH` pattern) with type, TTL and value;
+  S3 buckets, prefixes (`Enter` descends, `h` goes up) and objects
+  (metadata + the first 1 MB); DynamoDB tables, paged scans (`m`) and
+  items as JSON. A status row shows the profile, region, credential
+  state and the last error; a view without the keys it needs lists
+  them. Credentials come from the active profile's env part
+  (`AWS_REGION` + `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
+  `AWS_SESSION_TOKEN`, or `CLOUD_USER` / `CLOUD_PASSWORD` - that
+  account-login flow is a stub until it is specified), cached in
+  memory per terminal and refreshed before expiry. Valkey takes
+  `VALKEY_URL` (`redis://` / `rediss://`) or host / port / user with an
+  ElastiCache IAM token. No AWS SDK: SigV4 (checked against the AWS
+  test-suite vectors) and a RESP client are built in; no new crate.
+  Addon feature `tab-cloud`, default-on.
+- **`[cloud] allow_writes`** (default `false`): the Cloud tab's `D` /
+  `P` (delete / put an S3 object or a DynamoDB item) are refused until
+  it is on, and confirm even then.
+- **`Tab::claims_digit_key`**: a tab can take plain `1`..`9` for itself
+  (the Cloud tab's views); `<leader> N` still jumps tabs.
+
 ## [3.14.0] — 2026-09-30
 
 ### Added

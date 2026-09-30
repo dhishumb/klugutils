@@ -370,6 +370,14 @@ pub trait Tab {
         false
     }
 
+    /// When true, a plain digit `c` (`1`..`9`) goes to the tab instead of
+    /// jumping to top-level tab `c` (`<leader> N` still jumps). The Cloud tab
+    /// claims `1`..`3` for its three views. Called on the key path: no
+    /// I/O. Default: `false`.
+    fn claims_digit_key(&self, _c: char) -> bool {
+        false
+    }
+
     /// Persist per-session state that a later session in the same place
     /// should find again (the HTTP tab's request strip). Called by the
     /// shell when the session ends. Default: nothing to save.

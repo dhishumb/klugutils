@@ -52,6 +52,7 @@ The name is on purpose.
 - [Tab 5 — DB](#tab-5--db)
 - [Tab 6 — Notes](#tab-6--notes)
 - [Tab 7 — Settings](#tab-7--settings)
+- [Tab 8 — Cloud](#tab-8--cloud)
 - [The chat pane](#the-chat-pane)
 - [Inline terminal](#inline-terminal)
 - [System / process popup](#system--process-popup)
@@ -117,6 +118,12 @@ A single binary with (eight tabs as of v1.0.0):
   (inline terminal, `!sh`, debug launches, git) - with masked secrets,
   range edits, `.env` import / export and a raw `.env` mode; each
   terminal picks its own (`profile:<name>` in the tab bar).
+- **Cloud tab** — browse Valkey (Redis-compatible), S3 and DynamoDB
+  with the active profile's credentials: `SCAN` with a `MATCH`
+  pattern and each key's type / TTL / value; buckets, prefixes and
+  object previews; tables, paged scans and items as JSON. No AWS SDK
+  (SigV4 and RESP are built in). Read-only unless `[cloud]
+  allow_writes = true`, and every write confirms.
 - **Chat pane** — always-on assistant at the bottom. Pluggable
   backends (ACP / ollama / claude / aider / copilot / echo /
   broadcast). Rules- or embeddings-based routing. `@`-picker
@@ -1233,6 +1240,47 @@ From a shell: `kludge profile list`, `kludge profile export <name>
 [--http|--env]`.
 
 
+
+## Tab 8 — Cloud
+
+Valkey, S3 and DynamoDB (addon, feature `tab-cloud`, default-on). Three
+views - `1` Valkey, `2` S3, `3` DynamoDB (or `]` / `[`; `<leader> N` still
+jumps tabs) - each a list on the left and the selected thing on the
+right, and a status row with the profile, region, credential state
+(`static` / `token 42m left` / `not configured`) and the last error.
+No AWS SDK: S3 and DynamoDB are signed HTTPS (SigV4, built in), Valkey
+is RESP over TCP / TLS. Full guide: [`docs/guides/cloud.md`](docs/guides/cloud.md).
+
+It reads the active profile's **env** part (the `http` part is the
+fallback for a key the env part lacks):
+
+| Key | For |
+| --- | --- |
+| `AWS_REGION` | every AWS call (also `AWS_DEFAULT_REGION`) |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | static credentials (the token is optional) |
+| `CLOUD_USER`, `CLOUD_PASSWORD` | the account login (temporary credentials; **not wired yet** - the tab says `account login flow not specified yet`) |
+| `VALKEY_URL` | `redis://[user:password@]host:6379[/db]`, `rediss://` for TLS - wins when set |
+| `VALKEY_HOST`, `VALKEY_PORT`, `VALKEY_USER` | ElastiCache IAM auth instead (a SigV4 token from the AWS credentials); `VALKEY_CACHE`, `VALKEY_SERVERLESS`, `VALKEY_TLS` optional |
+| `S3_ENDPOINT`, `DYNAMODB_ENDPOINT` | optional: MinIO / LocalStack / DynamoDB Local |
+
+Until the keys a view needs are set, it lists them instead.
+Credentials are fetched on a worker, cached in memory per terminal and
+profile, refreshed before they expire, and never written anywhere or
+shown.
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `1` / `2` / `3`, `]` / `[` | Valkey / S3 / DynamoDB view   |
+| `j` / `k`, `g` / `G`, `PgDn` / `PgUp` | Move in the list, or scroll the detail |
+| `Enter` / `l`  | Open: a key; a bucket, prefix or object; a table or item |
+| `h` / `Esc`    | Back to the list; in the list, up a level |
+| `/`            | Filter (Valkey: the `SCAN MATCH` pattern; a bare word is `*word*`) |
+| `y`            | Copy the row, or the whole value from the detail |
+| `R` / `m`      | Re-read the level / the next page       |
+| `D` / `P`      | Delete / put (an S3 object from a local file, a DynamoDB item as JSON) - only with `[cloud] allow_writes = true`, and always `y/n` |
+
+S3 previews read the first 1 MB of an object; every list and body is
+drawn a window at a time, so a 10k-key scan scrolls as fast as ten.
 
 ## The chat pane
 

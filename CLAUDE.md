@@ -51,6 +51,11 @@ one consistent interface:
   shared profile grid (`kludge_tab_api::profile_grid`), which the HTTP
   tab's sidebar uses too. "Profile" means only these; config overlays
   are "overlays".
+- **Tab 8 — Cloud (addon).** Valkey / S3 / DynamoDB browser over the
+  active profile's credentials (static keys, or an account login -
+  stubbed until specified), cached in memory per session. No AWS SDK:
+  SigV4 and RESP in-crate; clients behind traits with mocks. Read-only
+  unless `[cloud] allow_writes`; writes confirm.
 - **Bottom chat pane.** Always-on chat agent that routes to ollama /
   ACP-backed agents (claude / aider / copilot). Can dispatch typed
   commands to the active tab.
@@ -112,12 +117,13 @@ kludge-tab-http/         # addon, feature `tab-http` (default-on)
 kludge-tab-db/           # addon, feature `tab-db` (default-on)
 kludge-tab-notes/        # addon, feature `tab-notes` (default-on)
 kludge-tab-settings/     # addon, feature `tab-settings` (default-on)
+kludge-tab-cloud/        # addon, feature `tab-cloud` (default-on) — Valkey / S3 / DynamoDB
 kludge-agent-azure-oauth/ # addon, feature `agent-azure` (default-OFF) — Azure OpenAI via APIM + OAuth
 vendor/edtui/            # edtui 0.11.3 (MIT) with KLUDGE-PATCH hunks — a workspace member, so its tests run too
 ```
 
 Addon tab crates are pulled in via `optional = true` deps on `kludge-core`,
-gated by `tab-http` / `tab-db` / `tab-notes` / `tab-settings` features. Every crate lives
+gated by `tab-http` / `tab-db` / `tab-notes` / `tab-settings` / `tab-cloud` features. Every crate lives
 in this repo — kludge has no cross-repo path dependencies, so it builds
 anywhere it's cloned. `cargo check
 -p kludge-core --no-default-features` produces a slim build of just the
@@ -173,6 +179,9 @@ are touched:
   tab, backlinks, image attachments
 - [`kludge-tab-settings`](crates/kludge-tab-settings/CLAUDE.md) —
   Settings tab: config property grid, raw mode, history, profiles
+- [`kludge-tab-cloud`](crates/kludge-tab-cloud/CLAUDE.md) — Cloud
+  tab: credentials + cache, SigV4, RESP / S3 / DynamoDB clients behind
+  traits with mocks
 - [`kludge-agent-azure-oauth`](crates/kludge-agent-azure-oauth/CLAUDE.md) —
   Azure OpenAI via APIM + OAuth (reference addon-agent shape)
 
@@ -181,16 +190,16 @@ See `docs/ARCHITECTURE.md` for the module diagram and data flow.
 ## Layout
 
 ```
-+---------------------------------------------------------------------+
-| [1 Files] [2 HTTP] [3 Editor] [4 Git] [5 DB] [6 Notes] [7 Settings] |  tab bar
-+---------------------------------------------------------------------+
-|                                                                     |
-|             active tab body                                         |
-|                                                                     |
-+---------------------------------------------------------------------+
-| > chat input                                                        |  chat agent
-| assistant: ...                                                      |  (collapsible)
-+---------------------------------------------------------------------+
++-------------------------------------------------------------------------------+
+| [1 Files] [2 HTTP] [3 Editor] [4 Git] [5 DB] [6 Notes] [7 Settings] [8 Cloud] |  tab bar
++-------------------------------------------------------------------------------+
+|                                                                               |
+|             active tab body                                                   |
+|                                                                               |
++-------------------------------------------------------------------------------+
+| > chat input                                                                  |  chat agent
+| assistant: ...                                                                |  (collapsible)
++-------------------------------------------------------------------------------+
 ```
 
 ## Client / server
@@ -334,7 +343,7 @@ codec carries every modifier, and the `keymaps` document accepts `alt+` /
 | `<leader> ?`   | Same modal — the chord the editor answers too |
 | `q`            | Quit (when chat not focused)            |
 | `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input and doesn't `claims_tab_key()` — the HTTP tab claims it for its sub-tabs; use `<leader> N` / digits there) |
-| `1`..`9`       | Jump to tab N (when active tab doesn't capture input) |
+| `1`..`9`       | Jump to tab N (when active tab doesn't capture input; the Cloud tab keeps `1`..`3` for its views - `Tab::claims_digit_key`) |
 | `<leader> 1`..`9` | Jump to tab N — the shell's leader, or the editor's in normal mode |
 | `F4`           | Open the cross-app command palette (works from anywhere) |
 | `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere) |

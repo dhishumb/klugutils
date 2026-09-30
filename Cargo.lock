@@ -3563,6 +3563,7 @@ dependencies = [
  "kludge-lsp",
  "kludge-storage",
  "kludge-tab-api",
+ "kludge-tab-cloud",
  "kludge-tab-db",
  "kludge-tab-editor",
  "kludge-tab-explorer",
@@ -3668,6 +3669,25 @@ dependencies = [
  "kludge-profiles",
  "ratatui",
  "serde_json",
+]
+
+[[package]]
+name = "kludge-tab-cloud"
+version = "3.14.0"
+dependencies = [
+ "arboard",
+ "crossterm",
+ "kludge-config",
+ "kludge-storage",
+ "kludge-tab-api",
+ "ratatui",
+ "reqwest",
+ "roxmltree",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 1.0.7",
 ]
 
 [[package]]
