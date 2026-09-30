@@ -123,15 +123,20 @@ impl Frontend for LocalFrontend<'_> {
 
     fn run_op(&mut self, op: ClientOp) -> io::Result<OpOutcome> {
         match op {
-            ClientOp::SuspendAndRun { program, args, cwd } => {
-                let success = suspend_and_run(self.terminal, &program, &args, &cwd)?;
+            ClientOp::SuspendAndRun {
+                program,
+                args,
+                cwd,
+                env,
+            } => {
+                let success = suspend_and_run(self.terminal, &program, &args, &cwd, &env)?;
                 Ok(OpOutcome {
                     success,
                     stdout: None,
                 })
             }
-            ClientOp::ShellSuspend { shell, cwd } => {
-                let success = suspend_and_run(self.terminal, &shell, &[], &cwd)?;
+            ClientOp::ShellSuspend { shell, cwd, env } => {
+                let success = suspend_and_run(self.terminal, &shell, &[], &cwd, &env)?;
                 Ok(OpOutcome {
                     success,
                     stdout: None,
@@ -167,17 +172,21 @@ impl Frontend for LocalFrontend<'_> {
     }
 }
 
-/// Tear down the TUI, run a child to completion, put the TUI back.
+/// Tear down the TUI, run a child to completion (with the session's
+/// child `env` on top of this process's), put the TUI back.
 pub fn suspend_and_run<B: Backend<Error = io::Error>>(
     terminal: &mut Terminal<B>,
     program: &str,
     args: &[String],
     cwd: &Path,
+    env: &[(String, String)],
 ) -> io::Result<bool> {
     disable_raw_mode()?;
     execute!(stdout(), LeaveAlternateScreen)?;
 
-    let exit_status = Command::new(program).args(args).current_dir(cwd).status();
+    let mut cmd = Command::new(program);
+    kludge_tab_api::apply_env(&mut cmd, env);
+    let exit_status = cmd.args(args).current_dir(cwd).status();
     let success = matches!(&exit_status, Ok(s) if s.success());
 
     // Re-enter alt screen + raw mode. If either fails, the controlling

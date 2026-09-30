@@ -39,36 +39,41 @@ pub struct Config {
     pub search: SearchConfig,
     pub ui: UiConfig,
     pub lsp: LspConfig,
-    /// Environment profiles (the `env/profiles` store): which one a new
-    /// session starts on.
-    pub env: EnvConfig,
+    /// Profiles (the `env/profiles` store): which one a new session
+    /// starts on. `[env]` is the deprecated spelling (accepted with a
+    /// load warning, see `migrate_env_table`).
+    #[serde(alias = "env")]
+    pub profiles: ProfilesConfig,
 }
 
-/// Name of the profile a session starts on when `[env] active` is empty.
-pub const DEFAULT_ENV_PROFILE: &str = "local";
+/// Name of the profile a session starts on when `[profiles] active` is empty.
+pub const DEFAULT_PROFILE: &str = "local";
 
-/// `[env]` - environment profiles (`KEY=value` sets, `{{KEY}}` in HTTP).
-/// The active profile is per session; this is only the starting one.
+/// `[profiles]` - the `KEY=value` sets (an `http` part for `{{KEY}}` in
+/// the HTTP tab, an `env` part for the environment of what a session
+/// spawns). The active profile is per session; this is only the
+/// starting one. Not to be confused with `[profile]`, the config
+/// overlay selector.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
-pub struct EnvConfig {
+pub struct ProfilesConfig {
     /// The profile each new session starts on. Empty = `local`.
     pub active: String,
 }
 
-impl Default for EnvConfig {
+impl Default for ProfilesConfig {
     fn default() -> Self {
         Self {
-            active: DEFAULT_ENV_PROFILE.into(),
+            active: DEFAULT_PROFILE.into(),
         }
     }
 }
 
-impl EnvConfig {
+impl ProfilesConfig {
     /// `active`, or `local` when empty.
     pub fn starting_profile(&self) -> &str {
         let a = self.active.trim();
-        if a.is_empty() { DEFAULT_ENV_PROFILE } else { a }
+        if a.is_empty() { DEFAULT_PROFILE } else { a }
     }
 }
 
@@ -909,7 +914,7 @@ impl Default for Config {
             search: SearchConfig::default(),
             ui: UiConfig::default(),
             lsp: LspConfig::default(),
-            env: EnvConfig::default(),
+            profiles: ProfilesConfig::default(),
         }
     }
 }
@@ -987,10 +992,12 @@ pub const DEFAULT_TOML: &str = r##"# kludge config - see docs/AGENTS.md for deta
 # `kludge config edit`, or `kludge config export` / `import`. Reload at
 # runtime with !reload.
 
-# Profile overlay. When `active` is non-empty (or $KLUDGE_PROFILE is set)
-# kludge deep-merges the `profile:<active>` document on top of this base
-# at load time - handy for per-machine swaps like "ollama at home, Azure
-# gateway + bundled embedder at work". Env var wins over the value here.
+# Config overlay. When `active` is non-empty (or $KLUDGE_PROFILE is set)
+# kludge deep-merges the `profile:<active>` document (the Settings tab
+# shows it as overlay:<active>) on top of this base at load time - handy
+# for per-machine swaps like "ollama at home, Azure gateway + bundled
+# embedder at work". Env var wins over the value here. Not the same
+# thing as [profiles] below (the KEY=value sets).
 #
 # [profile]
 # active = "work"           # -> the profile:work document
@@ -1291,12 +1298,15 @@ ask_agent = ""
 # "#rrggbb", or "none" to keep overlays transparent.
 overlay_background = "#141620"
 
-# Environment profiles: named KEY=value sets (base URLs, connection
-# strings, tokens) the HTTP tab substitutes as {{KEY}}. Edit them in the
-# Settings tab (Environments) or `kludge env import`. The active profile
-# is per session (the tab bar shows env:<name>); this is where a new
-# session starts. See docs/guides/env.md.
-[env]
+# Profiles: named KEY=value sets in two parts - [http] (the HTTP tab's
+# {{KEY}}: base URLs, tokens) and [env] (exported to what the session
+# spawns: the inline terminal, chat !sh, debug launches, git, the coder
+# loop's commands). Edit them in the Settings tab (Profiles), the HTTP
+# tab's sidebar (Profiles) or `kludge profile import`. The active profile
+# is per session (the tab bar shows profile:<name>); this is where a new
+# session starts. `[env]` is the old name of this table (still read, with
+# a warning). See docs/guides/profiles.md.
+[profiles]
 active = "local"
 
 "##;
@@ -1363,7 +1373,7 @@ impl Config {
 
         if let Some(name) = env_profile.or(cfg_profile_active) {
             let (label, text) = if cfg_profile_dir.is_empty() {
-                (format!("profile:{name}"), profile_text(&name))
+                (format!("overlay:{name}"), profile_text(&name))
             } else {
                 let path = expand_tilde(&cfg_profile_dir).join(format!("{name}.toml"));
                 let text = fs::read_to_string(&path)
@@ -1374,12 +1384,10 @@ impl Config {
             match text {
                 Ok(Some(text)) => match toml::from_str::<toml::Value>(&text) {
                     Ok(overlay) => merge_value(&mut value, overlay),
-                    Err(e) => warnings.push(format!("invalid profile {label}: {e}")),
+                    Err(e) => warnings.push(format!("config overlay {label} is invalid: {e}")),
                 },
-                Ok(None) => warnings.push(format!(
-                    "profile `{name}` has no overlay ({label} not found)"
-                )),
-                Err(e) => warnings.push(format!("profile overlay {label} unreadable: {e}")),
+                Ok(None) => warnings.push(format!("config overlay `{name}` not found ({label})")),
+                Err(e) => warnings.push(format!("config overlay {label} unreadable: {e}")),
             }
         }
         Self::from_value(value, warnings)
@@ -1390,6 +1398,7 @@ impl Config {
         mut warnings: Vec<String>,
     ) -> Result<(Self, Vec<String>), String> {
         sanitize_which_key_delay(&mut value, &mut warnings);
+        migrate_env_table(&mut value, &mut warnings);
         let cfg: Config = value
             .try_into()
             .map_err(|e: toml::de::Error| e.to_string())?;
@@ -1435,6 +1444,24 @@ impl Config {
             return Some(self.router.fallback.clone());
         }
         self.agents.first().map(|a| a.name.clone())
+    }
+}
+
+/// `[env]` is the pre-v3.11 name of `[profiles]`: read it as
+/// `[profiles]` with a warning; when both are present `[profiles]` wins
+/// (and the warning says `[env]` was ignored).
+fn migrate_env_table(value: &mut toml::Value, warnings: &mut Vec<String>) {
+    let Some(table) = value.as_table_mut() else {
+        return;
+    };
+    let Some(env) = table.remove("env") else {
+        return;
+    };
+    if table.contains_key("profiles") {
+        warnings.push("[env] is deprecated and ignored: [profiles] is set".into());
+    } else {
+        warnings.push("[env] is deprecated: rename it to [profiles] (same keys)".into());
+        table.insert("profiles".into(), env);
     }
 }
 
@@ -1534,12 +1561,15 @@ mod tests {
         assert_eq!(cfg.ui.overlay_background, "none");
 
         let (cfg, warn) = Config::load_from(base, &no_profiles);
-        assert!(warn.unwrap().contains("profile `work` has no overlay"));
+        assert!(warn.unwrap().contains("config overlay `work` not found"));
         assert_eq!(cfg.editor.tab_width, 8, "a missing overlay leaves the base");
 
         let broken = |_: &str| -> Result<Option<String>, String> { Ok(Some("[[[".into())) };
         let (cfg, warn) = Config::load_from(base, &broken);
-        assert!(warn.unwrap().contains("invalid profile profile:work"));
+        assert!(
+            warn.unwrap()
+                .contains("config overlay overlay:work is invalid")
+        );
         assert_eq!(cfg.editor.tab_width, 8);
     }
 
@@ -1764,17 +1794,35 @@ mod tests {
         assert!(cfg.editor.warnings().is_empty());
     }
 
-    /// `[env] active`: DEFAULT_TOML agrees with the struct; empty means
-    /// `local`.
+    /// `[profiles] active`: DEFAULT_TOML agrees with the struct (and uses
+    /// the new name); empty means `local`.
     #[test]
-    fn env_active_defaults_to_local() {
+    fn profiles_active_defaults_to_local() {
+        assert!(DEFAULT_TOML.contains("\n[profiles]\nactive = \"local\"\n"));
+        assert!(!DEFAULT_TOML.contains("\n[env]\n"));
         let cfg: Config = toml::from_str(DEFAULT_TOML).expect("DEFAULT_TOML must parse");
-        assert_eq!(cfg.env.active, EnvConfig::default().active);
-        assert_eq!(Config::default().env.starting_profile(), "local");
-        let cfg: Config = toml::from_str("[env]\nactive = \"dev\"\n").unwrap();
-        assert_eq!(cfg.env.starting_profile(), "dev");
-        let cfg: Config = toml::from_str("[env]\nactive = \" \"\n").unwrap();
-        assert_eq!(cfg.env.starting_profile(), "local");
+        assert_eq!(cfg.profiles.active, ProfilesConfig::default().active);
+        assert_eq!(Config::default().profiles.starting_profile(), "local");
+        let cfg: Config = toml::from_str("[profiles]\nactive = \"dev\"\n").unwrap();
+        assert_eq!(cfg.profiles.starting_profile(), "dev");
+        let cfg: Config = toml::from_str("[profiles]\nactive = \" \"\n").unwrap();
+        assert_eq!(cfg.profiles.starting_profile(), "local");
+    }
+
+    /// `[env]` still loads, as `[profiles]`, with a warning; `[profiles]`
+    /// wins when both are there.
+    #[test]
+    fn the_deprecated_env_table_loads_with_a_warning() {
+        let (cfg, w) = Config::from_toml_str("[env]\nactive = \"qa\"\n").unwrap();
+        assert_eq!(cfg.profiles.starting_profile(), "qa");
+        assert!(w.iter().any(|w| w.contains("[env] is deprecated")), "{w:?}");
+        let (cfg, w) =
+            Config::from_toml_str("[env]\nactive = \"qa\"\n[profiles]\nactive = \"dev\"\n")
+                .unwrap();
+        assert_eq!(cfg.profiles.starting_profile(), "dev");
+        assert!(w.iter().any(|w| w.contains("ignored")), "{w:?}");
+        let (_, w) = Config::from_toml_str("[profiles]\nactive = \"dev\"\n").unwrap();
+        assert!(w.is_empty(), "{w:?}");
     }
 
     #[test]

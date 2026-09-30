@@ -1,0 +1,236 @@
+# Profiles
+
+A profile is a named set of `KEY=value` pairs - base URLs, connection
+strings, tokens, `RUST_LOG`, `AWS_PROFILE` - in **two parts**:
+
+| Part | What it is for |
+| --- | --- |
+| `[http]` | `{{KEY}}` in the HTTP tab (resolved first) |
+| `[env]` | the environment of what the terminal's session spawns - and the `{{KEY}}` fallback after `[http]` |
+
+kludge ships five empty profiles - `local`, `dev`, `qa`, `prod`,
+`sandbox` - and you can add as many as you like. They live in kludge's
+database (the `env/profiles` table), not in files, and are shared by the
+Settings tab and the HTTP tab.
+
+"Profile" means only this. The config documents merged on top of
+`config` (the `[profile] active` selector, stored as `profile:<name>`)
+are called **overlays**; the Settings tab lists them as
+`overlay:<name>`. See [config.md](config.md).
+
+## Which profile is active
+
+Every terminal (session) has its **own** active profile, shown in the
+tab bar as `profile:<name>`. Switching in one terminal never moves
+another, so one window can talk to `dev` while the next talks to `prod`.
+
+- A new session starts on `[profiles] active` from the `config`
+  document (`"local"` by default; see [config.md](config.md)). `[env]`
+  is the old name of that table: still read, with a load warning.
+- `s` in the Settings tab (Profiles branch) makes the open profile this
+  session's.
+- In the HTTP tab, `E` (from anywhere) opens the sidebar's Profiles
+  view; `Enter` on a profile uses it.
+
+## `{{KEY}}` in the HTTP tab
+
+`{{KEY}}` anywhere in a request (URL, params, headers, body, auth,
+GraphQL query and variables, cookies) resolves at send time from, in
+order of precedence:
+
+1. the active profile's `[http]` part,
+2. the active profile's `[env]` part,
+3. the `shared` profile, when one exists (make it with `n`) - `[http]`
+   then `[env]`: the place for values every profile has in common,
+4. the request's collection vars (the HTTP tab's Vars sub-tab).
+
+Pre/post-script `mut:env:` updates are saved to the active profile (in
+the part the key already lives in; a new key goes to `[http]`), and the
+cookie jar is kept with it.
+
+## What gets the `[env]` part
+
+The active profile's `[env]` part is exported, on top of kludge's own
+environment, to what **this session** starts:
+
+| Spawned by | Gets it |
+| --- | --- |
+| The inline terminal (`<leader> s`) - its `$SHELL` | yes |
+| `!` (suspend to `$SHELL`) and installer runs (`SuspendAndRun`) | yes |
+| Chat `!sh` and `!apply` run steps | yes |
+| The coder loop's test command (`!agent`, `!ship`, `<leader> t s`) | yes (snapshot when the run starts) |
+| Debug launches: the adapter, `pre_launch`, and the launch request's `env` | yes |
+| The Git tab's `git` / `gh` commands | yes |
+| The HTTP tab's pre/post scripts | yes |
+| Language servers | **no** - one server per project root, shared by every terminal |
+| Chat agents (ACP: claude / aider / copilot) | **no** - shared by every terminal |
+| kludge's own helpers (`rg` for search and `!grep`, the fzf file lister, the `git` queries behind `!ship`'s file list, debug-adapter discovery probes, image previews) | no |
+| Files `o` (open in the default app) | no - the OS launcher starts the app |
+
+A value overrides the inherited variable; an **empty value unsets it**
+(`HTTPS_PROXY=` in a profile removes a proxy for that terminal's
+children). Secrets are just values here - masked on screen only.
+
+Switching profile applies to what starts afterwards; a shell already
+running in the inline terminal keeps the environment it started with
+(open a new one). The env is re-read when the profile store changes
+(another terminal, the other tab, `kludge profile import`), so edits
+reach new children without switching.
+
+## Secrets
+
+A var is **secret** when you mark it (`S`), or when it arrives without a
+flag - imported, pasted, added, migrated - with a key matching
+
+```
+(?i)(secret|password|passwd|token|api[_-]?key|conn(ection)?[_-]?str|dsn)
+```
+
+A secret is drawn as `********` everywhere kludge draws it: the profile
+grid (Settings and the HTTP sidebar), the raw `.env` buffer, the history
+diff and the HTTP tab's `{{KEY}}` hover hint. Status lines name keys,
+never values, and the tab bar shows only the profile name.
+
+- `v` reveals (or hides again) the var under the cursor, or a `V`
+  range, in that view only.
+- `y` copies the **real** value.
+- Editing a hidden secret (`Enter`) starts from an empty field: type
+  the new value, or `Esc` to keep the old one. A secret-looking key's
+  value is typed as `*`s in the add form.
+
+Secrets are stored as plain rows in LanceDB, like the HTTP tab's auth
+fields - there is no encryption at rest. Anyone who can read
+`~/.kludge/lance/` can read them.
+
+## The profile grid
+
+The same grid edits a profile in the Settings tab (tree: **Profiles**)
+and in the HTTP tab's sidebar (**Profiles** view). A profile shows as
+two foldable sections:
+
+```
++ profile: dev [+] | active here ------------------------+
+| - [http]  2 vars                                        |
+|   BASE_URL   https://dev.example                        |
+|   API_TOKEN  ********                          [secret] |
+| - [env]  1 var                                          |
+|   RUST_LOG   debug                                      |
++---------------------------------------------------------+
+```
+
+Edits change a working copy (`[+]` in the title); `w` saves it, keeping
+the last 20 versions.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, `g` / `G` | Move (section headers included) |
+| `zc` / `zo` / `za` | Close / open / toggle the cursor's section; `Enter` on a header toggles it too |
+| `a` | Add a var under the cursor's section: a two-field form (`key`, `value`; `Tab` between them) that says which section |
+| `Enter` | Edit the value (one-field form, prefilled) |
+| `d` | Delete the var, or the `V` range (confirm) |
+| `y` | Yank the real value; on a `V` range, `KEY=value` lines (marked `# [http]` / `# [env]` when the range spans both) |
+| `p` | Paste: one line replaces the value; `.env` lines add every pair to the cursor's section (markers split them) |
+| `V` | Start / end a range; `j` / `k` extend it, `Esc` clears it |
+| `S` | Toggle secret on the var or the range |
+| `v` | Reveal / hide the var or the range |
+| `I` | Import a `.env` file: a form with `path` and `part` (`env` by default; the part follows the path to `http` when the file name contains `http`, until you edit it; `# [http]` / `# [env]` markers in the file win). Counts are shown before you confirm |
+| `E` | Export: `path` (prefilled `<name>.env`) and `part` - `http`, `env` or `all` (both, with markers). Real values |
+| `C` / `n` / `D` | Clone / new / delete a profile (name form; delete asks; history keeps it) |
+| `R` | Raw `.env` mode (below) |
+| `w` | Save |
+
+The forms are small popups (4-5 rows): typing inserts, `Left` / `Right`
+/ `Home` / `End` move, `Backspace` erases, `Tab` / `S-Tab` change field,
+`Enter` submits, `Esc` cancels and changes nothing.
+
+Only in the **Settings tab**: `s` use this profile here, `c` copy the
+var or range to another profile (into the same section), `u` history
+(`Enter` restores a version).
+
+Only in the **HTTP sidebar**: the list of profiles above the grid (`*`
+marks this terminal's; `Enter` uses one; `l` / `Right` enters the grid,
+`h` / `Left` / `Esc` goes back; moving the list is refused while the
+grid has unsaved edits - `w` saves them, `r` reverts), `H` / `L` switch
+the sidebar between Collections and Profiles.
+
+Relative `I` / `E` paths resolve in the directory the terminal was
+launched from; `~/` is your home.
+
+### Raw `.env` mode (`R`)
+
+The whole profile as `.env` text in the vim buffer, both sections under
+`# [http]` / `# [env]` markers - paste anything, reorder, move lines
+between sections, delete lines. Secrets are written as `********` unless
+you revealed them with `v` before pressing `R`. On `:w` every line is
+parsed; a bad one (say `NOEQUALS` on line 4) is reported as `not saved:
+line 4: expected KEY=value, got ...` and nothing is saved. Otherwise the
+profile becomes exactly the text - lines you deleted are removed, a line
+before any marker goes to `[env]` - and the status says `added a,
+changed c, unchanged u, removed r`. A secret still reading exactly
+`********` keeps its stored value; type over it to change it. `:wq`
+saves and goes back; `q` / `Esc` / `:q` go back when clean, `:q!`
+discards.
+
+## `.env` format
+
+What import, paste and raw mode read:
+
+```sh
+# comments and blank lines are skipped
+# [http]            <- a section marker (raw mode, --all exports, imports)
+BASE_URL=https://api.dev.example
+# [env]
+DB_URL=postgres://user@db.dev/app
+export API_TOKEN="abc \"quoted\" \n with escapes"   # \n \t \r \" \\ \$
+SINGLE='taken literally, $NO_EXPANSION'
+PLAIN=value with spaces   # a comment after whitespace
+HASH=a#b                  # a `#` not after whitespace is part of the value
+EMPTY=
+```
+
+Keys are a letter or `_`, then letters, digits, `_`, `.`, `-`. A key
+given twice keeps its last value. Export writes one `KEY=value` line
+per var, double-quoted (with escapes) only when the value needs it, so
+`E` then `I` round-trips exactly.
+
+## Command line
+
+```sh
+kludge profile list                          # profiles: http / env counts, secrets, last saved
+kludge profile export dev > dev.env          # the env part (default), real values
+kludge profile export dev --http             # the http part
+kludge profile export dev --all > dev.all    # both, with # [http] / # [env] markers
+kludge profile import qa dev.env             # merge into qa's env part (existing keys overwritten)
+kludge profile import qa api.env --http      # into the http part
+cat .env | kludge profile import local -     # from stdin
+```
+
+An imported file with markers splits by them regardless of the flag.
+With a server running, `import` goes through it (`ClientMsg::EnvPut`)
+and every session re-reads the profile (its HTTP tab, grid and child
+env). A file with a bad line is refused - with the line number - and
+nothing is saved.
+
+`kludge env ...` is the old name of this command: it still works (with
+a note) for one release.
+
+## Upgrading
+
+- **From v3.10.** Profiles gain the `[env]` part; what you had is the
+  `[http]` part (stored under the same `vars` field, so there is no data
+  migration and older rows load with an empty `[env]`). `env:<name>` in
+  the tab bar is now `profile:<name>`, `[env] active` is `[profiles]
+  active` (the old table still loads, with a warning), `kludge env` is
+  `kludge profile`, the Settings tree's Environments branch is
+  Profiles, and the config overlays are shown as `overlay:<name>`. The
+  HTTP tab's `E` picker and the Vars sub-tab's profile view are gone:
+  profiles live in the sidebar's Profiles view now.
+- **From the HTTP tab's own environments (before v3.10).** On the first
+  start they are moved into profiles' `[http]` part, once: an env named
+  like an existing profile (`dev`) is merged into it - the HTTP value
+  wins a conflict, and the server log says so - and any other env
+  becomes a new profile. Disabled HTTP vars are not moved (the log lists
+  them). The old `http/envs` rows are then deleted (`removed N legacy
+  http env rows` in the log); the profiles and their history hold the
+  data. A server that already migrated on v3.10 deletes the leftover
+  rows on its next start.

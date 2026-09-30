@@ -1,5 +1,6 @@
 //! The Settings tab: the config documents (`config`, `keymaps`, `debug`,
-//! `rules`, `profile:<name>`) edited in place.
+//! `rules`, and the overlays stored as `profile:<name>`, shown as
+//! `overlay:<name>`) edited in place.
 //!
 //! Left, a tree of documents; right, the selected one as a **property
 //! grid** over a `toml_edit::DocumentMut` (so comments and ordering
@@ -12,10 +13,14 @@
 //! parsers live, so the shell hands it a [`DocSchema`]: the real
 //! validator and the built-in default text for each document.
 //!
-//! The same tab edits the **environment profiles** (`env.rs`): the
-//! `EnvStore`'s `KEY=value` sets, as a masked grid, a raw `.env` buffer,
-//! `.env` import / export and history; `s` makes one this session's
-//! active profile (`TabAction::SetEnv`).
+//! The same tab edits the **profiles** (`env.rs`): the `EnvStore`'s
+//! `KEY=value` sets (an `[http]` and an `[env]` part each) in the shared
+//! `kludge_tab_api::profile_grid`, a raw `.env` buffer, `.env` import /
+//! export and history; `s` makes one this session's active profile
+//! (`TabAction::SetProfile`).
+//!
+//! Adding a property, a table, editing a value and naming a profile all
+//! use the compact `kludge_tab_api::form` popup (4-5 rows).
 //!
 //! All store I/O runs on worker threads (`io`) and is merged in
 //! `Tab::poll`; `render` drains nothing.
@@ -32,8 +37,12 @@ use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use kludge_buffer::{Buffer, ESC_DIRTY_MSG, EditOutcome, StatusKind};
-use kludge_storage::{ConfigStore, EnvStore, HistoryEntry, KvHandle, doc};
-use kludge_tab_api::{ChatContext, HelpSection, SessionCtx, Tab, TabAction};
+use kludge_storage::{ConfigStore, EnvStore, EnvVar, HistoryEntry, KvHandle, Section, doc};
+pub use kludge_tab_api::Clip;
+use kludge_tab_api::{
+    ChatContext, Form, FormOutcome, HelpSection, ProfileGrid, SessionCtx, Tab, TabAction,
+    profile_grid,
+};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -55,14 +64,6 @@ pub struct DocSchema {
     pub validate: fn(&str, &str) -> Result<(), String>,
     /// The built-in text of a document that has never been saved.
     pub default_text: fn(&str) -> &'static str,
-}
-
-/// The clipboard, behind a trait so tests never touch the real one.
-pub trait Clip {
-    /// The clipboard's text.
-    fn get(&mut self) -> Result<String, String>;
-    /// Replace the clipboard's text.
-    fn set(&mut self, text: &str) -> Result<(), String>;
 }
 
 /// The system clipboard via `arboard`. Like the editor and Git tabs it
@@ -90,7 +91,7 @@ pub fn live_note(name: &str) -> &'static str {
         doc::KEYMAPS => "live: the keymap",
         doc::DEBUG => "live: launch configs",
         doc::RULES => "applies on the next chat turn",
-        _ => "live when this profile is active (as config)",
+        _ => "live when this overlay is active ([profile] active)",
     }
 }
 
@@ -107,13 +108,23 @@ impl Node {
     }
 }
 
-fn build_tree(profiles: &[String], envs: &[String]) -> Vec<Node> {
+/// How a document is named on screen: the overlays are stored as
+/// `profile:<name>` (no data migration) but shown as `overlay:<name>`, so
+/// "profile" only ever means a `KEY=value` set.
+pub fn display_doc(name: &str) -> String {
+    match name.strip_prefix(doc::PROFILE_PREFIX) {
+        Some(o) => format!("overlay:{o}"),
+        None => name.to_string(),
+    }
+}
+
+fn build_tree(overlays: &[String], profiles: &[String]) -> Vec<Node> {
     let mut t = vec![Node::Header("Config", 0)];
     t.extend(doc::FIXED.iter().map(|d| Node::Doc(d.to_string())));
-    t.push(Node::Header("profiles/", 2));
-    t.extend(profiles.iter().map(|p| Node::Doc(doc::profile(p))));
-    t.push(Node::Header("Environments", 0));
-    t.extend(envs.iter().map(|e| Node::Env(e.clone())));
+    t.push(Node::Header("Overlays", 0));
+    t.extend(overlays.iter().map(|p| Node::Doc(doc::profile(p))));
+    t.push(Node::Header("Profiles", 0));
+    t.extend(profiles.iter().map(|e| Node::Env(e.clone())));
     t
 }
 
@@ -167,21 +178,20 @@ impl Loaded {
     }
 }
 
-enum PromptKind {
-    AddKey { table: Path },
-    AddValue { table: Path, key: String },
+/// The config grid's compact forms.
+enum FormKind {
+    /// `a`: key + TOML value under `table`.
+    AddProp { table: Path },
+    /// `A`: a table name (`a.b` nests).
     AddTable,
-    Filter,
-    /// Environment profiles (`env.rs`).
-    Env(env::EnvPrompt),
+    /// `Enter` on a value: the value's TOML, prefilled.
+    Edit { path: Path },
 }
 
 enum ConfirmKind {
     Delete(Path),
     /// Leave unsaved edits and open tree node `idx`.
     Discard(usize),
-    /// Environment profiles (`env.rs`).
-    Env(env::EnvConfirm),
 }
 
 struct HistRow {
@@ -192,12 +202,13 @@ struct HistRow {
 
 enum Mode {
     Grid,
-    Edit {
-        path: Path,
-        buffer: Box<Buffer>,
+    /// A compact form over the config grid (`a`, `A`, `Enter`).
+    Form {
+        kind: FormKind,
+        form: Form,
     },
-    Prompt {
-        kind: PromptKind,
+    /// `/`: the filter, applied as typed.
+    Filter {
         input: String,
     },
     Confirm {
@@ -213,23 +224,15 @@ enum Mode {
         /// Unified diff current -> the selected version.
         preview: Vec<String>,
     },
-    /// Inline edit of an environment var's value.
-    EnvEdit {
-        key: String,
-        /// The var is a hidden secret: the buffer started empty and an
-        /// empty result keeps the stored value.
-        hidden: bool,
-        buffer: Box<Buffer>,
-    },
-    /// The profile as `.env` text in the vim buffer; `masked` are the keys
-    /// written as `********`.
+    /// The profile as `.env` text (`# [http]` / `# [env]` markers) in the
+    /// vim buffer; `masked` are the keys written as `********`.
     EnvRaw {
         buffer: Box<Buffer>,
-        masked: HashSet<String>,
+        masked: HashSet<(Section, String)>,
     },
-    /// `c`: pick the profile to copy `keys` into.
+    /// `c`: pick the profile to copy `vars` into (each into its own part).
     EnvPick {
-        keys: Vec<String>,
+        vars: Vec<(Section, EnvVar)>,
         names: Vec<String>,
         cursor: usize,
     },
@@ -249,12 +252,14 @@ pub struct SettingsTab {
     cwd: Option<PathBuf>,
     /// Profile names for the tree (from the env store).
     env_names: Vec<String>,
-    /// The open environment profile (instead of a config document).
-    env: Option<env::EnvDoc>,
+    /// The open profile (instead of a config document), in the shared grid.
+    env: Option<ProfileGrid>,
     /// Ask for this profile on the next `poll`.
     want_env: Option<String>,
-    /// This session's active profile (`Tab::env_changed`).
+    /// This session's active profile (`Tab::profile_changed`).
     env_active: String,
+    /// `s` was pressed here; the next `profile_changed` reports it.
+    set_active_asked: bool,
     /// `kludge_storage::env_generation()` when the open profile was read.
     env_gen: u64,
     schema: DocSchema,
@@ -312,6 +317,7 @@ impl SettingsTab {
             env_names,
             env: None,
             want_env: None,
+            set_active_asked: false,
             env_active: kludge_storage::DEFAULT_PROFILES[0].to_string(),
             env_gen: kludge_storage::env_generation(),
             schema,
@@ -436,7 +442,7 @@ impl SettingsTab {
     /// grid edits.
     fn open_node(&mut self, idx: usize) {
         let dirty = self.loaded.as_ref().is_some_and(|l| l.dirty)
-            || self.env.as_ref().is_some_and(env::EnvDoc::dirty);
+            || self.env.as_ref().is_some_and(ProfileGrid::dirty);
         let same = matches!(
             (&self.tree.get(idx), &self.loaded),
             (Some(Node::Doc(d)), Some(l)) if *d == l.name
@@ -452,8 +458,8 @@ impl SettingsTab {
             let name = self
                 .loaded
                 .as_ref()
-                .map(|l| l.name.clone())
-                .or_else(|| self.env.as_ref().map(|d| format!("env {}", d.name)))
+                .map(|l| display_doc(&l.name))
+                .or_else(|| self.env.as_ref().map(|d| format!("profile {}", d.name)))
                 .unwrap_or_default();
             self.mode = Mode::Confirm {
                 kind: ConfirmKind::Discard(idx),
@@ -660,15 +666,11 @@ impl SettingsTab {
                 if !self.editable() {
                     return;
                 }
-                let mut buffer = Box::new(Buffer::scratch_host_persisted(
-                    format!("[{}]", grid::describe(&row.path)),
-                    row.value.clone(),
-                ));
-                buffer.syntax_ext = Some("toml".into());
-                buffer.jump_to(0, usize::MAX);
-                self.mode = Mode::Edit {
-                    path: row.path,
-                    buffer,
+                let form = Form::new(format!("edit {}", grid::describe(&row.path)), "set")
+                    .field("value", &row.value);
+                self.mode = Mode::Form {
+                    kind: FormKind::Edit { path: row.path },
+                    form,
                 };
             }
         }
@@ -702,9 +704,15 @@ impl SettingsTab {
         }
         match grid::owning_table(self.current_row()) {
             Some(table) => {
-                self.mode = Mode::Prompt {
-                    kind: PromptKind::AddKey { table },
-                    input: String::new(),
+                let title = if table.is_empty() {
+                    "add property at the top level".to_string()
+                } else {
+                    format!("add property under [{}]", grid::describe(&table))
+                };
+                let form = Form::new(title, "add").field("key", "").field("value", "");
+                self.mode = Mode::Form {
+                    kind: FormKind::AddProp { table },
+                    form,
                 }
             }
             None => self.set_error("a: pick one [[entry]] of the group first"),
@@ -895,9 +903,10 @@ impl SettingsTab {
             KeyCode::Char('a') => self.start_add(),
             KeyCode::Char('A') => {
                 if self.editable() {
-                    self.mode = Mode::Prompt {
-                        kind: PromptKind::AddTable,
-                        input: String::new(),
+                    let form = Form::new("add table (a.b for nested)", "add").field("table", "");
+                    self.mode = Mode::Form {
+                        kind: FormKind::AddTable,
+                        form,
                     };
                 }
             }
@@ -916,8 +925,7 @@ impl SettingsTab {
             KeyCode::Char('u') => self.open_history(),
             KeyCode::Char('w') => self.save(),
             KeyCode::Char('/') => {
-                self.mode = Mode::Prompt {
-                    kind: PromptKind::Filter,
+                self.mode = Mode::Filter {
                     input: self.filter.clone(),
                 }
             }
@@ -929,76 +937,33 @@ impl SettingsTab {
         }
     }
 
-    fn edit_key(&mut self, path: Path, mut buffer: Box<Buffer>, key: KeyEvent) {
-        if key.code == KeyCode::Enter && buffer.command.is_none() {
-            let text = buffer.text();
-            self.commit_value(&path, &text);
-            return;
-        }
-        match buffer.handle_event_closing_on_esc(&Event::Key(key)) {
-            EditOutcome::Quit { force: true } => self.set_status("edit cancelled"),
-            EditOutcome::Quit { force: false } => {
-                if buffer.text() != buffer.original_text {
-                    let text = buffer.text();
-                    self.commit_value(&path, &text);
-                }
-            }
-            _ => self.mode = Mode::Edit { path, buffer },
+    fn form_key(&mut self, kind: FormKind, mut form: Form, key: KeyEvent) {
+        match form.handle_key(&key) {
+            FormOutcome::Cancel => self.set_status("cancelled"),
+            FormOutcome::Continue => self.mode = Mode::Form { kind, form },
+            FormOutcome::Submit => self.submit_form(kind, form),
         }
     }
 
-    fn prompt_key(&mut self, kind: PromptKind, mut input: String, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => {
-                if matches!(kind, PromptKind::Filter) {
-                    self.filter.clear();
-                    self.clamp_cursor();
-                }
-            }
-            KeyCode::Enter => self.finish_prompt(kind, input),
-            KeyCode::Backspace => {
-                input.pop();
-                self.keep_prompt(kind, input);
-            }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                input.push(c);
-                self.keep_prompt(kind, input);
-            }
-            _ => self.keep_prompt(kind, input),
-        }
-    }
-
-    fn keep_prompt(&mut self, kind: PromptKind, input: String) {
-        if matches!(kind, PromptKind::Filter) {
-            self.filter = input.clone();
-            self.cursor = 0;
-        }
-        self.mode = Mode::Prompt { kind, input };
-    }
-
-    fn finish_prompt(&mut self, kind: PromptKind, input: String) {
+    /// Apply a submitted form. A refused input keeps the form open with
+    /// the reason in the status line.
+    fn submit_form(&mut self, kind: FormKind, form: Form) {
         match kind {
-            PromptKind::Env(p) => self.env_finish_prompt(p, input),
-            PromptKind::Filter => {
-                self.filter = input.trim().to_string();
-                self.clamp_cursor();
+            FormKind::Edit { path } => {
+                let text = form.value(0).to_string();
+                self.commit_value(&path, &text);
             }
-            PromptKind::AddKey { table } => {
-                let key = input.trim().to_string();
+            FormKind::AddProp { table } => {
+                let key = form.value(0).trim().to_string();
                 if key.is_empty() {
+                    self.set_error("a key first");
+                    self.mode = Mode::Form {
+                        kind: FormKind::AddProp { table },
+                        form,
+                    };
                     return;
                 }
-                self.mode = Mode::Prompt {
-                    kind: PromptKind::AddValue { table, key },
-                    input: String::new(),
-                };
-            }
-            PromptKind::AddValue { table, key } => {
-                let (v, note) = grid::parse_value(&input);
+                let (v, note) = grid::parse_value(form.value(1));
                 let ty = grid::type_tag(&v);
                 let Some(l) = self.loaded.as_mut() else {
                     return;
@@ -1014,23 +979,67 @@ impl SettingsTab {
                         }
                         self.set_status(msg);
                     }
-                    Err(e) => self.set_error(e),
+                    Err(e) => {
+                        self.set_error(e);
+                        self.mode = Mode::Form {
+                            kind: FormKind::AddProp { table },
+                            form,
+                        };
+                    }
                 }
             }
-            PromptKind::AddTable => {
+            FormKind::AddTable => {
                 let Some(l) = self.loaded.as_mut() else {
                     return;
                 };
-                match grid::insert_table(&mut l.doc, &input) {
+                match grid::insert_table(&mut l.doc, form.value(0)) {
                     Ok(path) => {
                         l.rebuild();
                         self.select_path(&path);
                         self.set_status(format!("added [{}] | w to save", grid::header(&path)));
                     }
-                    Err(e) => self.set_error(e),
+                    Err(e) => {
+                        self.set_error(e);
+                        self.mode = Mode::Form {
+                            kind: FormKind::AddTable,
+                            form,
+                        };
+                    }
                 }
             }
         }
+    }
+
+    fn filter_key(&mut self, mut input: String, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.filter.clear();
+                self.clamp_cursor();
+            }
+            KeyCode::Enter => {
+                self.filter = input.trim().to_string();
+                self.clamp_cursor();
+            }
+            KeyCode::Backspace => {
+                input.pop();
+                self.keep_filter(input);
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                input.push(c);
+                self.keep_filter(input);
+            }
+            _ => self.keep_filter(input),
+        }
+    }
+
+    fn keep_filter(&mut self, input: String) {
+        self.filter = input.clone();
+        self.cursor = 0;
+        self.mode = Mode::Filter { input };
     }
 
     fn confirm_key(&mut self, kind: ConfirmKind, key: KeyEvent) {
@@ -1063,7 +1072,6 @@ impl SettingsTab {
                 }
                 self.open_node_now(idx);
             }
-            ConfirmKind::Env(c) => self.env_confirm(c),
         }
     }
 
@@ -1256,10 +1264,7 @@ impl SettingsTab {
                         format!("{:w$}{h}", "", w = *indent as usize),
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
-                    Node::Doc(d) => match d.strip_prefix(doc::PROFILE_PREFIX) {
-                        Some(p) => (format!("    {p}"), Style::default()),
-                        None => (format!("  {d}"), Style::default()),
-                    },
+                    Node::Doc(d) => (format!("  {}", display_doc(d)), Style::default()),
                     Node::Env(e) if *e == self.env_active => {
                         (format!("  {e} *"), Style::default().fg(Color::LightYellow))
                     }
@@ -1287,7 +1292,7 @@ impl SettingsTab {
         let focused = self.focus == Focus::Grid;
         let mut title = String::from(" ");
         if let Some(l) = &self.loaded {
-            title.push_str(&l.name);
+            title.push_str(&display_doc(&l.name));
             if l.dirty {
                 title.push_str(" [+]");
             }
@@ -1383,8 +1388,8 @@ impl SettingsTab {
         preview: &[String],
     ) {
         let name = match (&self.loaded, &self.env) {
-            (Some(l), _) => l.name.clone(),
-            (None, Some(d)) => format!("env {}", d.name),
+            (Some(l), _) => display_doc(&l.name),
+            (None, Some(d)) => format!("profile {}", d.name),
             _ => String::new(),
         };
         let block = Block::default()
@@ -1460,7 +1465,7 @@ impl SettingsTab {
                     Mode::EnvRaw { .. } => ":w parse + save (******** keeps a secret) | :wq save + back | :q / q / Esc back",
                     Mode::History { .. } => "j/k move | Enter restore | Esc back",
                     Mode::EnvPick { .. } => "j/k move | Enter copy there | Esc cancel",
-                    _ if self.env.is_some() => "a add | Enter edit | d del | y/p | V range | S secret | v reveal | c copy | s use | I/E .env | R raw | w save",
+                    _ if self.env.is_some() => "a add | Enter edit | d del | y/p | V range | S secret | v reveal | c copy | s use | I/E .env | R raw | u history | w save",
                     _ => "Enter edit | a/A add | d del | y/p/Y yank/paste | w save | R raw | u history | / filter | ? help",
                 }
                 .to_string(),
@@ -1679,44 +1684,14 @@ impl Tab for SettingsTab {
                 buffer.render_with_focus(frame, right, true);
                 Mode::EnvRaw { buffer, masked }
             }
-            Mode::EnvEdit {
-                key,
-                hidden,
-                mut buffer,
-            } => {
-                let r = popup(right, 80, 5);
-                kludge_tab_api::overlay::clear(frame, r);
-                let [title, body] =
-                    Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(r);
-                let what = if hidden {
-                    format!(" new value for {key} (secret, hidden) | Enter set, Esc keep")
-                } else {
-                    format!(" edit {key} | Enter apply, Esc cancel")
-                };
-                frame.render_widget(
-                    Paragraph::new(Line::styled(
-                        what,
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    )),
-                    title,
-                );
-                buffer.render_with_focus(frame, body, true);
-                Mode::EnvEdit {
-                    key,
-                    hidden,
-                    buffer,
-                }
-            }
             Mode::EnvPick {
-                keys,
+                vars,
                 names,
                 cursor,
             } => {
-                self.render_env_pick(frame, right, &keys, &names, cursor);
+                self.render_env_pick(frame, right, &vars, &names, cursor);
                 Mode::EnvPick {
-                    keys,
+                    vars,
                     names,
                     cursor,
                 }
@@ -1733,81 +1708,34 @@ impl Tab for SettingsTab {
                     preview,
                 }
             }
-            Mode::Edit { path, mut buffer } => {
-                // A title row over the buffer, which draws its own border
-                // and modeline.
-                let r = popup(right, 80, 5);
-                kludge_tab_api::overlay::clear(frame, r);
-                let [title, body] =
-                    Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(r);
-                frame.render_widget(
-                    Paragraph::new(Line::styled(
-                        format!(" edit {} | Enter apply, Esc cancel", grid::describe(&path)),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    )),
-                    title,
-                );
-                buffer.render_with_focus(frame, body, true);
-                Mode::Edit { path, buffer }
+            Mode::Form { kind, form } => {
+                form.render(frame, right);
+                Mode::Form { kind, form }
             }
-            Mode::Prompt { kind, input } => {
-                let label = match &kind {
-                    PromptKind::AddKey { table } => {
-                        format!(" new key in {} ", grid::describe(table))
-                    }
-                    PromptKind::AddValue { key, .. } => {
-                        format!(" value for `{key}` (TOML: 4, true, \"x\", [1, 2]) ")
-                    }
-                    PromptKind::AddTable => " new table (a.b for nested) ".to_string(),
-                    PromptKind::Filter => " filter keys and values ".to_string(),
-                    PromptKind::Env(p) => env::prompt_label(p),
-                };
-                let shown = match &kind {
-                    PromptKind::Env(p) if env::prompt_hides_input(p) => {
-                        "*".repeat(input.chars().count())
-                    }
-                    _ => input.clone(),
-                };
+            Mode::Filter { input } => {
                 let r = popup(right, 70, 3);
                 kludge_tab_api::overlay::clear(frame, r);
                 let block = Block::default()
                     .borders(Borders::ALL)
-                    .title(label)
+                    .title(" filter keys and values | Enter keep, Esc clear ")
                     .border_style(Style::default().fg(Color::Cyan));
                 let inner = block.inner(r);
                 frame.render_widget(block, r);
-                frame.render_widget(Paragraph::new(format!("{shown}_")), inner);
-                Mode::Prompt { kind, input }
+                frame.render_widget(Paragraph::new(format!("{input}_")), inner);
+                Mode::Filter { input }
             }
             Mode::Confirm { kind, msg } => {
-                // Long messages (an import's path and counts) wrap.
-                let w = (right.width * 70 / 100).max(20).saturating_sub(2).max(1) as usize;
-                // Word wrap loses some of each line: allow a fifth more.
-                let extra = (msg.chars().count() * 6 / 5).div_ceil(w).saturating_sub(1) as u16;
-                let r = popup(right, 70, 4 + extra);
-                kludge_tab_api::overlay::clear(frame, r);
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .title(" confirm ")
-                    .border_style(Style::default().fg(Color::LightRed));
-                let inner = block.inner(r);
-                frame.render_widget(block, r);
-                frame.render_widget(
-                    Paragraph::new(vec![
-                        Line::from(msg.clone()),
-                        Line::styled(
-                            "y confirms, any other key cancels",
-                            Style::default().fg(Color::DarkGray),
-                        ),
-                    ])
-                    .wrap(Wrap { trim: false }),
-                    inner,
-                );
+                profile_grid::render_confirm(frame, right, &msg);
                 Mode::Confirm { kind, msg }
             }
-            Mode::Grid => Mode::Grid,
+            Mode::Grid => {
+                // The profile grid's own popups (add / edit forms,
+                // confirms) draw over the right pane.
+                if let Some(g) = &self.env {
+                    g.render_popup(frame, right);
+                }
+                Mode::Grid
+            }
         };
         self.mode = mode;
         self.render_status(frame, status);
@@ -1818,17 +1746,18 @@ impl Tab for SettingsTab {
             Event::Key(k) if k.kind != KeyEventKind::Release => *k,
             Event::Paste(text) => {
                 match &mut self.mode {
-                    Mode::Prompt { kind, input } => {
+                    Mode::Filter { input } => {
                         input.push_str(text.lines().next().unwrap_or(""));
-                        if matches!(kind, PromptKind::Filter) {
-                            self.filter = input.clone();
-                        }
+                        self.filter = input.clone();
                     }
-                    Mode::Raw { buffer, .. }
-                    | Mode::Edit { buffer, .. }
-                    | Mode::EnvRaw { buffer, .. }
-                    | Mode::EnvEdit { buffer, .. } => {
+                    Mode::Form { form, .. } => form.paste(text),
+                    Mode::Raw { buffer, .. } | Mode::EnvRaw { buffer, .. } => {
                         buffer.handle_event(event);
+                    }
+                    Mode::Grid => {
+                        if let Some(g) = self.env.as_mut() {
+                            g.handle_paste(text);
+                        }
                     }
                     _ => {}
                 }
@@ -1842,8 +1771,8 @@ impl Tab for SettingsTab {
         }
         match std::mem::replace(&mut self.mode, Mode::Grid) {
             Mode::Grid => self.grid_key(key),
-            Mode::Edit { path, buffer } => self.edit_key(path, buffer, key),
-            Mode::Prompt { kind, input } => self.prompt_key(kind, input, key),
+            Mode::Form { kind, form } => self.form_key(kind, form, key),
+            Mode::Filter { input } => self.filter_key(input, key),
             Mode::Confirm { kind, .. } => self.confirm_key(kind, key),
             Mode::Raw { buffer } => self.raw_key(buffer, event),
             Mode::History {
@@ -1851,38 +1780,30 @@ impl Tab for SettingsTab {
                 cursor,
                 preview,
             } => self.history_key(rows, cursor, preview, key),
-            Mode::EnvEdit {
-                key: k,
-                hidden,
-                buffer,
-            } => self.env_edit_key(k, hidden, buffer, key),
             Mode::EnvRaw { buffer, masked } => self.env_raw_key(buffer, masked, event),
             Mode::EnvPick {
-                keys,
+                vars,
                 names,
                 cursor,
-            } => self.env_pick_key(keys, names, cursor, key),
+            } => self.env_pick_key(vars, names, cursor, key),
         }
     }
 
     fn captures_input(&self) -> bool {
         !matches!(self.mode, Mode::Grid)
             || self.z_pending
-            || self.env.as_ref().is_some_and(|d| d.anchor.is_some())
+            || self.env.as_ref().is_some_and(ProfileGrid::captures_input)
     }
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
         self.pending.take()
     }
 
-    fn env_changed(&mut self, name: &str) {
-        let from_here = self.env.as_ref().is_some_and(|d| d.set_active_asked);
+    fn profile_changed(&mut self, name: &str) {
+        let from_here = std::mem::take(&mut self.set_active_asked);
         self.env_active = name.to_string();
-        if let Some(d) = self.env.as_mut() {
-            d.set_active_asked = false;
-        }
         if from_here {
-            self.set_status(format!("env:{name} is active in this session"));
+            self.set_status(format!("profile:{name} is active in this session"));
         }
     }
 
@@ -1924,12 +1845,12 @@ impl Tab for SettingsTab {
                     ("h/l", "Focus tree / grid (l or Enter in the tree opens)"),
                     (
                         "Enter",
-                        "Edit the value inline (arrays / inline tables open raw mode); on a table, fold",
+                        "Edit the value in a one-line form (arrays / inline tables open raw mode); on a table, fold",
                     ),
                     ("zc / zo / za", "Close / open / toggle the table's fold"),
                     (
                         "a",
-                        "Add a property under the current table (key, then a TOML value)",
+                        "Add a property under the current table (compact key + TOML value form)",
                     ),
                     ("A", "Add a table (a.b for nested)"),
                     ("d", "Delete the row (y to confirm)"),
@@ -1958,39 +1879,24 @@ impl Tab for SettingsTab {
                 ],
             },
             HelpSection {
-                title: "Settings - environments",
-                bindings: vec![
-                    (
-                        "a",
-                        "Add a var (key, then value; secret-looking keys are masked)",
-                    ),
-                    (
-                        "Enter",
-                        "Edit the value (a hidden secret starts empty: Esc keeps it)",
-                    ),
-                    ("d", "Delete the var, or the V range (y to confirm)"),
-                    ("y", "Yank the real value; on a V range, KEY=value lines"),
-                    (
-                        "p",
-                        "Paste: one line -> the value; .env lines -> add every pair",
-                    ),
-                    ("V", "Start / extend a range (j/k); Esc clears it"),
-                    ("S", "Toggle secret on the var or range"),
-                    ("v", "Reveal / hide the var or range (this view only)"),
-                    ("c", "Copy the var or range to another profile (picker)"),
-                    ("C / n / D", "Clone / new / delete a profile"),
-                    (
-                        "s",
-                        "Use this profile in this session (env:<name> in the tab bar)",
-                    ),
-                    ("I / E", "Import / export a .env file (path prompt)"),
-                    (
-                        "R",
-                        "Raw .env text in the vim buffer; :w parses, bad lines by number",
-                    ),
-                    ("u", "History of the profile"),
-                    ("w", "Save the profile (history kept)"),
-                ],
+                title: "Settings - profiles",
+                bindings: {
+                    let mut b: Vec<(&'static str, &'static str)> = profile_grid::HELP.to_vec();
+                    b.extend([
+                        ("c", "Copy the var or range to another profile (same part)"),
+                        (
+                            "s",
+                            "Use this profile in this session (profile:<name> in the tab bar)",
+                        ),
+                        (
+                            "R",
+                            "Raw .env text (# [http] / # [env] markers); :w parses, bad lines by number",
+                        ),
+                        ("u", "History of the profile"),
+                        ("w", "Save the profile (history kept)"),
+                    ]);
+                    b
+                },
             },
             HelpSection {
                 title: "Settings - history",
@@ -2009,10 +1915,16 @@ impl Tab for SettingsTab {
             return Some(ChatContext {
                 kind: "settings",
                 summary: format!(
-                    "Settings tab: environment profile `{}` ({} vars, {} secret){}; active in this session: {}",
+                    "Settings tab: profile `{}` ({} http vars, {} env vars, {} secret){}; active in this session: {}",
                     d.name,
-                    d.work.vars.len(),
-                    d.work.vars.iter().filter(|v| v.secret).count(),
+                    d.work.http.len(),
+                    d.work.env.len(),
+                    d.work
+                        .http
+                        .iter()
+                        .chain(d.work.env.iter())
+                        .filter(|v| v.secret)
+                        .count(),
                     if d.dirty() { " (unsaved edits)" } else { "" },
                     self.env_active
                 ),
@@ -2031,7 +1943,7 @@ impl Tab for SettingsTab {
             kind: "settings",
             summary: format!(
                 "Settings tab: config document `{}`{}{}",
-                l.name,
+                display_doc(&l.name),
                 if l.dirty { " (unsaved edits)" } else { "" },
                 row
             ),

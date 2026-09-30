@@ -16,7 +16,12 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 
 use kludge_storage::{EnvProfile, EnvStore, EnvVar, KvStore, MASK, SHARED_PROFILE};
-use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction};
+use kludge_tab_api::{
+    Attachment, ChatContext, Clip, HelpSection, ProfileGrid, SessionCtx, Tab, TabAction,
+};
+
+mod profiles;
+use profiles::{ProfFocus, ProfIo, SideView};
 
 const REQUEST_TABS: &[&str] =
     &["Params", "Headers", "Body", "Auth", "Vars", "Settings", "Scripts"];
@@ -134,7 +139,7 @@ macro_rules! slot_sync_load_body {
     };
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pane {
     Sidebar,
     Url,
@@ -522,36 +527,29 @@ pub struct Collection {
     pub vars: Vec<KvPair>,
 }
 
-/// The tab's working copy of one environment profile (the rows live in
-/// `kludge_storage::EnvStore`, shared with the Settings tab). Vars are
-/// `KvPair`s so the Vars sub-tab reuses the generic key/value editor;
-/// `enabled` is always `true` (profiles have no disabled vars).
+/// The tab's copy of one profile (the rows live in
+/// `kludge_storage::EnvStore`, shared with the Settings tab): its `http`
+/// and `env` parts as stored, and its cookie jar parsed. The sidebar's
+/// Profiles view edits a [`ProfileGrid`] of it, not this.
 #[derive(Clone, Default)]
 pub struct Env {
     pub name: String,
-    pub vars: Vec<KvPair>,
+    pub http: Vec<EnvVar>,
+    pub env: Vec<EnvVar>,
     pub cookies: Vec<StoredCookie>,
 }
 
 impl Env {
     fn from_profile(p: EnvProfile) -> Self {
         Self {
-            vars: p
-                .vars
-                .into_iter()
-                .map(|v| KvPair {
-                    key: v.key,
-                    value: v.value,
-                    enabled: true,
-                    secret: v.secret,
-                })
-                .collect(),
             cookies: p
                 .cookies
                 .into_iter()
                 .filter_map(|c| serde_json::from_value(c).ok())
                 .collect(),
             name: p.name,
+            http: p.http,
+            env: p.env,
         }
     }
 
@@ -565,18 +563,15 @@ impl Env {
     fn to_profile(&self) -> EnvProfile {
         EnvProfile {
             name: self.name.clone(),
-            vars: self
-                .vars
-                .iter()
-                .filter(|p| !p.key.is_empty())
-                .map(|p| EnvVar {
-                    key: p.key.clone(),
-                    value: p.value.clone(),
-                    secret: p.secret,
-                })
-                .collect(),
+            http: self.http.clone(),
+            env: self.env.clone(),
             cookies: self.cookie_values(),
         }
+    }
+
+    /// Every var, both parts.
+    fn all_vars(&self) -> impl Iterator<Item = &EnvVar> {
+        self.http.iter().chain(self.env.iter())
     }
 }
 
@@ -611,15 +606,8 @@ enum Prompt {
 enum KvWhich {
     Headers,
     Params,
-    Vars,
     Form,
     CollectionVars,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum VarsScope {
-    Env,
-    Collection,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -836,26 +824,42 @@ pub struct HttpTab {
     envs: Vec<Env>,
     active_env: Option<usize>,
     env_store: EnvStore,
-    /// This session's active profile, from `Tab::env_changed` (the shell
-    /// owns it: one per session, not per server).
+    /// This session's active profile, from `Tab::profile_changed` (the
+    /// shell owns it: one per session, not per server).
     env_active: String,
-    /// Set by the first `env_changed`: until then nothing is loaded.
+    /// Set by the first `profile_changed`: until then nothing is loaded.
     env_ready: bool,
     /// An off-thread `EnvStore::load_all`, tagged with `env_writes` at
     /// the time it started.
     env_rx: Option<mpsc::Receiver<EnvLoad>>,
-    /// A load is wanted but can't merge yet (one in flight, or a Vars
-    /// cell being edited).
+    /// A load is wanted but can't merge yet (one in flight).
     env_reload_wanted: bool,
     /// Profile writes made by this tab; a load that started before the
     /// latest one is stale.
     env_writes: u64,
     /// `kludge_storage::env_generation()` last acted on.
     env_gen: u64,
-    /// The `E` environment picker: `Some(cursor)` while open.
-    env_picker: Option<usize>,
-    /// Posted for the shell (`TabAction::SetEnv`).
+    /// Posted for the shell (`TabAction::SetProfile`).
     pending: Option<TabAction>,
+    /// The session this tab belongs to: its scripts get
+    /// `SessionCtx::child_env` (the active profile's `env` part).
+    ctx: SessionCtx,
+
+    /// The sidebar's top tabs: `Collections | Profiles` (`H` / `L`).
+    side_view: SideView,
+    /// In the Profiles view: the list or the grid below it has the keys.
+    prof_focus: ProfFocus,
+    /// The Profiles list's cursor (an index into `envs`).
+    prof_cursor: usize,
+    /// The profile under `prof_cursor`, in the shared grid.
+    prof_grid: Option<ProfileGrid>,
+    /// `R`: the profile's raw `.env` text in the vim buffer, drawn over
+    /// the request / response panes; the keys written as `********`.
+    prof_raw: Option<profiles::RawEdit>,
+    /// `I` / `E` file work, off the key path.
+    prof_io: Option<mpsc::Receiver<ProfIo>>,
+    /// The clipboard for the grid's `y` / `p` (tests inject one).
+    clip: Box<dyn Clip>,
 
     focused: Pane,
     edit_target: Option<EditTarget>,
@@ -881,7 +885,6 @@ pub struct HttpTab {
     response_tab: usize,
     headers_cursor: usize,
     params_cursor: usize,
-    vars_cursor: usize,
     coll_vars_cursor: usize,
     form_cursor: usize,
     auth_cursor: usize,
@@ -898,7 +901,6 @@ pub struct HttpTab {
     body_multipart: Vec<MultipartRow>,
     multipart_cursor: usize,
     auth: Auth,
-    vars_scope: VarsScope,
     timeout_ms: u64,
     follow_redirects: bool,
     max_redirects: u32,
@@ -1045,7 +1047,8 @@ enum StatusKind {
 }
 
 impl HttpTab {
-    pub fn new(kv: Arc<dyn KvStore>, rt: Handle) -> Self {
+    /// An HTTP tab over `kv`, running sends on `rt`, for the session `ctx`.
+    pub fn new(kv: Arc<dyn KvStore>, rt: Handle, ctx: &SessionCtx) -> Self {
         let collections = load_collections(&*kv);
         let expanded = vec![true; collections.len()];
         let env_store = EnvStore::new(kv.clone());
@@ -1064,8 +1067,15 @@ impl HttpTab {
             env_reload_wanted: false,
             env_writes: 0,
             env_gen: kludge_storage::env_generation(),
-            env_picker: None,
             pending: None,
+            ctx: ctx.clone(),
+            side_view: SideView::Collections,
+            prof_focus: ProfFocus::List,
+            prof_cursor: 0,
+            prof_grid: None,
+            prof_raw: None,
+            prof_io: None,
+            clip: Box::new(profiles::SystemClip),
             focused: Pane::Sidebar,
             edit_target: None,
             edit_cursor: 0,
@@ -1088,7 +1098,6 @@ impl HttpTab {
             response_tab: 0,
             headers_cursor: 0,
             params_cursor: 0,
-            vars_cursor: 0,
             coll_vars_cursor: 0,
             form_cursor: 0,
             auth_cursor: 0,
@@ -1100,7 +1109,6 @@ impl HttpTab {
             body_multipart: Vec::new(),
             multipart_cursor: 0,
             auth: Auth::default(),
-            vars_scope: VarsScope::Env,
             timeout_ms: 30_000,
             follow_redirects: true,
             max_redirects: 10,
@@ -1276,13 +1284,13 @@ impl HttpTab {
             });
         match started {
             Ok(_) => self.env_rx = Some(rx),
-            Err(e) => self.set_status(format!("env load: {e}"), StatusKind::Error),
+            Err(e) => self.set_status(format!("profile load: {e}"), StatusKind::Error),
         }
     }
 
     /// Merge a finished load (from `poll`). A load older than this tab's
-    /// last write, or one landing mid-edit of a Vars cell, is dropped and
-    /// asked for again. Returns whether anything changed.
+    /// last write is dropped and asked for again. Returns whether
+    /// anything changed.
     fn merge_envs(&mut self) -> bool {
         let Some(rx) = &self.env_rx else {
             return false;
@@ -1296,14 +1304,7 @@ impl HttpTab {
             }
         };
         self.env_rx = None;
-        let editing_vars = matches!(
-            self.edit_target,
-            Some(EditTarget::KvCell {
-                which: KvWhich::Vars,
-                ..
-            })
-        );
-        if tag != self.env_writes || editing_vars {
+        if tag != self.env_writes {
             self.env_reload_wanted = true;
             return false;
         }
@@ -1311,34 +1312,16 @@ impl HttpTab {
             Ok(profiles) => {
                 self.envs = profiles.into_iter().map(Env::from_profile).collect();
                 self.resolve_active_env();
+                self.sync_prof_grid();
             }
-            Err(e) => self.set_status(format!("env load: {e}"), StatusKind::Error),
+            Err(e) => self.set_status(format!("profile load: {e}"), StatusKind::Error),
         }
         true
     }
 
     fn resolve_active_env(&mut self) {
         self.active_env = self.envs.iter().position(|e| e.name == self.env_active);
-        if let Some(p) = self.env_picker {
-            self.env_picker = Some(p.min(self.envs.len().saturating_sub(1)));
-        }
-        self.clamp_vars_cursor();
-    }
-
-    fn clamp_vars_cursor(&mut self) {
-        let len = self.active_env_len();
-        if len == 0 {
-            self.vars_cursor = 0;
-        } else if self.vars_cursor >= len {
-            self.vars_cursor = len - 1;
-        }
-    }
-
-    fn active_env_len(&self) -> usize {
-        self.active_env
-            .and_then(|i| self.envs.get(i))
-            .map(|e| e.vars.len())
-            .unwrap_or(0)
+        self.prof_cursor = self.prof_cursor.min(self.envs.len().saturating_sub(1));
     }
 
     fn save_collection(&mut self, idx: usize) -> Result<(), String> {
@@ -1351,8 +1334,8 @@ impl HttpTab {
         Ok(())
     }
 
-    /// Write profile `idx` back to the env store (vars and cookies; the
-    /// store keeps history when the vars changed).
+    /// Write profile `idx` back to the env store (both parts and cookies;
+    /// the store keeps history when the vars changed).
     fn save_env(&mut self, idx: usize) -> Result<(), String> {
         let p = self.envs[idx].to_profile();
         self.env_writes += 1;
@@ -1367,13 +1350,12 @@ impl HttpTab {
         self.env_store.set_cookies(&name, cookies)
     }
 
-    /// Keys of the active profile's secret vars, for masking.
+    /// Keys of the active profile's secret vars (either part), for masking.
     fn active_secret_keys(&self) -> std::collections::HashSet<String> {
         self.active_env
             .and_then(|i| self.envs.get(i))
             .map(|e| {
-                e.vars
-                    .iter()
+                e.all_vars()
                     .filter(|p| p.secret)
                     .map(|p| p.key.clone())
                     .collect()
@@ -1384,7 +1366,7 @@ impl HttpTab {
     fn save_active_env(&mut self) {
         let Some(i) = self.active_env else { return };
         if let Err(e) = self.save_env(i) {
-            self.set_status(format!("env save failed: {e}"), StatusKind::Error);
+            self.set_status(format!("profile save failed: {e}"), StatusKind::Error);
         }
     }
 
@@ -1659,39 +1641,6 @@ impl HttpTab {
         );
     }
 
-    /// `E`: the environment picker over every profile in the store.
-    fn open_env_picker(&mut self) {
-        if self.envs.is_empty() {
-            self.set_status(
-                "no environment profiles - press 'v' to create one".into(),
-                StatusKind::Info,
-            );
-            return;
-        }
-        self.env_picker = Some(self.active_env.unwrap_or(0));
-    }
-
-    fn env_picker_key(&mut self, code: KeyCode) {
-        let Some(cur) = self.env_picker else { return };
-        let n = self.envs.len();
-        match code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('E') => self.env_picker = None,
-            KeyCode::Char('j') | KeyCode::Down if n > 0 => {
-                self.env_picker = Some((cur + 1).min(n - 1))
-            }
-            KeyCode::Char('k') | KeyCode::Up => self.env_picker = Some(cur.saturating_sub(1)),
-            KeyCode::Enter | KeyCode::Char('l') => {
-                self.env_picker = None;
-                if let Some(e) = self.envs.get(cur) {
-                    let name = e.name.clone();
-                    self.pending = Some(TabAction::SetEnv(name.clone()));
-                    self.set_status(format!("env: {name} (this session)"), StatusKind::Info);
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn start_rename(&mut self) {
         let Some(row) = self.cursor_row() else { return };
         let (target, current_name) = match row {
@@ -1832,8 +1781,7 @@ impl HttpTab {
                 }
                 self.envs.push(Env {
                     name: name.clone(),
-                    vars: Vec::new(),
-                    cookies: Vec::new(),
+                    ..Env::default()
                 });
                 let idx = self.envs.len() - 1;
                 if let Err(e) = self.save_env(idx) {
@@ -1841,10 +1789,12 @@ impl HttpTab {
                     self.envs.pop();
                     return;
                 }
+                self.prof_cursor = idx;
+                self.sync_prof_grid();
                 // Active for this session: the shell stores it and calls
-                // `env_changed` back.
-                self.pending = Some(TabAction::SetEnv(name.clone()));
-                self.set_status(format!("env: {name} (new profile)"), StatusKind::Info);
+                // `profile_changed` back.
+                self.pending = Some(TabAction::SetProfile(name.clone()));
+                self.set_status(format!("profile:{name} (new)"), StatusKind::Info);
             }
             Prompt::Rename { input, target } => {
                 let new_name = input.trim().to_string();
@@ -1975,8 +1925,8 @@ impl HttpTab {
             return;
         }
 
-        if self.env_picker.is_some() {
-            self.env_picker_key(key.code);
+        if self.prof_raw.is_some() {
+            self.prof_raw_key(event);
             return;
         }
 
@@ -2026,6 +1976,15 @@ impl HttpTab {
             }
         }
 
+        // The sidebar's Profiles view owns its keys first: its grid binds
+        // `S`, `I`, `E`, `y`, `p`, `v`, ... which mean other things here.
+        if self.focused == Pane::Sidebar
+            && self.side_view == SideView::Profiles
+            && self.profiles_key(*key)
+        {
+            return;
+        }
+
         match key.code {
             KeyCode::Char(']') => self.cycle_focus(true),
             KeyCode::Char('[') => self.cycle_focus(false),
@@ -2040,7 +1999,8 @@ impl HttpTab {
             KeyCode::Char('s') => self.send_request(),
             KeyCode::Char('A') => self.start_new_collection(),
             KeyCode::Char('v') => self.start_new_env(),
-            KeyCode::Char('E') => self.open_env_picker(),
+            // `E` from anywhere: the sidebar's Profiles view.
+            KeyCode::Char('E') => self.focus_profiles(),
             KeyCode::Char('I') => self.import_curl_from_clipboard(),
             KeyCode::Char('\'') => self.open_history(),
             // Copy current URL (or pieces of it). `Y` is a one-key
@@ -2078,6 +2038,7 @@ impl HttpTab {
             KeyCode::Char('a') => self.start_new_request(),
             KeyCode::Char('r') => self.start_rename(),
             KeyCode::Char('d') => self.dd_pending = true,
+            KeyCode::Char('H') | KeyCode::Char('L') => self.toggle_side_view(),
             // `Enter` / `l` — load in the current slot (in-place
             // replace of the live state). `Shift+Enter` (where the
             // terminal reports it) and `o` — open the selected
@@ -2136,7 +2097,6 @@ impl HttpTab {
         match which {
             KvWhich::Headers => self.headers.len(),
             KvWhich::Params => self.params.len(),
-            KvWhich::Vars => self.active_env_len(),
             KvWhich::Form => self.body_form.len(),
             KvWhich::CollectionVars => self.active_collection_vars_len(),
         }
@@ -2146,7 +2106,6 @@ impl HttpTab {
         match which {
             KvWhich::Headers => self.headers_cursor,
             KvWhich::Params => self.params_cursor,
-            KvWhich::Vars => self.vars_cursor,
             KvWhich::Form => self.form_cursor,
             KvWhich::CollectionVars => self.coll_vars_cursor,
         }
@@ -2156,7 +2115,6 @@ impl HttpTab {
         match which {
             KvWhich::Headers => self.headers_cursor = c,
             KvWhich::Params => self.params_cursor = c,
-            KvWhich::Vars => self.vars_cursor = c,
             KvWhich::Form => self.form_cursor = c,
             KvWhich::CollectionVars => self.coll_vars_cursor = c,
         }
@@ -2250,22 +2208,6 @@ impl HttpTab {
                 });
                 self.dirty = true;
             }
-            KvWhich::Vars => {
-                let Some(i) = self.active_env else {
-                    self.set_status(
-                        "no active env - press 'v' to create one".into(),
-                        StatusKind::Info,
-                    );
-                    return;
-                };
-                self.envs[i].vars.push(KvPair::new());
-                self.vars_cursor = self.envs[i].vars.len() - 1;
-                self.start_edit(EditTarget::KvCell {
-                    which,
-                    row: self.vars_cursor,
-                    column: KvColumn::Key,
-                });
-            }
             KvWhich::Form => {
                 self.body_form.push(KvPair::new());
                 self.form_cursor = self.body_form.len() - 1;
@@ -2313,10 +2255,7 @@ impl HttpTab {
         let which = match REQUEST_TABS[self.request_tab] {
             "Headers" => KvWhich::Headers,
             "Params" => KvWhich::Params,
-            "Vars" => match self.vars_scope {
-                VarsScope::Env => KvWhich::Vars,
-                VarsScope::Collection => KvWhich::CollectionVars,
-            },
+            "Vars" => KvWhich::CollectionVars,
             "Body" if self.body_kind == BodyKind::Form => KvWhich::Form,
             _ => return,
         };
@@ -2339,13 +2278,6 @@ impl HttpTab {
                 if self.params_cursor >= self.params.len() {
                     self.params_cursor = self.params.len().saturating_sub(1);
                 }
-            }
-            KvWhich::Vars => {
-                if let Some(i) = self.active_env {
-                    self.envs[i].vars.remove(cur);
-                    self.save_active_env();
-                }
-                self.clamp_vars_cursor();
             }
             KvWhich::Form => {
                 self.body_form.remove(cur);
@@ -2381,13 +2313,6 @@ impl HttpTab {
                     self.dirty = true;
                 }
             }
-            KvWhich::Vars => {
-                let _ = row;
-                self.set_status(
-                    "profile vars are always on - dd deletes; S in Settings marks a secret".into(),
-                    StatusKind::Info,
-                );
-            }
             KvWhich::Form => {
                 if let Some(p) = self.body_form.get_mut(row) {
                     p.enabled = !p.enabled;
@@ -2405,19 +2330,10 @@ impl HttpTab {
         }
     }
 
+    /// The Vars sub-tab: the collection's vars (profiles live in the
+    /// sidebar's Profiles view since v3.11).
     fn handle_vars_normal(&mut self, code: KeyCode) {
-        if matches!(code, KeyCode::Char('t') | KeyCode::Char('T')) {
-            self.vars_scope = match self.vars_scope {
-                VarsScope::Env => VarsScope::Collection,
-                VarsScope::Collection => VarsScope::Env,
-            };
-            return;
-        }
-        let which = match self.vars_scope {
-            VarsScope::Env => KvWhich::Vars,
-            VarsScope::Collection => KvWhich::CollectionVars,
-        };
-        self.handle_kv_normal(which, code);
+        self.handle_kv_normal(KvWhich::CollectionVars, code);
     }
 
     fn handle_settings_normal(&mut self, code: KeyCode) {
@@ -2783,7 +2699,7 @@ impl HttpTab {
                 .envs
                 .iter()
                 .find(|e| e.name == SHARED_PROFILE)
-                .is_some_and(|e| e.vars.iter().any(|p| p.secret && p.key == name));
+                .is_some_and(|e| e.all_vars().any(|p| p.secret && p.key == name));
         if secret && value.is_some() {
             value = Some(MASK.to_string());
         }
@@ -2878,10 +2794,6 @@ impl HttpTab {
         let pair = match which {
             KvWhich::Headers => self.headers.get(row),
             KvWhich::Params => self.params.get(row),
-            KvWhich::Vars => self
-                .active_env
-                .and_then(|i| self.envs.get(i))
-                .and_then(|e| e.vars.get(row)),
             KvWhich::Form => self.body_form.get(row),
             KvWhich::CollectionVars => self
                 .active_collection_idx()
@@ -2903,10 +2815,6 @@ impl HttpTab {
         let pair = match which {
             KvWhich::Headers => self.headers.get_mut(row),
             KvWhich::Params => self.params.get_mut(row),
-            KvWhich::Vars => {
-                let i = self.active_env?;
-                self.envs.get_mut(i).and_then(|e| e.vars.get_mut(row))
-            }
             KvWhich::Form => self.body_form.get_mut(row),
             KvWhich::CollectionVars => {
                 let i = self.active_collection_idx()?;
@@ -3143,21 +3051,10 @@ impl HttpTab {
 
     fn edit_kv_cell(&mut self, which: KvWhich, row: usize, column: KvColumn, code: KeyCode) {
         match code {
-            KeyCode::Esc => {
+            KeyCode::Esc | KeyCode::Enter => {
                 self.edit_target = None;
-                match which {
-                    KvWhich::Vars => self.save_active_env(),
-                    KvWhich::CollectionVars => self.save_active_collection_vars(),
-                    _ => {}
-                }
-                return;
-            }
-            KeyCode::Enter => {
-                self.edit_target = None;
-                match which {
-                    KvWhich::Vars => self.save_active_env(),
-                    KvWhich::CollectionVars => self.save_active_collection_vars(),
-                    _ => {}
+                if which == KvWhich::CollectionVars {
+                    self.save_active_collection_vars();
                 }
                 return;
             }
@@ -3175,7 +3072,7 @@ impl HttpTab {
             }
             _ => {}
         }
-        let dirty_track = !matches!(which, KvWhich::Vars | KvWhich::CollectionVars);
+        let dirty_track = which != KvWhich::CollectionVars;
         let cursor = self.edit_cursor;
         let buf: Option<&mut String> = match which {
             KvWhich::Headers => self.headers.get_mut(row).map(|p| match column {
@@ -3185,14 +3082,6 @@ impl HttpTab {
             KvWhich::Params => self.params.get_mut(row).map(|p| match column {
                 KvColumn::Key => &mut p.key,
                 KvColumn::Value => &mut p.value,
-            }),
-            KvWhich::Vars => self.active_env.and_then(|i| {
-                self.envs.get_mut(i).and_then(|e| {
-                    e.vars.get_mut(row).map(|p| match column {
-                        KvColumn::Key => &mut p.key,
-                        KvColumn::Value => &mut p.value,
-                    })
-                })
             }),
             KvWhich::Form => self.body_form.get_mut(row).map(|p| match column {
                 KvColumn::Key => &mut p.key,
@@ -3422,13 +3311,16 @@ impl HttpTab {
         }
     }
 
-    /// The active profile's vars over the `shared` profile's (when one
-    /// exists): `{{KEY}}` falls back to `shared`.
+    /// The profile vars `{{KEY}}` sees, lowest first so later wins: the
+    /// `shared` profile's `env` then `http` part (when it exists and isn't
+    /// the active one), then the active profile's `env` then `http` part.
+    /// So `http` beats `env`, and the active profile beats `shared`.
     fn active_env_vars_map(&self) -> BTreeMap<String, String> {
         let vars = |e: &Env| {
-            e.vars
+            e.env
                 .iter()
-                .filter(|p| p.enabled && !p.key.is_empty())
+                .chain(e.http.iter())
+                .filter(|p| !p.key.is_empty())
                 .map(|p| (p.key.clone(), p.value.clone()))
                 .collect::<Vec<_>>()
         };
@@ -3445,7 +3337,8 @@ impl HttpTab {
     }
 
     /// `text` with every `{{KEY}}` resolved the way a send would
-    /// (collection vars, then `shared`, then the active profile).
+    /// (collection vars, then `shared`, then the active profile; `http`
+    /// before `env` within each).
     pub fn resolve_vars(&self, text: &str) -> String {
         apply_vars(text, &self.merged_vars_map())
     }
@@ -3721,12 +3614,13 @@ impl HttpTab {
         let follow_redirects = self.follow_redirects;
         let max_redirects = self.max_redirects;
         let body_variables = self.body_variables.clone();
+        let child_env = self.ctx.child_env();
         self.rt.spawn(async move {
             run_send_pipeline(
                 tx, method, url_raw, headers, params, body, body_kind, body_content_type,
                 body_variables, body_form, body_multipart, auth, cookies_to_send, timeout_ms,
                 follow_redirects, max_redirects, env_name, env_vars, pre_script,
-                post_script,
+                post_script, child_env,
             )
             .await;
         });
@@ -4138,18 +4032,21 @@ impl HttpTab {
         let Some(i) = self.active_env else { return };
         let Some(env) = self.envs.get_mut(i) else { return };
         for (k, v) in updates {
-            if let Some(p) = env.vars.iter_mut().find(|p| p.key == k) {
-                p.value = v;
+            // Where the key lives (`http` first, as `{{KEY}}` reads it);
+            // a new key goes to `http`.
+            let vars = if env.http.iter().any(|p| p.key == k) || !env.env.iter().any(|p| p.key == k)
+            {
+                &mut env.http
             } else {
-                env.vars.push(KvPair {
-                    secret: kludge_storage::is_secret_key(&k),
-                    key: k,
-                    value: v,
-                    enabled: true,
-                });
+                &mut env.env
+            };
+            match vars.iter_mut().find(|p| p.key == k) {
+                Some(p) => p.value = v,
+                None => vars.push(EnvVar::new(&k, &v)),
             }
         }
         self.save_active_env();
+        self.sync_prof_grid();
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
@@ -4272,7 +4169,8 @@ impl Tab for HttpTab {
     fn captures_input(&self) -> bool {
         self.edit_target.is_some()
             || self.prompt.is_some()
-            || self.env_picker.is_some()
+            || self.prof_raw.is_some()
+            || self.profiles_capture()
             || self.ws_session.as_ref().map(|s| s.editing).unwrap_or(false)
     }
 
@@ -4288,10 +4186,7 @@ impl Tab for HttpTab {
     /// re-resolve it, and re-read the profiles off-thread on the next
     /// `poll` - which runs only while this tab is in front, so a session
     /// that never opens HTTP never reads them.
-    fn env_changed(&mut self, name: &str) {
-        if self.env_active != name {
-            self.vars_cursor = 0;
-        }
+    fn profile_changed(&mut self, name: &str) {
         self.env_active = name.to_string();
         self.env_ready = true;
         self.resolve_active_env();
@@ -4307,6 +4202,7 @@ impl Tab for HttpTab {
         let oauth = self.drain_oauth();
         let ws = self.drain_ws();
         let env = self.merge_envs();
+        let prof = self.drain_prof_io();
         // Another session (or the Settings tab, or a CLI import through
         // the server) wrote a profile: re-read. Nothing loads before the
         // shell has named this session's profile.
@@ -4315,7 +4211,7 @@ impl Tab for HttpTab {
         {
             self.refresh_envs();
         }
-        send || oauth || ws || env
+        send || oauth || ws || env || prof
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
@@ -4337,6 +4233,7 @@ impl Tab for HttpTab {
             Layout::horizontal([Constraint::Percentage(25), Constraint::Fill(1)]).split(body);
 
         self.render_sidebar(frame, cols[0]);
+        let right_area = cols[1];
 
         let right = Layout::vertical([
             Constraint::Length(1),   // slot bar
@@ -4352,6 +4249,11 @@ impl Tab for HttpTab {
         self.render_request_pane(frame, right[2]);
         self.render_response_status(frame, right[3]);
         self.render_response_pane(frame, right[4]);
+        // `R` in the Profiles view: the raw `.env` buffer over the
+        // request / response panes (not an overlay: no popup clear).
+        if let Some((buffer, _)) = self.prof_raw.as_mut() {
+            buffer.render_with_focus(frame, right_area, true);
+        }
 
         if let Some(footer_area) = footer {
             self.render_footer(frame, footer_area);
@@ -4360,8 +4262,9 @@ impl Tab for HttpTab {
         if self.history_open {
             self.render_history_overlay(frame, area);
         }
-        if let Some(cur) = self.env_picker {
-            self.render_env_picker(frame, area, cur);
+        // The profile grid's forms and confirms, centred on the tab.
+        if let Some(g) = &self.prof_grid {
+            g.render_popup(frame, area);
         }
     }
 
@@ -4375,6 +4278,17 @@ impl Tab for HttpTab {
         // Outside edit mode, pastes are silently dropped (a feature:
         // a stray paste in browse mode won't disturb the cursor).
         if let Event::Paste(text) = event {
+            if let Some((buffer, _)) = self.prof_raw.as_mut() {
+                buffer.handle_event(event);
+                return;
+            }
+            if self
+                .prof_grid
+                .as_mut()
+                .is_some_and(|g| g.handle_paste(text))
+            {
+                return;
+            }
             self.insert_pasted_text(text);
             return;
         }
@@ -4436,12 +4350,20 @@ impl Tab for HttpTab {
             ("s", "send"),
             ("S", "save"),
             ("A", "+coll"),
-            ("v", "+env"),
-            ("E", "pick env"),
+            ("v", "+profile"),
+            ("E", "profiles"),
             ("Y/y...", "yank url/parts"),
         ];
         match self.focused {
+            Pane::Sidebar if self.side_view == SideView::Profiles => {
+                v.push(("H/L", "collections/profiles"));
+                v.push(("j/k", "nav"));
+                v.push(("Enter", "use here"));
+                v.push(("l", "edit vars"));
+                v.push(("w", "save"));
+            }
             Pane::Sidebar => {
+                v.push(("H/L", "collections/profiles"));
                 v.push(("j/k", "nav"));
                 v.push(("Enter/o", "open"));
                 v.push(("a", "+req"));
@@ -4545,7 +4467,7 @@ impl Tab for HttpTab {
             .unwrap_or_else(|| "(unsaved)".into());
 
         let summary = format!(
-            "HTTP | {} {} | req: {} | env: {}",
+            "HTTP | {} {} | req: {} | profile: {}",
             METHODS[self.method_idx],
             if self.url.is_empty() { "(no url)" } else { self.url.as_str() },
             current_label,
@@ -4558,7 +4480,7 @@ impl Tab for HttpTab {
             "headers": self.headers.iter().filter(|h| h.enabled).map(|h| (h.key.clone(), h.value.clone())).collect::<Vec<_>>(),
             "params": self.params.iter().filter(|p| p.enabled).map(|p| (p.key.clone(), p.value.clone())).collect::<Vec<_>>(),
             "body": self.body,
-            "env": env_name,
+            "profile": env_name,
         });
 
         let mut attachments = vec![Attachment::Json {
@@ -4594,8 +4516,8 @@ impl Tab for HttpTab {
                     ("s", "Send request"),
                     ("S", "Save current request"),
                     ("A", "New collection"),
-                    ("v", "New environment profile (active in this session)"),
-                    ("E", "Pick this session's environment profile"),
+                    ("v", "New profile (active in this session)"),
+                    ("E", "Focus the sidebar's Profiles view"),
                     ("I", "Import curl from clipboard"),
                     ("Y", "Yank full URL to clipboard"),
                     ("yh / yp / yq / yy", "Yank host / path / query / full URL"),
@@ -4612,7 +4534,34 @@ impl Tab for HttpTab {
                     ("a", "New request in cursor's collection"),
                     ("r", "Rename selection"),
                     ("dd", "Delete selection (with confirm)"),
+                    ("H / L", "Switch the sidebar: Collections | Profiles"),
                 ],
+            },
+            HelpSection {
+                title: "HTTP - sidebar profiles",
+                bindings: {
+                    let mut b: Vec<(&'static str, &'static str)> = vec![
+                        ("j / k", "(list) Move between profiles (* = active here)"),
+                        (
+                            "Enter",
+                            "(list) Use the profile in this session (profile:<name>)",
+                        ),
+                        (
+                            "l / Right",
+                            "(list) Edit the profile's vars in the grid below",
+                        ),
+                        ("n", "(list) New profile"),
+                        ("h / Left", "(grid) Back to the list"),
+                        ("w", "Save the profile's edits (history kept)"),
+                        ("r", "Revert unsaved edits"),
+                        (
+                            "R",
+                            "Raw .env text (# [http] / # [env]); :w parses and saves",
+                        ),
+                    ];
+                    b.extend(kludge_tab_api::profile_grid::HELP.iter().copied());
+                    b
+                },
             },
             HelpSection {
                 title: "HTTP - URL bar",
@@ -4661,7 +4610,7 @@ impl Tab for HttpTab {
                 ],
             },
             HelpSection {
-                title: "HTTP - env vars",
+                title: "HTTP - variables",
                 bindings: vec![
                     (
                         "{{name}}",
@@ -4669,16 +4618,12 @@ impl Tab for HttpTab {
                     ),
                     (
                         "{{name}} order",
-                        "collection vars < `shared` profile < active profile",
+                        "collection vars < `shared` profile < active profile; http part before env",
                     ),
-                    ("v", "Create a new environment profile"),
+                    ("Vars sub-tab", "The collection's vars (a / dd / e)"),
                     (
-                        "E",
-                        "Pick this session's profile (shared with Settings, env:<name> in the tab bar)",
-                    ),
-                    (
-                        "Vars sub-tab",
-                        "a / dd / e - edit the active profile in place; secrets show ********",
+                        "Profiles",
+                        "The sidebar's Profiles view (E, or H/L in the sidebar); shared with Settings",
                     ),
                 ],
             },
@@ -4696,15 +4641,18 @@ impl Tab for HttpTab {
 }
 
 impl HttpTab {
-    fn render_sidebar(&self, frame: &mut Frame, area: Rect) {
-        let (border_color, title_color) = pane_colors(self.focused == Pane::Sidebar);
-        let title = Span::styled(" Collections ", Style::default().fg(title_color));
+    fn render_sidebar(&mut self, frame: &mut Frame, area: Rect) {
+        let (border_color, _) = pane_colors(self.focused == Pane::Sidebar);
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(title)
+            .title(self.side_tabs_title())
             .border_style(Style::default().fg(border_color));
         let inner = block.inner(area);
         frame.render_widget(block, area);
+        if self.side_view == SideView::Profiles {
+            self.render_profiles(frame, inner);
+            return;
+        }
 
         let split = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
         let list_area = split[0];
@@ -4753,21 +4701,13 @@ impl HttpTab {
             _ => "(none)",
         };
         let env_line = Line::from(vec![
-            Span::styled("env: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("profile: ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 env_label.to_string(),
                 Style::default().fg(Color::LightYellow).bold(),
             ),
             Span::styled(
-                format!(
-                    "  {}/{}",
-                    self.active_env.map(|i| i + 1).unwrap_or(0),
-                    self.envs.len()
-                ),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled(
-                "  E:pick  v:new",
+                "  E:profiles",
                 Style::default().fg(Color::DarkGray).italic(),
             ),
         ]);
@@ -4983,10 +4923,6 @@ impl HttpTab {
         let pairs: &[KvPair] = match which {
             KvWhich::Headers => &self.headers,
             KvWhich::Params => &self.params,
-            KvWhich::Vars => match self.active_env {
-                Some(i) if i < self.envs.len() => &self.envs[i].vars,
-                _ => return self.render_no_active_env(frame, area),
-            },
             KvWhich::Form => &self.body_form,
             KvWhich::CollectionVars => match self.active_collection_idx() {
                 Some(i) if i < self.collections.len() => &self.collections[i].vars,
@@ -5077,14 +5013,6 @@ impl HttpTab {
             };
             let val_text = if p.value.is_empty() && !editing_val {
                 "(value)".into()
-            } else if p.secret && which == KvWhich::Vars {
-                // A profile secret never reaches the screen: masked in
-                // the table, one `*` per character while it is typed.
-                if editing_val {
-                    "*".repeat(p.value.chars().count())
-                } else {
-                    MASK.to_string()
-                }
             } else {
                 p.value.clone()
             };
@@ -5250,72 +5178,9 @@ impl HttpTab {
         frame.render_widget(p, area);
     }
 
-    fn render_no_active_env(&self, frame: &mut Frame, area: Rect) {
-        let lines = vec![Line::from(Span::styled(
-            "(no active env - press 'v' to create, 'E' to pick)",
-            Style::default().fg(Color::DarkGray).italic(),
-        ))];
-        frame.render_widget(Paragraph::new(lines), area);
-    }
-
+    /// The Vars sub-tab: the collection's vars.
     fn render_vars(&self, frame: &mut Frame, area: Rect) {
-        // Top: scope selector — Env vs Collection. `t` cycles.
-        let split =
-            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
-        let scope_line = self.vars_scope_selector_line();
-        frame.render_widget(Paragraph::new(scope_line), split[0]);
-
-        match self.vars_scope {
-            VarsScope::Env => self.render_env_vars(frame, split[1]),
-            VarsScope::Collection => self.render_collection_vars(frame, split[1]),
-        }
-    }
-
-    fn vars_scope_selector_line(&self) -> Line<'static> {
-        let mut spans = vec![Span::styled(
-            "scope:  ",
-            Style::default().fg(Color::DarkGray),
-        )];
-        for (label, active) in [
-            ("Env", self.vars_scope == VarsScope::Env),
-            ("Collection", self.vars_scope == VarsScope::Collection),
-        ] {
-            let style = if active {
-                Style::default().fg(Color::Black).bg(Color::LightYellow).bold()
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            spans.push(Span::styled(format!(" {label} "), style));
-            spans.push(Span::raw("  "));
-        }
-        spans.push(Span::styled(
-            "(`t` toggles)",
-            Style::default().fg(Color::DarkGray).italic(),
-        ));
-        Line::from(spans)
-    }
-
-    fn render_env_vars(&self, frame: &mut Frame, area: Rect) {
-        let Some(i) = self.active_env else {
-            return self.render_no_active_env(frame, area);
-        };
-        if i >= self.envs.len() {
-            return self.render_no_active_env(frame, area);
-        }
-        let header = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
-        let title = Line::from(vec![
-            Span::styled("env: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                self.envs[i].name.clone(),
-                Style::default().fg(Color::LightYellow).bold(),
-            ),
-            Span::styled(
-                "    (profile vars | shared with Settings; secrets masked)",
-                Style::default().fg(Color::DarkGray).italic(),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(title), header[0]);
-        self.render_kv_table(frame, header[1], KvWhich::Vars);
+        self.render_collection_vars(frame, area);
     }
 
     fn render_collection_vars(&self, frame: &mut Frame, area: Rect) {
@@ -5338,7 +5203,7 @@ impl HttpTab {
                 Style::default().fg(Color::Cyan).bold(),
             ),
             Span::styled(
-                "    (collection vars | env vars override on conflict)",
+                "    (collection vars | profile vars override; profiles: E)",
                 Style::default().fg(Color::DarkGray).italic(),
             ),
         ]);
@@ -5896,57 +5761,6 @@ impl HttpTab {
         frame.render_widget(Paragraph::new(line), area);
     }
 
-    /// The `E` picker: every profile in the env store, this session's
-    /// active one marked. Names and var counts only - never a value.
-    fn render_env_picker(&self, frame: &mut Frame, area: Rect, cur: usize) {
-        let w = 44.min(area.width);
-        let h = (self.envs.len() as u16 + 3).min(area.height).max(4);
-        let popup = Rect::new(
-            area.x + area.width.saturating_sub(w) / 2,
-            area.y + area.height.saturating_sub(h) / 3,
-            w,
-            h,
-        );
-        kludge_tab_api::overlay::clear(frame, popup);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::LightYellow))
-            .title(" environment | Enter use, Esc close ");
-        let inner = block.inner(popup);
-        frame.render_widget(block, popup);
-        let lines: Vec<Line> = self
-            .envs
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let mark = if e.name == self.env_active { "*" } else { " " };
-                let secrets = e.vars.iter().filter(|p| p.secret).count();
-                let text = format!(
-                    "{mark} {:<16} {:>3} vars{}",
-                    e.name,
-                    e.vars.len(),
-                    if secrets > 0 {
-                        format!(", {secrets} secret")
-                    } else {
-                        String::new()
-                    }
-                );
-                let style = if i == cur {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::LightYellow)
-                        .bold()
-                } else if e.name == self.env_active {
-                    Style::default().fg(Color::LightYellow)
-                } else {
-                    Style::default()
-                };
-                Line::styled(text, style)
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(lines), inner);
-    }
-
     fn render_history_overlay(&self, frame: &mut Frame, area: Rect) {
         let w = area.width.saturating_mul(3) / 4;
         let h = area.height.saturating_mul(3) / 4;
@@ -6046,13 +5860,13 @@ impl HttpTab {
         let env = self.active_env.and_then(|i| self.envs.get(i));
         let Some(env) = env else {
             return vec![Line::from(Span::styled(
-                "(no active env - press 'v' to create one)",
+                "(no active profile - E picks one, v creates one)",
                 Style::default().fg(Color::DarkGray).italic(),
             ))];
         };
         if env.cookies.is_empty() {
             return vec![Line::from(Span::styled(
-                "(no cookies in this env's jar)",
+                "(no cookies in this profile's jar)",
                 Style::default().fg(Color::DarkGray).italic(),
             ))];
         }
@@ -6067,7 +5881,7 @@ impl HttpTab {
         let mut lines: Vec<Line<'static>> = Vec::new();
         lines.push(Line::from(vec![
             Span::styled(
-                format!(" jar | env: {} | {} cookie(s) ", env.name, env.cookies.len()),
+                format!(" jar | profile: {} | {} cookie(s) ", env.name, env.cookies.len()),
                 Style::default().fg(Color::Black).bg(Color::LightMagenta).bold(),
             ),
         ]));
@@ -7440,6 +7254,7 @@ async fn run_send_pipeline(
     env_vars: BTreeMap<String, String>,
     pre_script: Option<ScriptSpec>,
     post_script: Option<ScriptSpec>,
+    child_env: Vec<(String, String)>,
 ) {
     let mut state = WorkingState {
         method,
@@ -7459,7 +7274,7 @@ async fn run_send_pipeline(
     let pre_log = if let Some(spec) = pre_script {
         let lang = spec.lang;
         let ctx = build_pre_context(&env_name, &env_vars, &state);
-        let raw = run_script_async(spec, ctx).await;
+        let raw = run_script_async(spec, ctx, child_env.clone()).await;
         let mut out = ScriptOutput {
             ran: true,
             lang: Some(lang),
@@ -7503,7 +7318,7 @@ async fn run_send_pipeline(
                 let lang = spec.lang;
                 let ctx =
                     build_post_context(&env_name, &env_vars, &state, status, &headers, &body);
-                let raw = run_script_async(spec, ctx).await;
+                let raw = run_script_async(spec, ctx, child_env.clone()).await;
                 let mut out = ScriptOutput {
                     ran: true,
                     lang: Some(lang),
@@ -7835,13 +7650,20 @@ struct RawScriptOutput {
     status: i32,
 }
 
-async fn run_script_async(spec: ScriptSpec, ctx_json: String) -> RawScriptOutput {
+async fn run_script_async(
+    spec: ScriptSpec,
+    ctx_json: String,
+    child_env: Vec<(String, String)>,
+) -> RawScriptOutput {
     use std::process::Stdio;
     let (program, flag) = match spec.lang {
         ScriptLang::Js => ("node", "-e"),
         ScriptLang::Python => ("python3", "-c"),
     };
-    let result = tokio::process::Command::new(program)
+    let mut cmd = tokio::process::Command::new(program);
+    // The session's profile env first; `KLUDGE_CTX` is ours.
+    kludge_tab_api::apply_env(cmd.as_std_mut(), &child_env);
+    let result = cmd
         .arg(flag)
         .arg(&spec.code)
         .env("KLUDGE_CTX", &ctx_json)
@@ -8083,7 +7905,7 @@ mod var_hover_tests {
 #[cfg(test)]
 mod poll_tests {
     use super::*;
-    use kludge_storage::StorageResult;
+    use kludge_storage::{Section, StorageResult};
     use ratatui::{Terminal, backend::TestBackend};
 
     struct FakeKv;
@@ -8119,7 +7941,11 @@ mod poll_tests {
     }
 
     fn tab_with_queued_oauth(rt: &tokio::runtime::Runtime) -> HttpTab {
-        let mut t = HttpTab::new(Arc::new(FakeKv), rt.handle().clone());
+        let mut t = HttpTab::new(
+            Arc::new(FakeKv),
+            rt.handle().clone(),
+            &SessionCtx::default(),
+        );
         let (tx, rx) = mpsc::channel();
         tx.send(OAuthMsg::Error("denied".into())).unwrap();
         t.oauth_rx = Some(rx);
@@ -8218,53 +8044,129 @@ mod poll_tests {
         }
     }
 
-    /// The env view masks a secret, the `{{var}}` hover says `********`,
-    /// and a send still resolves the real value; a script's env update
-    /// and a cookie write go back to the store.
+    fn screen(t: &mut HttpTab, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| t.render(f, f.area())).unwrap();
+        let b = term.backend().buffer();
+        (0..b.area.height)
+            .map(|y| {
+                (0..b.area.width)
+                    .map(|x| b[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    fn key(t: &mut HttpTab, c: KeyCode) {
+        t.handle_event(&Event::Key(crossterm::event::KeyEvent::new(
+            c,
+            crossterm::event::KeyModifiers::NONE,
+        )))
+    }
+
+    fn keys(t: &mut HttpTab, s: &str) {
+        for c in s.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                '\t' => KeyCode::Tab,
+                '\x1b' => KeyCode::Esc,
+                c => KeyCode::Char(c),
+            };
+            key(t, code);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MemClip(Arc<std::sync::Mutex<String>>);
+    impl Clip for MemClip {
+        fn get(&mut self) -> Result<String, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn set(&mut self, t: &str) -> Result<(), String> {
+            *self.0.lock().unwrap() = t.to_string();
+            Ok(())
+        }
+    }
+
+    const SECRET: &str = "http-s3cret";
+
+    /// Seeded store: `dev` has an http HOST, an http secret and an env
+    /// RUST_LOG; `shared` has PORT. The tab is on `dev`, loaded.
+    fn dev_tab(rt: &tokio::runtime::Runtime) -> (HttpTab, EnvStore, MemClip) {
+        let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+        let store = EnvStore::new(kv.clone());
+        store.seed_defaults().unwrap();
+        let mut dev = store.load("dev").unwrap().unwrap();
+        dev.set(Section::Http, "HOST", "dev.example");
+        dev.set(Section::Http, "API_TOKEN", SECRET);
+        dev.set(Section::Env, "RUST_LOG", "debug");
+        store.save(&dev).unwrap();
+        let mut shared = EnvProfile::new(SHARED_PROFILE);
+        shared.set(Section::Http, "PORT", "8443");
+        store.save(&shared).unwrap();
+        let mut t = HttpTab::new(kv, rt.handle().clone(), &SessionCtx::default());
+        let clip = MemClip::default();
+        t.set_clip(Box::new(clip.clone()));
+        assert!(
+            !t.env_loading(),
+            "nothing loads before the shell names a profile"
+        );
+        t.profile_changed("dev");
+        settle_envs(&mut t);
+        (t, store, clip)
+    }
+
+    /// `{{KEY}}`: the active profile's `http` part over its `env` part,
+    /// over `shared` (same order), over collection vars.
     #[test]
-    fn env_vars_come_from_the_store_and_secrets_stay_masked() {
-        const SECRET: &str = "http-s3cret";
+    fn keys_resolve_http_then_env_then_shared() {
         let rt = rt();
         let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
         let store = EnvStore::new(kv.clone());
         store.seed_defaults().unwrap();
         let mut dev = store.load("dev").unwrap().unwrap();
-        dev.set("HOST", "dev.example");
-        dev.set("API_TOKEN", SECRET);
+        dev.set(Section::Http, "A", "dev-http");
+        dev.set(Section::Env, "A", "dev-env");
+        dev.set(Section::Env, "B", "dev-env");
         store.save(&dev).unwrap();
         let mut shared = EnvProfile::new(SHARED_PROFILE);
-        shared.set("PORT", "8443");
+        for (s, k, v) in [
+            (Section::Http, "A", "sh-http"),
+            (Section::Http, "B", "sh-http"),
+            (Section::Http, "C", "sh-http"),
+            (Section::Env, "C", "sh-env"),
+            (Section::Env, "D", "sh-env"),
+        ] {
+            shared.set(s, k, v);
+        }
         store.save(&shared).unwrap();
-
-        let mut t = HttpTab::new(kv, rt.handle().clone());
-        assert!(
-            !t.env_loading(),
-            "nothing loads before the shell names a profile"
-        );
-        t.env_changed("dev");
+        let mut t = HttpTab::new(kv, rt.handle().clone(), &SessionCtx::default());
+        t.profile_changed("dev");
         settle_envs(&mut t);
+        assert_eq!(
+            t.resolve_vars("{{A}} {{B}} {{C}} {{D}}"),
+            "dev-http dev-env sh-http sh-env"
+        );
+    }
+
+    /// The Profiles view masks a secret, the `{{var}}` hover says
+    /// `********`, and a send still resolves the real value; a script's
+    /// env update and a cookie write go back to the store.
+    #[test]
+    fn profile_vars_come_from_the_store_and_secrets_stay_masked() {
+        let rt = rt();
+        let (mut t, store, _) = dev_tab(&rt);
         assert_eq!(t.active_env_name(), "dev");
         assert_eq!(
-            t.resolve_vars("https://{{HOST}}:{{PORT}}/?k={{API_TOKEN}}"),
-            format!("https://dev.example:8443/?k={SECRET}")
+            t.resolve_vars("https://{{HOST}}:{{PORT}}/?k={{API_TOKEN}}&l={{RUST_LOG}}"),
+            format!("https://dev.example:8443/?k={SECRET}&l=debug")
         );
 
-        t.focused = Pane::Request;
-        t.request_tab = REQUEST_TABS.iter().position(|n| *n == "Vars").unwrap();
-        let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
-        term.draw(|f| t.render(f, f.area())).unwrap();
-        let text: String = {
-            let b = term.backend().buffer();
-            (0..b.area.height)
-                .map(|y| {
-                    (0..b.area.width)
-                        .map(|x| b[(x, y)].symbol())
-                        .collect::<String>()
-                        + "\n"
-                })
-                .collect()
-        };
+        keys(&mut t, "E");
+        let text = screen(&mut t, 160, 40);
         assert!(text.contains("API_TOKEN") && text.contains(MASK), "{text}");
+        assert!(text.contains("[http]") && text.contains("[env]"), "{text}");
         assert!(!text.contains(SECRET), "{text}");
 
         t.url = "https://x/?k={{API_TOKEN}}".into();
@@ -8276,11 +8178,18 @@ mod poll_tests {
         );
         t.edit_target = None;
 
-        // A script's `mut:env` update is saved to the profile.
-        t.apply_env_updates(vec![("SESSION_TOKEN".into(), "abc".into())]);
+        // A script's `mut:env` update is saved to the profile (a new key
+        // lands in `http`; an env-only key is updated where it is).
+        t.apply_env_updates(vec![
+            ("SESSION_TOKEN".into(), "abc".into()),
+            ("RUST_LOG".into(), "trace".into()),
+        ]);
         let dev = store.load("dev").unwrap().unwrap();
-        assert_eq!(dev.get("SESSION_TOKEN").unwrap().value, "abc");
-        assert!(dev.get("SESSION_TOKEN").unwrap().secret, "flagged by name");
+        let st = dev.get(Section::Http, "SESSION_TOKEN").unwrap();
+        assert_eq!(st.value, "abc");
+        assert!(st.secret, "flagged by name");
+        assert_eq!(dev.get(Section::Env, "RUST_LOG").unwrap().value, "trace");
+        assert!(dev.get(Section::Http, "RUST_LOG").is_none());
         // A Set-Cookie lands in the profile's jar without a history entry.
         let versions = store.history("dev").unwrap().len();
         t.apply_set_cookies(
@@ -8291,33 +8200,166 @@ mod poll_tests {
         assert_eq!(store.history("dev").unwrap().len(), versions);
     }
 
-    /// `E` opens the picker, `Enter` asks the shell for `SetEnv`; the
-    /// profile only moves when the shell calls `env_changed` back.
+    /// The sidebar: `H`/`L` switch Collections | Profiles, `Enter` posts
+    /// `SetProfile` (the profile moves only when the shell calls back),
+    /// `l` enters the grid, `a` adds through the compact form, `w`
+    /// saves; the Vars sub-tab no longer shows profile vars.
     #[test]
-    fn the_picker_posts_set_env() {
+    fn the_sidebar_profiles_view_sets_edits_and_saves() {
         let rt = rt();
-        let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
-        EnvStore::new(kv.clone()).seed_defaults().unwrap();
-        let mut t = HttpTab::new(kv, rt.handle().clone());
-        t.env_changed("local");
-        settle_envs(&mut t);
-        let key = |t: &mut HttpTab, c: KeyCode| {
-            t.handle_event(&Event::Key(crossterm::event::KeyEvent::new(
-                c,
-                crossterm::event::KeyModifiers::NONE,
-            )))
-        };
-        key(&mut t, KeyCode::Char('E'));
-        assert!(t.captures_input(), "the picker owns q / Esc");
-        key(&mut t, KeyCode::Char('j'));
-        key(&mut t, KeyCode::Char('j'));
-        key(&mut t, KeyCode::Enter);
-        assert!(!t.captures_input());
+        let (mut t, store, clip) = dev_tab(&rt);
+        t.focused = Pane::Sidebar;
+        keys(&mut t, "L");
+        assert_eq!(t.side_view, SideView::Profiles);
+        assert_eq!(t.prof_cursor, 1, "starts on this session's profile (dev)");
+        let s = screen(&mut t, 160, 40);
+        assert!(s.contains("Collections | Profiles"), "{s}");
+        assert!(s.contains("* dev"), "{s}");
+        keys(&mut t, "j\n");
         match t.take_pending_action() {
-            Some(TabAction::SetEnv(n)) => assert_eq!(n, "qa"),
-            _ => panic!("Enter posts SetEnv"),
+            Some(TabAction::SetProfile(n)) => assert_eq!(n, "qa"),
+            _ => panic!("Enter posts SetProfile"),
         }
-        assert_eq!(t.active_env_name(), "local", "the shell decides");
+        assert_eq!(t.active_env_name(), "dev", "the shell decides");
+        t.profile_changed("qa");
+        assert!(screen(&mut t, 160, 40).contains("* qa"));
+
+        keys(&mut t, "k");
+        assert_eq!(t.prof_grid.as_ref().unwrap().name, "dev");
+        keys(&mut t, "l");
+        assert_eq!(t.prof_focus, ProfFocus::Grid);
+        // On the [env] header: `a` adds to env.
+        keys(&mut t, "G");
+        keys(&mut t, "a");
+        assert!(t.captures_input(), "the form owns the keys");
+        let s = screen(&mut t, 160, 40);
+        assert!(s.contains("add var under [env]"), "{s}");
+        keys(&mut t, "PORT\t8080\n");
+        assert!(!t.captures_input());
+        assert!(t.prof_grid.as_ref().unwrap().dirty());
+        // Moving the list with unsaved edits is refused.
+        keys(&mut t, "hj");
+        assert_eq!(t.prof_cursor, 1);
+        assert!(status(&t).unwrap().contains("unsaved"));
+        keys(&mut t, "w");
+        let dev = store.load("dev").unwrap().unwrap();
+        assert_eq!(dev.get(Section::Env, "PORT").unwrap().value, "8080");
+        assert_eq!(
+            t.resolve_vars("{{PORT}}"),
+            "8443",
+            "http (shared) wins over env"
+        );
+        // `y` in the grid copies the real value.
+        keys(&mut t, "lgjjy");
+        assert_eq!(*clip.0.lock().unwrap(), SECRET);
+        keys(&mut t, "\x1b");
+        assert_eq!(t.prof_focus, ProfFocus::List);
+
+        // The request pane's Vars sub-tab is the collection's only.
+        t.focused = Pane::Request;
+        t.request_tab = REQUEST_TABS.iter().position(|n| *n == "Vars").unwrap();
+        t.side_view = SideView::Collections;
+        let s = screen(&mut t, 160, 40);
+        assert!(!s.contains("API_TOKEN") && !s.contains("scope:"), "{s}");
+    }
+
+    /// `E` from any pane jumps to the sidebar's Profiles view.
+    #[test]
+    fn e_from_anywhere_focuses_the_profiles_view() {
+        let rt = rt();
+        let (mut t, _, _) = dev_tab(&rt);
+        t.focused = Pane::Response;
+        keys(&mut t, "E");
+        assert_eq!(t.focused, Pane::Sidebar);
+        assert_eq!(t.side_view, SideView::Profiles);
+        assert_eq!(t.prof_focus, ProfFocus::List);
+        assert!(!t.captures_input(), "no picker popup any more");
+        // H goes back to Collections.
+        keys(&mut t, "H");
+        assert_eq!(t.side_view, SideView::Collections);
+    }
+
+    /// The raw `.env` mode shows both parts under markers, masks
+    /// secrets, and `:wq` saves.
+    #[test]
+    fn raw_mode_round_trips_both_parts() {
+        let rt = rt();
+        let (mut t, store, _) = dev_tab(&rt);
+        keys(&mut t, "El");
+        keys(&mut t, "R");
+        assert!(t.captures_input());
+        let s = screen(&mut t, 160, 40);
+        assert!(s.contains("# [http]") && s.contains("# [env]"), "{s}");
+        assert!(
+            s.contains("API_TOKEN=********") && !s.contains(SECRET),
+            "{s}"
+        );
+        keys(&mut t, "GoNEW=1\x1b:wq\n");
+        assert!(!t.captures_input());
+        let dev = store.load("dev").unwrap().unwrap();
+        assert_eq!(dev.get(Section::Env, "NEW").unwrap().value, "1");
+        assert_eq!(dev.get(Section::Http, "API_TOKEN").unwrap().value, SECRET);
+    }
+
+    /// A 12-row sample of the sidebar's Profiles view (print it with
+    /// `HTTP_DUMP=1`), ASCII / box drawing only, secret-free.
+    #[test]
+    fn the_profiles_sidebar_sample() {
+        let rt = rt();
+        let (mut t, _, _) = dev_tab(&rt);
+        keys(&mut t, "El");
+        let s = screen(&mut t, 144, 12);
+        let side: Vec<String> = s.lines().map(|l| l.chars().take(36).collect()).collect();
+        let side = side.join("\n");
+        if std::env::var_os("HTTP_DUMP").is_some() {
+            println!("{side}");
+        }
+        assert!(
+            side.chars()
+                .all(|c| c.is_ascii() || ('\u{2500}'..='\u{259F}').contains(&c)),
+            "{side}"
+        );
+        assert!(!side.contains(SECRET));
+        assert!(
+            side.contains("Profiles") && side.contains("[http]"),
+            "{side}"
+        );
+    }
+
+    /// A script sees the session's child env (the active profile's `env`
+    /// part) - when `python3` is on PATH.
+    #[test]
+    fn scripts_get_the_session_child_env() {
+        let has_python = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("pass")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_python {
+            eprintln!("skipped: no python3");
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let spec = ScriptSpec {
+            lang: ScriptLang::Python,
+            code:
+                "import os; print(os.environ.get('KLUDGE_T_VAR', '-'), os.environ.get('HOME', '-'))"
+                    .into(),
+        };
+        let env = vec![
+            ("KLUDGE_T_VAR".to_string(), "from-profile".to_string()),
+            ("HOME".to_string(), String::new()),
+        ];
+        let out = rt.block_on(run_script_async(spec, "{}".into(), env));
+        assert_eq!(
+            out.stdout.trim(),
+            "from-profile -",
+            "{out:?}",
+            out = out.stderr
+        );
     }
 
     #[test]

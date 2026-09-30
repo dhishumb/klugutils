@@ -4274,7 +4274,9 @@ impl EditorTab {
         let file_path = self.active_buffer().map(|b| b.path.clone());
         let cwd = self.ctx.cwd_buf();
         let vars = LaunchVars::from_file_and_cwd(file_path.as_deref(), Some(cwd.as_path()));
-        let resolved = vars.expand(&cfg);
+        let mut resolved = vars.expand(&cfg);
+        // What this session spawns gets its profile's `env` part.
+        resolved.extra_env = self.ctx.child_env();
         // Surface unresolved placeholders rather than letting the
         // adapter fail with a cryptic error.
         if resolved.program.contains("${") {

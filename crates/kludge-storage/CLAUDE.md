@@ -57,47 +57,65 @@ marker. Parsing is not this crate's job; callers (`kludge-core`'s
 
 ## Env store (`env_store.rs`)
 
-`EnvStore` over any `KvHandle`: the environment profiles, one JSON row
-per profile in `env/profiles` (key = name) — `EnvProfile { name, vars:
-Vec<EnvVar { key, value, secret }>, cookies: Vec<serde_json::Value> }`,
-vars in order, cookies opaque (the HTTP tab's `StoredCookie`s). Names
-are `is_valid_profile_name` (`[A-Za-z0-9._-]`, 1..=64). `save` pushes
-the replaced profile to `env/history` as `<name>/<unix_ms>` only when
-the **vars** changed (a cookie-only change is not a version;
-`set_cookies` writes just the jar), 20 kept, keys strictly increasing;
-`restore(name, id)` puts that version's vars back (keeping the jar) and
-is itself a save. `env/meta` holds `saved/<name>` (unix ms) and the
-`http_migrated` marker. `load_all` / `list` order: `DEFAULT_PROFILES`
-(`local dev qa prod sandbox`) first, then by name. `SHARED_PROFILE`
-(`shared`) is the `{{KEY}}` fallback the HTTP tab reads.
+`EnvStore` over any `KvHandle`: the profiles, one JSON row per profile
+in `env/profiles` (key = name). The model is the pure `kludge-profiles`
+crate, re-exported here (so `kludge_storage::{EnvProfile, Section,
+parse_dotenv, ...}` still resolve): `EnvProfile { name, http:
+Vec<EnvVar>, env: Vec<EnvVar>, cookies: Vec<serde_json::Value> }` with
+`EnvVar { key, value, secret }`, vars in order, cookies opaque (the
+HTTP tab's `StoredCookie`s). The `http` part is stored under the JSON
+key `vars` (its name before the split; `http` is accepted as an alias),
+so rows written by v3.10 load with an empty `env` - no data migration.
+Names are `is_valid_profile_name` (`[A-Za-z0-9._-]`, 1..=64). `save`
+pushes the replaced profile to `env/history` as `<name>/<unix_ms>` only
+when **either part's** vars changed (`same_vars`; a cookie-only change
+is not a version; `set_cookies` writes just the jar), 20 kept, keys
+strictly increasing; `restore(name, id)` puts that version's two parts
+back (keeping the jar) and is itself a save. `env/meta` holds
+`saved/<name>` (unix ms) and the `http_migrated` marker. `load_all` /
+`list` order: `DEFAULT_PROFILES` (`local dev qa prod sandbox`) first,
+then by name. `SHARED_PROFILE` (`shared`) is the `{{KEY}}` fallback the
+HTTP tab reads.
 
-Every write bumps a process-wide `env_generation()` counter. Tabs that
-cache profiles (HTTP, Settings) compare it on `poll` and re-read, so a
-write from another session, tab, or a CLI import through the server
-reaches them without a message.
+Every write bumps a process-wide `env_generation()` counter. What
+caches profiles (the HTTP and Settings tabs, every session's child env
+in `kludge-core`) compares it on `poll` and re-reads, so a write from
+another session, tab, or a CLI import through the server reaches them
+without a message.
 
 `prepare()` = `seed_defaults()` (the five empty profiles, only while
 the table is empty) + `migrate_http_envs()` (once, marked in
 `env/meta`): each `http/envs` row (`vars` as `[{key, value, enabled}]`
-or the oldest `{key: value}` map) merges into the same-named profile —
-the HTTP value wins a conflict, reported in `MigrationReport::conflicts`
-— or becomes a new profile; disabled vars are skipped and reported; the
-old rows are left in place. `server::startup_services` runs it and logs
-the lines; the CLI runs it when no server is up.
+or the oldest `{key: value}` map) merges into the same-named profile's
+`http` part — the HTTP value wins a conflict, reported in
+`MigrationReport::conflicts` — or becomes a new profile; disabled vars
+are skipped and reported. Then `remove_legacy_http_envs()` deletes every
+`http/envs` row, but only once the marker is set (so a v3.10 store that
+already migrated loses its leftovers on the next start), logging
+`removed N legacy http env rows`; nothing is deleted when the migration
+itself failed. A second `prepare()` is a no-op (no writes, no log).
+`server::startup_services` runs it and logs the lines; the CLI runs it
+when no server is up.
 
-Pure `.env` helpers: `parse_dotenv` (`KEY=value`, `export KEY=value`,
-`"double"` with `\n \t \r \" \\ \$`, `'single'` literal, whole-line
-and after-whitespace `#` comments, blank lines; bad lines as
-`DotenvError { line, message }`; a repeated key keeps its first
-position and last value) and `to_dotenv` / `dotenv_line` (double-quote
-only when needed; `parse_dotenv(to_dotenv(v))` round-trips).
+The pure helpers (in `kludge-profiles`): `parse_dotenv` (`KEY=value`,
+`export KEY=value`, `"double"` with `\n \t \r \" \\ \$`, `'single'`
+literal, whole-line and after-whitespace `#` comments, blank lines; bad
+lines as `DotenvError { line, message }`; a repeated key keeps its first
+position and last value), `parse_sections(text, default)` (the same,
+with `# [http]` / `# [env]` marker lines switching the part; lines
+before any marker go to `default`) and `to_dotenv` / `dotenv_line` /
+`to_sectioned_dotenv` (double-quote only when needed; they round-trip).
 `is_secret_key` is the plan's regex
 `(?i)(secret|password|passwd|token|api[_-]?key|conn(ection)?[_-]?str|dsn)`,
 applied to keys that arrive without a flag (`EnvVar::new`, `set` on a
 new key, merges, migration). `EnvProfile::masked_dotenv(revealed)` /
-`replace_from_pairs(pairs, masked)` are the raw-mode pair: a value
-still exactly `MASK` (`********`) on a masked key keeps the stored
-value. Secrets are plain rows — no encryption at rest.
+`replace_from_sections(parsed, masked)` are the raw-mode pair (both
+parts under markers; revealed / masked keys are `(Section, key)`): a
+value still exactly `MASK` (`********`) on a masked key keeps the stored
+value. `lookup(key)` (http, then env), `vars_map()` (env overridden by
+http) and `child_env()` (the env part, in order) are what the HTTP tab
+and the sessions' child env read. Secrets are plain rows — no
+encryption at rest.
 
 ## Persistence-table namespacing
 
@@ -106,9 +124,11 @@ Tables are owned by the tab that uses them:
   `ConfigHub`; the Settings tab and the CLI write through
   `ConfigStore` too)
 - `env/profiles`, `env/history`, `env/meta` (`EnvStore`: the HTTP and
-  Settings tabs, `kludge env`, the server's `EnvPut`)
+  Settings tabs, `kludge profile`, the server's `EnvPut`, the sessions'
+  child-env reads)
 - `http/collections`, `http/history`, `http/meta`; `http/envs` is the
-  pre-env-store table, read once by `migrate_http_envs` and left as is
+  pre-env-store table, read once by `migrate_http_envs` and then
+  emptied by `remove_legacy_http_envs`
 - `chat/transcripts`
 - `editor/workspaces`, `editor/breakpoints`
 - `coder/index/chunks` (vector), `coder/index/meta`

@@ -1,8 +1,10 @@
 # Settings tab (tab 7)
 
 The Settings tab edits kludge's config documents in place: the same
-`config`, `keymaps`, `debug`, `rules` and `profile:<name>` documents
-that live in the database since v3.8 (see [config.md](config.md)).
+`config`, `keymaps`, `debug`, `rules` and config-overlay documents
+(stored as `profile:<name>`, shown as `overlay:<name>`) that live in the
+database since v3.8 (see [config.md](config.md)) - and the profiles,
+the `KEY=value` sets (see [profiles.md](profiles.md)).
 Open it with `7` (or `<leader> 7`, or `Tab 7: Settings` in the `F4`
 palette), or from a shell with `kludge config edit` while a server is
 running.
@@ -18,24 +20,27 @@ tab; `kludge config edit` then falls back to `$VISUAL` / `$EDITOR`.
 |   keymaps         |     wrap         = false               bool |
 |   debug           | - [ui]                                  tbl |
 |   rules           |     overlay_background = "none"         str |
-|   profiles/       | - [[agents]]  2 entries                     |
-|     work          |   - [[agents]] 1                        tbl |
-| Environments      |       name       = "local"              str |
-|   local ...       |                                             |
+| Overlays          | - [[agents]]  2 entries                     |
+|   overlay:work    |   - [[agents]] 1                        tbl |
+| Profiles          |       name       = "local"              str |
+|   local * ...     |                                             |
 +-------------------+---------------------------------------------+
  saved config | reloaded | live: leader, decorations, git repos, keymap; ...
 ```
 
 ## The tree
 
-- **Config** — the four documents, then `profiles/` with every profile
-  overlay stored so far. A document you never saved shows its built-in
-  default, titled `(built-in default)`; saving it makes it a row.
-- **Environments** — every environment profile in the store (`local`,
-  `dev`, `qa`, `prod`, `sandbox` to start, then your own). The one
-  active in this terminal is marked `*`. Opening one shows its vars;
-  see [Environment profiles](#environment-profiles) below and the full
-  guide, [env.md](env.md).
+- **Config** — the four documents. A document you never saved shows
+  its built-in default, titled `(built-in default)`; saving it makes it
+  a row.
+- **Overlays** — every config overlay stored so far, as
+  `overlay:<name>` (the `[profile] active` selector merges one on top
+  of `config`; the store keeps it as `profile:<name>`).
+- **Profiles** — every profile in the store (`local`, `dev`, `qa`,
+  `prod`, `sandbox` to start, then your own). The one active in this
+  terminal is marked `*`. Opening one shows its `[http]` and `[env]`
+  vars; see [Profiles](#profiles) below and the full guide,
+  [profiles.md](profiles.md).
 
 `h` / `l` move between the tree and the grid; in the tree `j` / `k`
 move and `l` / `Enter` open. Opening another document with unsaved
@@ -52,10 +57,10 @@ kept byte for byte.
 | Key | Action |
 | --- | --- |
 | `j` / `k` | Move (`g` / `G` ends, `PgUp` / `PgDn`) |
-| `Enter` | Edit the value inline (a one-line vim buffer; `Enter` applies, `Esc` cancels). Arrays and inline tables open raw mode at their line. On a table: fold / unfold |
+| `Enter` | Edit the value in a one-line form, prefilled (`Enter` applies, `Esc` cancels). Arrays and inline tables open raw mode at their line. On a table: fold / unfold |
 | `zc` / `zo` / `za` | Close / open / toggle the current table's fold |
-| `a` | Add a property to the current table: a key, then a value parsed as TOML (`true`, `4`, `"x"`, `[1, 2]`); anything else is stored as a string, and the status line says so |
-| `A` | Add a table (`a.b` for a nested one) |
+| `a` | Add a property to the current table: a compact form, `key` and `value` (`Tab` between them); the value is parsed as TOML (`true`, `4`, `"x"`, `[1, 2]`); anything else is stored as a string, and the status line says so |
+| `A` | Add a table (`a.b` for a nested one), in a one-field form |
 | `d` | Delete the row (a value, a table and everything under it, or one `[[x]]` entry); `y` confirms |
 | `y` | Yank the value (a string's text; anything else as TOML) |
 | `p` | Paste the clipboard into the value (one line; for blocks use raw mode) |
@@ -65,6 +70,22 @@ kept byte for byte.
 | `R` | Raw mode at the current row |
 | `u` | History |
 | `?` | The help modal, with these rows |
+
+The forms are small popups, 4-5 rows tall:
+
+```
++- add property under [editor] --------------------+
+| key   [tab_width                               ] |
+| value [4                                       ] |
+|  Enter add   Tab next field   Esc cancel         |
++--------------------------------------------------+
+```
+
+Typing inserts, `Left` / `Right` / `Home` / `End` move, `Backspace`
+erases, a paste goes into the field, `Tab` / `S-Tab` change field,
+`Enter` submits and `Esc` cancels (the document is left as it was). A
+refused input (an existing key, a bad name) keeps the form open with
+the reason in the status line.
 
 The clipboard is the server's (kludge runs the tabs in its server
 process), the same as the Editor and Git tabs' yank.
@@ -97,7 +118,7 @@ once. The status line then says what applied live:
 | `keymaps` | the keymap |
 | `debug` | launch configurations |
 | `rules` | the next chat turn |
-| `profile:<name>` | as `config`, when that profile is active |
+| `overlay:<name>` | as `config`, when that overlay is active (`[profile] active`) |
 
 Another terminal's Settings tab picks the saved text up by itself when
 it has no unsaved edits; with edits, it warns that its own `w` would
@@ -112,32 +133,38 @@ text it replaces becomes a history entry too and nothing is lost. `Esc`
 or `q` goes back. Restoring is refused while the grid has unsaved
 edits.
 
-## Environment profiles
+## Profiles
 
-A profile opens as a grid of `KEY  value  [secret]` rows. Secrets show
-as `********` until `v` reveals them in this view; `y` copies the real
+A profile opens in the shared profile grid (the HTTP tab's sidebar uses
+the same one) as two foldable sections, `[http]` (what `{{KEY}}`
+resolves in the HTTP tab) and `[env]` (the environment of what this
+terminal spawns), of `KEY  value  [secret]` rows. Secrets show as
+`********` until `v` reveals them in this view; `y` copies the real
 value either way. Grid edits change a working copy (`[+]`) that `w`
 saves, with history (`u`) like a document.
 
 ```
-+ Settings ---------+ env: dev [+] | active in this session ------+
-| Environments      |  BASE_URL   https://dev.example              |
-|   local           |  API_TOKEN  ********                [secret] |
-|   dev *           |  DB_URL     postgres://db.dev/app            |
++ Settings ---------+ profile: dev [+] | active here -------------+
+| Profiles          | - [http]  2 vars                             |
+|   local           |   BASE_URL   https://dev.example             |
+|   dev *           |   API_TOKEN  ********               [secret] |
+|                   | - [env]  1 var                               |
+|                   |   RUST_LOG   debug                           |
 +-------------------+----------------------------------------------+
 ```
 
 | Key | Action |
 | --- | --- |
-| `a` / `Enter` / `d` | Add / edit / delete (confirm) a var |
+| `a` / `Enter` / `d` | Add under the cursor's section (key + value form) / edit (one-field form) / delete (confirm) a var |
+| `zc` / `zo` / `za` | Fold the cursor's section |
 | `y` / `p` | Yank the real value / paste: one line into the value, `.env` lines add every pair (`added N, replaced M`) |
 | `V` | Select a range (`j` / `k`); then `y` yanks `KEY=value` lines, `d` deletes, `S` toggles secret, `v` reveals, `c` copies to another profile |
 | `S` / `v` | Toggle secret / reveal-hide the var |
-| `c` | Copy the var to another profile (picker) |
-| `C` / `n` / `D` | Clone / new / delete a profile |
-| `s` | Make this profile this terminal's (`env:<name>` in the tab bar) |
-| `I` / `E` | Import / export a `.env` file (path prompt; import shows counts and asks) |
-| `R` | Raw `.env` text in the vim buffer; `:w` parses every line (`not saved: line N: ...` on a bad one); a secret left as `********` keeps its value |
+| `c` | Copy the var (or range) to another profile, into the same section (picker) |
+| `C` / `n` / `D` | Clone / new / delete a profile (name form; delete confirms) |
+| `s` | Make this profile this terminal's (`profile:<name>` in the tab bar) |
+| `I` / `E` | Import / export a `.env` file (`path` + `part` form: `http`, `env`, or `all` for export; import shows counts and asks) |
+| `R` | Raw `.env` text with `# [http]` / `# [env]` markers in the vim buffer; `:w` parses every line (`not saved: line N: ...` on a bad one); a secret left as `********` keeps its value |
 | `u` / `w` | History / save |
 
 ## From the command line
@@ -145,5 +172,5 @@ saves, with history (`u`) like a document.
 `kludge config edit` with a server running opens a new session with
 this tab in front; without one it opens `$VISUAL` / `$EDITOR` on a
 copy. `kludge config list | export | import` are unchanged — see
-[config.md](config.md). Profiles have `kludge env list | import |
-export` — see [env.md](env.md).
+[config.md](config.md). Profiles have `kludge profile list | import |
+export` — see [profiles.md](profiles.md).

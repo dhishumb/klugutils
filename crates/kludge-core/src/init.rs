@@ -91,7 +91,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
     let profile = prompt_optional(
         &mut stdin,
         &mut stdout,
-        "Profile name (blank for none - useful if you'll have one config per machine, e.g. \"home\" / \"work\")",
+        "Config overlay name (blank for none - useful if you'll have one config per machine, e.g. \"home\" / \"work\")",
         "",
     )?;
 
@@ -156,8 +156,9 @@ fn print_help() {
          USAGE:\n  \
              kludge init [--force]\n\
          \n\
-         Walks profile name -> embedding backend -> (optional) bundled-model\n\
-         download. Saves the `config` (and `profile:<name>`) documents in\n\
+         Walks config overlay name -> embedding backend -> (optional) bundled-\n\
+         model download. Saves the `config` (and the overlay, stored as\n\
+         `profile:<name>`) documents in\n\
          the config store. Refuses if `config` already holds changes unless\n\
          --force is passed (the previous text stays in its history).\n\
          \n\
@@ -318,7 +319,7 @@ fn render_config(profile: &str, backend: Backend, bundled_model: Option<&str>) -
 /// [`kludge_config::Config::read`].
 fn render_profile_overlay(backend: Backend, bundled_model: Option<&str>) -> String {
     let mut out = String::new();
-    out.push_str("# Profile overlay - deep-merged on top of the `config` document.\n");
+    out.push_str("# Config overlay - deep-merged on top of the `config` document.\n");
     out.push_str("# Activated by `[profile] active` in the base file or $KLUDGE_PROFILE.\n\n");
     out.push_str("[router.embeddings]\n");
     out.push_str(&format!("backend    = \"{}\"\n", backend.as_str()));

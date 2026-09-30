@@ -325,6 +325,23 @@ which returns whether anything changed. `render` never drains: a refresh
 or diff that lands while the window is idle still merges and asks for a
 redraw, instead of sitting on `Loading...` until the next keypress.
 
+## The session's child env
+
+Every `git` / `gh` the tab runs gets the session's child env
+(`SessionCtx::child_env`, the active profile's `env` part). The command
+constructors in `git/cmd.rs` - `spawn_cmd` (tokio) and `spawn_std`
+(blocking) - apply `current_child_env()`, which reads a task-local set
+by `with_child_env(env, fut)` or a thread-local set by
+`with_sync_child_env(env, f)`. The tab wraps every `self.rt.spawn` /
+`rt.spawn` future in `gitcmd::with_child_env(self.ctx.child_env(), ..)`
+and every blocking `gh` / `git` helper call (`pr_*_with_file`,
+`commit_with_message`, `detect_default_base`, `gh pr view --web`) in
+`with_sync_child_env`; a `spawn_blocking` inside a task captures
+`current_child_env()` first (task-locals don't cross into the blocking
+pool). New spawns: use `spawn_cmd` / `spawn_std`, never
+`Command::new`, outside tests. Test:
+`child_env_tests::git_and_gh_commands_get_the_session_child_env`.
+
 ## Navigation
 
 | Key            | Action                                  |

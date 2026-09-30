@@ -70,14 +70,48 @@ tab crates don't have to learn the whole app shell to compile.
   This is why `kludge-tab-api` depends on `kludge-config` (serde +
   toml, in-repo). `TabAction::ConfigChanged` is the other direction:
   a tab that saved a config document asks the shell to reload.
-- **`Tab::env_changed(&str)`** — this session's active environment
-  profile is now `name`: called on every tab of the session by
-  `App::new_session` (the `[env] active` start) and `App::set_env`
-  (after a `TabAction::SetEnv`). Default no-op; the HTTP tab re-reads
-  its profiles (off the render path), the Settings tab marks the active
-  one. `TabAction::SetEnv(name)` is the other direction: the HTTP
-  picker and the Settings tab's `s` ask the shell to switch. Per
-  session by design — another session's tabs never hear it.
+- **`Tab::profile_changed(&str)`** — this session's active profile is
+  now `name`: called on every tab of the session by `App::new_session`
+  (the `[profiles] active` start) and `App::set_profile` (after a
+  `TabAction::SetProfile`). Default no-op; the HTTP tab re-reads its
+  profiles (off the render path), the Settings tab marks the active
+  one. `TabAction::SetProfile(name)` is the other direction: `Enter` in
+  the HTTP sidebar's Profiles view and the Settings tab's `s` ask the
+  shell to switch. Per session by design — another session's tabs
+  never hear it. (Was `env_changed` / `SetEnv` before v3.11.)
+- **`form`** — the compact form popup (`Form`, `FormOutcome`): one or
+  more single-line fields in a `fields + 3`-row box (borders, a hint
+  line: `Enter <verb>   Tab next field   Esc cancel`), centred, 52..=76
+  columns, cleared through `overlay::clear`. Typing inserts
+  (control characters are dropped), `Left`/`Right`/`Home`/`End`,
+  `Backspace`/`Delete`, `Tab`/`S-Tab`/`Up`/`Down` change field, `Enter`
+  -> `Submit`, `Esc` -> `Cancel`; `paste` takes the first line.
+  `masked_field` always draws `*`s; `mask_when(key, value, rule)` masks
+  the value field while `rule(key text)` holds (a secret-looking key).
+  Pure state + `rect(area)` + `render` - the host decides what submit
+  means. Used by the Settings config grid (`a`, `A`, `Enter`) and the
+  profile grid.
+- **`profile_grid`** — the shared profile editor (`ProfileGrid`,
+  `GridOutcome`, `GridView`, `Clip`, `HELP`, `HINT`,
+  `render_confirm`): one `EnvProfile` as two foldable sections
+  (`GridRow::Header(Section)` / `Var(Section, i)`), stored + working
+  copy (`dirty()` = `!same_vars`), reveals keyed `(Section, key)`,
+  cursor / scroll / `V` anchor, its own popups (the add / edit / import
+  / export / name forms, the delete / import / delete-profile
+  confirms). `handle_key(key, clip)` edits the working copy and returns
+  `Ignored` (host key: `w`, `R`, `u`, `s`, `c`, focus moves), `Handled`
+  (maybe a `take_note()` for the status line), or work for the host to
+  run off the render path: `Import { path, section }` (host reads +
+  `parse_sections`, then `offer_import`), `Export { path, text, count
+  }`, `NewProfile`, `CloneProfile`, `DeleteProfile`. `raw_text()` /
+  `apply_raw()` give the host's raw `.env` buffer both parts under
+  markers. `render(frame, area, view)` + `render_popup(frame, area)`;
+  `captures_input()` while a popup, a `V` range or a pending `z` is up.
+  Used by the Settings tab and the HTTP tab's sidebar - neither depends
+  on the other. The model it edits is `kludge-profiles` (pure: serde +
+  regex), which is why this crate depends on it; `kludge-storage`
+  (LanceDB) and `kludge-buffer` (a cycle: it depends on this crate) stay
+  out, so raw mode's vim buffer is the hosts'.
 - **`Tab::shed_caches()`** — drop render-only caches that rebuild on
   the next draw. The shell calls it once a session has been detached for
   `[editor] detached_shed_minutes` (`App::tick_attach`). Default no-op;
@@ -94,7 +128,15 @@ tab crates don't have to learn the whole app shell to compile.
   `set_background` from `Services::new` and `!reload`; unset (tests,
   `"none"`) means plain `Clear`. `clear_buf` is the pure form.
 - **`SessionCtx`** — the directory and shell a session was launched
-  from. Cheap to clone (`Arc` inside), immutable by design.
+  from, plus its **child env**. Cheap to clone (`Arc` inside); cwd and
+  shell are fixed. `child_env()` is the active profile's `[env]` part,
+  replaced by the shell (`set_child_env`) on `SetProfile` and when the
+  store changes; every clone of one session's ctx sees it, no other
+  session's does. `apply_env(cmd, env)` / `ctx.apply_child_env(cmd)`
+  put it on a `std::process::Command` (a `tokio` one via
+  `as_std_mut()`): a value overrides, an empty value unsets. Apply it
+  at every spawn a session makes for the user (terminal, `!sh`, debug,
+  git, scripts); not for shared processes (LSP, agents).
 
 ## Never read the process cwd
 

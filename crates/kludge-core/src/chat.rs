@@ -339,6 +339,8 @@ struct ApplyState {
     plan: Plan,
     #[allow(dead_code)]
     agent: String,
+    /// The child environment `run` steps get (the session's that asked).
+    child_env: Vec<(String, String)>,
     cursor: usize,
     yolo: bool,
     phase: ApplyPhase,
@@ -379,6 +381,10 @@ struct CoderRun {
     /// run's prompts and post-run lint stay consistent even if the
     /// user `!rules reload`s midway.
     rules: Rules,
+    /// The starting session's child environment (its active profile's
+    /// `env` part), snapshotted like `rules`: the test command runs with
+    /// it even if that session switches profile midway.
+    child_env: Vec<(String, String)>,
     test_command: Vec<String>,
     test_label: String,
     plan: Option<CoderPlan>,
@@ -1878,7 +1884,7 @@ impl ChatPane {
             "ctx" => self.dump_context(ctx.take()),
             "reload" => self.cmd_reload(view),
             "reset" => self.cmd_reset(&rest, view),
-            "apply" => self.cmd_apply(&rest),
+            "apply" => self.cmd_apply(&rest, view),
             "strategy" => self.cmd_strategy(&rest, view),
             "file" => self.cmd_file(&rest, view),
             "grep" => self.cmd_grep(&rest, view),
@@ -2105,15 +2111,11 @@ impl ChatPane {
         let cwd = view.ctx.cwd_buf();
         let (tx, rx) = std::sync::mpsc::channel::<CtxResult>();
         let cmd_owned = command.clone();
+        // What this session spawns gets its profile's `env` part.
+        let mut sh = session_sh(&command, Some(&cwd), &view.ctx.child_env());
         let rt = self.agents.rt().clone();
         rt.spawn(async move {
-            let result = tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(&cmd_owned)
-                .current_dir(&cwd)
-                .stdin(std::process::Stdio::null())
-                .output()
-                .await;
+            let result = sh.stdin(std::process::Stdio::null()).output().await;
             match result {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -3023,6 +3025,7 @@ impl ChatPane {
         let run_id = new_run_id(&utterance, now);
         self.coder_run = Some(CoderRun {
             rules: view.rules.clone(),
+            child_env: view.ctx.child_env(),
             run_id,
             started_at: now,
             utterance,
@@ -3156,9 +3159,15 @@ impl ChatPane {
             plan.steps.len(),
             if yolo { " | yolo" } else { "" }
         )));
+        let child_env = self
+            .coder_run
+            .as_ref()
+            .map(|r| r.child_env.clone())
+            .unwrap_or_default();
         self.apply = Some(ApplyState {
             plan,
             agent,
+            child_env,
             cursor: 0,
             yolo,
             phase: ApplyPhase::BeforeStep,
@@ -3202,19 +3211,13 @@ impl ChatPane {
         };
         let cmd = run.test_command.clone();
         let cwd = run.repo_root.clone();
+        let mut test = session_command(&cmd, &cwd, &run.child_env);
         let (tx, rx) = std::sync::mpsc::channel::<TestMsg>();
         self.transcript
             .push(Entry::System(format!("test | running: $ {}", cmd.join(" "))));
         let rt = self.agents.rt().clone();
         rt.spawn(async move {
-            let result = tokio::process::Command::new(
-                cmd.first().map(String::as_str).unwrap_or("sh"),
-            )
-            .args(cmd.iter().skip(1))
-            .current_dir(&cwd)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await;
+            let result = test.stdin(std::process::Stdio::null()).output().await;
             match result {
                 Ok(out) => {
                     let _ = tx.send(TestMsg::Done {
@@ -4062,7 +4065,7 @@ impl ChatPane {
         }
     }
 
-    fn cmd_apply(&mut self, rest: &[&str]) {
+    fn cmd_apply(&mut self, rest: &[&str], view: &ChatView) {
         if self.apply.is_some() {
             self.transcript
                 .push(Entry::Error("apply already in progress".into()));
@@ -4106,6 +4109,7 @@ impl ChatPane {
         self.apply = Some(ApplyState {
             plan,
             agent,
+            child_env: view.ctx.child_env(),
             cursor: 0,
             yolo,
             phase: ApplyPhase::BeforeStep,
@@ -4200,17 +4204,13 @@ impl ChatPane {
                     return;
                 };
                 let cmd = cmd.clone();
+                let mut sh = session_sh(&cmd, None, &state.child_env);
                 let (tx, rx) = std::sync::mpsc::channel::<ApplyMsg>();
                 self.transcript
                     .push(Entry::System(format!("  - running: $ {cmd}")));
                 let rt = self.agents.rt().clone();
                 rt.spawn(async move {
-                    match tokio::process::Command::new("sh")
-                        .arg("-c")
-                        .arg(&cmd)
-                        .output()
-                        .await
-                    {
+                    match sh.output().await {
                         Ok(out) => {
                             let _ = tx.send(ApplyMsg::RunDone {
                                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -4641,6 +4641,7 @@ impl ChatPane {
         )));
         self.coder_run = Some(CoderRun {
             rules: view.rules.clone(),
+            child_env: view.ctx.child_env(),
             run_id: record.run_id.clone(),
             started_at: record.started_at,
             utterance: record.utterance.clone(),
@@ -5680,6 +5681,35 @@ fn clip(s: &str, max: usize) -> String {
     out
 }
 
+/// `sh -c <command>` (in `cwd`, when given) with a session's child env
+/// applied (`kludge_tab_api::apply_env`): what `!sh` and `!apply` run.
+fn session_sh(
+    command: &str,
+    cwd: Option<&std::path::Path>,
+    env: &[(String, String)],
+) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new("sh");
+    kludge_tab_api::apply_env(c.as_std_mut(), env);
+    c.arg("-c").arg(command);
+    if let Some(d) = cwd {
+        c.current_dir(d);
+    }
+    c
+}
+
+/// `argv` in `cwd` with a session's child env applied: the coder loop's
+/// test command. An empty `argv` runs `sh`.
+fn session_command(
+    argv: &[String],
+    cwd: &std::path::Path,
+    env: &[(String, String)],
+) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new(argv.first().map(String::as_str).unwrap_or("sh"));
+    kludge_tab_api::apply_env(c.as_std_mut(), env);
+    c.args(argv.iter().skip(1)).current_dir(cwd);
+    c
+}
+
 fn which_or_none(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
@@ -6112,5 +6142,49 @@ mod ship_args_tests {
     fn unknown_flag_errors() {
         let err = parse_ship_args(&["--bogus"]).unwrap_err();
         assert!(err.contains("unknown flag"));
+    }
+}
+
+#[cfg(test)]
+mod child_env_tests {
+    use super::*;
+
+    fn run(mut c: tokio::process::Command) -> String {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = rt.block_on(async move { c.output().await }).unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// The coder loop's test command and `!sh` / `!apply` run with the
+    /// session's child env: a value is set, an empty value unsets.
+    #[test]
+    fn coder_test_and_sh_commands_get_the_child_env() {
+        let env = vec![
+            ("KLUDGE_CODER_T".to_string(), "from-profile".to_string()),
+            ("HOME".to_string(), String::new()),
+        ];
+        let dir = std::env::temp_dir();
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo ${KLUDGE_CODER_T-none} ${HOME-unset}".to_string(),
+        ];
+        assert_eq!(
+            run(session_command(&argv, &dir, &env)),
+            "from-profile unset",
+            "the coder loop's test command"
+        );
+        assert_eq!(
+            run(session_sh("echo $KLUDGE_CODER_T", Some(&dir), &env)),
+            "from-profile",
+            "!sh / !apply"
+        );
+        assert_eq!(
+            run(session_sh("echo ${KLUDGE_CODER_T-none}", None, &[])),
+            "none"
+        );
     }
 }

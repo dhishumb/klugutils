@@ -3634,6 +3634,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kludge-profiles"
+version = "3.10.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kludge-storage"
 version = "3.10.0"
 dependencies = [
@@ -3642,8 +3651,8 @@ dependencies = [
  "arrow-schema",
  "dirs 5.0.1",
  "futures",
+ "kludge-profiles",
  "lancedb",
- "regex",
  "serde",
  "serde_json",
  "sled",
@@ -3656,6 +3665,7 @@ version = "3.10.0"
 dependencies = [
  "crossterm",
  "kludge-config",
+ "kludge-profiles",
  "ratatui",
  "serde_json",
 ]
@@ -3740,6 +3750,7 @@ dependencies = [
  "base64 0.22.1",
  "crossterm",
  "futures-util",
+ "kludge-buffer",
  "kludge-storage",
  "kludge-tab-api",
  "ratatui",

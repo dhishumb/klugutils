@@ -4,7 +4,7 @@ Owns the schema for the kludge runtime config: chat / router /
 agents / coder / explorer / notes / network. The text itself lives in
 the config store (`kludge_storage::ConfigStore`, document `config`);
 this crate is text in, `Config` out — it reads no file except an
-explicit override. Profile overlay merge happens before
+explicit override. Config-overlay merge happens before
 deserialization.
 
 ## Parsing
@@ -21,7 +21,7 @@ deserialization.
   that wins over the store. Tests and isolated daemons only;
   `kludge-core`'s `config_hub` does the reading.
 
-## Profile overlay
+## Config overlay (`[profile]`)
 
 When `[profile] active` is non-empty (or `$KLUDGE_PROFILE` is set),
 `load_from` deep-merges the overlay: the `profile:<name>` document
@@ -85,12 +85,19 @@ no-op.
   it; `Services::new` and `!reload` hand the result to
   `kludge_tab_api::overlay::set_background`. `DEFAULT_TOML` is an
   `r##"..."##` literal because this value contains `"#`.
-- `[env]` — `active` (default `"local"`): the environment profile a
-  **new** session starts on (`EnvConfig::starting_profile()`, empty =
-  `local`). Read once per session by `App::new_session`; each session
-  then keeps its own (`App::env_active`), so a reload doesn't move
-  running sessions. The profiles are `kludge_storage::EnvStore` rows,
-  not config.
+- `[profiles]` — `active` (default `"local"`): the profile (`KEY=value`
+  set) a **new** session starts on (`ProfilesConfig::starting_profile()`,
+  empty = `local`; the field is `Config::profiles`). Read once per
+  session by `App::new_session`; each session then keeps its own
+  (`App::profile_active`), so a reload doesn't move running sessions.
+  The profiles are `kludge_storage::EnvStore` rows, not config. `[env]`
+  is the pre-v3.11 name: `from_value` runs `migrate_env_table`, which
+  moves it to `[profiles]` with the warning `[env] is deprecated:
+  rename it to [profiles] (same keys)` (or drops it, warning `...
+  ignored`, when `[profiles]` is also there); a direct
+  `toml::from_str::<Config>` accepts it through `#[serde(alias =
+  "env")]`. Not to be confused with `[profile]` (the config-overlay
+  selector, below the "overlay" name in the UI).
 - `[network]` — proxy / ca_bundle / extra_headers shared across
   every HTTP-style call (overridable per embedder / per agent).
 

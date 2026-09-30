@@ -8,6 +8,9 @@ license = "MIT"
 [dependencies]
 kludge-storage = { path = "../kludge-storage" }
 kludge-tab-api = { path = "../kludge-tab-api" }
+# The vim buffer for the Profiles view's raw `.env` mode (`R`), as the
+# Settings tab has it. In-repo; already in every build via kludge-core.
+kludge-buffer = { path = "../kludge-buffer" }
 
 crossterm = "0.29.0"
 ratatui = "0.30.0"

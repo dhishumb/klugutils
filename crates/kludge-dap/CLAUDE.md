@@ -49,6 +49,17 @@ debugpy's `stopOnEntry`).
 ${cargoPackageName}` for Rust templates. Non-zero exit aborts the
 launch with the command's stdout/stderr surfaced as Output events.
 
+**The session's child env.** `LaunchConfig::extra_env` (`#[serde(skip)]`
+- never read from the `debug` document) is the launching session's
+`SessionCtx::child_env` (its active profile's `env` part); the editor
+sets it on the resolved config before `DapManager::start`, so the
+install-and-retry path (`dap_last_launch`) keeps it. The adapter process
+(`server::spawn_adapter(.., env)`) and `pre_launch` get it through
+`server::apply_env` (a value overrides, an empty value unsets); the
+`launch` request's `env` (`launch_args`) gets its non-empty values with
+the launch config's own `env` on top (more specific, wins a conflict).
+Tests: `launch_env_tests`.
+
 Available variables for substitution:
 `${file}` `${fileDirname}` `${fileBasename}`
 `${fileBasenameNoExtension}` `${workspaceFolder}`

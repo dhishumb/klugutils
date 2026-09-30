@@ -155,12 +155,21 @@ pub struct App {
     /// This session's debug manager (also held by the editor), kept so a
     /// reload can swap its launch configurations.
     dap: Arc<DapManager>,
-    /// This session's active environment profile (`env:<name>` in the
-    /// tab bar). Per session on purpose: switching in one terminal must
-    /// not move another's `{{KEY}}` substitution. Starts at `[env]
-    /// active`; `TabAction::SetEnv` moves it and tells every tab.
-    pub(crate) env_active: String,
+    /// This session's active profile (`profile:<name>` in the tab bar).
+    /// Per session on purpose: switching in one terminal must not move
+    /// another's `{{KEY}}` substitution or child environment. Starts at
+    /// `[profiles] active`; `TabAction::SetProfile` moves it and tells
+    /// every tab.
+    pub(crate) profile_active: String,
+    /// An off-thread read of the active profile's `env` part, for
+    /// `SessionCtx::child_env` (`refresh_child_env`).
+    child_env_rx: Option<std::sync::mpsc::Receiver<ChildEnvRead>>,
+    /// `env_generation()` when the child env was last read.
+    child_env_gen: u64,
 }
+
+/// A finished read of `name`'s `env` part (`None`: no such profile).
+type ChildEnvRead = (String, Result<Option<Vec<(String, String)>>, String>);
 
 /// The chords the shell itself handles after a bare `<leader>`, as the
 /// canonical table behind the top-level which-key sheet. Tabs that
@@ -421,7 +430,7 @@ impl App {
             docs.clone(),
         )));
         #[cfg(feature = "tab-http")]
-        tabs.push(Box::new(HttpTab::new(kv.clone(), rt.clone())));
+        tabs.push(Box::new(HttpTab::new(kv.clone(), rt.clone(), &ctx)));
         tabs.push(Box::new(EditorTab::new(
             lsp,
             config.clone(),
@@ -457,11 +466,11 @@ impl App {
             },
             &ctx,
         )));
-        // Every tab learns the session's starting environment profile
-        // before the first key (the HTTP tab loads its vars from it).
-        let env_active = config.env.starting_profile().to_string();
+        // Every tab learns the session's starting profile before the
+        // first key (the HTTP tab loads its vars from it).
+        let profile_active = config.profiles.starting_profile().to_string();
         for tab in tabs.iter_mut() {
-            tab.env_changed(&env_active);
+            tab.profile_changed(&profile_active);
         }
         // Silence unused-when-feature-off lints for inputs that only
         // some tabs consume.
@@ -542,7 +551,10 @@ impl App {
             services: services.clone(),
             dap,
             config_gen,
-            env_active,
+            profile_active,
+            child_env_rx: None,
+            // Never read: the first `poll_async` reads it.
+            child_env_gen: u64::MAX,
         }
     }
 
@@ -819,6 +831,8 @@ impl App {
         // Another session / the CLI reloaded: follow it. A new overlay
         // background is process-wide already; this repaints for it.
         let config_changed = self.sync_config().is_some() || reloaded;
+        // The active profile's `env` part, for what this session spawns.
+        self.poll_child_env();
         let tab_active = self.tabs[self.active].poll();
         // The search modal's workers report here, never in render.
         let search_active = self.search.as_mut().is_some_and(|s| s.poll());
@@ -880,6 +894,7 @@ impl App {
                     fe.run_op(ClientOp::ShellSuspend {
                         shell: self.ctx.shell().to_string(),
                         cwd: self.ctx.cwd_buf(),
+                        env: self.ctx.child_env(),
                     })?;
                 }
             }
@@ -924,7 +939,12 @@ impl App {
     ) -> std::io::Result<()> {
         match action {
             TabAction::SuspendAndRun { program, args, cwd } => {
-                let out = fe.run_op(ClientOp::SuspendAndRun { program, args, cwd })?;
+                let out = fe.run_op(ClientOp::SuspendAndRun {
+                    program,
+                    args,
+                    cwd,
+                    env: self.ctx.child_env(),
+                })?;
                 self.tabs[self.active].after_resume(out.success);
             }
             TabAction::FzfSelect {
@@ -981,8 +1001,8 @@ impl App {
             TabAction::ConfigChanged => {
                 self.reload_config_now();
             }
-            TabAction::SetEnv(name) => {
-                self.set_env(&name);
+            TabAction::SetProfile(name) => {
+                self.set_profile(&name);
             }
             TabAction::RunChatCommand(cmd) => {
                 // Auto-expand chat so the user sees the
@@ -1000,13 +1020,73 @@ impl App {
         Ok(())
     }
 
-    /// Make `name` this session's environment profile and tell every tab
-    /// (`Tab::env_changed`). Other sessions keep theirs.
-    pub(crate) fn set_env(&mut self, name: &str) {
-        self.env_active = name.to_string();
+    /// Make `name` this session's profile, tell every tab
+    /// (`Tab::profile_changed`) and re-read its `env` part for the
+    /// session's children (`SessionCtx::child_env`). Other sessions keep
+    /// theirs.
+    pub(crate) fn set_profile(&mut self, name: &str) {
+        self.profile_active = name.to_string();
         for tab in self.tabs.iter_mut() {
-            tab.env_changed(name);
+            tab.profile_changed(name);
         }
+        self.refresh_child_env();
+    }
+
+    /// Read the active profile's `env` part on its own thread (never on
+    /// the session thread: it is a store read). One read at a time; the
+    /// result lands in `poll_child_env`.
+    fn refresh_child_env(&mut self) {
+        if self.child_env_rx.is_some() {
+            // In flight: `poll_child_env` sees the name or generation
+            // moved when it lands and reads again.
+            return;
+        }
+        self.child_env_gen = kludge_storage::env_generation();
+        let store = kludge_storage::EnvStore::new(self.services.kv.clone());
+        let name = self.profile_active.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("kludge-child-env".into())
+            .spawn(move || {
+                let r = store.load(&name).map(|p| p.map(|p| p.child_env()));
+                let _ = tx.send((name, r));
+            });
+        if started.is_ok() {
+            self.child_env_rx = Some(rx);
+        }
+    }
+
+    /// Merge a finished child-env read, and start one when the profile
+    /// store moved (another session, a tab, a CLI import). Cheap when
+    /// idle: one atomic load. Returns whether the env changed.
+    pub(crate) fn poll_child_env(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.child_env_rx {
+            match rx.try_recv() {
+                Ok((name, result)) => {
+                    self.child_env_rx = None;
+                    if name == self.profile_active {
+                        match result {
+                            Ok(env) => {
+                                let env = env.unwrap_or_default();
+                                changed = env != self.ctx.child_env();
+                                self.ctx.set_child_env(env);
+                            }
+                            Err(e) => eprintln!("kludge: profile `{name}` env: {e}"),
+                        }
+                    } else {
+                        // Switched while reading: read the new one.
+                        self.child_env_gen = u64::MAX;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.child_env_rx = None,
+            }
+        }
+        if self.child_env_rx.is_none() && kludge_storage::env_generation() != self.child_env_gen {
+            self.refresh_child_env();
+        }
+        changed
     }
 
     /// Bring the tab called `name` forward (`ClientMsg::OpenTab`). An
@@ -1234,7 +1314,7 @@ impl App {
         // profile and the wordmark sigil when the terminal is wide
         // enough; otherwise let the tabs take it all. The profile is a
         // name, never a value.
-        let env = format!("env:{} ", self.env_active);
+        let env = format!(" profile:{} ", self.profile_active);
         let env_w = env.chars().count() as u16;
         let mark_w = WORDMARK.chars().count() as u16 + 1;
         let (tabs_area, env_area, mark_area) = if area.width > env_w + mark_w + 20 {
@@ -3380,61 +3460,85 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Esc, NONE);
         }
 
-        // Environment profiles: `dev` with a secret, in the Settings
-        // grid, raw `.env` mode and the HTTP tab's Vars view and picker.
-        // The secret's text must reach no cell in any of them.
+        // Profiles: `dev` with a secret, in the Settings grid, its add
+        // form and raw `.env` mode, and the HTTP sidebar's Profiles view
+        // and its add form. The secret's text must reach no cell in any
+        // of them.
         const SECRET: &str = "guard-secret-v4lue";
         let no_secret = |name: &str, buf: &ratatui::buffer::Buffer| {
             let t = screen_text(buf);
             assert!(!t.contains(SECRET), "{name} shows the secret:\n{t}");
         };
         {
+            use kludge_storage::Section;
             let env = kludge_storage::EnvStore::new(app.services.kv.clone());
             let mut dev = env
                 .load("dev")
                 .unwrap()
                 .unwrap_or_else(|| kludge_storage::EnvProfile::new("dev"));
-            dev.set("BASE_URL", "https://dev.example.invalid");
-            dev.set("API_TOKEN", SECRET);
+            dev.set(Section::Http, "BASE_URL", "https://dev.example.invalid");
+            dev.set(Section::Http, "API_TOKEN", SECRET);
+            dev.set(Section::Env, "RUST_LOG", "debug");
             env.save(&dev).unwrap();
         }
         if let Some(settings) = tab_named(&app, "Settings") {
             app.active = settings;
-            // Tree: config keymaps debug rules, then local, dev.
+            // Tree: config keymaps debug rules, then (no overlays) local, dev.
             type_str(&mut app, "hjjjjjl");
             let buf = settle(&mut app, 3, |t| {
-                t.contains("env: dev") && t.contains("API_TOKEN")
+                t.contains("profile: dev") && t.contains("API_TOKEN")
             });
-            no_secret("settings:env-grid", &buf);
-            out.push(("settings:env-grid".into(), buf));
-            press(&mut app, KeyCode::Char('R'), NONE);
+            no_secret("settings:profile-grid", &buf);
+            out.push(("settings:profile-grid".into(), buf));
+            press(&mut app, KeyCode::Char('a'), NONE);
+            type_str(&mut app, "DB_PASSWORD");
+            press(&mut app, KeyCode::Tab, NONE);
+            type_str(&mut app, "hunter2");
             let buf = snapshot(&mut app, W, H);
             assert!(
-                screen_text(&buf).contains("API_TOKEN=********"),
+                screen_text(&buf).contains("add var under [http]")
+                    && !screen_text(&buf).contains("hunter2"),
                 "{}",
                 screen_text(&buf)
             );
-            no_secret("settings:env-raw", &buf);
-            out.push(("settings:env-raw".into(), buf));
+            out.push(("settings:profile-add-form".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('R'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("API_TOKEN=********") && t.contains("# [env]"),
+                "{t}"
+            );
+            no_secret("settings:profile-raw", &buf);
+            out.push(("settings:profile-raw".into(), buf));
             type_str(&mut app, ":q!\n");
         }
         if let Some(http) = tab_named(&app, "HTTP") {
             app.active = http;
-            app.set_env("dev");
-            // The request pane is on Body: Auth, then Vars.
-            press(&mut app, KeyCode::Char('L'), NONE);
-            press(&mut app, KeyCode::Char('L'), NONE);
-            let buf = settle(&mut app, 3, |t| {
-                t.contains("API_TOKEN") && t.contains("********")
-            });
-            no_secret("http:env-vars", &buf);
-            out.push(("http:env-vars".into(), buf));
+            app.set_profile("dev");
             press(&mut app, KeyCode::Char('E'), NONE);
-            let buf = settle(&mut app, 1, |t| t.contains("environment | Enter use"));
-            no_secret("http:env-picker", &buf);
-            out.push(("http:env-picker".into(), buf));
+            let buf = settle(&mut app, 3, |t| {
+                t.contains("Collections | Profiles")
+                    && t.contains("API_TOKEN")
+                    && t.contains("********")
+            });
+            no_secret("http:sidebar-profiles", &buf);
+            out.push(("http:sidebar-profiles".into(), buf));
+            press(&mut app, KeyCode::Char('l'), NONE);
+            press(&mut app, KeyCode::Char('a'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("add var under"),
+                "{}",
+                screen_text(&buf)
+            );
+            no_secret("http:profile-add-form", &buf);
+            out.push(("http:profile-add-form".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
             press(&mut app, KeyCode::Esc, NONE);
             no_secret("tab bar", &snapshot(&mut app, W, H));
+            assert!(screen_text(&snapshot(&mut app, W, H)).contains("profile:dev"));
         }
 
         app.open_at(OpenTarget {
@@ -3558,9 +3662,10 @@ mod glyph_guard_tests {
             }
             if overlays.contains(&name.as_str()) {
                 assert_eq!(center, bg, "{name}: overlay centre not on the overlay bg");
-            } else if name == "http:env-picker" {
-                // A small popup off the centre: it is on the bg somewhere.
-                assert!(n > 0, "{name}: the picker is not on the overlay bg");
+            } else if name.ends_with("-form") {
+                // A compact form, centred in a pane (not the screen): it
+                // is on the bg somewhere.
+                assert!(n > 0, "{name}: the form is not on the overlay bg");
             } else {
                 assert_eq!(n, 0, "{name}: a tab painted the overlay bg");
             }
@@ -4382,9 +4487,14 @@ mod config_reload_tests {
             assert!(Instant::now() < deadline, "the Settings tab never loaded");
             std::thread::sleep(Duration::from_millis(2));
         }
-        // Filter to the row, then edit it inline and save.
-        for key in "/tab_width\nj\ncc".chars().chain([width, '\n', 'w']) {
-            let code = if key == '\n' { KeyCode::Enter } else { KeyCode::Char(key) };
+        // Filter to the row, then edit it in the one-line form (clear the
+        // prefilled value first) and save.
+        for key in "/tab_width\nj\n\x08".chars().chain([width, '\n', 'w']) {
+            let code = match key {
+                '\n' => KeyCode::Enter,
+                '\x08' => KeyCode::Backspace,
+                c => KeyCode::Char(c),
+            };
             press(a, code, KeyModifiers::NONE);
         }
     }
@@ -4564,14 +4674,14 @@ mod config_reload_tests {
     }
 }
 
-/// Environment profiles (plan phase 3): the active profile is per
-/// session, the tab bar shows it, and the HTTP tab substitutes from the
-/// store.
+/// Profiles (plan phase 3; two parts since v3.11): the active profile
+/// is per session, the tab bar shows it, the HTTP tab substitutes from
+/// the store, and the `env` part reaches what the session spawns.
 #[cfg(test)]
 mod env_tests {
     use super::test_support::*;
     use super::*;
-    use kludge_storage::EnvStore;
+    use kludge_storage::{EnvStore, Section};
 
     /// A frontend with no terminal: for driving `perform_action`.
     struct NoTty;
@@ -4611,9 +4721,27 @@ mod env_tests {
                 .unwrap()
                 .unwrap_or_else(|| kludge_storage::EnvProfile::new(name));
             for (k, v) in vars {
-                p.set(k, v);
+                p.set(Section::Http, k, v);
+            }
+            if name == "dev" {
+                p.set(Section::Env, "KLUDGE_PT", "dev-val");
+                p.set(Section::Env, "KLUDGE_UNSET_ME", "");
             }
             store.save(&p).unwrap();
+        }
+    }
+
+    /// Poll until this session's child-env read settled.
+    fn settle_child_env(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll_child_env();
+            if app.child_env_rx.is_none() && app.child_env_gen == kludge_storage::env_generation()
+                || Instant::now() > deadline
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -4653,40 +4781,40 @@ mod env_tests {
         let dir = crate::search::test_dir("env-subst");
         let mut a = test_app(s.clone(), dir.clone());
         let mut b = test_app(s.clone(), dir.clone());
-        assert_eq!(a.env_active, "local", "[env] active by default");
+        assert_eq!(a.profile_active, "local", "[profiles] active by default");
         let q = "{{DB_URL}} {{FALLBACK}} {{API_TOKEN}}";
         assert_eq!(
             http_resolve(&mut a, q),
             "postgres://local-db from-shared {{API_TOKEN}}"
         );
 
-        a.perform_action(TabAction::SetEnv("dev".into()), &mut NoTty)
+        a.perform_action(TabAction::SetProfile("dev".into()), &mut NoTty)
             .unwrap();
-        assert_eq!(a.env_active, "dev");
+        assert_eq!(a.profile_active, "dev");
         assert_eq!(http_resolve(&mut a, q), "postgres://dev-db from-shared t0k");
-        assert_eq!(b.env_active, "local", "B keeps its own profile");
+        assert_eq!(b.profile_active, "local", "B keeps its own profile");
         assert_eq!(
             http_resolve(&mut b, q),
             "postgres://local-db from-shared {{API_TOKEN}}"
         );
         let (ta, tb) = (tab_bar(&mut a), tab_bar(&mut b));
-        assert!(ta.contains("env:dev") && !ta.contains("t0k"), "{ta}");
-        assert!(tb.contains("env:local"), "{tb}");
+        assert!(ta.contains("profile:dev") && !ta.contains("t0k"), "{ta}");
+        assert!(tb.contains("profile:local"), "{tb}");
 
         // A write from elsewhere reaches B on its next poll.
         let store = EnvStore::new(s.kv.clone());
         let mut local = store.load("local").unwrap().unwrap();
-        local.set("DB_URL", "postgres://moved");
+        local.set(Section::Http, "DB_URL", "postgres://moved");
         store.save(&local).unwrap();
         assert!(http_resolve(&mut b, q).starts_with("postgres://moved "));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The HTTP tab's `E` picker lists the store's profiles and sets
-    /// this session's.
+    /// `E` in the HTTP tab: the sidebar's Profiles view lists the store's
+    /// profiles, and `Enter` sets this session's.
     #[cfg(feature = "tab-http")]
     #[test]
-    fn the_http_picker_sets_the_session_profile() {
+    fn the_http_sidebar_sets_the_session_profile() {
         let _bg = OVERLAY_BG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let s = test_services();
         seed(&s);
@@ -4707,16 +4835,16 @@ mod env_tests {
                 .collect()
         };
         assert!(
-            text.contains("environment | Enter use") && text.contains("* local"),
+            text.contains("Collections | Profiles") && text.contains("* local"),
             "{text}"
         );
         // local dev qa prod sandbox shared -> dev.
         press(&mut a, KeyCode::Char('j'), KeyModifiers::NONE);
         press(&mut a, KeyCode::Enter, KeyModifiers::NONE);
-        let action = a.tabs[a.active].take_pending_action().expect("SetEnv");
+        let action = a.tabs[a.active].take_pending_action().expect("SetProfile");
         a.perform_action(action, &mut NoTty).unwrap();
-        assert_eq!(a.env_active, "dev");
-        assert_eq!(b.env_active, "local");
+        assert_eq!(a.profile_active, "dev");
+        assert_eq!(b.profile_active, "local");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4748,20 +4876,89 @@ mod env_tests {
                         .collect::<String>()
                 })
                 .collect();
-            if t.contains("env: dev") || Instant::now() > deadline {
-                assert!(t.contains("env: dev"), "{t}");
+            if t.contains("profile: dev") || Instant::now() > deadline {
+                assert!(t.contains("profile: dev"), "{t}");
                 assert!(!t.contains("t0k"), "the secret stays masked");
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         press(&mut a, KeyCode::Char('s'), KeyModifiers::NONE);
-        let action = a.tabs[a.active].take_pending_action().expect("SetEnv");
+        let action = a.tabs[a.active].take_pending_action().expect("SetProfile");
         a.perform_action(action, &mut NoTty).unwrap();
-        assert_eq!(a.env_active, "dev");
-        assert!(tab_bar(&mut a).contains("env:dev"));
-        assert_eq!(b.env_active, "local");
-        assert!(tab_bar(&mut b).contains("env:local"));
+        assert_eq!(a.profile_active, "dev");
+        assert!(tab_bar(&mut a).contains("profile:dev"));
+        assert_eq!(b.profile_active, "local");
+        assert!(tab_bar(&mut b).contains("profile:local"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The active profile's `env` part becomes this session's child env
+    /// (an empty value = unset); session B, on `local`, is unaffected;
+    /// a store write reaches it; `!sh printenv` in A sees it.
+    #[test]
+    fn the_env_part_is_this_sessions_child_env() {
+        let _bg = OVERLAY_BG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let s = test_services();
+        seed(&s);
+        let dir = crate::search::test_dir("child-env");
+        let mut a = test_app(s.clone(), dir.clone());
+        let mut b = test_app(s.clone(), dir.clone());
+        settle_child_env(&mut a);
+        settle_child_env(&mut b);
+        assert!(a.ctx.child_env().is_empty(), "local has no env part");
+
+        a.perform_action(TabAction::SetProfile("dev".into()), &mut NoTty)
+            .unwrap();
+        settle_child_env(&mut a);
+        settle_child_env(&mut b);
+        assert_eq!(
+            a.ctx.child_env(),
+            [
+                ("KLUDGE_PT".to_string(), "dev-val".to_string()),
+                ("KLUDGE_UNSET_ME".to_string(), String::new()),
+            ]
+        );
+        assert!(b.ctx.child_env().is_empty(), "B keeps its own env");
+
+        // `!sh printenv` in session A.
+        a.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .run_command_external(
+                "sh printenv KLUDGE_PT; echo unset=${KLUDGE_UNSET_ME-yes}",
+                &mut a.chat_view,
+            );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let body = loop {
+            a.chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tick(&mut a.chat_view);
+            let got = a
+                .chat_view
+                .pending_attachments()
+                .iter()
+                .find_map(|x| match x {
+                    kludge_tab_api::Attachment::Text { body, .. } => Some(body.clone()),
+                    _ => None,
+                });
+            if let Some(b) = got {
+                break b;
+            }
+            assert!(Instant::now() < deadline, "!sh never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(body.contains("dev-val"), "{body}");
+        assert!(body.contains("unset=yes"), "an empty value unsets: {body}");
+
+        // Another writer changes dev's env part: A follows on poll.
+        let store = EnvStore::new(s.kv.clone());
+        let mut dev = store.load("dev").unwrap().unwrap();
+        dev.set(Section::Env, "KLUDGE_PT", "moved");
+        store.save(&dev).unwrap();
+        settle_child_env(&mut a);
+        assert_eq!(a.ctx.child_env()[0].1, "moved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

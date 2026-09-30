@@ -10,9 +10,10 @@ underneath.
 - `http/collections` — collection tree (rooted requests).
 - `http/history` — append-only request history (capped at 1024).
 - Environments are **not** the tab's any more: they are the shared
-  environment profiles in `kludge_storage::EnvStore` (`env/profiles`),
-  also edited by the Settings tab. The old `http/envs` rows were moved
-  there once by `EnvStore::migrate_http_envs`; `http/meta`'s
+  profiles in `kludge_storage::EnvStore` (`env/profiles`), also edited
+  by the Settings tab. The old `http/envs` rows were moved into the
+  profiles' `http` part once by `EnvStore::migrate_http_envs` and are
+  deleted on the next start (`remove_legacy_http_envs`); `http/meta`'s
   `active_env` is no longer written or read (the active profile is per
   session).
 
@@ -85,40 +86,79 @@ typed.
 Out of v2 scope: binary frame composition, ping/pong UI,
 per-message-deflate negotiation, reconnect-on-drop.
 
-## Variables / envs
+## Variables / profiles
 
 `{{var}}` interpolation runs over URL, headers, params, body
 (all variants including GraphQL query + variables), auth fields,
-and cookies. Resolution (`merged_vars_map`): collection vars, then the
-`shared` profile (when it exists and isn't the active one), then the
-session's active profile — later wins. `resolve_vars(text)` is the
-same map, public for tests. `{{var}}` hover hint in the footer shows
-the resolved value while editing — `********` for a secret.
+and cookies. Resolution (`merged_vars_map` over `active_env_vars_map`),
+lowest first so later wins: collection vars, the `shared` profile's
+`env` then `http` part (when it exists and isn't the active one), the
+active profile's `env` then `http` part — so `http` beats `env` and the
+active profile beats `shared`. `resolve_vars(text)` is the same map,
+public for tests. `{{var}}` hover hint in the footer shows the resolved
+value while editing — `********` for a secret (in either part).
 
-Profiles come from `EnvStore`: `envs: Vec<Env>` is every profile (the
-working copy; vars as `KvPair { secret }` so the Vars sub-tab reuses
-the generic key/value editor), `env_active` is this session's name,
-given by the shell through `Tab::env_changed` (at session start and
-after `TabAction::SetEnv`). Loads run on a `kludge-http-env` thread
-(`refresh_envs`) and merge in `poll` (`merge_envs`); nothing loads
-before the first `env_changed`, and since `poll` runs only for the tab
-in front, a session that never opens HTTP never reads the profiles. A
-load older than the tab's last write (`env_writes`) or one landing
-while a Vars cell is being edited is dropped and asked for again; a
-moved `env_generation()` asks for one. Writes (`save_env`: vars edits,
-script `mut:env` updates; `save_env_cookies`: the jar, no history) go
-through the store synchronously on the key path, like the tab's other
+Profiles come from `EnvStore`: `envs: Vec<Env>` is every profile (`Env
+{ name, http, env, cookies }`, the cookie jar parsed), `env_active` is
+this session's name, given by the shell through `Tab::profile_changed`
+(at session start and after `TabAction::SetProfile`). Loads run on a
+`kludge-http-env` thread (`refresh_envs`) and merge in `poll`
+(`merge_envs`, then `sync_prof_grid`); nothing loads before the first
+`profile_changed`, and since `poll` runs only for the tab in front, a
+session that never opens HTTP never reads the profiles. A load older
+than the tab's last write (`env_writes`) is dropped and asked for again;
+a moved `env_generation()` asks for one. Writes (`save_env`: grid saves,
+script `mut:env` updates - into the part the key lives in, else `http`;
+`save_env_cookies`: the jar, no history; `prof_create` / `prof_delete`)
+go through the store synchronously on the key path, like the tab's other
 KV writes.
 
-`E` opens the environment picker (an `overlay::clear` popup: name, var
-and secret counts, `*` on the active one; `j/k`, `Enter` posts
-`TabAction::SetEnv`, `Esc`/`q`/`E` closes; captures input while open).
-`v` creates a profile (name checked with `is_valid_profile_name`) and
-posts `SetEnv` for it. In the Vars sub-tab a secret value draws as
-`********` (one `*` per char while its value is edited); `Space` on an
-env var says profile vars are always on (profiles have no disabled
-flag). The env name is never a value, so the chat context and history
+**The sidebar's Profiles view** (`profiles.rs`). The sidebar has two
+views, `SideView::{Collections, Profiles}`, named in its border title
+(`Collections | Profiles`, the open one highlighted); `H` / `L` in the
+sidebar switch (the sidebar had no `H`/`L`; `[`/`]` stay pane cycling,
+`Tab` stays the shell's), and `E` from any pane calls `focus_profiles`
+(sidebar focus, Profiles view, list focus, cursor on the active
+profile). The view is a list (`prof_cursor` into `envs`; `*` = this
+session's; `Nh Me` var counts; at most a third of the height) above the
+shared `kludge_tab_api::ProfileGrid` for the profile under the cursor
+(`prof_grid`), both inside the sidebar (25% of the width). `ProfFocus::
+{List, Grid}` says which has the keys: `profiles_key` runs before the
+tab's single-letter globals whenever the sidebar shows Profiles (the
+grid binds `S`, `I`, `E`, `y`, `p`, `v`...), and returns `false` for
+keys it doesn't own so `[`/`]`, `s`, `x`, ... still work. List:
+`j/k g/G` (refused while the grid is dirty), `Enter` posts
+`SetProfile`, `l`/`Right` -> grid, `n` new (the grid's form). Grid:
+the shared grid's keys; `h`/`Left`/`Esc` -> list. Either: `w` saves the
+grid's working copy into `envs[i]` + the store (the jar as last known
+stays), `r` reverts, `R` opens raw mode (`prof_raw`: the vim buffer
+from `kludge-buffer` over the request + response panes; `:w`/`:wq`/`:x`
+-> `ProfileGrid::apply_raw` + save, `q`/`Esc`/`:q` leave when clean,
+`:q!` discards). `I` / `E` file work runs on a `kludge-http-profile-io`
+thread (`ProfIo`, merged by `drain_prof_io` in `poll`); relative paths
+resolve in `SessionCtx::cwd`. Grid popups draw over the whole tab
+(`render_popup` last in `render`). `captures_input` is true while the
+grid captures (a popup, a range, a pending `z`) or raw mode is open.
+The clipboard is `arboard` (`profiles::SystemClip`); tests inject one.
+
+The old `E` picker and the Vars sub-tab's Env scope are gone (v3.11):
+the Vars sub-tab is the collection's vars only. `v` still creates a
+profile (a footer prompt) and posts `SetProfile` for it. The profile
+name is never a value, so the chat context (`profile:`) and history
 record it as before.
+
+Pre/post scripts run with the session's child env
+(`SessionCtx::child_env`, the active profile's `env` part; the tab
+keeps the ctx it was built with), `KLUDGE_CTX` set after it.
+
+Tests: `keys_resolve_http_then_env_then_shared`,
+`profile_vars_come_from_the_store_and_secrets_stay_masked`,
+`the_sidebar_profiles_view_sets_edits_and_saves`,
+`e_from_anywhere_focuses_the_profiles_view`,
+`raw_mode_round_trips_both_parts`, `the_profiles_sidebar_sample`
+(`HTTP_DUMP=1` prints a 12-row sample), `scripts_get_the_session_child_
+env` (skips without `python3`); the glyph guard's `http:sidebar-profiles`
+/ `http:profile-add-form` in `kludge-core`.
 
 ## Pre / post scripts
 

@@ -560,6 +560,7 @@ impl DapManager {
                     });
                     trace.log_note(&format!("pre_launch: {cmd}"));
                     let mut pl = tokio::process::Command::new("sh");
+                    server::apply_env(pl.as_std_mut(), &launch_for_actor.extra_env);
                     pl.arg("-c").arg(cmd);
                     if let Some(dir) = spawn_cwd {
                         pl.current_dir(dir);
@@ -602,7 +603,12 @@ impl DapManager {
                     }
                 }
             }
-            let spawned = server::spawn_adapter(&adapter_program, &adapter_args, spawn_cwd);
+            let spawned = server::spawn_adapter(
+                &adapter_program,
+                &adapter_args,
+                spawn_cwd,
+                &launch_for_actor.extra_env,
+            );
             let server::AdapterChild { child, stdin, stdout, stderr } = match spawned {
                 Ok(c) => c,
                 Err(e) => {
@@ -2130,11 +2136,17 @@ fn launch_args(cfg: &LaunchConfig) -> Value {
     if let Some(cwd) = &cfg.cwd {
         obj.insert("cwd".into(), Value::String(cwd.clone()));
     }
-    if !cfg.env.is_empty() {
-        let mut env_map = serde_json::Map::new();
-        for (k, v) in &cfg.env {
-            env_map.insert(k.clone(), Value::String(v.clone()));
-        }
+    // The session's child env first, the launch config's `env` over it.
+    // An empty session value can't be sent as "unset" portably, so it is
+    // left out (the adapter process itself runs without it).
+    let mut env_map = serde_json::Map::new();
+    for (k, v) in cfg.extra_env.iter().filter(|(_, v)| !v.is_empty()) {
+        env_map.insert(k.clone(), Value::String(v.clone()));
+    }
+    for (k, v) in &cfg.env {
+        env_map.insert(k.clone(), Value::String(v.clone()));
+    }
+    if !env_map.is_empty() {
         obj.insert("env".into(), Value::Object(env_map));
     }
     for (k, v) in &cfg.extra {
@@ -2275,3 +2287,58 @@ async fn register_and_send(
 // the response that only the main loop could deliver). The new
 // pattern is `register_and_send` + a spawned task that awaits the
 // returned `oneshot::Receiver<Message>` outside the actor loop.
+
+#[cfg(test)]
+mod launch_env_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn cfg() -> LaunchConfig {
+        LaunchConfig {
+            name: "t".into(),
+            adapter: "debugpy".into(),
+            program: "main.py".into(),
+            args: Vec::new(),
+            cwd: None,
+            env: HashMap::from([("SHARED".to_string(), "from-launch".to_string())]),
+            extra: HashMap::new(),
+            adapter_command: None,
+            adapter_args: None,
+            pre_launch: None,
+            extra_env: vec![
+                ("KLUDGE_PT".into(), "dev-val".into()),
+                ("SHARED".into(), "from-profile".into()),
+                ("UNSET_ME".into(), String::new()),
+            ],
+        }
+    }
+
+    /// The launch request carries the session's child env under the
+    /// launch config's own `env` (which wins a conflict); an empty
+    /// value is left out.
+    #[test]
+    fn the_launch_request_carries_the_child_env() {
+        let args = launch_args(&cfg());
+        let env = args.get("env").and_then(|e| e.as_object()).unwrap();
+        assert_eq!(env["KLUDGE_PT"], "dev-val");
+        assert_eq!(env["SHARED"], "from-launch");
+        assert!(!env.contains_key("UNSET_ME"));
+        let mut none = cfg();
+        none.env.clear();
+        none.extra_env.clear();
+        assert!(launch_args(&none).get("env").is_none());
+    }
+
+    /// The adapter process gets it too: a value overrides, empty unsets.
+    #[test]
+    fn apply_env_sets_and_unsets() {
+        let mut c = std::process::Command::new("true");
+        server::apply_env(&mut c, &cfg().extra_env);
+        let envs: HashMap<_, _> = c.get_envs().collect();
+        assert_eq!(
+            envs[std::ffi::OsStr::new("KLUDGE_PT")],
+            Some(std::ffi::OsStr::new("dev-val"))
+        );
+        assert_eq!(envs[std::ffi::OsStr::new("UNSET_ME")], None, "removed");
+    }
+}

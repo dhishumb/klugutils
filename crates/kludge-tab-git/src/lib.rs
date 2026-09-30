@@ -483,6 +483,17 @@ impl Pane {
 }
 
 impl GitTab {
+    /// `self.rt.spawn(fut)` with this session's child env (the active
+    /// profile's `env` part) scoped around it: every `git` / `gh` the
+    /// future runs through `gitcmd` gets it.
+    fn spawn_git<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.rt
+            .spawn(gitcmd::with_child_env(self.ctx.child_env(), fut));
+    }
+
     pub fn new(
         rt: tokio::runtime::Handle,
         config: Arc<Config>,
@@ -747,7 +758,7 @@ impl GitTab {
         match op {
             GitOp::Refresh => {
                 self.refresh_side_panes(&repo, false);
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let path = repo.path.clone();
                     let (b, s, c) = tokio::join!(
                         gitcmd::branches(path.clone()),
@@ -764,7 +775,7 @@ impl GitTab {
                 });
             }
             GitOp::LoadDiff { path, staged } => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let label = format!(
                         "diff: {}{}",
                         if staged { "staged " } else { "" },
@@ -788,7 +799,7 @@ impl GitTab {
                 });
             }
             GitOp::LoadShow { sha } => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let label = format!("show: {sha}");
                     let body = gitcmd::show(repo.path.clone(), sha)
                         .await
@@ -798,7 +809,7 @@ impl GitTab {
             }
             GitOp::Stage(path) => {
                 let path_clone = path.clone();
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::stage(repo.path.clone(), path_clone).await {
                         Ok(msg) => GitOutcome::Done(msg),
                         Err(e) => GitOutcome::Error(e),
@@ -806,7 +817,7 @@ impl GitTab {
                 });
             }
             GitOp::Unstage(path) => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::unstage(repo.path.clone(), path).await {
                         Ok(msg) => GitOutcome::Done(msg),
                         Err(e) => GitOutcome::Error(e),
@@ -814,7 +825,7 @@ impl GitTab {
                 });
             }
             GitOp::StageAll => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::stage_all(repo.path.clone()).await {
                         Ok(msg) => GitOutcome::Done(msg),
                         Err(e) => GitOutcome::Error(e),
@@ -822,7 +833,7 @@ impl GitTab {
                 });
             }
             GitOp::UnstageAll => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::unstage_all(repo.path.clone()).await {
                         Ok(msg) => GitOutcome::Done(msg),
                         Err(e) => GitOutcome::Error(e),
@@ -830,7 +841,7 @@ impl GitTab {
                 });
             }
             GitOp::Discard(path) => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::discard(repo.path.clone(), path).await {
                         Ok(msg) => GitOutcome::Done(msg),
                         Err(e) => GitOutcome::Error(e),
@@ -838,7 +849,7 @@ impl GitTab {
                 });
             }
             GitOp::Checkout(branch) => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::checkout(repo.path.clone(), branch).await {
                         Ok(msg) => GitOutcome::Done(msg),
                         Err(e) => GitOutcome::Error(e),
@@ -846,7 +857,7 @@ impl GitTab {
                 });
             }
             GitOp::Push => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::push(repo.path.clone()).await {
                         Ok(msg) => GitOutcome::Done(msg),
                         Err(e) => GitOutcome::Error(e),
@@ -854,7 +865,7 @@ impl GitTab {
                 });
             }
             GitOp::Pull => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::pull(repo.path.clone()).await {
                         Ok(msg) => GitOutcome::Done(msg),
                         Err(e) => GitOutcome::Error(e),
@@ -862,7 +873,7 @@ impl GitTab {
                 });
             }
             GitOp::PrList => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::pr_list(repo.path.clone()).await {
                         Ok(list) => GitOutcome::PrList(list),
                         Err(e) => GitOutcome::Error(e),
@@ -870,7 +881,7 @@ impl GitTab {
                 });
             }
             GitOp::PrView(number) => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::pr_view(repo.path.clone(), number).await {
                         Ok(d) => GitOutcome::PrDetail(d),
                         Err(e) => GitOutcome::Error(e),
@@ -878,7 +889,7 @@ impl GitTab {
                 });
             }
             GitOp::LoadPrDiff(number) => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let label = format!("PR #{number}");
                     let body = match gitcmd::pr_diff(repo.path.clone(), number).await {
                         Ok(s) if s.trim().is_empty() => {
@@ -894,7 +905,7 @@ impl GitTab {
                 });
             }
             GitOp::StashList => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::stash_list(repo.path.clone()).await {
                         Ok(list) => GitOutcome::StashList(list),
                         Err(e) => GitOutcome::Error(e),
@@ -902,7 +913,7 @@ impl GitTab {
                 });
             }
             GitOp::StashShow(idx) => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let label = format!("stash@{{{idx}}}");
                     let body = match gitcmd::stash_show(repo.path.clone(), idx).await {
                         Ok(s) if s.trim().is_empty() => {
@@ -918,7 +929,7 @@ impl GitTab {
                 });
             }
             GitOp::StashPush(msg) => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::stash_push(repo.path.clone(), msg).await {
                         Ok(m) => GitOutcome::Done(m),
                         Err(e) => GitOutcome::Error(e),
@@ -926,7 +937,7 @@ impl GitTab {
                 });
             }
             GitOp::StashPop => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::stash_pop(repo.path.clone()).await {
                         Ok(m) => GitOutcome::Done(m),
                         Err(e) => GitOutcome::Error(e),
@@ -934,7 +945,7 @@ impl GitTab {
                 });
             }
             GitOp::StashApply(idx) => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::stash_apply(repo.path.clone(), idx).await {
                         Ok(m) => GitOutcome::Done(m),
                         Err(e) => GitOutcome::Error(e),
@@ -942,7 +953,7 @@ impl GitTab {
                 });
             }
             GitOp::StashDrop(idx) => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::stash_drop(repo.path.clone(), idx).await {
                         Ok(m) => GitOutcome::Done(m),
                         Err(e) => GitOutcome::Error(e),
@@ -950,7 +961,7 @@ impl GitTab {
                 });
             }
             GitOp::ApplyPatch { patch, reverse } => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(
                         match gitcmd::apply_patch_cached(repo.path.clone(), patch, reverse).await {
                             Ok(m) => GitOutcome::Done(m),
@@ -961,7 +972,7 @@ impl GitTab {
             }
             GitOp::Blame { file } => {
                 let file_clone = file.clone();
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::blame(repo.path.clone(), file).await {
                         Ok(lines) => GitOutcome::Blame { file: file_clone, lines },
                         Err(e) => GitOutcome::Error(e),
@@ -969,7 +980,7 @@ impl GitTab {
                 });
             }
             GitOp::WriteResolved { file, content } => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(
                         match gitcmd::write_resolved(repo.path.clone(), file, content).await {
                             Ok(m) => GitOutcome::Done(m),
@@ -980,7 +991,7 @@ impl GitTab {
             }
             GitOp::RebaseCandidates { base_sha } => {
                 let base_clone = base_sha.clone();
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(
                         match gitcmd::rebase_candidates(repo.path.clone(), base_sha).await {
                             Ok(commits) => GitOutcome::RebaseCandidates {
@@ -993,7 +1004,7 @@ impl GitTab {
                 });
             }
             GitOp::RebaseExecute { base_sha, todo } => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(
                         match gitcmd::rebase_execute(repo.path.clone(), base_sha, todo).await {
                             Ok(m) => GitOutcome::Done(m),
@@ -1003,7 +1014,7 @@ impl GitTab {
                 });
             }
             GitOp::RebaseContinue => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::rebase_continue(repo.path.clone()).await {
                         Ok(m) => GitOutcome::Done(m),
                         Err(e) => GitOutcome::Error(e),
@@ -1011,7 +1022,7 @@ impl GitTab {
                 });
             }
             GitOp::RebaseAbort => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::rebase_abort(repo.path.clone()).await {
                         Ok(m) => GitOutcome::Done(m),
                         Err(e) => GitOutcome::Error(e),
@@ -1019,7 +1030,7 @@ impl GitTab {
                 });
             }
             GitOp::PrReviewThreads(number) => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let _ = tx.send(
                         match gitcmd::pr_review_threads(repo.path.clone(), number).await {
                             Ok(comments) => GitOutcome::PrReviewThreads { number, comments },
@@ -1029,7 +1040,7 @@ impl GitTab {
                 });
             }
             GitOp::PrReviewReply { number, in_reply_to_id, body_file } => {
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     // Resolve nameWithOwner once, then post on a blocking
                     // task (the `gh api` helper is sync — keeps the
                     // existing pr_* surface uniform).
@@ -1042,14 +1053,19 @@ impl GitTab {
                     };
                     let repo_path = repo.path.clone();
                     let bf = body_file.clone();
+                    // The task-local env doesn't cross into the blocking
+                    // pool: carry it.
+                    let env = gitcmd::current_child_env();
                     let result = tokio::task::spawn_blocking(move || {
-                        gitcmd::pr_review_reply_with_file(
-                            &repo_path,
-                            &nw,
-                            number,
-                            in_reply_to_id,
-                            &bf,
-                        )
+                        gitcmd::with_sync_child_env(env, || {
+                            gitcmd::pr_review_reply_with_file(
+                                &repo_path,
+                                &nw,
+                                number,
+                                in_reply_to_id,
+                                &bf,
+                            )
+                        })
                     })
                     .await
                     .unwrap_or_else(|e| Err(format!("reply task: {e}")));
@@ -1483,8 +1499,10 @@ impl GitTab {
             .find(|b| b.current)
             .map(|b| b.name.clone())
             .unwrap_or_else(|| "(detached)".to_string());
-        let base = crate::git::cmd::detect_default_base(&repo.path)
-            .unwrap_or_else(|| "main".to_string());
+        let base = gitcmd::with_sync_child_env(self.ctx.child_env(), || {
+            gitcmd::detect_default_base(&repo.path)
+        })
+        .unwrap_or_else(|| "main".to_string());
         let template = pr_create_template(&head, &base);
         let preamble = template.clone();
         let body_file = dotgit.join("KLUDGE_PR_CREATE.md");
@@ -1544,19 +1562,19 @@ impl GitTab {
                     let _ = std::fs::remove_file(&action.body_file);
                     return;
                 }
-                match action.kind {
-                    PrActionKind::Approve => crate::git::cmd::pr_review_approve_with_file(
+                gitcmd::with_sync_child_env(self.ctx.child_env(), || match action.kind {
+                    PrActionKind::Approve => gitcmd::pr_review_approve_with_file(
                         &repo.path,
                         action.number,
                         &action.body_file,
                     ),
-                    PrActionKind::Comment => crate::git::cmd::pr_comment_with_file(
+                    PrActionKind::Comment => gitcmd::pr_comment_with_file(
                         &repo.path,
                         action.number,
                         &action.body_file,
                     ),
                     PrActionKind::Create | PrActionKind::Reply => unreachable!(),
-                }
+                })
             }
             PrActionKind::Reply => {
                 // Rewrite the body file with the stripped content so the
@@ -1632,13 +1650,15 @@ impl GitTab {
                         .find(|b| b.current)
                         .map(|b| b.name.clone())
                 });
-                crate::git::cmd::pr_create_with_file(
-                    &repo.path,
-                    &title,
-                    &action.body_file,
-                    head.as_deref(),
-                    base.as_deref(),
-                )
+                gitcmd::with_sync_child_env(self.ctx.child_env(), || {
+                    gitcmd::pr_create_with_file(
+                        &repo.path,
+                        &title,
+                        &action.body_file,
+                        head.as_deref(),
+                        base.as_deref(),
+                    )
+                })
             }
         };
 
@@ -1942,9 +1962,8 @@ impl GitTab {
         self.body_draft_accum.clear();
         self.body_draft_preamble.clear();
 
-        let rt = self.rt.clone();
         let ctx = self.ctx.clone();
-        rt.spawn(async move {
+        self.spawn_git(async move {
             let user_prompt = match build_commit_prompt(&repo).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -2001,9 +2020,8 @@ impl GitTab {
         self.body_draft_accum.clear();
         self.body_draft_preamble.clear();
 
-        let rt = self.rt.clone();
         let ctx = self.ctx.clone();
-        rt.spawn(async move {
+        self.spawn_git(async move {
             // Approve doesn't read the diff; comment reads a small slice.
             // Keeps the prompt fast for the typical "I just want to ship
             // it" UX.
@@ -2076,9 +2094,8 @@ impl GitTab {
         self.body_draft_accum.clear();
         self.body_draft_preamble = preamble;
 
-        let rt = self.rt.clone();
         let ctx = self.ctx.clone();
-        rt.spawn(async move {
+        self.spawn_git(async move {
             dlog("pr.create.task", "task started");
             let _ = tx.send(DraftMsg::Notice("reading branch state...".into()));
             let user_prompt = match build_pr_create_prompt(&repo, &base, &head).await {
@@ -2230,7 +2247,10 @@ impl GitTab {
             self.last_status_msg = Some("commit aborted (empty message)".into());
             return;
         }
-        match crate::git::cmd::commit_with_message(&repo.path, &msg_path) {
+        let committed = gitcmd::with_sync_child_env(self.ctx.child_env(), || {
+            gitcmd::commit_with_message(&repo.path, &msg_path)
+        });
+        match committed {
             Ok(msg) => {
                 self.last_status_msg = Some(msg);
                 self.dispatch(GitOp::Refresh);
@@ -2409,7 +2429,7 @@ impl GitTab {
         let tx = self.tx.clone();
         let path = repo.path.clone();
         self.in_flight = self.in_flight.saturating_add(2);
-        self.rt.spawn(async move {
+        self.spawn_git(async move {
             let (st, ab) =
                 tokio::join!(gitcmd::stash_list(path.clone()), gitcmd::ahead_behind(path));
             let _ = tx.send(GitOutcome::StashPane(st.unwrap_or_default()));
@@ -2428,7 +2448,7 @@ impl GitTab {
         let tx = self.tx.clone();
         let path = repo.path.clone();
         let program = self.gh_program;
-        self.rt.spawn(async move {
+        self.spawn_git(async move {
             let _ = tx.send(GitOutcome::PrPane(
                 gitcmd::pr_list_json(program, path).await,
             ));
@@ -2471,7 +2491,7 @@ impl GitTab {
         let kv = self.kv.clone();
         let load_viewed = cached.is_none();
         self.in_flight = self.in_flight.saturating_add(1);
-        self.rt.spawn(async move {
+        self.spawn_git(async move {
             let path = repo.path;
             let result: Result<Listing, String> = async {
                 let mut target = target;
@@ -2547,7 +2567,7 @@ impl GitTab {
         };
         let (tx, caches) = (self.tx.clone(), self.review_caches.clone());
         self.in_flight = self.in_flight.saturating_add(1);
-        self.rt.spawn(async move {
+        self.spawn_git(async move {
             let gens: HashMap<usize, u32> = jobs.iter().map(|(i, g, _, _)| (*i, *g)).collect();
             let work = jobs.into_iter().map(|(i, _, e, d)| (i, e, d)).collect();
             let done = review::diff::highlight(repo, work, caches).await;
@@ -2593,7 +2613,7 @@ impl GitTab {
         };
         let (tx, caches) = (self.tx.clone(), self.review_caches.clone());
         self.in_flight = self.in_flight.saturating_add(1);
-        self.rt.spawn(async move {
+        self.spawn_git(async move {
             let gens: HashMap<usize, u32> = jobs.iter().map(|(i, g, _)| (*i, *g)).collect();
             let work = jobs.into_iter().map(|(i, _, e)| (i, e)).collect();
             let done = review::diff::load_diffs(repo, work, caches).await;
@@ -2672,7 +2692,7 @@ impl GitTab {
                 };
                 let (target, token, tx) = (ui.target.clone(), ui.token, self.tx.clone());
                 self.in_flight = self.in_flight.saturating_add(1);
-                self.rt.spawn(async move {
+                self.spawn_git(async move {
                     let result = async {
                         let msg = gitcmd::apply_patch_cached(repo.clone(), patch, reverse).await?;
                         let fresh = review::diff::relist(&repo, &target, &entry).await?;
@@ -4141,7 +4161,8 @@ impl GitTab {
                     if let Some(detail) = ui.detail.as_ref() {
                         let number = detail.number;
                         let Some(repo) = self.current_repo().cloned() else { return };
-                        let res = std::process::Command::new("gh")
+                        let env = self.ctx.child_env();
+                        let res = gitcmd::with_sync_child_env(env, || gitcmd::spawn_std("gh"))
                             .args(["pr", "view", &number.to_string(), "--web"])
                             .current_dir(&repo.path)
                             .status();
@@ -6523,7 +6544,7 @@ fn clean_draft(raw: &str) -> String {
 /// **truncated** diff. Big diffs would otherwise slow llama3.1:8b's
 /// prompt-processing step by an order of magnitude.
 async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
-    let stat = tokio::process::Command::new("git")
+    let stat = gitcmd::spawn_cmd("git")
         .args(["diff", "--cached", "--stat", "--no-color"])
         .current_dir(repo)
         .output()
@@ -6540,7 +6561,7 @@ async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
         return Err("nothing staged".into());
     }
 
-    let diff = tokio::process::Command::new("git")
+    let diff = gitcmd::spawn_cmd("git")
         .args(["diff", "--cached", "--no-color", "--no-ext-diff"])
         .current_dir(repo)
         .output()
@@ -6601,7 +6622,7 @@ async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
 async fn git_capture(repo: &PathBuf, args: &[&str]) -> Result<String, String> {
     let argline = args.join(" ");
     dlog("git_capture", format!("→ {argline}"));
-    let out = tokio::process::Command::new("git")
+    let out = gitcmd::spawn_cmd("git")
         .args(args)
         .current_dir(repo)
         .stdin(std::process::Stdio::null())
@@ -6705,7 +6726,7 @@ async fn build_pr_approve_prompt(
     repo: &PathBuf,
     number: u64,
 ) -> Result<String, String> {
-    let out = tokio::process::Command::new("gh")
+    let out = gitcmd::spawn_cmd("gh")
         .args([
             "pr",
             "view",
@@ -6766,7 +6787,7 @@ async fn build_pr_comment_prompt(
     repo: &PathBuf,
     number: u64,
 ) -> Result<String, String> {
-    let diff = tokio::process::Command::new("gh")
+    let diff = gitcmd::spawn_cmd("gh")
         .args(["pr", "diff", &number.to_string()])
         .current_dir(repo)
         .output()

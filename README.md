@@ -107,14 +107,16 @@ A single binary with (eight tabs as of v1.0.0):
   auto-clearing clipboard.
   without leaving kludge.
 - **Settings tab** — the config documents (`config`, `keymaps`,
-  `debug`, `rules`, profile overlays) as a property grid with types,
-  folds, add / delete / yank / paste and a filter; a raw-TOML mode that
-  validates with the real parser before it saves; history with
-  restore. A save reloads every attached terminal. Also the
-  **environment profiles** (`local` / `dev` / `qa` / `prod` /
-  `sandbox` / yours): `KEY=value` sets for HTTP `{{KEY}}`, masked
-  secrets, range edits, `.env` import / export and a raw `.env` mode;
-  each terminal picks its own (`env:<name>` in the tab bar).
+  `debug`, `rules`, config overlays shown as `overlay:<name>`) as a
+  property grid with types, folds, compact add forms, delete / yank /
+  paste and a filter; a raw-TOML mode that validates with the real
+  parser before it saves; history with restore. A save reloads every
+  attached terminal. Also the **profiles** (`local` / `dev` / `qa` /
+  `prod` / `sandbox` / yours): `KEY=value` sets in two parts - `[http]`
+  for HTTP `{{KEY}}`, `[env]` exported to what the terminal spawns
+  (inline terminal, `!sh`, debug launches, git) - with masked secrets,
+  range edits, `.env` import / export and a raw `.env` mode; each
+  terminal picks its own (`profile:<name>` in the tab bar).
 - **Chat pane** — always-on assistant at the bottom. Pluggable
   backends (ACP / ollama / claude / aider / copilot / echo /
   broadcast). Rules- or embeddings-based routing. `@`-picker
@@ -508,7 +510,7 @@ jump to [Troubleshooting](#troubleshooting).
 
 ```
 +---------------------------------------------------+
-| [1 Files] [2 HTTP] [3 Editor] ...     env:local   |  tab bar
+| [1 Files] [2 HTTP] [3 Editor] ... profile:local   |  tab bar
 +---------------------------------------------------+
 |                                                   |
 |             active tab body                       |
@@ -519,9 +521,10 @@ jump to [Troubleshooting](#troubleshooting).
 +---------------------------------------------------+
 ```
 
-The tab bar's `env:<name>` is this terminal's active environment
-profile (see [Tab 7 — Settings](#tab-7--settings)): what `{{KEY}}`
-resolves from in the HTTP tab. Each terminal has its own.
+The tab bar's `profile:<name>` is this terminal's active profile (see
+[Tab 7 — Settings](#tab-7--settings)): what `{{KEY}}` resolves from in
+the HTTP tab, and the environment (its `[env]` part) of what this
+terminal spawns. Each terminal has its own.
 
 Press `?` at any time for the keybinding modal — it always knows the
 current bindings, including any chord/widget context. From a tab that
@@ -687,11 +690,12 @@ Body kinds: `None` / `Raw` / `JSON` / `Form` / `Multipart` / `GraphQL`.
 
 Collections, history, and OAuth tokens persist into LanceDB under
 `http/*` tables. `{{KEY}}` resolves from the terminal's active
-**environment profile** (`env:<name>` in the tab bar; `E` picks one,
-`v` makes a new one), falling back to a `shared` profile — the
-profiles are shared with the Settings tab and secrets show as
-`********` in the Vars view. See
-[`docs/guides/env.md`](docs/guides/env.md).
+**profile** (`profile:<name>` in the tab bar) - its `[http]` part, then
+its `[env]` part - falling back to a `shared` profile. The sidebar's
+**Profiles** view (`E` from anywhere, or `H` / `L` in the sidebar)
+lists them, `Enter` uses one, and the grid below edits it - the same
+grid as the Settings tab; secrets show as `********`. See
+[`docs/guides/profiles.md`](docs/guides/profiles.md).
 
 Detail: [`docs/guides/http.md`](docs/guides/http.md).
 
@@ -1108,7 +1112,7 @@ lines injected so existing image-only notes render correctly.
 
 The config documents, edited in place (addon, feature `tab-settings`,
 default-on). Left: a tree of documents — `config`, `keymaps`, `debug`,
-`rules`, and every `profile:<name>` overlay — plus the environment
+`rules`, and every config overlay (`overlay:<name>`) — plus the
 profiles (`local`, `dev`, `qa`, `prod`, `sandbox`, and any you add;
 the one active in this terminal is marked `*`). Right: the open document as a property
 grid, one row per table and per `key = value` with its type (`str int
@@ -1120,9 +1124,9 @@ edit` opens this tab when a server is running. Full guide:
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
 | `j` / `k`, `h` / `l` | Move; tree / grid                 |
-| `Enter`        | Edit the value inline (arrays and inline tables open raw mode); fold a table |
+| `Enter`        | Edit the value in a one-line form (arrays and inline tables open raw mode); fold a table |
 | `zc` / `zo` / `za` | Fold / unfold / toggle a table      |
-| `a` / `A`      | Add a property (key, then a TOML value) / a table |
+| `a` / `A`      | Add a property (a compact `key` + TOML `value` form) / a table |
 | `d`            | Delete (confirm)                        |
 | `y` / `p`      | Yank the value / paste the clipboard into it |
 | `Y`            | Yank the whole document                 |
@@ -1131,33 +1135,38 @@ edit` opens this tab when a server is running. Full guide:
 | `R`            | Raw TOML (`:w` validates + saves, `line N: <error>` on a bad one; `:wq`; `q` / `Esc` back) |
 | `u`            | History: versions with `+a -d` and a diff; `Enter` restores |
 
-### Environment profiles
+### Profiles
 
-Named `KEY=value` sets (base URLs, connection strings, tokens) that the
-HTTP tab substitutes as `{{KEY}}`. Each terminal has its own active
-profile, shown as `env:<name>` in the tab bar; a new one starts on
-`[env] active` (`local`). Open a profile in the tree to edit it as a
-`KEY  value  [secret]` grid. Keys whose names look like secrets
-(`TOKEN`, `PASSWORD`, `API_KEY`, `DSN`, ...) are masked as `********`
+Named `KEY=value` sets in two parts: `[http]` (base URLs, tokens - what
+the HTTP tab substitutes as `{{KEY}}`) and `[env]` (exported to what
+the terminal spawns: the inline terminal, `!`, chat `!sh`, debug
+launches, git / gh, the coder loop's tests; an empty value unsets).
+Each terminal has its own active profile, shown as `profile:<name>` in
+the tab bar; a new one starts on `[profiles] active` (`local`). Open a
+profile in the tree to edit it as two foldable sections of `KEY  value
+[secret]` rows. Keys whose names look like secrets (`TOKEN`,
+`PASSWORD`, `API_KEY`, `DSN`, ...) are masked as `********`
 everywhere; `v` reveals one in this view, `y` copies the real value.
 Stored as plain rows — no encryption at rest. Full guide:
-[`docs/guides/env.md`](docs/guides/env.md).
+[`docs/guides/profiles.md`](docs/guides/profiles.md).
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
-| `a` / `Enter` / `d` | Add / edit / delete a var          |
+| `a` / `Enter` / `d` | Add under the cursor's section / edit / delete a var |
+| `zc` / `zo`    | Fold / unfold a section                 |
 | `y` / `p`      | Yank the value / paste (one line into the value; `.env` lines add every pair) |
 | `V`            | Range select; then `y` (as `.env` lines), `d`, `S`, `v`, `c` |
 | `S` / `v`      | Toggle secret / reveal-hide             |
 | `c` / `C`      | Copy vars to another profile / clone the profile |
 | `n` / `D`      | New / delete a profile                  |
 | `s`            | Use this profile in this terminal       |
-| `I` / `E`      | Import / export a `.env` file           |
-| `R`            | Raw `.env` mode (`:w` parses every line; a bad one is reported by number, nothing saved) |
+| `I` / `E`      | Import / export a `.env` file (`http`, `env`, or `all`) |
+| `R`            | Raw `.env` mode (`# [http]` / `# [env]` markers; `:w` parses every line; a bad one is reported by number, nothing saved) |
 | `u` / `w`      | History / save                          |
 
-From a shell: `kludge env list`, `kludge env export <profile>`,
-`kludge env import <profile> <file|->`.
+From a shell: `kludge profile list`, `kludge profile export <name>
+[--http|--env|--all]`, `kludge profile import <name> <file|->
+[--http|--env]`.
 
 
 
@@ -1577,7 +1586,7 @@ screenshot of the broken state is gold.
 | [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)        | Earlier user guide; this README is the up-to-date one |
 | [`docs/guides/files.md`](docs/guides/files.md)    | Files-tab walkthrough                          |
 | [`docs/guides/http.md`](docs/guides/http.md)      | HTTP-tab walkthrough                           |
-| [`docs/guides/env.md`](docs/guides/env.md)        | Environment profiles, secrets, `.env` import / export |
+| [`docs/guides/profiles.md`](docs/guides/profiles.md) | Profiles (`[http]` / `[env]`), what gets the env, secrets, `.env` import / export |
 | [`docs/guides/settings.md`](docs/guides/settings.md) | Settings tab                                |
 | [`docs/guides/chat.md`](docs/guides/chat.md)      | Chat pane + multi-agent setup                  |
 | [`docs/guides/coder.md`](docs/guides/coder.md)    | `!agent` coding-agent loop                     |

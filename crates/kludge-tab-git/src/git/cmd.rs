@@ -6,6 +6,58 @@ use std::{
 use serde::Deserialize;
 use tokio::process::Command;
 
+// The session's child environment (its active profile's `env` part) for
+// every `git` / `gh` this module spawns. The Git tab runs these on the
+// shared runtime, so the env rides along as a task-local around each
+// spawned future ([`with_child_env`]) - and as a thread-local around the
+// blocking `gh` helpers ([`with_sync_child_env`]). Outside either scope
+// (tests, other callers) nothing is added.
+tokio::task_local! {
+    static CHILD_ENV: Vec<(String, String)>;
+}
+
+thread_local! {
+    static SYNC_CHILD_ENV: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `f` with `env` as the child environment of every command this
+/// module spawns inside it (see `kludge_tab_api::apply_env`).
+pub async fn with_child_env<F: std::future::Future>(env: Vec<(String, String)>, f: F) -> F::Output {
+    CHILD_ENV.scope(env, f).await
+}
+
+/// [`with_child_env`] for the blocking helpers: `env` applies to what
+/// `f` spawns on this thread.
+pub fn with_sync_child_env<R>(env: Vec<(String, String)>, f: impl FnOnce() -> R) -> R {
+    let prev = SYNC_CHILD_ENV.with(|c| c.replace(env));
+    let out = f();
+    SYNC_CHILD_ENV.with(|c| c.replace(prev));
+    out
+}
+
+/// The child env in scope here (task-local first, then thread-local):
+/// capture it before handing work to `spawn_blocking`.
+pub fn current_child_env() -> Vec<(String, String)> {
+    CHILD_ENV
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| SYNC_CHILD_ENV.with(|c| c.borrow().clone()))
+}
+
+/// An async `program` with the child env in scope applied.
+pub fn spawn_cmd(program: &str) -> Command {
+    let mut c = Command::new(program);
+    kludge_tab_api::apply_env(c.as_std_mut(), &current_child_env());
+    c
+}
+
+/// A blocking `program` with the child env in scope applied.
+pub fn spawn_std(program: &str) -> std::process::Command {
+    let mut c = std::process::Command::new(program);
+    kludge_tab_api::apply_env(&mut c, &current_child_env());
+    c
+}
+
 /// One file in `git status --porcelain=v2 -z` output. `kind` is the
 /// "more interesting" of the X/Y pair (used for the overall row label);
 /// `xy` keeps both raw glyphs so the UI can render staged vs unstaged
@@ -221,7 +273,7 @@ pub struct Stash {
 /// Run `git status --porcelain=v2 -z` and return one `FileStatus` per
 /// changed entry. Returns Err on spawn / non-zero / decode failure.
 pub async fn status(repo: PathBuf) -> Result<Vec<FileStatus>, String> {
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(["status", "--porcelain=v2", "-z", "--untracked-files=all"])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -319,7 +371,7 @@ fn status_from_xy(xy: &str) -> StatusKind {
 }
 
 pub async fn branches(repo: PathBuf) -> Result<Vec<Branch>, String> {
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args([
             "for-each-ref",
             "--format=%(HEAD) %(refname:short)",
@@ -356,7 +408,7 @@ pub async fn branches(repo: PathBuf) -> Result<Vec<Branch>, String> {
 }
 
 pub async fn log(repo: PathBuf, n: usize) -> Result<Vec<Commit>, String> {
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args([
             "log",
             "--no-merges",
@@ -372,7 +424,7 @@ pub async fn log(repo: PathBuf, n: usize) -> Result<Vec<Commit>, String> {
         .map_err(|e| format!("spawn git: {e}"))?;
     if !out.status.success() {
         // A repo with no commits yet (unborn HEAD) has an empty log.
-        let head = Command::new("git")
+        let head = spawn_cmd("git")
             .args(["rev-parse", "--verify", "-q", "HEAD"])
             .current_dir(&repo)
             .stdout(Stdio::null())
@@ -410,7 +462,7 @@ pub async fn diff_file(repo: PathBuf, path: String, staged: bool) -> Result<Stri
     let pathstr = path.clone();
     args.push("--");
     args.push(&pathstr);
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(&args)
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -428,7 +480,7 @@ pub async fn diff_file(repo: PathBuf, path: String, staged: bool) -> Result<Stri
 }
 
 pub async fn show(repo: PathBuf, sha: String) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(["show", "--no-color", &sha])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -448,7 +500,7 @@ pub async fn show(repo: PathBuf, sha: String) -> Result<String, String> {
 /// Generic helper: run `git <args...>` in `repo` and return stdout on
 /// success, formatted error on failure. Used by the v1 write ops.
 async fn run_git(repo: &PathBuf, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(args)
         .current_dir(repo)
         .stdout(Stdio::piped())
@@ -657,7 +709,7 @@ pub struct PrReviewUser {
 /// `gh pr list` for the current repo. Open PRs only — closed/merged
 /// PRs aren't actionable from the UI today.
 pub async fn pr_list(repo: PathBuf) -> Result<Vec<Pr>, String> {
-    let out = Command::new("gh")
+    let out = spawn_cmd("gh")
         .args([
             "pr",
             "list",
@@ -687,7 +739,7 @@ pub async fn pr_list(repo: PathBuf) -> Result<Vec<Pr>, String> {
 /// status. `program` is `gh` outside tests. A missing binary comes back
 /// as a one-line message, never a hang.
 pub async fn pr_list_json(program: &str, repo: PathBuf) -> Result<Vec<Pr>, String> {
-    let fut = Command::new(program)
+    let fut = spawn_cmd(program)
         .args([
             "pr",
             "list",
@@ -745,7 +797,7 @@ pub async fn ahead_behind(repo: PathBuf) -> Option<(u32, u32)> {
 /// `git diff --raw --numstat` with `args` (the review listing): one call
 /// for every file's status, blob ids and counts.
 pub async fn numstat(repo: &Path, args: &[String]) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args([
             "-c",
             "core.quotePath=false",
@@ -817,7 +869,7 @@ pub async fn show_blobs(repo: &Path, oids: &[String]) -> Result<Vec<Option<Vec<u
     if oids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut child = Command::new("git")
+    let mut child = spawn_cmd("git")
         .args(["cat-file", "--batch"])
         .current_dir(repo)
         .stdin(Stdio::piped())
@@ -908,7 +960,7 @@ pub async fn resolve_pr_range(
 
 /// `gh pr view <n>` for one PR.
 pub async fn pr_view(repo: PathBuf, number: u64) -> Result<PrDetail, String> {
-    let out = Command::new("gh")
+    let out = spawn_cmd("gh")
         .args([
             "pr",
             "view",
@@ -937,7 +989,7 @@ pub async fn pr_view(repo: PathBuf, number: u64) -> Result<PrDetail, String> {
 /// existing Diff pane (which gives us folding + colored rendering for
 /// free).
 pub async fn pr_diff(repo: PathBuf, number: u64) -> Result<String, String> {
-    let out = Command::new("gh")
+    let out = spawn_cmd("gh")
         .args(["pr", "diff", &number.to_string()])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -961,7 +1013,7 @@ pub fn pr_review_approve_with_file(
     number: u64,
     body_file: &PathBuf,
 ) -> Result<String, String> {
-    let out = std::process::Command::new("gh")
+    let out = spawn_std("gh")
         .args(["pr", "review", &number.to_string(), "--approve", "--body-file"])
         .arg(body_file)
         .current_dir(repo)
@@ -992,7 +1044,7 @@ pub fn pr_create_with_file(
     head_branch: Option<&str>,
     base_branch: Option<&str>,
 ) -> Result<String, String> {
-    let mut cmd = std::process::Command::new("gh");
+    let mut cmd = spawn_std("gh");
     cmd.args(["pr", "create", "--title", title, "--body-file"]);
     cmd.arg(body_file);
     if let Some(head) = head_branch {
@@ -1029,7 +1081,7 @@ pub fn pr_create_with_file(
 /// if the remote isn't set up or the symbolic ref is missing — caller
 /// should fall back to a sensible default like `main`.
 pub fn detect_default_base(repo: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = spawn_std("git")
         .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
         .current_dir(repo)
         .stdout(Stdio::piped())
@@ -1049,7 +1101,7 @@ pub fn pr_comment_with_file(
     number: u64,
     body_file: &PathBuf,
 ) -> Result<String, String> {
-    let out = std::process::Command::new("gh")
+    let out = spawn_std("gh")
         .args(["pr", "comment", &number.to_string(), "--body-file"])
         .arg(body_file)
         .current_dir(repo)
@@ -1097,7 +1149,7 @@ pub fn parse_stash_line(line: &str) -> Option<Stash> {
 }
 
 pub async fn stash_list(repo: PathBuf) -> Result<Vec<Stash>, String> {
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(["stash", "list"])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -1117,7 +1169,7 @@ pub async fn stash_list(repo: PathBuf) -> Result<Vec<Stash>, String> {
 
 pub async fn stash_show(repo: PathBuf, idx: usize) -> Result<String, String> {
     let r = format!("stash@{{{idx}}}");
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(["stash", "show", "-p", "--no-color", &r])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -1137,7 +1189,7 @@ pub async fn stash_show(repo: PathBuf, idx: usize) -> Result<String, String> {
 pub async fn stash_push(repo: PathBuf, msg: String) -> Result<String, String> {
     // `git stash push` (no -m) uses the auto "WIP on <branch>" label.
     // With -m it uses the supplied message. Mirror that behaviour.
-    let mut cmd = Command::new("git");
+    let mut cmd = spawn_cmd("git");
     cmd.arg("stash").arg("push");
     if !msg.trim().is_empty() {
         cmd.arg("-m").arg(&msg);
@@ -1170,7 +1222,7 @@ pub async fn stash_push(repo: PathBuf, msg: String) -> Result<String, String> {
 }
 
 pub async fn stash_pop(repo: PathBuf) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(["stash", "pop"])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -1189,7 +1241,7 @@ pub async fn stash_pop(repo: PathBuf) -> Result<String, String> {
 
 pub async fn stash_apply(repo: PathBuf, idx: usize) -> Result<String, String> {
     let r = format!("stash@{{{idx}}}");
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(["stash", "apply", &r])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -1222,7 +1274,7 @@ pub async fn apply_patch_cached(
         args.push("--reverse");
     }
     // `git apply` reads the patch from stdin when no file is given.
-    let mut child = Command::new("git")
+    let mut child = spawn_cmd("git")
         .args(&args)
         .current_dir(&repo)
         .stdin(Stdio::piped())
@@ -1267,7 +1319,7 @@ pub async fn apply_patch_cached(
 /// Returns one raw line per output line; the popup pretty-prints
 /// (colorizes the SHA, dims the date / author).
 pub async fn blame(repo: PathBuf, file: String) -> Result<Vec<String>, String> {
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(["blame", "--date=short", "--", &file])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -1298,7 +1350,7 @@ pub async fn write_resolved(
     tokio::fs::write(&abs, content.as_bytes())
         .await
         .map_err(|e| format!("write {}: {e}", abs.display()))?;
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(["add", "--", &file])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -1324,7 +1376,7 @@ pub async fn rebase_candidates(
     base_sha: String,
 ) -> Result<Vec<RebaseCommit>, String> {
     let range = format!("{base_sha}..HEAD");
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args([
             "log",
             "--reverse",
@@ -1391,7 +1443,7 @@ pub async fn rebase_execute(
         "/bin/sh -c \"cp '{}' \\\"$1\\\"\" --",
         todo_path.display()
     );
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(["rebase", "--interactive", &base_sha])
         .current_dir(&repo)
         .env("GIT_SEQUENCE_EDITOR", &seq_editor)
@@ -1418,7 +1470,7 @@ pub async fn rebase_execute(
 }
 
 pub async fn rebase_continue(repo: PathBuf) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(["rebase", "--continue"])
         .current_dir(&repo)
         .env("GIT_EDITOR", "true")
@@ -1437,7 +1489,7 @@ pub async fn rebase_continue(repo: PathBuf) -> Result<String, String> {
 }
 
 pub async fn rebase_abort(repo: PathBuf) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(["rebase", "--abort"])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -1460,7 +1512,7 @@ pub async fn rebase_abort(repo: PathBuf) -> Result<String, String> {
 /// resolution, so we shell out once and cache the result at the
 /// call-site if needed).
 pub async fn gh_name_with_owner(repo: PathBuf) -> Result<String, String> {
-    let out = Command::new("gh")
+    let out = spawn_cmd("gh")
         .args(["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -1493,7 +1545,7 @@ pub async fn pr_review_threads(
     // (one valid JSON array per page, not legal JSON — so parse per
     // page).
     let endpoint = format!("repos/{nw}/pulls/{number}/comments?per_page=100");
-    let out = Command::new("gh")
+    let out = spawn_cmd("gh")
         .args(["api", "--paginate", &endpoint])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -1597,7 +1649,7 @@ pub fn pr_review_reply_with_file(
     let endpoint = format!(
         "repos/{name_with_owner}/pulls/{number}/comments/{in_reply_to_id}/replies"
     );
-    let mut child = std::process::Command::new("gh")
+    let mut child = spawn_std("gh")
         .args(["api", "-X", "POST", &endpoint, "-F", "body=@-"])
         .current_dir(repo)
         .stdin(Stdio::piped())
@@ -1622,7 +1674,7 @@ pub fn pr_review_reply_with_file(
 
 pub async fn stash_drop(repo: PathBuf, idx: usize) -> Result<String, String> {
     let r = format!("stash@{{{idx}}}");
-    let out = Command::new("git")
+    let out = spawn_cmd("git")
         .args(["stash", "drop", &r])
         .current_dir(&repo)
         .stdout(Stdio::piped())
@@ -1675,7 +1727,7 @@ mod stash_tests {
 /// Synchronous commit (used from `after_resume` once the user has saved
 /// the COMMIT_EDITMSG file via $EDITOR). Returns the formatted result.
 pub fn commit_with_message(repo: &PathBuf, msg_path: &PathBuf) -> Result<String, String> {
-    let out = std::process::Command::new("git")
+    let out = spawn_std("git")
         .args(["commit", "-F"])
         .arg(msg_path)
         .current_dir(repo)
@@ -1695,4 +1747,49 @@ pub fn commit_with_message(repo: &PathBuf, msg_path: &PathBuf) -> Result<String,
         .find(|l| l.contains("master") || l.contains("main") || l.contains("] "))
         .unwrap_or_else(|| stdout.lines().next().unwrap_or("committed"));
     Ok(format!("commit: {}", line.trim()))
+}
+
+#[cfg(test)]
+mod child_env_tests {
+    use super::*;
+
+    /// Inside `with_child_env` (the Git tab's spawned tasks) and
+    /// `with_sync_child_env` (its blocking `gh` helpers) every command
+    /// this module builds gets the session's env; outside, nothing.
+    #[test]
+    fn git_and_gh_commands_get_the_session_child_env() {
+        let env = vec![
+            ("KLUDGE_GIT_T".to_string(), "from-profile".to_string()),
+            ("KLUDGE_GIT_UNSET".to_string(), String::new()),
+        ];
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = rt.block_on(with_child_env(env.clone(), async {
+            spawn_cmd("sh")
+                .arg("-c")
+                .arg("echo ${KLUDGE_GIT_T-none} ${KLUDGE_GIT_UNSET-unset}")
+                .env("KLUDGE_GIT_UNSET", "x")
+                .output()
+                .await
+                .unwrap()
+        }));
+        // `.env` after the constructor overrides, as a caller's own env should.
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "from-profile x"
+        );
+        let c = with_sync_child_env(env, || spawn_std("gh"));
+        let envs: std::collections::HashMap<_, _> = c.get_envs().collect();
+        assert_eq!(
+            envs[std::ffi::OsStr::new("KLUDGE_GIT_T")],
+            Some(std::ffi::OsStr::new("from-profile"))
+        );
+        assert_eq!(envs[std::ffi::OsStr::new("KLUDGE_GIT_UNSET")], None);
+        assert!(
+            spawn_std("gh").get_envs().next().is_none(),
+            "no scope, no env"
+        );
+    }
 }

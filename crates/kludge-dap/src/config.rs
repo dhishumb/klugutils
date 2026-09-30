@@ -109,6 +109,14 @@ pub struct LaunchConfig {
     /// pre-launch step.
     #[serde(default)]
     pub pre_launch: Option<String>,
+    /// The launching session's child environment (its active profile's
+    /// `env` part), set by the caller - never read from the `debug`
+    /// document. The adapter process and the `pre_launch` command get
+    /// it (a value overrides, an empty value unsets); the `launch`
+    /// request's `env` gets its non-empty values, under `env` above
+    /// (the launch config is more specific and wins a conflict).
+    #[serde(skip)]
+    pub extra_env: Vec<(String, String)>,
 }
 
 /// The built-in `debug` document: no launch entries, the
@@ -402,6 +410,7 @@ mod tests {
             adapter_command: None,
             adapter_args: None,
             pre_launch: None,
+            extra_env: Vec::new(),
         };
         let vars = LaunchVars::from_file_and_cwd(
             Some(std::path::Path::new("/proj/src/main.py")),
@@ -475,6 +484,7 @@ mod tests {
             adapter_command: None,
             adapter_args: None,
             pre_launch: Some("cargo build --package ${cargoPackageName}".into()),
+            extra_env: Vec::new(),
         };
         let mut vars = LaunchVars::default();
         vars.cargo_package_name = Some("fib-debug".into());
@@ -506,6 +516,7 @@ mod tests {
             adapter_command: None,
             adapter_args: None,
             pre_launch: None,
+            extra_env: Vec::new(),
         };
         let vars = LaunchVars::from_file_and_cwd(
             Some(std::path::Path::new("/proj/main.py")),

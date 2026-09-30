@@ -4,6 +4,75 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **A profile has two parts: `[http]` and `[env]`.** `[http]` is what
+  the HTTP tab's `{{KEY}}` resolves (first); `[env]` is exported as
+  environment to what the terminal's session spawns - the inline
+  terminal's `$SHELL`, `!` and installer runs, chat `!sh` and `!apply`
+  run steps, the coder loop's test command, debug launches (adapter,
+  `pre_launch` and the launch request's `env`), the Git tab's `git` /
+  `gh`, the HTTP tab's scripts - on top of kludge's own; an empty value
+  unsets the variable. Not LSP servers or chat agents (shared by every
+  terminal). `{{KEY}}` order: active `[http]`, active `[env]`, `shared`
+  `[http]`, `shared` `[env]`, collection vars. Per session like the
+  active profile; `SessionCtx::child_env` in `kludge-tab-api`,
+  refreshed on a profile switch and whenever the store changes.
+- **HTTP tab: the sidebar's Profiles view.** The sidebar has
+  `Collections | Profiles` across its top (`H` / `L` in the sidebar;
+  `E` from any pane jumps there): the profiles as a list (`*` = this
+  terminal's, `Enter` uses one) above the selected profile's vars in the
+  same grid the Settings tab uses (`l` to enter, `h` / `Esc` back, `w`
+  save, `r` revert, `R` raw `.env`, `a` / `Enter` / `d` / `y` / `p` /
+  `V` / `S` / `v` / `I` / `E` / `C` / `n` / `D`).
+- **Compact forms.** Adding a property (`a`, a `key` + `value` form
+  that names the table: `add property under [editor]`), a table (`A`),
+  editing a value (`Enter`), adding a profile var and naming a profile
+  are small 4-5 row popups - typing inserts, `Tab` changes field,
+  `Enter` adds, `Esc` changes nothing - instead of a full-height edit
+  buffer.
+- The profile grid shows `[http]` and `[env]` as foldable sections
+  (`zc` / `zo`); `a` adds under the cursor's section; `I` asks for the
+  part (`env` by default, `http` when the file name says so; `# [http]`
+  / `# [env]` markers in the file win); `E` exports `http`, `env` or
+  `all`; raw `R` mode shows both parts under markers; `y` on a range
+  spanning both yanks marked lines; `c` copies into the same part.
+- `kludge profile import <name> <file|-> [--http|--env]` (default
+  `--env`) and `kludge profile export <name> [--http|--env|--all]`.
+- `kludge-profiles`: the pure profile model, split out of
+  `kludge-storage` (which re-exports it) so the shared grid can live in
+  `kludge-tab-api` (`profile_grid`, next to the new `form`).
+
+### Changed
+
+- **Naming: "profile" means only the `KEY=value` sets.** The tab bar
+  shows `profile:<name>` (was `env:<name>`); the Settings tree's
+  Environments branch is **Profiles**; the config overlays
+  (`[profile] active`, stored as `profile:<name>`, unchanged in the
+  store) are shown as **Overlays** / `overlay:<name>`; `[env] active`
+  is `[profiles] active` (`[env]` still loads, with a warning);
+  `kludge env ...` is `kludge profile ...` (`env` kept as a hidden
+  alias, with a note, for one release); `docs/guides/env.md` is
+  `docs/guides/profiles.md`. In the API: `TabAction::SetEnv` ->
+  `SetProfile`, `Tab::env_changed` -> `profile_changed`,
+  `Config::env` -> `Config::profiles` (`ProfilesConfig`).
+- **The HTTP tab's `E` picker and the Vars sub-tab's Env scope are
+  gone**: profiles live in the sidebar's Profiles view; the Vars sub-tab
+  is the collection's vars.
+- **The legacy `http/envs` rows are deleted** once merged into the
+  profiles (`removed N legacy http env rows` in the server log); a store
+  that already migrated on v3.10 loses its leftovers on the next start.
+  Disabled vars in those rows were never migrated and go with them.
+- Stored profiles keep their JSON shape (`vars` is the `[http]` part;
+  `env` is new and defaults empty) - no data migration.
+- Wire protocol v8 (`EnvPut.section`; `env` on
+  `ClientOp::{ShellSuspend, SuspendAndRun}`) - run `kludge server
+  restart` after upgrading.
+- `kludge-tab-http` depends on `kludge-buffer` (the raw `.env` mode);
+  `kludge-tab-api` on `kludge-profiles`.
+
 ## [3.10.0] — 2026-09-29
 
 ### Added

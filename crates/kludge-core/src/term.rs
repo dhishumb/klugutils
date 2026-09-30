@@ -27,6 +27,26 @@ pub struct TerminalPane {
     dead: bool,
 }
 
+/// The session's shell for the pty. Shell and cwd come from the
+/// session, so a pty opened by a daemon client starts in the directory
+/// that client was launched from rather than the server's; its
+/// environment is the server's with the session's child env (the active
+/// profile's `env` part) on top - a value overrides, an empty value
+/// unsets.
+fn shell_command(ctx: &SessionCtx) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(ctx.shell());
+    cmd.cwd(ctx.cwd());
+    for (k, v) in ctx.child_env() {
+        if v.is_empty() {
+            cmd.env_remove(&k);
+        } else {
+            cmd.env(&k, &v);
+        }
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd
+}
+
 impl TerminalPane {
     pub fn spawn(rows: u16, cols: u16, ctx: &SessionCtx) -> std::io::Result<Self> {
         let pty = native_pty_system();
@@ -39,13 +59,7 @@ impl TerminalPane {
             })
             .map_err(io_err)?;
 
-        // Shell and cwd come from the session, so a pty opened by a
-        // daemon client starts in the directory that client was
-        // launched from rather than the server's.
-        let mut cmd = CommandBuilder::new(ctx.shell());
-        cmd.cwd(ctx.cwd());
-        cmd.env("TERM", "xterm-256color");
-
+        let cmd = shell_command(ctx);
         let child = pair.slave.spawn_command(cmd).map_err(io_err)?;
         drop(pair.slave);
 
@@ -239,4 +253,33 @@ fn key_to_bytes(code: KeyCode, mods: KeyModifiers) -> Vec<u8> {
         out.clear();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pty's shell gets the session's child env: a value is set, an
+    /// empty value unsets, and `TERM` stays ours.
+    #[test]
+    fn the_shell_gets_the_session_child_env() {
+        let ctx = SessionCtx::new(std::env::temp_dir(), "sh".into());
+        ctx.set_child_env(vec![
+            ("KLUDGE_TERM_T".into(), "from-profile".into()),
+            ("HOME".into(), String::new()),
+            ("TERM".into(), "dumb".into()),
+        ]);
+        let cmd = shell_command(&ctx);
+        assert_eq!(
+            cmd.get_env("KLUDGE_TERM_T"),
+            Some(std::ffi::OsStr::new("from-profile"))
+        );
+        assert_eq!(cmd.get_env("HOME"), None, "empty = unset");
+        assert_eq!(
+            cmd.get_env("TERM"),
+            Some(std::ffi::OsStr::new("xterm-256color"))
+        );
+        let other = SessionCtx::new(std::env::temp_dir(), "sh".into());
+        assert_eq!(shell_command(&other).get_env("KLUDGE_TERM_T"), None);
+    }
 }

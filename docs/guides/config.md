@@ -10,7 +10,7 @@ the last 20 versions of every document kept:
 | `keymaps`        | Additive global keymap entries                    | `~/.kludge/keymaps.toml`     |
 | `debug`          | DAP `[[launch]]` entries                          | `~/.kludge/debug.toml`       |
 | `rules`          | User-level coder rules                            | `~/.kludge/rules.toml`       |
-| `profile:<name>` | A profile overlay (see `[profile]` below)         | `~/.kludge/profiles/<name>.toml` |
+| `profile:<name>` | A config overlay (see `[profile]` below); the Settings tab shows it as `overlay:<name>` | `~/.kludge/profiles/<name>.toml` |
 
 The server owns the documents and parses them at start; reload at
 runtime with **`!reload`** in chat. The text is stored verbatim, so
@@ -68,14 +68,17 @@ to hand-edit. See [`init`](#init) below.
 [editor]  # editor tab, plus the detached-session cache shed
 [lsp]     # language-server lifecycle
 [ui]      # overlay background
-[env]     # the environment profile a session starts on
+[profiles] # the profile (KEY=value set) a session starts on
 ```
 
 ## `[profile]`
 
+The **config overlay** selector. Not to be confused with `[profiles]`
+below (the `KEY=value` sets): an overlay is a partial config document.
+
 | Key      | Type   | Default | Effect                                                          |
 | -------- | ------ | ------- | --------------------------------------------------------------- |
-| `active` | string | `""`    | Profile to overlay: the `profile:<active>` document is deep-merged on top of `config` at load (tables key-wise, scalars and arrays replaced). `$KLUDGE_PROFILE` wins. Empty = none |
+| `active` | string | `""`    | Overlay to merge: the `profile:<active>` document (`overlay:<active>` in the Settings tab) is deep-merged on top of `config` at load (tables key-wise, scalars and arrays replaced). `$KLUDGE_PROFILE` wins. Empty = none |
 | `dir`    | string | `""`    | Set to read overlays from `<dir>/<name>.toml` files instead of the store |
 
 A missing or unparsable overlay is a warning in the chat; the base
@@ -313,15 +316,20 @@ see-through in a transparent terminal and whatever is behind the window
 bleeds into its text; the opaque fill keeps it readable. An
 unparseable value behaves like `"none"`. `!reload` applies a change.
 
-## `[env]`
+## `[profiles]`
 
 | Key      | Type   | Default   | Effect |
 | -------- | ------ | --------- | ------ |
-| `active` | string | `"local"` | The environment profile a **new** session starts on (empty = `local`). Each session then keeps its own: `s` in the Settings tab or `E` in the HTTP tab switches that terminal only, shown as `env:<name>` in the tab bar |
+| `active` | string | `"local"` | The profile a **new** session starts on (empty = `local`). Each session then keeps its own: `s` in the Settings tab or `Enter` in the HTTP sidebar's Profiles view switches that terminal only, shown as `profile:<name>` in the tab bar |
 
-The profiles themselves (`KEY=value` sets, secrets, `.env` import /
-export) are not config: they live in the `env/profiles` table. See
-[env.md](env.md).
+`[env]` is the pre-v3.11 name of this table: it still loads (as
+`[profiles]`) with the warning `[env] is deprecated: rename it to
+[profiles] (same keys)`; when both are present `[profiles]` wins and
+`[env]` is ignored (also warned).
+
+The profiles themselves (`KEY=value` sets in an `[http]` and an `[env]`
+part, secrets, `.env` import / export) are not config: they live in
+the `env/profiles` table. See [profiles.md](profiles.md).
 
 ## Rules (`rules` document + `rules.toml`)
 

@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -70,7 +70,7 @@ pub enum Attach {
     /// [`ClientMsg::Status`] / [`ClientMsg::ConfigPut`] /
     /// [`ClientMsg::EnvPut`]), read the reply, disconnect. Backs `kludge
     /// --end`, `--end-detached`, `kludge server status`, `kludge config
-    /// import` and `kludge env import` against a running server.
+    /// import` and `kludge profile import` against a running server.
     Control,
 }
 
@@ -125,6 +125,9 @@ pub enum ClientOp {
         program: String,
         args: Vec<String>,
         cwd: PathBuf,
+        /// The session's child env (its active profile's `env` part):
+        /// overrides the client's environment; an empty value unsets.
+        env: Vec<(String, String)>,
     },
     /// Run `producer | fzf <args>` against the tty and report back
     /// whatever the user picked.
@@ -133,8 +136,13 @@ pub enum ClientOp {
         fzf_args: Vec<String>,
         cwd: PathBuf,
     },
-    /// `!` — suspend to an interactive shell until the user exits it.
-    ShellSuspend { shell: String, cwd: PathBuf },
+    /// `!` — suspend to an interactive shell until the user exits it,
+    /// with the session's child env (as `SuspendAndRun`).
+    ShellSuspend {
+        shell: String,
+        cwd: PathBuf,
+        env: Vec<(String, String)>,
+    },
 }
 
 /// Client → server.
@@ -195,15 +203,16 @@ pub enum ClientMsg {
         doc: String,
         text: String,
     },
-    /// Merge `.env` text into environment profile `profile` (control
-    /// connection only; created when missing): existing keys are
-    /// overwritten, secret-looking keys flagged, history kept. `kludge
-    /// env import` sends this when a server runs, so every session's
-    /// HTTP tab re-reads the profile. Answered with
-    /// [`ServerMsg::EnvPutOk`] or `Refused { reason }` (bad lines, by
-    /// number; nothing saved).
+    /// Merge `.env` text into part `section` (`"http"` / `"env"`) of
+    /// profile `profile` (control connection only; created when
+    /// missing; `# [http]` / `# [env]` markers in the text win): existing
+    /// keys are overwritten, secret-looking keys flagged, history kept.
+    /// `kludge profile import` sends this when a server runs, so every
+    /// session re-reads the profile. Answered with [`ServerMsg::EnvPutOk`]
+    /// or `Refused { reason }` (bad lines, by number; nothing saved).
     EnvPut {
         profile: String,
+        section: String,
         text: String,
     },
     /// Bring the tab called `name` forward in this client's session (an

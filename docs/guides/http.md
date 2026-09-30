@@ -2,15 +2,15 @@
 
 A Bruno-style HTTP client. Collections, requests and pre/post scripts
 persist in the LanceDB store under `~/.kludge/lance/` (KV tables
-`http/collections`, `http/history`). Environments are kludge's shared
-**environment profiles** (`env/profiles`, also edited in the Settings
-tab) — see [env.md](env.md).
+`http/collections`, `http/history`). `{{KEY}}` comes from kludge's
+shared **profiles** (`env/profiles`, edited in the sidebar's Profiles
+view and in the Settings tab) — see [profiles.md](profiles.md).
 
 ## Layout
 
 ```
-┌──────────────┬───────────────────────────────────────────┐
-│ Collections  │ GET v  https://api.example.com/users   ⏎ │
+┌ Collections | Profiles ─┬────────────────────────────────┐
+│              │ GET v  https://api.example.com/users   ⏎ │
 │              ├───────────────────────────────────────────┤
 │ ▾ users      │ [Params] [Headers] [Body] [Auth]          │
 │   ● list     │         [Vars] [Scripts]                  │
@@ -21,10 +21,14 @@ tab) — see [env.md](env.md).
 │              │ 200 OK · 142ms · 4.1 KB                   │
 │              │ [Body] [Headers] [Cookies] [Logs]         │
 │              │ {                                         │
-│ env: dev 1/3 │   "users": [...]                          │
+│ profile: dev │   "users": [...]                          │
 └──────────────┴───────────────────────────────────────────┘
    sidebar (25%)        request + response (Fill)
 ```
+
+The sidebar has two views across its top, **Collections | Profiles**:
+`H` / `L` in the sidebar switch them, and `E` from any pane jumps to
+Profiles (see [Profiles](#profiles) below).
 
 Four focusable panes: **Sidebar · URL · Request · Response**. The active
 pane gets a magenta border. Method/URL fields highlight inverse when
@@ -117,19 +121,13 @@ Disabled rows are skipped on send.
 | `Tab`        | (while editing) swap key ↔ value                        |
 | `Esc` / `Enter` | (while editing) commit and stop                      |
 
-Vars edits the **active environment's** vars and persist immediately.
 Headers / Params persist only when you press `S` to save the request.
 
-The Vars sub-tab also has a **scope toggle** — `t` cycles between:
-
-| Scope        | What you're editing                                      |
-| ------------ | -------------------------------------------------------- |
-| Env          | The active environment's vars (per-env)                  |
-| Collection   | The current request's collection-level vars (per-collection) |
-
-Both scopes contribute at send time. Collection vars are the base;
-env vars override on conflicts. Either persists immediately on commit
-— no `S` save needed.
+The Vars sub-tab edits the current request's **collection** vars
+(per collection), persisted immediately on commit — no `S` save
+needed. They are the base at send time; the active profile's vars
+override them on conflicts. Profiles themselves are edited in the
+sidebar's Profiles view (they used to be a Vars scope before v3.11).
 
 ### Recursive variable substitution
 
@@ -355,7 +353,7 @@ Stdout / stderr appear under the response **Logs** sub-tab so you can
 debug.
 
 Example post-script (Python) that captures an auth token from a login
-response and stashes it in env:
+response and stashes it in the active profile:
 
 ```python
 import json, os
@@ -422,34 +420,61 @@ Four sub-tabs: **Body · Headers · Cookies · Logs**.
 ### Cookie jar
 
 `Set-Cookie` response headers are parsed and stashed on the active
-env. On every send, kludge picks the matching cookies (exact-or-suffix
+profile. On every send, kludge picks the matching cookies (exact-or-suffix
 domain match, expiry-aware) and injects them as a single `Cookie:`
 header — unless you set one explicitly under Headers, in which case
-yours wins. The jar lives in the environment profile's row alongside
-its vars, so it survives restarts.
+yours wins. The jar lives in the profile's row alongside its vars, so
+it survives restarts.
 
-## Environments
+## Profiles
 
-Environments are the environment profiles ([env.md](env.md)): the
-same `local` / `dev` / `qa` / `prod` / `sandbox` (and yours) the
-Settings tab edits. Each terminal has its own active profile, shown in
-the tab bar (`env:dev`) and the sidebar footer (`env: dev 2/5`).
+The sidebar's **Profiles** view holds kludge's profiles
+([profiles.md](profiles.md)): the same `local` / `dev` / `qa` / `prod`
+/ `sandbox` (and yours) the Settings tab edits. Each profile has an
+`[http]` part (what `{{KEY}}` resolves, first) and an `[env]` part (the
+environment of what this terminal spawns, and the `{{KEY}}` fallback).
+Each terminal has its own active profile, shown in the tab bar
+(`profile:dev`), marked `*` in the list and named in the Collections
+view's footer (`profile: dev`).
 
-| Key (any pane) | Action                              |
-| -------------- | ----------------------------------- |
-| `v`            | Create a new profile (prompt for name) and use it here |
-| `E`            | Pick this terminal's profile: `j` / `k`, `Enter` uses it, `Esc` closes |
+```
+┌ Collections | Profiles ──────────┐
+│  local                     0h 0e │
+│* dev                       2h 1e │
+│  qa                        0h 0e │
+│┌ profile: dev | active here ────┐│
+││- [http]  2 vars                ││
+││  HOST       dev.example        ││
+││  API_TOKEN  ********        [s]││
+││- [env]  1 var                  ││
+││  RUST_LOG   debug              ││
+│└────────────────────────────────┘│
+└──────────────────────────────────┘
+```
+
+| Key | Action |
+| --- | --- |
+| `E` (any pane) | Focus the sidebar's Profiles view (on this terminal's profile) |
+| `H` / `L` (sidebar) | Switch Collections / Profiles |
+| `j` / `k`, `g` / `G` | (list) Move; refused while the grid has unsaved edits |
+| `Enter` | (list) Use the profile in this terminal |
+| `l` / `Right` | (list) Edit its vars in the grid below |
+| `h` / `Left` / `Esc` | (grid) Back to the list |
+| `n` | New profile (name form) |
+| `w` / `r` | Save the grid's edits (history kept) / revert them |
+| `R` | Raw `.env` text of both parts, over the request / response panes |
+| `v` (any pane but the grid) | Create a new profile (prompt) and use it here |
+
+The grid is the one the Settings tab uses - `a` add under the cursor's
+section (a compact `key` / `value` form), `Enter` edit, `d` delete, `y`
+/ `p`, `V` range, `S` secret, `v` reveal / hide, `I` / `E` `.env`
+import / export, `zc` / `zo` fold, `C` / `D` clone / delete - see
+[profiles.md](profiles.md#the-profile-grid). Secrets show as
+`********`. While the sidebar shows Profiles, its keys win over the
+HTTP tab's single-letter globals (`S` marks a secret there rather than
+saving the request); `[` / `]` still cycle panes.
 
 ### Variables
-
-Edit them under the **Vars** request sub-tab. The KV editor is the same
-as Headers / Params: `j/k` to move, `a` to add, `e` or `Enter` to edit
-a row, `Tab` while editing to swap key↔value, `dd` to delete (profile
-vars have no on/off toggle). Edits **persist immediately** to the
-profile on every commit — no `S` save needed — and every other
-terminal and the Settings tab see them. A secret var shows as
-`********`; mark / unmark secrets, import `.env` files and edit whole
-blocks in the Settings tab.
 
 Once defined, a variable substitutes anywhere `{{name}}` appears at
 send time:
@@ -469,12 +494,15 @@ Authorization: Bearer {{token}}        (Auth → Bearer)
 Body (JSON):   { "user": "{{user_id}}", "ts": "{{now}}" }
 ```
 
-…and switch entire deploys with one `E`.
+…and switch entire deploys with `E`, `j`, `Enter`.
 
-A `{{name}}` the active profile doesn't have falls back to a profile
-called `shared`, when there is one, then to the collection's vars. A
-new terminal starts on `[env] active` (`local`); switching is per
-terminal and not remembered across sessions.
+Within the active profile the `[http]` part wins over `[env]`; a
+`{{name}}` the active profile doesn't have falls back to a profile
+called `shared` (its `[http]`, then `[env]`), when there is one, then
+to the collection's vars. A new terminal starts on `[profiles] active`
+(`local`); switching is per terminal and not remembered across
+sessions. Pre/post scripts run with the terminal's profile `[env]`
+part in their environment.
 
 ## Curl import
 
@@ -531,11 +559,11 @@ LanceDB KV tables used:
 | ------------------ | -------------------------------------------------- |
 | `http/collections` | Per collection: `{ name, vars, requests: [...] }`  |
 | `http/history`     | Per send: `{ ts, method, url, status, elapsed_ms, size_bytes, … }` (cap 1024) |
-| `env/profiles`     | The environment profiles (shared; see [env.md](env.md)) |
+| `env/profiles`     | The profiles (shared; see [profiles.md](profiles.md)) |
 
-The pre-profile `http/envs` rows were merged into the profiles once, on
-the first start of the version that introduced them, and left in
-place.
+The pre-profile `http/envs` rows were merged into the profiles' `[http]`
+part once, on the first start of the version that introduced them, and
+are deleted on the next start since v3.11.
 
 Old per-request entries from earlier kludge versions are migrated into a
 synthetic `default` collection on first read.

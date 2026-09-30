@@ -42,10 +42,15 @@ one consistent interface:
 - **Tab 6 — Notes (addon).** Markdown notes persisted as rows in the
   `notes/items` vector table. Inline editor, vector search.
 - **Tab 7 — Settings (addon).** The config documents (`config`,
-  `keymaps`, `debug`, `rules`, `profile:<name>`) as a property grid
-  over `toml_edit` (comments survive), a raw-TOML mode validated by the
-  real parsers, and history with restore. A save reloads every
-  session. Environment profiles join it in plan phase 3.
+  `keymaps`, `debug`, `rules`, and the config overlays stored as
+  `profile:<name>`, shown as `overlay:<name>`) as a property grid over
+  `toml_edit` (comments survive), a raw-TOML mode validated by the real
+  parsers, and history with restore. A save reloads every session. Also
+  the **profiles** - `KEY=value` sets with an `[http]` part (`{{KEY}}`)
+  and an `[env]` part (exported to what the session spawns) - in the
+  shared profile grid (`kludge_tab_api::profile_grid`), which the HTTP
+  tab's sidebar uses too. "Profile" means only these; config overlays
+  are "overlays".
 - **Bottom chat pane.** Always-on chat agent that routes to ollama /
   ACP-backed agents (claude / aider / copilot). Can dispatch typed
   commands to the active tab.
@@ -91,7 +96,8 @@ under `crates/`. The binary is built from `kludge-core`.
 
 ```
 kludge-core/             # bin crate — app shell, main, chat, runtime, sysmon, term
-kludge-tab-api/          # Tab trait, TabAction, ChatContext, Attachment, HelpSection, TabRole
+kludge-tab-api/          # Tab trait, TabAction, ChatContext, SessionCtx (+ child env), shared UI: overlay, whichkey, form, profile_grid
+kludge-profiles/         # the pure profile model: EnvProfile (http + env parts), .env parse / write, the secret-key rule
 kludge-ipc/              # server<->client wire protocol + WireBackend (cell-diff streaming)
 kludge-storage/          # KvStore + VectorStore traits + LanceStore impl + (legacy) SledStore for the migrator
 kludge-buffer/           # vim-modal Buffer (shared by editor / git / notes inline edits)
@@ -148,8 +154,11 @@ are touched:
   shared by editor / git / notes / PR inline editors
 - [`kludge-config`](crates/kludge-config/CLAUDE.md) — the `config` document
   schema, profile overlay, `DEFAULT_TOML`
+- [`kludge-profiles`](crates/kludge-profiles/CLAUDE.md) — the pure
+  profile model (`http` + `env` parts), `.env` text, the secret rule
 - [`kludge-tab-api`](crates/kludge-tab-api/CLAUDE.md) — Tab trait,
-  TabAction, ChatContext, Attachment, HelpSection, TabRole
+  TabAction, ChatContext, Attachment, HelpSection, TabRole, the compact
+  form and the shared profile grid
 - [`kludge-tab-explorer`](crates/kludge-tab-explorer/CLAUDE.md) —
   Files tab + `f`/`/` fuzzy search
 - [`kludge-tab-editor`](crates/kludge-tab-editor/CLAUDE.md) —
@@ -163,7 +172,7 @@ are touched:
 - [`kludge-tab-notes`](crates/kludge-tab-notes/CLAUDE.md) — Notes
   tab, backlinks, image attachments
 - [`kludge-tab-settings`](crates/kludge-tab-settings/CLAUDE.md) —
-  Settings tab: config property grid, raw mode, history
+  Settings tab: config property grid, raw mode, history, profiles
 - [`kludge-agent-azure-oauth`](crates/kludge-agent-azure-oauth/CLAUDE.md) —
   Azure OpenAI via APIM + OAuth (reference addon-agent shape)
 
@@ -199,7 +208,7 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge --end-detached`  | End every session with no client attached       |
 | `kludge server start\|stop\|status\|restart` | Manage the daemon; `status` prints sessions, bundled-model residency, thread count |
 | `kludge config edit`     | A new session with the Settings tab in front (`ClientMsg::OpenTab`); `$EDITOR` when no server runs |
-| `kludge env list\|import <profile> <file\|->\|export <profile>` | Environment profiles (`EnvStore`); `import` goes through the server (`ClientMsg::EnvPut`) when one runs |
+| `kludge profile list\|import <name> <file\|-> [--http\|--env]\|export <name> [--http\|--env\|--all]` | Profiles (`EnvStore`); `import` goes through the server (`ClientMsg::EnvPut`) when one runs. `kludge env ...` is a hidden alias for one release |
 
 Socket lives at `$XDG_RUNTIME_DIR/kludge/server.sock`, falling back to
 `~/.kludge/run/server.sock` (mode 0600 — an attached session reaches the
@@ -215,7 +224,7 @@ logs to `~/.kludge/server.log`.
 | `Index` + `EmbeddingClient` (the ONNX model) | chat input line, scroll, `@`-picker |
 | `SysMonitor`, `ConfigHub` (the config documents + parsed `Config`) | editor buffers/splits, explorer cwd, git cursors |
 | `ChatPane` — one transcript, one set of agents | `ChatView` — see below |
-| the environment profiles (`env/profiles` rows) | the **active** profile (`App::env_active`, `env:<name>` in the tab bar) |
+| the profiles (`env/profiles` rows) | the **active** profile (`App::profile_active`, `profile:<name>` in the tab bar) and its `[env]` part as `SessionCtx::child_env` |
 
 `DapManager` is deliberately **per session**: a debug session is
 single-controller, so two clients launching one would collide.
@@ -254,6 +263,12 @@ on the view.
 - **Never read the process cwd or `$SHELL`.** Under the daemon they are
   the server's, not the user's. Take a `SessionCtx` (in `kludge-tab-api`)
   and read `ctx.cwd()` / `ctx.shell()` instead.
+- **A process the session spawns gets `ctx.child_env()`.** The active
+  profile's `[env]` part (`kludge_tab_api::apply_env`: a value overrides,
+  empty unsets). New spawn sites for user-facing commands apply it; the
+  shared ones (LSP servers, ACP agents) must not. Audit with
+  `grep -rn "Command::new\|CommandBuilder" crates/*/src` - the list of
+  covered / excluded sites is in `docs/guides/profiles.md`.
 - **Split shared state from view state.** `ChatPane` holds the
   conversation; `ChatView` holds the half-typed input, the scroll
   position and the context queued for the turn this session is about to

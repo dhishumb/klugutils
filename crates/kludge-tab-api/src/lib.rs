@@ -12,13 +12,17 @@
 //! tiny stable surface instead of pulling in the whole app.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use crossterm::event::Event;
 use ratatui::{Frame, layout::Rect};
 
+pub mod form;
 pub mod overlay;
+pub mod profile_grid;
 pub mod whichkey;
+pub use form::{Form, FormOutcome};
+pub use profile_grid::{Clip, GridOutcome, GridView, ProfileGrid};
 pub use whichkey::{
     WhichKeyEntry, WhichKeySheet, WkLayout, WkOp, WK_COL_GAP, sort_key, wk_transition,
     which_key_layout, which_key_rows,
@@ -36,10 +40,16 @@ pub use whichkey::{
 /// environment via [`SessionCtx::from_process_env`], which is why this
 /// change is behaviour-preserving today.
 ///
-/// Cheap to clone — the payload sits behind an `Arc`. Immutable by
-/// design: a session's launch directory is fixed at attach time. Tabs
-/// that navigate (the explorer's `cwd`, the editor's project root)
-/// keep their own mutable state and only use this as the seed.
+/// Cheap to clone — the payload sits behind an `Arc`. The launch
+/// directory and shell are fixed at attach time. Tabs that navigate (the
+/// explorer's `cwd`, the editor's project root) keep their own mutable
+/// state and only use this as the seed.
+///
+/// The one mutable part is [`SessionCtx::child_env`]: the active
+/// profile's `env` vars, which the shell replaces on
+/// `TabAction::SetProfile` (and when the store changes under it). Every
+/// clone of one session's ctx sees the new value, and no other
+/// session's ctx does.
 #[derive(Clone, Debug)]
 pub struct SessionCtx(Arc<SessionCtxInner>);
 
@@ -47,11 +57,54 @@ pub struct SessionCtx(Arc<SessionCtxInner>);
 struct SessionCtxInner {
     cwd: PathBuf,
     shell: String,
+    child_env: RwLock<Vec<(String, String)>>,
+}
+
+/// Apply `env` to a command about to spawn: each `(key, value)` overrides
+/// the inherited environment, and an empty value unsets `key`.
+pub fn apply_env(cmd: &mut std::process::Command, env: &[(String, String)]) {
+    for (k, v) in env {
+        if v.is_empty() {
+            cmd.env_remove(k);
+        } else {
+            cmd.env(k, v);
+        }
+    }
 }
 
 impl SessionCtx {
+    /// A session launched from `cwd` with login shell `shell`.
     pub fn new(cwd: PathBuf, shell: String) -> Self {
-        Self(Arc::new(SessionCtxInner { cwd, shell }))
+        Self(Arc::new(SessionCtxInner {
+            cwd,
+            shell,
+            child_env: RwLock::new(Vec::new()),
+        }))
+    }
+
+    /// The environment this session's children get on top of the
+    /// server's: the active profile's `env` part, in order. An empty
+    /// value means "unset". LSP servers don't get it (one per root,
+    /// shared by every session).
+    pub fn child_env(&self) -> Vec<(String, String)> {
+        self.0
+            .child_env
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Replace [`SessionCtx::child_env`] (the shell, on a profile switch
+    /// or a store change).
+    pub fn set_child_env(&self, env: Vec<(String, String)>) {
+        *self.0.child_env.write().unwrap_or_else(|e| e.into_inner()) = env;
+    }
+
+    /// [`apply_env`] with this session's [`SessionCtx::child_env`]. Use it
+    /// at every spawn a session makes (a `tokio::process::Command` via
+    /// `as_std_mut()`).
+    pub fn apply_child_env(&self, cmd: &mut std::process::Command) {
+        apply_env(cmd, &self.child_env());
     }
 
     /// Seed from this process's environment. Used by standalone mode
@@ -213,12 +266,13 @@ pub enum TabAction {
     /// calls `Services::reload_config`, and every session's tabs then get
     /// [`Tab::config_changed`] with the new config.
     ConfigChanged,
-    /// Make environment profile `name` the active one for *this session*
-    /// (the HTTP tab's env picker, the Settings tab's `s`). The shell
-    /// stores it on its `App`, shows `env:<name>` in the tab bar and calls
-    /// [`Tab::env_changed`] on every tab of the session; other sessions
-    /// keep their own.
-    SetEnv(String),
+    /// Make profile `name` the active one for *this session* (`Enter` in
+    /// the HTTP sidebar's Profiles view, `s` in the Settings tab). The
+    /// shell stores it on its `App`, shows `profile:<name>` in the tab
+    /// bar, refreshes [`SessionCtx::child_env`] from its `env` part and
+    /// calls [`Tab::profile_changed`] on every tab of the session; other
+    /// sessions keep their own.
+    SetProfile(String),
 }
 
 /// Stable identity for "role" tabs the app shell needs to find by name
@@ -271,10 +325,10 @@ pub trait Tab {
     /// Default: nothing to re-read.
     fn config_changed(&mut self, _config: &std::sync::Arc<kludge_config::Config>) {}
 
-    /// This session's active environment profile is now `name` (at
-    /// session start, and after a [`TabAction::SetEnv`]). Re-read what
-    /// depends on it - off the render path. Default: nothing.
-    fn env_changed(&mut self, _name: &str) {}
+    /// This session's active profile is now `name` (at session start,
+    /// and after a [`TabAction::SetProfile`]). Re-read what depends on it
+    /// - off the render path. Default: nothing.
+    fn profile_changed(&mut self, _name: &str) {}
 
     /// The app shell uses this to route role-based actions (e.g.
     /// `TabAction::OpenInEditorTab`). Default is [`TabRole::Other`];

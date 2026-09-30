@@ -139,11 +139,16 @@ pub fn config_put(doc: &str, text: &str) -> color_eyre::Result<Vec<String>> {
     }
 }
 
-/// Merge `.env` text into environment profile `profile` through the
-/// running server. Returns `(added, replaced, unchanged)`.
-pub fn env_put(profile: &str, text: &str) -> color_eyre::Result<(usize, usize, usize)> {
+/// Merge `.env` text into part `section` of profile `profile` through
+/// the running server. Returns `(added, replaced, unchanged)`.
+pub fn env_put(
+    profile: &str,
+    section: kludge_storage::Section,
+    text: &str,
+) -> color_eyre::Result<(usize, usize, usize)> {
     match control(ClientMsg::EnvPut {
         profile: profile.to_string(),
+        section: section.label().to_string(),
         text: text.to_string(),
     })? {
         ServerMsg::EnvPutOk {
@@ -425,12 +430,17 @@ fn blit(
 fn run_op(terminal: &mut ratatui::DefaultTerminal, op: ClientOp) -> crate::frontend::OpOutcome {
     use crate::frontend::{OpOutcome, run_fzf, suspend_and_run};
     match op {
-        ClientOp::SuspendAndRun { program, args, cwd } => OpOutcome {
-            success: suspend_and_run(terminal, &program, &args, &cwd).unwrap_or(false),
+        ClientOp::SuspendAndRun {
+            program,
+            args,
+            cwd,
+            env,
+        } => OpOutcome {
+            success: suspend_and_run(terminal, &program, &args, &cwd, &env).unwrap_or(false),
             stdout: None,
         },
-        ClientOp::ShellSuspend { shell, cwd } => OpOutcome {
-            success: suspend_and_run(terminal, &shell, &[], &cwd).unwrap_or(false),
+        ClientOp::ShellSuspend { shell, cwd, env } => OpOutcome {
+            success: suspend_and_run(terminal, &shell, &[], &cwd, &env).unwrap_or(false),
             stdout: None,
         },
         ClientOp::FzfSelect {

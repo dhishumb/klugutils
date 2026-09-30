@@ -24,9 +24,9 @@ futures = "0.3"
 # the runtime Handle in at construction (same as the index / chat).
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "sync"] }
 
+# The pure profile model (EnvProfile, .env text), re-exported.
+kludge-profiles = { path = "../kludge-profiles" }
 # Misc
-# Already in the tree (kludge-core); the env store's secret-key rule.
-regex = "1"
 dirs = "5.0.1"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.149"

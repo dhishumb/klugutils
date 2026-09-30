@@ -27,9 +27,9 @@ pub use config_store::{
 pub use env_store::{
     DEFAULT_PROFILES, Dotenv, DotenvError, ENV_HISTORY_KEEP, ENV_HISTORY_TABLE, ENV_META_TABLE,
     ENV_PROFILES_TABLE, EnvHistoryEntry, EnvProfile, EnvStore, EnvVar, MASK, MergeCounts,
-    MigrationReport, RawCounts, SHARED_PROFILE, SetOutcome, dotenv_line,
+    MigrationReport, RawCounts, SHARED_PROFILE, Section, SectionedDotenv, SetOutcome, dotenv_line,
     generation as env_generation, is_secret_key, is_valid_key, is_valid_profile_name, parse_dotenv,
-    to_dotenv,
+    parse_sections, section_marker, to_dotenv, to_sectioned_dotenv,
 };
 pub use lance_store::LanceStore;
 pub use sled_store::SledStore;

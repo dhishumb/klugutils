@@ -138,42 +138,72 @@ overlay colour on B's next frame; holds `OVERLAY_BG_LOCK`, which the
 glyph guard also takes), `server::tests::handshake_sends_settings_
 before_caps` / `config_put_saves_and_reloads`.
 
-## Environment profiles (per session)
+## Profiles (per session)
 
-`App::env_active` is this session's active profile — per session by
-the "for whom?" rule: switching in one terminal must not move another's
-`{{KEY}}` substitution. `App::new_session` starts it at `[env] active`
-(`EnvConfig::starting_profile`) and calls `Tab::env_changed` on every
-tab; `TabAction::SetEnv(name)` (the HTTP tab's `E` picker, the Settings
-tab's `s`) goes through `App::set_env`, which sets it and calls
-`env_changed` on this session's tabs only. `render_tab_bar` draws
-`env:<name>` (a name, never a value) left of the wordmark.
+`App::profile_active` is this session's active profile — per session
+by the "for whom?" rule: switching in one terminal must not move
+another's `{{KEY}}` substitution or child environment.
+`App::new_session` starts it at `[profiles] active`
+(`ProfilesConfig::starting_profile`) and calls `Tab::profile_changed` on
+every tab; `TabAction::SetProfile(name)` (`Enter` in the HTTP sidebar's
+Profiles view, the Settings tab's `s`) goes through `App::set_profile`,
+which sets it, calls `profile_changed` on this session's tabs only and
+re-reads the child env. `render_tab_bar` draws `profile:<name>` (a
+name, never a value) left of the wordmark.
+
+**Child env.** The active profile's `[env]` part is the session's
+`SessionCtx::child_env` (shared by every clone of the session's ctx:
+tabs, `ChatView`). `refresh_child_env` reads it on a `kludge-child-env`
+thread (never the session thread: a store read); `poll_child_env`, run
+from `poll_async` every loop, merges the result (ignoring one for a
+profile no longer active) and starts a read when `env_generation()`
+moved - so an edit anywhere reaches new children without a switch.
+Applied at: the inline terminal (`term::shell_command`), `!` suspend
+and `SuspendAndRun` (`ClientOp::{ShellSuspend, SuspendAndRun}.env`,
+applied by whichever process runs the op), chat `!sh` and `!apply` run
+steps (`chat::session_sh`), the coder loop's test command
+(`chat::session_command`, with `CoderRun::child_env` / `ApplyState::
+child_env` snapshotted at the start like `rules`), the editor's debug
+launches (`LaunchConfig::extra_env`), the Git tab and the HTTP tab's
+scripts. Excluded on purpose: LSP servers and ACP agents (shared across
+sessions), kludge's own helpers (`rg`, `!grep`, fzf's lister, the `git`
+queries behind `!ship`). The audit table is in `docs/guides/
+profiles.md`.
 
 The profiles themselves are `kludge_storage::EnvStore` rows.
 `server::startup_services` runs `EnvStore::prepare()` (seed the five
-defaults on the first start, migrate `http/envs` once) and logs its
-lines before any TUI owns the terminal; `Services::new` does not, so
-test `Services` start with an empty env table (tests call `prepare`
-when they want the seed). Cross-session freshness is pull, like the
-config hub: `env_generation()` moves on every write and the HTTP /
-Settings tabs re-read on `poll`.
+defaults on the first start, migrate `http/envs` into `[http]` once,
+then delete those rows) and logs its lines before any TUI owns the
+terminal; `Services::new` does not, so test `Services` start with an
+empty env table (tests call `prepare` when they want the seed).
+Cross-session freshness is pull, like the config hub:
+`env_generation()` moves on every write and the HTTP / Settings tabs
+and every `App`'s child env re-read on `poll`.
 
-`env_cmd.rs` is `kludge env list | import <profile> <file|-> | export
-<profile>`: reads straight from LanceDB; `import` goes through the
-server (`ClientMsg::EnvPut` -> `env_cmd::import_text`, shared with the
-CLI's no-server path) when one runs. `import_text` refuses a text with
-any bad line, by number, and saves nothing.
+`profile_cmd.rs` is `kludge profile list | import <name> <file|->
+[--http|--env] | export <name> [--http|--env|--all]` (`main.rs` also
+routes the pre-v3.11 `kludge env ...` here, printing a note): reads
+straight from LanceDB; `import` goes through the server
+(`ClientMsg::EnvPut { section }` -> `profile_cmd::import_text`, shared
+with the CLI's no-server path) when one runs. `import_text` parses with
+`parse_sections(text, section)` (markers win), refuses a text with any
+bad line, by number, and saves nothing.
 
 Tests: `env_tests::http_substitutes_from_this_sessions_profile` (plan
-11: two sessions, `SetEnv` in A, `{{DB_URL}}` / `shared` fallback in
-each, the tab bar, a store write reaching B; runs in the slim
+11: two sessions, `SetProfile` in A, `{{DB_URL}}` / `shared` fallback
+in each, the tab bar, a store write reaching B; runs in the slim
 `--no-default-features --features tab-http` build too),
-`the_http_picker_sets_the_session_profile`,
-`settings_s_in_session_a_leaves_b_alone`, `env_cmd::tests`,
-`server::tests::env_put_merges_into_the_profile`, and the glyph guard's
-`settings:env-grid` / `settings:env-raw` / `http:env-vars` /
-`http:env-picker` states, each asserting the seeded secret's text is on
-no cell (`GUARD_DUMP=<prefix>` prints the matching screens).
+`the_http_sidebar_sets_the_session_profile`,
+`settings_s_in_session_a_leaves_b_alone`,
+`the_env_part_is_this_sessions_child_env` (A's `[env]` part in A's
+ctx and not B's, an empty value unsets, `!sh printenv` sees it, a store
+write reaches it), `term::tests::the_shell_gets_the_session_child_env`,
+`profile_cmd::tests`, `server::tests::env_put_merges_into_the_profile`,
+and the glyph guard's `settings:profile-grid` /
+`settings:profile-add-form` / `settings:profile-raw` /
+`http:sidebar-profiles` / `http:profile-add-form` states, each asserting
+the seeded secret's text is on no cell (`GUARD_DUMP=<prefix>` prints
+the matching screens).
 
 ## Async runtime
 

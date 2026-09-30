@@ -1,9 +1,11 @@
 # kludge-tab-settings — Settings tab
 
 Tab 7. The config documents (`config`, `keymaps`, `debug`, `rules`,
-`profile:<name>`) edited in place, over `kludge-storage`'s
-`ConfigStore`, and the environment profiles over its `EnvStore`
-(`env.rs`, plan phase 3). Gated by the `tab-settings` cargo feature on
+and the config overlays stored as `profile:<name>` - shown as
+`overlay:<name>`, see `display_doc`) edited in place, over
+`kludge-storage`'s `ConfigStore`, and the profiles (`KEY=value` sets
+with an `http` and an `env` part) over its `EnvStore` (`env.rs`, in the
+shared `kludge_tab_api::profile_grid`). Gated by the `tab-settings` cargo feature on
 `kludge-core` (default-on); `TabRole::Other`. Plan:
 `docs/plans/config-in-db.md` phase 2. User guide:
 `docs/guides/settings.md`.
@@ -15,20 +17,23 @@ Tab 7. The config documents (`config`, `keymaps`, `debug`, `rules`,
 | Config            | - [editor]                              tbl |
 |   config          |     tab_width    = 4                    int |
 |   keymaps  ...    |     wrap         = false               bool |
-|   profiles/       | - [[agents]]  2 entries                     |
-|     work          |   - [[agents]] 1                        tbl |
-| Environments      |       name       = "local"              str |
-|   local ...       |                                             |
+| Overlays          | - [[agents]]  2 entries                     |
+|   overlay:work    |   - [[agents]] 1                        tbl |
+| Profiles          |       name       = "local"              str |
+|   local * ...     |                                             |
 +-------------------+---------------------------------------------+
  status line: saved config | reloaded | live: ...
 ```
 
 - **Left: the tree** (`Node`): Config -> the four fixed documents,
-  `profiles/` -> every `profile:<name>` row in the store, then
-  Environments -> every `EnvStore` profile (`Node::Env(String)`; the
-  session's active one drawn `name *`).
+  Overlays -> every `profile:<name>` row in the store (drawn
+  `overlay:<name>`), then Profiles -> every `EnvStore` profile
+  (`Node::Env(String)`; the session's active one drawn `name *`).
 - **Right: the open document** as a property grid, raw mode or
-  history — or the open profile (`env: <name>`, see Environments).
+  history — or the open profile (`profile: <name>`, see Profiles).
+  Display names go through `display_doc` (grid title, history title,
+  the discard confirm, `chat_context`); the store keys stay
+  `profile:<name>` (no data migration).
 
 ## The grid (`grid.rs`, pure)
 
@@ -69,22 +74,30 @@ from the key path in ``in `editor.tab_width` `` for the type errors
 ## Keys (grid, tab doesn't capture input)
 
 `j/k` (tree or grid), `h/l` tree / grid (`l` / `Enter` in the tree
-opens), `Enter` inline edit (arrays / inline tables open raw mode at
-their line; on a table it toggles the fold), `zc zo za`, `a` add under
-the current table (key prompt, then a TOML value), `A` add table, `d`
-delete (confirm), `y` yank value (a string's text, else TOML), `p`
+opens), `Enter` edit the value in a one-field form, prefilled (arrays /
+inline tables open raw mode at their line; on a table it toggles the
+fold), `zc zo za`, `a` add under the current table (a two-field form,
+`key` + TOML `value`, titled `add property under [<table>]`), `A` add
+table (one-field form), `d` delete (confirm), `y` yank value (a string's text, else TOML), `p`
 paste the clipboard into the value (multi-line is refused: raw mode),
 `Y` yank the document byte-for-byte, `R` raw, `u` history, `/` filter
 (`Esc` clears), `w` save. `q` is the shell's quit here, like every tab.
-Every other state (inline edit, prompts, confirm, raw, history, a
+Every other state (a form, the filter, confirm, raw, history, a
 pending `z`) captures input.
 
-## Inline edit
+## The compact forms
 
-`Buffer::scratch_host_persisted` holding the value's TOML, one line.
-`Enter` applies (in any mode, unless the `:` prompt is open), `:wq`
-applies, `Esc` in a clean normal buffer / `:q` / `:q!` cancel (the
-Esc-to-close rule).
+`Mode::Form { kind: FormKind, form: kludge_tab_api::Form }` over the
+grid: `AddProp { table }` (key + value), `AddTable`, `Edit { path }`
+(the value's TOML, prefilled). `fields + 3` rows (4-5), centred in the
+right pane, `overlay::clear`ed. Typing inserts, `Tab`/`S-Tab` between
+fields, `Enter` submits (`submit_form`: `grid::parse_value` +
+`insert_value` / `insert_table` / `commit_value`), `Esc` cancels and
+leaves the document as it was. A refused input (an existing key, a bad
+table name, an empty key) keeps the form open with the error in the
+status line. `/` is `Mode::Filter { input }` (applied as typed; the
+3-row prompt). The old full-height vim-buffer edit popup is gone - raw
+mode (`R`) is where multi-line text is edited.
 
 ## Raw mode
 
@@ -117,56 +130,62 @@ unified-diff preview. `Enter` validates the version and restores it
 (`ConfigStore::restore` — itself a save, so it makes a history entry),
 then reloads like a save. Refused while the grid has unsaved edits.
 
-## Environments (`env.rs`)
+## Profiles (`env.rs`)
 
-`SettingsTab::env: Option<EnvDoc>` replaces the document on the right
-(`loaded` is `None` then). `EnvDoc { saved, work, revealed, cursor,
-scroll, anchor }`: grid edits change `work` (dirty = `work.vars !=
-saved.vars`, `[+]`), `w` saves it (`io::Job::EnvSave`); raw `:w` saves
-at once; `c` / `C` / `n` / `D` write other rows directly (`EnvCopy`,
-`EnvCreate` (refuses an existing name), `EnvRemove`). Rows are `KEY
-value [secret]`.
+`SettingsTab::env: Option<ProfileGrid>` replaces the document on the
+right (`loaded` is `None` then). The grid (`kludge_tab_api::
+profile_grid`, shared with the HTTP tab's sidebar) owns the model -
+`saved`, `work` (dirty = `!work.same_vars(saved)`, `[+]`), reveals keyed
+`(Section, key)`, cursor over `[http]` / `[env]` section headers and
+var rows, `V` anchor, folds - its keys, its drawing and its popups (the
+add / edit / name / import / export forms, the delete / import /
+delete-profile confirms). This tab is the host: `env_key` hands a key
+to `ProfileGrid::handle_key(key, clip)` first (from the tree, only
+`I`/`E`/`C`/`n`/`D`) and then handles what comes back:
 
-Keys (grid focus): `j/k g/G PgUp/PgDn`, `h` tree, `a` add (key prompt
-checked with `is_valid_key`, then value; a secret-looking key's value
-is typed as `*`s), `Enter` edit (a hidden secret opens an **empty**
-insert-mode buffer; empty result = keep), `d` delete (confirm), `y`
-yank (the real value; on a range, `to_dotenv` lines), `p` paste (one
-line -> the value; more -> `parse_dotenv` + `merge_pairs`, `added N,
-replaced M`; any bad line refuses the paste), `V` toggle the range
-anchor (`Esc` clears; `captures_input` while a range is up), `S`
-toggle secret (range: all on if any off), `v` reveal / hide (range
-likewise; per view, never stored), `c` copy to another profile
-(`Mode::EnvPick`). Profile keys (grid or tree focus): `s` posts
-`TabAction::SetEnv(name)` (the shell's `env_changed` then marks it),
-`I` path -> `EnvReadFile` (read + parse off-thread) -> confirm with
-counts -> merged into `work`, `E` path (prefilled `<name>.env`) ->
-`EnvWriteFile` (real values), `C` clone, `n` new, `D` delete (confirm),
-`R` raw, `u` history, `w` save. Relative paths resolve in
-`SessionCtx::cwd` (`SettingsTab::new` takes the ctx; `with_clip` has
-none and refuses them); `~/` is `$HOME`.
+- `Ignored` -> the host keys: `h`/`Left` tree (clears the range), `c`
+  copy to another profile (`Mode::EnvPick { vars: Vec<(Section,
+  EnvVar)>, .. }` -> `io::Job::EnvCopy`, each var into the same part),
+  `w` save (`EnvSave`), `R` raw, `u` history, `s` posts
+  `TabAction::SetProfile(name)` (the shell's `profile_changed` then
+  marks it; `set_active_asked` makes that call report it).
+- `Import { path, section }` -> `resolve_path` -> `EnvReadFile { path,
+  section }` (read + `parse_sections(text, section)` off-thread: markers
+  split it) -> `ProfileGrid::offer_import` (confirm with counts, then
+  merged into `work`).
+- `Export { path, text, count }` -> `EnvWriteFile` (real values; `http`,
+  `env` or `all` with markers - the form's `part` field).
+- `NewProfile` / `CloneProfile` (both parts) -> `EnvCreate` (refuses an
+  existing name); `DeleteProfile` (confirmed in the grid) -> `EnvRemove`.
+- Notes (`take_note`) become the status line.
 
-Raw mode (`Mode::EnvRaw { buffer, masked }`): `masked_dotenv(revealed)`
-in the vim buffer (`sh` highlighting); `:w` / `:wq` / `:x` intercepted
-like the TOML raw mode; `parse_dotenv` errors -> `not saved: line N:
-...` in the modeline and status, nothing sent; else
-`replace_from_pairs(pairs, masked)` (a key left as exactly `********`
-keeps its stored value) and `added a, changed c, unchanged u, removed
-r` in the status.
+Relative paths resolve in `SessionCtx::cwd` (`SettingsTab::new` takes
+the ctx; `with_clip` has none and refuses them); `~/` is `$HOME`.
+
+Raw mode (`Mode::EnvRaw { buffer, masked }`): `ProfileGrid::raw_text()`
+(both parts under `# [http]` / `# [env]` markers, masked as this view
+shows them) in the vim buffer (`sh` highlighting); `:w` / `:wq` / `:x`
+intercepted like the TOML raw mode; `ProfileGrid::apply_raw` refuses
+any bad line (`not saved: line N: ...` in the modeline and status,
+nothing sent), else replaces both parts (`replace_from_sections`: a key
+left as exactly `********` keeps its stored value; a line before any
+marker goes to `env`) and says `added a, changed c, unchanged u,
+removed r`; a change is saved at once.
 
 History reuses `Mode::History` with each version rendered as
-fully-masked `.env` text (`history_current` is the masked working copy),
-so the diff never shows a secret; `Enter` -> `EnvRestore`.
+fully-masked, marked `.env` text (`history_current` is the masked
+working copy), so the diff never shows a secret; `Enter` ->
+`EnvRestore`.
 
 Following other writers: `poll` -> `env_follow_store` re-opens a
-**clean** profile in `Mode::Grid` when `env_generation()` moved; an
-`EnvOpened` whose vars equal `saved` is ignored (our own save coming
-back), a dirty one only warns.
+**clean** profile (no popup, `Mode::Grid`) when `env_generation()`
+moved; an `EnvOpened` whose vars equal `saved` is ignored (our own save
+coming back), a dirty one only warns.
 
 Secrets never reach the screen: grid `********` (until `v`), raw mode
-masks, history masked, hidden-edit buffer starts empty, secret prompt
-input as `*`s, status lines and `chat_context` name keys and counts,
-never values.
+masks, history masked, a hidden secret's edit form starts empty and
+masked, a secret-looking key's value is typed as `*`s, status lines and
+`chat_context` name keys and counts, never values.
 
 ## Rules held
 
@@ -182,32 +201,41 @@ never values.
   default_text }` (plain fns) at construction.
 - **Clipboard** is `arboard` in the server process (as the editor and
   Git tabs); tests inject a `Clip`.
-- **ASCII only.** Popups (inline edit, prompts, confirm, the copy
-  picker) clear through `overlay::clear`; the grid, raw mode and
-  history are not overlays. The confirm popup grows to fit (wrapped) a
-  long message.
+- **ASCII only.** Popups (the forms, the filter prompt, confirms, the
+  copy picker) clear through `overlay::clear`; the grid, raw mode and
+  history are not overlays. The confirm popup (`profile_grid::
+  render_confirm`, shared) grows to fit (wrapped) a long message.
 
 ## Tests
 
 `grid::tests` (rows / types / order, folds, filter through folds,
 decor-preserving `set_value`, insert / remove round-trip to the
 original bytes, `line_of`, `locate_error`); `tests.rs` (plan 8: edit
-`tab_width` -> `4` int, `a` adds `foo = "bar"`, `d` removes it, byte
-compare outside the changed line; plan 9: raw `tab_width = "x"` ->
-`line 4:` and the row unchanged, syntax error line, `:wq`; folding;
-filter on values; `[1, 2]` stored as an array; `Y` byte-identical;
-`y`/`p`; history restore adds an entry; default docs; the tree opens
-documents and profiles; reload elsewhere; ASCII in every state) and the
-env tests (plan 12 masking: `********`, `v`, real `y`, hidden edit;
-plan 14 blocks: 3-line paste `added 2, replaced 1`, `V`+`y` two lines,
-raw `NOEQUALS` -> `line 3` and nothing saved, masks keep secrets; `c`
-range copy; `E` then `I` round trip; `s` -> `SetEnv`; `a` / `d` range /
-`S` / `C` / `n` / `D`; following another writer + history restore;
-every env state ASCII and free of the secret).
+`tab_width` -> `4` int through the one-field form, `a` adds `foo =
+"bar"` through the two-field form, `d` removes it, byte compare outside
+the changed line; plan 9: raw `tab_width = "x"` -> `line 4:` and the
+row unchanged, syntax error line, `:wq`; folding; filter on values;
+`[1, 2]` stored as an array; `Y` byte-identical; `y`/`p`; history
+restore adds an entry; default docs; the tree shows Overlays /
+`overlay:work` / Profiles and opens documents and profiles; reload
+elsewhere; ASCII in every state; `the_add_form_is_compact_and_esc_
+changes_nothing`: the form's rect is <= 5 rows (`A` / `Enter`: 4), it
+names `[editor]`, typing / `Tab` / `Enter` add the row, `Esc` leaves the
+document byte-identical) and the profile tests (plan 12 masking:
+`********`, `v`, real `y`, hidden edit; plan 14 blocks: 3-line paste
+`added 2, replaced 1`, `V`+`y` two lines, raw `NOEQUALS` -> `line 4`
+and nothing saved, masks keep secrets, a raw line under `# [env]`
+lands in env; `c` range copy into the same part; `E` (all) then `I`
+round trip, a plain file imports into env; `s` -> `SetProfile`; `a` /
+`d` range / `S` / `C` (both parts) / `n` / `D`, `a` on the `[env]`
+header; following another writer + history restore; every profile
+state ASCII and free of the secret). The grid and form themselves are
+tested in `kludge-tab-api` (`profile_grid::tests`, `form::tests`).
 `kludge-core`: `config_reload_tests::a_settings_tab_save_reaches_every_session`,
 the glyph guard's `settings:grid` / `settings:raw` / `settings:history`
-/ `settings:env-grid` / `settings:env-raw` (asserting the secret's
-absence), `env_tests::settings_s_in_session_a_leaves_b_alone`,
+/ `settings:profile-grid` / `settings:profile-add-form` /
+`settings:profile-raw` (asserting the secret's absence),
+`env_tests::settings_s_in_session_a_leaves_b_alone`,
 `server::tests::open_tab_brings_the_named_tab_forward`.
 
 Measurement probes (`#[ignore]`, release): `measure_open_on_a_300_line_config`

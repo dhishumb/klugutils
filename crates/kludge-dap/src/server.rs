@@ -49,12 +49,28 @@ pub struct AdapterIo {
     pub writer: DapWriter,
 }
 
+/// Apply a session's child env to a command: a value overrides the
+/// inherited environment, an empty value unsets the key.
+pub fn apply_env(cmd: &mut std::process::Command, env: &[(String, String)]) {
+    for (k, v) in env {
+        if v.is_empty() {
+            cmd.env_remove(k);
+        } else {
+            cmd.env(k, v);
+        }
+    }
+}
+
+/// Spawn the adapter `program args` in `cwd` with `env` (the launching
+/// session's child env, see [`apply_env`]) on top of kludge's.
 pub fn spawn_adapter(
     program: &str,
     args: &[String],
     cwd: Option<&std::path::Path>,
+    env: &[(String, String)],
 ) -> std::io::Result<AdapterChild> {
     let mut cmd = Command::new(program);
+    apply_env(cmd.as_std_mut(), env);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

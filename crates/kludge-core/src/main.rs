@@ -3,7 +3,6 @@ mod chat;
 mod client;
 mod config_cmd;
 mod config_hub;
-mod env_cmd;
 mod fetch_models;
 mod frontend;
 mod glyph_probe;
@@ -16,6 +15,7 @@ mod models_cmd;
 mod palette;
 mod paths;
 mod process_view;
+mod profile_cmd;
 mod rules;
 mod runtime;
 mod search;
@@ -58,9 +58,10 @@ fn main() -> color_eyre::Result<()> {
             let runtime = Runtime::spawn();
             return config_cmd::run(runtime.handle().clone(), &args[1..]);
         }
-        Some("env") => {
+        // `env` is the pre-v3.11 name: hidden, still accepted (with a note).
+        Some(word @ ("profile" | "env")) => {
             let runtime = Runtime::spawn();
-            return env_cmd::run(runtime.handle().clone(), &args[1..]);
+            return profile_cmd::run(runtime.handle().clone(), &args[1..], word);
         }
         Some("server") => return run_server_cmd(&args[1..]),
         Some("--list") | Some("-l") => {
@@ -197,10 +198,10 @@ fn print_help() {
              kludge --standalone           Run single-process, no server (escape hatch).\n  \
              kludge server <cmd>           start | stop | status | restart the daemon.\n  \
              kludge config <cmd>           list | export [doc] | import <doc> <file> | edit [doc].\n  \
-             kludge env <cmd>              list | import <profile> <file|-> | export <profile>.\n  \
+             kludge profile <cmd>          list | import <name> <file|-> [--http|--env] | export <name> [--http|--env|--all].\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
-             kludge init [--force]         Interactive first-run wizard (profile + embedding backend).\n  \
+             kludge init [--force]         Interactive first-run wizard (config overlay + embedding backend).\n  \
              kludge models <list|refresh>  Inspect or refresh the per-agent models[] catalog.\n  \
              kludge --help                 Show this help.\n  \
              kludge --version              Print the binary's release version.\n\

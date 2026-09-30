@@ -93,8 +93,9 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `s`  | Send request                                                |
 | `S`  | Save current request to its collection                      |
 | `A`  | New collection (prompt)                                     |
-| `v`  | New environment profile (prompt), used in this terminal     |
-| `E`  | Pick this terminal's environment profile                    |
+| `v`  | New profile (prompt), used in this terminal                 |
+| `E`  | Focus the sidebar's Profiles view (`Enter` there uses one)  |
+| `H` / `L` | (sidebar) Switch Collections / Profiles               |
 | `I`  | Import curl from clipboard                                  |
 | `Y`  | Yank the full URL to clipboard (`yy` chord works too)       |
 | `yh` / `yp` / `yq` | Yank host / path / query of the current URL    |

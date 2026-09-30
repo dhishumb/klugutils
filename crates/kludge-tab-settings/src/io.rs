@@ -8,8 +8,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use kludge_storage::{
-    ConfigStore, Dotenv, EnvHistoryEntry, EnvProfile, EnvStore, EnvVar, HistoryEntry, MergeCounts,
-    doc, parse_dotenv,
+    ConfigStore, EnvHistoryEntry, EnvProfile, EnvStore, EnvVar, HistoryEntry, MergeCounts, Section,
+    SectionedDotenv, doc, parse_sections,
 };
 
 /// The two stores the tab works on.
@@ -37,14 +37,19 @@ pub enum Job {
     EnvHistory { name: String },
     /// Make a profile history entry current.
     EnvRestore { name: String, id: String },
-    /// Merge `vars` into profile `target` (read, merge, save).
-    EnvCopy { target: String, vars: Vec<EnvVar> },
+    /// Merge `vars` into the same part of profile `target` (read, merge,
+    /// save).
+    EnvCopy {
+        target: String,
+        vars: Vec<(Section, EnvVar)>,
+    },
     /// Create a profile that must not exist yet (`n`, `C`).
     EnvCreate { profile: EnvProfile },
     /// Remove a profile.
     EnvRemove { name: String },
-    /// Read and parse a `.env` file (`I`).
-    EnvReadFile { path: PathBuf },
+    /// Read and parse a `.env` file (`I`): markers split it, other lines
+    /// go to part `section`.
+    EnvReadFile { path: PathBuf, section: Section },
     /// Write `.env` text to a file (`E`).
     EnvWriteFile {
         path: PathBuf,
@@ -111,7 +116,7 @@ pub enum Done {
     },
     EnvFileRead {
         path: PathBuf,
-        result: Result<Dotenv, String>,
+        result: Result<SectionedDotenv, String>,
     },
     EnvFileWritten {
         path: PathBuf,
@@ -185,7 +190,18 @@ fn run(stores: &Stores, job: Job) -> Done {
         Job::EnvCopy { target, vars } => {
             let result = env.load(&target).and_then(|p| {
                 let mut p = p.ok_or_else(|| format!("no profile `{target}`"))?;
-                let c = p.merge_vars(&vars);
+                let mut c = MergeCounts::default();
+                for s in Section::ALL {
+                    let part: Vec<EnvVar> = vars
+                        .iter()
+                        .filter(|(vs, _)| *vs == s)
+                        .map(|(_, v)| v.clone())
+                        .collect();
+                    let m = p.merge_vars(s, &part);
+                    c.added += m.added;
+                    c.replaced += m.replaced;
+                    c.unchanged += m.unchanged;
+                }
                 env.save(&p).map(|()| c)
             });
             Done::EnvCopied {
@@ -214,9 +230,9 @@ fn run(stores: &Stores, job: Job) -> Done {
                 names: names(),
             }
         }
-        Job::EnvReadFile { path } => {
+        Job::EnvReadFile { path, section } => {
             let result = std::fs::read_to_string(&path)
-                .map(|t| parse_dotenv(&t))
+                .map(|t| parse_sections(&t, section))
                 .map_err(|e| format!("{}: {e}", path.display()));
             Done::EnvFileRead { path, result }
         }

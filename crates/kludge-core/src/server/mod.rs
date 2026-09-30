@@ -173,14 +173,23 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
                 reason: format!("config `{doc}` not saved: {reason}"),
             },
         },
-        ClientMsg::EnvPut { profile, text } => {
+        ClientMsg::EnvPut {
+            profile,
+            section,
+            text,
+        } => {
             let store = kludge_storage::EnvStore::new(services.kv.clone());
-            match crate::env_cmd::import_text(&store, &profile, &text) {
-                // Every session's HTTP / Settings tab follows the env
-                // store's generation on its next poll.
+            let Some(part) = kludge_storage::Section::parse(&section) else {
+                return ServerMsg::Refused {
+                    reason: format!("unknown profile part `{section}` (http or env)"),
+                };
+            };
+            match crate::profile_cmd::import_text(&store, &profile, part, &text) {
+                // Every session's HTTP / Settings tab and child env
+                // follow the env store's generation on their next poll.
                 Ok(c) => {
                     eprintln!(
-                        "kludge server: env `{profile}` imported by `kludge env import` (added {}, replaced {})",
+                        "kludge server: profile `{profile}` [{section}] imported by `kludge profile import` (added {}, replaced {})",
                         c.added, c.replaced
                     );
                     ServerMsg::EnvPutOk {
@@ -1049,7 +1058,7 @@ mod tests {
         ));
     }
 
-    /// `kludge env import` against a running server: merged into the
+    /// `kludge profile import` against a running server: merged into the
     /// profile (created when missing), the generation moves so sessions
     /// re-read; a bad line is refused with its number, nothing saved.
     #[test]
@@ -1061,6 +1070,7 @@ mod tests {
         let bad = handle_control(
             ClientMsg::EnvPut {
                 profile: "dev".into(),
+                section: "env".into(),
                 text: "A=1\nNOEQUALS\n".into(),
             },
             &services,
@@ -1070,11 +1080,12 @@ mod tests {
             ServerMsg::Refused { reason } => assert!(reason.contains("line 2"), "{reason}"),
             other => panic!("{other:?}"),
         }
-        assert!(store.load("dev").unwrap().unwrap().vars.is_empty());
+        assert!(store.load("dev").unwrap().unwrap().env.is_empty());
         let g = kludge_storage::env_generation();
         let ok = handle_control(
             ClientMsg::EnvPut {
                 profile: "dev".into(),
+                section: "env".into(),
                 text: "DB_URL=postgres://x\nexport API_TOKEN=t\n".into(),
             },
             &services,
@@ -1090,8 +1101,17 @@ mod tests {
         );
         assert!(kludge_storage::env_generation() > g);
         let dev = store.load("dev").unwrap().unwrap();
-        assert_eq!(dev.get("DB_URL").unwrap().value, "postgres://x");
-        assert!(dev.get("API_TOKEN").unwrap().secret);
+        assert_eq!(
+            dev.get(kludge_storage::Section::Env, "DB_URL")
+                .unwrap()
+                .value,
+            "postgres://x"
+        );
+        assert!(
+            dev.get(kludge_storage::Section::Env, "API_TOKEN")
+                .unwrap()
+                .secret
+        );
     }
 
     /// Measurement, not a gate: what `serve()` does between bind and

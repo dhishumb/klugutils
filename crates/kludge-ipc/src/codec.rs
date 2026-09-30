@@ -180,6 +180,7 @@ mod tests {
             },
             ClientMsg::EnvPut {
                 profile: "dev".into(),
+                section: "env".into(),
                 text: "DB_URL=postgres://x\nexport API_TOKEN=\"t\"\n".into(),
             },
         ] {
