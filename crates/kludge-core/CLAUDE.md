@@ -127,11 +127,48 @@ the first-start work when no server is running) and write through the
 server when one is (`put`).
 `cli_config` is what `fetch-models` / `models` read.
 
+`bundle.rs` is `kludge config bundle export <file|-> [--http] | import
+<file|-> [--merge|--replace] [--only config|profiles|http]` (routed from
+`config_cmd::bundle_cmd`): one TOML file, `kludge_bundle = 1`, `[docs]`
+(name -> text), `[[profiles]]` with `[[profiles.http]]` /
+`[[profiles.env]]` `EnvVar` tables (secret flags kept, cookies not
+exported), optional `[http]` (collection name -> JSON, via
+`kludge_tab_http::import::{collections_json, parse_collection_json,
+put_collection, remove_collection}`). The header says it holds secrets;
+a file export is written `0600`. `parse_checked` validates everything
+`--only` selects (documents with `config_hub::validate`, lines via the
+Settings grid's `locate_error`; profile names; keys; collection JSON)
+before `import` writes anything. Merge: bundle docs replace, profiles
+merge key by key (bundle wins), collections by name; replace also
+removes what the bundle lacks (collections only when it has `[http]`).
+With a server: `ClientMsg::BundleImport` -> `server::bundle_import`
+(one `hub.reload()` when a document changed, a chat system line).
+
+`db_cmd.rs` is `kludge db list | delete | drop | compact | clear-history
+| clear-index | vacuum`. `confirm_needed(op, rows)` (pure) is the rule
+table - `Compact` none, `Drop` of `PROTECTED` without `force` refused,
+`Drop` with rows the name typed, everything else `y` - and
+`confirmed(c, yes, tty, ask)` resolves it (`--yes` answers all; no tty
+and no `--yes` refuses). `describe` prints the plan first. `perform(kv,
+op)` is the one place writes happen - the server's `ClientMsg::DbOp`
+handler and the no-server CLI both call it, so the protection holds
+server-side too. `history_victims` keeps the newest N per `<name>/<ms>`
+group (`config/history`, `env/history`) or of `http/history` (BE ms
+keys); the trimmed tables are compacted. Protocol v10 added `DbOp`,
+`BundleImport` and their `*Ok` replies.
+
 Tests: `config_hub::tests` (defaults + override, profile doc, put),
 `config_reload_tests::a_settings_tab_save_reaches_every_session`
 (the Settings tab as the saver: `w` -> `ConfigChanged` -> reload ->
 another session's editor gets `config_changed`),
-`config_cmd::tests` (export/import round trip), `init::tests::
+`config_cmd::tests` (export/import round trip), `bundle::tests`
+(export -> import on an empty store equals the source; merge keeps
+local keys, replace removes them; `--only profiles` creates no config
+table; a bad document imports nothing and names `document `config`:
+line 3`), `db_cmd::tests` (`confirm_rules`, `confirmation_answers`,
+`perform` refusing a protected drop, `clear-history` keeping 5 per
+document), `server::tests::bundle_import_saves_and_reloads_once` /
+`db_op_runs_in_the_server_and_keeps_the_protections`, `init::tests::
 init_seeds_rows_and_writes_no_file`, `config_reload_tests` (a save in
 session A reaches session B: config swap, `config_changed` once, the
 overlay colour on B's next frame; holds `OVERLAY_BG_LOCK`, which the

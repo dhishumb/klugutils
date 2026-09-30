@@ -14,7 +14,9 @@ use std::path::PathBuf;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use kludge_buffer::{Buffer, ESC_DIRTY_MSG, EditOutcome, StatusKind};
-use kludge_storage::{EnvProfile, EnvVar, HistoryEntry, Section};
+use kludge_storage::{
+    EnvProfile, EnvVar, HistoryEntry, Section, parse_sections, to_sectioned_dotenv,
+};
 use kludge_tab_api::{GridOutcome, GridView, ProfileGrid, TabAction};
 use ratatui::{
     Frame,
@@ -24,7 +26,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
-use crate::{Focus, HistRow, Mode, SettingsTab, diff_counts, diff_preview, io, popup};
+use crate::{ConfirmKind, Focus, HistRow, Mode, SettingsTab, diff_counts, diff_preview, io, popup};
 
 fn plural(n: usize, one: &str) -> String {
     if n == 1 {
@@ -313,6 +315,8 @@ impl SettingsTab {
                 self.focus = Focus::Tree;
             }
             KeyCode::Char('c') if !tree => self.env_start_copy(),
+            KeyCode::Char('Y') => self.env_yank_all(),
+            KeyCode::Char('P') => self.env_start_replace(),
             KeyCode::Char('w') => self.env_save(),
             KeyCode::Char('R') => self.env_open_raw(),
             KeyCode::Char('u') => self.run(io::Job::EnvHistory { name }),
@@ -355,6 +359,93 @@ impl SettingsTab {
                     self.run(io::Job::EnvRemove { name });
                 }
             }
+        }
+    }
+
+    /// `Y`: the whole profile (the working copy) as `.env` text under
+    /// `# [http]` / `# [env]` markers, secrets with their real values -
+    /// the status line says so, never shows one.
+    fn env_yank_all(&mut self) {
+        let Some(d) = &self.env else { return };
+        let text = to_sectioned_dotenv(&d.work.http, &d.work.env);
+        let secrets = d
+            .work
+            .http
+            .iter()
+            .chain(d.work.env.iter())
+            .filter(|v| v.secret)
+            .count();
+        let msg = format!(
+            "yanked profile {} (http {}, env {}{})",
+            d.name,
+            d.work.http.len(),
+            d.work.env.len(),
+            if secrets > 0 {
+                format!(", {secrets} secret(s) with real values")
+            } else {
+                String::new()
+            }
+        );
+        match self.clip.set(&text) {
+            Ok(()) => self.set_status(msg),
+            Err(e) => self.set_error(format!("clipboard: {e}")),
+        }
+    }
+
+    /// `P`: the clipboard's `.env` text (markers split it; lines before
+    /// any go to `env`) replaces both parts. Every line must parse; the
+    /// confirm shows the counts.
+    fn env_start_replace(&mut self) {
+        let Some(d) = &self.env else { return };
+        let text = match self.clip.get() {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_error(format!("clipboard: {e}"));
+                return;
+            }
+        };
+        let parsed = parse_sections(&text, Section::Env);
+        if !parsed.errors.is_empty() {
+            self.set_error(format!("P: not replaced: {}", parsed.error_summary()));
+            return;
+        }
+        let mut next = d.work.clone();
+        let c = next.replace_from_sections(&parsed, &HashSet::new());
+        if next.same_vars(&d.work) {
+            self.set_status(format!("P: the clipboard is profile {} already", d.name));
+            return;
+        }
+        let msg = format!(
+            "replace profile {} from the clipboard: http {}, env {} (added {}, changed {}, unchanged {}, removed {})?{} y/n",
+            d.name,
+            next.http.len(),
+            next.env.len(),
+            c.added,
+            c.changed,
+            c.unchanged,
+            c.removed,
+            if d.dirty() {
+                " Unsaved edits are dropped."
+            } else {
+                ""
+            }
+        );
+        self.mode = Mode::Confirm {
+            kind: ConfirmKind::ReplaceEnv(text),
+            msg,
+        };
+    }
+
+    /// The confirmed `P`: apply and save at once (history kept).
+    pub(crate) fn env_replace(&mut self, text: String) {
+        let Some(d) = self.env.as_mut() else { return };
+        match d.apply_raw(&text, &HashSet::new()) {
+            Ok(note) => {
+                let profile = d.work.clone();
+                self.set_status(format!("saving profile {}: {note}...", profile.name));
+                self.run(io::Job::EnvSave { profile, note });
+            }
+            Err(e) => self.set_error(e),
         }
     }
 

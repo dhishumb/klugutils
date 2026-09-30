@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use toml_edit::{DocumentMut, ImDocument, Item, Key, Table, Value};
+use toml_edit::{ArrayOfTables, DocumentMut, ImDocument, Item, Key, Table, Value};
 
 /// One step of a [`Path`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -421,6 +421,214 @@ pub fn remove(doc: &mut DocumentMut, path: &[Seg]) -> Result<(), String> {
     }
 }
 
+/// The table (or `[[x]]` group, or one entry) at `path` as TOML text
+/// with its full headers and every sub-table - what `y` on a table row
+/// puts on the clipboard. `None` when `path` isn't a table.
+pub fn yank_table(doc: &DocumentMut, path: &[Seg]) -> Option<String> {
+    if path.is_empty() {
+        return Some(doc.to_string());
+    }
+    let mut out = DocumentMut::new();
+    let mut src = doc.as_table();
+    let mut dst = out.as_table_mut();
+    let mut i = 0;
+    while i < path.len() {
+        let Seg::Key(k) = &path[i] else {
+            return None;
+        };
+        let last = i + 1 == path.len();
+        match src.get(k)? {
+            Item::Table(t) if last => {
+                dst.insert(k, Item::Table(t.clone()));
+                break;
+            }
+            Item::Table(t) => {
+                let mut nt = Table::new();
+                nt.set_implicit(true);
+                dst.insert(k, Item::Table(nt));
+                dst = dst.get_mut(k)?.as_table_mut()?;
+                src = t;
+                i += 1;
+            }
+            Item::ArrayOfTables(a) if last => {
+                dst.insert(k, Item::ArrayOfTables(a.clone()));
+                break;
+            }
+            Item::ArrayOfTables(a) => {
+                let Some(Seg::Index(n)) = path.get(i + 1) else {
+                    return None;
+                };
+                let entry = a.get(*n)?;
+                let mut na = ArrayOfTables::new();
+                if i + 2 == path.len() {
+                    na.push(entry.clone());
+                    dst.insert(k, Item::ArrayOfTables(na));
+                    break;
+                }
+                // Deeper: the entry's header, holding just the chain.
+                na.push(Table::new());
+                dst.insert(k, Item::ArrayOfTables(na));
+                dst = dst.get_mut(k)?.as_array_of_tables_mut()?.get_mut(0)?;
+                src = entry;
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    Some(out.to_string().trim_start().to_string())
+}
+
+/// What a fragment paste did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasteCounts {
+    /// Values in the fragment (leaves; a `[[x]]` group's included).
+    pub keys: usize,
+    /// Of those, the ones that overwrote something already there.
+    pub replaced: usize,
+}
+
+/// `t` without document positions, so a pasted table is written after
+/// the table it lands in rather than at its old place in the fragment.
+fn fresh(t: &Table) -> Table {
+    let mut n = Table::new();
+    n.set_implicit(t.is_implicit());
+    n.set_dotted(t.is_dotted());
+    *n.decor_mut() = t.decor().clone();
+    for (k, item) in t.iter() {
+        let item = match item {
+            Item::Table(s) => Item::Table(fresh(s)),
+            Item::ArrayOfTables(a) => Item::ArrayOfTables(fresh_aot(a)),
+            other => other.clone(),
+        };
+        match t.key(k) {
+            Some(key) => {
+                n.insert_formatted(key, item);
+            }
+            None => {
+                n.insert(k, item);
+            }
+        }
+    }
+    n
+}
+
+fn fresh_aot(a: &ArrayOfTables) -> ArrayOfTables {
+    let mut n = ArrayOfTables::new();
+    for t in a.iter() {
+        n.push(fresh(t));
+    }
+    n
+}
+
+fn leaves(t: &Table) -> usize {
+    t.iter()
+        .map(|(_, item)| match item {
+            Item::Value(_) => 1,
+            Item::Table(s) => leaves(s),
+            Item::ArrayOfTables(a) => a.iter().map(leaves).sum(),
+            Item::None => 0,
+        })
+        .sum()
+}
+
+fn merge_into(dst: &mut Table, src: &Table, c: &mut PasteCounts) {
+    for (k, item) in src.iter() {
+        match item {
+            Item::None => {}
+            Item::Value(v) => {
+                c.keys += 1;
+                match dst.get_mut(k) {
+                    Some(Item::Value(old)) => {
+                        c.replaced += 1;
+                        let mut nv = v.clone();
+                        *nv.decor_mut() = old.decor().clone();
+                        *old = nv;
+                    }
+                    Some(other) => {
+                        c.replaced += 1;
+                        *other = Item::Value(v.clone());
+                    }
+                    None => {
+                        dst.insert(k, Item::Value(v.clone()));
+                    }
+                }
+            }
+            Item::Table(t) => match dst.get_mut(k) {
+                Some(Item::Table(dt)) => merge_into(dt, t, c),
+                Some(other) => {
+                    let n = leaves(t);
+                    c.keys += n;
+                    c.replaced += n.max(1);
+                    *other = Item::Table(fresh(t));
+                }
+                None => {
+                    c.keys += leaves(t);
+                    dst.insert(k, Item::Table(fresh(t)));
+                }
+            },
+            Item::ArrayOfTables(a) => {
+                let n: usize = a.iter().map(leaves).sum();
+                c.keys += n;
+                if dst.contains_key(k) {
+                    c.replaced += n;
+                }
+                dst.insert(k, Item::ArrayOfTables(fresh_aot(a)));
+            }
+        }
+    }
+}
+
+/// Merge the TOML fragment `text` into the table at `table`: keys
+/// overwrite, new keys are added, sub-tables merge, a `[[x]]` group is
+/// replaced whole. A fragment written with its headers from the root
+/// (what `y` on a table row yanks: `[editor]` ...) lands where it names
+/// when that is `table`; one without is relative to `table`. A fragment
+/// that doesn't parse is refused as `line N: <error>`.
+pub fn merge_fragment(
+    doc: &mut DocumentMut,
+    table: &[Seg],
+    text: &str,
+) -> Result<PasteCounts, String> {
+    let frag: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| locate_error(text, &e.to_string()))?;
+    // Rooted at the cursor's table? Follow the fragment's single-key
+    // chain along `table`.
+    let mut cur = frag.as_table();
+    let mut i = 0;
+    while i < table.len() {
+        let Seg::Key(k) = &table[i] else { break };
+        if cur.len() != 1 {
+            break;
+        }
+        match cur.get(k) {
+            Some(Item::Table(t)) => {
+                cur = t;
+                i += 1;
+            }
+            Some(Item::ArrayOfTables(a))
+                if a.len() == 1 && matches!(table.get(i + 1), Some(Seg::Index(_))) =>
+            {
+                cur = a.get(0).expect("one entry");
+                i += 2;
+            }
+            _ => break,
+        }
+    }
+    if i != 0 && i < table.len() {
+        return Err(format!(
+            "the clipboard is rooted at [{}], not [{}] - paste it on that row",
+            header(&table[..i]),
+            header(table)
+        ));
+    }
+    let src = if i == 0 { frag.as_table() } else { cur };
+    let dst = table_mut(doc, table).ok_or("no such table")?;
+    let mut c = PasteCounts::default();
+    merge_into(dst, src, &mut c);
+    Ok(c)
+}
+
 fn line_at(text: &str, offset: usize) -> usize {
     text.as_bytes()[..offset.min(text.len())]
         .iter()
@@ -650,6 +858,99 @@ mod tests {
             !d.to_string().contains("[[agents]]"),
             "an emptied group goes"
         );
+    }
+
+    #[test]
+    fn yank_table_writes_headers_and_sub_tables() {
+        let d = doc();
+        let ed = yank_table(&d, &[k("editor")]).unwrap();
+        assert!(ed.starts_with("[editor]\n"), "{ed}");
+        assert!(
+            ed.contains("tab_width = 2  # two") && ed.contains("[editor.sub]\nk = 1.5"),
+            "{ed}"
+        );
+        assert!(!ed.contains("[ui]") && !ed.contains("title"), "{ed}");
+        let sub = yank_table(&d, &[k("editor"), k("sub")]).unwrap();
+        assert_eq!(sub.trim(), "[editor.sub]\nk = 1.5");
+        let one = yank_table(&d, &[k("agents"), Seg::Index(1)]).unwrap();
+        assert_eq!(one.trim(), "[[agents]]\nname = \"b\"");
+        let all = yank_table(&d, &[k("agents")]).unwrap();
+        assert_eq!(all.matches("[[agents]]").count(), 2, "{all}");
+        assert!(
+            yank_table(&d, &[k("title")]).is_none(),
+            "a value is not a table"
+        );
+        // Every yank parses back.
+        for t in [ed, sub, one, all] {
+            t.parse::<DocumentMut>().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_fragment_merges_under_the_table() {
+        let mut d = doc();
+        // Relative: keys overwrite, new keys and tables are added.
+        let c = merge_fragment(
+            &mut d,
+            &[k("editor")],
+            "tab_width = 8\nnew_key = true\n[sub]\nk = 2.5\nj = 1\n[fresh]\nx = 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c,
+            PasteCounts {
+                keys: 5,
+                replaced: 2
+            }
+        );
+        let t = d.to_string();
+        assert!(
+            t.contains("tab_width = 8  # two"),
+            "the old decor stays: {t}"
+        );
+        assert!(t.contains("new_key = true"));
+        assert!(t.contains("[editor.sub]\nk = 2.5\nj = 1"), "{t}");
+        assert!(t.contains("[editor.fresh]\nx = 1"), "{t}");
+        assert!(
+            t.find("[editor.fresh]").unwrap() < t.find("[ui]").unwrap(),
+            "a new table lands with its parent, not at the end: {t}"
+        );
+        assert!(t.contains("wrap = true"), "keys the fragment lacks stay");
+        t.parse::<DocumentMut>().unwrap();
+
+        // Rooted: a yanked `[editor]` pasted back on `[editor]`.
+        let mut d = doc();
+        let y = yank_table(&d, &[k("editor")])
+            .unwrap()
+            .replace("= 2", "= 3");
+        let c = merge_fragment(&mut d, &[k("editor")], &y).unwrap();
+        assert_eq!(
+            c,
+            PasteCounts {
+                keys: 3,
+                replaced: 3
+            }
+        );
+        assert!(d.to_string().contains("tab_width = 3"));
+        assert!(!d.to_string().contains("[editor.editor]"));
+        // Rooted elsewhere: refused.
+        let mut d = doc();
+        let e = merge_fragment(&mut d, &[k("editor"), k("sub")], "[editor]\nx = 1\n").unwrap_err();
+        assert!(e.contains("rooted at [editor]"), "{e}");
+        // Does not parse: the line.
+        let e = merge_fragment(&mut d, &[k("ui")], "a = 1\nb = = 2\n").unwrap_err();
+        assert!(e.starts_with("line 2:"), "{e}");
+        assert_eq!(d.to_string(), DOC, "a refused paste changes nothing");
+        // An [[x]] entry on its row.
+        let mut d = doc();
+        let c = merge_fragment(
+            &mut d,
+            &[k("agents"), Seg::Index(0)],
+            "[[agents]]\nname = \"z\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.replaced, 1);
+        assert!(d.to_string().contains("name = \"z\""));
     }
 
     #[test]

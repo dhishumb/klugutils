@@ -1,13 +1,16 @@
 # kludge-tab-db — DB tab
 
-Read-only browser over the embedded LanceDB plus a vector-search
-front end for the coder index. Three columns: **Trees** (left,
+Browser over the embedded LanceDB plus a vector-search front end for
+the coder index, with three writes to clean it up (`d` / `D` / `C`). Three columns: **Trees** (left,
 ~22%) · **Entries** (middle, ~33%) · **Detail** (right, fill).
 
 Trees are discovered via `KvStore::tables()` so anything new shows
 up on refresh — no per-tab registration. Names containing `/` indent
 under their parent (e.g. `coder/index/chunks` nests under
-`coder/index/…`), and each row shows the cached `tree.len()` count.
+`coder/index/…`), and each row shows the cached `tree.len()` count and,
+once `KvStore::tables_with_stats` has come back (a blocking task started
+on the first `poll`, never in `new` - the thread audit counts), its size
+on disk: `items (2, 2.7K)`.
 Keys load lazily in batches of 200; `M` fetches the next batch.
 Only the value at the focused key is decoded, so big trees stay
 snappy.
@@ -30,6 +33,27 @@ for non-JSON payloads (e.g. the HNSW bincode blob).
 | `v`            | Open vector-search prompt over the coder index |
 | `Enter` (vector mode) | Open the focused chunk's file in the Editor tab (via `TabAction::OpenInEditorTab`) |
 | `Esc` (vector mode)   | Close the vector overlay and return to browse |
+| `d` (Entries)  | Delete the selected row: `delete `k` from `t`? y/n` |
+| `D`            | Drop the focused table: a `Form` wanting its name typed (rows), a y/n (empty); `PROTECTED` (`config/docs`, `env/profiles`) refused with a pointer to `kludge db drop --force` |
+| `C`            | Compact the focused table (`KvStore::compact`) |
+
+## Writes
+
+`d` / `D` / `C` open a `Modal` (confirm via `profile_grid::render_confirm`,
+the typed name via `kludge_tab_api::Form` - both `overlay::clear`ed,
+ASCII) that owns every key (`captures_input`). The write (`Write::{Delete,
+Drop, Compact}`) runs in `spawn_blocking` with `run_write`, which
+re-checks `PROTECTED`, then reads `tables_with_stats`; the `DbMsg::Done`
+is merged in `poll` (`merge_done`: the status line, the deleted key
+leaves the entry list, a drop rebuilds the tree, sizes refresh).
+`render` merges nothing. The server's session thread owns the tab, so
+these writes are "through the server" by construction.
+
+Tests: `write_tests` over a recording in-memory `KvStore` (`RecKv`, a
+multi-thread runtime): the size column, `d` + `n` / `y`, `D` typed
+wrong / right / protected / empty, `C`; every popup screen ASCII. The
+glyph guard's `db:delete-confirm` / `db:drop-name-form` states in
+`kludge-core`.
 
 ## Vector search
 
@@ -60,5 +84,5 @@ showing the tree count and the currently-viewed tree. When a Detail
 value is loaded, it's attached as `Attachment::Text` so chat queries
 about "this entry" have the decoded body in scope.
 
-Out of v1 scope: write operations (no `put`/`delete`), tree-level
-exports, schema-aware decoders per tree, multi-key selection.
+Out of scope: `put`, tree-level exports, schema-aware decoders per
+tree, multi-key selection.

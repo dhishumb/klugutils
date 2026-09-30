@@ -34,6 +34,36 @@ reverses it in `tables()`, so consumers see the original names. If
 you ever browse the on-disk `~/.kludge/lance/` directly, that's why
 the `.lance` dirs are spelled `coder__sep__index__sep__chunks.lance`.
 
+## Maintenance (`kludge db`, the DB tab)
+
+`KvStore` has default-implemented maintenance methods (so the legacy
+sled store and test fakes get sane behaviour) that `LanceStore`
+overrides: `tables_with_stats()` -> `TableStats { name, rows,
+bytes_on_disk }` (every file under `<root>/<sanitized>.lance`, old
+versions included), `delete_row(table, key)` (a KV table's `key` as a
+blob literal, a vector table's `id` as a string - picked from the
+schema; returns rows deleted), `delete_where_prefix(table, prefix)`
+(scans the key column, deletes in `IN (...)` chunks of 500 - one
+version per chunk), `drop_table` (`Connection::drop_table`: the
+directory goes), `compact(table)` -> `CompactReport` and
+`compact_all()`, `orphans()` / `vacuum_orphans()` (`*.lance` dirs whose
+`_versions/` has no `.manifest`; LanceDB's listing database *is* the
+directory listing, so a dir without a manifest is the only kind of
+orphan there is).
+
+**Why compaction matters.** A Lance write never rewrites a file: every
+`put` (a merge-insert) and `delete` is a new version, and the old
+versions keep their files. `compact` runs `Table::optimize(Compact {
+CompactionOptions::default() })` (merges small fragments, materialises
+deletions) then `optimize(Prune { older_than: Duration::zero(),
+delete_unverified: false })` (drops every version but the latest;
+unreferenced files younger than 7 days are kept in case a write is in
+flight). Measured in `lance_store::tests`: 40 x 4 KiB puts then all
+deleted: 277 594 -> 1 332 bytes, 42 versions pruned; 20 of 40 deleted:
+278 537 -> 86 593, 20 fragments -> 1. Deletes alone free nothing
+(asserted). Callers guard the protected tables (`config/docs`,
+`env/profiles`); the store doesn't.
+
 ## Config store (`config_store.rs`)
 
 `ConfigStore` over any `KvHandle`: the user config documents as TOML

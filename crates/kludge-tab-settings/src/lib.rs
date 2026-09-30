@@ -192,6 +192,10 @@ enum ConfirmKind {
     Delete(Path),
     /// Leave unsaved edits and open tree node `idx`.
     Discard(usize),
+    /// `P`: save this (validated) text as the whole open document.
+    ReplaceDoc(String),
+    /// `P` on a profile: this `.env` text (markers) becomes its vars.
+    ReplaceEnv(String),
 }
 
 struct HistRow {
@@ -343,6 +347,11 @@ impl SettingsTab {
             awaiting_reload: None,
             last_open: None,
         }
+    }
+
+    /// Swap the clipboard (the shell's tests: never the real one).
+    pub fn set_clip(&mut self, clip: Box<dyn Clip>) {
+        self.clip = clip;
     }
 
     /// True while store work is in flight or queued.
@@ -754,17 +763,25 @@ impl SettingsTab {
         let Some(row) = self.current_row().cloned() else {
             return;
         };
-        let text = match row.kind {
-            RowKind::Value => self
-                .loaded
-                .as_ref()
-                .and_then(|l| grid::value_at(&l.doc, &row.path))
-                .map(grid::yank_text)
-                .unwrap_or_default(),
-            _ => row.label.clone(),
+        let l = self.loaded.as_ref();
+        let (text, what) = match row.kind {
+            RowKind::Value => (
+                l.and_then(|l| grid::value_at(&l.doc, &row.path))
+                    .map(grid::yank_text)
+                    .unwrap_or_default(),
+                grid::describe(&row.path),
+            ),
+            // A table: the whole of it, headers and sub-tables, as TOML.
+            _ => {
+                let t = l
+                    .and_then(|l| grid::yank_table(&l.doc, &row.path))
+                    .unwrap_or_else(|| row.label.clone());
+                let what = format!("{} as TOML ({} lines)", row.label, t.lines().count());
+                (t, what)
+            }
         };
         match self.clip.set(&text) {
-            Ok(()) => self.set_status(format!("yanked {}", grid::describe(&row.path))),
+            Ok(()) => self.set_status(format!("yanked {what}")),
             Err(e) => self.set_error(format!("clipboard: {e}")),
         }
     }
@@ -773,13 +790,12 @@ impl SettingsTab {
         if !self.editable() {
             return;
         }
-        let Some(row) = self.current_row().cloned() else {
-            return;
-        };
-        if row.kind != RowKind::Value {
-            self.set_error("p: select a value to paste into");
+        let row = self.current_row().cloned();
+        if row.as_ref().is_none_or(|r| r.kind != RowKind::Value) {
+            self.paste_fragment(row.map(|r| r.path));
             return;
         }
+        let Some(row) = row else { return };
         let text = match self.clip.get() {
             Ok(t) => t,
             Err(e) => {
@@ -795,6 +811,115 @@ impl SettingsTab {
             return;
         }
         self.commit_value(&row.path, &text);
+    }
+
+    /// `p` on a table row (or an empty document): merge the clipboard's
+    /// TOML under that table; the grid stays dirty until `w`.
+    fn paste_fragment(&mut self, at: Option<Path>) {
+        let table = match &at {
+            None => Vec::new(),
+            Some(p) => {
+                let is_group = self
+                    .current_row()
+                    .is_some_and(|r| r.kind == RowKind::Tables);
+                if is_group {
+                    self.set_error("p: pick one [[entry]] of the group to paste into");
+                    return;
+                }
+                p.clone()
+            }
+        };
+        let text = match self.clip.get() {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_error(format!("clipboard: {e}"));
+                return;
+            }
+        };
+        let Some(l) = self.loaded.as_mut() else {
+            return;
+        };
+        match grid::merge_fragment(&mut l.doc, &table, &text) {
+            Ok(c) => {
+                l.rebuild();
+                self.folded.remove(&table);
+                self.select_path(&table);
+                let under = if table.is_empty() {
+                    "the top level".to_string()
+                } else {
+                    format!("[{}]", grid::describe(&table))
+                };
+                self.set_status(format!(
+                    "pasted: {} keys ({} replaced) under {under} | w to save",
+                    c.keys, c.replaced
+                ));
+            }
+            Err(e) => self.set_error(format!("p: not pasted: {e}")),
+        }
+    }
+
+    /// `P`: the clipboard as the whole document, validated with its real
+    /// parser first; confirmed with the line delta, then saved (history
+    /// kept by the store).
+    fn start_replace_doc(&mut self) {
+        let Some(l) = &self.loaded else { return };
+        let (name, current, dirty) = (l.name.clone(), l.text(), l.dirty);
+        let text = match self.clip.get() {
+            Ok(t) => t,
+            Err(e) => {
+                self.set_error(format!("clipboard: {e}"));
+                return;
+            }
+        };
+        if let Err(e) = (self.schema.validate)(&name, &text) {
+            self.set_error(format!(
+                "P: not replaced: {}",
+                grid::locate_error(&text, &e)
+            ));
+            return;
+        }
+        if text == current {
+            self.set_status(format!(
+                "P: the clipboard is `{}` already",
+                display_doc(&name)
+            ));
+            return;
+        }
+        let (add, del) = diff_counts(&current, &text);
+        let msg = format!(
+            "replace `{}` with the clipboard ({} lines: +{add} -{del})?{} y/n",
+            display_doc(&name),
+            text.lines().count(),
+            if dirty {
+                " Unsaved grid edits are dropped."
+            } else {
+                ""
+            }
+        );
+        self.mode = Mode::Confirm {
+            kind: ConfirmKind::ReplaceDoc(text),
+            msg,
+        };
+    }
+
+    /// Show `text` (already validated and sent to the store) as the open
+    /// document; `Saved` settles `dirty`.
+    fn show_saving(&mut self, name: String, text: String) {
+        let stored = self.loaded.as_ref().is_some_and(|l| l.stored);
+        let saved = self
+            .loaded
+            .as_ref()
+            .map(|l| l.saved.clone())
+            .unwrap_or_default();
+        let keep = self.current_row().map(|r| r.path.clone());
+        let mut l = Loaded::new(name, text, stored);
+        l.saved = saved;
+        l.dirty = l.text() != l.saved;
+        self.loaded = Some(l);
+        if let Some(p) = keep {
+            self.select_path(&p);
+        }
+        self.clamp_cursor();
     }
 
     fn yank_doc(&mut self) {
@@ -918,6 +1043,7 @@ impl SettingsTab {
         // Document-level keys work from the tree too.
         match key.code {
             KeyCode::Char('Y') => self.yank_doc(),
+            KeyCode::Char('P') => self.start_replace_doc(),
             KeyCode::Char('R') => {
                 let at = self.current_row().map(|r| r.path.clone());
                 self.open_raw(at.as_deref());
@@ -1062,6 +1188,15 @@ impl SettingsTab {
                     Err(e) => self.set_error(e),
                 }
             }
+            ConfirmKind::ReplaceDoc(text) => {
+                let Some(name) = self.loaded.as_ref().map(|l| l.name.clone()) else {
+                    return;
+                };
+                if self.save_text(&name, text.clone()).is_none() {
+                    self.show_saving(name, text);
+                }
+            }
+            ConfirmKind::ReplaceEnv(text) => self.env_replace(text),
             ConfirmKind::Discard(idx) => {
                 if let Some(l) = self.loaded.as_mut() {
                     l.doc = l.saved.parse().unwrap_or_default();
@@ -1148,21 +1283,7 @@ impl SettingsTab {
         }
         // Accepted: the grid shows the new text now; the row is written
         // on the worker and `Saved` settles `dirty`.
-        let stored = self.loaded.as_ref().is_some_and(|l| l.stored);
-        let saved = self
-            .loaded
-            .as_ref()
-            .map(|l| l.saved.clone())
-            .unwrap_or_default();
-        let keep = self.current_row().map(|r| r.path.clone());
-        let mut l = Loaded::new(name.clone(), text.clone(), stored);
-        l.saved = saved;
-        l.dirty = l.text() != l.saved;
-        self.loaded = Some(l);
-        if let Some(p) = keep {
-            self.select_path(&p);
-        }
-        self.clamp_cursor();
+        self.show_saving(name.clone(), text.clone());
         if !close {
             buffer.original_text = text;
             buffer.dirty = false;
@@ -1465,8 +1586,8 @@ impl SettingsTab {
                     Mode::EnvRaw { .. } => ":w parse + save (******** keeps a secret) | :wq save + back | :q / q / Esc back",
                     Mode::History { .. } => "j/k move | Enter restore | Esc back",
                     Mode::EnvPick { .. } => "j/k move | Enter copy there | Esc cancel",
-                    _ if self.env.is_some() => "a add | Enter edit | d del | y/p | V range | S secret | v reveal | c copy | s use | I/E .env | R raw | u history | w save",
-                    _ => "Enter edit | a/A add | d del | y/p/Y yank/paste | w save | R raw | u history | / filter | ? help",
+                    _ if self.env.is_some() => "a add | Enter edit | d del | y/p | Y/P all | V range | S secret | v reveal | c copy | s use | I/E .env | R raw | u history | w save",
+                    _ => "Enter edit | a/A add | d del | y/p yank/paste | Y/P document | w save | R raw | u history | / filter | ? help",
                 }
                 .to_string(),
                 Style::default().fg(Color::DarkGray),
@@ -1799,6 +1920,10 @@ impl Tab for SettingsTab {
         self.pending.take()
     }
 
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn profile_changed(&mut self, name: &str) {
         let from_here = std::mem::take(&mut self.set_active_asked);
         self.env_active = name.to_string();
@@ -1854,9 +1979,19 @@ impl Tab for SettingsTab {
                     ),
                     ("A", "Add a table (a.b for nested)"),
                     ("d", "Delete the row (y to confirm)"),
-                    ("y", "Yank the value (a string's text, else TOML)"),
-                    ("p", "Paste the clipboard into the value"),
+                    (
+                        "y",
+                        "Yank the value (a string's text, else TOML); on a table, the whole table and its sub-tables as TOML",
+                    ),
+                    (
+                        "p",
+                        "Paste the clipboard into the value; on a table, merge a TOML fragment into it (w saves)",
+                    ),
                     ("Y", "Yank the whole document"),
+                    (
+                        "P",
+                        "Replace the whole document from the clipboard (validated, y/n with the line delta, history kept)",
+                    ),
                     ("/", "Filter keys and values (Esc clears)"),
                     ("w", "Validate, save (history kept), reload every session"),
                     ("R", "Raw TOML mode at the current row"),
@@ -1894,6 +2029,14 @@ impl Tab for SettingsTab {
                         ),
                         ("u", "History of the profile"),
                         ("w", "Save the profile (history kept)"),
+                        (
+                            "Y",
+                            "Yank the whole profile as .env text with # [http] / # [env] markers (real values)",
+                        ),
+                        (
+                            "P",
+                            "Replace the profile's vars from .env text on the clipboard (y/n with counts, saved)",
+                        ),
                     ]);
                     b
                 },

@@ -309,7 +309,8 @@ PR popup keys (after `H`):
 
 ## DB tab (tab 5)
 
-Read-only browser over the embedded LanceDB store + inline vector search.
+Browser over the embedded LanceDB store + inline vector search, with
+delete / drop / compact ([db.md](db.md)).
 
 | Key                            | Action                                     |
 | ------------------------------ | ------------------------------------------ |
@@ -321,6 +322,9 @@ Read-only browser over the embedded LanceDB store + inline vector search.
 | `/`                            | Inline filter on the focused tree's keys (Esc cancels) |
 | `v`                            | Vector-search prompt (Esc cancels)         |
 | `Enter` (vector hit)           | Open the chunk's file in the Editor tab    |
+| `d` (Entries)                  | Delete the selected row (`y` confirms)     |
+| `D`                            | Drop the focused table (type its name; config / profile tables refused) |
+| `C`                            | Compact the focused table                  |
 
 ## Notes tab (tab 6)
 

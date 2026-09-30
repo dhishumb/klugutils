@@ -34,6 +34,6 @@ pub use env_store::{
 pub use lance_store::LanceStore;
 pub use sled_store::SledStore;
 pub use traits::{
-    KvHandle, KvStore, SearchHit, StorageError, StorageResult, VectorHandle, VectorRow,
-    VectorStore,
+    CompactReport, KvHandle, KvStore, SearchHit, StorageError, StorageResult, TableStats,
+    VectorHandle, VectorRow, VectorStore,
 };

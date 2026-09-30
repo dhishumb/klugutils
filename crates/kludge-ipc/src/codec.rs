@@ -160,6 +160,12 @@ mod tests {
                 summary: "imported api (Bruno): 3 request(s), 2 folder(s)".into(),
                 lines: vec!["profile `dev` [http]: +2 new".into()],
             },
+            ServerMsg::BundleImportOk {
+                lines: vec!["config: replaced".into()],
+            },
+            ServerMsg::DbOpOk {
+                lines: vec!["dropped `t` (3 rows)".into()],
+            },
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -191,6 +197,27 @@ mod tests {
                 path: "/tmp/api".into(),
                 link: true,
             },
+            ClientMsg::BundleImport {
+                text: "kludge_bundle = 1\n".into(),
+                mode: "merge".into(),
+                only: Some("profiles".into()),
+            },
+            ClientMsg::DbOp(crate::proto::DbOp::Delete {
+                table: "config/history".into(),
+                key: "config/".into(),
+                prefix: true,
+            }),
+            ClientMsg::DbOp(crate::proto::DbOp::Drop {
+                table: "t".into(),
+                force: false,
+            }),
+            ClientMsg::DbOp(crate::proto::DbOp::Compact { table: None }),
+            ClientMsg::DbOp(crate::proto::DbOp::ClearHistory {
+                which: Some("http".into()),
+                keep: 5,
+            }),
+            ClientMsg::DbOp(crate::proto::DbOp::ClearIndex),
+            ClientMsg::DbOp(crate::proto::DbOp::Vacuum),
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();

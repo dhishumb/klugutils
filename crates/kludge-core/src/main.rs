@@ -1,8 +1,10 @@
 mod app;
+mod bundle;
 mod chat;
 mod client;
 mod config_cmd;
 mod config_hub;
+mod db_cmd;
 mod fetch_models;
 mod frontend;
 mod glyph_probe;
@@ -59,6 +61,10 @@ fn main() -> color_eyre::Result<()> {
         Some("config") => {
             let runtime = Runtime::spawn();
             return config_cmd::run(runtime.handle().clone(), &args[1..]);
+        }
+        Some("db") => {
+            let runtime = Runtime::spawn();
+            return db_cmd::run(runtime.handle().clone(), &args[1..]);
         }
         // `env` is the pre-v3.11 name: hidden, still accepted (with a note).
         Some(word @ ("profile" | "env")) => {
@@ -210,8 +216,9 @@ fn print_help() {
              kludge --end-detached         End every session with no client attached.\n  \
              kludge --standalone           Run single-process, no server (escape hatch).\n  \
              kludge server <cmd>           start | stop | status | restart the daemon.\n  \
-             kludge config <cmd>           list | export [doc] | import <doc> <file> | edit [doc].\n  \
+             kludge config <cmd>           list | export [doc] | import <doc> <file> | edit [doc] | bundle export|import.\n  \
              kludge profile <cmd>          list | import <name> <file|-> [--http|--env] | export <name> [--http|--env|--all].\n  \
+             kludge db <cmd>               list | delete | drop | compact | clear-history | clear-index | vacuum.\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \

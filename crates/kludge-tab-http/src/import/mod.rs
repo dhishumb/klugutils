@@ -366,6 +366,57 @@ pub(crate) fn save_row(kv: &dyn KvStore, c: &Collection) -> Result<(), String> {
     Ok(())
 }
 
+/// Every stored collection as `(name, pretty JSON)`, by name - what
+/// `kludge config bundle export --http` writes. Rows that don't decode
+/// as a collection (legacy request rows) are left out.
+pub fn collections_json(kv: &dyn KvStore) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for (_, v) in kv.iter(TREE_COLLECTIONS, 0, usize::MAX)? {
+        let Ok(c) = serde_json::from_slice::<Collection>(&v) else {
+            continue;
+        };
+        if c.name.is_empty() {
+            continue;
+        }
+        let json = serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?;
+        out.push((c.name, json));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Parse one collection's JSON (a bundle entry) without saving it.
+/// Refuses an empty name.
+pub fn parse_collection_json(json: &str) -> Result<Collection, String> {
+    let mut c: Collection = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    if c.name.is_empty() {
+        return Err("collection has no name".into());
+    }
+    c.normalize();
+    Ok(c)
+}
+
+/// The stored collection called `name`, as JSON, if any.
+pub fn collection_json(kv: &dyn KvStore, name: &str) -> Result<Option<String>, String> {
+    Ok(kv
+        .get(TREE_COLLECTIONS, name.as_bytes())?
+        .and_then(|v| serde_json::from_slice::<Collection>(&v).ok())
+        .and_then(|c| serde_json::to_string_pretty(&c).ok()))
+}
+
+/// Save `c` (replacing a same-named collection); every session's HTTP
+/// tab re-reads on its next poll.
+pub fn put_collection(kv: &dyn KvStore, c: &Collection) -> Result<(), String> {
+    save_row(kv, c)
+}
+
+/// Remove the collection called `name` (a no-op when there is none).
+pub fn remove_collection(kv: &dyn KvStore, name: &str) -> Result<(), String> {
+    kv.delete(TREE_COLLECTIONS, name.as_bytes())?;
+    bump_generation();
+    Ok(())
+}
+
 /// Merge imported environments into the `http` part of the same-named
 /// profiles (created when missing). A key the profile already has is
 /// kept, never overwritten; the returned lines count what was added and

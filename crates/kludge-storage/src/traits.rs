@@ -46,6 +46,123 @@ pub trait KvStore: Send + Sync {
     /// Flush any buffered writes. Backends with synchronous durability
     /// (LanceDB writes commit on `add`) may no-op.
     fn flush(&self) -> StorageResult<()>;
+
+    // -- maintenance (`kludge db`, the DB tab) --------------------------
+    //
+    // Defaults work over the methods above, so a backend that has no
+    // on-disk versions (the legacy sled store, test fakes) gets sane
+    // behaviour for free; `LanceStore` overrides every one.
+
+    /// Every table with its row count and, when the backend can tell,
+    /// its size on disk (every file under the table's directory, old
+    /// versions included - what compaction can reclaim is in there).
+    fn tables_with_stats(&self) -> StorageResult<Vec<TableStats>> {
+        let mut out = Vec::new();
+        for name in self.tables()? {
+            let rows = self.len(&name)?;
+            out.push(TableStats {
+                name,
+                rows,
+                bytes_on_disk: None,
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Delete the row `key` from `table` (a KV table's `key`, a vector
+    /// table's `id`). Returns the number of rows deleted (0 or 1).
+    fn delete_row(&self, table: &str, key: &[u8]) -> StorageResult<usize> {
+        match self.get(table, key)? {
+            Some(_) => {
+                self.delete(table, key)?;
+                Ok(1)
+            }
+            None => Ok(0),
+        }
+    }
+
+    /// Delete every row of `table` whose key starts with `prefix`.
+    /// Returns the number deleted.
+    fn delete_where_prefix(&self, table: &str, prefix: &[u8]) -> StorageResult<usize> {
+        let keys: Vec<Vec<u8>> = self
+            .iter_keys(table, 0, usize::MAX)?
+            .into_iter()
+            .filter(|k| k.starts_with(prefix))
+            .collect();
+        for k in &keys {
+            self.delete(table, k)?;
+        }
+        Ok(keys.len())
+    }
+
+    /// Remove `table` entirely (rows, versions, its directory). Callers
+    /// guard the tables that hold the user's config.
+    fn drop_table(&self, table: &str) -> StorageResult<()> {
+        self.clear(table)
+    }
+
+    /// Merge small files and remove old versions of `table`, reclaiming
+    /// the space deleted rows still hold on disk.
+    fn compact(&self, table: &str) -> StorageResult<CompactReport> {
+        Ok(CompactReport {
+            table: table.to_string(),
+            ..CompactReport::default()
+        })
+    }
+
+    /// [`KvStore::compact`] on every table.
+    fn compact_all(&self) -> StorageResult<Vec<CompactReport>> {
+        let mut out = Vec::new();
+        for t in self.tables()? {
+            out.push(self.compact(&t)?);
+        }
+        Ok(out)
+    }
+
+    /// Table directories the backend cannot open (no readable version:
+    /// a half-created or half-dropped table). Listing only.
+    fn orphans(&self) -> StorageResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Remove the directories [`KvStore::orphans`] lists. Returns what
+    /// went.
+    fn vacuum_orphans(&self) -> StorageResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
+
+/// One table in [`KvStore::tables_with_stats`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableStats {
+    pub name: String,
+    pub rows: usize,
+    /// Bytes under the table's directory; `None` when the backend has
+    /// no per-table files.
+    pub bytes_on_disk: Option<u64>,
+}
+
+/// What [`KvStore::compact`] did to one table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompactReport {
+    pub table: String,
+    /// Size on disk before and after (`None` when unknown).
+    pub bytes_before: Option<u64>,
+    pub bytes_after: Option<u64>,
+    /// Data fragments rewritten into fewer, larger ones.
+    pub fragments_removed: usize,
+    pub fragments_added: usize,
+    /// Old versions pruned, and the bytes that freed.
+    pub versions_removed: u64,
+    pub bytes_removed: u64,
+}
+
+impl CompactReport {
+    /// `before - after`, when both are known (0 if it grew).
+    pub fn reclaimed(&self) -> Option<u64> {
+        Some(self.bytes_before?.saturating_sub(self.bytes_after?))
+    }
 }
 
 /// Convenience type alias for the trait object — used throughout

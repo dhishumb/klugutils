@@ -1075,10 +1075,11 @@ templating inside replies, hosted-issue browsing.
 
 ## Tab 5 — DB
 
-A read-only browser for the embedded LanceDB store. Three columns:
-**Tables** (every named table on disk) · **Entries** (the rows in
-the focused table, paginated) · **Detail** (the value at the
-focused row, decoded).
+A browser for the embedded LanceDB store, with the few writes that
+clean it up. Three columns: **Tables** (every named table on disk,
+with its row count and size on disk) · **Entries** (the rows in the
+focused table, paginated) · **Detail** (the value at the focused row,
+decoded).
 
 The right-hand pane decodes JSON-shaped payloads pretty-printed;
 opaque binary blobs (e.g. attachment image bytes) render as
@@ -1096,6 +1097,28 @@ no config required.
 | `/`                  | Inline filter on the focused table's keys (Esc cancels) |
 | `v`                  | Vector-search prompt (top-K cosine over indexed chunks) |
 | `Enter` (vector)     | Open the selected chunk's file in the Editor tab |
+| `d` (Entries)        | Delete the selected row (`y` confirms)          |
+| `D`                  | Drop the focused table: type its name (`y`/`n` when empty). `config/docs` and `env/profiles` are refused here |
+| `C`                  | Compact the focused table: merge files, prune old versions |
+
+Every write runs off the render path. A LanceDB delete doesn't shrink
+anything on its own - the old versions keep the files - so `C` (or
+`kludge db compact`) is where the space comes back. The same from a
+shell:
+
+| Command | Does |
+| ------- | ---- |
+| `kludge db list` | Tables, rows, size on disk; the total |
+| `kludge db delete <table> <key> [--prefix]` | Delete a row (or every row whose key starts with `<key>`) |
+| `kludge db drop <table> [--force]` | Drop a table; one with rows needs its name typed; `config/docs` / `env/profiles` need `--force` |
+| `kludge db compact [table]` | Compact one table, or all |
+| `kludge db clear-history [config\|profiles\|http] [--keep N]` | Keep the newest N (5) history rows per document / profile / of the HTTP log |
+| `kludge db clear-index` | Empty the coder index (`!index` rebuilds it) |
+| `kludge db vacuum` | Remove table directories with no readable version |
+
+Destructive commands print what they will do, then want `y` typed (a
+terminal) or `--yes` (a script). With a server running they run
+through it. Guide: [`docs/guides/db.md`](docs/guides/db.md).
 
 ### Vector search
 
@@ -1199,8 +1222,8 @@ edit` opens this tab when a server is running. Full guide:
 | `zc` / `zo` / `za` | Fold / unfold / toggle a table      |
 | `a` / `A`      | Add a property (a compact `key` + TOML `value` form) / a table |
 | `d`            | Delete (confirm)                        |
-| `y` / `p`      | Yank the value / paste the clipboard into it |
-| `Y`            | Yank the whole document                 |
+| `y` / `p`      | Yank the value / paste the clipboard into it; on a table, yank the whole table (sub-tables too) as TOML / merge a TOML fragment into it (`w` saves) |
+| `Y` / `P`      | Yank the whole document / replace it from the clipboard (validated, `y`/`n` with the line delta, history kept) |
 | `/`            | Filter keys and values                  |
 | `w`            | Validate, save (history kept), reload every session |
 | `R`            | Raw TOML (`:w` validates + saves, `line N: <error>` on a bad one; `:wq`; `q` / `Esc` back) |
@@ -1234,10 +1257,23 @@ Stored as plain rows — no encryption at rest. Full guide:
 | `I` / `E`      | Import / export a `.env` file (`http`, `env`, or `all`) |
 | `R`            | Raw `.env` mode (`# [http]` / `# [env]` markers; `:w` parses every line; a bad one is reported by number, nothing saved) |
 | `u` / `w`      | History / save                          |
+| `Y` / `P`      | Yank the whole profile as `.env` text with `# [http]` / `# [env]` markers (real values) / replace its vars from such text (`y`/`n` with counts) |
 
 From a shell: `kludge profile list`, `kludge profile export <name>
 [--http|--env|--all]`, `kludge profile import <name> <file|->
 [--http|--env]`.
+
+### Moving a setup to another machine
+
+`kludge config bundle export <file|-> [--http]` writes every config
+document, overlay and profile (both parts, **secrets in plain text** -
+the file says so, and is written `0600`) and, with `--http`, the HTTP
+collections, into one TOML file. `kludge config bundle import <file|->
+[--merge|--replace] [--only config|profiles|http]` restores it: `--merge`
+(the default) replaces the documents the bundle has and merges profiles
+key by key; `--replace` also removes what the bundle lacks. Everything
+is validated first - one bad document imports nothing and names its
+line. Guide: [`docs/guides/config.md`](docs/guides/config.md).
 
 
 
@@ -1700,12 +1736,13 @@ screenshot of the broken state is gold.
 | [`docs/guides/http.md`](docs/guides/http.md)      | HTTP-tab walkthrough                           |
 | [`docs/guides/profiles.md`](docs/guides/profiles.md) | Profiles (`[http]` / `[env]`), what gets the env, secrets, `.env` import / export |
 | [`docs/guides/settings.md`](docs/guides/settings.md) | Settings tab                                |
+| [`docs/guides/db.md`](docs/guides/db.md)          | DB tab + `kludge db`: sizes, deletes, compaction |
 | [`docs/guides/chat.md`](docs/guides/chat.md)      | Chat pane + multi-agent setup                  |
 | [`docs/guides/coder.md`](docs/guides/coder.md)    | `!agent` coding-agent loop                     |
 | [`docs/guides/indexing.md`](docs/guides/indexing.md) | `!index` / `!search` repo RAG               |
 | [`docs/guides/rules.md`](docs/guides/rules.md)    | `rules` document / `rules.toml` schema         |
 | [`docs/guides/terminal.md`](docs/guides/terminal.md) | Inline shell terminal                       |
-| [`docs/guides/config.md`](docs/guides/config.md)  | Every key in the `config` document             |
+| [`docs/guides/config.md`](docs/guides/config.md)  | Every key in the `config` document; bundles    |
 | [`docs/guides/agents.md`](docs/guides/agents.md)  | Sample `[[agents]]` + routing config           |
 | [`docs/guides/keybindings.md`](docs/guides/keybindings.md) | One-page keybinding cheatsheet         |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)    | Module diagram, data flow                      |

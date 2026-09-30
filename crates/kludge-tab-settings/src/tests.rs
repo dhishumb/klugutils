@@ -1095,3 +1095,167 @@ fn every_env_state_is_ascii_and_secret_free() {
         }
     }
 }
+
+fn ascii_only(s: &str) {
+    assert!(
+        s.chars()
+            .all(|c| c.is_ascii() || ('\u{2500}'..='\u{259F}').contains(&c)),
+        "{s}"
+    );
+}
+
+/// `y` on a table row yanks the table (and sub-tables) as TOML with its
+/// header; `p` there merges a fragment - keys overwrite, new ones are
+/// added - and leaves the grid dirty until `w`; a fragment that doesn't
+/// parse is refused with its line.
+#[test]
+fn y_on_a_table_yanks_it_and_p_merges_a_fragment() {
+    let mut f = fx(Some(DOC));
+    assert_eq!(row(&f.tab).label, "[editor]");
+    keys(&mut f.tab, "y");
+    let y = f.clip.0.lock().unwrap().clone();
+    // The header's own comment (the document's first) comes with it.
+    assert!(y.starts_with("# my config\n[editor]\n"), "{y}");
+    assert!(
+        y.contains("tab_width = 2 # spaces") && !y.contains("[ui]"),
+        "{y}"
+    );
+    assert!(
+        f.tab
+            .status_text()
+            .unwrap()
+            .starts_with("yanked [editor] as TOML")
+    );
+
+    *f.clip.0.lock().unwrap() = "tab_width = 8\nnew_key = \"n\"\n".into();
+    keys(&mut f.tab, "p");
+    assert_eq!(
+        f.tab.status_text(),
+        Some("pasted: 2 keys (1 replaced) under [editor] | w to save")
+    );
+    assert!(f.tab.loaded.as_ref().unwrap().dirty);
+    assert_eq!(stored(&f), DOC, "nothing saved before w");
+    let s = screen(&mut f.tab);
+    assert!(s.contains("config [+]") && s.contains("new_key"), "{s}");
+    ascii_only(&s);
+
+    // Not TOML: refused, with the line; the document is as it was.
+    let before = f.tab.current_text().unwrap();
+    *f.clip.0.lock().unwrap() = "ok = 1\nbad = = 2\n".into();
+    keys(&mut f.tab, "p");
+    let st = f.tab.status_text().unwrap();
+    assert!(st.starts_with("p: not pasted: line 2:"), "{st}");
+    assert_eq!(f.tab.current_text().unwrap(), before);
+
+    // The yanked table pasted back (rooted) lands on itself.
+    *f.clip.0.lock().unwrap() = y.replace("wrap = false", "wrap = true");
+    keys(&mut f.tab, "p");
+    assert!(
+        f.tab
+            .status_text()
+            .unwrap()
+            .starts_with("pasted: 2 keys (2 replaced)")
+    );
+    keys(&mut f.tab, "w");
+    settle(&mut f.tab);
+    let saved = stored(&f);
+    assert!(saved.contains("tab_width = 2 # spaces"), "{saved}");
+    assert!(
+        saved.contains("wrap = true") && saved.contains("new_key = \"n\""),
+        "{saved}"
+    );
+    assert!(
+        saved.contains("# width of a tab") && saved.contains("[ui]\n# popups"),
+        "{saved}"
+    );
+    assert!(!saved.contains("[editor.editor]"), "{saved}");
+}
+
+/// `P` replaces the whole document from the clipboard: an invalid one is
+/// refused by the real parser with its line; a valid one asks (with the
+/// line delta) and, on `y`, saves with history; anything else cancels.
+#[test]
+fn big_p_replaces_the_document_after_validation() {
+    let mut f = fx(Some(DOC));
+    let history = || f.store.history(doc::CONFIG).unwrap().len();
+    let h0 = history();
+    *f.clip.0.lock().unwrap() = "[editor]\n\ntab_width = \"x\"\n".into();
+    keys(&mut f.tab, "P");
+    let st = f.tab.status_text().unwrap().to_string();
+    assert!(st.starts_with("P: not replaced: line 3:"), "{st}");
+    assert!(matches!(f.tab.mode, Mode::Grid));
+
+    let next = "# moved here\n[editor]\ntab_width = 3\n";
+    *f.clip.0.lock().unwrap() = next.into();
+    keys(&mut f.tab, "P");
+    let s = screen(&mut f.tab);
+    assert!(s.contains("replace `config` with the clipboard"), "{s}");
+    assert!(s.contains("(3 lines: +2") && s.contains("-8)? y/n"), "{s}");
+    ascii_only(&s);
+    keys(&mut f.tab, "n");
+    assert_eq!(f.tab.status_text(), Some("cancelled"));
+    assert_eq!(stored(&f), DOC);
+
+    keys(&mut f.tab, "Py");
+    settle(&mut f.tab);
+    assert_eq!(stored(&f), next);
+    assert_eq!(
+        f.store.history(doc::CONFIG).unwrap().len(),
+        h0 + 1,
+        "history kept"
+    );
+    assert_eq!(f.tab.current_text().unwrap(), next);
+    assert!(!f.tab.loaded.as_ref().unwrap().dirty);
+    // The same text again: nothing to do.
+    keys(&mut f.tab, "P");
+    assert!(f.tab.status_text().unwrap().contains("already"));
+    assert!(matches!(f.tab.mode, Mode::Grid));
+}
+
+/// Profiles: `Y` yanks the whole profile as marked `.env` text (real
+/// values, never shown); `P` replaces both parts from such text after a
+/// confirm with counts, saved with history; a bad line is refused.
+#[test]
+fn big_y_and_p_on_a_profile() {
+    let mut f = env_fx();
+    keys(&mut f.tab, "Y");
+    assert_eq!(
+        *f.clip.0.lock().unwrap(),
+        format!("# [http]\nBASE_URL=http://dev.example\nAPI_TOKEN={SECRET}\n")
+    );
+    let st = f.tab.status_text().unwrap().to_string();
+    assert!(st.contains("1 secret(s) with real values"), "{st}");
+    no_secret(&st);
+    no_secret(&screen(&mut f.tab));
+
+    *f.clip.0.lock().unwrap() = "A=1\nNOEQUALS\n".into();
+    keys(&mut f.tab, "P");
+    let st = f.tab.status_text().unwrap().to_string();
+    assert!(st.starts_with("P: not replaced: line 2"), "{st}");
+
+    let env = env_store(&f);
+    let h0 = env.history("dev").unwrap().len();
+    *f.clip.0.lock().unwrap() = "# [http]\nBASE_URL=http://b\n# [env]\nRUST_LOG=debug\n".into();
+    keys(&mut f.tab, "P");
+    let s = screen(&mut f.tab);
+    assert!(
+        s.contains("http 1, env") && s.contains("(added 1, changed 1, unchanged 0, removed 1)"),
+        "{s}"
+    );
+    no_secret(&s);
+    ascii_only(&s);
+    keys(&mut f.tab, "y");
+    settle(&mut f.tab);
+    let dev = env.load("dev").unwrap().unwrap();
+    assert_eq!(dev.http.len(), 1);
+    assert_eq!(
+        dev.get(Section::Http, "BASE_URL").unwrap().value,
+        "http://b"
+    );
+    assert_eq!(dev.get(Section::Env, "RUST_LOG").unwrap().value, "debug");
+    assert!(dev.get(Section::Http, "API_TOKEN").is_none());
+    assert_eq!(env.history("dev").unwrap().len(), h0 + 1, "history kept");
+    // The existing `V` + `y` block yank is unchanged.
+    keys(&mut f.tab, "gjVjy");
+    assert_eq!(*f.clip.0.lock().unwrap(), "BASE_URL=http://b\n");
+}

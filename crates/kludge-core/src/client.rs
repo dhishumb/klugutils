@@ -160,6 +160,31 @@ pub fn env_put(
     }
 }
 
+/// Import a config bundle through the running server, which saves,
+/// reloads and answers with what changed.
+pub fn bundle_import(
+    text: &str,
+    mode: &str,
+    only: Option<&str>,
+) -> color_eyre::Result<Vec<String>> {
+    match control(ClientMsg::BundleImport {
+        text: text.to_string(),
+        mode: mode.to_string(),
+        only: only.map(str::to_string),
+    })? {
+        ServerMsg::BundleImportOk { lines } => Ok(lines),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
+/// Run a `kludge db` write in the running server. Returns its lines.
+pub fn db_op(op: kludge_ipc::DbOp) -> color_eyre::Result<Vec<String>> {
+    match control(ClientMsg::DbOp(op))? {
+        ServerMsg::DbOpOk { lines } => Ok(lines),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Import a collection into the HTTP store through the running server.
 /// Returns the summary line and the notes.
 #[cfg(feature = "tab-http")]
@@ -388,6 +413,8 @@ fn paint_loop(
                 | Ok(ServerMsg::Status(_))
                 | Ok(ServerMsg::ConfigPutOk { .. })
                 | Ok(ServerMsg::EnvPutOk { .. })
+                | Ok(ServerMsg::BundleImportOk { .. })
+                | Ok(ServerMsg::DbOpOk { .. })
                 | Ok(ServerMsg::HttpImportOk { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 // Server went away.

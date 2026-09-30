@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -68,9 +68,11 @@ pub enum Attach {
     /// Don't attach: after `Welcome`, send one control request
     /// ([`ClientMsg::EndSession`] / [`ClientMsg::EndDetached`] /
     /// [`ClientMsg::Status`] / [`ClientMsg::ConfigPut`] /
-    /// [`ClientMsg::EnvPut`]), read the reply, disconnect. Backs `kludge
+    /// [`ClientMsg::EnvPut`] / [`ClientMsg::BundleImport`] /
+    /// [`ClientMsg::DbOp`]), read the reply, disconnect. Backs `kludge
     /// --end`, `--end-detached`, `kludge server status`, `kludge config
-    /// import` and `kludge profile import` against a running server.
+    /// import`, `kludge config bundle import`, `kludge profile import`
+    /// and the writing `kludge db` commands against a running server.
     Control,
 }
 
@@ -145,6 +147,34 @@ pub enum ClientOp {
     },
 }
 
+/// A `kludge db` write, run by the server when one is up (so its open
+/// handles and every session see the result). The CLI has already asked
+/// the user to confirm; the server still enforces the protections
+/// (`config/docs` / `env/profiles` are never dropped without `force`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DbOp {
+    /// Delete row `key` of `table` (every row starting with it, with
+    /// `prefix`).
+    Delete {
+        table: String,
+        key: String,
+        prefix: bool,
+    },
+    /// Drop `table` entirely.
+    Drop { table: String, force: bool },
+    /// Compact `table` (every table when `None`): merge fragments, prune
+    /// old versions.
+    Compact { table: Option<String> },
+    /// Keep the newest `keep` history rows per document / profile (and of
+    /// the HTTP request log); `which` is `config` / `profiles` / `http`,
+    /// all three when `None`. The trimmed tables are compacted.
+    ClearHistory { which: Option<String>, keep: usize },
+    /// Empty the coder index tables (`coder/index/*`) and compact them.
+    ClearIndex,
+    /// Remove table directories without a readable version.
+    Vacuum,
+}
+
 /// Client → server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -215,6 +245,20 @@ pub enum ClientMsg {
         section: String,
         text: String,
     },
+    /// Restore a `kludge config bundle export` file (control connection
+    /// only): `mode` is `merge` or `replace`, `only` limits it to
+    /// `config` / `profiles` / `http`. Everything is validated first; a
+    /// bad document refuses the whole bundle (nothing saved). The server
+    /// reloads the config after, so every session sees it. Answered with
+    /// [`ServerMsg::BundleImportOk`] or `Refused { reason }`.
+    BundleImport {
+        text: String,
+        mode: String,
+        only: Option<String>,
+    },
+    /// A `kludge db` write ([`DbOp`], control connection only). Answered
+    /// with [`ServerMsg::DbOpOk`] or `Refused { reason }`.
+    DbOp(DbOp),
     /// Import a collection into the HTTP tab's store (control connection
     /// only): `path` (absolute, resolved on the client) is a Bruno folder,
     /// a Postman v2.1 export or an OpenAPI 3 file; `link` keeps a Bruno
@@ -295,6 +339,10 @@ pub enum ServerMsg {
         replaced: usize,
         unchanged: usize,
     },
+    /// Reply to [`ClientMsg::BundleImport`]: what changed, one line each.
+    BundleImportOk { lines: Vec<String> },
+    /// Reply to [`ClientMsg::DbOp`]: what was done, one line each.
+    DbOpOk { lines: Vec<String> },
     /// Reply to [`ClientMsg::HttpImport`]: saved. `summary` is one line
     /// (`imported <name> (Bruno): 3 request(s), 2 folder(s)`), `lines`
     /// the profile merges and parser notes.

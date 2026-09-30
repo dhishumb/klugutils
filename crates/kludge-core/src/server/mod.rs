@@ -204,11 +204,50 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
             }
         }
         ClientMsg::HttpImport { path, link } => http_import(services, &path, link),
+        ClientMsg::BundleImport { text, mode, only } => bundle_import(services, &text, &mode, only),
+        ClientMsg::DbOp(op) => match crate::db_cmd::perform(&*services.kv, &op) {
+            Ok(lines) => {
+                eprintln!("kludge server: `kludge db` {op:?}: {}", lines.join(" | "));
+                ServerMsg::DbOpOk { lines }
+            }
+            Err(reason) => ServerMsg::Refused {
+                reason: format!("db: {reason}"),
+            },
+        },
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / HttpImport)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / BundleImport / DbOp / HttpImport)"
                     .into(),
         },
+    }
+}
+
+/// `ClientMsg::BundleImport`: the CLI's import, then one reload when a
+/// document changed, so every session follows. Profiles and collections
+/// are followed through their store generations.
+fn bundle_import(services: &Services, text: &str, mode: &str, only: Option<String>) -> ServerMsg {
+    let opts = match crate::bundle::ImportOpts::from_wire(mode, only.as_deref()) {
+        Ok(o) => o,
+        Err(reason) => return ServerMsg::Refused { reason },
+    };
+    match crate::bundle::import(&services.kv, text, &opts) {
+        Ok(out) => {
+            if out.docs_changed {
+                services.hub.reload();
+            }
+            let last = out.lines.last().cloned().unwrap_or_default();
+            eprintln!("kludge server: `kludge config bundle import`: {last}");
+            services
+                .chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_system(format!(
+                    "config: bundle imported from the CLI | {last}{}",
+                    if out.docs_changed { " | reloaded" } else { "" }
+                ));
+            ServerMsg::BundleImportOk { lines: out.lines }
+        }
+        Err(reason) => ServerMsg::Refused { reason },
     }
 }
 
@@ -1087,6 +1126,96 @@ mod tests {
         kludge_tab_api::overlay::set_background(kludge_tab_api::overlay::rgb(
             kludge_config::Config::default().ui.overlay_rgb(),
         ));
+    }
+
+    /// `kludge config bundle import` against a running server: a bad
+    /// document refuses the whole bundle (nothing saved, no reload); a
+    /// good one saves documents and profiles and reloads once.
+    #[test]
+    fn bundle_import_saves_and_reloads_once() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let g0 = services.hub.generation();
+        let text = "kludge_bundle = 1\n[docs]\nconfig = \"[editor]\\ntab_width = 5\\n\"\n\n[[profiles]]\nname = \"dev\"\n[[profiles.env]]\nkey = \"A\"\nvalue = \"1\"\n";
+        let bad = handle_control(
+            ClientMsg::BundleImport {
+                text: text.replace("= 5", "= \\\"x\\\""),
+                mode: "merge".into(),
+                only: None,
+            },
+            &services,
+            &registry,
+        );
+        match bad {
+            ServerMsg::Refused { reason } => {
+                assert!(reason.contains("document `config`"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(services.hub.generation(), g0);
+        let env = kludge_storage::EnvStore::new(services.kv.clone());
+        assert!(env.load("dev").unwrap().is_none(), "nothing saved");
+        let ok = handle_control(
+            ClientMsg::BundleImport {
+                text: text.into(),
+                mode: "merge".into(),
+                only: None,
+            },
+            &services,
+            &registry,
+        );
+        match ok {
+            ServerMsg::BundleImportOk { lines } => {
+                assert!(
+                    lines.iter().any(|l| l.starts_with("config: added")),
+                    "{lines:?}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(services.hub.generation(), g0 + 1, "one reload");
+        assert_eq!(services.config().editor.tab_width, 5);
+        assert!(env.load("dev").unwrap().is_some());
+        kludge_tab_api::overlay::set_background(kludge_tab_api::overlay::rgb(
+            kludge_config::Config::default().ui.overlay_rgb(),
+        ));
+    }
+
+    /// `kludge db` writes through a running server: the protections hold
+    /// there too (no `drop` of `config/docs` without `force`).
+    #[test]
+    fn db_op_runs_in_the_server_and_keeps_the_protections() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        services.hub.store().save("config", "[editor]\n").unwrap();
+        services.kv.put("scratch", b"a/1", b"x").unwrap();
+        services.kv.put("scratch", b"a/2", b"x").unwrap();
+        let refused = handle_control(
+            ClientMsg::DbOp(kludge_ipc::DbOp::Drop {
+                table: kludge_storage::DOCS_TABLE.into(),
+                force: false,
+            }),
+            &services,
+            &registry,
+        );
+        assert!(matches!(refused, ServerMsg::Refused { .. }), "{refused:?}");
+        assert_eq!(services.kv.len(kludge_storage::DOCS_TABLE).unwrap(), 1);
+        let ok = handle_control(
+            ClientMsg::DbOp(kludge_ipc::DbOp::Delete {
+                table: "scratch".into(),
+                key: "a/".into(),
+                prefix: true,
+            }),
+            &services,
+            &registry,
+        );
+        match ok {
+            ServerMsg::DbOpOk { lines } => {
+                assert_eq!(lines[0], "deleted 2 row(s) from `scratch`")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(services.kv.len("scratch").unwrap(), 0);
     }
 
     /// `kludge http import` against a running server: the collection row

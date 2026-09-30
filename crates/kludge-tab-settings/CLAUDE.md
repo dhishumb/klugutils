@@ -78,12 +78,29 @@ opens), `Enter` edit the value in a one-field form, prefilled (arrays /
 inline tables open raw mode at their line; on a table it toggles the
 fold), `zc zo za`, `a` add under the current table (a two-field form,
 `key` + TOML `value`, titled `add property under [<table>]`), `A` add
-table (one-field form), `d` delete (confirm), `y` yank value (a string's text, else TOML), `p`
-paste the clipboard into the value (multi-line is refused: raw mode),
-`Y` yank the document byte-for-byte, `R` raw, `u` history, `/` filter
-(`Esc` clears), `w` save. `q` is the shell's quit here, like every tab.
+table (one-field form), `d` delete (confirm), `y` yank value (a string's text, else TOML) -
+on a table row the whole table as TOML (`grid::yank_table`: its
+headers, sub-tables, `[[x]]` entries; the header's own leading comment
+comes along), `p` paste the clipboard into the value (multi-line is
+refused: raw mode) - on a table row (or an empty document) merge a
+TOML fragment into it (`grid::merge_fragment`, below; the grid stays
+dirty until `w`), `Y` yank the document byte-for-byte, `P` replace the
+whole document from the clipboard (validated with the real parser ->
+`ConfirmKind::ReplaceDoc` showing `+a -d` -> `save_text` + `show_saving`,
+history kept by the store), `R` raw, `u` history, `/` filter (`Esc`
+clears), `w` save. `q` is the shell's quit here, like every tab.
 Every other state (a form, the filter, confirm, raw, history, a
 pending `z`) captures input.
+
+`grid::merge_fragment(doc, table, text)`: parse (`line N: ...` on a
+failure, nothing changes); if the fragment is rooted at `table` (its
+single-key chain follows the path, `[[x]]` one-entry arrays included)
+descend into it, if rooted elsewhere refuse (`the clipboard is rooted at
+[a], not [a.b]`), else it is relative. Values overwrite keeping the old
+decor, tables merge recursively, a `[[x]]` group is replaced; inserted
+tables are rebuilt without document positions (`fresh`) so they print
+after their parent. Returns `PasteCounts { keys, replaced }` ->
+`pasted: N keys (M replaced) under [t] | w to save`.
 
 ## The compact forms
 
@@ -158,6 +175,12 @@ to `ProfileGrid::handle_key(key, clip)` first (from the tree, only
 - `NewProfile` / `CloneProfile` (both parts) -> `EnvCreate` (refuses an
   existing name); `DeleteProfile` (confirmed in the grid) -> `EnvRemove`.
 - Notes (`take_note`) become the status line.
+- Host keys `Y` / `P` (the grid returns `Ignored` for them): `Y` yanks
+  `to_sectioned_dotenv(work)` - both parts, real values; the status line
+  counts secrets, never shows one. `P` parses the clipboard with
+  `parse_sections(text, Env)` (a bad line refuses it), dry-runs
+  `replace_from_sections` for the counts, `ConfirmKind::ReplaceEnv`, then
+  `ProfileGrid::apply_raw(text, {})` + `EnvSave` at once (history kept).
 
 Relative paths resolve in `SessionCtx::cwd` (`SettingsTab::new` takes
 the ctx; `with_clip` has none and refuses them); `~/` is `$HOME`.
@@ -218,7 +241,9 @@ row unchanged, syntax error line, `:wq`; folding; filter on values;
 `[1, 2]` stored as an array; `Y` byte-identical; `y`/`p`; history
 restore adds an entry; default docs; the tree shows Overlays /
 `overlay:work` / Profiles and opens documents and profiles; reload
-elsewhere; ASCII in every state; `the_add_form_is_compact_and_esc_
+elsewhere; ASCII in every state; `y_on_a_table_yanks_it_and_p_merges_a_fragment`,
+`big_p_replaces_the_document_after_validation`,
+`big_y_and_p_on_a_profile`; `the_add_form_is_compact_and_esc_
 changes_nothing`: the form's rect is <= 5 rows (`A` / `Enter`: 4), it
 names `[editor]`, typing / `Tab` / `Enter` add the row, `Esc` leaves the
 document byte-identical) and the profile tests (plan 12 masking:
@@ -233,7 +258,10 @@ state ASCII and free of the secret). The grid and form themselves are
 tested in `kludge-tab-api` (`profile_grid::tests`, `form::tests`).
 `kludge-core`: `config_reload_tests::a_settings_tab_save_reaches_every_session`,
 the glyph guard's `settings:grid` / `settings:raw` / `settings:history`
-/ `settings:profile-grid` / `settings:profile-add-form` /
+/ `settings:replace-confirm` / `settings:profile-yank` /
+`settings:profile-replace-confirm` (the guard swaps in an in-memory
+clipboard through `SettingsTab::set_clip` - never the real one) /
+`settings:profile-grid` / `settings:profile-add-form` /
 `settings:profile-raw` (asserting the secret's absence),
 `env_tests::settings_s_in_session_a_leaves_b_alone`,
 `server::tests::open_tab_brings_the_named_tab_forward`.

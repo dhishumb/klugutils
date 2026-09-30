@@ -87,6 +87,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             eprintln!("config: saved `{name}`{}", reload_note(&cli));
             Ok(())
         }
+        (Some("bundle"), rest) => bundle_cmd(&cli, rest),
         (Some("edit"), rest) if rest.len() <= 1 => {
             let name = rest.first().map(String::as_str).unwrap_or(doc::CONFIG);
             if cli.server {
@@ -110,6 +111,97 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             Err(eyre!("config: unknown or malformed subcommand - see above"))
         }
     }
+}
+
+/// `config bundle export <file|-> [--http]` / `config bundle import
+/// <file|-> [--merge|--replace] [--only config|profiles|http]`.
+fn bundle_cmd(cli: &CliStore, args: &[String]) -> color_eyre::Result<()> {
+    let mut file: Option<&str> = None;
+    let (mut http, mut mode, mut only) = (false, "merge", None::<String>);
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--http" => http = true,
+            "--merge" => mode = "merge",
+            "--replace" => mode = "replace",
+            "--only" => {
+                only = Some(
+                    it.next()
+                        .ok_or_else(|| eyre!("bundle: --only needs config, profiles or http"))?
+                        .clone(),
+                )
+            }
+            s if s.starts_with("--") => return Err(eyre!("bundle: unknown flag {s}")),
+            s if file.is_none() => file = Some(s),
+            s => return Err(eyre!("bundle: unexpected argument {s}")),
+        }
+    }
+    let usage = "config bundle: export <file|-> [--http] | import <file|-> [--merge|--replace] [--only config|profiles|http]";
+    let sub = args.first().map(String::as_str);
+    let Some(file) = file else {
+        print_help();
+        return Err(eyre!(usage));
+    };
+    match sub {
+        Some("export") if mode == "merge" && only.is_none() => {
+            let text = crate::bundle::export(&cli.kv, http).map_err(|e| eyre!(e))?;
+            if file == "-" {
+                let mut out = std::io::stdout().lock();
+                out.write_all(text.as_bytes())?;
+                out.flush()?;
+            } else {
+                write_private(file, &text)?;
+                eprintln!(
+                    "config: bundle written to {file} (mode 0600: it holds secrets in plain text)"
+                );
+            }
+            Ok(())
+        }
+        Some("import") if !http => {
+            let opts = crate::bundle::ImportOpts::from_wire(mode, only.as_deref())
+                .map_err(|e| eyre!(e))?;
+            let text = if file == "-" {
+                let mut t = String::new();
+                std::io::stdin().read_to_string(&mut t)?;
+                t
+            } else {
+                std::fs::read_to_string(file).map_err(|e| eyre!("read {file}: {e}"))?
+            };
+            let lines = if cli.server {
+                crate::client::bundle_import(&text, mode, only.as_deref())?
+            } else {
+                crate::bundle::import(&cli.kv, &text, &opts)
+                    .map_err(|e| eyre!(e))?
+                    .lines
+            };
+            for l in lines {
+                println!("{l}");
+            }
+            if cli.server {
+                eprintln!("config: imported through the running server (it reloaded)");
+            }
+            Ok(())
+        }
+        _ => {
+            print_help();
+            Err(eyre!(usage))
+        }
+    }
+}
+
+/// Write `text` to `path` readable by its owner only: a bundle holds
+/// secrets.
+fn write_private(path: &str, text: &str) -> color_eyre::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| eyre!("write {path}: {e}"))?;
+    f.write_all(text.as_bytes())?;
+    Ok(())
 }
 
 fn reload_note(cli: &CliStore) -> &'static str {
@@ -251,7 +343,9 @@ fn print_help() {
              kludge config list                  Documents, last saved, size, history depth.\n  \
              kludge config export [doc]          Print a document (default: config).\n  \
              kludge config import <doc> <file>   Validate and save a file (`-` = stdin).\n  \
-             kludge config edit [doc]            The Settings tab (server running), else\n                                      $VISUAL / $EDITOR; validate, save.\n\
+             kludge config edit [doc]            The Settings tab (server running), else\n                                      $VISUAL / $EDITOR; validate, save.\n  \
+             kludge config bundle export <file|-> [--http]\n                                      Every document, overlay and profile\n                                      (secrets included!) in one TOML file;\n                                      --http adds the HTTP collections.\n  \
+             kludge config bundle import <file|-> [--merge|--replace] [--only config|profiles|http]\n                                      Restore one: merge (default) replaces the\n                                      bundle's documents, merges profiles key by\n                                      key; replace also removes what it lacks.\n                                      A bad document imports nothing.\n\
          \n\
          Documents: config, keymaps, debug, rules, profile:<name>.\n\
          With a server running, import / edit save through it and it reloads.\n\

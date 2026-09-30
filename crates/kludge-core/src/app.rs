@@ -3497,6 +3497,18 @@ mod glyph_guard_tests {
             let _ = settle(&mut app, 3, |t| t.contains("items ("));
             press(&mut app, KeyCode::Char('l'), NONE);
             out.push(("db:entries".into(), settle(&mut app, 2, |_| true)));
+            // `d` on the selected row: its y/n confirm (cancelled). The
+            // key page loads off-thread: wait for it.
+            let _ = settle(&mut app, 3, |t| t.contains("| 1 entries"));
+            press(&mut app, KeyCode::Char('d'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("delete `guard` from `http/collections`?"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("db:delete-confirm".into(), buf));
+            press(&mut app, KeyCode::Char('n'), NONE);
             press(&mut app, KeyCode::Char('l'), NONE);
             out.push(("db:detail".into(), settle(&mut app, 2, |_| true)));
             // The notes table (a vector table: browse mode lists no
@@ -3506,6 +3518,16 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('j'), NONE);
             press(&mut app, KeyCode::Char('l'), NONE);
             out.push(("db:notes-table".into(), settle(&mut app, 1, |_| true)));
+            // `D` on it (rows): the type-the-name form (cancelled).
+            press(&mut app, KeyCode::Char('D'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("drop `notes/items` (2 rows) - type its name"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("db:drop-name-form".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
         }
 
         // Settings: the property grid on `config`, raw mode, and history
@@ -3526,6 +3548,22 @@ mod glyph_guard_tests {
             let buf = settle(&mut app, 3, |t| t.contains("history: config") && t.contains("+1 -1"));
             out.push(("settings:history".into(), buf));
             press(&mut app, KeyCode::Esc, NONE);
+            // `P`: replace the document from the clipboard - its confirm
+            // (cancelled). A test clipboard, never the real one.
+            #[cfg(feature = "tab-settings")]
+            {
+                let clip = GuardClip::new("[editor]\ntab_width = 3\n");
+                guard_settings(&mut app, settings).set_clip(Box::new(clip.clone()));
+                press(&mut app, KeyCode::Char('P'), NONE);
+                let buf = snapshot(&mut app, W, H);
+                assert!(
+                    screen_text(&buf).contains("replace `config` with the clipboard"),
+                    "{}",
+                    screen_text(&buf)
+                );
+                out.push(("settings:replace-confirm".into(), buf));
+                press(&mut app, KeyCode::Char('n'), NONE);
+            }
         }
 
         // Profiles: `dev` with a secret, in the Settings grid, its add
@@ -3585,6 +3623,36 @@ mod glyph_guard_tests {
             no_secret("settings:profile-raw", &buf);
             out.push(("settings:profile-raw".into(), buf));
             type_str(&mut app, ":q!\n");
+            // `Y` yanks every real value - onto the clipboard, never the
+            // screen - and `P`'s confirm names counts only.
+            #[cfg(feature = "tab-settings")]
+            {
+                let clip = GuardClip::new("");
+                guard_settings(&mut app, settings).set_clip(Box::new(clip.clone()));
+                press(&mut app, KeyCode::Char('Y'), NONE);
+                let buf = snapshot(&mut app, W, H);
+                assert!(clip.text().contains(SECRET), "Y yanks the real value");
+                assert!(
+                    screen_text(&buf).contains("yanked profile dev"),
+                    "{}",
+                    screen_text(&buf)
+                );
+                no_secret("settings:profile-yank", &buf);
+                out.push(("settings:profile-yank".into(), buf));
+                clip.put(&format!(
+                    "# [http]\nBASE_URL=https://x.invalid\nAPI_TOKEN={SECRET}\n# [env]\nRUST_LOG=info\n"
+                ));
+                press(&mut app, KeyCode::Char('P'), NONE);
+                let buf = snapshot(&mut app, W, H);
+                assert!(
+                    screen_text(&buf).contains("replace profile dev from the clipboard"),
+                    "{}",
+                    screen_text(&buf)
+                );
+                no_secret("settings:profile-replace-confirm", &buf);
+                out.push(("settings:profile-replace-confirm".into(), buf));
+                press(&mut app, KeyCode::Char('n'), NONE);
+            }
         }
         if let Some(http) = tab_named(&app, "HTTP") {
             app.active = http;
@@ -3970,6 +4038,46 @@ mod glyph_guard_tests {
         out
     }
 
+    /// An in-memory clipboard for the Settings states (the real one is
+    /// the user's).
+    #[cfg(feature = "tab-settings")]
+    #[derive(Clone, Default)]
+    struct GuardClip(Arc<Mutex<String>>);
+
+    #[cfg(feature = "tab-settings")]
+    impl GuardClip {
+        fn new(text: &str) -> Self {
+            let c = Self::default();
+            c.put(text);
+            c
+        }
+        fn put(&self, text: &str) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
+        }
+        fn text(&self) -> String {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    #[cfg(feature = "tab-settings")]
+    impl kludge_tab_settings::Clip for GuardClip {
+        fn get(&mut self) -> Result<String, String> {
+            Ok(self.text())
+        }
+        fn set(&mut self, text: &str) -> Result<(), String> {
+            self.put(text);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "tab-settings")]
+    fn guard_settings(app: &mut App, i: usize) -> &mut kludge_tab_settings::SettingsTab {
+        app.tabs[i]
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<kludge_tab_settings::SettingsTab>())
+            .expect("the Settings tab")
+    }
+
     /// Every flagged cell as `screen y x U+XXXX char | row`.
     fn offenders(screens: &[(String, ratatui::buffer::Buffer)]) -> Vec<String> {
         let mut bad = Vec::new();
@@ -4035,9 +4143,9 @@ mod glyph_guard_tests {
             }
             if overlays.contains(&name.as_str()) {
                 assert_eq!(center, bg, "{name}: overlay centre not on the overlay bg");
-            } else if name.ends_with("-form") {
-                // A compact form, centred in a pane (not the screen): it
-                // is on the bg somewhere.
+            } else if name.ends_with("-form") || name.ends_with("-confirm") {
+                // A compact form or a confirm, centred in a pane (not the
+                // screen): it is on the bg somewhere.
                 assert!(n > 0, "{name}: the form is not on the overlay bg");
             } else {
                 assert_eq!(n, 0, "{name}: a tab painted the overlay bg");

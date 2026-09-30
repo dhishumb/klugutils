@@ -366,6 +366,8 @@ impl WireFrontend {
                 | ClientMsg::Status
                 | ClientMsg::ConfigPut { .. }
                 | ClientMsg::EnvPut { .. }
+                | ClientMsg::BundleImport { .. }
+                | ClientMsg::DbOp(_)
                 | ClientMsg::HttpImport { .. },
             ) => None,
         }

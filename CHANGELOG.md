@@ -4,6 +4,54 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Copy / paste config tables (Settings tab).** `y` on a table row
+  yanks the whole table - its sub-tables and `[[x]]` entries too - as
+  TOML with its headers; `p` on a table row merges a TOML fragment into
+  it (keys overwrite, new keys and tables are added, sub-tables merge;
+  `pasted: N keys (M replaced)`), leaving the grid dirty until `w`. A
+  fragment that doesn't parse is refused with its line. `P` replaces
+  the whole document from the clipboard after validating it with the
+  document's real parser (`y`/`n` showing the line delta; history
+  kept).
+- **Copy / paste whole profiles.** In a profile, `Y` yanks both parts
+  as `.env` text under `# [http]` / `# [env]` markers (real values);
+  `P` replaces the profile's vars from such text (`y`/`n` with the
+  counts; saved with history). `V` + `y` and `p` are unchanged.
+- **`kludge config bundle export <file|-> [--http]` / `import <file|->
+  [--merge|--replace] [--only config|profiles|http]`**: every config
+  document, overlay and profile (secrets in plain text - the header says
+  so; a file is written `0600`) and optionally the HTTP collections in
+  one TOML file. Import validates everything first (one bad document
+  imports nothing and names its line), merges by default (documents in
+  the bundle replace, profiles merge key by key, collections by name)
+  or `--replace`s (also removes what the bundle lacks), keeps history,
+  and prints what changed. Through the running server when there is one.
+- **`kludge db`**: `list` (tables, rows, size on disk, total), `delete
+  <table> <key> [--prefix]`, `drop <table> [--force]`, `compact
+  [table]`, `clear-history [config|profiles|http] [--keep N]` (default
+  5), `clear-index`, `vacuum`. Destructive commands print what they will
+  do and need a typed `y` (a terminal) or `--yes` (a script); a `drop`
+  of a table with rows needs its name typed; `config/docs` and
+  `env/profiles` are never dropped without `--force`. Through the
+  running server when there is one.
+- **Compaction.** `KvStore` gains `tables_with_stats`, `delete_row`,
+  `delete_where_prefix`, `drop_table`, `compact` / `compact_all` and
+  `orphans` / `vacuum_orphans`; on LanceDB `compact` is `optimize`
+  (compaction) plus pruning every old version - deletes alone free no
+  space, compaction does (a test table went from 277 594 to 1 332
+  bytes).
+- **DB tab writes.** `d` deletes the selected row (confirm), `D` drops
+  the focused table (type its name; the config and profile tables are
+  refused), `C` compacts it; the table list shows each table's size.
+  All off the render path.
+- IPC protocol v10: `ClientMsg::BundleImport` / `ClientMsg::DbOp` and
+  their replies (a running v9 server is refused with the usual
+  restart message).
+
 ## [3.15.0] — 2026-09-30
 
 ### Added

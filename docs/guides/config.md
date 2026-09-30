@@ -34,6 +34,81 @@ a server running they save through it (`ClientMsg::ConfigPut`), and it
 reloads at once, so every attached terminal sees the change; without
 one they write the database directly.
 
+## Bundles
+
+`kludge config bundle` moves a whole setup between machines in one
+TOML file: every config document, every overlay, every profile (both
+parts, secret flags kept) and, with `--http`, the HTTP collections.
+
+```sh
+kludge config bundle export setup.toml          # `-` writes stdout; the file is 0600
+kludge config bundle export setup.toml --http   # + the HTTP collections
+kludge config bundle import setup.toml          # --merge (the default)
+kludge config bundle import setup.toml --replace
+kludge config bundle import setup.toml --only profiles   # or config / http
+```
+
+**The file holds your secrets in plain text** (tokens, passwords); its
+header says so. Keep it out of git. The format:
+
+```toml
+# kludge config bundle - `kludge config bundle import <file>` restores it.
+# Written 2026-09-30 12:22:40 UTC by kludge 3.15.0: 3 document(s), 2 profile(s).
+# WARNING: every profile's values are in this file IN PLAIN TEXT,
+# secrets included (tokens, passwords). Keep it private.
+
+kludge_bundle = 1
+
+[docs]
+config = """
+[editor]
+tab_width = 4 # four
+"""
+"profile:work" = """
+[editor]
+tab_width = 8
+"""
+
+[[profiles]]
+name = "dev"
+
+[[profiles.http]]
+key = "API_TOKEN"
+value = "t0ken"
+secret = true
+
+[[profiles.env]]
+key = "RUST_LOG"
+value = "debug"
+secret = false
+
+[http]            # only with --http: collection name -> its JSON
+api = """{ "name": "api", "requests": [ ... ] }"""
+```
+
+**Import rules.** Everything is checked first: each document with its
+real parser, profile names and var keys, each collection's JSON. One
+bad entry refuses the whole bundle, naming it (`bundle not imported:
+document `config`: line 3: invalid type ...`), and nothing is saved.
+Then:
+
+| | `--merge` (default) | `--replace` |
+| --- | --- | --- |
+| Documents in the bundle | replace the stored text (history kept) | same |
+| Documents not in it | left alone | removed (their text goes to history) |
+| Profiles in the bundle | merged key by key per part: the bundle's value and secret flag win, local keys it lacks stay | replaced: the bundle's vars, in order (the cookie jar stays) |
+| Profiles not in it | left alone | removed (history keeps them) |
+| Collections (`[http]`) | added / replaced by name | same, and the ones not in it removed - only when the bundle has an `[http]` table |
+
+`--only config|profiles|http` checks and writes that part alone. The
+summary is one line per thing touched (`config: replaced (+3 -1
+lines)`, `profile dev: merged (http +1 ~0 =2, env +0 ~1 =3)`,
+`collection api: added (4 request(s))`) and a total. With a server
+running the import goes through it (`ClientMsg::BundleImport`), which
+reloads the config once so every terminal follows; profiles and
+collections reach the tabs through their stores. Cookie jars are not
+exported.
+
 **Load order**, per document: an override file (below) -> the stored
 row -> the built-in default. Defaults are never written as rows (a
 fresh store is empty, and `kludge config export` / `edit` start from
