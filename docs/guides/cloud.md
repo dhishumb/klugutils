@@ -6,21 +6,26 @@ credentials of the profile active in this terminal. It is an addon
 it out).
 
 ```
- 1 Valkey   2 S3   3 DynamoDB                                read-only
-+ s3://logs/2024/  3 -------------+ s3://logs/2024/01/app.log ---------+
-| 01/                             | size: 18 B (18 bytes)              |
-| 02/                             | type: text/plain                   |
-| index.json               1.2 KB |                                    |
-+---------------------------------+------------------------------------+
- profile:dev  region:us-east-1  creds:static  | last error
+ 1 Valkey   2 S3   3 DynamoDB                                   read-only
++ buckets  2 ---+ s3://logs/2024/  3 ----+ s3://logs/config.json  L1/4 -+
+| assets        | 01/                    | 41 B  application/json  ...  |
+| logs          | 02/                    | {                            |
+|               | index.json      1.2 KB |   "level": "info",           |
++---------------+------------------------+------------------------------+
+ profile:dev  region:us-east-1  creds:static  | last note or error
 ```
 
 - The **strip** at the top: the three views, and whether writes are on.
-- **Left**: the list - keys, buckets / prefixes / objects, tables /
-  items. **Right**: the thing under the cursor.
+- Three **panes** per view. **Left**: the top-level list - Valkey
+  namespaces (`user:*`, from the keys seen so far), S3 buckets,
+  DynamoDB tables. **Middle**: what the left one holds - the keys
+  `SCAN MATCH` finds (with type and TTL), a bucket's prefixes and
+  objects, a table's items. **Right**: the detail - a key's value, an
+  object's body, an item or the table's description - in the HTTP
+  tab's response viewer (folds, search, copy, a JSON path filter).
 - The **status row**: the profile, the region, the credential state
   (`static`, `token 42m left`, `not configured`) and the last error or
-  note.
+  note (export and value-search progress shows here too).
 
 ## Setting it up
 
@@ -170,33 +175,107 @@ configured service fails, or when nothing is configured at all; else 0.
 
 ## Using it
 
+### Everywhere
+
 | Key | |
 | --- | --- |
-| `1` / `2` / `3` | Valkey / S3 / DynamoDB. The tab keeps plain `1`..`3`; `<leader> N` still jumps tabs, other digits jump as usual |
-| `]` / `[` | Next / previous view |
-| `j` / `k`, `g` / `G`, `PgDn` / `PgUp` | Move in the list, or scroll the detail when it has focus |
-| `Enter` / `l` | Open: a key; a bucket, a prefix, an object; a table, an item |
-| `h` / `Esc` | From the detail, back to the list; in the list, up a level (a prefix's parent, the bucket list, the table list) |
-| `/` | Filter. Valkey: the `SCAN MATCH` pattern, run on the server (`user` means `*user*`; `user:*` as written). S3 / DynamoDB: a substring filter on the rows loaded |
-| `y` | Copy: the row (key, `s3://bucket/key`, table, the item as JSON), or the whole value from the detail |
-| `R` | Re-read the current level |
-| `m` | More: the next `SCAN` batch, S3 page or DynamoDB page (the title says `+ (m more)`) |
-| `D` / `P` | Delete / put (see Writes) |
+| `1` / `2` / `3` | Valkey / S3 / DynamoDB. The tab keeps plain `1`..`3`; `<leader> N` still jumps tabs, other digits jump as usual. Each view keeps its panes, cursors and detail |
+| `]` / `[` | The next / previous pane: left, middle, detail (once something is open) |
+| `s` | Export what the focused pane shows (see [Export](#export)) |
+| `R` | Re-read the focused pane's level (the detail: the open key / object) |
+| `Esc` | Stop what is running first: an export, a value search, `G`'s loading. Otherwise the pane's own `Esc` |
+| `D` / `P` | Delete / put (see [Writes](#writes)) |
+| `F1` | Help (in the Valkey view a plain `?` is the value search; `F1`, `Alt+?` and `<leader> ?` still open help) |
 
-- **Valkey**: `SCAN` a thousand keys at a time; a key opens as its
-  type and TTL with the value - a string (pretty JSON when it is
-  JSON), a hash's `field = value` rows, a list, a set, a sorted set's
-  `score member` (collections up to 1000 elements).
-- **S3**: buckets, then a bucket's prefixes (`dir/`) and objects under
-  the current prefix. An object opens as its size, type, date and ETag
-  and the first 1 MB of its body (JSON pretty-printed; binary as hex).
-- **DynamoDB**: tables, then a table's description and the first
-  hundred items of a scan, key attributes first; an item opens as
-  plain JSON (`{"S": "a"}` shown as `"a"`).
+### The lists (left and middle)
 
-Lists and bodies are drawn a window at a time, so a 10k-key list
-scrolls as fast as a short one. Text that isn't printable ASCII is
-shown as `?` (control characters as `.`); `y` copies the real text.
+| Key | |
+| --- | --- |
+| `j` / `k`, arrows, `PgDn` / `PgUp`, `g` | Move |
+| `Enter` / `l` / `Right` | Drill in: a namespace, bucket or table fills the middle; a prefix descends; a key, object or item opens in the detail |
+| `h` / `Left` / `Backspace` | Middle: up a prefix (S3); at the top, back to the left pane. The parent's cursor and scroll come back |
+| `/` | Filter, live as you type: buckets / tables / namespaces by name, S3 prefixes and objects by name, DynamoDB items by **any attribute's text**, Valkey keys by name. `Enter` keeps it (shown in the title), `Esc` clears it. Valkey: `Enter` also makes it the server-side `SCAN MATCH` (a bare word is `*word*` inside the namespace; `user:*` as written), with the local filter kept on top |
+| `?` | Valkey: search the **values** of the listed keys (`Enter` starts it) |
+| `G` | Middle: to the end, and keep loading pages until there are no more (`Esc` stops; 100,000 rows at most) |
+| `m` | Middle: the next page now. Reaching the end of the list loads it too |
+| `y` | Copy the row: the key / namespace, `s3://bucket/key`, the table, the item as JSON |
+| `Esc` | Clear the filter (Valkey: and the `MATCH` pattern, and value-search hits) |
+
+Counts in the middle title read `1000 of ?` while more pages exist
+and the plain total once everything is in: SCAN cursors (1000 keys a
+page), S3 continuation tokens (the server's 1000), DynamoDB
+`LastEvaluatedKey` (1000 items a page, several requests when the 1 MB
+response limit cuts one short).
+
+### The detail (right)
+
+The HTTP tab's response viewer, with the same keys:
+
+| Key | |
+| --- | --- |
+| `j` / `k`, `PgDn` / `PgUp`, `g` / `G` | Move |
+| `z a` / `z o` / `z c` / `z M` / `z R` | Fold the JSON block: toggle / open / close / all / none |
+| `/`, `n` / `N` | Search the whole value (smart case; the count is in the title), next / previous hit (a hit inside a fold opens it) |
+| `V`, `y` / `Y` | Select lines; copy them (or the line, or a closed fold's block) / the whole value |
+| `f` | Full size: the detail takes the tab (`f`, `q` or `Esc` back) |
+| `.` | A JSON path filter: `.a.b[0]`, `["a b"]`; `.` alone (or `Esc`) clears it |
+| `r` | DynamoDB item: the raw, attribute-typed JSON (`{"S": "Ada"}`) instead of the plain one |
+| `m` | S3 object: read the next 1 MB |
+| `h` / `l`, `z h` / `z l` | Scroll sideways; `h` at the left edge goes back to the middle |
+| `Backspace`, `Esc` | Back to the middle (`Esc` clears a selection, search or filter first) |
+
+- **Valkey**: a string is shown as stored (pretty JSON when it is
+  JSON); a hash is a JSON object, a list an array, a set a sorted
+  array, a sorted set an array of `{"member", "score"}` (collections
+  up to 1000 elements). The line above says the type and TTL.
+- **S3**: the line above has the size, type, date and ETag. Text and
+  JSON are shown directly (JSON pretty-printed, foldable); binary
+  shows what it is, its size and the first 256 bytes in hex (`s`
+  exports the body). Objects over 1 MB open with their first 1 MB;
+  `m` reads the next range (up to 16 MB in the detail; once the whole
+  object is in, JSON is laid out as JSON).
+- **DynamoDB**: opening a table shows its description; an item opens
+  as plain JSON (`{"S": "a"}` shown as `"a"`, numbers as numbers, sets
+  as arrays); `r` shows it as stored.
+
+Every list and every body is drawn a window at a time, so a 10k-key
+list, a 100k-line JSON body or a 16 MB object scroll as fast as short
+ones. Text that isn't printable ASCII is shown as `?` (control
+characters as `.`); `y` copies the real text.
+
+### Valkey value search (`?`)
+
+`?` asks for a text and searches the values of the keys the middle
+pane lists (filter applied) - at most `[cloud] value_search_max_keys`
+(2000) of them - on a worker: each key is read (`TYPE`, `TTL` and its
+value) and kept when its value contains the text, ignoring case. The
+middle then lists only the hits (`?text: 3 hits` in the title), and
+the status row counts as it goes: `value search "text": 3 hit(s),
+150/2000 key(s) checked`. `Esc` cancels (the hits so far stay); `Esc`
+again shows every key.
+
+### Export
+
+`s` opens a small form: the path (relative to the directory the
+terminal was launched from; `~/` is home) and, where there is a
+choice, the format (`Tab` to it, `Left` / `Right` to choose). What it
+writes depends on the pane:
+
+| Pane | Writes | Formats |
+| --- | --- | --- |
+| S3 detail | the whole object body (read in 8 MB ranges) | as stored |
+| S3 middle | the prefix listing, every page (the filter applied) | CSV: `kind,key,size,modified,etag` (`kind` is `prefix` / `object`) |
+| DynamoDB detail | the item as shown (plain, or raw after `r`) | JSON |
+| DynamoDB middle | every item of the table's scan (the filter applied), or the selected item | JSON lines (one plain item per line), or CSV (the key attributes first, then every other attribute name seen, sorted; nested values as JSON) |
+| Valkey detail | the key's value: a string as stored, a collection as JSON | as stored / JSON |
+| Valkey middle | the listed keys (filter and value-search hits applied) | JSON (an array of `{"key", "type", "ttl", "value"}`) or JSON lines |
+
+The export runs on a worker with its progress in the status row;
+`Esc` cancels it and removes the partial file. It never overwrites: a
+file that exists asks `... exists: overwrite it?` first (`y`
+overwrites, anything else leaves it). A CSV of a whole table keeps the
+items in memory until the end (its columns need every item); JSON
+lines streams.
 
 ## Writes
 
@@ -219,7 +298,8 @@ in the `config` document (Settings tab; a save applies it live):
 
 After a write the level re-reads. With `allow_writes = false` the keys
 say `read-only: set [cloud] allow_writes = true to write` and nothing
-is sent. The Valkey view has no writes yet.
+is sent. The Valkey view has no writes yet. Exports write local files,
+not cloud data, so they don't need `allow_writes`.
 
 ## Credentials and safety
 
@@ -236,5 +316,18 @@ is sent. The Valkey view has no writes yet.
 
 - An HTTP account login (an endpoint instead of a command): the
   `TokenExchange` trait is there for it.
-- DynamoDB queries, Valkey writes, S3 multipart uploads and paging
-  past the first MB of an object.
+- DynamoDB queries (the middle pane is a scan), Valkey writes, S3
+  multipart uploads.
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| A Valkey page | 1000 keys (`SCAN COUNT 1000`, up to 20 calls a page) |
+| A Valkey collection in the detail | 1000 elements |
+| `?` value search | `[cloud] value_search_max_keys` keys (2000) |
+| A DynamoDB page | 1000 items (up to 20 requests) |
+| `G` | stops at 100,000 rows (`G` again goes on) |
+| An S3 object in the detail | 1 MB at a time, 16 MB in all (`s` exports the whole) |
+| An S3 put | 5 MB, one request |
+| Search hits in the detail | 10,000 (the count says `10000+`) |

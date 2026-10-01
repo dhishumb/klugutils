@@ -1,5 +1,10 @@
-//! The three views: each a list (left) and a detail (right) over the
-//! shared [`Base`], behind the [`View`] trait the tab dispatches to.
+//! The three views: each three panes over the shared [`Base`] - left
+//! (the top-level list: Valkey namespaces, S3 buckets, DynamoDB tables),
+//! middle (the drill-down: keys, prefixes and objects, items) and the
+//! detail - behind the [`View`] trait the tab dispatches to. The tab
+//! owns the keys that mean the same everywhere (moving, `/`, paging,
+//! `[` / `]`); a view says what opening, going up, re-reading, copying,
+//! exporting and writing mean for it.
 
 pub mod dynamo;
 pub mod s3;
@@ -7,27 +12,57 @@ pub mod valkey;
 
 use kludge_tab_api::Form;
 
+use crate::detail::Detail;
+use crate::export::ExportForm;
 use crate::jobs::{Job, Outcome, ViewId};
-use crate::window::{Detail, Pane};
+use crate::window::Pane;
 
 /// Which pane has the keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Focus {
     #[default]
-    List,
+    Left,
+    Middle,
     Detail,
 }
 
 /// What every view has.
 #[derive(Debug, Default)]
 pub struct Base {
-    pub pane: Pane,
+    pub left: Pane,
+    pub mid: Pane,
     pub detail: Option<Detail>,
     pub focus: Focus,
     /// The first listing was asked for (the tab asks once per profile).
     pub loaded: bool,
     /// Jobs in flight.
     pub loading: usize,
+    /// A middle-pane page is in flight (so "load more" asks once).
+    pub paging: bool,
+    /// `G`: keep loading pages until the end (`Esc` stops).
+    pub load_all: bool,
+    /// ... or until the middle pane holds this many rows.
+    pub load_until: usize,
+}
+
+impl Base {
+    /// The list pane `f` names (the detail has none).
+    pub fn pane_mut(&mut self, f: Focus) -> Option<&mut Pane> {
+        match f {
+            Focus::Left => Some(&mut self.left),
+            Focus::Middle => Some(&mut self.mid),
+            Focus::Detail => None,
+        }
+    }
+
+    /// [`Base::pane_mut`], shared.
+    pub fn pane(&self, f: Focus) -> Option<&Pane> {
+        match f {
+            Focus::Left => Some(&self.left),
+            Focus::Middle => Some(&self.mid),
+            Focus::Detail => None,
+        }
+    }
 }
 
 /// What a form's submit means.
@@ -54,6 +89,17 @@ pub enum Act {
         kind: FormKind,
         form: Form,
     },
+    /// `s`: the export chooser.
+    Export(ExportForm),
+}
+
+/// A list count: `1000 of ?` while there are more pages.
+pub fn count(n: usize, more: bool) -> String {
+    if more {
+        format!("{n} of ?")
+    } else {
+        n.to_string()
+    }
 }
 
 /// One view's behaviour.
@@ -63,39 +109,47 @@ pub trait View {
     fn base_mut(&mut self) -> &mut Base;
     /// The first listing.
     fn initial(&mut self) -> Job;
-    /// `Enter` / `l` on the list.
-    fn open(&mut self) -> Act;
-    /// `h` on the list: up a level (`Act::None` at the top).
-    fn back(&mut self) -> Act;
-    /// `R`.
-    fn refresh(&mut self) -> Act;
-    /// `m`: the next page, when there is one.
-    fn more(&mut self) -> Act;
-    /// `y` on the list.
-    fn copy_row(&self) -> Option<String>;
+    /// `Enter` / `l` on the left list.
+    fn open_left(&mut self) -> Act;
+    /// `Enter` / `l` on the middle list.
+    fn open_mid(&mut self) -> Act;
+    /// `h` / `Backspace` on the middle list: up a level, or `None` at
+    /// its top (the tab moves to the left pane).
+    fn up_mid(&mut self) -> Option<Act>;
+    /// `R` on pane `f`.
+    fn refresh(&mut self, f: Focus) -> Act;
+    /// The middle pane's next page, when there is one.
+    fn next_page(&self) -> Option<Job>;
+    /// `y` on a list.
+    fn copy_row(&self, f: Focus) -> Option<String>;
     /// `D`.
     fn delete(&self) -> Act;
     /// `P`.
     fn put(&self) -> Act;
-    /// `/` submitted. Default: the list's local filter.
-    fn apply_filter(&mut self, f: &str) -> Act {
-        self.base_mut().pane.set_filter(f);
+    /// `Enter` in a list's `/` prompt (the filter already applied live).
+    fn filter_done(&mut self, _f: Focus) -> Act {
         Act::None
     }
-    /// What `/` starts from.
-    fn filter_value(&self) -> String {
-        self.base().pane.filter.clone()
+    /// `Esc` on a list with nothing typed: clear its filter.
+    fn clear(&mut self, f: Focus) -> Act {
+        if let Some(p) = self.base_mut().pane_mut(f)
+            && !p.filter.is_empty()
+        {
+            p.set_filter("");
+            return Act::Note("filter cleared".into());
+        }
+        Act::None
     }
-    /// A finished job for this view.
-    fn merge(&mut self, o: Outcome);
-    /// The list's border title.
-    fn list_title(&self) -> String;
+    /// `s` on pane `f`.
+    fn export(&self, f: Focus) -> Act;
+    /// A finished job for this view; may ask for a follow-up.
+    fn merge(&mut self, o: Outcome) -> Act;
+    /// The left list's border title.
+    fn left_title(&self) -> String;
+    /// The middle list's border title.
+    fn mid_title(&self) -> String;
+    /// What an empty middle pane says.
+    fn mid_hint(&self) -> &'static str;
     /// A one-line summary for the chat context (names, never values).
     fn summary(&self) -> String;
-}
-
-/// A fresh [`Base`] with rows `rows`, the cursor at the top.
-pub(crate) fn listed(base: &mut Base, rows: Vec<String>) {
-    base.pane.set_rows(rows, false);
-    base.loaded = true;
 }

@@ -34,6 +34,8 @@ pub enum MockValue {
 pub struct MockKv {
     pub keys: BTreeMap<String, (MockValue, i64)>,
     pub calls: Mutex<Vec<String>>,
+    /// Every `GET` waits this long first (a slow server, for cancels).
+    pub get_delay: Option<std::time::Duration>,
 }
 
 impl MockKv {
@@ -79,6 +81,7 @@ impl MockKv {
         Self {
             keys,
             calls: Mutex::new(Vec::new()),
+            get_delay: None,
         }
     }
 
@@ -95,6 +98,7 @@ impl MockKv {
         Self {
             keys,
             calls: Mutex::new(Vec::new()),
+            get_delay: None,
         }
     }
 
@@ -156,7 +160,13 @@ impl KvBrowser for MockKv {
             None => Ok(None),
             _ => Err("valkey: WRONGTYPE".into()),
         };
-        ready(v)
+        match self.get_delay {
+            Some(d) => Box::pin(async move {
+                tokio::time::sleep(d).await;
+                v
+            }),
+            None => ready(v),
+        }
     }
 
     fn hgetall<'a>(&'a self, _a: &'a Access, key: &'a str) -> BoxFut<'a, CloudResult<Pairs>> {
@@ -402,6 +412,26 @@ pub struct MockDynamo {
 }
 
 impl MockDynamo {
+    /// A table `name` of `n` items `{"pk": {"S": "item#00000"}, "n": ..}`.
+    pub fn add_table(&mut self, name: &str, n: usize) {
+        let items = (0..n)
+            .map(|i| json!({"pk": {"S": format!("item#{i:05}")}, "n": {"N": i.to_string()}}))
+            .collect();
+        self.tables.insert(
+            name.to_string(),
+            (
+                TableDesc {
+                    name: name.into(),
+                    status: "ACTIVE".into(),
+                    item_count: Some(n as u64),
+                    raw: json!({ "TableName": name, "ItemCount": n }),
+                    keys: vec![("pk".into(), "HASH".into())],
+                },
+                Mutex::new(items),
+            ),
+        );
+    }
+
     /// `users` (pk + sk, three items) and `orders` (pk, empty).
     pub fn sample() -> Self {
         let keys = |k: &[(&str, &str)]| {

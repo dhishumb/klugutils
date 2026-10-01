@@ -3,26 +3,29 @@
 //! `kludge-core` (default-on); `TabRole::Other`.
 //!
 //! ```text
-//!  1 Valkey   2 S3   3 DynamoDB                               read-only
-//! + s3://logs/2024/  3 -------------+ s3://logs/2024/01/app.log ---------+
-//! | 01/                             | size: 18 B (18 bytes)              |
-//! | 02/                             | type: text/plain                   |
-//! | index.json               1.2 KB | ...                                |
-//! +---------------------------------+------------------------------------+
-//!  profile:dev  region:us-east-1  creds:static  | last error
+//!  1 Valkey   2 S3   3 DynamoDB                                   read-only
+//! + buckets  2 ---+ s3://logs/2024/  3 ----+ s3://logs/config.json  L1/4 -+
+//! | assets        | 01/                    | 41 B  application/json  ...  |
+//! | logs          | 02/                    | {                            |
+//! |               | index.json      1.2 KB |   "level": "info",           |
+//! +---------------+------------------------+------------------------------+
+//!  profile:dev  region:us-east-1  creds:static  | last note or error
 //! ```
 //!
-//! The shape: a view strip (`1` / `2` / `3`, `]` / `[`), a list and a
-//! detail per view (`views/`), a status row. Keys are handled on the
-//! session thread and never block: a [`jobs::Job`] runs on the shared
-//! runtime (credentials fetched through the session's
-//! [`auth::CredCache`] first), and its result comes back through a
-//! channel drained in [`Tab::poll`]. `render` only draws.
+//! The shape: a view strip (`1` / `2` / `3`), three panes per view
+//! (`views/`: left list, middle list, detail; `[` / `]` move between
+//! them), a status row. Keys are handled on the session thread and never
+//! block: a [`jobs::Job`] runs on the shared runtime (credentials fetched
+//! through the session's [`auth::CredCache`] first), and its result -
+//! and a long job's progress - comes back through a channel drained in
+//! [`Tab::poll`]. `render` only draws.
 
 pub mod auth;
 pub mod aws;
 pub mod check;
+pub mod detail;
 pub mod dynamo;
+pub mod export;
 pub mod jobs;
 pub mod mock;
 pub mod s3;
@@ -31,6 +34,7 @@ pub mod views;
 pub mod window;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -52,7 +56,9 @@ use tokio::runtime::Handle;
 
 use crate::auth::{AuthError, CloudEnv, CredCache, CredInfo, CredentialSource, source_in};
 use crate::aws::Access;
+use crate::detail::DetailAct;
 use crate::dynamo::TableStore;
+use crate::export::{ExportForm, FormKey};
 use crate::jobs::{Job, Outcome, ViewId};
 use crate::s3::ObjectStore;
 use crate::valkey::KvBrowser;
@@ -60,7 +66,7 @@ use crate::views::dynamo::DynamoView;
 use crate::views::s3::S3View;
 use crate::views::valkey::ValkeyView;
 use crate::views::{Act, Focus, FormKind, View};
-use crate::window::sanitize;
+use crate::window::{Prompt, sanitize};
 
 /// The three clients the tab talks to (real ones, or mocks in tests).
 #[derive(Clone)]
@@ -103,6 +109,12 @@ struct Done {
     /// The `env_epoch` the job started in: a result from before a
     /// profile switch is dropped.
     epoch: u64,
+    /// A long job's progress: more is coming (`loading` stays).
+    partial: bool,
+    /// The job loaded the middle pane (`Base::paging` clears).
+    page: bool,
+    /// The job was an export (its cancel flag clears).
+    export: bool,
     result: Result<Outcome, String>,
     auth: Option<AuthError>,
     cred: Option<CredInfo>,
@@ -114,6 +126,8 @@ struct Reply {
     tx: mpsc::Sender<Done>,
     view: ViewId,
     epoch: u64,
+    page: bool,
+    export: bool,
     sent: bool,
 }
 
@@ -130,6 +144,9 @@ impl Drop for Reply {
             let _ = self.tx.send(Done {
                 view: self.view,
                 epoch: self.epoch,
+                partial: false,
+                page: self.page,
+                export: self.export,
                 result: Err("the request failed (worker stopped)".into()),
                 auth: None,
                 cred: None,
@@ -144,13 +161,24 @@ type EnvLoad = (String, Result<Option<EnvProfile>, String>);
 /// The popup the tab has up, if any.
 enum Mode {
     Normal,
-    Filter(Form),
-    Form { kind: FormKind, form: Form },
-    Confirm { msg: String, job: Job },
+    Form {
+        kind: FormKind,
+        form: Form,
+    },
+    /// `y` runs `job` (a write, or an export over an existing file).
+    Confirm {
+        msg: String,
+        job: Job,
+    },
+    /// `s`: the export chooser.
+    Export(ExportForm),
 }
 
 /// What the refused-write message says.
 pub const READ_ONLY: &str = "read-only: set [cloud] allow_writes = true to write";
+
+/// `G` stops loading pages after this many more rows (`G` again goes on).
+pub const LOAD_ALL_MAX: usize = 100_000;
 
 /// Tab 8: Valkey / S3 / DynamoDB.
 pub struct CloudTab {
@@ -170,6 +198,10 @@ pub struct CloudTab {
     env_epoch: u64,
     source: Option<Arc<dyn CredentialSource>>,
     allow_writes: bool,
+    /// `[cloud] value_search_max_keys`.
+    value_search_max: usize,
+    /// The running export's cancel flag (`Esc`).
+    export_cancel: Option<Arc<AtomicBool>>,
     view: ViewId,
     valkey: ValkeyView,
     s3: S3View,
@@ -222,6 +254,8 @@ impl CloudTab {
             env_epoch: 0,
             source: None,
             allow_writes: false,
+            value_search_max: kludge_config::CloudConfig::default().value_search_max_keys,
+            export_cancel: None,
             view: ViewId::Valkey,
             valkey: ValkeyView::default(),
             s3: S3View::default(),
@@ -268,17 +302,36 @@ impl CloudTab {
         self.view
     }
 
-    /// Rows the active list built on the last frame (the windowing
-    /// check) and how many it holds.
+    /// Rows the active view's middle list built on the last frame (the
+    /// windowing check) and how many it holds.
     pub fn list_rows(&self) -> (usize, usize) {
-        let p = &self.view_ref(self.view).base().pane;
+        let p = &self.view_ref(self.view).base().mid;
         (p.built, p.rows.len())
     }
 
-    /// Fill the Valkey list directly (the windowing measurement).
+    /// The pane with the keys in the view in front.
+    pub fn focus(&self) -> Focus {
+        self.view_ref(self.view).base().focus
+    }
+
+    /// Rows the detail built on the last frame, and its lines (tests).
+    pub fn detail_rows(&self) -> Option<(usize, usize)> {
+        let d = self.view_ref(self.view).base().detail.as_ref()?;
+        Some((d.view.built.get(), d.doc().lines()))
+    }
+
+    /// A list pane's `(cursor, top)` in the view in front (tests).
+    pub fn pane_state(&self, f: Focus) -> Option<(usize, usize)> {
+        self.view_ref(self.view)
+            .base()
+            .pane(f)
+            .map(|p| (p.cursor, p.top))
+    }
+
+    /// Tests: `[cloud] value_search_max_keys`.
     #[doc(hidden)]
-    pub fn fill_valkey_for_tests(&mut self, keys: Vec<String>) {
-        views::listed(&mut self.valkey.base, keys);
+    pub fn set_value_search_max(&mut self, n: usize) {
+        self.value_search_max = n;
     }
 
     /// The status row's text (tests).
@@ -404,14 +457,23 @@ impl CloudTab {
             None
         };
         let view = job.view();
-        self.view_mut(view).base_mut().loading += 1;
+        let page = job.is_page();
+        let export = matches!(job, Job::Export { .. });
+        let base = self.view_mut(view).base_mut();
+        base.loading += 1;
+        if page {
+            base.paging = true;
+        }
         let epoch = self.env_epoch;
         let reply = Reply {
             tx: self.tx.clone(),
             view,
             epoch,
+            page,
+            export,
             sent: false,
         };
+        let progress_tx = Mutex::new(self.tx.clone());
         let backends = self.backends.clone();
         let cache = self.creds.clone();
         let cwd = self.ctx.cwd_buf();
@@ -419,6 +481,9 @@ impl CloudTab {
             let mut done = Done {
                 view,
                 epoch,
+                partial: false,
+                page,
+                export,
                 result: Err(String::new()),
                 auth: None,
                 cred: None,
@@ -439,7 +504,20 @@ impl CloudTab {
                 None => None,
             };
             let access = Access { env, creds };
-            done.result = jobs::execute(job, &backends, &access, &cwd).await;
+            let progress = move |o: Outcome| {
+                let tx = progress_tx.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = tx.send(Done {
+                    view,
+                    epoch,
+                    partial: true,
+                    page: false,
+                    export: false,
+                    result: Ok(o),
+                    auth: None,
+                    cred: None,
+                });
+            };
+            done.result = jobs::execute(job, &backends, &access, &cwd, &progress).await;
             reply.send(done);
         });
     }
@@ -450,7 +528,12 @@ impl CloudTab {
             return;
         }
         let base = self.view_mut(d.view).base_mut();
-        base.loading = base.loading.saturating_sub(1);
+        if !d.partial {
+            base.loading = base.loading.saturating_sub(1);
+            if d.page {
+                base.paging = false;
+            }
+        }
         if let Some(info) = d.cred {
             self.cred_info = Some(info);
             self.auth_note = None;
@@ -459,25 +542,89 @@ impl CloudTab {
             Ok(Outcome::Written(msg)) => {
                 self.error = None;
                 self.note = Some(msg);
-                let act = self.view_mut(d.view).refresh();
+                let act = self.view_mut(d.view).refresh(Focus::Middle);
                 self.act(act);
             }
-            Ok(o) => {
+            Ok(Outcome::Progress(msg)) => self.note = Some(msg),
+            Ok(Outcome::Exported(msg)) => {
+                self.export_cancel = None;
                 self.error = None;
-                self.view_mut(d.view).merge(o);
+                self.note = Some(msg);
+            }
+            Ok(Outcome::ExportExists { view, spec, path }) => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.export_cancel = None;
+                self.mode = Mode::Confirm {
+                    msg: format!("{} exists: overwrite it?", path.display()),
+                    job: Job::Export {
+                        view,
+                        spec,
+                        path,
+                        overwrite: true,
+                        cancel,
+                    },
+                };
+            }
+            Ok(o) => {
+                if !d.partial {
+                    self.error = None;
+                }
+                let follow = self.view_mut(d.view).merge(o);
+                self.act(follow);
+                if d.page {
+                    self.continue_load_all(d.view);
+                }
             }
             Err(e) => {
                 if let Some(AuthError::NotConfigured(m)) = &d.auth {
                     self.auth_note = Some(m.clone());
                 }
                 let base = self.view_mut(d.view).base_mut();
+                if d.page {
+                    base.load_all = false;
+                }
                 if let Some(det) = base.detail.as_mut()
-                    && det.doc.text() == "loading..."
+                    && det.loading
                 {
-                    *det = window::Detail::new(det.title.clone(), format!("error: {e}"));
+                    det.error(&e);
+                }
+                if d.export {
+                    self.export_cancel = None;
                 }
                 self.error = Some(e);
             }
+        }
+    }
+
+    /// `G` keeps loading: the next page once this one is in.
+    fn continue_load_all(&mut self, v: ViewId) {
+        let view = self.view_mut(v);
+        let base = view.base();
+        if !base.load_all || base.paging {
+            return;
+        }
+        if base.mid.rows.len() >= base.load_until {
+            let n = base.mid.rows.len();
+            view.base_mut().load_all = false;
+            self.note = Some(format!("stopped at {n} rows: G loads more"));
+            return;
+        }
+        view.base_mut().mid.home(true);
+        match view.next_page() {
+            Some(job) => self.run(job),
+            None => view.base_mut().load_all = false,
+        }
+    }
+
+    /// The middle cursor reached the end: load the next page (once).
+    fn maybe_more(&mut self) {
+        let view = self.view_mut(self.view);
+        let base = view.base();
+        if base.focus != Focus::Middle || base.paging || !base.mid.at_end() {
+            return;
+        }
+        if let Some(job) = view.next_page() {
+            self.run(job);
         }
     }
 
@@ -487,10 +634,13 @@ impl CloudTab {
         match a {
             Act::None => {}
             Act::Run(job) => self.run(job),
-            Act::Copy(text) => self.copy(&text),
-            Act::Note(n) => self.note = Some(n),
+            Act::Copy(text) => self.copy(&text, &format!("{} bytes", text.len())),
+            Act::Note(n) => {
+                self.error = None;
+                self.note = Some(n)
+            }
             Act::Confirm { msg, job } => {
-                if self.allow_writes {
+                if !job.is_write() || self.allow_writes {
                     self.mode = Mode::Confirm { msg, job };
                 } else {
                     self.error = Some(READ_ONLY.into());
@@ -503,12 +653,22 @@ impl CloudTab {
                     self.error = Some(READ_ONLY.into());
                 }
             }
+            Act::Export(form) => {
+                if self.export_cancel.is_some() {
+                    self.note = Some("an export is running: Esc cancels it".into());
+                } else {
+                    self.mode = Mode::Export(form);
+                }
+            }
         }
     }
 
-    fn copy(&mut self, text: &str) {
+    fn copy(&mut self, text: &str, what: &str) {
         match self.clip.set(text) {
-            Ok(()) => self.note = Some(format!("copied {} bytes", text.len())),
+            Ok(()) => {
+                self.error = None;
+                self.note = Some(format!("copied {what}"))
+            }
             Err(e) => self.error = Some(format!("clipboard: {e}")),
         }
     }
@@ -586,31 +746,70 @@ impl CloudTab {
         }
     }
 
+    fn submit_export(&mut self, form: ExportForm) {
+        let raw = form.path.trim().to_string();
+        if raw.is_empty() {
+            self.error = Some("export: a path, please".into());
+            self.mode = Mode::Export(form);
+            return;
+        }
+        let path = export::resolve(&raw, self.ctx.cwd());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.export_cancel = Some(cancel.clone());
+        self.note = Some(format!("exporting to {}...", path.display()));
+        self.run(Job::Export {
+            view: self.view,
+            spec: form.spec(),
+            path,
+            overwrite: false,
+            cancel,
+        });
+    }
+
     fn handle_key(&mut self, key: KeyEvent) {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.normal_key(key),
-            Mode::Filter(mut form) => match form.handle_key(&key) {
-                FormOutcome::Submit => {
-                    let f = form.value(0).to_string();
-                    let a = self.view_mut(self.view).apply_filter(&f);
-                    self.act(a);
-                }
-                FormOutcome::Cancel => {}
-                FormOutcome::Continue => self.mode = Mode::Filter(form),
-            },
             Mode::Form { kind, mut form } => match form.handle_key(&key) {
                 FormOutcome::Submit => self.submit_form(kind, form),
                 FormOutcome::Cancel => self.note = Some("cancelled".into()),
                 FormOutcome::Continue => self.mode = Mode::Form { kind, form },
             },
+            Mode::Export(mut form) => match form.key(&key) {
+                FormKey::Submit => self.submit_export(form),
+                FormKey::Cancel => self.note = Some("cancelled".into()),
+                FormKey::Continue => self.mode = Mode::Export(form),
+            },
             Mode::Confirm { job, .. } => {
                 if key.code == KeyCode::Char('y') {
+                    if let Job::Export { cancel, .. } = &job {
+                        self.export_cancel = Some(cancel.clone());
+                    }
                     self.run(job);
                 } else {
                     self.note = Some("cancelled".into());
                 }
             }
         }
+    }
+
+    /// `Esc` with work running: cancel it. Returns whether it did.
+    fn cancel_running(&mut self) -> bool {
+        if let Some(c) = &self.export_cancel {
+            c.store(true, Ordering::Relaxed);
+            self.note = Some("cancelling the export...".into());
+            return true;
+        }
+        if self.view == ViewId::Valkey && self.valkey.cancel_value_search() {
+            self.note = Some("cancelling the value search...".into());
+            return true;
+        }
+        let base = self.view_mut(self.view).base_mut();
+        if base.load_all {
+            base.load_all = false;
+            self.note = Some("stopped loading pages".into());
+            return true;
+        }
+        false
     }
 
     fn normal_key(&mut self, key: KeyEvent) {
@@ -622,110 +821,230 @@ impl CloudTab {
         }
         let v = self.view;
         let focus = self.view_ref(v).base().focus;
-        let page = |s: &Self| {
-            let b = s.view_ref(v).base();
-            match focus {
-                Focus::List => b.pane.height.max(1) as isize,
-                Focus::Detail => b.detail.as_ref().map_or(1, |d| d.height.max(1)) as isize,
-            }
-        };
-        let mv = |s: &mut Self, d: isize| {
-            let b = s.view_mut(v).base_mut();
-            match (focus, b.detail.as_mut()) {
-                (Focus::Detail, Some(det)) => det.scroll(d),
-                _ => b.pane.move_by(d),
-            }
-        };
+        // A prompt being typed owns every key.
+        if let Some(p) = self.view_mut(v).base_mut().pane_mut(focus)
+            && p.prompt.is_some()
+        {
+            self.prompt_key(key);
+            return;
+        }
+        if focus == Focus::Detail
+            && self
+                .view_ref(v)
+                .base()
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.typing())
+        {
+            self.detail_key(key);
+            return;
+        }
+        if key.code == KeyCode::Esc && self.cancel_running() {
+            return;
+        }
         match key.code {
-            KeyCode::Char(c @ '1'..='3') => self.switch(ViewId::ALL[(c as u8 - b'1') as usize]),
-            KeyCode::Char(']') => self.switch(ViewId::ALL[(v.index() + 1) % 3]),
-            KeyCode::Char('[') => self.switch(ViewId::ALL[(v.index() + 2) % 3]),
-            KeyCode::Char('j') | KeyCode::Down => mv(self, 1),
-            KeyCode::Char('k') | KeyCode::Up => mv(self, -1),
-            KeyCode::PageDown => {
-                let p = page(self);
-                mv(self, p);
+            KeyCode::Char(c @ '1'..='3') => {
+                return self.switch(ViewId::ALL[(c as u8 - b'1') as usize]);
             }
-            KeyCode::PageUp => {
-                let p = page(self);
-                mv(self, -p);
-            }
-            KeyCode::Char('g') | KeyCode::Home => {
-                let b = self.view_mut(v).base_mut();
-                match (focus, b.detail.as_mut()) {
-                    (Focus::Detail, Some(d)) => d.top = 0,
-                    _ => b.pane.home(false),
-                }
-            }
-            KeyCode::Char('G') | KeyCode::End => {
-                let b = self.view_mut(v).base_mut();
-                match (focus, b.detail.as_mut()) {
-                    (Focus::Detail, Some(d)) => d.top = d.doc.lines().saturating_sub(d.height),
-                    _ => b.pane.home(true),
-                }
-            }
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
-                if focus == Focus::List {
-                    let a = self.view_mut(v).open();
-                    self.act(a);
-                }
-            }
-            KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => {
-                if focus == Focus::Detail {
-                    self.view_mut(v).base_mut().focus = Focus::List;
-                } else {
-                    let a = self.view_mut(v).back();
-                    self.act(a);
-                }
-            }
-            KeyCode::Esc => {
-                if focus == Focus::Detail {
-                    self.view_mut(v).base_mut().focus = Focus::List;
-                } else if !self.view_ref(v).filter_value().is_empty() {
-                    let a = self.view_mut(v).apply_filter("");
-                    self.act(a);
-                }
-            }
-            KeyCode::Char('/') => {
-                let title = match v {
-                    ViewId::Valkey => "SCAN MATCH pattern (a word matches *word*)",
-                    _ => "filter the list",
-                };
-                let value = self.view_ref(v).filter_value();
-                self.mode = Mode::Filter(Form::new(title, "apply").field("filter", &value));
-            }
-            KeyCode::Char('y') => {
-                let text = match focus {
-                    Focus::Detail => self
-                        .view_ref(v)
-                        .base()
-                        .detail
-                        .as_ref()
-                        .map(|d| d.doc.text().to_string()),
-                    Focus::List => self.view_ref(v).copy_row(),
-                };
-                match text {
-                    Some(t) => self.copy(&t),
-                    None => self.note = Some("nothing to copy".into()),
-                }
+            KeyCode::Char(']') => return self.move_focus(true),
+            KeyCode::Char('[') => return self.move_focus(false),
+            KeyCode::Char('s') => {
+                let a = self.view_ref(v).export(focus);
+                return self.act(a);
             }
             KeyCode::Char('R') => {
-                let a = self.view_mut(v).refresh();
-                self.act(a);
-            }
-            KeyCode::Char('m') => {
-                let a = self.view_mut(v).more();
-                self.act(a);
+                let a = self.view_mut(v).refresh(focus);
+                return self.act(a);
             }
             KeyCode::Char('D') => {
                 let a = self.view_ref(v).delete();
-                self.act(a);
+                return self.act(a);
             }
             KeyCode::Char('P') => {
                 let a = self.view_ref(v).put();
-                self.act(a);
+                return self.act(a);
+            }
+            KeyCode::Char('?') if v == ViewId::Valkey => {
+                let base = self.valkey.base_mut();
+                base.focus = Focus::Middle;
+                base.mid.prompt = Some((Prompt::Values, String::new()));
+                return;
             }
             _ => {}
+        }
+        match focus {
+            Focus::Detail => self.detail_key(key),
+            f => self.list_key(f, key),
+        }
+    }
+
+    /// `]` / `[`: the next / previous pane (the detail only once open).
+    fn move_focus(&mut self, right: bool) {
+        let base = self.view_mut(self.view).base_mut();
+        let has_detail = base.detail.is_some();
+        base.focus = match (base.focus, right) {
+            (Focus::Left, true) => Focus::Middle,
+            (Focus::Middle, true) if has_detail => Focus::Detail,
+            (Focus::Middle, false) => Focus::Left,
+            (Focus::Detail, false) => Focus::Middle,
+            (f, _) => f,
+        };
+        if let Some(d) = base.detail.as_mut()
+            && base.focus != Focus::Detail
+        {
+            d.view.full = false;
+        }
+    }
+
+    fn list_key(&mut self, f: Focus, key: KeyEvent) {
+        let v = self.view;
+        let page = {
+            let base = self.view_ref(v).base();
+            base.pane(f).map_or(1, |p| p.height.max(1)) as isize
+        };
+        let mv = |s: &mut Self, d: isize| {
+            if let Some(p) = s.view_mut(v).base_mut().pane_mut(f) {
+                p.move_by(d);
+            }
+        };
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => mv(self, 1),
+            KeyCode::Char('k') | KeyCode::Up => mv(self, -1),
+            KeyCode::PageDown => mv(self, page),
+            KeyCode::PageUp => mv(self, -page),
+            KeyCode::Char('g') | KeyCode::Home => {
+                if let Some(p) = self.view_mut(v).base_mut().pane_mut(f) {
+                    p.home(false);
+                }
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                let base = self.view_mut(v).base_mut();
+                if let Some(p) = base.pane_mut(f) {
+                    p.home(true);
+                }
+                if f == Focus::Middle {
+                    base.load_all = true;
+                    base.load_until = base.mid.rows.len() + LOAD_ALL_MAX;
+                    self.continue_load_all(v);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                let a = match f {
+                    Focus::Left => self.view_mut(v).open_left(),
+                    _ => self.view_mut(v).open_mid(),
+                };
+                self.act(a);
+            }
+            KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => {
+                if f == Focus::Middle {
+                    match self.view_mut(v).up_mid() {
+                        Some(a) => self.act(a),
+                        None => self.view_mut(v).base_mut().focus = Focus::Left,
+                    }
+                }
+            }
+            KeyCode::Esc => {
+                let a = self.view_mut(v).clear(f);
+                self.act(a);
+            }
+            KeyCode::Char('/') => {
+                if let Some(p) = self.view_mut(v).base_mut().pane_mut(f) {
+                    let q = p.filter.clone();
+                    p.prompt = Some((Prompt::Filter, q));
+                }
+            }
+            KeyCode::Char('y') => match self.view_ref(v).copy_row(f) {
+                Some(t) => self.copy(&t, &format!("{} bytes", t.len())),
+                None => self.note = Some("nothing to copy".into()),
+            },
+            KeyCode::Char('m') if f == Focus::Middle => match self.view_ref(v).next_page() {
+                Some(job) if !self.view_ref(v).base().paging => self.run(job),
+                Some(_) => {}
+                None => self.note = Some("that is everything".into()),
+            },
+            _ => {}
+        }
+        if f == Focus::Middle
+            && matches!(
+                key.code,
+                KeyCode::Char('j') | KeyCode::Down | KeyCode::PageDown
+            )
+        {
+            self.maybe_more();
+        }
+    }
+
+    /// A key for the focused list's prompt (`/` live filter, `?` values).
+    fn prompt_key(&mut self, key: KeyEvent) {
+        let v = self.view;
+        let f = self.view_ref(v).base().focus;
+        let Some(p) = self.view_mut(v).base_mut().pane_mut(f) else {
+            return;
+        };
+        let Some((kind, mut q)) = p.prompt.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                if kind == Prompt::Filter {
+                    p.set_filter("");
+                    let a = self.view_mut(v).filter_done(f);
+                    self.act(a);
+                }
+            }
+            KeyCode::Enter => match kind {
+                Prompt::Filter => {
+                    let a = self.view_mut(v).filter_done(f);
+                    self.act(a);
+                }
+                Prompt::Values => {
+                    let max = self.value_search_max;
+                    let a = self.valkey.start_value_search(&q, max);
+                    self.act(a);
+                }
+            },
+            KeyCode::Backspace => {
+                q.pop();
+                if kind == Prompt::Filter {
+                    p.set_filter(&q);
+                }
+                p.prompt = Some((kind, q));
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                q.push(c);
+                if kind == Prompt::Filter {
+                    p.set_filter(&q);
+                }
+                p.prompt = Some((kind, q));
+            }
+            _ => p.prompt = Some((kind, q)),
+        }
+    }
+
+    fn detail_key(&mut self, key: KeyEvent) {
+        let v = self.view;
+        let Some(d) = self.view_mut(v).base_mut().detail.as_mut() else {
+            self.view_mut(v).base_mut().focus = Focus::Middle;
+            return;
+        };
+        match d.key(key) {
+            DetailAct::None => {}
+            DetailAct::Back => {
+                d.view.full = false;
+                self.view_mut(v).base_mut().focus = Focus::Middle;
+            }
+            DetailAct::Copy(text, what) => self.copy(&text, &what),
+            DetailAct::Note(n) => {
+                self.error = None;
+                self.note = Some(n)
+            }
+            DetailAct::Error(e) => self.error = Some(e),
+            DetailAct::More(r) => {
+                if self.view_ref(v).base().loading == 0 {
+                    self.note = Some(format!("reading from {}...", jobs::size(r.read)));
+                    self.run(Job::S3Range(r));
+                }
+            }
         }
     }
 
@@ -903,39 +1222,68 @@ impl CloudTab {
             );
             return;
         }
+        let loading = self.view_ref(v).base().loading > 0;
+        let busy = if loading { "  ..." } else { "" };
+        let left_title = format!("{}{busy}", self.view_ref(v).left_title());
+        let mid_title = format!("{}{busy}", self.view_ref(v).mid_title());
+        let mid_hint = self.view_ref(v).mid_hint();
+        let base = self.view_mut(v).base_mut();
+        let focus = base.focus;
+        // `f`: the detail takes the whole body.
+        if let Some(d) = base.detail.as_mut()
+            && d.view.full
+        {
+            d.render(frame, area, focus == Focus::Detail);
+            return;
+        }
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .constraints([
+                Constraint::Percentage(22),
+                Constraint::Percentage(33),
+                Constraint::Percentage(45),
+            ])
             .split(area);
-        let loading = self.view_ref(v).base().loading > 0;
-        let title = format!(
-            "{}{}",
-            self.view_ref(v).list_title(),
-            if loading { "  ..." } else { "" }
-        );
-        let view = self.view_mut(v);
-        let focus = view.base().focus;
-        let base = view.base_mut();
-        base.pane
-            .render(frame, cols[0], &title, focus == Focus::List);
+        base.left
+            .render(frame, cols[0], &left_title, focus == Focus::Left);
+        base.mid
+            .render(frame, cols[1], &mid_title, focus == Focus::Middle);
+        if base.mid.rows.is_empty() && base.mid.prompt.is_none() && cols[1].height > 2 {
+            let r = Rect {
+                x: cols[1].x + 1,
+                y: cols[1].y + 1,
+                width: cols[1].width.saturating_sub(2),
+                height: 1,
+            };
+            let hint = if loading { "loading..." } else { mid_hint };
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    sanitize(hint, 0, r.width as usize),
+                    Style::default().fg(Color::DarkGray),
+                )),
+                r,
+            );
+        }
         match base.detail.as_mut() {
-            Some(d) => d.render(frame, cols[1], focus == Focus::Detail),
+            Some(d) => d.render(frame, cols[2], focus == Focus::Detail),
             None => {
-                let hint = if loading {
-                    "loading..."
-                } else if base.pane.rows.is_empty() {
-                    "(empty)  R re-reads"
+                let hint = if base.mid.rows.is_empty() {
+                    "Enter opens   / filters   R re-reads   F1 keys"
                 } else {
-                    "Enter opens   / filters   R re-reads   ? keys"
+                    "Enter opens   / filters   s exports   F1 keys"
                 };
                 frame.render_widget(
-                    Paragraph::new(Line::styled(hint, Style::default().fg(Color::DarkGray))).block(
+                    Paragraph::new(Line::styled(
+                        sanitize(hint, 0, cols[2].width.saturating_sub(2) as usize),
+                        Style::default().fg(Color::DarkGray),
+                    ))
+                    .block(
                         Block::default()
                             .borders(Borders::ALL)
                             .title(" detail ")
                             .border_style(Style::default().fg(Color::DarkGray)),
                     ),
-                    cols[1],
+                    cols[2],
                 );
             }
         }
@@ -976,7 +1324,8 @@ impl Tab for CloudTab {
         );
         match &self.mode {
             Mode::Normal => {}
-            Mode::Filter(form) | Mode::Form { form, .. } => form.render(frame, rows[1]),
+            Mode::Form { form, .. } => form.render(frame, rows[1]),
+            Mode::Export(form) => form.render(frame, rows[1]),
             Mode::Confirm { msg, .. } => {
                 profile_grid::render_confirm(frame, rows[1], &sanitize(msg, 0, 400))
             }
@@ -986,11 +1335,22 @@ impl Tab for CloudTab {
     fn handle_event(&mut self, event: &Event) {
         match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.handle_key(*k),
-            Event::Paste(text) => {
-                if let Mode::Filter(form) | Mode::Form { form, .. } = &mut self.mode {
-                    form.paste(text);
+            Event::Paste(text) => match &mut self.mode {
+                Mode::Form { form, .. } => form.paste(text),
+                Mode::Export(form) => form.paste(text),
+                _ => {
+                    let f = self.focus();
+                    if let Some(p) = self.view_mut(self.view).base_mut().pane_mut(f)
+                        && let Some((kind, q)) = p.prompt.as_mut()
+                    {
+                        q.push_str(text.lines().next().unwrap_or(""));
+                        if *kind == Prompt::Filter {
+                            let q = q.clone();
+                            p.set_filter(&q);
+                        }
+                    }
                 }
-            }
+            },
             _ => {}
         }
     }
@@ -1014,6 +1374,21 @@ impl Tab for CloudTab {
             self.merge_done(done);
             changed = true;
         }
+        for v in ViewId::ALL {
+            if let Some(r) = self
+                .view_mut(v)
+                .base_mut()
+                .detail
+                .as_mut()
+                .and_then(|d| d.poll())
+            {
+                match r {
+                    Ok(n) => self.note = Some(n),
+                    Err(e) => self.error = Some(e),
+                }
+                changed = true;
+            }
+        }
         // The view in front lists itself once per profile.
         let v = self.view;
         if self.configured(v) {
@@ -1031,6 +1406,7 @@ impl Tab for CloudTab {
 
     fn config_changed(&mut self, config: &Arc<kludge_config::Config>) {
         self.allow_writes = config.cloud.allow_writes;
+        self.value_search_max = config.cloud.value_search_max_keys.max(1);
     }
 
     fn profile_changed(&mut self, name: &str) {
@@ -1042,45 +1418,96 @@ impl Tab for CloudTab {
     }
 
     fn captures_input(&self) -> bool {
-        !matches!(self.mode, Mode::Normal)
+        if !matches!(self.mode, Mode::Normal) {
+            return true;
+        }
+        let base = self.view_ref(self.view).base();
+        base.left.prompt.is_some()
+            || base.mid.prompt.is_some()
+            || base
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.typing() || (d.view.full && base.focus == Focus::Detail))
     }
 
     fn claims_digit_key(&self, c: char) -> bool {
-        matches!(self.mode, Mode::Normal) && matches!(c, '1'..='3')
+        !self.captures_input() && matches!(c, '1'..='3')
+    }
+
+    fn claims_help_key(&self) -> bool {
+        // `?` is the Valkey value search; F1 / `<leader> ?` still help.
+        self.view == ViewId::Valkey
     }
 
     fn help_sections(&self) -> Vec<HelpSection> {
-        vec![HelpSection {
-            title: "Cloud",
-            bindings: vec![
-                (
-                    "1 / 2 / 3",
-                    "Valkey / S3 / DynamoDB view (<leader> N still jumps tabs)",
-                ),
-                ("] / [", "Next / previous view"),
-                (
-                    "j/k  g/G  PgDn/PgUp",
-                    "Move in the list, or scroll the detail",
-                ),
-                (
-                    "Enter / l",
-                    "Open: a key, a bucket / prefix / object, a table / item",
-                ),
-                ("h / Esc", "Back to the list; in the list, up a level"),
-                ("/", "Filter (Valkey: the SCAN MATCH pattern)"),
-                ("y", "Copy the row (list) or the whole value (detail)"),
-                ("R", "Re-read the current level"),
-                ("m", "More: the next SCAN / S3 / DynamoDB page"),
-                (
-                    "D",
-                    "Delete the object / item (needs [cloud] allow_writes; confirms)",
-                ),
-                (
-                    "P",
-                    "Put a local file / an item (needs [cloud] allow_writes; confirms)",
-                ),
-            ],
-        }]
+        vec![
+            HelpSection {
+                title: "Cloud",
+                bindings: vec![
+                    (
+                        "1 / 2 / 3",
+                        "Valkey / S3 / DynamoDB view (<leader> N still jumps tabs)",
+                    ),
+                    ("] / [", "Next / previous pane: left, middle, detail"),
+                    ("j/k  g/G  PgDn/PgUp", "Move in the list, or the detail"),
+                    (
+                        "Enter / l",
+                        "Drill in: a namespace / bucket / table, a prefix, a key / object / item",
+                    ),
+                    (
+                        "h / Backspace",
+                        "Up a level (S3 prefix); at the top, back a pane",
+                    ),
+                    (
+                        "/",
+                        "Filter the list live (Enter keeps, Esc clears); Valkey: Enter also sets SCAN MATCH",
+                    ),
+                    (
+                        "?",
+                        "Valkey: search the listed keys' values (Esc cancels; F1 for help)",
+                    ),
+                    ("G", "Middle: the end, and keep loading pages (Esc stops)"),
+                    (
+                        "m",
+                        "Middle: the next page (also loaded at the end of the list)",
+                    ),
+                    ("y", "Copy the row (list) or the line / V range (detail)"),
+                    (
+                        "s",
+                        "Export what the pane shows (asks for a path and a format)",
+                    ),
+                    ("R", "Re-read the pane's level"),
+                    (
+                        "Esc",
+                        "Cancel a running export / search / load; clear a filter",
+                    ),
+                    (
+                        "D",
+                        "Delete the object / item (needs [cloud] allow_writes; confirms)",
+                    ),
+                    (
+                        "P",
+                        "Put a local file / an item (needs [cloud] allow_writes; confirms)",
+                    ),
+                ],
+            },
+            HelpSection {
+                title: "Cloud detail",
+                bindings: vec![
+                    ("z a/o/c/M/R", "Fold: toggle / open / close / all / none"),
+                    ("/  n / N", "Search the value; next / previous hit"),
+                    ("V  y / Y", "Select lines; copy them / the whole value"),
+                    ("f", "Full size (f / q / Esc back)"),
+                    (".", "JSON path filter (.a.b[0]; . alone clears)"),
+                    ("r", "DynamoDB item: raw attribute-typed JSON / plain"),
+                    ("m", "S3 object: read the next 1 MB"),
+                    (
+                        "h / l  z h / z l",
+                        "Scroll sideways; h at the left edge goes back",
+                    ),
+                ],
+            },
+        ]
     }
 
     fn chat_context(&self) -> Option<ChatContext> {

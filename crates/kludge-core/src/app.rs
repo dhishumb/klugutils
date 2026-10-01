@@ -1707,6 +1707,11 @@ impl App {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
             _ if modified => self.keymap_or_tab(key, evt),
+            // A tab can take a plain `?` (Cloud's Valkey value search);
+            // F1 / `<leader> ?` still open help.
+            KeyCode::Char('?') if self.tabs[self.active].claims_help_key() => {
+                self.tabs[self.active].handle_event(evt)
+            }
             KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('~') => self.set_process_open(true),
             KeyCode::Char('q') => self.quit = true,
@@ -4118,17 +4123,46 @@ mod glyph_guard_tests {
             let buf = settle(&mut app, 3, |t| t.contains("set CLOUD_ROLE in the profile"));
             out.push(("cloud:login-command-missing-input".into(), buf));
 
+            // Three panes per view: every pane focused, the prompts, the
+            // value search, the detail's states, the export chooser, an
+            // overwrite confirm, the write confirm and put form.
             let _mocks = install(&mut app, configured_env("dev"), true);
             press(&mut app, KeyCode::Char('1'), NONE);
-            let _ = settle(&mut app, 3, |t| t.contains("keys  match *  6"));
+            out.push((
+                "cloud:valkey-middle".into(),
+                settle(&mut app, 3, |t| t.contains("zset  ttl 90s")),
+            ));
+            press(&mut app, KeyCode::Char('['), NONE);
+            out.push(("cloud:valkey-left".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Char(']'), NONE);
             press(&mut app, KeyCode::Char('j'), NONE);
             press(&mut app, KeyCode::Enter, NONE);
-            let buf = settle(&mut app, 3, |t| t.contains("role = admin"));
+            let buf = settle(&mut app, 3, |t| t.contains("\"role\": \"admin\""));
             out.push(("cloud:valkey".into(), buf));
             press(&mut app, KeyCode::Char('h'), NONE);
             press(&mut app, KeyCode::Char('/'), NONE);
             type_str(&mut app, "user");
-            out.push(("cloud:valkey-filter-form".into(), snapshot(&mut app, W, H)));
+            out.push((
+                "cloud:valkey-filter-prompt".into(),
+                snapshot(&mut app, W, H),
+            ));
+            press(&mut app, KeyCode::Esc, NONE);
+            // `?` is the tab's here (the value search), not help.
+            press(&mut app, KeyCode::Char('?'), NONE);
+            assert!(app.help.is_none(), "? is the Valkey value search");
+            type_str(&mut app, "ada");
+            out.push(("cloud:valkey-value-prompt".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Enter, NONE);
+            let buf = settle(&mut app, 3, |t| t.contains("?ada: 3 hits"));
+            assert!(
+                screen_text(&buf).contains("3 hit(s) in 6/6 key(s)"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:valkey-value-hits".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('s'), NONE);
+            out.push(("cloud:valkey-export-form".into(), snapshot(&mut app, W, H)));
             press(&mut app, KeyCode::Esc, NONE);
             press(&mut app, KeyCode::Char('2'), NONE);
             out.push((
@@ -4141,7 +4175,38 @@ mod glyph_guard_tests {
             type_str(&mut app, "j\n");
             let buf = settle(&mut app, 3, |t| t.contains("\"level\": \"info\""));
             out.push(("cloud:s3-object".into(), buf));
-            press(&mut app, KeyCode::Char('h'), NONE);
+            type_str(&mut app, "zM");
+            out.push(("cloud:s3-object-folded".into(), snapshot(&mut app, W, H)));
+            type_str(&mut app, "/level\n");
+            out.push(("cloud:s3-object-search".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Char('.'), NONE);
+            out.push((
+                "cloud:s3-object-path-prompt".into(),
+                snapshot(&mut app, W, H),
+            ));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('f'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("full size: f back"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:s3-object-full".into(), buf));
+            press(&mut app, KeyCode::Char('f'), NONE);
+            // Export the body twice: the second asks before overwriting.
+            press(&mut app, KeyCode::Char('s'), NONE);
+            out.push(("cloud:s3-export-form".into(), snapshot(&mut app, W, H)));
+            press(&mut app, KeyCode::Enter, NONE);
+            let _ = settle(&mut app, 3, |_| dir.join("config.json").exists());
+            let _ = settle(&mut app, 1, |t| t.contains("exported 1 object"));
+            press(&mut app, KeyCode::Char('s'), NONE);
+            press(&mut app, KeyCode::Enter, NONE);
+            let buf = settle(&mut app, 3, |t| t.contains("exists: overwrite it?"));
+            out.push(("cloud:s3-overwrite-confirm".into(), buf));
+            press(&mut app, KeyCode::Char('n'), NONE);
+            let _ = std::fs::remove_file(dir.join("config.json"));
+            press(&mut app, KeyCode::Char('['), NONE);
             press(&mut app, KeyCode::Char('D'), NONE);
             let buf = snapshot(&mut app, W, H);
             assert!(
@@ -4149,7 +4214,7 @@ mod glyph_guard_tests {
                 "{}",
                 screen_text(&buf)
             );
-            out.push(("cloud:s3-delete-confirm-form".into(), buf));
+            out.push(("cloud:s3-delete-confirm".into(), buf));
             press(&mut app, KeyCode::Char('n'), NONE);
             press(&mut app, KeyCode::Char('P'), NONE);
             out.push(("cloud:s3-put-form".into(), snapshot(&mut app, W, H)));
@@ -4162,6 +4227,15 @@ mod glyph_guard_tests {
             type_str(&mut app, "j\n");
             let buf = settle(&mut app, 3, |t| t.contains("users  3"));
             out.push(("cloud:dynamo-items".into(), buf));
+            press(&mut app, KeyCode::Char('s'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("< jsonl >"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:dynamo-export-form".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
             press(&mut app, KeyCode::Enter, NONE);
             let buf = snapshot(&mut app, W, H);
             assert!(
@@ -4170,6 +4244,14 @@ mod glyph_guard_tests {
                 screen_text(&buf)
             );
             out.push(("cloud:dynamo-item".into(), buf));
+            press(&mut app, KeyCode::Char('r'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("\"S\": \"Ada\""),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:dynamo-item-raw".into(), buf));
             for (name, buf) in out.iter().filter(|(n, _)| n.starts_with("cloud:")) {
                 assert!(
                     !screen_text(buf).contains("mock-secret-do-not-show"),

@@ -22,88 +22,9 @@
 
 use serde_json::Value;
 
-/// One segment of a JSON path.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Seg {
-    Key(String),
-    Index(usize),
-}
-
-/// Parse a path like `.data.items[0]["a b"]` (a leading `.` optional).
-pub(crate) fn parse_path(p: &str) -> Result<Vec<Seg>, String> {
-    let b = p.as_bytes();
-    let mut i = 0;
-    let mut out = Vec::new();
-    while i < b.len() {
-        match b[i] {
-            b'.' => {
-                i += 1;
-                let start = i;
-                while i < b.len() && b[i] != b'.' && b[i] != b'[' {
-                    i += 1;
-                }
-                if i > start {
-                    out.push(Seg::Key(p[start..i].to_string()));
-                } else if i < b.len() && b[i] != b'[' {
-                    return Err(format!("empty key at {start}"));
-                }
-            }
-            b'[' => {
-                i += 1;
-                if i < b.len() && b[i] == b'"' {
-                    let mut key = String::new();
-                    i += 1;
-                    loop {
-                        match b.get(i) {
-                            None => return Err("unclosed \" in [\"...\"]".into()),
-                            Some(b'\\') if i + 1 < b.len() => {
-                                key.push(b[i + 1] as char);
-                                i += 2;
-                            }
-                            Some(b'"') => {
-                                i += 1;
-                                break;
-                            }
-                            Some(_) => {
-                                let ch = p[i..].chars().next().unwrap_or(' ');
-                                key.push(ch);
-                                i += ch.len_utf8();
-                            }
-                        }
-                    }
-                    if b.get(i) != Some(&b']') {
-                        return Err("expected ] after the key".into());
-                    }
-                    i += 1;
-                    out.push(Seg::Key(key));
-                } else {
-                    let start = i;
-                    while i < b.len() && b[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    if i == start || b.get(i) != Some(&b']') {
-                        return Err(format!("expected [N] at {}", start - 1));
-                    }
-                    let n = p[start..i]
-                        .parse()
-                        .map_err(|_| "index too big".to_string())?;
-                    i += 1;
-                    out.push(Seg::Index(n));
-                }
-            }
-            _ if i == 0 => {
-                // `items[0]` without the leading dot.
-                let start = i;
-                while i < b.len() && b[i] != b'.' && b[i] != b'[' {
-                    i += 1;
-                }
-                out.push(Seg::Key(p[start..i].to_string()));
-            }
-            c => return Err(format!("unexpected `{}` at {i}", c as char)),
-        }
-    }
-    Ok(out)
-}
+/// Paths (`.data.items[0]["a b"]`) parse in `kludge_buffer::json`, shared
+/// with the response filter and the Cloud tab.
+pub(crate) use kludge_buffer::json::{Seg, parse_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {

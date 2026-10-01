@@ -1,13 +1,17 @@
-//! S3: buckets, then a bucket's prefixes (`dir/`) and objects under the
-//! current prefix; `Enter` descends or opens, `h` goes up. The detail
-//! is an object's metadata and the first MB of its body.
+//! S3: buckets on the left; the bucket's prefixes (`dir/`) and objects
+//! under the current prefix in the middle (`Enter` descends, `h` /
+//! `Backspace` goes up a prefix and, at the bucket's root, to the left
+//! pane; the parent's cursor and scroll come back); the object on the
+//! right (text and JSON directly, binary as headers and size; the first
+//! 1 MB, `m` for the next range).
 
 use kludge_tab_api::Form;
 
-use super::{Act, Base, Focus, FormKind, View, listed};
+use super::{Act, Base, Focus, FormKind, View, count};
+use crate::detail::Detail;
+use crate::export::{ExportForm, ExportSpec, Pending, file_name};
 use crate::jobs::{self, Job, Outcome, ViewId};
 use crate::s3::{Bucket, ListPage};
-use crate::window::Detail;
 
 /// One row under a prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,75 +20,73 @@ pub enum Entry {
     Object { key: String, size: u64 },
 }
 
-/// Where the list is.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Level {
-    #[default]
-    Buckets,
-    Objects {
-        bucket: String,
-        prefix: String,
-    },
-}
-
 /// The S3 view.
 #[derive(Debug, Default)]
 pub struct S3View {
     pub base: Base,
-    pub level: Level,
     pub buckets: Vec<Bucket>,
+    /// The bucket the middle pane lists.
+    pub bucket: Option<String>,
+    pub prefix: String,
     pub entries: Vec<Entry>,
-    /// The continuation token for `m`.
+    /// The continuation token for the next page.
     pub next: Option<String>,
+    /// Each parent's scroll (`top`) as we descended, innermost last.
+    tops: Vec<usize>,
+    /// After going up: the prefix to put the cursor back on, and the top.
+    reselect: Option<(String, usize)>,
     open_key: Option<(String, String)>,
 }
 
 impl S3View {
-    fn rows_for(page: &ListPage, prefix: &str) -> (Vec<Entry>, Vec<String>) {
+    fn rows_for(page: &ListPage, prefix: &str) -> (Vec<Entry>, Vec<String>, Vec<String>) {
         let mut entries = Vec::new();
         let mut rows = Vec::new();
+        let mut hay = Vec::new();
         for p in &page.prefixes {
+            let name = p.strip_prefix(prefix).unwrap_or(p);
             entries.push(Entry::Prefix(p.clone()));
-            rows.push(p.strip_prefix(prefix).unwrap_or(p).to_string());
+            rows.push(name.to_string());
+            hay.push(name.to_ascii_lowercase());
         }
         for o in &page.objects {
             // The prefix's own placeholder object (`dir/`).
             if o.key == prefix {
                 continue;
             }
+            let name = o.key.strip_prefix(prefix).unwrap_or(&o.key);
             entries.push(Entry::Object {
                 key: o.key.clone(),
                 size: o.size,
             });
-            let name = o.key.strip_prefix(prefix).unwrap_or(&o.key);
-            rows.push(format!("{name:<40} {:>10}", jobs::size(o.size)));
+            rows.push(format!("{name:<32} {:>9}", jobs::size(o.size)));
+            hay.push(name.to_ascii_lowercase());
         }
-        (entries, rows)
+        (entries, rows, hay)
     }
 
-    fn list(&self, token: Option<String>) -> Job {
-        match &self.level {
-            Level::Buckets => Job::S3Buckets,
-            Level::Objects { bucket, prefix } => Job::S3List {
-                bucket: bucket.clone(),
-                prefix: prefix.clone(),
-                token,
-            },
-        }
+    fn list(&self, token: Option<String>) -> Option<Job> {
+        Some(Job::S3List {
+            bucket: self.bucket.clone()?,
+            prefix: self.prefix.clone(),
+            token,
+        })
     }
 
     fn selected(&self) -> Option<&Entry> {
-        self.base.pane.selected().and_then(|i| self.entries.get(i))
+        self.base.mid.selected().and_then(|i| self.entries.get(i))
     }
 
-    fn goto(&mut self, level: Level) -> Act {
-        self.level = level;
+    fn goto(&mut self, bucket: String, prefix: String) -> Act {
+        self.bucket = Some(bucket);
+        self.prefix = prefix;
         self.entries.clear();
         self.next = None;
-        self.base.pane.set_rows(Vec::new(), false);
-        self.base.pane.filter.clear();
-        self.base.detail = None;
-        Act::Run(self.list(None))
+        self.base.mid.set_rows(Vec::new(), false);
+        self.base.mid.filter.clear();
+        self.base.mid.prompt = None;
+        self.base.load_all = false;
+        self.list(None).map_or(Act::None, Act::Run)
     }
 }
 
@@ -100,83 +102,98 @@ impl View for S3View {
     }
 
     fn initial(&mut self) -> Job {
-        self.list(None)
+        Job::S3Buckets
     }
 
-    fn open(&mut self) -> Act {
-        let Some(i) = self.base.pane.selected() else {
+    fn open_left(&mut self) -> Act {
+        let Some(b) = self.base.left.selected().and_then(|i| self.buckets.get(i)) else {
             return Act::None;
         };
-        match &self.level {
-            Level::Buckets => {
-                let bucket = self.buckets[i].name.clone();
-                self.goto(Level::Objects {
-                    bucket,
-                    prefix: String::new(),
-                })
+        let bucket = b.name.clone();
+        self.tops.clear();
+        self.reselect = None;
+        self.base.focus = Focus::Middle;
+        self.goto(bucket, String::new())
+    }
+
+    fn open_mid(&mut self) -> Act {
+        let Some(bucket) = self.bucket.clone() else {
+            return Act::None;
+        };
+        match self.selected().cloned() {
+            Some(Entry::Prefix(p)) => {
+                self.tops.push(self.base.mid.top);
+                self.reselect = None;
+                self.goto(bucket, p)
             }
-            Level::Objects { bucket, .. } => match self.entries.get(i).cloned() {
-                Some(Entry::Prefix(p)) => {
-                    let bucket = bucket.clone();
-                    self.goto(Level::Objects { bucket, prefix: p })
-                }
-                Some(Entry::Object { key, .. }) => {
-                    let bucket = bucket.clone();
-                    self.base.detail = Some(Detail::new(key.clone(), "loading...".into()));
-                    self.base.focus = Focus::Detail;
-                    self.open_key = Some((bucket.clone(), key.clone()));
-                    Act::Run(Job::S3Open { bucket, key })
-                }
+            Some(Entry::Object { key, .. }) => {
+                self.base.detail = Some(Detail::loading(format!("s3://{bucket}/{key}")));
+                self.base.focus = Focus::Detail;
+                self.open_key = Some((bucket.clone(), key.clone()));
+                Act::Run(Job::S3Open { bucket, key })
+            }
+            None => Act::None,
+        }
+    }
+
+    fn up_mid(&mut self) -> Option<Act> {
+        if self.prefix.is_empty() {
+            return None;
+        }
+        let bucket = self.bucket.clone()?;
+        let trimmed = self.prefix.trim_end_matches('/');
+        let up = match trimmed.rfind('/') {
+            Some(i) => trimmed[..=i].to_string(),
+            None => String::new(),
+        };
+        let child = std::mem::take(&mut self.prefix);
+        self.reselect = Some((child, self.tops.pop().unwrap_or(0)));
+        Some(self.goto(bucket, up))
+    }
+
+    fn refresh(&mut self, f: Focus) -> Act {
+        match f {
+            Focus::Left => Act::Run(Job::S3Buckets),
+            Focus::Detail => match &self.open_key {
+                Some((bucket, key)) => Act::Run(Job::S3Open {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                }),
                 None => Act::None,
             },
-        }
-    }
-
-    fn back(&mut self) -> Act {
-        match &self.level {
-            Level::Buckets => Act::None,
-            Level::Objects { bucket, prefix } if prefix.is_empty() => {
-                let _ = bucket;
-                self.goto(Level::Buckets)
-            }
-            Level::Objects { bucket, prefix } => {
-                let trimmed = prefix.trim_end_matches('/');
-                let up = match trimmed.rfind('/') {
-                    Some(i) => trimmed[..=i].to_string(),
-                    None => String::new(),
-                };
-                let bucket = bucket.clone();
-                self.goto(Level::Objects { bucket, prefix: up })
+            Focus::Middle => {
+                self.next = None;
+                self.list(None).map_or(Act::None, Act::Run)
             }
         }
     }
 
-    fn refresh(&mut self) -> Act {
-        self.next = None;
-        Act::Run(self.list(None))
+    fn next_page(&self) -> Option<Job> {
+        let t = self.next.clone()?;
+        self.list(Some(t))
     }
 
-    fn more(&mut self) -> Act {
-        match &self.next {
-            Some(t) => Act::Run(self.list(Some(t.clone()))),
-            None => Act::Note("no more objects".into()),
-        }
-    }
-
-    fn copy_row(&self) -> Option<String> {
-        match (&self.level, self.base.pane.selected()) {
-            (Level::Buckets, Some(i)) => self.buckets.get(i).map(|b| b.name.clone()),
-            (Level::Objects { bucket, .. }, Some(_)) => self.selected().map(|e| match e {
-                Entry::Prefix(p) => format!("s3://{bucket}/{p}"),
-                Entry::Object { key, .. } => format!("s3://{bucket}/{key}"),
-            }),
-            _ => None,
+    fn copy_row(&self, f: Focus) -> Option<String> {
+        match f {
+            Focus::Left => self
+                .base
+                .left
+                .selected()
+                .and_then(|i| self.buckets.get(i))
+                .map(|b| b.name.clone()),
+            _ => {
+                let bucket = self.bucket.as_ref()?;
+                self.selected().map(|e| match e {
+                    Entry::Prefix(p) => format!("s3://{bucket}/{p}"),
+                    Entry::Object { key, .. } => format!("s3://{bucket}/{key}"),
+                })
+            }
         }
     }
 
     fn delete(&self) -> Act {
-        match (&self.level, self.selected()) {
-            (Level::Objects { bucket, .. }, Some(Entry::Object { key, .. })) => Act::Confirm {
+        match (&self.bucket, self.selected()) {
+            (Some(bucket), Some(Entry::Object { key, .. })) => Act::Confirm {
                 msg: format!("delete s3://{bucket}/{key}?"),
                 job: Job::S3Delete {
                     bucket: bucket.clone(),
@@ -188,79 +205,149 @@ impl View for S3View {
     }
 
     fn put(&self) -> Act {
-        match &self.level {
-            Level::Objects { bucket, prefix } => Act::Form {
+        match &self.bucket {
+            Some(bucket) => Act::Form {
                 kind: FormKind::S3Put {
                     bucket: bucket.clone(),
                 },
                 form: Form::new(format!("put a local file into s3://{bucket}/"), "put")
                     .field("file", "")
-                    .field("key", prefix),
+                    .field("key", &self.prefix),
             },
-            Level::Buckets => Act::Note("P puts a file: open a bucket first".into()),
+            None => Act::Note("P puts a file: open a bucket first".into()),
         }
     }
 
-    fn merge(&mut self, o: Outcome) {
+    fn export(&self, f: Focus) -> Act {
+        match f {
+            Focus::Detail => match &self.open_key {
+                Some((bucket, key)) => {
+                    let name = key.rsplit('/').next().unwrap_or(key);
+                    Act::Export(ExportForm::new(
+                        format!("export s3://{bucket}/{key} (the whole body)"),
+                        &file_name(name),
+                        Pending::Fixed(ExportSpec::S3Object {
+                            bucket: bucket.clone(),
+                            key: key.clone(),
+                        }),
+                    ))
+                }
+                None => Act::None,
+            },
+            Focus::Middle => match &self.bucket {
+                Some(bucket) => Act::Export(ExportForm::new(
+                    format!("export the listing of s3://{bucket}/{} as CSV", self.prefix),
+                    &format!("{}.csv", file_name(&format!("{bucket}/{}", self.prefix))),
+                    Pending::Fixed(ExportSpec::S3Listing {
+                        bucket: bucket.clone(),
+                        prefix: self.prefix.clone(),
+                        filter: self.base.mid.filter.clone(),
+                    }),
+                )),
+                None => Act::Note("s exports a listing: open a bucket first".into()),
+            },
+            Focus::Left => {
+                Act::Note("s exports a prefix listing (middle) or an object (detail)".into())
+            }
+        }
+    }
+
+    fn merge(&mut self, o: Outcome) -> Act {
         match o {
-            Outcome::S3Buckets(b) if self.level == Level::Buckets => {
+            Outcome::S3Buckets(b) => {
                 let rows = b
                     .iter()
-                    .map(|b| format!("{:<40} {}", b.name, b.created.get(..10).unwrap_or("")))
+                    .map(|b| format!("{:<24} {}", b.name, b.created.get(..10).unwrap_or("")))
                     .collect();
+                let hay = b.iter().map(|b| b.name.to_ascii_lowercase()).collect();
                 self.buckets = b;
-                listed(&mut self.base, rows);
+                self.base.left.set_rows_with(rows, hay, true);
+                self.base.loaded = true;
             }
             Outcome::S3List {
                 bucket,
                 prefix,
                 page,
                 append,
-            } if self.level
-                == (Level::Objects {
-                    bucket: bucket.clone(),
-                    prefix: prefix.clone(),
-                }) =>
-            {
-                let (entries, rows) = Self::rows_for(&page, &prefix);
+            } if self.bucket.as_deref() == Some(bucket.as_str()) && prefix == self.prefix => {
+                let (entries, rows, hay) = Self::rows_for(&page, &prefix);
                 self.next = page.next;
                 if append {
                     self.entries.extend(entries);
-                    self.base.pane.extend(rows);
+                    self.base.mid.extend_with(rows, hay);
                 } else {
                     self.entries = entries;
-                    listed(&mut self.base, rows);
+                    self.base.mid.set_rows_with(rows, hay, false);
+                    if let Some((child, top)) = self.reselect.take()
+                        && let Some(i) = self
+                            .entries
+                            .iter()
+                            .position(|e| *e == Entry::Prefix(child.clone()))
+                    {
+                        self.base.mid.select_row(i);
+                        self.base.mid.top = top.min(self.base.mid.cursor);
+                    }
                 }
             }
-            Outcome::S3Object { bucket, key, text }
-                if self.open_key.as_ref() == Some(&(bucket.clone(), key.clone())) =>
-            {
-                self.base.detail = Some(Detail::new(format!("s3://{bucket}/{key}"), text));
+            Outcome::S3Object {
+                bucket,
+                key,
+                meta,
+                doc,
+                ranged,
+            } if self.open_key.as_ref() == Some(&(bucket.clone(), key.clone())) => {
+                match self.base.detail.as_mut() {
+                    // The next range: same pane, more text.
+                    Some(d) if meta.is_empty() && d.ranged.is_some() => {
+                        d.replace(doc);
+                        d.ranged = ranged;
+                    }
+                    _ => {
+                        let full = self.base.detail.as_ref().is_some_and(|d| d.view.full);
+                        let mut d =
+                            Detail::with_arc(format!("s3://{bucket}/{key}"), Some(meta), doc);
+                        d.view.full = full;
+                        d.ranged = ranged;
+                        self.base.detail = Some(d);
+                    }
+                }
             }
             _ => {}
         }
+        Act::None
     }
 
-    fn list_title(&self) -> String {
-        let more = if self.next.is_some() {
-            "+ (m more)"
+    fn left_title(&self) -> String {
+        format!("buckets  {}", self.buckets.len())
+    }
+
+    fn mid_title(&self) -> String {
+        match &self.bucket {
+            None => "objects".into(),
+            Some(b) => format!(
+                "s3://{b}/{}  {}",
+                self.prefix,
+                count(self.entries.len(), self.next.is_some())
+            ),
+        }
+    }
+
+    fn mid_hint(&self) -> &'static str {
+        if self.bucket.is_none() {
+            "Enter on a bucket lists it here"
         } else {
-            ""
-        };
-        match &self.level {
-            Level::Buckets => format!("buckets  {}", self.buckets.len()),
-            Level::Objects { bucket, prefix } => {
-                format!("s3://{bucket}/{prefix}  {}{more}", self.entries.len())
-            }
+            "(empty)  R re-reads"
         }
     }
 
     fn summary(&self) -> String {
-        match &self.level {
-            Level::Buckets => format!("S3: {} buckets", self.buckets.len()),
-            Level::Objects { bucket, prefix } => {
-                format!("S3: s3://{bucket}/{prefix}, {} entries", self.entries.len())
-            }
+        match &self.bucket {
+            None => format!("S3: {} buckets", self.buckets.len()),
+            Some(b) => format!(
+                "S3: s3://{b}/{}, {} entries",
+                self.prefix,
+                self.entries.len()
+            ),
         }
     }
 }

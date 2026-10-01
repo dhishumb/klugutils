@@ -351,7 +351,7 @@ codec carries every modifier, and the `keymaps` document accepts `alt+` /
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
-| `?`            | Searchable keybinding modal (categories · fuzzy · semantic) |
+| `?`            | Searchable keybinding modal (categories · fuzzy · semantic); a tab may claim a plain `?` (`Tab::claims_help_key`: Cloud's Valkey value search) |
 | `F1`           | Same modal — works from input-capturing tabs, where a bare `?` is typed |
 | `<leader> ?`   | Same modal — the chord the editor answers too |
 | `q`            | Quit (when chat not focused)            |

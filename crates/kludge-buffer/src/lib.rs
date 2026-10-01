@@ -6,6 +6,8 @@
 mod buffer;
 pub mod decorations;
 pub mod folds;
+pub mod json;
+pub mod json_view;
 pub mod shared;
 pub mod syntax;
 mod syntax_overlay;

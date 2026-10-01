@@ -13,181 +13,38 @@
 //! editor's `kludge_buffer::folds::FoldState`, so `za` / `zM` / `zR` mean
 //! the same), the `V` anchor, the search and whether the view is full
 //! size (`f`).
+//!
+//! The model (`RespDoc` = `kludge_buffer::json_view::JsonDoc`, the
+//! `DocView` inside `RespView`) and the row painter are shared with the
+//! Cloud tab's detail pane; the keys below stay here.
 
-use std::cell::Cell;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use kludge_buffer::folds::{FoldSource, FoldState, HiddenRows};
 use kludge_tab_api::{Form, FormOutcome, TabAction};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
 
-use crate::{HttpTab, Pane, RESPONSE_TABS, ResponseState, StatusKind, json, pane_colors};
+use crate::{HttpTab, Pane, RESPONSE_TABS, ResponseState, StatusKind, pane_colors};
 
-/// At most this many search hits are kept (the count says `10000+`).
-const MAX_HITS: usize = 10_000;
+use kludge_buffer::json_view::DocView;
+pub(crate) use kludge_buffer::json_view::MAX_HITS;
 
-/// A response body laid out for the view.
-#[derive(Clone)]
-pub(crate) struct RespDoc {
-    /// What is shown: the pretty JSON, or the body as received.
-    pub text: String,
-    /// Byte offset of each line's start in `text`.
-    pub starts: Vec<u32>,
-    /// JSON object / array folds, sorted by header row.
-    pub folds: Vec<kludge_buffer::folds::FoldRange>,
-    /// The body is JSON (pretty-printed, coloured, foldable).
-    pub json: bool,
-    /// The grammar / file extension for `o` and `s`.
-    pub ext: &'static str,
-}
+/// A response body laid out for the view: the shared
+/// `kludge_buffer::json_view::JsonDoc` (the Cloud tab's detail uses it too).
+pub(crate) type RespDoc = kludge_buffer::json_view::JsonDoc;
 
-impl RespDoc {
-    /// Lay out `body`: pretty JSON when the content type says JSON or
-    /// the body looks like it (and parses), else the text as it came.
-    pub(crate) fn build(body: &str, headers: &[(String, String)]) -> Self {
-        let ct = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.to_ascii_lowercase())
-            .unwrap_or_default();
-        let looks_json = matches!(body.trim_start().as_bytes().first(), Some(b'{' | b'['));
-        if (ct.contains("json") || looks_json)
-            && let Some(p) = json::pretty(body)
-        {
-            return Self {
-                text: p.text,
-                starts: p.starts,
-                folds: p.folds,
-                json: true,
-                ext: "json",
-            };
-        }
-        let ext = if ct.contains("json") {
-            "json"
-        } else if ct.contains("xml") {
-            "xml"
-        } else if ct.contains("html") {
-            "html"
-        } else if ct.contains("javascript") {
-            "js"
-        } else if ct.contains("yaml") {
-            "yaml"
-        } else {
-            "txt"
-        };
-        Self {
-            text: body.to_string(),
-            starts: json::line_starts(body),
-            folds: Vec::new(),
-            json: false,
-            ext,
-        }
-    }
-
-    /// An empty body that a stream appends to (`ext` for `o` / `s`).
-    pub(crate) fn empty(ext: &'static str) -> Self {
-        Self {
-            text: String::new(),
-            starts: vec![0],
-            folds: Vec::new(),
-            json: false,
-            ext,
-        }
-    }
-
-    /// Append streamed `text` (no re-layout). Returns how many lines it
-    /// completed that start with `data:` (SSE events).
-    pub(crate) fn append(&mut self, text: &str) -> usize {
-        let base = self.text.len();
-        self.text.push_str(text);
-        let mut events = 0;
-        for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                let start = self.starts.last().copied().unwrap_or(0) as usize;
-                if self.text[start..].starts_with("data:") {
-                    events += 1;
-                }
-                self.starts.push((base + i + 1) as u32);
-            }
-        }
-        events
-    }
-
-    /// Number of lines.
-    pub(crate) fn lines(&self) -> usize {
-        self.starts.len()
-    }
-
-    /// Line `i` without its `\n` / `\r\n`.
-    pub(crate) fn line(&self, i: usize) -> &str {
-        let Some(&s) = self.starts.get(i) else {
-            return "";
-        };
-        let e = self
-            .starts
-            .get(i + 1)
-            .map(|&e| e as usize - 1)
-            .unwrap_or(self.text.len());
-        let l = &self.text[s as usize..e.max(s as usize)];
-        l.strip_suffix('\r').unwrap_or(l)
-    }
-
-    /// The line holding byte `off`.
-    pub(crate) fn line_of(&self, off: usize) -> usize {
-        self.starts
-            .partition_point(|&s| s as usize <= off)
-            .saturating_sub(1)
-    }
-
-    /// Lines `from..=to` joined with `\n`.
-    pub(crate) fn span_text(&self, from: usize, to: usize) -> String {
-        let to = to.min(self.lines().saturating_sub(1));
-        let s = self.starts.get(from).copied().unwrap_or(0) as usize;
-        let e = self
-            .starts
-            .get(to + 1)
-            .map(|&e| e as usize - 1)
-            .unwrap_or(self.text.len());
-        self.text[s..e.max(s)].replace("\r\n", "\n")
-    }
-}
-
-/// A `/` search over the whole body.
-#[derive(Clone, Default)]
-pub(crate) struct Search {
-    pub query: String,
-    /// Byte offsets of the hits in `RespDoc::text`, ascending.
-    pub hits: Vec<u32>,
-    pub current: usize,
-}
-
-/// What a `RespView` shows and where, per request tab.
+/// What a `RespView` shows and where, per request tab: the shared
+/// `DocView` (cursor, folds, search, `V`, `f`, the `/` input; `Deref`s to
+/// it) plus the HTTP-only tools.
 #[derive(Default)]
 pub(crate) struct RespView {
-    pub cursor: usize,
-    pub top: usize,
-    pub hscroll: usize,
-    pub folds: FoldState,
-    hidden: HiddenRows,
-    pub anchor: Option<usize>,
-    pub search: Option<Search>,
-    /// A `/` query being typed.
-    pub input: Option<String>,
-    /// `f`: the response takes the whole tab.
-    pub full: bool,
-    /// `z` (folds) or `y` (`yh` = headers) waiting for its second key.
-    pub pending: Option<char>,
-    /// Text rows the last frame had.
-    pub height: usize,
-    /// Rows the last frame built (test hook: never more than the window).
-    pub built: Cell<usize>,
+    pub core: DocView,
     /// `.`: a JSON path being typed.
     pub filter_input: Option<String>,
     /// The `.` filter in force (its body replaces the response's).
@@ -196,267 +53,27 @@ pub(crate) struct RespView {
     pub diff: Option<crate::resp_tools::DiffView>,
 }
 
+impl std::ops::Deref for RespView {
+    type Target = DocView;
+    fn deref(&self) -> &DocView {
+        &self.core
+    }
+}
+
+impl std::ops::DerefMut for RespView {
+    fn deref_mut(&mut self) -> &mut DocView {
+        &mut self.core
+    }
+}
+
 impl RespView {
     /// A fresh view over `doc`, keeping `full` (a re-send stays full size).
     pub(crate) fn for_doc(doc: &RespDoc, full: bool) -> Self {
-        let mut folds = FoldState::default();
-        folds.set_ranges(doc.folds.clone(), FoldSource::Indent);
         Self {
-            folds,
-            full,
+            core: DocView::for_doc(doc, full),
             ..Self::default()
         }
     }
-
-    fn rehide(&mut self) {
-        self.hidden = self.folds.hidden_rows();
-        self.cursor = self.hidden.snap(self.cursor);
-        self.top = self.hidden.snap(self.top);
-        if let Some(a) = self.anchor {
-            self.anchor = Some(self.hidden.snap(a));
-        }
-    }
-
-    /// Up to `n` visible rows from `top`: `(line, rows hidden under it)`.
-    pub(crate) fn rows(&self, doc: &RespDoc, n: usize) -> Vec<(usize, usize)> {
-        let len = doc.lines();
-        let mut out = Vec::with_capacity(n.min(len));
-        let mut r = self.top.min(len.saturating_sub(1));
-        while out.len() < n && r < len {
-            let hidden = if self.folds.is_closed(r) {
-                self.folds.at_header(r).map_or(0, |f| f.hidden_len())
-            } else {
-                0
-            };
-            out.push((r, hidden));
-            match self.hidden.next_visible(r, false, len) {
-                Some(next) => r = next,
-                None => break,
-            }
-        }
-        self.built.set(out.len());
-        out
-    }
-
-    /// Move the cursor `n` visible rows.
-    pub(crate) fn step(&mut self, doc: &RespDoc, n: usize, up: bool) {
-        self.cursor = self.hidden.step(self.cursor, n, up, doc.lines());
-    }
-
-    /// Keep the cursor inside a `h`-row window.
-    pub(crate) fn scroll_to_cursor(&mut self, doc: &RespDoc, h: usize) {
-        let h = h.max(1);
-        self.height = h;
-        let len = doc.lines();
-        self.cursor = self.cursor.min(len.saturating_sub(1));
-        if self.cursor < self.top {
-            self.top = self.cursor;
-        } else if self.hidden.visible_between(self.top, self.cursor + 1) > h {
-            self.top = self.hidden.step(self.cursor, h - 1, true, len);
-        }
-    }
-
-    /// `za` / `zo` / `zc` on the cursor row, `zM`, `zR`.
-    pub(crate) fn fold(&mut self, how: char) {
-        let at = self.folds.at_header(self.cursor);
-        let inner = at.or_else(|| self.folds.innermost_containing(self.cursor));
-        match how {
-            'M' => self.folds.close_all(),
-            'R' => self.folds.open_all(),
-            'o' => {
-                if let Some(f) = inner {
-                    self.folds.closed.remove(&f.start);
-                }
-            }
-            'c' => {
-                if let Some(f) = self.folds.innermost_open_containing(self.cursor) {
-                    self.folds.closed.insert(f.start);
-                    self.cursor = f.start;
-                }
-            }
-            _ => {
-                if let Some(f) = inner
-                    && !self.folds.closed.remove(&f.start)
-                {
-                    self.folds.closed.insert(f.start);
-                    self.cursor = f.start;
-                }
-            }
-        }
-        self.rehide();
-    }
-
-    /// Run `query` over the whole body; the cursor goes to the first hit
-    /// at or after it. Smart case: a query with a capital is exact.
-    pub(crate) fn search(&mut self, doc: &RespDoc, query: &str) -> Option<(usize, usize)> {
-        self.search = None;
-        if query.is_empty() {
-            return None;
-        }
-        let exact = query.chars().any(|c| c.is_uppercase());
-        let hits: Vec<u32> = if exact {
-            doc.text
-                .match_indices(query)
-                .take(MAX_HITS)
-                .map(|(i, _)| i as u32)
-                .collect()
-        } else {
-            // ASCII lowering keeps every byte offset where it was.
-            let hay = doc.text.to_ascii_lowercase();
-            let q = query.to_ascii_lowercase();
-            hay.match_indices(&q)
-                .take(MAX_HITS)
-                .map(|(i, _)| i as u32)
-                .collect()
-        };
-        let from = doc.starts.get(self.cursor).copied().unwrap_or(0);
-        let current = hits.partition_point(|&h| h < from) % hits.len().max(1);
-        self.search = Some(Search {
-            query: query.to_string(),
-            hits,
-            current,
-        });
-        self.jump_to_hit(doc);
-        self.search_count()
-    }
-
-    /// `n` / `N`.
-    pub(crate) fn next_hit(&mut self, doc: &RespDoc, back: bool) -> Option<(usize, usize)> {
-        let s = self.search.as_mut()?;
-        if s.hits.is_empty() {
-            return self.search_count();
-        }
-        let n = s.hits.len();
-        s.current = if back {
-            (s.current + n - 1) % n
-        } else {
-            (s.current + 1) % n
-        };
-        self.jump_to_hit(doc);
-        self.search_count()
-    }
-
-    fn jump_to_hit(&mut self, doc: &RespDoc) {
-        let Some(s) = &self.search else { return };
-        let Some(&off) = s.hits.get(s.current) else {
-            return;
-        };
-        let line = doc.line_of(off as usize);
-        self.folds.open_containing(line);
-        self.cursor = line;
-        self.rehide();
-        self.cursor = line;
-    }
-
-    /// `(current, total)`, 1-based, while a search is set.
-    pub(crate) fn search_count(&self) -> Option<(usize, usize)> {
-        let s = self.search.as_ref()?;
-        Some(((s.current + 1).min(s.hits.len()), s.hits.len()))
-    }
-
-    /// The lines `y` copies: the `V` range, else the cursor row (the whole
-    /// block when it heads a closed fold).
-    pub(crate) fn yank_range(&self) -> (usize, usize) {
-        if let Some(a) = self.anchor {
-            let (lo, hi) = (a.min(self.cursor), a.max(self.cursor));
-            let hi = match self.folds.at_header(hi) {
-                Some(f) if self.folds.is_closed(hi) => f.end,
-                _ => hi,
-            };
-            return (lo, hi);
-        }
-        match self.folds.at_header(self.cursor) {
-            Some(f) if self.folds.is_closed(self.cursor) => (f.start, f.end),
-            _ => (self.cursor, self.cursor),
-        }
-    }
-}
-
-/// The spans of one JSON display line, coloured by token.
-fn json_segments(line: &str) -> Vec<(usize, usize, Style)> {
-    let b = line.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        let start = i;
-        let style = match c {
-            b'"' => {
-                i += 1;
-                while i < b.len() {
-                    match b[i] {
-                        b'\\' => i += 2,
-                        b'"' => {
-                            i += 1;
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                i = i.min(b.len());
-                let key = line[i..].trim_start().starts_with(':');
-                if key {
-                    Style::default().fg(Color::LightBlue)
-                } else {
-                    Style::default().fg(Color::LightGreen)
-                }
-            }
-            b'-' | b'0'..=b'9' => {
-                while i < b.len() && matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-                {
-                    i += 1;
-                }
-                Style::default().fg(Color::LightYellow)
-            }
-            b't' | b'f' | b'n' => {
-                while i < b.len() && b[i].is_ascii_alphabetic() {
-                    i += 1;
-                }
-                Style::default().fg(Color::LightMagenta)
-            }
-            _ => {
-                i += 1;
-                Style::default().fg(Color::Gray)
-            }
-        };
-        out.push((start, i, style));
-    }
-    out
-}
-
-/// `line`'s segments cut to `width` display columns after skipping
-/// `skip` characters. Tabs show as one space.
-fn cut(
-    line: &str,
-    segs: &[(usize, usize, Style)],
-    skip: usize,
-    width: usize,
-) -> Vec<Span<'static>> {
-    let mut out: Vec<Span<'static>> = Vec::new();
-    let mut col = 0usize;
-    let mut shown = 0usize;
-    for &(s, e, style) in segs {
-        let mut buf = String::new();
-        for ch in line[s..e].chars() {
-            if col < skip {
-                col += 1;
-                continue;
-            }
-            if shown >= width {
-                break;
-            }
-            buf.push(if ch == '\t' { ' ' } else { ch });
-            col += 1;
-            shown += 1;
-        }
-        if !buf.is_empty() {
-            out.push(Span::styled(buf, style));
-        }
-        if shown >= width {
-            break;
-        }
-    }
-    out
 }
 
 impl HttpTab {
@@ -607,9 +224,7 @@ impl HttpTab {
                 view.cursor = 0;
                 view.top = 0;
             }
-            KeyCode::Char('G') | KeyCode::End => {
-                view.cursor = view.hidden.snap(doc.lines().saturating_sub(1));
-            }
+            KeyCode::Char('G') | KeyCode::End => view.to_end(&doc),
             KeyCode::Char('z') => view.pending = Some('z'),
             // Sideways, like `zh` / `zl` (only `]` / `[` leave the pane).
             KeyCode::Char('h') | KeyCode::Left => view.hscroll = view.hscroll.saturating_sub(8),
@@ -800,76 +415,7 @@ impl HttpTab {
         self.resp_view.scroll_to_cursor(doc, h);
         let v = &self.resp_view;
         let width = inner.width as usize;
-        let sel = v.anchor.map(|a| (a.min(v.cursor), a.max(v.cursor)));
-        let (hits, cur_hit, qlen) = match &v.search {
-            Some(s) => (
-                s.hits.as_slice(),
-                s.hits.get(s.current).copied(),
-                s.query.len(),
-            ),
-            None => (&[][..], None, 0),
-        };
-        let mut lines: Vec<Line<'static>> = Vec::with_capacity(h);
-        for (row, hidden) in v.rows(doc, h) {
-            let text = doc.line(row);
-            let base = doc.starts[row] as usize;
-            let first = hits.partition_point(|&o| (o as usize) < base);
-            let in_line: Vec<u32> = hits[first..]
-                .iter()
-                .take_while(|&&o| (o as usize) < base + text.len())
-                .copied()
-                .collect();
-            let segs: Vec<(usize, usize, Style)> = if !in_line.is_empty() {
-                let mut segs = Vec::new();
-                let mut at = 0;
-                for o in in_line {
-                    let s = o as usize - base;
-                    let e = (s + qlen).min(text.len());
-                    if s < at || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
-                        continue;
-                    }
-                    if s > at {
-                        segs.push((at, s, Style::default()));
-                    }
-                    let hl = if Some(o) == cur_hit {
-                        Style::default().fg(Color::Black).bg(Color::LightYellow)
-                    } else {
-                        Style::default().fg(Color::Black).bg(Color::Yellow)
-                    };
-                    segs.push((s, e, hl));
-                    at = e;
-                }
-                if at < text.len() {
-                    segs.push((at, text.len(), Style::default()));
-                }
-                segs
-            } else if doc.json {
-                json_segments(text)
-            } else {
-                vec![(0, text.len(), Style::default())]
-            };
-            let mut spans = cut(text, &segs, v.hscroll, width);
-            if hidden > 0 {
-                spans.push(Span::styled(
-                    format!("  ... {hidden} lines"),
-                    Style::default().fg(Color::DarkGray),
-                ));
-            }
-            let mut line = Line::from(spans);
-            let selected = sel.is_some_and(|(a, b)| a <= row && row <= b);
-            if selected {
-                line = line.style(Style::default().bg(Color::Blue));
-            } else if row == v.cursor && focused {
-                line = line.style(Style::default().add_modifier(Modifier::REVERSED));
-            }
-            lines.push(line);
-        }
-        if doc.text.is_empty() {
-            lines.push(Line::styled(
-                "(empty body)",
-                Style::default().fg(Color::DarkGray).italic(),
-            ));
-        }
+        let lines = v.body_lines(doc, h, width, focused, false);
         let body_area = Rect {
             height: h as u16,
             ..inner

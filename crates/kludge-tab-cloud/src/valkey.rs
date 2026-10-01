@@ -398,39 +398,56 @@ fn show(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
-/// `TYPE` + `TTL` + the read that fits the type, as one detail.
+/// A JSON string literal.
+fn js(b: &[u8]) -> String {
+    serde_json::to_string(&show(b)).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// `TYPE` + `TTL` + the read that fits the type, as one detail. A string
+/// is its text; a collection is JSON in the server's order (a hash an
+/// object, a list an array, a set a sorted array, a zset an array of
+/// `{"member", "score"}`), so the detail viewer folds and filters it.
 pub async fn inspect(kv: &dyn KvBrowser, a: &Access, key: &str) -> CloudResult<KeyDetail> {
     let kind = kv.key_type(a, key).await?;
     let ttl = kv.ttl(a, key).await?;
+    let array = |items: Vec<String>| format!("[{}]", items.join(","));
     let body = match kind.as_str() {
         "string" => kv.get(a, key).await?.map(|b| show(&b)).unwrap_or_default(),
-        "hash" => kv
-            .hgetall(a, key)
-            .await?
-            .iter()
-            .map(|(f, v)| format!("{} = {}", show(f), show(v)))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        "list" => kv
-            .lrange(a, key, 0, RANGE_CAP - 1)
-            .await?
-            .iter()
-            .enumerate()
-            .map(|(i, v)| format!("[{i}] {}", show(v)))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        "set" => {
-            let mut m: Vec<String> = kv.smembers(a, key).await?.iter().map(|v| show(v)).collect();
-            m.sort();
-            m.join("\n")
+        "hash" => {
+            let pairs: Vec<String> = kv
+                .hgetall(a, key)
+                .await?
+                .iter()
+                .map(|(f, v)| format!("{}:{}", js(f), js(v)))
+                .collect();
+            format!("{{{}}}", pairs.join(","))
         }
-        "zset" => kv
-            .zrange(a, key, 0, RANGE_CAP - 1)
-            .await?
-            .iter()
-            .map(|(m, s)| format!("{s}  {}", show(m)))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        "list" => array(
+            kv.lrange(a, key, 0, RANGE_CAP - 1)
+                .await?
+                .iter()
+                .map(|v| js(v))
+                .collect(),
+        ),
+        "set" => {
+            let mut m: Vec<Vec<u8>> = kv.smembers(a, key).await?;
+            m.sort();
+            array(m.iter().map(|v| js(v)).collect())
+        }
+        "zset" => array(
+            kv.zrange(a, key, 0, RANGE_CAP - 1)
+                .await?
+                .iter()
+                .map(|(m, s)| {
+                    // A JSON number as written, else a string (`inf`).
+                    let score = match serde_json::from_str::<serde_json::Number>(s) {
+                        Ok(_) => s.clone(),
+                        Err(_) => serde_json::to_string(s).unwrap_or_default(),
+                    };
+                    format!("{{\"member\":{},\"score\":{score}}}", js(m))
+                })
+                .collect(),
+        ),
         "none" => "(the key is gone)".into(),
         other => format!("({other}: not shown yet)"),
     };
@@ -1007,7 +1024,7 @@ mod tests {
             assert_eq!(d.body, "{\"id\":3}");
             let h = inspect(&kv, &a, "profile:1").await.unwrap();
             assert_eq!(h.kind, "hash");
-            assert_eq!(h.body, "name = Ada\nlang = en");
+            assert_eq!(h.body, r#"{"name":"Ada","lang":"en"}"#);
             let e = kv.info(&a).await.unwrap_err();
             assert!(e.contains("ERR unknown command"), "{e}");
             // Still usable after a server error reply.

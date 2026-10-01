@@ -218,7 +218,10 @@ undoable). JSON fields are checked on `:w` with `json::error_at`
 `{{VAR}}` placeholder makes a body invalid JSON legitimately. A paste
 goes to the buffer.
 
-`json.rs`: `pretty` validates with `serde_json::from_str::<IgnoredAny>`
+`json.rs` is a re-export shim now: the helpers live in
+`kludge_buffer::json` (shared with the Cloud tab's detail pane; the
+path parser `Seg` / `parse_path` moved there too and `asserts.rs`
+re-exports it). `pretty` validates with `serde_json::from_str::<IgnoredAny>`
 and re-indents the source bytes at 2 spaces, emitting the line starts and
 the object / array folds in the same pass. It keeps key order and copies
 numbers as written - `serde_json::to_string_pretty` over a `Value` (no
@@ -228,6 +231,15 @@ ordered input with plain numbers the output equals serde_json's
 used to be `to_string_pretty` (re-sorted); it is `json::pretty` now.
 
 ## Response view (`response.rs`)
+
+The model is shared: `RespDoc` is a type alias for
+`kludge_buffer::json_view::JsonDoc`, and `RespView` wraps the shared
+`DocView` (`core`, `Deref` / `DerefMut` to it) plus the HTTP-only tools
+(`filter_input`, `filter`, `diff`). The row painter is
+`DocView::body_lines` (`ascii = false` here). The keys (`resp_key`)
+stay in this crate - they are tangled with the sub-tabs, streaming,
+diff and curl. The Cloud tab hosts the same model with its own keys
+(`kludge-tab-cloud/src/detail.rs`).
 
 `RespDoc` (in `DoneResponse::doc`, an `Arc`) is built on the send
 worker in `perform_send`: the display text (pretty JSON, or the body as

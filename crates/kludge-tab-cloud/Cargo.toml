@@ -13,6 +13,10 @@ license = "MIT"
 kludge-tab-api = { path = "../kludge-tab-api" }
 kludge-storage = { path = "../kludge-storage" }
 kludge-config  = { path = "../kludge-config" }
+# The detail pane is the HTTP tab's response viewer, shared through
+# `kludge_buffer::json_view` (+ `json`: pretty printer, path lookups).
+# In-repo; already in every build via kludge-core.
+kludge-buffer  = { path = "../kludge-buffer" }
 
 crossterm = "0.29.0"
 ratatui = "0.30.0"

@@ -381,6 +381,14 @@ pub trait Tab {
         false
     }
 
+    /// When true, a plain `?` goes to the tab instead of opening the help
+    /// modal (`F1`, `Alt+?` and `<leader> ?` still open it). The Cloud tab
+    /// claims it in its Valkey view for the value search. Called on the
+    /// key path: no I/O. Default: `false`.
+    fn claims_help_key(&self) -> bool {
+        false
+    }
+
     /// Persist per-session state that a later session in the same place
     /// should find again (the HTTP tab's request strip). Called by the
     /// shell when the session ends. Default: nothing to save.

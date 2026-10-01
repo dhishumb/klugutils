@@ -117,9 +117,12 @@ reorders them):
   range edits, `.env` import / export and a raw `.env` mode; each
   terminal picks its own (`profile:<name>` in the tab bar).
 - **Cloud tab** — browse Valkey (Redis-compatible), S3 and DynamoDB
-  with the active profile's credentials: `SCAN` with a `MATCH`
-  pattern and each key's type / TTL / value; buckets, prefixes and
-  object previews; tables, paged scans and items as JSON. No AWS SDK
+  with the active profile's credentials, three panes per view
+  (namespaces / buckets / tables, then keys / prefixes and objects /
+  items, then the detail): a live `/` filter at every level, Valkey
+  value search, paging with `G`, the HTTP response viewer for values
+  (folds, search, JSON path filter; DynamoDB types unwrapped), and `s`
+  to export objects, items (JSON lines / CSV) and keys. No AWS SDK
   (SigV4 and RESP are built in). Read-only unless `[cloud]
   allow_writes = true`, and every write confirms.
 - **Chat pane** — always-on assistant at the bottom. Pluggable
@@ -1075,12 +1078,15 @@ Detail: [`docs/guides/http.md`](docs/guides/http.md).
 ## Tab 4 — Cloud
 
 Valkey, S3 and DynamoDB (addon, feature `tab-cloud`, default-on). Three
-views - `1` Valkey, `2` S3, `3` DynamoDB (or `]` / `[`; `<leader> N` still
-jumps tabs) - each a list on the left and the selected thing on the
-right, and a status row with the profile, region, credential state
-(`static` / `token 42m left` / `not configured`) and the last error.
-No AWS SDK: S3 and DynamoDB are signed HTTPS (SigV4, built in), Valkey
-is RESP over TCP / TLS. Full guide: [`docs/guides/cloud.md`](docs/guides/cloud.md).
+views - `1` Valkey, `2` S3, `3` DynamoDB (`<leader> N` still jumps tabs) -
+each three panes: the top-level list on the left (Valkey namespaces,
+buckets, tables), the drill-down in the middle (keys with type and TTL,
+prefixes and objects, items), the detail on the right (the HTTP tab's
+response viewer), and a status row with the profile, region,
+credential state (`static` / `token 42m left` / `not configured`) and
+the last note or error. No AWS SDK: S3 and DynamoDB are signed HTTPS
+(SigV4, built in), Valkey is RESP over TCP / TLS. Full guide:
+[`docs/guides/cloud.md`](docs/guides/cloud.md).
 
 It reads the active profile's **env** part (the `http` part is the
 fallback for a key the env part lacks):
@@ -1109,17 +1115,24 @@ nothing written.
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
-| `1` / `2` / `3`, `]` / `[` | Valkey / S3 / DynamoDB view   |
-| `j` / `k`, `g` / `G`, `PgDn` / `PgUp` | Move in the list, or scroll the detail |
-| `Enter` / `l`  | Open: a key; a bucket, prefix or object; a table or item |
-| `h` / `Esc`    | Back to the list; in the list, up a level |
-| `/`            | Filter (Valkey: the `SCAN MATCH` pattern; a bare word is `*word*`) |
-| `y`            | Copy the row, or the whole value from the detail |
-| `R` / `m`      | Re-read the level / the next page       |
+| `1` / `2` / `3` | Valkey / S3 / DynamoDB view            |
+| `]` / `[`      | Next / previous pane (left, middle, detail) |
+| `j` / `k`, `g` / `G`, `PgDn` / `PgUp` | Move in the pane; `G` in the middle keeps loading pages (`Esc` stops) |
+| `Enter` / `l`  | Drill in: a namespace / bucket / table, a prefix, a key / object / item |
+| `h` / `Backspace` | Up a prefix; at the top, back a pane (cursor and scroll kept) |
+| `/`            | Filter live: names, DynamoDB items by any attribute; Valkey `Enter` also sets `SCAN MATCH` |
+| `?`            | Valkey: search the listed keys' values (`[cloud] value_search_max_keys`, 2000; `Esc` cancels; `F1` is help here) |
+| `y` / `Y`      | Copy the row or the line / `V` range; the whole value |
+| `s`            | Export: an object's body; items as JSON lines or CSV; keys as JSON `{key, type, ttl, value}`; a prefix listing as CSV - never over a file without `y` |
+| `R` / `m`      | Re-read the pane / the next page (also at the end of the list) |
 | `D` / `P`      | Delete / put (an S3 object from a local file, a DynamoDB item as JSON) - only with `[cloud] allow_writes = true`, and always `y/n` |
 
-S3 previews read the first 1 MB of an object; every list and body is
-drawn a window at a time, so a 10k-key scan scrolls as fast as ten.
+The detail has the response viewer's keys: `z` folds, `/` + `n` / `N`,
+`V`, `f` full size, `.` JSON path filter, plus `r` (a DynamoDB item as
+stored, `{"S": ..}`) and `m` (an S3 object's next 1 MB; objects open
+with their first 1 MB). Counts read `1000 of ?` until the last page is
+in. Every list and body is drawn a window at a time, so a 10k-key scan
+or a 16 MB object scrolls as fast as ten lines.
 
 ## Tab 5 — Notes
 

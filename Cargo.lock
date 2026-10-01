@@ -3524,6 +3524,8 @@ dependencies = [
  "kludge-tab-api",
  "lsp-types",
  "ratatui",
+ "serde",
+ "serde_json",
  "syntect",
  "two-face",
  "unicode-width",
@@ -3677,6 +3679,7 @@ version = "3.16.0"
 dependencies = [
  "arboard",
  "crossterm",
+ "kludge-buffer",
  "kludge-config",
  "kludge-storage",
  "kludge-tab-api",

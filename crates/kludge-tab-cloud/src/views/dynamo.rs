@@ -1,40 +1,40 @@
-//! DynamoDB: tables, then a table's items (a scan, `m` for the next
-//! page); the detail is the table's description or an item as JSON.
+//! DynamoDB: tables on the left; the open table's items in the middle (a
+//! scan, a page of 1000 at a time, `/` matching any attribute's text);
+//! on the right the table's description, or the selected item as plain
+//! JSON (`{"S": ..}` unwrapped; `r` shows it as stored).
 
+use kludge_buffer::json_view::JsonDoc;
 use kludge_tab_api::Form;
 use serde_json::Value;
 
-use super::{Act, Base, Focus, FormKind, View, listed};
+use super::{Act, Base, Focus, FormKind, View, count};
+use crate::detail::Detail;
 use crate::dynamo::{self, TableDesc};
+use crate::export::{ExportForm, ExportSpec, Pending, file_name};
 use crate::jobs::{Job, Outcome, ViewId};
-use crate::window::Detail;
-
-/// Where the list is.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Level {
-    #[default]
-    Tables,
-    Items {
-        table: String,
-    },
-}
 
 /// The DynamoDB view.
 #[derive(Debug, Default)]
 pub struct DynamoView {
     pub base: Base,
-    pub level: Level,
     pub tables: Vec<String>,
+    /// The table the middle pane lists.
+    pub table: Option<String>,
     pub desc: Option<TableDesc>,
-    /// Items in DynamoDB JSON (parallel to the list rows).
+    /// Items in DynamoDB JSON (parallel to the middle rows).
     pub items: Vec<Value>,
-    /// `LastEvaluatedKey` for `m`.
+    /// `LastEvaluatedKey` for the next page.
     pub next: Option<Value>,
+}
+
+/// `v` as 2-space JSON laid out for the detail.
+fn json_doc(v: &Value) -> JsonDoc {
+    JsonDoc::build(&v.to_string(), &[])
 }
 
 impl DynamoView {
     fn selected_item(&self) -> Option<&Value> {
-        self.base.pane.selected().and_then(|i| self.items.get(i))
+        self.base.mid.selected().and_then(|i| self.items.get(i))
     }
 
     fn keys(&self) -> Vec<(String, String)> {
@@ -44,13 +44,40 @@ impl DynamoView {
             .unwrap_or_default()
     }
 
-    fn show_item(&mut self) {
-        if let Some(item) = self.selected_item() {
-            let plain = dynamo::plain_item(item);
-            let key = dynamo::plain_item(&dynamo::key_of(item, &self.keys()));
-            let text = serde_json::to_string_pretty(&plain).unwrap_or_default();
-            self.base.detail = Some(Detail::new(format!("item {key}"), text));
+    fn show_item(&mut self) -> bool {
+        let Some(item) = self.selected_item() else {
+            return false;
+        };
+        let key = dynamo::plain_item(&dynamo::key_of(item, &self.keys()));
+        let title = format!("item {key}");
+        let full = self.base.detail.as_ref().is_some_and(|d| d.view.full);
+        let raw = self.base.detail.as_ref().is_some_and(|d| d.show_raw);
+        let mut d = Detail::with_doc(
+            title,
+            self.table.as_ref().map(|t| format!("{t}  r: raw / plain")),
+            json_doc(&dynamo::plain_item(item)),
+        )
+        .with_raw(json_doc(item));
+        d.view.full = full;
+        d.show_raw = raw;
+        if raw {
+            d.view = kludge_buffer::json_view::DocView::for_doc(&d.doc(), full);
         }
+        self.base.detail = Some(d);
+        true
+    }
+
+    fn open_table(&mut self, table: String) -> Act {
+        self.table = Some(table.clone());
+        self.items.clear();
+        self.next = None;
+        self.desc = None;
+        self.base.mid.set_rows(Vec::new(), false);
+        self.base.mid.filter.clear();
+        self.base.mid.prompt = None;
+        self.base.load_all = false;
+        self.base.detail = Some(Detail::loading(format!("table {table}")));
+        Act::Run(Job::DdbOpen { table })
     }
 }
 
@@ -66,86 +93,70 @@ impl View for DynamoView {
     }
 
     fn initial(&mut self) -> Job {
-        match &self.level {
-            Level::Tables => Job::DdbTables,
-            Level::Items { table } => Job::DdbOpen {
-                table: table.clone(),
-            },
-        }
+        Job::DdbTables
     }
 
-    fn open(&mut self) -> Act {
-        let Some(i) = self.base.pane.selected() else {
+    fn open_left(&mut self) -> Act {
+        let Some(table) = self
+            .base
+            .left
+            .selected()
+            .and_then(|i| self.tables.get(i).cloned())
+        else {
             return Act::None;
         };
-        match &self.level {
-            Level::Tables => {
-                let table = self.tables[i].clone();
-                self.level = Level::Items {
-                    table: table.clone(),
-                };
-                self.items.clear();
-                self.next = None;
-                self.desc = None;
-                self.base.pane.set_rows(Vec::new(), false);
-                self.base.pane.filter.clear();
-                self.base.detail = Some(Detail::new(format!("table {table}"), "loading...".into()));
-                Act::Run(Job::DdbOpen { table })
-            }
-            Level::Items { .. } => {
-                self.show_item();
-                self.base.focus = Focus::Detail;
-                Act::None
-            }
-        }
+        self.base.focus = Focus::Middle;
+        self.open_table(table)
     }
 
-    fn back(&mut self) -> Act {
-        match self.level {
-            Level::Tables => Act::None,
-            Level::Items { .. } => {
-                self.level = Level::Tables;
-                self.items.clear();
-                self.desc = None;
-                self.next = None;
-                self.base.detail = None;
-                self.base.pane.filter.clear();
-                Act::Run(Job::DdbTables)
+    fn open_mid(&mut self) -> Act {
+        if self.show_item() {
+            self.base.focus = Focus::Detail;
+        }
+        Act::None
+    }
+
+    fn up_mid(&mut self) -> Option<Act> {
+        None
+    }
+
+    fn refresh(&mut self, f: Focus) -> Act {
+        match (f, &self.table) {
+            (Focus::Left, _) | (_, None) => Act::Run(Job::DdbTables),
+            (_, Some(t)) => {
+                let t = t.clone();
+                let cursor = self.base.mid.cursor;
+                let a = self.open_table(t);
+                self.base.mid.cursor = cursor;
+                a
             }
         }
     }
 
-    fn refresh(&mut self) -> Act {
-        Act::Run(self.initial())
+    fn next_page(&self) -> Option<Job> {
+        Some(Job::DdbMore {
+            table: self.table.clone()?,
+            keys: self.keys(),
+            start: self.next.clone()?,
+        })
     }
 
-    fn more(&mut self) -> Act {
-        match (&self.level, &self.next) {
-            (Level::Items { table }, Some(start)) => Act::Run(Job::DdbMore {
-                table: table.clone(),
-                keys: self.keys(),
-                start: start.clone(),
-            }),
-            _ => Act::Note("no more items".into()),
-        }
-    }
-
-    fn copy_row(&self) -> Option<String> {
-        match &self.level {
-            Level::Tables => self
+    fn copy_row(&self, f: Focus) -> Option<String> {
+        match f {
+            Focus::Left => self
                 .base
-                .pane
+                .left
                 .selected()
                 .and_then(|i| self.tables.get(i).cloned()),
-            Level::Items { .. } => self
+            _ => self
                 .selected_item()
                 .map(|i| dynamo::plain_item(i).to_string()),
         }
     }
 
     fn delete(&self) -> Act {
-        match (&self.level, self.selected_item()) {
-            (Level::Items { table }, Some(item)) if self.desc.is_some() => {
+        match (&self.table, self.selected_item()) {
+            (Some(table), Some(item)) if self.desc.is_some() => {
                 let key = dynamo::key_of(item, &self.keys());
                 Act::Confirm {
                     msg: format!("delete item {} from {table}?", dynamo::plain_item(&key)),
@@ -160,8 +171,8 @@ impl View for DynamoView {
     }
 
     fn put(&self) -> Act {
-        match &self.level {
-            Level::Items { table } => {
+        match &self.table {
+            Some(table) => {
                 let prefill = self
                     .selected_item()
                     .map(Value::to_string)
@@ -174,69 +185,103 @@ impl View for DynamoView {
                         .field("item", &prefill),
                 }
             }
-            Level::Tables => Act::Note("P puts an item: open a table first".into()),
+            None => Act::Note("P puts an item: open a table first".into()),
         }
     }
 
-    fn merge(&mut self, o: Outcome) {
+    fn export(&self, f: Focus) -> Act {
+        match (f, &self.table) {
+            (Focus::Detail, _) => match &self.base.detail {
+                Some(d) if !d.loading => Act::Export(ExportForm::new(
+                    format!("export {}", d.title),
+                    "item.json",
+                    Pending::Fixed(ExportSpec::Text {
+                        text: std::sync::Arc::new(d.shown_text()),
+                    }),
+                )),
+                _ => Act::None,
+            },
+            (Focus::Middle, Some(table)) => Act::Export(ExportForm::new(
+                format!("export items of {table}"),
+                &format!("{}.jsonl", file_name(table)),
+                Pending::DdbItems {
+                    table: table.clone(),
+                    keys: self.keys(),
+                    selected: self.selected_item().cloned(),
+                    filter: self.base.mid.filter.clone(),
+                },
+            )),
+            _ => Act::Note("s exports items (middle) or an item (detail)".into()),
+        }
+    }
+
+    fn merge(&mut self, o: Outcome) -> Act {
         match o {
-            Outcome::DdbTables(t) if self.level == Level::Tables => {
+            Outcome::DdbTables(t) => {
                 self.tables = t.names.clone();
-                listed(&mut self.base, t.names);
+                self.base.left.set_rows(t.names, true);
+                self.base.loaded = true;
             }
-            Outcome::DdbTable { desc, page, rows }
-                if self.level
-                    == (Level::Items {
-                        table: desc.name.clone(),
-                    }) =>
-            {
-                let text = serde_json::to_string_pretty(&desc.raw).unwrap_or_default();
+            Outcome::DdbTable {
+                desc,
+                page,
+                rows,
+                hay,
+            } if self.table.as_deref() == Some(desc.name.as_str()) => {
                 let title = format!(
                     "table {} ({}, {} items)",
                     desc.name,
                     desc.status,
                     desc.item_count.map_or("?".into(), |n| n.to_string())
                 );
-                self.base.detail = Some(Detail::new(title, text));
+                if self.base.detail.as_ref().is_none_or(|d| d.loading) {
+                    self.base.detail = Some(Detail::with_doc(title, None, json_doc(&desc.raw)));
+                }
                 self.desc = Some(desc);
                 self.items = page.items;
                 self.next = page.next;
-                listed(&mut self.base, rows);
+                let cursor = self.base.mid.cursor;
+                self.base.mid.set_rows_with(rows, hay, false);
+                self.base.mid.move_by(cursor as isize);
             }
-            Outcome::DdbMore { table, page, rows }
-                if self.level
-                    == (Level::Items {
-                        table: table.clone(),
-                    }) =>
-            {
+            Outcome::DdbMore {
+                table,
+                page,
+                rows,
+                hay,
+            } if self.table.as_deref() == Some(table.as_str()) => {
                 self.items.extend(page.items);
                 self.next = page.next;
-                self.base.pane.extend(rows);
+                self.base.mid.extend_with(rows, hay);
             }
             _ => {}
         }
+        Act::None
     }
 
-    fn list_title(&self) -> String {
-        match &self.level {
-            Level::Tables => format!("tables  {}", self.tables.len()),
-            Level::Items { table } => {
-                let more = if self.next.is_some() {
-                    "+ (m more)"
-                } else {
-                    ""
-                };
-                format!("{table}  {}{more}", self.items.len())
-            }
+    fn left_title(&self) -> String {
+        format!("tables  {}", self.tables.len())
+    }
+
+    fn mid_title(&self) -> String {
+        match &self.table {
+            None => "items".into(),
+            Some(t) => format!("{t}  {}", count(self.items.len(), self.next.is_some())),
+        }
+    }
+
+    fn mid_hint(&self) -> &'static str {
+        if self.table.is_none() {
+            "Enter on a table scans it here"
+        } else {
+            "(no items)  R re-reads"
         }
     }
 
     fn summary(&self) -> String {
-        match &self.level {
-            Level::Tables => format!("DynamoDB: {} tables", self.tables.len()),
-            Level::Items { table } => {
-                format!("DynamoDB: {table}, {} items loaded", self.items.len())
-            }
+        match &self.table {
+            None => format!("DynamoDB: {} tables", self.tables.len()),
+            Some(t) => format!("DynamoDB: {t}, {} items loaded", self.items.len()),
         }
     }
 }

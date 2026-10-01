@@ -76,7 +76,9 @@ no-op.
   change (`R` re-reads either way). Read through `Tab::config_changed`
   (kludge-core calls it once when it builds the tab).
 - `[cloud]` — `allow_writes` (default `false`): the Cloud tab's put /
-  delete (`P` / `D`) run only when on, and confirm even then. Read
+  delete (`P` / `D`) run only when on, and confirm even then;
+  `value_search_max_keys` (default 2000): how many listed keys the
+  Valkey `?` value search reads. Read
   through `Tab::config_changed` (kludge-core calls it once when it
   builds the tab).
 - `[lsp]` — `idle_shutdown_minutes` (10; 0 = never). `LspConfig::

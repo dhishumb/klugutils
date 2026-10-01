@@ -4,6 +4,46 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Cloud: three panes per view.** Left the top-level list (Valkey
+  namespaces such as `user:*`, gathered from the keys seen; S3
+  buckets; DynamoDB tables), middle the drill-down (keys with type and
+  TTL; prefixes and objects; items), right the detail. `[` / `]` move
+  between panes (they no longer switch views - `1` / `2` / `3` do),
+  `Enter` drills in, `h` / `Backspace` steps back up, and each pane
+  keeps its cursor and scroll.
+- **Cloud: `/` filters every level live** - names, S3 prefixes and
+  objects, DynamoDB items by any attribute's text, Valkey keys (with
+  `Enter` also running `SCAN MATCH`, the local filter kept on top).
+- **Cloud: Valkey value search** - `?` reads the values of the listed
+  keys (at most `[cloud] value_search_max_keys = 2000`) on a worker and
+  keeps the keys that contain the text; progress in the status row,
+  `Esc` cancels. `F1` / `<leader> ?` still open help there
+  (`Tab::claims_help_key`).
+- **Cloud: the detail is the HTTP response viewer** - folds, `/` with
+  `n` / `N`, `V` + `y` / `Y`, `f` full size, `.` JSON path filter;
+  DynamoDB items unwrapped from `{"S": ..}` (`r` shows them raw); Valkey
+  collections as JSON; S3 text and JSON directly, binary as headers and
+  size, objects over 1 MB read in 1 MB ranges (`m`).
+- **Cloud: export with `s`** - an object's body; the selected item or
+  every item of the scan as JSON lines or CSV (a small chooser); the
+  listed Valkey keys as JSON `{key, type, ttl, value}` or one key's
+  value; a prefix listing as CSV. On a worker with progress, `Esc`
+  cancels, and an existing file is only overwritten after `y`.
+- **Cloud: pagination** - SCAN cursors, S3 continuation tokens and
+  DynamoDB `LastEvaluatedKey` load the next page at the end of the
+  middle list; `G` keeps loading (`Esc` stops); counts read
+  `1000 of ?` until the end.
+
+### Changed
+
+- The HTTP tab's response model and JSON helpers moved to
+  `kludge-buffer` (`json`, `json_view`), shared with the Cloud tab's
+  detail. No behaviour change.
+
 ## [3.16.0] — 2026-09-30
 
 ### Changed

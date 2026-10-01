@@ -95,6 +95,10 @@ tab crates don't have to learn the whole app shell to compile.
   the tab instead of jumping to tab `c` (`<leader> N` still jumps). The
   Cloud tab claims `1`..`3` (its views) while no popup is up. Called on
   the key path: no I/O. Default `false`.
+- **`Tab::claims_help_key()`** — when true, a plain `?` goes to the tab
+  instead of opening the help modal (`F1`, `Alt+?` and `<leader> ?`
+  still open it). The Cloud tab claims it in its Valkey view (the value
+  search). Called on the key path: no I/O. Default `false`.
 - **`Tab::checkpoint()`** — the session is ending: persist what a later
   session in the same place should find (the HTTP request strip). The
   shell calls it on every tab from `App::checkpoint_session`, before the

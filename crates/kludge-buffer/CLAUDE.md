@@ -438,6 +438,30 @@ closed folds stay. `handle_event` calls `refresh_folds()` first, so a
 Text storage is still edtui's `Vec<Vec<char>>` (4 B per char plus a
 24 B `Vec` header per row) — replacing it is an edtui-level change.
 
+## JSON text and the read-only viewer (`src/json.rs`, `src/json_view.rs`)
+
+Moved here from `kludge-tab-http` so the HTTP response view and the
+Cloud tab's detail pane share one implementation (tab crates can't
+depend on each other, and `kludge-tab-api` can't hold it: the fold
+model is this crate's and this crate depends on `kludge-tab-api`).
+
+- **`json`**: `pretty` (order-preserving 2-space re-indent that also
+  yields line starts and object / array folds in one pass), `error_at`,
+  `line_starts`, the path parser `Seg` / `parse_path` (`.a.b[0]["a
+  b"]`), `value_range` (a value's byte range without a tree) and
+  `Index` (cached child scans for many lookups into one body).
+- **`json_view`**: `JsonDoc` (text, line starts, folds, `json`, `ext`;
+  `build(body, headers)`, `plain`, `append` for streams), `DocView`
+  (cursor, top, hscroll, `FoldState` + `HiddenRows`, `V` anchor,
+  `Search`, the `/` input, `full`, `pending`, `built`) with `rows`,
+  `step`, `to_end`, `scroll_to_cursor`, `fold`, `search` / `next_hit`,
+  `yank_range`, and the painter `body_lines(doc, h, width, focused,
+  ascii)` - only the window's rows are built; `ascii` maps non-ASCII to
+  `?` (the Cloud tab's rule). Key dispatch is the host's.
+- Tests: `json::tests` (the pretty printer against serde_json for
+  ordered input, numbers as written, error positions, `value_range` vs
+  `Index`), `json_view::tests` (folds + search, ASCII cut, the window).
+
 ## Markdown formatter helpers
 
 Pure functions on `Buffer` for the four toggle commands:

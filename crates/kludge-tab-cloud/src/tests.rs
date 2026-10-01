@@ -9,6 +9,8 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use kludge_tab_api::{SessionCtx, Tab};
 use ratatui::{Terminal, backend::TestBackend};
 
+use serde_json::json;
+
 use super::*;
 use crate::mock::{MockKv, MockS3, Mocks, configured_env};
 
@@ -115,26 +117,34 @@ fn three_views_render_with_mocks() {
         s.contains("keys  match *  6") && s.contains("profile:1") && s.contains("user:2"),
         "{s}"
     );
+    // The left pane: namespaces from the keys seen; the middle: type + TTL.
+    assert!(
+        s.contains("namespaces  3") && s.contains("user:*  2") && s.contains("zset  ttl 90s"),
+        "{s}"
+    );
     assert!(
         s.contains("profile:dev") && s.contains("region:us-east-1") && s.contains("read-only"),
         "{s}"
     );
     // Valkey via VALKEY_URL needs no credentials: none were fetched.
     assert!(s.contains("creds:static"), "{s}");
-    // Sorted: leaderboard first. A zset's members with scores.
+    // Sorted: leaderboard first. A zset as JSON members with scores.
+    assert_eq!(t.focus(), Focus::Middle);
     press(&mut t, KeyCode::Enter);
     settle(&mut t);
     let s = screen(&mut t);
     assert!(
-        s.contains("leaderboard (zset, ttl 90s)") && s.contains("42  ada"),
+        s.contains("leaderboard  L1/") && s.contains("\"member\": \"ada\""),
         "{s}"
     );
+    assert_eq!(t.focus(), Focus::Detail);
     press(&mut t, KeyCode::Char('h'));
+    assert_eq!(t.focus(), Focus::Middle, "h at the left edge goes back");
     typ(&mut t, "j\n");
     settle(&mut t);
     let s = screen(&mut t);
     assert!(
-        s.contains("profile:1 (hash, no ttl)") && s.contains("role = admin"),
+        s.contains("hash  no ttl") && s.contains("\"role\": \"admin\""),
         "{s}"
     );
 
@@ -146,6 +156,7 @@ fn three_views_render_with_mocks() {
         s.contains("buckets  2") && s.contains("assets") && s.contains("logs"),
         "{s}"
     );
+    assert_eq!(t.focus(), Focus::Left);
     typ(&mut t, "j\n");
     settle(&mut t);
     let s = screen(&mut t);
@@ -169,7 +180,7 @@ fn three_views_render_with_mocks() {
         s.contains("s3://logs/config.json") && s.contains("\"level\": \"info\""),
         "{s}"
     );
-    assert!(s.contains("type: application/json"), "{s}");
+    assert!(s.contains("application/json"), "{s}");
     assert!(
         t.status_text().contains("creds:static"),
         "{}",
@@ -177,7 +188,7 @@ fn three_views_render_with_mocks() {
     );
 
     // DynamoDB: tables -> users -> an item.
-    press(&mut t, KeyCode::Char(']'));
+    press(&mut t, KeyCode::Char('3'));
     assert_eq!(t.active_view(), ViewId::Dynamo);
     settle(&mut t);
     let s = screen(&mut t);
@@ -199,19 +210,24 @@ fn three_views_render_with_mocks() {
         s.contains("\"name\": \"Ada\"") && s.contains("item {\"pk\":\"user#1\""),
         "{s}"
     );
-    // Back twice: the detail, then the table list.
+    // Back twice: the detail, then the left pane; the lists stay.
     press(&mut t, KeyCode::Char('h'));
     press(&mut t, KeyCode::Char('h'));
-    settle(&mut t);
-    assert!(screen(&mut t).contains("tables  2"));
-    // `[` wraps round.
+    assert_eq!(t.focus(), Focus::Left);
+    let s = screen(&mut t);
+    assert!(s.contains("tables  2") && s.contains("users  3"), "{s}");
+    // `[` / `]` move between panes, never views.
     press(&mut t, KeyCode::Char('['));
-    press(&mut t, KeyCode::Char('['));
-    press(&mut t, KeyCode::Char('['));
-    assert_eq!(t.active_view(), ViewId::Dynamo);
+    assert_eq!((t.active_view(), t.focus()), (ViewId::Dynamo, Focus::Left));
+    press(&mut t, KeyCode::Char(']'));
+    press(&mut t, KeyCode::Char(']'));
+    assert_eq!(
+        (t.active_view(), t.focus()),
+        (ViewId::Dynamo, Focus::Detail)
+    );
     let ctx = t.chat_context().unwrap();
     assert!(
-        ctx.summary.contains("DynamoDB: 2 tables"),
+        ctx.summary.contains("DynamoDB: users, 3 items loaded"),
         "{}",
         ctx.summary
     );
@@ -467,10 +483,10 @@ fn filter_more_and_copy() {
     mocks.s3 = Arc::new(s3);
     let (mut t, clip) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
-    // `/` on Valkey is the server-side MATCH.
+    // `/` on Valkey filters live, and Enter makes it the server's MATCH.
     press(&mut t, KeyCode::Char('/'));
     assert!(t.captures_input());
-    assert!(screen(&mut t).contains("SCAN MATCH pattern"));
+    assert!(screen(&mut t).contains("Enter keep"));
     typ(&mut t, "user\n");
     settle(&mut t);
     let s = screen(&mut t);
@@ -479,15 +495,16 @@ fn filter_more_and_copy() {
         "{s}"
     );
     assert!(calls(&mocks.kv.calls).contains(&"SCAN 0 *user*".to_string()));
-    // `y` on the list copies the key; in the detail the value.
+    // `y` on the list copies the key; in the detail the line, `Y` all.
     press(&mut t, KeyCode::Char('y'));
     assert_eq!(*clip.lock().unwrap(), "user:1");
     press(&mut t, KeyCode::Enter);
     settle(&mut t);
-    press(&mut t, KeyCode::Char('y'));
+    press(&mut t, KeyCode::Char('Y'));
     assert!(clip.lock().unwrap().contains("\"name\": \"Ada\""));
     press(&mut t, KeyCode::Esc);
-    // Esc on the list clears the pattern.
+    assert_eq!(t.focus(), Focus::Middle);
+    // Esc on the list clears the filter and the pattern.
     press(&mut t, KeyCode::Esc);
     settle(&mut t);
     assert!(screen(&mut t).contains("keys  match *  6"));
@@ -497,7 +514,7 @@ fn filter_more_and_copy() {
     typ(&mut t, "j\n");
     settle(&mut t);
     let s = screen(&mut t);
-    assert!(s.contains("s3://logs/  2+ (m more)"), "{s}");
+    assert!(s.contains("s3://logs/  2 of ?"), "{s}");
     press(&mut t, KeyCode::Char('m'));
     settle(&mut t);
     let s = screen(&mut t);
@@ -520,9 +537,17 @@ fn digits_are_claimed_only_outside_popups() {
     assert!(t.claims_digit_key('1') && t.claims_digit_key('3'));
     assert!(!t.claims_digit_key('4'));
     press(&mut t, KeyCode::Char('/'));
-    assert!(!t.claims_digit_key('2'), "a popup captures input instead");
+    assert!(
+        !t.claims_digit_key('2'),
+        "the prompt captures input instead"
+    );
     typ(&mut t, "2");
     assert_eq!(t.active_view(), ViewId::Valkey, "typed into the filter");
+    press(&mut t, KeyCode::Esc);
+    // `?` is the Valkey view's (value search); elsewhere it is help.
+    assert!(t.claims_help_key());
+    press(&mut t, KeyCode::Char('2'));
+    assert!(!t.claims_help_key());
 }
 
 /// The list builds only the rows on screen: 10k keys, a 30-row frame.
@@ -651,5 +676,806 @@ fn a_result_from_before_a_profile_switch_is_dropped() {
             .filter(|c| *c == "ListBuckets")
             .count(),
         2
+    );
+}
+
+// ---------------------------------------------------------------- views
+
+fn wait_until(t: &mut CloudTab, what: &str, ok: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        t.poll();
+        let s = screen(t);
+        if ok(&s) {
+            return s;
+        }
+        assert!(Instant::now() < deadline, "never saw {what}:\n{s}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn s3_with(f: impl FnOnce(&mut MockS3)) -> Mocks {
+    let mut s3 = MockS3::sample();
+    f(&mut s3);
+    Mocks {
+        s3: Arc::new(s3),
+        ..Mocks::sample()
+    }
+}
+
+fn put_object(s3: &mut MockS3, bucket: &str, key: &str, body: &[u8]) {
+    s3.objects
+        .get_mut()
+        .unwrap()
+        .insert((bucket.into(), key.into()), body.to_vec());
+}
+
+/// Plan test 8: three panes per view - `[` / `]` move between them,
+/// `Enter` drills, `Backspace` returns, and each pane keeps its cursor
+/// and scroll.
+#[test]
+fn three_pane_navigation_per_view() {
+    let mocks = s3_with(|s3| {
+        for i in 0..60 {
+            put_object(s3, "logs", &format!("deep/p{i:02}/x"), b"x");
+        }
+    });
+    let (mut t, _) = tab(&mocks, configured_env("dev"));
+    settle(&mut t);
+
+    // S3: logs -> deep/ (60 prefixes) -> p40/ and back.
+    press(&mut t, KeyCode::Char('2'));
+    settle(&mut t);
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    let s = screen(&mut t);
+    // Prefixes first: 2024/, deep/, then the objects.
+    assert!(s.contains("s3://logs/  4"), "{s}");
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    assert!(screen(&mut t).contains("s3://logs/deep/  60"));
+    for _ in 0..40 {
+        press(&mut t, KeyCode::Char('j'));
+    }
+    let s = screen(&mut t);
+    let deep = t.pane_state(Focus::Middle).unwrap();
+    assert_eq!(deep.0, 40);
+    assert!(deep.1 > 0, "scrolled: {deep:?}\n{s}");
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    assert!(screen(&mut t).contains("s3://logs/deep/p40/  1"));
+    press(&mut t, KeyCode::Backspace);
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("s3://logs/deep/  60") && s.contains("p40/"),
+        "{s}"
+    );
+    assert_eq!(
+        t.pane_state(Focus::Middle),
+        Some(deep),
+        "cursor and scroll kept"
+    );
+    press(&mut t, KeyCode::Backspace);
+    settle(&mut t);
+    assert_eq!(t.pane_state(Focus::Middle).unwrap().0, 1, "back on deep/");
+    // At the bucket's root, Backspace is the left pane, cursor on logs.
+    press(&mut t, KeyCode::Backspace);
+    assert_eq!(t.focus(), Focus::Left);
+    assert_eq!(t.pane_state(Focus::Left).unwrap().0, 1);
+    // `]` back to the middle, as it was; no detail yet, so it stays.
+    press(&mut t, KeyCode::Char(']'));
+    press(&mut t, KeyCode::Char(']'));
+    assert_eq!(t.focus(), Focus::Middle);
+    assert_eq!(t.pane_state(Focus::Middle).unwrap().0, 1);
+    // Open an object: the detail; `[` back, `]` forward again.
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    assert_eq!(t.focus(), Focus::Detail);
+    assert!(screen(&mut t).contains("s3://logs/config.json"));
+    press(&mut t, KeyCode::Char('['));
+    assert_eq!(
+        (t.focus(), t.pane_state(Focus::Middle).unwrap().0),
+        (Focus::Middle, 2)
+    );
+    press(&mut t, KeyCode::Char(']'));
+    assert_eq!(t.focus(), Focus::Detail);
+
+    // DynamoDB: users -> the second item -> back; `[` to the tables.
+    press(&mut t, KeyCode::Char('3'));
+    settle(&mut t);
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    typ(&mut t, "j\n");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("item {\"pk\":\"user#2\",\"sk\":\"profile\"}"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Backspace);
+    assert_eq!(
+        (t.focus(), t.pane_state(Focus::Middle).unwrap().0),
+        (Focus::Middle, 1)
+    );
+    press(&mut t, KeyCode::Char('['));
+    assert_eq!(
+        (t.focus(), t.pane_state(Focus::Left).unwrap().0),
+        (Focus::Left, 1)
+    );
+    // The views keep their own panes: S3 is where it was.
+    press(&mut t, KeyCode::Char('2'));
+    assert_eq!(t.focus(), Focus::Detail);
+    press(&mut t, KeyCode::Char('3'));
+
+    // Valkey: a namespace on the left narrows the middle.
+    press(&mut t, KeyCode::Char('1'));
+    assert_eq!(t.focus(), Focus::Middle);
+    press(&mut t, KeyCode::Char('['));
+    // `*`, profile:*, queue:*, user:*
+    typ(&mut t, "jjj\n");
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("keys  match user:*  2") && !s.contains("leaderboard  zset"),
+        "{s}"
+    );
+    assert_eq!(t.focus(), Focus::Middle);
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    assert!(screen(&mut t).contains("plain text value"));
+    press(&mut t, KeyCode::Backspace);
+    assert_eq!(t.pane_state(Focus::Middle).unwrap().0, 1);
+    press(&mut t, KeyCode::Char('h'));
+    assert_eq!(
+        (t.focus(), t.pane_state(Focus::Left).unwrap().0),
+        (Focus::Left, 3)
+    );
+}
+
+/// Plan test 9: `/` filters every level live; Valkey `?` keeps only the
+/// keys whose value matches, counts, and cancels with `Esc`.
+#[test]
+fn slash_filters_every_level_and_value_search() {
+    let mocks = Mocks::sample();
+    let (mut t, _) = tab(&mocks, configured_env("dev"));
+    settle(&mut t);
+    // S3 buckets, live (no Enter yet).
+    press(&mut t, KeyCode::Char('2'));
+    settle(&mut t);
+    typ(&mut t, "/lo");
+    let s = screen(&mut t);
+    assert!(s.contains("logs") && !s.contains("assets"), "{s}");
+    press(&mut t, KeyCode::Enter);
+    assert!(!t.captures_input());
+    assert!(screen(&mut t).contains("buckets  2  /lo"));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    // Prefixes and objects, by name, live.
+    typ(&mut t, "/re");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("readme.txt") && !s.contains("config.json") && !s.contains("2024/"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Backspace);
+    press(&mut t, KeyCode::Backspace);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("config.json") && s.contains("2024/"),
+        "widened:\n{s}"
+    );
+    press(&mut t, KeyCode::Esc);
+    assert!(!t.captures_input());
+    // Back on the buckets, Esc clears their filter.
+    press(&mut t, KeyCode::Char('['));
+    press(&mut t, KeyCode::Esc);
+    assert!(screen(&mut t).contains("assets"));
+
+    // DynamoDB: tables by name; items by any attribute's text.
+    press(&mut t, KeyCode::Char('3'));
+    settle(&mut t);
+    typ(&mut t, "/us\n");
+    let s = screen(&mut t);
+    assert!(s.contains("users") && !s.contains("orders"), "{s}");
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    typ(&mut t, "/12.5\n");
+    let s = screen(&mut t);
+    assert!(s.contains("sk=order#9") && !s.contains("sk=profile"), "{s}");
+    // `x` is only inside `tags` (a string set) of user#2's profile.
+    typ(&mut t, "/");
+    for _ in 0..4 {
+        press(&mut t, KeyCode::Backspace);
+    }
+    typ(&mut t, "[\"x\"]\n");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("pk=user#2  sk=profile") && !s.contains("user#1"),
+        "{s}"
+    );
+
+    // Valkey `?`: values. `admin` is only in profile:1's hash.
+    press(&mut t, KeyCode::Char('1'));
+    press(&mut t, KeyCode::Char('?'));
+    assert!(t.captures_input());
+    assert!(screen(&mut t).contains("Enter search values"));
+    typ(&mut t, "admin\n");
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("?admin: 1 hit") && s.contains("profile:1") && !s.contains("user:1"),
+        "{s}"
+    );
+    assert!(
+        t.status_text()
+            .contains("value search \"admin\": 1 hit(s) in 6/6 key(s)"),
+        "{}",
+        t.status_text()
+    );
+    // `ada`: the JSON string, the hash and the zset member.
+    press(&mut t, KeyCode::Char('?'));
+    typ(&mut t, "ada\n");
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(s.contains("?ada: 3 hits"), "{s}");
+    for k in ["leaderboard", "profile:1", "user:1"] {
+        assert!(s.contains(k), "{k}:\n{s}");
+    }
+    assert!(!s.contains("queue:jobs"), "{s}");
+    // Esc clears the hits.
+    press(&mut t, KeyCode::Esc);
+    assert!(screen(&mut t).contains("queue:jobs"));
+
+    // A slow server: cancel half way; the cap shows.
+    let slow = Mocks {
+        kv: Arc::new(MockKv {
+            get_delay: Some(Duration::from_millis(2)),
+            ..MockKv::with_n_keys(1000)
+        }),
+        ..Mocks::sample()
+    };
+    let (mut t, _) = tab(&slow, configured_env("dev"));
+    t.set_value_search_max(300);
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('?'));
+    typ(&mut t, "value 9\n");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !t.status_text().contains("/300 key(s) checked") {
+        t.poll();
+        assert!(Instant::now() < deadline, "{}", t.status_text());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    press(&mut t, KeyCode::Esc);
+    assert!(t.status_text().contains("cancelling the value search"));
+    settle(&mut t);
+    let st = t.status_text();
+    assert!(st.contains("(cancelled; the first 300 listed)"), "{st}");
+    let at: usize = st
+        .split(" in ")
+        .nth(1)
+        .and_then(|r| r.split('/').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap();
+    assert!(at < 300, "stopped early: {st}");
+}
+
+/// Plan test 10: the detail folds and searches JSON; DynamoDB attribute
+/// types are unwrapped and `r` shows them raw; `.` filters by path; `f`
+/// takes the whole body; `V` + `y` and `Y` copy.
+#[test]
+fn detail_folds_searches_and_shows_raw() {
+    let mocks = Mocks::sample();
+    let (mut t, clip) = tab(&mocks, configured_env("dev"));
+    s3_at_config_json(&mut t);
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("L1/4 json") && s.contains("\"retain_days\": 30"),
+        "{s}"
+    );
+    // zM: one row and what it hides.
+    typ(&mut t, "zM");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("{  ... 3 lines") && !s.contains("retain_days"),
+        "{s}"
+    );
+    assert_eq!(t.detail_rows(), Some((1, 4)));
+    // A search opens the fold that hides its hit.
+    typ(&mut t, "/retain\n");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("| /retain 1/1") && s.contains("\"retain_days\": 30"),
+        "{s}"
+    );
+    assert!(t.status_text().contains("/retain: 1/1"));
+    press(&mut t, KeyCode::Char('n'));
+    assert!(t.status_text().contains("/retain: 1/1"));
+    // V + y: the two lines from the cursor up.
+    typ(&mut t, "Vky");
+    assert_eq!(
+        *clip.lock().unwrap(),
+        "  \"level\": \"info\",\n  \"retain_days\": 30"
+    );
+    press(&mut t, KeyCode::Char('Y'));
+    assert!(clip.lock().unwrap().starts_with("{\n  \"level\""));
+    // `f` full size: the lists are gone; `f` again brings them back.
+    press(&mut t, KeyCode::Char('f'));
+    assert!(t.captures_input(), "full size takes q");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("full size: f back") && !s.contains("buckets  2"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Char('q'));
+    assert!(screen(&mut t).contains("buckets  2"));
+
+    // DynamoDB: plain, raw with `r`, a `.` path.
+    press(&mut t, KeyCode::Char('3'));
+    settle(&mut t);
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    press(&mut t, KeyCode::Enter);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("\"age\": 36") && s.contains("\"name\": \"Ada\"") && !s.contains("\"S\""),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Char('r'));
+    let s = screen(&mut t);
+    assert!(
+        s.contains("| raw") && s.contains("\"N\": \"36\"") && s.contains("\"S\": \"Ada\""),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Char('r'));
+    typ(&mut t, ".");
+    assert!(screen(&mut t).contains("filter _"));
+    typ(&mut t, ".name\n");
+    let s = wait_until(&mut t, "the filtered value", |s| s.contains("L1/1"));
+    assert!(s.contains("\"Ada\"") && !s.contains("\"age\""), "{s}");
+    assert!(
+        t.status_text().contains("filter .name"),
+        "{}",
+        t.status_text()
+    );
+    press(&mut t, KeyCode::Esc);
+    assert!(screen(&mut t).contains("\"age\": 36"));
+    // `.` on a non-JSON value says so.
+    press(&mut t, KeyCode::Char('2'));
+    press(&mut t, KeyCode::Char('['));
+    typ(&mut t, "jjj\n");
+    settle(&mut t);
+    assert!(screen(&mut t).contains("hello"));
+    press(&mut t, KeyCode::Char('.'));
+    assert!(t.status_text().contains(". filters JSON"));
+}
+
+/// Plan test 11: exports - an object's body, items as JSON lines and
+/// CSV, keys as JSON - and an existing file is never overwritten
+/// without a confirm.
+#[test]
+fn exports_and_overwrite_confirm() {
+    let dir = std::env::temp_dir().join(format!("kludge-cloud-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mocks = Mocks::sample();
+    let (mut t, _) = tab_in(&mocks, configured_env("dev"), dir.clone());
+    let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+
+    // The object body, from the detail.
+    s3_at_config_json(&mut t);
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('s'));
+    let s = screen(&mut t);
+    assert!(
+        s.contains("export s3://logs/config.json") && s.contains("config.json_"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    assert_eq!(
+        read("config.json"),
+        "{\"level\":\"info\",\"retain_days\":30}"
+    );
+    assert!(
+        t.status_text().contains("exported 1 object"),
+        "{}",
+        t.status_text()
+    );
+    // Again: it exists - asked, and `n` leaves it alone.
+    std::fs::write(dir.join("config.json"), "mine").unwrap();
+    press(&mut t, KeyCode::Char('s'));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(s.contains("config.json exists: overwrite it?"), "{s}");
+    press(&mut t, KeyCode::Char('n'));
+    settle(&mut t);
+    assert_eq!(read("config.json"), "mine");
+    press(&mut t, KeyCode::Char('s'));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('y'));
+    settle(&mut t);
+    assert_eq!(
+        read("config.json"),
+        "{\"level\":\"info\",\"retain_days\":30}"
+    );
+    // The prefix listing as CSV, from the middle.
+    press(&mut t, KeyCode::Char('['));
+    press(&mut t, KeyCode::Char('s'));
+    assert!(screen(&mut t).contains("logs_.csv"));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let csv = read("logs_.csv");
+    assert!(
+        csv.starts_with("kind,key,size,modified,etag\nprefix,2024/,,,\nobject,config.json,33,"),
+        "{csv}"
+    );
+
+    // DynamoDB items: every item as JSON lines, then CSV, then the one.
+    press(&mut t, KeyCode::Char('3'));
+    settle(&mut t);
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('s'));
+    let s = screen(&mut t);
+    assert!(
+        s.contains("users.jsonl_") && s.contains("< all >") && s.contains("< jsonl >"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let jl = read("users.jsonl");
+    assert_eq!(jl.lines().count(), 3, "{jl}");
+    let first: Value = serde_json::from_str(jl.lines().next().unwrap()).unwrap();
+    assert_eq!(first["name"], "Ada");
+    assert_eq!(first["age"], 36);
+    press(&mut t, KeyCode::Char('s'));
+    press(&mut t, KeyCode::Tab);
+    press(&mut t, KeyCode::Tab);
+    press(&mut t, KeyCode::Right);
+    assert!(screen(&mut t).contains("users.csv"));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let csv = read("users.csv");
+    assert!(
+        csv.starts_with("pk,sk,age,name,tags,total\nuser#1,profile,36,Ada,,\n"),
+        "{csv}"
+    );
+    assert_eq!(csv.lines().count(), 4);
+    press(&mut t, KeyCode::Char('s'));
+    press(&mut t, KeyCode::Tab);
+    press(&mut t, KeyCode::Right);
+    press(&mut t, KeyCode::BackTab);
+    for _ in 0..11 {
+        press(&mut t, KeyCode::Backspace);
+    }
+    typ(&mut t, "one.jsonl\n");
+    settle(&mut t);
+    assert_eq!(read("one.jsonl").lines().count(), 1);
+
+    // Valkey: the listed keys as JSON, and one key's value.
+    press(&mut t, KeyCode::Char('1'));
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('s'));
+    assert!(screen(&mut t).contains("export 6 listed keys"));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let keys: Value = serde_json::from_str(&read("valkey-keys.json")).unwrap();
+    let keys = keys.as_array().unwrap();
+    assert_eq!(keys.len(), 6);
+    let h = keys.iter().find(|k| k["key"] == "profile:1").unwrap();
+    assert_eq!(
+        (&h["type"], &h["ttl"], &h["value"]["role"]),
+        (&json!("hash"), &json!(-1), &json!("admin"))
+    );
+    let z = keys.iter().find(|k| k["key"] == "leaderboard").unwrap();
+    assert_eq!(z["value"][0], json!({"member": "ada", "score": 42}));
+    // user:1 (j x4 from leaderboard): a string, as stored.
+    typ(&mut t, "jjjj\n");
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('s'));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    assert_eq!(read("user_1.txt"), "{\"name\":\"Ada\",\"lang\":\"en\"}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plan test 12: a 2,500-item scan loads a page at a time; `G` keeps
+/// loading; the count reads `1000 of ?`, then `2500`. The end of the
+/// list loads the next page by itself.
+#[test]
+fn pagination_loads_pages_on_g() {
+    let mut ddb = crate::mock::MockDynamo::sample();
+    ddb.add_table("big", 2500);
+    let mocks = Mocks {
+        ddb: Arc::new(ddb),
+        kv: Arc::new(MockKv::with_n_keys(2500)),
+        ..Mocks::sample()
+    };
+    let (mut t, _) = tab(&mocks, configured_env("dev"));
+    settle(&mut t);
+    // Valkey: SCAN cursor pages.
+    assert!(screen(&mut t).contains("keys  match *  1000 of ?"));
+    press(&mut t, KeyCode::Char('G'));
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("keys  match *  2500") && s.contains("key:02499"),
+        "{s}"
+    );
+
+    // DynamoDB: LastEvaluatedKey pages (the mock answers 100 a call).
+    press(&mut t, KeyCode::Char('3'));
+    settle(&mut t);
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(s.contains("big  1000 of ?"), "{s}");
+    let scans = |m: &Mocks| {
+        calls(&m.ddb.calls)
+            .iter()
+            .filter(|c| *c == "Scan big")
+            .count()
+    };
+    assert_eq!(scans(&mocks), 10);
+    press(&mut t, KeyCode::Char('G'));
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("big  2500") && s.contains("pk=item#02499"),
+        "{s}"
+    );
+    assert_eq!(scans(&mocks), 25);
+    assert_eq!(t.list_rows().1, 2500);
+    assert!(t.list_rows().0 <= 30, "still windowed");
+
+    // S3: continuation tokens, the next page at the end of the list.
+    let mut s3 = MockS3::sample();
+    s3.page = 2;
+    let mocks = Mocks {
+        s3: Arc::new(s3),
+        ..Mocks::sample()
+    };
+    let (mut t, _) = tab(&mocks, configured_env("dev"));
+    press(&mut t, KeyCode::Char('2'));
+    settle(&mut t);
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    assert!(screen(&mut t).contains("s3://logs/  2 of ?"));
+    press(&mut t, KeyCode::Char('j'));
+    settle(&mut t);
+    assert!(screen(&mut t).contains("s3://logs/  3"));
+}
+
+/// Plan test 13 (this crate's half; kludge-core's glyph guard has the
+/// `cloud:*` screens): every pane state draws ASCII (and box drawing)
+/// only - each `screen` asserts it - including a binary object, the
+/// chooser, the overwrite confirm and a value search under way.
+#[test]
+fn every_pane_state_is_ascii() {
+    let mocks = s3_with(|s3| {
+        put_object(
+            s3,
+            "assets",
+            "logo.png",
+            b"\x89PNG\r\n\x1a\n\x00\xff\xfe binary",
+        );
+        put_object(
+            s3,
+            "logs",
+            "caf\u{e9}.txt",
+            "na\u{ef}ve \u{4e2d}\u{6587}\ttab".as_bytes(),
+        );
+    });
+    let dir = std::env::temp_dir().join(format!("kludge-cloud-ascii-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut t, _) = tab_in(&mocks, configured_env("dev"), dir.clone());
+    settle(&mut t);
+    let mut seen = Vec::new();
+    let mut snap = |t: &mut CloudTab, name: &str| {
+        let s = screen(t);
+        seen.push(name.to_string());
+        s
+    };
+    snap(&mut t, "valkey-middle");
+    press(&mut t, KeyCode::Char('['));
+    snap(&mut t, "valkey-left");
+    typ(&mut t, "/us");
+    snap(&mut t, "valkey-left-filter-prompt");
+    press(&mut t, KeyCode::Esc);
+    press(&mut t, KeyCode::Char(']'));
+    press(&mut t, KeyCode::Char('?'));
+    typ(&mut t, "ada");
+    snap(&mut t, "valkey-value-prompt");
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    snap(&mut t, "valkey-value-hits");
+    press(&mut t, KeyCode::Esc);
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    snap(&mut t, "valkey-detail");
+    press(&mut t, KeyCode::Char('s'));
+    snap(&mut t, "valkey-export-form");
+    press(&mut t, KeyCode::Esc);
+    press(&mut t, KeyCode::Char('2'));
+    settle(&mut t);
+    snap(&mut t, "s3-left");
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let s = snap(&mut t, "s3-middle");
+    assert!(s.contains("logo.png"), "{s}");
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let s = snap(&mut t, "s3-binary");
+    assert!(
+        s.contains("binary object") && s.contains("89 50 4e 47"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Char('['));
+    press(&mut t, KeyCode::Char('['));
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    // 2024/, caf?.txt, config.json, readme.txt
+    let s = snap(&mut t, "s3-non-ascii-name");
+    assert!(s.contains("caf?.txt"), "{s}");
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    let s = snap(&mut t, "s3-non-ascii-body");
+    assert!(s.contains("na?ve ?? tab"), "{s}");
+    press(&mut t, KeyCode::Char('/'));
+    snap(&mut t, "s3-detail-search-prompt");
+    press(&mut t, KeyCode::Esc);
+    press(&mut t, KeyCode::Char('f'));
+    snap(&mut t, "s3-detail-full");
+    press(&mut t, KeyCode::Char('f'));
+    press(&mut t, KeyCode::Char('s'));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('s'));
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let s = snap(&mut t, "s3-overwrite-confirm");
+    assert!(s.contains("exists: overwrite it?"), "{s}");
+    press(&mut t, KeyCode::Char('n'));
+    let _ = std::fs::remove_dir_all(&dir);
+    press(&mut t, KeyCode::Char('3'));
+    settle(&mut t);
+    snap(&mut t, "dynamo-left");
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    snap(&mut t, "dynamo-middle-table-detail");
+    press(&mut t, KeyCode::Char('s'));
+    snap(&mut t, "dynamo-export-chooser");
+    press(&mut t, KeyCode::Esc);
+    press(&mut t, KeyCode::Enter);
+    snap(&mut t, "dynamo-item");
+    press(&mut t, KeyCode::Char('r'));
+    snap(&mut t, "dynamo-item-raw");
+    typ(&mut t, ".");
+    snap(&mut t, "dynamo-path-prompt");
+    press(&mut t, KeyCode::Esc);
+    // Narrow: everything still fits and stays ASCII.
+    screen_at(&mut t, 60, 16);
+    assert_eq!(seen.len(), 21, "{seen:?}");
+}
+
+/// Probe (plan test 13): the `/` filter, per keystroke, on a 10k-key
+/// list - typing narrows, Backspace widens. Target <= 1 ms. Run with
+/// `CARGO_TARGET_DIR=target/probe cargo test --release -p
+/// kludge-tab-cloud -- --ignored --nocapture measure_`.
+#[test]
+#[ignore]
+fn measure_list_filter_keystrokes() {
+    let mocks = Mocks {
+        kv: Arc::new(MockKv::with_n_keys(10_000)),
+        ..Mocks::sample()
+    };
+    let (mut t, _) = tab(&mocks, configured_env("dev"));
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('G'));
+    settle(&mut t);
+    assert_eq!(t.list_rows().1, 10_000);
+    let mut samples = Vec::new();
+    for round in 0..20 {
+        press(&mut t, KeyCode::Char('/'));
+        let q = format!("key:0{}{}", round % 10, (round * 7) % 10);
+        for c in q.chars() {
+            let t0 = Instant::now();
+            press(&mut t, KeyCode::Char(c));
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        for _ in 0..q.len() {
+            let t0 = Instant::now();
+            press(&mut t, KeyCode::Backspace);
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        press(&mut t, KeyCode::Esc);
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = samples.len();
+    eprintln!(
+        "FILTER 10k keys, {n} keystrokes: median {:.4} ms  p99 {:.4} ms  max {:.4} ms",
+        samples[n / 2],
+        samples[n * 99 / 100],
+        samples[n - 1]
+    );
+}
+
+/// Probe (plan test 13): a 2 MB JSON object opens in the detail - `Enter`
+/// to the frame with the first 1 MB range, and the whole object (`m`)
+/// laid out as JSON and drawn. Target < 50 ms.
+#[test]
+#[ignore]
+fn measure_two_mb_object_detail() {
+    let mut body = String::from("[");
+    let mut i = 0;
+    while body.len() < 2 * 1024 * 1024 {
+        if i > 0 {
+            body.push(',');
+        }
+        body.push_str(&format!(
+            "{{\"id\":{i},\"name\":\"user {i}\",\"tags\":[\"a\",\"b\"],\"ok\":true}}"
+        ));
+        i += 1;
+    }
+    body.push(']');
+    let size = body.len();
+    let mut s3 = MockS3::sample();
+    s3.buckets.push(crate::s3::Bucket {
+        name: "big".into(),
+        created: "2024-01-01T00:00:00.000Z".into(),
+    });
+    put_object(&mut s3, "big", "two.json", body.as_bytes());
+    let mocks = Mocks {
+        s3: Arc::new(s3),
+        ..Mocks::sample()
+    };
+    let mut term = Terminal::new(TestBackend::new(160, 50)).unwrap();
+    let (mut first, mut whole) = (Vec::new(), Vec::new());
+    for _ in 0..15 {
+        let (mut t, _) = tab(&mocks, configured_env("dev"));
+        press(&mut t, KeyCode::Char('2'));
+        settle(&mut t);
+        // assets, logs, big
+        typ(&mut t, "jj");
+        press(&mut t, KeyCode::Enter);
+        settle(&mut t);
+        let t0 = Instant::now();
+        press(&mut t, KeyCode::Enter);
+        while t.in_flight() > 0 {
+            t.poll();
+            std::thread::yield_now();
+        }
+        term.draw(|f| t.render(f, f.area())).unwrap();
+        first.push(t0.elapsed().as_secs_f64() * 1000.0);
+        // `m` until the whole object is read (2 MB + a little: 2 more
+        // ranges); the last one lays it out as JSON on the worker.
+        let t0 = Instant::now();
+        for _ in 0..2 {
+            press(&mut t, KeyCode::Char('m'));
+            while t.in_flight() > 0 {
+                t.poll();
+                std::thread::yield_now();
+            }
+        }
+        term.draw(|f| t.render(f, f.area())).unwrap();
+        whole.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let s = term.backend().buffer().clone();
+        let top: String = (0..160).map(|x| s[(x, 1)].symbol()).collect();
+        assert!(top.contains(" json") && !top.contains("m more"), "{top}");
+        let (built, lines) = t.detail_rows().unwrap();
+        assert!(built < 50 && lines > 100_000, "{built} of {lines}");
+    }
+    for v in [&mut first, &mut whole] {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    }
+    eprintln!(
+        "OBJECT {size} bytes: first 1 MB opened median {:.2} ms max {:.2} ms; whole object as JSON median {:.2} ms max {:.2} ms",
+        first[7], first[14], whole[7], whole[14]
     );
 }

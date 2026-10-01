@@ -1,16 +1,16 @@
-//! Windowed display models: a list pane that only builds the rows on
-//! screen, and a text document indexed by line offsets.
-//!
-//! Local, not shared: the HTTP tab's response-view row model lives in
-//! `kludge-tab-http`, which a tab crate can't depend on, and nothing in
-//! `kludge-tab-api` offers one. This is the same shape (line starts once,
-//! rows sliced out by offset per frame, nothing materialised per line).
+//! The windowed list pane every view has three of (well, two lists and a
+//! detail): rows on screen are the only ones built, the `/` filter runs
+//! live per keystroke over a lowercased copy of each row's search text
+//! (incrementally when the query grows), and a prompt row shows what is
+//! being typed. The detail pane is `detail.rs`.
+
+use std::collections::HashSet;
 
 use ratatui::{
     Frame,
     layout::Rect,
     style::{Color, Modifier, Style},
-    text::Line,
+    text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
 
@@ -31,56 +31,33 @@ pub fn sanitize(s: &str, skip: usize, width: usize) -> String {
         .collect()
 }
 
-/// A text document with its line starts computed once.
-#[derive(Clone, Debug, Default)]
-pub struct TextDoc {
-    text: String,
-    starts: Vec<usize>,
+/// What the pane's prompt row is typing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prompt {
+    /// `/`: the live filter.
+    Filter,
+    /// `?`: a Valkey value search (runs on `Enter`).
+    Values,
 }
 
-impl TextDoc {
-    /// Index `text` by line.
-    pub fn new(text: String) -> Self {
-        let mut starts = vec![0];
-        starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
-        if starts.len() > 1 && *starts.last().unwrap_or(&0) == text.len() {
-            starts.pop();
-        }
-        Self { text, starts }
-    }
-
-    /// Number of lines.
-    pub fn lines(&self) -> usize {
-        self.starts.len()
-    }
-
-    /// Line `i` without its newline.
-    pub fn line(&self, i: usize) -> &str {
-        let Some(&s) = self.starts.get(i) else {
-            return "";
-        };
-        let e = self.starts.get(i + 1).copied().unwrap_or(self.text.len());
-        let l = &self.text[s..e];
-        let l = l.strip_suffix('\n').unwrap_or(l);
-        l.strip_suffix('\r').unwrap_or(l)
-    }
-
-    /// The whole text.
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-}
-
-/// A filterable, windowed list: `rows` are the display labels, `shown`
-/// the indexes that pass the filter (recomputed on a change, not per
-/// frame), `cursor` / `top` index into `shown`.
+/// A filterable, windowed list: `rows` are the display labels, `hay` the
+/// lowercased text the filter matches (the label unless the view gave
+/// more, e.g. a DynamoDB item's every attribute), `shown` the indexes
+/// that pass the filter (and `only`, when set), `cursor` / `top` index
+/// into `shown`.
 #[derive(Clone, Debug, Default)]
 pub struct Pane {
     pub rows: Vec<String>,
+    hay: Vec<String>,
     pub shown: Vec<usize>,
     pub filter: String,
+    /// Rows allowed regardless of the filter's result (a value search's
+    /// hits): `None` = every row.
+    pub only: Option<HashSet<usize>>,
     pub cursor: usize,
     pub top: usize,
+    /// The prompt row being typed, and its text.
+    pub prompt: Option<(Prompt, String)>,
     /// Rows the list had on the last frame (page moves).
     pub height: usize,
     /// How many row lines the last frame built (the windowing check).
@@ -88,9 +65,19 @@ pub struct Pane {
 }
 
 impl Pane {
-    /// Replace the rows (cursor kept when `keep`, else reset).
+    /// Replace the rows; the cursor stays on the same index when `keep`,
+    /// else goes to the top. The search text is each label.
     pub fn set_rows(&mut self, rows: Vec<String>, keep: bool) {
+        let hay = rows.iter().map(|r| r.to_ascii_lowercase()).collect();
+        self.set_rows_with(rows, hay, keep);
+    }
+
+    /// [`Pane::set_rows`] with explicit (lowercased) search text per row.
+    pub fn set_rows_with(&mut self, rows: Vec<String>, hay: Vec<String>, keep: bool) {
+        debug_assert_eq!(rows.len(), hay.len());
         self.rows = rows;
+        self.hay = hay;
+        self.only = None;
         if !keep {
             self.cursor = 0;
             self.top = 0;
@@ -98,37 +85,99 @@ impl Pane {
         self.refilter();
     }
 
-    /// Append rows (a next page).
+    /// Append rows (a next page); labels are the search text.
     pub fn extend(&mut self, rows: Vec<String>) {
+        let hay = rows.iter().map(|r| r.to_ascii_lowercase()).collect();
+        self.extend_with(rows, hay);
+    }
+
+    /// Append rows with explicit (lowercased) search text.
+    pub fn extend_with(&mut self, rows: Vec<String>, hay: Vec<String>) {
         let base = self.rows.len();
         let f = self.filter.to_ascii_lowercase();
-        for (i, r) in rows.iter().enumerate() {
-            if f.is_empty() || r.to_ascii_lowercase().contains(&f) {
+        for (i, h) in hay.iter().enumerate() {
+            if (f.is_empty() || h.contains(&f))
+                && self.only.as_ref().is_none_or(|o| o.contains(&(base + i)))
+            {
                 self.shown.push(base + i);
             }
         }
         self.rows.extend(rows);
+        self.hay.extend(hay);
     }
 
-    /// Set the (case-insensitive substring) filter.
+    /// Set the (case-insensitive substring) filter. A query that extends
+    /// the last one narrows what is shown instead of rescanning every row
+    /// (the per-keystroke path). The cursor stays on its row when that row
+    /// still passes, else goes to the first.
     pub fn set_filter(&mut self, f: &str) {
-        self.filter = f.to_string();
-        self.cursor = 0;
-        self.top = 0;
+        let was = self.selected();
+        let old = std::mem::replace(&mut self.filter, f.to_string());
+        let f = f.to_ascii_lowercase();
+        if !old.is_empty() && f.starts_with(&old.to_ascii_lowercase()) {
+            let hay = &self.hay;
+            self.shown.retain(|&i| hay[i].contains(&f));
+        } else {
+            self.refilter();
+        }
+        self.reselect(was);
+    }
+
+    /// Restrict the list to `rows` (a value search's hits), or lift it.
+    pub fn set_only(&mut self, only: Option<HashSet<usize>>) {
+        let was = self.selected();
+        self.only = only;
         self.refilter();
+        self.reselect(was);
+    }
+
+    fn reselect(&mut self, was: Option<usize>) {
+        self.cursor = was
+            .and_then(|r| self.shown.binary_search(&r).ok())
+            .unwrap_or_default();
+        if self.cursor < self.top {
+            self.top = self.cursor;
+        }
     }
 
     fn refilter(&mut self) {
         let f = self.filter.to_ascii_lowercase();
+        let only = self.only.as_ref();
         self.shown = (0..self.rows.len())
-            .filter(|&i| f.is_empty() || self.rows[i].to_ascii_lowercase().contains(&f))
+            .filter(|&i| {
+                (f.is_empty() || self.hay[i].contains(&f)) && only.is_none_or(|o| o.contains(&i))
+            })
             .collect();
         self.cursor = self.cursor.min(self.shown.len().saturating_sub(1));
+    }
+
+    /// Change row `i`'s label (its search text stays).
+    pub fn set_label(&mut self, i: usize, label: String) {
+        if let Some(r) = self.rows.get_mut(i) {
+            *r = label;
+        }
+    }
+
+    /// The row indexes shown, in order (what "the listed rows" means).
+    pub fn shown_rows(&self) -> &[usize] {
+        &self.shown
     }
 
     /// The row index under the cursor.
     pub fn selected(&self) -> Option<usize> {
         self.shown.get(self.cursor).copied()
+    }
+
+    /// Put the cursor on row `r` when it is shown.
+    pub fn select_row(&mut self, r: usize) {
+        if let Ok(i) = self.shown.binary_search(&r) {
+            self.cursor = i;
+        }
+    }
+
+    /// Is the cursor on the last shown row?
+    pub fn at_end(&self) -> bool {
+        !self.shown.is_empty() && self.cursor + 1 >= self.shown.len()
     }
 
     /// Move the cursor by `delta` rows (clamped).
@@ -150,18 +199,23 @@ impl Pane {
     }
 
     /// Draw into `area` with a border titled `title`: only the rows in
-    /// view are built.
+    /// view are built; the prompt (when typing) takes the last row.
     pub fn render(&mut self, frame: &mut Frame, area: Rect, title: &str, focused: bool) {
+        let mut title = title.to_string();
+        if self.prompt.is_none() && !self.filter.is_empty() {
+            title.push_str(&format!("  /{}", self.filter));
+        }
         let block = Block::default()
             .borders(Borders::ALL)
             .title(format!(
                 " {} ",
-                sanitize(title, 0, area.width.saturating_sub(4) as usize)
+                sanitize(&title, 0, area.width.saturating_sub(4) as usize)
             ))
             .border_style(border(focused));
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let h = inner.height as usize;
+        let typing = self.prompt.is_some() as usize;
+        let h = (inner.height as usize).saturating_sub(typing);
         self.height = h.max(1);
         if self.cursor < self.top {
             self.top = self.cursor;
@@ -169,7 +223,7 @@ impl Pane {
             self.top = self.cursor + 1 - h;
         }
         let w = inner.width as usize;
-        let lines: Vec<Line> = self
+        let mut lines: Vec<Line> = self
             .shown
             .iter()
             .enumerate()
@@ -190,58 +244,31 @@ impl Pane {
             })
             .collect();
         self.built = lines.len();
-        frame.render_widget(Paragraph::new(lines), inner);
-    }
-}
-
-/// The detail pane: a titled [`TextDoc`] scrolled by `top`.
-#[derive(Clone, Debug, Default)]
-pub struct Detail {
-    pub title: String,
-    pub doc: TextDoc,
-    pub top: usize,
-    pub height: usize,
-}
-
-impl Detail {
-    /// A detail over `text`.
-    pub fn new(title: impl Into<String>, text: String) -> Self {
-        Self {
-            title: title.into(),
-            doc: TextDoc::new(text),
-            top: 0,
-            height: 1,
+        if let Some((kind, q)) = &self.prompt {
+            while lines.len() < h {
+                lines.push(Line::raw(""));
+            }
+            let (lead, hint) = match kind {
+                Prompt::Filter => ("/", "  Enter keep  Esc clear"),
+                Prompt::Values => ("?", "  Enter search values  Esc cancel"),
+            };
+            let q = sanitize(q, q.chars().count().saturating_sub(w.saturating_sub(3)), w);
+            lines.push(Line::from(vec![
+                Span::styled(lead, Style::default().fg(Color::LightMagenta)),
+                Span::raw(q.clone()),
+                Span::styled("_", Style::default().fg(Color::LightMagenta)),
+                Span::styled(
+                    sanitize(hint, 0, w.saturating_sub(q.len() + 2)),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
         }
-    }
-
-    /// Scroll by `delta` lines (clamped).
-    pub fn scroll(&mut self, delta: isize) {
-        let max = self.doc.lines().saturating_sub(1) as isize;
-        self.top = (self.top as isize + delta).clamp(0, max.max(0)) as usize;
-    }
-
-    /// Draw the lines in view.
-    pub fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(format!(
-                " {} ",
-                sanitize(&self.title, 0, area.width.saturating_sub(4) as usize)
-            ))
-            .border_style(border(focused));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        self.height = (inner.height as usize).max(1);
-        let w = inner.width as usize;
-        let lines: Vec<Line> = (self.top..self.doc.lines())
-            .take(inner.height as usize)
-            .map(|i| Line::raw(sanitize(self.doc.line(i), 0, w)))
-            .collect();
         frame.render_widget(Paragraph::new(lines), inner);
     }
 }
 
-fn border(focused: bool) -> Style {
+/// The border colour of a pane.
+pub fn border(focused: bool) -> Style {
     if focused {
         Style::default().fg(Color::Cyan)
     } else {
@@ -252,19 +279,6 @@ fn border(focused: bool) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn doc_lines_by_offset() {
-        let d = TextDoc::new("a\nbb\r\n\nccc\n".into());
-        assert_eq!(d.lines(), 4);
-        assert_eq!(
-            (0..4).map(|i| d.line(i)).collect::<Vec<_>>(),
-            ["a", "bb", "", "ccc"]
-        );
-        assert_eq!(TextDoc::new(String::new()).lines(), 1);
-        assert_eq!(TextDoc::new("x".into()).line(0), "x");
-        assert_eq!(d.line(9), "");
-    }
 
     #[test]
     fn sanitize_is_ascii() {
@@ -285,7 +299,27 @@ mod tests {
         assert_eq!(p.selected(), Some(2));
         p.extend(vec!["user:3".into(), "other".into()]);
         assert_eq!(p.shown, vec![0, 2, 3]);
+        // Narrowing keeps the cursor's row.
+        p.set_filter("user:2");
+        assert_eq!((p.shown.clone(), p.selected()), (vec![2], Some(2)));
         p.set_filter("");
         assert_eq!(p.shown.len(), 5);
+        assert_eq!(p.selected(), Some(2), "widening keeps it too");
+        p.set_only(Some([1, 4].into_iter().collect()));
+        assert_eq!(p.shown, vec![1, 4]);
+        p.set_only(None);
+        assert_eq!(p.shown.len(), 5);
+    }
+
+    #[test]
+    fn hay_is_separate_from_the_label() {
+        let mut p = Pane::default();
+        p.set_rows_with(
+            vec!["pk=1".into(), "pk=2".into()],
+            vec!["{\"pk\":1,\"city\":\"oslo\"}".into(), "{\"pk\":2}".into()],
+            false,
+        );
+        p.set_filter("oslo");
+        assert_eq!(p.shown, vec![0]);
     }
 }

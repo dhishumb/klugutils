@@ -1,15 +1,24 @@
 //! Work the views ask for, run on the shared runtime: [`Job`] in,
-//! [`Outcome`] out (through the tab's channel, merged in `poll`).
+//! [`Outcome`] out (through the tab's channel, merged in `poll`). A long
+//! job (an export, a value search) also sends partial outcomes through
+//! `progress` as it goes; it checks its cancel flag between steps.
+//! Detail bodies are laid out here (`JsonDoc::build`), never on the
+//! session thread.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use kludge_buffer::json_view::JsonDoc;
 use serde_json::Value;
 
 use crate::Backends;
 use crate::auth::CloudEnv;
 use crate::aws::{Access, CloudResult};
+use crate::detail::Ranged;
 use crate::dynamo::{self, ItemsPage, TableDesc, TablesPage};
-use crate::s3::{self, Bucket, ListPage};
+use crate::export::{self, ExportSpec};
+use crate::s3::{self, Bucket, ListPage, ObjectMeta};
 use crate::valkey::{self, KeyDetail, ScanPage};
 
 /// Which of the three views.
@@ -46,13 +55,21 @@ impl ViewId {
 /// Keys per `SCAN` call, and the calls one job makes at most.
 pub const SCAN_COUNT: u32 = 1000;
 const SCAN_CALLS: usize = 20;
-/// A job stops scanning once it has this many keys (`m` for more).
+/// A job stops scanning once it has this many keys (the next page is
+/// "load more").
 pub const SCAN_BATCH: usize = 1000;
-/// Items per DynamoDB page.
-pub const ITEMS_PAGE: u32 = 100;
-/// The S3 preview reads at most this much of an object (the view is
-/// windowed either way; this bounds the transfer).
+/// Items per DynamoDB request, and the items one job gathers (several
+/// requests when the 1 MB response limit cuts them short).
+pub const ITEMS_PAGE: u32 = 1000;
+pub const ITEMS_BATCH: usize = 1000;
+const ITEMS_CALLS: usize = 20;
+/// The S3 detail reads an object in ranges of this much (`m` for the
+/// next one); the whole is windowed either way.
 pub const PREVIEW_BYTES: u64 = 1024 * 1024;
+/// The detail reads at most this much of one object (`s` exports all).
+pub const DETAIL_MAX: u64 = 16 * 1024 * 1024;
+/// A value search reports progress every this many keys.
+const VALUE_PROGRESS: usize = 50;
 
 /// One unit of work.
 #[derive(Clone, Debug)]
@@ -62,8 +79,19 @@ pub enum Job {
         pattern: String,
         append: bool,
     },
+    /// `TYPE` + `TTL` of listed keys (the middle pane's labels).
+    KvMeta {
+        keys: Vec<String>,
+    },
     KvInspect {
         key: String,
+    },
+    /// `?`: which of `keys` hold `query` in their value.
+    KvValueSearch {
+        keys: Vec<String>,
+        query: String,
+        cancel: Arc<AtomicBool>,
+        search_id: u64,
     },
     S3Buckets,
     S3List {
@@ -75,6 +103,8 @@ pub enum Job {
         bucket: String,
         key: String,
     },
+    /// The next range of an object already open.
+    S3Range(Ranged),
     S3Put {
         bucket: String,
         key: String,
@@ -101,27 +131,49 @@ pub enum Job {
         table: String,
         key: Value,
     },
+    /// `s`: write `spec` to `path` (never over a file unless `overwrite`).
+    Export {
+        view: ViewId,
+        spec: ExportSpec,
+        path: PathBuf,
+        overwrite: bool,
+        cancel: Arc<AtomicBool>,
+    },
 }
 
 impl Job {
     /// The view the result belongs to.
     pub fn view(&self) -> ViewId {
         match self {
-            Job::KvScan { .. } | Job::KvInspect { .. } => ViewId::Valkey,
+            Job::KvScan { .. }
+            | Job::KvMeta { .. }
+            | Job::KvInspect { .. }
+            | Job::KvValueSearch { .. } => ViewId::Valkey,
             Job::S3Buckets
             | Job::S3List { .. }
             | Job::S3Open { .. }
+            | Job::S3Range(_)
             | Job::S3Put { .. }
             | Job::S3Delete { .. } => ViewId::S3,
+            Job::Export { view, .. } => *view,
             _ => ViewId::Dynamo,
         }
     }
 
-    /// Does it write?
+    /// Does it write to the cloud (`[cloud] allow_writes`)? An export
+    /// writes a local file: not gated.
     pub fn is_write(&self) -> bool {
         matches!(
             self,
             Job::S3Put { .. } | Job::S3Delete { .. } | Job::DdbPut { .. } | Job::DdbDelete { .. }
+        )
+    }
+
+    /// Does it load the middle pane (a first page or the next)?
+    pub fn is_page(&self) -> bool {
+        matches!(
+            self,
+            Job::KvScan { .. } | Job::S3List { .. } | Job::DdbOpen { .. } | Job::DdbMore { .. }
         )
     }
 
@@ -134,7 +186,7 @@ impl Job {
     }
 }
 
-/// A finished job.
+/// A finished job (or, from a long one, a partial result).
 #[derive(Clone, Debug)]
 pub enum Outcome {
     KvScan {
@@ -142,7 +194,21 @@ pub enum Outcome {
         page: ScanPage,
         append: bool,
     },
-    KvDetail(KeyDetail),
+    /// `(key, type, ttl)` per key asked.
+    KvMeta(Vec<(String, String, i64)>),
+    KvDetail {
+        detail: KeyDetail,
+        doc: Arc<JsonDoc>,
+    },
+    /// Value-search hits since the last report; `done` on the last.
+    KvValueHits {
+        search_id: u64,
+        checked: usize,
+        total: usize,
+        hits: Vec<String>,
+        done: bool,
+        cancelled: bool,
+    },
     S3Buckets(Vec<Bucket>),
     S3List {
         bucket: String,
@@ -153,21 +219,35 @@ pub enum Outcome {
     S3Object {
         bucket: String,
         key: String,
-        text: String,
+        meta: String,
+        doc: Arc<JsonDoc>,
+        ranged: Option<Ranged>,
     },
     DdbTables(TablesPage),
     DdbTable {
         desc: TableDesc,
         page: ItemsPage,
         rows: Vec<String>,
+        hay: Vec<String>,
     },
     DdbMore {
         table: String,
         page: ItemsPage,
         rows: Vec<String>,
+        hay: Vec<String>,
     },
     /// A write went through: the note, and the view should re-list.
     Written(String),
+    /// A line for the status row while a long job runs (partial).
+    Progress(String),
+    /// An export ended (written, or cancelled and removed).
+    Exported(String),
+    /// The export's file exists: ask, then re-run with `overwrite`.
+    ExportExists {
+        view: ViewId,
+        spec: ExportSpec,
+        path: PathBuf,
+    },
 }
 
 /// Human size: `512 B`, `1.2 KB`, `3.4 MB`.
@@ -180,18 +260,84 @@ pub fn size(n: u64) -> String {
     }
 }
 
-/// Pretty JSON when `text` is JSON, else `text`.
-fn pretty(text: &str) -> String {
-    match serde_json::from_str::<Value>(text) {
-        Ok(v) if v.is_object() || v.is_array() => {
-            serde_json::to_string_pretty(&v).unwrap_or_else(|_| text.to_string())
+/// `bytes` as text, when they are (a range cut mid-character still is).
+pub fn text_of(bytes: &[u8]) -> Option<&str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Some(s),
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()]).ok(),
+        Err(_) => None,
+    }
+}
+
+/// `TTL` as the list and the detail say it.
+pub fn ttl_text(ttl: i64) -> String {
+    match ttl {
+        -1 => "no ttl".into(),
+        -2 => "gone".into(),
+        t => format!("ttl {t}s"),
+    }
+}
+
+/// A DynamoDB item's list row and its search text (every attribute).
+pub fn item_row(item: &Value, keys: &[(String, String)]) -> (String, String) {
+    (
+        dynamo::summary(item, keys),
+        dynamo::plain_item(item).to_string().to_ascii_lowercase(),
+    )
+}
+
+fn rows_of(items: &[Value], keys: &[(String, String)]) -> (Vec<String>, Vec<String>) {
+    items.iter().map(|i| item_row(i, keys)).unzip()
+}
+
+fn object_meta(m: &ObjectMeta) -> String {
+    format!(
+        "{} ({} bytes)  {}  modified {}  etag {}",
+        size(m.size),
+        m.size,
+        m.content_type.as_deref().unwrap_or("-"),
+        m.modified.as_deref().unwrap_or("-"),
+        m.etag.as_deref().unwrap_or("-"),
+    )
+}
+
+/// An object's body (the bytes read so far) laid out.
+fn object_doc(meta: &ObjectMeta, bytes: &[u8]) -> (JsonDoc, bool) {
+    let ct = meta.content_type.clone().unwrap_or_default();
+    match text_of(bytes) {
+        Some(s) => (JsonDoc::build(s, &[("content-type".to_string(), ct)]), true),
+        None => {
+            // Binary: what it is, and a peek.
+            let mut t = format!(
+                "binary object, {} ({} bytes), {}\n\nfirst {} bytes:\n",
+                size(meta.size),
+                meta.size,
+                if ct.is_empty() {
+                    "no content type"
+                } else {
+                    &ct
+                },
+                bytes.len().min(256)
+            );
+            for (i, chunk) in bytes.chunks(16).take(16).enumerate() {
+                let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+                t.push_str(&format!("{:08x}  {}\n", i * 16, hex.join(" ")));
+            }
+            t.push_str("\ns exports the whole body");
+            (JsonDoc::plain(t, "txt"), false)
         }
-        _ => text.to_string(),
     }
 }
 
 /// Run `job` against `b` with `a`; relative paths resolve in `cwd`.
-pub async fn execute(job: Job, b: &Backends, a: &Access, cwd: &Path) -> CloudResult<Outcome> {
+/// `progress` takes partial outcomes from a long job.
+pub async fn execute(
+    job: Job,
+    b: &Backends,
+    a: &Access,
+    cwd: &Path,
+    progress: &(dyn Fn(Outcome) + Send + Sync),
+) -> CloudResult<Outcome> {
     Ok(match job {
         Job::KvScan {
             cursor,
@@ -217,12 +363,60 @@ pub async fn execute(job: Job, b: &Backends, a: &Access, cwd: &Path) -> CloudRes
                 append,
             }
         }
-        Job::KvInspect { key } => {
-            let mut d = valkey::inspect(&*b.kv, a, &key).await?;
-            if d.kind == "string" {
-                d.body = pretty(&d.body);
+        Job::KvMeta { keys } => {
+            let mut out = Vec::with_capacity(keys.len());
+            for k in keys {
+                let t = b.kv.key_type(a, &k).await?;
+                let ttl = b.kv.ttl(a, &k).await?;
+                out.push((k, t, ttl));
             }
-            Outcome::KvDetail(d)
+            Outcome::KvMeta(out)
+        }
+        Job::KvInspect { key } => {
+            let detail = valkey::inspect(&*b.kv, a, &key).await?;
+            let doc = Arc::new(JsonDoc::build(&detail.body, &[]));
+            Outcome::KvDetail { detail, doc }
+        }
+        Job::KvValueSearch {
+            keys,
+            query,
+            cancel,
+            search_id,
+        } => {
+            let q = query.to_ascii_lowercase();
+            let total = keys.len();
+            let mut hits = Vec::new();
+            let mut checked = 0;
+            for k in &keys {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                // A key that went away (or a read that failed) is skipped.
+                if let Ok(d) = valkey::inspect(&*b.kv, a, k).await
+                    && d.body.to_ascii_lowercase().contains(&q)
+                {
+                    hits.push(k.clone());
+                }
+                checked += 1;
+                if checked % VALUE_PROGRESS == 0 && checked < total {
+                    progress(Outcome::KvValueHits {
+                        search_id,
+                        checked,
+                        total,
+                        hits: std::mem::take(&mut hits),
+                        done: false,
+                        cancelled: false,
+                    });
+                }
+            }
+            Outcome::KvValueHits {
+                search_id,
+                checked,
+                total,
+                hits,
+                done: true,
+                cancelled: cancel.load(Ordering::Relaxed),
+            }
         }
         Job::S3Buckets => Outcome::S3Buckets(b.s3.list_buckets(a).await?),
         Job::S3List {
@@ -249,42 +443,55 @@ pub async fn execute(job: Job, b: &Backends, a: &Access, cwd: &Path) -> CloudRes
             } else {
                 Vec::new()
             };
-            let mut text = format!(
-                "size: {} ({} bytes)\ntype: {}\nmodified: {}\netag: {}\n",
-                size(meta.size),
-                meta.size,
-                meta.content_type.as_deref().unwrap_or("-"),
-                meta.modified.as_deref().unwrap_or("-"),
-                meta.etag.as_deref().unwrap_or("-"),
-            );
-            if meta.size > PREVIEW_BYTES {
-                text.push_str(&format!(
-                    "showing the first {} of {}\n",
-                    size(PREVIEW_BYTES),
-                    size(meta.size)
+            let (doc, text) = object_doc(&meta, &body);
+            let read = body.len() as u64;
+            let ranged = (text && read < meta.size).then(|| Ranged {
+                bucket: bucket.clone(),
+                key: key.clone(),
+                read,
+                size: meta.size,
+                bytes: Arc::new(body),
+                content_type: meta.content_type.clone(),
+            });
+            Outcome::S3Object {
+                bucket,
+                key,
+                meta: object_meta(&meta),
+                doc: Arc::new(doc),
+                ranged,
+            }
+        }
+        Job::S3Range(r) => {
+            if r.read >= DETAIL_MAX {
+                return Err(format!(
+                    "the detail reads at most {}: s exports the whole object",
+                    size(DETAIL_MAX)
                 ));
             }
-            text.push('\n');
-            // A range cut mid-character is still text.
-            let utf8 = match std::str::from_utf8(&body) {
-                Ok(s) => Some(s),
-                Err(e) if e.error_len().is_none() => {
-                    std::str::from_utf8(&body[..e.valid_up_to()]).ok()
-                }
-                Err(_) => None,
+            let want = PREVIEW_BYTES.min(r.size - r.read);
+            let chunk = b.s3.get_range(a, &r.bucket, &r.key, r.read, want).await?;
+            let mut bytes = Vec::with_capacity(r.bytes.len() + chunk.len());
+            bytes.extend_from_slice(&r.bytes);
+            bytes.extend_from_slice(&chunk);
+            let meta = ObjectMeta {
+                size: r.size,
+                content_type: r.content_type.clone(),
+                ..ObjectMeta::default()
             };
-            match utf8 {
-                Some(s) => text.push_str(&pretty(s)),
-                None => {
-                    // Binary: a hex dump of the first 4 KB.
-                    text.push_str(&format!("(binary, {} bytes read)\n", body.len()));
-                    for (i, chunk) in body.chunks(16).take(256).enumerate() {
-                        let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
-                        text.push_str(&format!("{:08x}  {}\n", i * 16, hex.join(" ")));
-                    }
-                }
+            let (doc, _) = object_doc(&meta, &bytes);
+            let read = bytes.len() as u64;
+            let more = read < r.size && !chunk.is_empty();
+            Outcome::S3Object {
+                bucket: r.bucket.clone(),
+                key: r.key.clone(),
+                meta: String::new(),
+                doc: Arc::new(doc),
+                ranged: Some(Ranged {
+                    read: if more { read } else { r.size },
+                    bytes: Arc::new(bytes),
+                    ..r
+                }),
             }
-            Outcome::S3Object { bucket, key, text }
         }
         Job::S3Put { bucket, key, path } => {
             let full = if path.is_absolute() {
@@ -330,22 +537,24 @@ pub async fn execute(job: Job, b: &Backends, a: &Access, cwd: &Path) -> CloudRes
         }
         Job::DdbOpen { table } => {
             let desc = b.ddb.describe(a, &table).await?;
-            let page = b.ddb.scan(a, &table, ITEMS_PAGE, None).await?;
-            let rows = page
-                .items
-                .iter()
-                .map(|i| dynamo::summary(i, &desc.keys))
-                .collect();
-            Outcome::DdbTable { desc, page, rows }
+            let page = batch(b, a, &table, None).await?;
+            let (rows, hay) = rows_of(&page.items, &desc.keys);
+            Outcome::DdbTable {
+                desc,
+                page,
+                rows,
+                hay,
+            }
         }
         Job::DdbMore { table, keys, start } => {
-            let page = b.ddb.scan(a, &table, ITEMS_PAGE, Some(&start)).await?;
-            let rows = page
-                .items
-                .iter()
-                .map(|i| dynamo::summary(i, &keys))
-                .collect();
-            Outcome::DdbMore { table, page, rows }
+            let page = batch(b, a, &table, Some(start)).await?;
+            let (rows, hay) = rows_of(&page.items, &keys);
+            Outcome::DdbMore {
+                table,
+                page,
+                rows,
+                hay,
+            }
         }
         Job::DdbPut { table, item } => {
             b.ddb.put_item(a, &table, &item).await?;
@@ -355,5 +564,38 @@ pub async fn execute(job: Job, b: &Backends, a: &Access, cwd: &Path) -> CloudRes
             b.ddb.delete_item(a, &table, &key).await?;
             Outcome::Written(format!("deleted an item from {table}"))
         }
+        Job::Export {
+            view,
+            spec,
+            path,
+            overwrite,
+            cancel,
+        } => match export::run(&spec, b, a, &path, overwrite, &cancel, progress).await? {
+            Some(msg) => Outcome::Exported(msg),
+            None => Outcome::ExportExists { view, spec, path },
+        },
     })
+}
+
+/// Scan pages until [`ITEMS_BATCH`] items (or the end): one "page" of
+/// the middle pane.
+async fn batch(
+    b: &Backends,
+    a: &Access,
+    table: &str,
+    mut start: Option<Value>,
+) -> CloudResult<ItemsPage> {
+    let mut out = ItemsPage::default();
+    for _ in 0..ITEMS_CALLS {
+        let p = b.ddb.scan(a, table, ITEMS_PAGE, start.as_ref()).await?;
+        out.count += p.count;
+        out.scanned += p.scanned;
+        out.items.extend(p.items);
+        start = p.next;
+        if start.is_none() || out.items.len() >= ITEMS_BATCH {
+            break;
+        }
+    }
+    out.next = start;
+    Ok(out)
 }

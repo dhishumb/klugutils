@@ -91,12 +91,24 @@ pub struct HttpConfig {
 }
 
 /// `[cloud]` - the Cloud tab.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CloudConfig {
     /// Let the tab put and delete (S3 objects, DynamoDB items). Off, the
     /// tab is read-only; on, every write still asks `y/n` first.
     pub allow_writes: bool,
+    /// The Valkey view's `?` value search reads at most this many of the
+    /// listed keys' values.
+    pub value_search_max_keys: usize,
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            allow_writes: false,
+            value_search_max_keys: 2000,
+        }
+    }
 }
 
 /// `[lsp]` — language-server lifecycle.
@@ -1373,6 +1385,9 @@ watch_linked = false
 # allow_writes = true; every put / delete asks y/n even then.
 [cloud]
 allow_writes = false
+# The Valkey view's `?` searches the values of at most this many of the
+# listed keys (on a worker; Esc cancels).
+value_search_max_keys = 2000
 
 # Files tab - three-pane yazi-style explorer.
 [explorer]
