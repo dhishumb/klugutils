@@ -44,6 +44,7 @@ impl CredentialSource for StaticKeys {
                 region: env.region().unwrap_or_default().to_string(),
                 expires_at: None,
                 kind: CredKind::Static,
+                stored: false,
             })
         })
     }

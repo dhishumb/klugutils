@@ -35,6 +35,13 @@ use kludge_tab_api::{
 /// Tables the tab never drops: they hold the user's config and profiles.
 pub const PROTECTED: [&str; 2] = [DOCS_TABLE, ENV_PROFILES_TABLE];
 
+/// Tables whose values are secrets (the Cloud tab's stored temporary
+/// credentials): keys and counts show, every value is `********`.
+pub const MASKED: &[&str] = kludge_storage::MASKED_TABLES;
+
+/// What a masked table's value shows.
+pub const MASKED_VALUE: &str = "********";
+
 /// Initial batch size for tree-key listing. Big enough that most trees
 /// fit in one read; small enough that even pathological trees (millions
 /// of chunks) don't stall on first load.
@@ -1204,6 +1211,18 @@ fn trees_from(mut names: Vec<String>, count: impl Fn(&str) -> Option<usize>) -> 
 
 /// One write against the store, as the status line reports it.
 fn run_write(kv: &dyn KvStore, w: &Write) -> Result<String, String> {
+    let r = run_write_inner(kv, w);
+    // Stored cloud credentials removed: sessions drop their copies.
+    if let Write::Delete { table, .. } | Write::Drop { table } = w
+        && table == kludge_storage::CLOUD_CREDS_TABLE
+        && r.is_ok()
+    {
+        kludge_storage::bump_cloud_creds_generation();
+    }
+    r
+}
+
+fn run_write_inner(kv: &dyn KvStore, w: &Write) -> Result<String, String> {
     match w {
         Write::Delete { table, key } => {
             let n = kv.delete_row(table, key)?;
@@ -1267,6 +1286,12 @@ fn render_key(key: &[u8]) -> String {
 }
 
 fn decode_value(tree_name: &str, value: &[u8]) -> String {
+    if MASKED.contains(&tree_name) {
+        return format!(
+            "{MASKED_VALUE}\n\n(secret: {} bytes, not shown; `kludge cloud logout` removes it)",
+            value.len()
+        );
+    }
     // Try JSON first — the bulk of kludge's persisted state is JSON.
     // Pretty-print it for readability.
     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(value)
@@ -1432,6 +1457,47 @@ mod poll_tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
+    }
+
+    /// `cloud/creds` (the stored temporary credentials) is browsable but
+    /// masked: the keys show, the value is `********`, on screen and in
+    /// what the chat sees.
+    #[test]
+    fn stored_cloud_credentials_are_masked() {
+        let rt = rt();
+        let mut t = tab(&rt);
+        t.entries.tree_name = kludge_storage::CLOUD_CREDS_TABLE.into();
+        t.tx.send(DbMsg::Entries {
+            tree_name: kludge_storage::CLOUD_CREDS_TABLE.into(),
+            keys: vec![b"dev".to_vec()],
+            total: 1,
+            has_more: false,
+        })
+        .unwrap();
+        assert!(t.poll());
+        let body = &t.detail.as_ref().expect("detail").body;
+        assert!(body.starts_with("********"), "{body}");
+        assert!(!body.contains("value"), "{body}");
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| t.render(f, f.area())).unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            screen.contains("********") && screen.contains("dev"),
+            "{screen}"
+        );
+        for a in t.chat_context().map(|c| c.attachments).unwrap_or_default() {
+            if let Attachment::Text { body, .. } = a {
+                assert!(body.starts_with("********"), "{body}");
+            }
+        }
+        // Other tables still decode.
+        assert_eq!(decode_value("t", b"\"x\""), "\"x\"");
     }
 
     #[test]

@@ -333,6 +333,212 @@ fn login_command_inputs_are_named() {
     assert!(calls(&mocks.s3.calls).is_empty());
 }
 
+// ---------------------------------------------------------------- login
+
+fn login_script(tag: &str, delay: &str, code: i32) -> (std::path::PathBuf, std::path::PathBuf) {
+    let d = std::env::temp_dir().join(format!(
+        "kludge-cloud-login-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    crate::mock::login_script(&d, delay, code)
+}
+
+fn runs(n: &std::path::Path) -> u32 {
+    crate::mock::script_runs(n)
+}
+
+fn login_env(profile: &str, script: &std::path::Path, ttl_min: &str) -> CloudEnv {
+    CloudEnv::new(
+        profile,
+        vec![
+            ("AWS_REGION".into(), "eu-west-1".into()),
+            ("CLOUD_LOGIN_CMD".into(), script.display().to_string()),
+            ("CLOUD_TOKEN_TTL_MIN".into(), ttl_min.into()),
+        ],
+        vec![],
+    )
+}
+
+/// A session's tab over `kv` (the shared store) with `cache`'s clock.
+fn login_tab(mocks: &Mocks, env: CloudEnv, cache: CredCache) -> CloudTab {
+    let ctx = SessionCtx::new(std::env::temp_dir(), "sh".into());
+    let mut t = CloudTab::with_parts(
+        None,
+        rt(),
+        &ctx,
+        mocks.backends(),
+        Box::new(MemClip(Arc::new(Mutex::new(String::new())))),
+    );
+    t.set_cred_cache(Arc::new(cache));
+    t.install_for_tests(mocks.backends(), env);
+    t
+}
+
+fn wait_status(t: &mut CloudTab, what: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        t.poll();
+        let s = t.status_text();
+        if s.contains(what) {
+            return s;
+        }
+        assert!(Instant::now() < deadline, "never saw {what}: {s}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Entering the tab (its first `poll`) starts the login on a worker: the
+/// status row says `logging in (CLOUD_LOGIN_CMD)...` and the S3 listing
+/// waits for it, then lists once with the token. A second session over
+/// the same store, and a restart, use the stored set: the command does
+/// not run again and the status says `(stored)`.
+#[test]
+fn entering_the_tab_logs_in_and_a_second_session_reuses_it() {
+    let mocks = Mocks::sample();
+    let kv = crate::mock::MemStore::handle();
+    let (script, n) = login_script("enter", "0.3", 0);
+    let env = login_env("work", &script, "55");
+    let mut t = login_tab(
+        &mocks,
+        env.clone(),
+        CredCache::new().with_store(CredStore::new(kv.clone())),
+    );
+    press(&mut t, KeyCode::Char('2'));
+    assert_eq!(runs(&n), 0, "nothing runs before the tab is polled");
+    t.poll();
+    assert!(t.logging_in());
+    let s = screen(&mut t);
+    assert!(s.contains("creds:logging in (CLOUD_LOGIN_CMD)..."), "{s}");
+    assert!(calls(&mocks.s3.calls).is_empty(), "the listing waits");
+    let st = wait_status(&mut t, "creds:token ");
+    assert!(
+        st.contains("creds:token 54m left") && !st.contains("stored"),
+        "{st}"
+    );
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(s.contains("buckets  2"), "{s}");
+    assert!(!s.contains("tab-secret-do-not-show"), "{s}");
+    assert_eq!(runs(&n), 1);
+    assert_eq!(calls(&mocks.s3.calls), vec!["ListBuckets".to_string()]);
+    assert_eq!(kv.len(auth::store::TABLE).unwrap(), 1);
+
+    // Polling on: resident, no second login.
+    for _ in 0..5 {
+        t.poll();
+    }
+    assert!(!t.logging_in());
+
+    // A second session: its own memory, the shared store.
+    let mut other = login_tab(
+        &mocks,
+        env.clone(),
+        CredCache::new().with_store(CredStore::new(kv.clone())),
+    );
+    press(&mut other, KeyCode::Char('2'));
+    let st = wait_status(&mut other, "creds:token ");
+    assert!(st.contains("(stored)"), "{st}");
+    assert_eq!(runs(&n), 1, "the second session did not run the command");
+
+    // A restart: memory gone, the store kept.
+    t.forget_resident_creds();
+    let st = wait_status(&mut t, "(stored)");
+    assert!(st.contains("creds:token 54m left (stored)"), "{st}");
+    assert_eq!(runs(&n), 1);
+    let _ = std::fs::remove_dir_all(script.parent().unwrap());
+}
+
+/// `poll` refreshes ahead of expiry: once under the 5-minute margin the
+/// command runs again on its own (no list needed), and the row is
+/// replaced. Nothing runs while the tab is not polled (not in front).
+#[test]
+fn poll_refreshes_before_expiry() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mocks = Mocks::sample();
+    let kv = crate::mock::MemStore::handle();
+    let (script, n) = login_script("refresh", "0", 0);
+    let skew = Arc::new(AtomicU64::new(0));
+    let clock_skew = skew.clone();
+    let clock: auth::Clock = Arc::new(move || {
+        std::time::SystemTime::now() + Duration::from_secs(clock_skew.load(Ordering::SeqCst))
+    });
+    let cache = CredCache::with_clock(clock).with_store(CredStore::new(kv.clone()));
+    // A 7-minute token: valid past the margin for 2 minutes.
+    let mut t = login_tab(&mocks, login_env("work", &script, "7"), cache);
+    wait_status(&mut t, "creds:token 6m left");
+    settle(&mut t);
+    assert_eq!(runs(&n), 1);
+    let first = kv.get(auth::store::TABLE, b"work").unwrap().unwrap();
+    // 3 minutes on (4 left): the next poll logs in again by itself.
+    skew.store(3 * 60, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(runs(&n), 1, "not polled: nothing ran");
+    t.poll();
+    assert!(t.logging_in(), "{}", t.status_text());
+    wait_status(&mut t, "creds:token ");
+    settle(&mut t);
+    assert_eq!(runs(&n), 2);
+    let second = kv.get(auth::store::TABLE, b"work").unwrap().unwrap();
+    assert_ne!(first, second, "the row was replaced");
+    assert!(String::from_utf8_lossy(&second).contains("ASIA2"));
+    let _ = std::fs::remove_dir_all(script.parent().unwrap());
+}
+
+/// A token shorter-lived than the refresh margin is not re-fetched on
+/// every poll: the next automatic login waits for it to expire.
+#[test]
+fn a_short_token_does_not_loop_the_login() {
+    let mocks = Mocks::sample();
+    let (script, n) = login_script("short", "0", 0);
+    let mut t = login_tab(
+        &mocks,
+        login_env("work", &script, "3"),
+        CredCache::new().with_store(CredStore::new(crate::mock::MemStore::handle())),
+    );
+    wait_status(&mut t, "creds:token 2m left");
+    for _ in 0..20 {
+        t.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!t.logging_in());
+    assert_eq!(runs(&n), 1);
+    let _ = std::fs::remove_dir_all(script.parent().unwrap());
+}
+
+/// A failing login: the status says so with the command's stderr, it is
+/// not retried on every poll, and `R` tries again.
+#[test]
+fn a_failed_login_is_shown_and_retried_on_r() {
+    let mocks = Mocks::sample();
+    let (script, n) = login_script("fail", "0", 2);
+    let mut t = login_tab(
+        &mocks,
+        login_env("work", &script, "55"),
+        CredCache::new().with_store(CredStore::new(crate::mock::MemStore::handle())),
+    );
+    press(&mut t, KeyCode::Char('2'));
+    let st = wait_status(&mut t, "login failed");
+    assert!(
+        st.contains("creds:login failed  | credentials: CLOUD_LOGIN_CMD exited with code 2: denied by the fake"),
+        "{st}"
+    );
+    for _ in 0..10 {
+        t.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(runs(&n), 1, "no retry loop");
+    assert!(calls(&mocks.s3.calls).is_empty());
+    let _ = screen(&mut t);
+    press(&mut t, KeyCode::Char('R'));
+    wait_status(&mut t, "login failed");
+    assert_eq!(runs(&n), 2, "R logged in again");
+    let _ = std::fs::remove_dir_all(script.parent().unwrap());
+}
+
 fn s3_at_config_json(t: &mut CloudTab) {
     press(t, KeyCode::Char('2'));
     settle(t);

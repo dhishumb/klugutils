@@ -13,8 +13,10 @@ All persistence flows through two traits:
   columns are a v2 concern.
 
 The live backend is `LanceStore` at `~/.kludge/lance/` (override via
-`KLUDGE_LANCE_PATH`). The legacy `SledStore` is kept around purely
-so `kludge migrate-sled` can read existing `~/.kludge/db/` and copy
+`KLUDGE_LANCE_PATH`). `LanceStore::open` keeps the directory `0700`
+(created so, and an older group/world-readable one tightened): it holds
+profile secrets and stored cloud credentials. The legacy `SledStore`
+is kept around purely so `kludge migrate-sled` can read existing `~/.kludge/db/` and copy
 each tree's rows into Lance. No live TUI code touches sled — drop
 the crate from `kludge-storage`'s deps once you're confident no
 users need the migrator any more.
@@ -163,6 +165,17 @@ Tables are owned by the tab that uses them:
 - `editor/workspaces`, `editor/breakpoints`
 - `coder/index/chunks` (vector), `coder/index/meta`
 - `notes/items` (vector)
+- `cloud/creds` (the Cloud tab's `CredStore`, `kludge_tab_cloud::auth::store`):
+  one JSON row per profile, key = the profile name, value `{v, profile,
+  kind: "token", access_key_id, secret_access_key, session_token,
+  region, expires_at, obtained_at (unix s), fingerprint: {salt, rounds,
+  hash}}` (PBKDF2-HMAC-SHA256 of the in-memory source fingerprint).
+  Temporary credentials only, until they expire; `kludge cloud logout`
+  removes rows, startup prunes expired ones. This crate owns only the
+  name (`CLOUD_CREDS_TABLE`), `MASKED_TABLES` (the DB browser shows
+  their values as `********`) and `cloud_creds_generation()` /
+  `bump_cloud_creds_generation()` (`cloud_creds.rs`; bumped after every
+  removal so sessions drop their in-memory copies).
 
 The DB tab discovers these via `KvStore::tables()` so anything new
 shows up automatically.

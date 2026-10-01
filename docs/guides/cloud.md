@@ -24,7 +24,8 @@ it out).
   object's body, an item or the table's description - in the HTTP
   tab's response viewer (folds, search, copy, a JSON path filter).
 - The **status row**: the profile, the region, the credential state
-  (`static`, `token 42m left`, `not configured`) and the last error or
+  (`logging in (CLOUD_LOGIN_CMD)...`, `static`, `token 42m left`,
+  `token 42m left (stored)`, `login failed`, `not configured`) and the last error or
   note (export and value-search progress shows here too).
 
 ## Setting it up
@@ -94,10 +95,24 @@ it)`). Other text in braces is left alone.
 
 How it runs:
 
-- On a worker, the first time a call needs credentials, and again five
-  minutes before they expire (the same cache as static keys: per
-  terminal, per profile, in memory only). An edit to any of the keys
-  above, or to the profile's env part, logs in again.
+- **Automatically, on entering the tab**: when the Cloud tab comes to
+  the front (or its profile changes while it is in front) and no valid
+  set is held, the login starts on a worker at once. The status row
+  shows `creds:logging in (CLOUD_LOGIN_CMD)...`, then
+  `creds:token 54m left` (or `token 54m left (stored)` when another
+  terminal, an earlier run or `kludge cloud check` already logged in),
+  `creds:static` for static keys, or `creds:login failed` with the
+  error. The views' first listing waits for it instead of failing.
+  Nothing runs while the tab is not in front.
+- **Refreshed ahead of time**: while the tab is in front, the login runs
+  again by itself once under five minutes remain, so a long session
+  never meets an expired token mid-list. A token that lives less than
+  five minutes is not re-fetched until it expires.
+- **Kept until it expires, across terminals and restarts**: the
+  generated set is stored (see [Stored credentials](#stored-credentials))
+  and reused by every terminal and after a server restart. An edit to
+  any of the keys above, or to the profile's env part, logs in again.
+- A failed login is not retried on its own: fix the profile, then `R`.
 - The child gets the profile's **env** part exported (as every command
   a terminal spawns does), plus the five values above as
   `CLOUD_USER`, `CLOUD_PASSWORD`, `AWS_REGION`, `CLOUD_ROLE`,
@@ -155,7 +170,10 @@ kludge cloud check [profile]
 Resolves the profile's credentials (default: the `[profiles] active`
 profile) and runs one read-only probe per configured service with the
 real clients - S3 `ListBuckets`, DynamoDB `ListTables` (every page),
-Valkey `PING` + `INFO server`. It needs no server and writes nothing.
+Valkey `PING` + `INFO server`. It needs no server. Stored temporary
+credentials are used while valid (`login command, stored, 54m left`);
+otherwise the login runs and its set is stored for the tab and the next
+check - the only thing it writes.
 
 ```
 kludge cloud check - profile `work`
@@ -301,12 +319,42 @@ say `read-only: set [cloud] allow_writes = true to write` and nothing
 is sent. The Valkey view has no writes yet. Exports write local files,
 not cloud data, so they don't need `allow_writes`.
 
+### Stored credentials
+
+A login's temporary credentials are written to the store, table
+`cloud/creds`, one row per profile (access key id, secret, session
+token, region, expiry, when obtained) - the same tradeoff as the AWS
+CLI's `~/.aws/cli/cache`: one login serves every terminal and survives
+a restart, and the secret sits on disk until it expires. Lookups go
+memory, then the store, then the login command; a stored set is used
+only while more than five minutes remain.
+
+- The store directory (`~/.kludge/lance`, `$KLUDGE_LANCE_PATH`) is kept
+  mode `0700`; an older `0755` one is tightened on open.
+- The row is bound to the profile's login inputs by a salted, stretched
+  hash (PBKDF2-HMAC-SHA256), never the inputs themselves: an edited
+  profile's row is removed on the next lookup.
+- Static keys are never written (they already live in the profile).
+- Expired rows are removed (and the table compacted) when the server or
+  a standalone session starts.
+- The DB browser shows the table's rows with every value as `********`;
+  `kludge db list` still counts them.
+
+```
+kludge cloud logout [profile]   # the profile's row (default: the active one)
+kludge cloud logout --all       # every profile's
+```
+
+removes them and compacts the table, so the secrets leave the old Lance
+versions too (Lance keeps every version's files until a compaction). With
+a server running it goes through the server, and every terminal drops
+the copy it holds in memory; a Cloud tab in front then logs in again.
+
 ## Credentials and safety
 
-- Credentials are fetched on a worker the first time a call needs them,
-  kept **in memory only**, per terminal and per profile, and refreshed
-  five minutes before they expire. Editing the profile's keys logs in
-  again. Nothing from the cloud is cached to disk.
+- Credentials are fetched on a worker, never on the key path; generated
+  ones are stored until they expire (above), static ones stay in the
+  profile. Nothing else from the cloud is cached to disk.
 - Secrets never reach the screen: the status row names the kind and the
   time left, the chat context names views and counts.
 - No AWS SDK: requests are signed with SigV4 in kludge itself (checked

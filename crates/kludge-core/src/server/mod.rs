@@ -504,6 +504,11 @@ pub fn startup_services() -> color_eyre::Result<Arc<Services>> {
     for line in kludge_storage::EnvStore::new(kv.clone()).prepare() {
         eprintln!("kludge: {line}");
     }
+    // The Cloud tab's stored temporary credentials: drop the expired.
+    #[cfg(feature = "tab-cloud")]
+    for line in kludge_tab_cloud::auth::store::prepare(&kv, std::time::SystemTime::now()) {
+        eprintln!("kludge: {line}");
+    }
     let lsp = Arc::new(LspManager::new(rt.clone()));
     Ok(Arc::new(Services::new(lsp, kv, vec, rt, hub)?))
 }

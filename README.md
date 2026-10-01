@@ -1083,7 +1083,9 @@ each three panes: the top-level list on the left (Valkey namespaces,
 buckets, tables), the drill-down in the middle (keys with type and TTL,
 prefixes and objects, items), the detail on the right (the HTTP tab's
 response viewer), and a status row with the profile, region,
-credential state (`static` / `token 42m left` / `not configured`) and
+credential state (`logging in (CLOUD_LOGIN_CMD)...` / `static` /
+`token 42m left` / `token 42m left (stored)` / `login failed` /
+`not configured`) and
 the last note or error. No AWS SDK: S3 and DynamoDB are signed HTTPS
 (SigV4, built in), Valkey is RESP over TCP / TLS. Full guide:
 [`docs/guides/cloud.md`](docs/guides/cloud.md).
@@ -1102,16 +1104,22 @@ fallback for a key the env part lacks):
 | `S3_ENDPOINT`, `DYNAMODB_ENDPOINT` | optional: MinIO / LocalStack / DynamoDB Local |
 
 Until the keys a view needs are set, it lists them instead.
-Credentials are fetched on a worker, cached in memory per terminal and
-profile, refreshed before they expire, and never written anywhere or
-shown.
+The login is automatic: entering the tab (or changing its profile)
+starts it on a worker when no valid credentials are held, the first
+listing waits for it, and it runs again by itself once under five
+minutes remain. Credentials are never shown. Temporary credentials from
+`CLOUD_LOGIN_CMD` are stored until they expire (table `cloud/creds`,
+like `~/.aws/cli/cache`; the store directory is `0700`), so every
+terminal and a restart reuse one login; `kludge cloud logout [profile]`
+(or `--all`) removes them. Static keys are never written.
 
 `kludge cloud check [profile]` tests a profile from the shell: it
-resolves the credentials (printing the source and expiry, never a
-value) and runs S3 `ListBuckets`, DynamoDB `ListTables` and Valkey
-`PING` + `INFO server`, one `ok` / `fail: <error>` / `skip` line each
-with timings; exit 1 when a configured service fails. No server needed,
-nothing written.
+resolves the credentials (printing the source and expiry - `stored,
+54m left` when a stored set is used - never a value) and runs S3
+`ListBuckets`, DynamoDB `ListTables` and Valkey `PING` + `INFO server`,
+one `ok` / `fail: <error>` / `skip` line each with timings; exit 1 when
+a configured service fails. No server needed; a fresh login's set is
+stored, nothing else is written.
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |

@@ -13,12 +13,16 @@
 //! its async API on a [`tokio::runtime::Handle`] passed in at
 //! construction.
 
+mod cloud_creds;
 mod config_store;
 mod env_store;
 mod sled_store;
 mod lance_store;
 mod traits;
 
+pub use cloud_creds::{
+    CLOUD_CREDS_TABLE, MASKED_TABLES, bump_cloud_creds_generation, cloud_creds_generation,
+};
 pub use config_store::{
     ConfigStore, DOCS_TABLE, DocInfo, HISTORY_KEEP, HISTORY_TABLE, HistoryEntry, ImportReport,
     META_TABLE, doc, is_valid_doc,

@@ -145,7 +145,17 @@ With a server: `ClientMsg::BundleImport` -> `server::bundle_import`
 (one `hub.reload()` when a document changed, a chat system line).
 
 `cloud_cmd.rs` is `kludge cloud check [profile]` (`check_text` takes a
-`Backends` so tests inject mocks; reads LanceDB directly, writes nothing).
+`Backends` so tests inject mocks; opens LanceDB directly, its
+`CredCache` is over the `CredStore`, so a valid stored set is used and a
+fresh login's set is stored - the only write) and `kludge cloud logout
+[profile] | --all` (`logout_text(kv, who, run)`: counts the rows
+directly, then `DbOp::Delete` on `cloud/creds` + `DbOp::Compact` through
+`run` - `client::db_op` when a server runs, else `db_cmd::perform`).
+`db_cmd::perform` bumps `kludge_storage::cloud_creds_generation` after a
+delete / drop of `cloud/creds`, so the server's sessions drop their
+in-memory copies. `server::startup_services` runs
+`kludge_tab_cloud::auth::store::prepare` (expired rows removed, the table
+compacted) after `EnvStore::prepare`.
 `db_cmd.rs` is `kludge db list | delete | drop | compact | clear-history
 | clear-index | vacuum`. `confirm_needed(op, rows)` (pure) is the rule
 table - `Compact` none, `Drop` of `PROTECTED` without `force` refused,

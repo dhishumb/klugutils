@@ -19,6 +19,12 @@
 //! through the session's [`auth::CredCache`] first), and its result -
 //! and a long job's progress - comes back through a channel drained in
 //! [`Tab::poll`]. `render` only draws.
+//!
+//! The login is automatic: `poll` (which the shell runs for the tab in
+//! front only) starts the credential fetch on a worker as soon as the
+//! profile is loaded and no valid set is resident - on entering the tab,
+//! after a profile change, and again when under [`auth::REFRESH_MARGIN`]
+//! remains - and the views' first listing waits for it.
 
 pub mod auth;
 pub mod aws;
@@ -54,7 +60,9 @@ use ratatui::{
 use serde_json::Value;
 use tokio::runtime::Handle;
 
-use crate::auth::{AuthError, CloudEnv, CredCache, CredInfo, CredentialSource, source_in};
+use crate::auth::{
+    AuthError, CloudEnv, CredCache, CredInfo, CredStore, CredentialSource, source_in,
+};
 use crate::aws::Access;
 use crate::detail::DetailAct;
 use crate::dynamo::TableStore;
@@ -158,6 +166,9 @@ impl Drop for Reply {
 /// A profile load: the name asked for and what the store said.
 type EnvLoad = (String, Result<Option<EnvProfile>, String>);
 
+/// A login's answer: the `env_epoch` it started in, and the result.
+type LoginDone = (u64, Result<CredInfo, AuthError>);
+
 /// The popup the tab has up, if any.
 enum Mode {
     Normal,
@@ -197,6 +208,20 @@ pub struct CloudTab {
     /// Bumped when the views start over (a new profile or new keys).
     env_epoch: u64,
     source: Option<Arc<dyn CredentialSource>>,
+    /// [`CredCache::print`] of `env` for `source` (computed once per env).
+    print: String,
+    /// The login running on a worker (`poll` starts it).
+    login_rx: Option<mpsc::Receiver<LoginDone>>,
+    /// The last login failed (`AuthError::Failed`): the status says so.
+    login_error: Option<String>,
+    /// No automatic login until `R` or a profile change (it failed).
+    login_hold: bool,
+    /// No automatic login before this time, for these inputs (`print`)
+    /// and this logout generation: the last login's set enters the
+    /// refresh margin then - or, for a set shorter-lived than the
+    /// margin, expires then. Without it a short token would log in on
+    /// every poll.
+    auto_after: Option<(String, u64, SystemTime)>,
     allow_writes: bool,
     /// `[cloud] value_search_max_keys`.
     value_search_max: usize,
@@ -221,13 +246,15 @@ impl CloudTab {
     /// The tab over the shared store (profiles are read from it), the
     /// shared runtime and this session's ctx. Does no I/O.
     pub fn new(kv: Arc<dyn KvStore>, rt: Handle, ctx: &SessionCtx) -> Self {
-        Self::with_parts(
-            Some(EnvStore::new(kv)),
+        let mut t = Self::with_parts(
+            Some(EnvStore::new(kv.clone())),
             rt,
             ctx,
             Backends::real(),
             Box::new(SystemClip),
-        )
+        );
+        t.creds = Arc::new(CredCache::new().with_store(CredStore::new(kv)));
+        t
     }
 
     /// The tab over explicit parts (tests: mocks and an in-memory clip).
@@ -253,6 +280,11 @@ impl CloudTab {
             env_pinned: false,
             env_epoch: 0,
             source: None,
+            print: String::new(),
+            login_rx: None,
+            login_error: None,
+            login_hold: false,
+            auto_after: None,
             allow_writes: false,
             value_search_max: kludge_config::CloudConfig::default().value_search_max_keys,
             export_cancel: None,
@@ -281,6 +313,26 @@ impl CloudTab {
         self.env_wanted = false;
         self.profile = env.profile.clone();
         self.adopt_env(env);
+    }
+
+    /// Tests: use `cache` for credentials (a moving clock, a store).
+    #[doc(hidden)]
+    pub fn set_cred_cache(&mut self, cache: Arc<CredCache>) {
+        self.creds = cache;
+    }
+
+    /// Tests and the glyph guard: forget what is in memory, keeping the
+    /// store (what a restart, or a second session, starts from).
+    #[doc(hidden)]
+    pub fn forget_resident_creds(&mut self) {
+        self.creds = Arc::new(self.creds.fresh_copy());
+        self.cred_info = None;
+        self.auto_after = None;
+    }
+
+    /// A login is running on a worker.
+    pub fn logging_in(&self) -> bool {
+        self.login_rx.is_some()
     }
 
     /// Tests: `[cloud] allow_writes`.
@@ -418,6 +470,11 @@ impl CloudTab {
                 && old.fingerprint(auth::PROFILE_KEYS) == env.fingerprint(auth::PROFILE_KEYS)
         });
         self.source = source_in(&env, self.ctx.cwd());
+        self.print = self
+            .source
+            .as_ref()
+            .map(|s| CredCache::print(&env, &**s))
+            .unwrap_or_default();
         self.env = Some(env);
         if !same {
             self.env_epoch += 1;
@@ -427,6 +484,109 @@ impl CloudTab {
             self.auth_note = None;
             self.cred_info = None;
             self.error = None;
+            self.login_rx = None;
+            self.login_error = None;
+            self.login_hold = false;
+            self.auto_after = None;
+        }
+    }
+
+    // ------------------------------------------------------------ login
+
+    /// Start the login on a worker when the profile has a source and no
+    /// valid set is resident (on entering the tab, after a profile
+    /// change, and once under the refresh margin). Returns whether it
+    /// started one.
+    fn ensure_login(&mut self) -> bool {
+        let (Some(env), Some(source)) = (self.env.clone(), self.source.clone()) else {
+            return false;
+        };
+        if self.login_rx.is_some()
+            || self.login_hold
+            || self.creds.resident(&env.profile, &self.print).is_some()
+        {
+            return false;
+        }
+        if let Some((print, generation, at)) = &self.auto_after
+            && *print == self.print
+            && *generation == kludge_storage::cloud_creds_generation()
+            && self.creds.now() < *at
+        {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel();
+        let cache = self.creds.clone();
+        let epoch = self.env_epoch;
+        self.rt.spawn(async move {
+            let r = cache.get(&env, &*source).await.map(|c| c.info());
+            let _ = tx.send((epoch, r));
+        });
+        self.login_rx = Some(rx);
+        true
+    }
+
+    /// Take the login's answer, if it is in.
+    fn merge_login(&mut self) -> bool {
+        let Some(rx) = &self.login_rx else {
+            return false;
+        };
+        let r = match rx.try_recv() {
+            Ok((epoch, _)) if epoch != self.env_epoch => {
+                self.login_rx = None;
+                return true;
+            }
+            Ok((_, r)) => r,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err(AuthError::Failed(
+                "the login stopped (worker failed)".into(),
+            )),
+        };
+        self.login_rx = None;
+        match r {
+            Ok(info) => {
+                let now = self.creds.now();
+                self.auto_after = info.expires_at.map(|e| {
+                    let refresh = e.checked_sub(auth::REFRESH_MARGIN).unwrap_or(e);
+                    let at = if refresh > now { refresh } else { e };
+                    (
+                        self.print.clone(),
+                        kludge_storage::cloud_creds_generation(),
+                        at,
+                    )
+                });
+                self.cred_info = Some(info);
+                self.auth_note = None;
+                self.login_error = None;
+                if self
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("credentials: "))
+                {
+                    self.error = None;
+                }
+            }
+            Err(AuthError::NotConfigured(m)) => {
+                self.login_hold = true;
+                self.auth_note = Some(m);
+            }
+            Err(e) => {
+                self.login_hold = true;
+                self.login_error = Some(e.to_string());
+                self.error = Some(e.to_string());
+            }
+        }
+        true
+    }
+
+    /// Does `v`'s listing need AWS credentials with this profile?
+    fn view_needs_creds(&self, v: ViewId) -> bool {
+        match v {
+            ViewId::Valkey => self
+                .env
+                .as_ref()
+                .and_then(|e| valkey::target_from_env(e).ok())
+                .is_some_and(|t| t.iam.is_some()),
+            _ => true,
         }
     }
 
@@ -853,6 +1013,17 @@ impl CloudTab {
                 return self.act(a);
             }
             KeyCode::Char('R') => {
+                if self.login_hold {
+                    // After a failed login: try it again (`poll` starts
+                    // it); a view that never listed lists once it is in.
+                    self.login_hold = false;
+                    self.login_error = None;
+                    self.auth_note = None;
+                    self.error = None;
+                    if !self.view_ref(v).base().loaded {
+                        return;
+                    }
+                }
                 let a = self.view_mut(v).refresh(focus);
                 return self.act(a);
             }
@@ -1054,8 +1225,16 @@ impl CloudTab {
         if self.auth_note.is_some() {
             return "not configured".into();
         }
+        if self.login_rx.is_some()
+            && let Some(o) = self.source.as_ref().and_then(|s| s.origin())
+        {
+            return format!("logging in ({o})...");
+        }
+        if self.login_error.is_some() {
+            return "login failed".into();
+        }
         if let Some(i) = self.cred_info.or_else(|| self.creds.peek(&self.profile)) {
-            return i.label(SystemTime::now());
+            return i.label(self.creds.now());
         }
         match &self.source {
             Some(s) => s.name().into(),
@@ -1370,6 +1549,10 @@ impl Tab for CloudTab {
             }
             changed |= self.merge_env();
         }
+        // The login: its answer, then a new one when nothing valid is
+        // resident (first entry, a profile change, the refresh margin).
+        changed |= self.merge_login();
+        changed |= self.ensure_login();
         while let Ok(done) = self.rx.try_recv() {
             self.merge_done(done);
             changed = true;
@@ -1389,9 +1572,14 @@ impl Tab for CloudTab {
                 changed = true;
             }
         }
-        // The view in front lists itself once per profile.
+        // The view in front lists itself once per profile - after the
+        // login, when it needs credentials from one (static keys need no
+        // wait: the job's own `get` has them at once).
         let v = self.view;
-        if self.configured(v) {
+        let waiting = self.view_needs_creds(v)
+            && self.source.as_ref().is_some_and(|s| s.origin().is_some())
+            && (self.login_rx.is_some() || self.login_hold);
+        if self.configured(v) && !waiting {
             let view = self.view_mut(v);
             let base = view.base();
             if !base.loaded && base.loading == 0 {
@@ -1401,7 +1589,7 @@ impl Tab for CloudTab {
                 changed = true;
             }
         }
-        changed || self.in_flight() > 0 || self.env_rx.is_some()
+        changed || self.in_flight() > 0 || self.env_rx.is_some() || self.login_rx.is_some()
     }
 
     fn config_changed(&mut self, config: &Arc<kludge_config::Config>) {

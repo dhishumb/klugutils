@@ -2904,6 +2904,90 @@ pub(crate) mod test_support {
     }
 }
 
+/// The Cloud tab's automatic login across sessions: nothing runs while
+/// the tab is not in front; entering it logs in; a second session over
+/// the same `Services` reuses the stored set without running the command.
+#[cfg(all(test, feature = "tab-cloud"))]
+mod cloud_login_tests {
+    use super::test_support::*;
+    use super::*;
+    use kludge_tab_cloud::auth::CloudEnv;
+    use kludge_tab_cloud::mock::{Mocks, login_script, script_runs};
+    use std::time::{Duration, Instant};
+
+    fn cloud(app: &mut App) -> (usize, &mut CloudTab) {
+        let i = app.tabs.iter().position(|t| t.name() == "Cloud").unwrap();
+        let t = app.tabs[i].as_any_mut().unwrap();
+        (i, t.downcast_mut::<CloudTab>().unwrap())
+    }
+
+    fn wait_status(app: &mut App, what: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll_async();
+            let s = cloud(app).1.status_text();
+            if s.contains(what) {
+                return s;
+            }
+            assert!(Instant::now() < deadline, "never saw {what}: {s}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_second_session_reuses_the_stored_login() {
+        let dir = crate::search::test_dir("cloud-sessions");
+        let (script, n) = login_script(&dir, "0.2", 0);
+        let env = CloudEnv::new(
+            "work",
+            vec![
+                ("CLOUD_LOGIN_CMD".into(), script.display().to_string()),
+                ("AWS_REGION".into(), "eu-west-1".into()),
+            ],
+            vec![],
+        );
+        let services = test_services();
+        let mocks = Mocks::sample();
+
+        let mut first = test_app(services.clone(), dir.clone());
+        let (idx, tab) = cloud(&mut first);
+        tab.install_for_tests(mocks.backends(), env.clone());
+        // Another tab in front: polling the session runs nothing.
+        first.active = if idx == 0 { 1 } else { 0 };
+        for _ in 0..10 {
+            first.poll_async();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(script_runs(&n), 0, "no login while the tab is not in front");
+        // Entering the tab logs in.
+        first.activate(idx);
+        first.poll_async();
+        assert!(cloud(&mut first).1.logging_in());
+        let st = wait_status(&mut first, "creds:token ");
+        assert!(
+            st.contains("creds:token 54m left") && !st.contains("stored"),
+            "{st}"
+        );
+        assert_eq!(script_runs(&n), 1);
+
+        // A second terminal: two Apps over one Services.
+        let mut second = test_app(services.clone(), dir.clone());
+        let (idx2, tab) = cloud(&mut second);
+        tab.install_for_tests(mocks.backends(), env);
+        second.activate(idx2);
+        let st = wait_status(&mut second, "creds:token ");
+        assert!(st.contains("creds:token 54m left (stored)"), "{st}");
+        assert_eq!(script_runs(&n), 1, "the second session ran no login");
+        let row = services
+            .kv
+            .get(kludge_storage::CLOUD_CREDS_TABLE, b"work")
+            .unwrap()
+            .expect("stored");
+        assert!(String::from_utf8_lossy(&row).contains("ASIA1"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[cfg(test)]
 mod search_tests {
     use super::test_support::*;
@@ -4122,6 +4206,64 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('2'), NONE);
             let buf = settle(&mut app, 3, |t| t.contains("set CLOUD_ROLE in the profile"));
             out.push(("cloud:login-command-missing-input".into(), buf));
+
+            // The automatic login's status texts: running, done, read
+            // back from the store, failed.
+            let dir = crate::search::test_dir("guard-login");
+            let (ok, _) = kludge_tab_cloud::mock::login_script(&dir.join("ok"), "1", 0);
+            let (bad, _) = kludge_tab_cloud::mock::login_script(&dir.join("bad"), "0", 2);
+            let login_env = |profile: &str, script: &std::path::Path| {
+                CloudEnv::new(
+                    profile,
+                    vec![
+                        ("CLOUD_LOGIN_CMD".into(), script.display().to_string()),
+                        ("AWS_REGION".into(), "eu-west-1".into()),
+                    ],
+                    vec![],
+                )
+            };
+            install(&mut app, login_env("guard-login", &ok), false);
+            press(&mut app, KeyCode::Char('2'), NONE);
+            app.poll_async();
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("creds:logging in (CLOUD_LOGIN_CMD)..."),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:logging-in".into(), buf));
+            let buf = settle(&mut app, 10, |t| t.contains("creds:token 54m left"));
+            out.push(("cloud:creds-token".into(), buf));
+            {
+                let t = app.tabs[cloud].as_any_mut().unwrap();
+                t.downcast_mut::<CloudTab>()
+                    .unwrap()
+                    .forget_resident_creds();
+            }
+            let buf = settle(&mut app, 10, |t| {
+                t.contains("creds:token 54m left (stored)")
+            });
+            assert!(
+                screen_text(&buf).contains("(stored)"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:creds-stored".into(), buf));
+            install(&mut app, login_env("guard-fail", &bad), false);
+            let buf = settle(&mut app, 10, |t| t.contains("creds:login failed"));
+            assert!(
+                screen_text(&buf).contains("CLOUD_LOGIN_CMD exited with code 2"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:login-failed".into(), buf));
+            for (name, buf) in out.iter().filter(|(n, _)| n.starts_with("cloud:")) {
+                assert!(
+                    !screen_text(buf).contains("tab-secret-do-not-show"),
+                    "{name} shows the secret"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
 
             // Three panes per view: every pane focused, the prompts, the
             // value search, the detail's states, the export chooser, an

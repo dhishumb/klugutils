@@ -8,13 +8,16 @@
 //! `AWS_SESSION_TOKEN`) -> [`StaticKeys`], or a login command
 //! (`CLOUD_LOGIN_CMD`, the AWS credential-process contract, filled from
 //! `CLOUD_USER` / `CLOUD_PASSWORD` / `CLOUD_ROLE` / `CLOUD_ACCOUNT`) ->
-//! [`AccountLogin`] over [`CommandExchange`]. Credentials live in memory
-//! only: never in the store, never on screen (`Debug` is redacted).
+//! [`AccountLogin`] over [`CommandExchange`]. Credentials are never on
+//! screen (`Debug` is redacted); generated (temporary) ones are kept in
+//! the store until they expire ([`store::CredStore`], `cloud/creds`), so
+//! every session and a restart reuse one login.
 
 pub mod account_login;
 pub mod command;
 pub mod sigv4;
 pub mod static_keys;
+pub mod store;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -26,6 +29,7 @@ use std::time::{Duration, SystemTime};
 pub use account_login::{AccountLogin, TokenExchange};
 pub use command::CommandExchange;
 pub use static_keys::StaticKeys;
+pub use store::CredStore;
 
 /// A boxed, sendable future: what the client and source traits return
 /// (they are used as `dyn`, so no `async fn` in the trait).
@@ -174,6 +178,9 @@ pub struct Creds {
     /// `None` = never expires (static keys).
     pub expires_at: Option<SystemTime>,
     pub kind: CredKind,
+    /// Read back from the store (`cloud/creds`) rather than made by this
+    /// session's source.
+    pub stored: bool,
 }
 
 impl fmt::Debug for Creds {
@@ -182,6 +189,7 @@ impl fmt::Debug for Creds {
             .field("kind", &self.kind)
             .field("region", &self.region)
             .field("expires_at", &self.expires_at)
+            .field("stored", &self.stored)
             .finish_non_exhaustive()
     }
 }
@@ -201,6 +209,7 @@ impl Creds {
         CredInfo {
             kind: self.kind,
             expires_at: self.expires_at,
+            stored: self.stored,
         }
     }
 }
@@ -210,18 +219,30 @@ impl Creds {
 pub struct CredInfo {
     pub kind: CredKind,
     pub expires_at: Option<SystemTime>,
+    /// Came from the store, not from running the source.
+    pub stored: bool,
 }
 
 impl CredInfo {
-    /// `static` / `token 42m left` / `token expired`.
-    pub fn label(&self, now: SystemTime) -> String {
+    /// `54m left` / `40s left` / `expired`; `None` for static keys.
+    pub fn left(&self, now: SystemTime) -> Option<String> {
         match (self.kind, self.expires_at) {
-            (CredKind::Static, _) | (CredKind::Token, None) => "static".into(),
-            (CredKind::Token, Some(at)) => match at.duration_since(now) {
-                Ok(left) if left.as_secs() >= 60 => format!("token {}m left", left.as_secs() / 60),
-                Ok(left) => format!("token {}s left", left.as_secs()),
-                Err(_) => "token expired".into(),
-            },
+            (CredKind::Static, _) | (CredKind::Token, None) => None,
+            (CredKind::Token, Some(at)) => Some(match at.duration_since(now) {
+                Ok(left) if left.as_secs() >= 60 => format!("{}m left", left.as_secs() / 60),
+                Ok(left) => format!("{}s left", left.as_secs()),
+                Err(_) => "expired".into(),
+            }),
+        }
+    }
+
+    /// `static` / `token 42m left` / `token 42m left (stored)` /
+    /// `token expired`.
+    pub fn label(&self, now: SystemTime) -> String {
+        match self.left(now) {
+            None => "static".into(),
+            Some(l) if self.stored => format!("token {l} (stored)"),
+            Some(l) => format!("token {l}"),
         }
     }
 }
@@ -247,8 +268,13 @@ impl fmt::Display for AuthError {
 
 /// Turns a profile's variables into AWS credentials.
 pub trait CredentialSource: Send + Sync {
-    /// `static` / `account login`, for the status row.
+    /// `static` / `login command`, for the status row.
     fn name(&self) -> &'static str;
+    /// What a login runs, for the status row's `logging in (..)...`:
+    /// `None` for a source that does no login (static keys).
+    fn origin(&self) -> Option<&'static str> {
+        None
+    }
     /// The keys whose values determine the result (the cache key).
     fn inputs(&self) -> &'static [&'static str];
     /// The cache key for `env` (in memory only): by default a hash of
@@ -295,13 +321,25 @@ pub const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
 /// Per-session credentials, keyed by profile and a fingerprint of the
-/// source's inputs. [`CredCache::get`] returns a cached set while it is
-/// valid for more than [`REFRESH_MARGIN`], else asks the source (holding
-/// the lock across the fetch: concurrent jobs wait for one refresh
-/// rather than each running the login). A failure is not cached.
+/// source's inputs, over the shared store. [`CredCache::get`] looks in
+/// memory, then in the store ([`CredStore`]: what another session or an
+/// earlier run logged in), then asks the source - holding the lock across
+/// the fetch, so concurrent jobs wait for one refresh rather than each
+/// running the login. A set is used while it is valid for more than
+/// [`REFRESH_MARGIN`]; a fresh token is written back to the store. A
+/// failure is not cached.
 pub struct CredCache {
-    entries: tokio::sync::Mutex<HashMap<String, (String, Creds)>>,
+    entries: tokio::sync::Mutex<HashMap<String, Entry>>,
     clock: Clock,
+    store: Option<CredStore>,
+}
+
+struct Entry {
+    print: String,
+    creds: Creds,
+    /// [`kludge_storage::cloud_creds_generation`] when it was taken: a
+    /// logout since then drops it.
+    generation: u64,
 }
 
 impl Default for CredCache {
@@ -311,43 +349,114 @@ impl Default for CredCache {
 }
 
 impl CredCache {
-    /// A cache on the system clock.
+    /// A memory-only cache on the system clock.
     pub fn new() -> Self {
         Self::with_clock(Arc::new(SystemTime::now))
     }
 
-    /// A cache on `clock`.
+    /// A memory-only cache on `clock`.
     pub fn with_clock(clock: Clock) -> Self {
         Self {
             entries: tokio::sync::Mutex::new(HashMap::new()),
             clock,
+            store: None,
         }
+    }
+
+    /// This cache, backed by `store` (memory first, then the store).
+    pub fn with_store(mut self, store: CredStore) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// The same store and clock, nothing in memory (a restart, in tests).
+    pub fn fresh_copy(&self) -> Self {
+        Self {
+            entries: tokio::sync::Mutex::new(HashMap::new()),
+            clock: self.clock.clone(),
+            store: self.store.clone(),
+        }
+    }
+
+    /// The cache's clock.
+    pub fn now(&self) -> SystemTime {
+        (self.clock)()
+    }
+
+    /// The key `source` gives `env`'s inputs (in memory; the store keeps
+    /// it salted and stretched).
+    pub fn print(env: &CloudEnv, source: &dyn CredentialSource) -> String {
+        format!("{}:{}", source.name(), source.fingerprint(env))
+    }
+
+    /// Not undone by a logout since it was taken (only a cache over the
+    /// store has anything a logout removes).
+    fn current(&self, e: &Entry, generation: u64) -> bool {
+        self.store.is_none() || e.generation == generation
     }
 
     fn fresh(&self, c: &Creds) -> bool {
         match c.expires_at {
             None => true,
-            Some(at) => at > (self.clock)() + REFRESH_MARGIN,
+            Some(at) => at > self.now() + REFRESH_MARGIN,
         }
     }
 
-    /// Credentials for `env` from `source`: cached, or refreshed first.
+    /// Credentials for `env` from `source`: from memory, from the store,
+    /// or refreshed first.
     pub async fn get(
         &self,
         env: &CloudEnv,
         source: &dyn CredentialSource,
     ) -> Result<Creds, AuthError> {
-        let print = format!("{}:{}", source.name(), source.fingerprint(env));
+        let print = Self::print(env, source);
+        let generation = kludge_storage::cloud_creds_generation();
         let mut map = self.entries.lock().await;
-        if let Some((p, c)) = map.get(&env.profile)
-            && *p == print
-            && self.fresh(c)
+        if let Some(e) = map.get(&env.profile)
+            && e.print == print
+            && self.current(e, generation)
+            && self.fresh(&e.creds)
         {
-            return Ok(c.clone());
+            return Ok(e.creds.clone());
         }
         map.remove(&env.profile);
+        let now = self.now();
+        if let Some(store) = self.store.clone() {
+            let (profile, p) = (env.profile.clone(), print.clone());
+            let hit = tokio::task::spawn_blocking(move || store.load(&profile, &p, now))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+            if let Some(c) = hit {
+                map.insert(
+                    env.profile.clone(),
+                    Entry {
+                        print,
+                        creds: c.clone(),
+                        generation,
+                    },
+                );
+                return Ok(c);
+            }
+        }
         let c = source.credentials(env).await?;
-        map.insert(env.profile.clone(), (print, c.clone()));
+        if let Some(store) = self.store.clone()
+            && c.kind == CredKind::Token
+        {
+            let (profile, p, saved) = (env.profile.clone(), print.clone(), c.clone());
+            // A failed write only costs the next session a login.
+            let _ =
+                tokio::task::spawn_blocking(move || store.save(&profile, &p, &saved, now)).await;
+        }
+        map.insert(
+            env.profile.clone(),
+            Entry {
+                print,
+                creds: c.clone(),
+                generation,
+            },
+        );
         Ok(c)
     }
 
@@ -355,7 +464,22 @@ impl CredCache {
     /// blocks: `None` while a refresh holds the lock).
     pub fn peek(&self, profile: &str) -> Option<CredInfo> {
         let map = self.entries.try_lock().ok()?;
-        map.get(profile).map(|(_, c)| c.info())
+        map.get(profile).map(|e| e.creds.info())
+    }
+
+    /// `profile`'s set when it is in memory for the inputs `print` names
+    /// and valid past the refresh margin - what [`CredCache::get`] would
+    /// answer without calling out. Never blocks (`None` while the lock
+    /// is held). The tab's `poll` logs in when this is `None`.
+    pub fn resident(&self, profile: &str, print: &str) -> Option<CredInfo> {
+        let map = self.entries.try_lock().ok()?;
+        map.get(profile)
+            .filter(|e| {
+                e.print == print
+                    && self.current(e, kludge_storage::cloud_creds_generation())
+                    && self.fresh(&e.creds)
+            })
+            .map(|e| e.creds.info())
     }
 }
 
@@ -409,6 +533,7 @@ mod tests {
                     region: region.into(),
                     expires_at: Some(now + self.life),
                     kind: CredKind::Token,
+                    stored: false,
                 })
             })
         }
@@ -571,6 +696,209 @@ mod tests {
         cmd.env.push(("AWS_ACCESS_KEY_ID".into(), "AKIA".into()));
         assert!(source_for(&cmd).is_some_and(|s| s.name() == "static"));
         assert!(source_for(&CloudEnv::default()).is_none());
+    }
+
+    fn fake(now: &Arc<AtomicU64>, life: Duration) -> Arc<FakeEndpoint> {
+        Arc::new(FakeEndpoint {
+            calls: AtomicUsize::new(0),
+            life,
+            now: now.clone(),
+            fail: Mutex::new(false),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn moving_clock(now: &Arc<AtomicU64>) -> Clock {
+        let now = now.clone();
+        Arc::new(move || SystemTime::UNIX_EPOCH + Duration::from_secs(now.load(Ordering::SeqCst)))
+    }
+
+    fn stored_row(kv: &kludge_storage::KvHandle, profile: &str) -> Option<serde_json::Value> {
+        kv.get(store::TABLE, profile.as_bytes())
+            .unwrap()
+            .map(|b| serde_json::from_slice(&b).unwrap())
+    }
+
+    /// PBKDF2-HMAC-SHA256 (the stored fingerprint) against the published
+    /// vectors for "password" / "salt".
+    #[test]
+    fn stored_fingerprint_is_pbkdf2() {
+        let hex = |b: [u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        for (rounds, want) in [
+            (
+                1,
+                "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+            ),
+            (
+                2,
+                "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+            ),
+            (
+                4096,
+                "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+            ),
+        ] {
+            assert_eq!(
+                hex(store::pbkdf2_for_tests(b"password", b"salt", rounds)),
+                want
+            );
+        }
+    }
+
+    /// Memory, then the store, then the source: a second session and a
+    /// restart (new caches over one store) reuse the first login without
+    /// running it again; the row holds the set but neither the password
+    /// nor the in-memory fingerprint.
+    #[test]
+    fn stored_credentials_are_shared_and_survive_a_restart() {
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let fake = fake(&now, Duration::from_secs(3600));
+        let src = AccountLogin::with_exchange(fake.clone());
+        let kv = crate::mock::MemStore::handle();
+        let first =
+            CredCache::with_clock(moving_clock(&now)).with_store(CredStore::new(kv.clone()));
+        let rt = rt();
+        let dev = env("dev", "pw-on-disk-never");
+
+        let a = rt.block_on(first.get(&dev, &src)).unwrap();
+        assert_eq!((a.access_key_id.as_str(), a.stored), ("ASIA1", false));
+        let row = stored_row(&kv, "dev").expect("written");
+        assert_eq!(row["access_key_id"], "ASIA1");
+        assert_eq!(row["session_token"], "tok1");
+        assert_eq!(row["kind"], "token");
+        assert_eq!(row["expires_at"], 1_000_000 + 3600);
+        assert_eq!(row["obtained_at"], 1_000_000);
+        let raw = String::from_utf8(kv.get(store::TABLE, b"dev").unwrap().unwrap()).unwrap();
+        let print = CredCache::print(&dev, &src);
+        let bare = print.split(':').next_back().unwrap();
+        assert!(
+            !raw.contains("pw-on-disk-never") && !raw.contains(bare),
+            "{raw}"
+        );
+
+        // A second session: its own memory, the same store.
+        let second =
+            CredCache::with_clock(moving_clock(&now)).with_store(CredStore::new(kv.clone()));
+        now.fetch_add(6 * 60, Ordering::SeqCst);
+        let b = rt.block_on(second.get(&dev, &src)).unwrap();
+        assert_eq!((b.access_key_id.as_str(), b.stored), ("ASIA1", true));
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "no second login");
+        let clock = SystemTime::UNIX_EPOCH + Duration::from_secs(now.load(Ordering::SeqCst));
+        assert_eq!(
+            second.peek("dev").unwrap().label(clock),
+            "token 54m left (stored)"
+        );
+        // A restart: nothing in memory.
+        let restarted = first.fresh_copy();
+        assert!(restarted.resident("dev", &print).is_none());
+        assert_eq!(
+            rt.block_on(restarted.get(&dev, &src))
+                .unwrap()
+                .access_key_id,
+            "ASIA1"
+        );
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        assert!(restarted.resident("dev", &print).is_some());
+
+        // Inside the margin: the source runs again and the row is replaced.
+        now.fetch_add(50 * 60, Ordering::SeqCst); // 4 min left
+        assert!(
+            restarted.resident("dev", &print).is_none(),
+            "due for refresh"
+        );
+        let c = rt.block_on(first.fresh_copy().get(&dev, &src)).unwrap();
+        assert_eq!((c.access_key_id.as_str(), c.stored), ("ASIA2", false));
+        assert_eq!(stored_row(&kv, "dev").unwrap()["access_key_id"], "ASIA2");
+        assert_eq!(kv.len(store::TABLE).unwrap(), 1, "replaced, not added");
+
+        // A profile edit (a new password): the old row no longer matches
+        // and is removed on lookup; the new login replaces it.
+        let store = CredStore::new(kv.clone());
+        let edited = env("dev", "pw2");
+        let now_t = clock + Duration::from_secs(50 * 60);
+        assert!(
+            store
+                .load("dev", &CredCache::print(&edited, &src), now_t)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            stored_row(&kv, "dev").is_none(),
+            "a mismatched row is removed"
+        );
+        let d = rt.block_on(first.fresh_copy().get(&edited, &src)).unwrap();
+        assert_eq!(d.access_key_id, "ASIA3");
+        assert_eq!(stored_row(&kv, "dev").unwrap()["access_key_id"], "ASIA3");
+
+        // Logout: the row goes, and a cache that held it in memory logs
+        // in again rather than using its copy.
+        let holder = first.fresh_copy();
+        rt.block_on(holder.get(&edited, &src)).unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(store.remove("dev").unwrap(), 1);
+        assert!(stored_row(&kv, "dev").is_none());
+        assert!(
+            holder
+                .resident("dev", &CredCache::print(&edited, &src))
+                .is_none()
+        );
+        assert_eq!(
+            rt.block_on(holder.get(&edited, &src))
+                .unwrap()
+                .access_key_id,
+            "ASIA4"
+        );
+        // `--all`.
+        let qa = env("qa", "pw1");
+        rt.block_on(holder.get(&qa, &src)).unwrap();
+        assert_eq!(kv.len(store::TABLE).unwrap(), 2);
+        assert_eq!(store.remove_all().unwrap(), 2);
+        assert_eq!(kv.len(store::TABLE).unwrap(), 0);
+    }
+
+    /// Static keys are never written; expired rows are pruned at startup
+    /// (`store::prepare`), live ones kept.
+    #[test]
+    fn static_keys_are_not_stored_and_expired_rows_are_pruned() {
+        let rt = rt();
+        let kv = crate::mock::MemStore::handle();
+        let cache = CredCache::new().with_store(CredStore::new(kv.clone()));
+        let p = CloudEnv::new(
+            "dev",
+            vec![
+                ("AWS_ACCESS_KEY_ID".into(), "A".into()),
+                ("AWS_SECRET_ACCESS_KEY".into(), "S".into()),
+                ("AWS_REGION".into(), "r".into()),
+            ],
+            vec![],
+        );
+        assert!(!rt.block_on(cache.get(&p, &StaticKeys)).unwrap().stored);
+        assert_eq!(
+            kv.len(store::TABLE).unwrap(),
+            0,
+            "static keys stay in the profile"
+        );
+
+        let now = Arc::new(AtomicU64::new(5_000_000));
+        let src = AccountLogin::with_exchange(fake(&now, Duration::from_secs(600)));
+        let c = CredCache::with_clock(moving_clock(&now)).with_store(CredStore::new(kv.clone()));
+        rt.block_on(c.get(&env("old", "x"), &src)).unwrap();
+        now.fetch_add(3600, Ordering::SeqCst);
+        rt.block_on(c.get(&env("live", "x"), &src)).unwrap();
+        kv.put(store::TABLE, b"junk", b"not json").unwrap();
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(now.load(Ordering::SeqCst));
+        assert_eq!(
+            store::prepare(&kv, t),
+            vec!["removed 2 expired cloud credential set(s)".to_string()]
+        );
+        let left: Vec<String> = CredStore::new(kv.clone())
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.profile)
+            .collect();
+        assert_eq!(left, vec!["live".to_string()]);
+        assert!(store::prepare(&kv, t).is_empty(), "nothing more to do");
     }
 
     #[test]

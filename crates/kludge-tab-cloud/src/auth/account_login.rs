@@ -17,6 +17,10 @@ pub trait TokenExchange: Send + Sync {
     fn name(&self) -> &'static str;
     /// The profile keys the result depends on (the cache key).
     fn inputs(&self) -> &'static [&'static str];
+    /// What it runs, for the status row's `logging in (..)...`.
+    fn origin(&self) -> &'static str {
+        self.name()
+    }
     /// Credentials for `env`, valid in `region` (may call out: runs on
     /// a worker).
     fn exchange<'a>(
@@ -56,6 +60,10 @@ impl CredentialSource for AccountLogin {
 
     fn inputs(&self) -> &'static [&'static str] {
         self.exchange.inputs()
+    }
+
+    fn origin(&self) -> Option<&'static str> {
+        Some(self.exchange.origin())
     }
 
     fn fingerprint(&self, env: &CloudEnv) -> String {

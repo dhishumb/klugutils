@@ -191,6 +191,7 @@ mod tests {
             region: "us-east-1".into(),
             expires_at: None,
             kind: CredKind::Static,
+            stored: false,
         };
         let r = AwsRequest {
             method: "GET",

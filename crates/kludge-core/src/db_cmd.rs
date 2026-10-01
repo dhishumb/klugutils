@@ -304,6 +304,11 @@ pub(crate) fn describe(kv: &dyn KvStore, op: &DbOp) -> Result<String, String> {
 /// call it - so the protections hold whoever asks.
 pub(crate) fn perform(kv: &dyn KvStore, op: &DbOp) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
+    // Stored cloud credentials removed (`kludge cloud logout`, a db
+    // delete / drop): once they are gone, the sessions in this process
+    // drop their copies.
+    let creds = matches!(op, DbOp::Delete { table, .. } | DbOp::Drop { table, .. }
+        if table == kludge_storage::CLOUD_CREDS_TABLE);
     match op {
         DbOp::Delete { table, key, prefix } => {
             let n = if *prefix {
@@ -375,6 +380,9 @@ pub(crate) fn perform(kv: &dyn KvStore, op: &DbOp) -> Result<Vec<String>, String
             out.push(format!("removed {} table dir(s)", gone.len()));
             out.extend(gone.into_iter().map(|n| format!("  {n}")));
         }
+    }
+    if creds {
+        kludge_storage::bump_cloud_creds_generation();
     }
     Ok(out)
 }

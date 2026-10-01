@@ -810,3 +810,125 @@ impl TableStore for Down {
         self.fail("DeleteItem")
     }
 }
+
+/// An in-memory [`kludge_storage::KvStore`] (tables of sorted rows), for
+/// the stored-credentials tests: no Lance, no disk.
+#[derive(Default)]
+pub struct MemStore(Mutex<MemTables>);
+
+type MemTables = BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>>;
+
+impl MemStore {
+    /// A shareable handle.
+    pub fn handle() -> kludge_storage::KvHandle {
+        Arc::new(Self::default())
+    }
+}
+
+impl kludge_storage::KvStore for MemStore {
+    fn get(&self, table: &str, key: &[u8]) -> kludge_storage::StorageResult<Option<Vec<u8>>> {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(m.get(table).and_then(|t| t.get(key)).cloned())
+    }
+    fn put(&self, table: &str, key: &[u8], value: &[u8]) -> kludge_storage::StorageResult<()> {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.entry(table.to_string())
+            .or_default()
+            .insert(key.to_vec(), value.to_vec());
+        Ok(())
+    }
+    fn delete(&self, table: &str, key: &[u8]) -> kludge_storage::StorageResult<()> {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = m.get_mut(table) {
+            t.remove(key);
+        }
+        Ok(())
+    }
+    fn iter(
+        &self,
+        table: &str,
+        skip: usize,
+        limit: usize,
+    ) -> kludge_storage::StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(m.get(table)
+            .map(|t| {
+                t.iter()
+                    .skip(skip)
+                    .take(limit)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+    fn iter_keys(
+        &self,
+        table: &str,
+        skip: usize,
+        limit: usize,
+    ) -> kludge_storage::StorageResult<Vec<Vec<u8>>> {
+        Ok(self
+            .iter(table, skip, limit)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect())
+    }
+    fn len(&self, table: &str) -> kludge_storage::StorageResult<usize> {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(m.get(table).map_or(0, |t| t.len()))
+    }
+    fn clear(&self, table: &str) -> kludge_storage::StorageResult<()> {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.remove(table);
+        Ok(())
+    }
+    fn tables(&self) -> kludge_storage::StorageResult<Vec<String>> {
+        let m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(m.keys().cloned().collect())
+    }
+    fn flush(&self) -> kludge_storage::StorageResult<()> {
+        Ok(())
+    }
+}
+
+/// Tests and the glyph guard: a `CLOUD_LOGIN_CMD` script in `dir` that
+/// counts its runs in `dir/n`, waits `delay` seconds, then exits `code`
+/// (non-zero: `denied by the fake` on stderr) or prints credential-process
+/// JSON without an `Expiration` (so `CLOUD_TOKEN_TTL_MIN` decides).
+/// Returns the script and the counter file.
+#[doc(hidden)]
+pub fn login_script(
+    dir: &std::path::Path,
+    delay: &str,
+    code: i32,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).expect("script dir");
+    let n = dir.join("n");
+    let body = if code == 0 {
+        r#"printf '{"AccessKeyId":"ASIA%s","SecretAccessKey":"tab-secret-do-not-show","SessionToken":"tok%s"}\n' "$c" "$c""#
+            .to_string()
+    } else {
+        format!("echo 'denied by the fake' >&2\nexit {code}")
+    };
+    let script = dir.join("login.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nc=$(cat '{0}' 2>/dev/null || echo 0); c=$((c+1)); echo $c > '{0}'\nsleep {delay}\n{body}\n",
+            n.display()
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    (script, n)
+}
+
+/// How often a [`login_script`] ran.
+#[doc(hidden)]
+pub fn script_runs(counter: &std::path::Path) -> u32 {
+    std::fs::read_to_string(counter)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}

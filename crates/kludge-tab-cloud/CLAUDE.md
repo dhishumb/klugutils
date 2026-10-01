@@ -22,6 +22,7 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `auth/mod.rs` | `CloudEnv` (profile vars: `env` part, then `http`), `Creds` (redacted `Debug`), `CredInfo`, `AuthError`, `CredentialSource`, `source_for`, `CredCache` |
 | `auth/sigv4.rs` | `hmac_sha256`, `uri_encode`, `AmzTime`, `sign` (header form), `presign` (query form), `elasticache_token` |
 | `auth/static_keys.rs` | `StaticKeys` |
+| `auth/store.rs` | `CredStore` (`cloud/creds`: `load` / `save` / `remove` / `remove_all` / `prune_expired` / `list`), the PBKDF2 row fingerprint, `prepare` (startup prune + compact) |
 | `auth/account_login.rs` | `AccountLogin` over a `TokenExchange` (`name` / `inputs` / `exchange(env, region)`); the default exchange is `CommandExchange` |
 | `auth/command.rs` | `CommandExchange`: runs `CLOUD_LOGIN_CMD` (credential-process contract), `expand`, `shell_quote`, `parse_output`, RFC3339 helpers |
 | `check.rs` | `kludge cloud check`: resolve credentials, probe S3 / DynamoDB / Valkey read-only, `Report::render` / `exit_code` |
@@ -34,7 +35,7 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `window.rs` | `Pane` (windowed list; lowercased `hay` per row; incremental live filter; `only` restriction; `Prompt` row), `sanitize`, `border` |
 | `detail.rs` | `Detail`: the response viewer over `kludge_buffer::json_view` (`JsonDoc` + `DocView`), meta line, raw form (`r`), `.` path filter thread, S3 `Ranged` reads; `DetailAct` |
 | `export.rs` | `ExportSpec`, `Format`, `run` (create_new / overwrite, cancel, progress), CSV / JSON lines writers, `ExportForm` (path + choices chooser), `Pending`, `resolve`, `file_name` |
-| `mock.rs` | `MockKv` (`get_delay`) / `MockS3` / `MockDynamo` (`add_table`), call logs, `Mocks`, `configured_env`, `Down` - not `cfg(test)`: kludge-core's glyph guard uses them |
+| `mock.rs` | `MockKv` (`get_delay`) / `MockS3` / `MockDynamo` (`add_table`), call logs, `Mocks`, `configured_env`, `Down`, `MemStore` (an in-memory `KvStore`), `login_script` / `script_runs` (a counting `CLOUD_LOGIN_CMD`) - not `cfg(test)`: kludge-core's tests and glyph guard use them |
 
 ## Credentials
 
@@ -59,15 +60,43 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
   stderr tail with the password masked; stdout is never quoted. A
   missing placeholder value is `NotConfigured` naming the key and
   nothing runs. Add an HTTP variant by implementing `TokenExchange`.
-- **`CredCache`** (per session, `Arc` shared with the workers): keyed by
-  profile + `CredentialSource::fingerprint` (`AccountLogin` also hashes
-  the env part; in memory only), so a profile edit logs in again. `get` returns a cached set
-  while `expires_at > now + REFRESH_MARGIN` (5 min), else fetches -
-  holding the tokio mutex across the fetch, so concurrent jobs share
-  one refresh. A failure is not cached. `peek` (`try_lock`) feeds the
-  status row. Nothing is written to the store; `Creds` / `CloudEnv`
-  `Debug` name keys, never values; status and chat context show
-  `static` / `token 42m left` / `not configured`.
+- **`CredCache`** (per session, `Arc` shared with the workers; the tab's
+  and `kludge cloud check`'s are `with_store(CredStore)`): two levels.
+  Keyed by profile + `CredCache::print` = `name:fingerprint`
+  (`CredentialSource::fingerprint`; `AccountLogin` also hashes the env
+  part), so a profile edit logs in again. `get`: **memory** (print
+  matches, `expires_at > now + REFRESH_MARGIN` (5 min), and - with a
+  store - the entry's `cloud_creds_generation` is current), else the
+  **store** (`CredStore::load` on `spawn_blocking`: the store is sync
+  and `block_on`s, never call it inside a task), else the **source**;
+  a fresh `Token` set is written back (`save`, replacing the row);
+  static keys never are. The tokio mutex is held across the whole
+  lookup, so concurrent jobs share one refresh. A failure is not
+  cached. `resident(profile, print)` (`try_lock`; what `get` would
+  answer without calling out) drives the tab's automatic login; `peek`
+  feeds the status row; `fresh_copy` = same store and clock, empty
+  memory (a restart). `Creds::stored` / `CredInfo::stored` mark a set
+  read back from the store. `Creds` / `CloudEnv` `Debug` name keys,
+  never values; status and chat context show `static` / `token 42m
+  left` / `token 42m left (stored)` / `not configured`.
+- **`CredStore`** (`auth/store.rs`, table `cloud/creds`): one JSON row
+  per profile (key = name): `{v: 1, profile, kind: "token",
+  access_key_id, secret_access_key, session_token, region, expires_at,
+  obtained_at (unix s), fingerprint: {salt, rounds: 4096, hash}}`. The
+  in-memory print hashes the profile's values (the password among
+  them), so on disk it is PBKDF2-HMAC-SHA256 with a random 16-byte salt
+  (tested against the published vectors), not the bare hash - which is
+  why the key is the profile alone, not `(profile, fingerprint)`: a
+  salted fingerprint can't be looked up, and a mismatching row is
+  removed on `load` anyway, so there is never more than one per
+  profile. `load` returns a set only while it is valid past the margin;
+  a row from other inputs or one that does not parse is deleted; an
+  expiring one is left for `save` to replace. `remove` / `remove_all`
+  bump `kludge_storage::cloud_creds_generation` after deleting (as do
+  `db_cmd::perform` and the DB tab for deletes / drops of the table).
+  `prepare(kv, now)` (`server::startup_services`): `prune_expired`,
+  then a compaction when anything went. The DB browser masks the
+  table's values (`kludge_storage::MASKED_TABLES`).
 
 ## SigV4
 
@@ -187,6 +216,25 @@ All three traits return `BoxFut` (they're used as `dyn`), take an
   file relative to `SessionCtx::cwd`, key prefilled with the prefix),
   on DynamoDB a one-field DynamoDB-JSON form prefilled with the selected
   item. A write's `Outcome::Written` re-reads the middle pane.
+- **Automatic login** (`ensure_login` / `merge_login` in `poll`; the
+  shell polls only the tab in front, so nothing runs while it is not):
+  once the env is adopted and there is a source, when
+  `CredCache::resident` is `None` (first entry, a profile change - the
+  epoch reset clears the login state -, a logout, under the margin)
+  and no login is running or held, `cache.get` runs on a worker and
+  answers `(epoch, Result<CredInfo, AuthError>)` (a stale epoch is
+  dropped). Status: `creds:logging in (<origin>)...`
+  (`CredentialSource::origin`: `CLOUD_LOGIN_CMD` for the command, none
+  for static keys) / `token 54m left` / `token 54m left (stored)` /
+  `static` / `login failed` (+ the error) / `not configured`
+  (`NotConfigured` -> `auth_note`). A failure sets `login_hold` (no
+  retry loop); `R` clears it (and, if the view never listed, lets
+  `poll` list after the login). `auto_after` (print, generation, time)
+  stops a token shorter-lived than the margin from logging in on every
+  poll: the next automatic login waits for `expires - margin`, or the
+  expiry itself when that is already past. The front view's first
+  listing waits while a login runs or is held, when it needs
+  credentials from a source with an origin (static keys don't wait).
 - **Profiles**: `profile_changed(name)` -> `poll` loads the profile
   from `EnvStore` on a `kludge-cloud-env` thread, and again when
   `env_generation()` moves; `adopt_env` resets the views only when a
@@ -211,7 +259,13 @@ All three traits return `BoxFut` (they're used as `dyn`), take an
 `auth::sigv4::tests` (plan test 1: the vectors above, HMAC RFC 4231,
 the ElastiCache token shape, dates), `auth::tests` (plan test 2:
 `account_login_cache_expiry_and_refresh` against a fake exchange with a
-moving clock, the stub, static keys env-over-http and redaction),
+moving clock, the stub, static keys env-over-http and redaction;
+`stored_fingerprint_is_pbkdf2`; `stored_credentials_are_shared_and_survive_a_restart`
+over `MemStore`: a second cache and a `fresh_copy` reuse the row without
+an exchange, the row holds neither the password nor the print, inside
+the margin the source runs and the row is replaced, a profile edit
+removes the old row, `remove` drops a memory copy too, `remove_all`;
+`static_keys_are_not_stored_and_expired_rows_are_pruned`),
 `valkey::tests` (plan test 3: RESP round trips incl. partial input,
 RESP3 null / map, depth cap; `real_client_against_a_fake_server` on
 loopback: AUTH, a paged SCAN, GET / HGETALL via `inspect`, a server
@@ -228,12 +282,23 @@ test 6: `writes_are_refused_when_read_only`,
 `slash_filters_every_level_and_value_search` (incl. a cancel against
 `MockKv::get_delay`), 10 `detail_folds_searches_and_shows_raw`, 11
 `exports_and_overwrite_confirm`, 12 `pagination_loads_pages_on_g`, 13
-`every_pane_state_is_ascii`; every screen asserted ASCII and free of
-the mock secret). `detail::tests`, `export::tests` (CSV quoting and
+`every_pane_state_is_ascii`; login:
+`entering_the_tab_logs_in_and_a_second_session_reuses_it` (status
+sequence, the listing waits, a second tab over the store and a restart
+say `(stored)` with one command run), `poll_refreshes_before_expiry`
+(moving cache clock; not polled = nothing runs; the row replaced),
+`a_failed_login_is_shown_and_retried_on_r`,
+`a_short_token_does_not_loop_the_login`; every screen asserted ASCII
+and free of the mock secret). `detail::tests`, `export::tests` (CSV quoting and
 columns, the chooser). kludge-core: the glyph guard's `cloud:*` screens
 (every pane, prompts, value hits, folded / searched / full detail, raw
-item, export forms, overwrite and delete confirms, put form) and `app`
-digit routing. Probes (`#[ignore]`, release, `CARGO_TARGET_DIR=
+item, export forms, overwrite and delete confirms, put form; the login
+states `cloud:logging-in`, `cloud:creds-token`, `cloud:creds-stored`,
+`cloud:login-failed`), `app` digit routing,
+`app::cloud_login_tests::a_second_session_reuses_the_stored_login` (two
+`App`s over one `Services`; no run while another tab is in front) and
+`cloud_cmd::tests::check_uses_stored_credentials_and_logout_removes_them`
+(Lance; `stored, 54m left`, logout, `--all`, the startup prune). Probes (`#[ignore]`, release, `CARGO_TARGET_DIR=
 target/probe`): `measure_open_tab_with_mocks`,
 `measure_ten_thousand_key_frames`, `measure_list_filter_keystrokes`
 (<= 1 ms per keystroke on 10k rows), `measure_two_mb_object_detail`

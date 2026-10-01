@@ -102,9 +102,12 @@ fn cred_detail(source: &str, c: &Creds, now: SystemTime) -> String {
     match (c.kind, c.expires_at) {
         (CredKind::Static, _) | (_, None) => format!("{source} (no expiry)"),
         (CredKind::Token, Some(at)) => {
-            let left = c.info().label(now);
-            let left = left.strip_prefix("token ").unwrap_or(&left);
-            format!("{source}, expires {} ({left})", rfc3339(at))
+            let left = c.info().left(now).unwrap_or_default();
+            if c.stored {
+                format!("{source}, stored, {left} (expires {})", rfc3339(at))
+            } else {
+                format!("{source}, expires {} ({left})", rfc3339(at))
+            }
         }
     }
 }
@@ -445,10 +448,20 @@ mod tests {
             region: "r".into(),
             expires_at: Some(at),
             kind: CredKind::Token,
+            stored: false,
         };
         assert_eq!(
             cred_detail("login command", &c, at - Duration::from_secs(54 * 60 + 5)),
             "login command, expires 2030-03-17T17:46:40Z (54m left)"
+        );
+        let stored = Creds { stored: true, ..c };
+        assert_eq!(
+            cred_detail(
+                "login command",
+                &stored,
+                at - Duration::from_secs(54 * 60 + 5)
+            ),
+            "login command, stored, 54m left (expires 2030-03-17T17:46:40Z)"
         );
         assert_eq!(
             server_version("# Server\r\nredis_version:7.2.4\r\n").as_deref(),

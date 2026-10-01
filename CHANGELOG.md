@@ -4,6 +4,37 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Cloud: `kludge cloud logout [profile] | --all`** removes the stored
+  temporary credentials of the profile (default: the active one) or of
+  every profile and compacts the table; through the server when one
+  runs, so every terminal drops its in-memory copy.
+
+### Changed
+
+- **Cloud: the login is automatic.** Entering the Cloud tab (or
+  changing its profile) starts the credential fetch on a worker when no
+  valid set is held; the status row reads `logging in (CLOUD_LOGIN_CMD)...`,
+  then `token 54m left`, `token 54m left (stored)`, `static` or
+  `login failed` with the error, and the views' first listing waits for
+  it instead of failing. While the tab is in front the login runs again
+  by itself once under five minutes remain. Nothing runs while the tab
+  is not in front; a failed login waits for `R`.
+- **Cloud: generated credentials persist until they expire.** A login
+  command's temporary credentials are stored in the new `cloud/creds`
+  table (one row per profile, bound to the login inputs by a salted
+  PBKDF2 hash) and reused by every terminal and after a restart - like
+  the AWS CLI's `~/.aws/cli/cache`. Static keys are never written.
+  Expired rows are removed at startup. The DB browser shows the table's
+  values as `********`. `kludge cloud check` uses a stored set while
+  valid (`stored, 54m left`), else logs in and stores it.
+- **The LanceDB directory is kept `0700`** (created so; an older `0755`
+  one is tightened on open): it holds profile secrets and stored cloud
+  credentials.
+
 ## [3.17.0] — 2026-10-01
 
 ### Added

@@ -33,6 +33,23 @@ use crate::traits::{
     CompactReport, KvStore, SearchHit, StorageResult, TableStats, VectorRow, VectorStore,
 };
 
+/// The database holds profiles' secrets and the Cloud tab's temporary
+/// credentials: keep its directory `0700`, tightening one an older
+/// build created `0755` (best effort - a failure leaves it as it was).
+#[cfg(unix)]
+fn restrict_to_owner(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(m) = std::fs::metadata(path)
+        && m.is_dir()
+        && m.permissions().mode() & 0o077 != 0
+    {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &std::path::Path) {}
+
 pub struct LanceStore {
     conn: Connection,
     rt: Handle,
@@ -46,6 +63,7 @@ impl LanceStore {
     /// onto it.
     pub fn open(path: PathBuf, rt: Handle) -> StorageResult<Self> {
         let _ = std::fs::create_dir_all(&path);
+        restrict_to_owner(&path);
         let uri = path
             .to_str()
             .ok_or_else(|| "lance: non-utf8 db path".to_string())?
@@ -870,6 +888,30 @@ mod tests {
             .unwrap();
         let store = LanceStore::open(tmp_dir(), rt.handle().clone()).unwrap();
         (store, rt)
+    }
+
+    /// The database directory is the owner's only: `0700` when created,
+    /// and an older `0755` one is tightened on open.
+    #[cfg(unix)]
+    #[test]
+    fn the_directory_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let fresh = tmp_dir();
+        drop(LanceStore::open(fresh.clone(), rt.handle().clone()).unwrap());
+        assert_eq!(mode(&fresh), 0o700);
+        let old = tmp_dir();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(LanceStore::open(old.clone(), rt.handle().clone()).unwrap());
+        assert_eq!(mode(&old), 0o700);
+        let _ = std::fs::remove_dir_all(fresh);
+        let _ = std::fs::remove_dir_all(old);
     }
 
     #[test]

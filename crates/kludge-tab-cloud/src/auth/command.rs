@@ -365,6 +365,10 @@ impl TokenExchange for CommandExchange {
         INPUTS
     }
 
+    fn origin(&self) -> &'static str {
+        LOGIN_CMD
+    }
+
     fn exchange<'a>(
         &'a self,
         env: &'a CloudEnv,
@@ -434,6 +438,7 @@ impl TokenExchange for CommandExchange {
                 region: region.to_string(),
                 expires_at: Some(p.expiration.unwrap_or_else(|| (self.clock)() + ttl)),
                 kind: CredKind::Token,
+                stored: false,
             })
         })
     }
