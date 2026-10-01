@@ -273,7 +273,7 @@ saved transcripts (`!save`), the coder index (`!index` chunks +
 meta), coder run records (`coder/runs` — drives `!resume`), notes
 (if you use the Notes tab), and any session state. To look at
 what's actually there without having to know the schema, hit
-**tab 5 (DB)** — it's a read-only LanceDB browser that discovers
+**the DB view** (Notes tab, `L`) — it's a read-only LanceDB browser that discovers
 tables automatically and decodes JSON-shaped payloads
 pretty-printed.
 

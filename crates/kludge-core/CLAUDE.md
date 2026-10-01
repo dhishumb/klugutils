@@ -340,6 +340,34 @@ auto-workspace before snapshotting the project root, closing the
 "open project, edit a file, quit without project-switching" gap
 that pre-v2 lost.
 
+## Tab registration and order
+
+`App::new_session` builds every tab this build has as `(name, tab)` -
+`files` (Explorer), `http`, `editor`, `git`, `notes` (with the DB
+browser embedded as its second view when `tab-db` is on:
+`NotesTab::new(..).with_db_view(Box::new(DbTab::new(..)))`, so no DB tab
+is registered on its own), `settings`, `cloud` - and `order_tabs` lays
+them out by `config.ui.tab_order()` (`[ui] tabs`, default `editor git
+http cloud notes settings files`; a name the build lacks is skipped, a
+built tab the order misses goes last). Then the `roles` map
+(`TabRole` -> first index) is built from the ordered list, and the
+session starts on index 0.
+
+Positions are the configured order's, and only digits / `<leader> N` /
+`:tab N` (`TabAction::SwitchTab`) / `Tab` cycling use them. Every other
+route goes by role or name: `OpenInEditorTab`, `OpenAt`, `OpenScratch`
+-> `roles[Editor]`; Git's `follow_root` -> the `Git` role in
+`activate`; `kludge config edit` (`ClientMsg::OpenTab`) ->
+`activate_named("Settings")`; `F3`'s root -> the active tab's
+`search_root()`. The v3.15 index audit fixed the tests that assumed
+`tabs[0]` / `active = 0` was Files and `active = 1` was HTTP (they now
+use `roles[&TabRole::Explorer]`); the non-test code had none. The tab
+bar draws `N name` in that order. Tests: `tab_order_tests` (the
+default order, a custom `[ui] tabs` with OpenInEditorTab / OpenScratch /
+Git follow by role, `OpenTab` by name, the DB view's `d` / `C` through
+the store, `?` / `F1` from it) and the glyph guard's tab-bar order
+check.
+
 ## Tab keys a tab can claim
 
 `Tab::claims_tab_key()` (kludge-tab-api) lets a tab take a plain `Tab` /

@@ -99,7 +99,7 @@ Tables inside the same LanceDB store used by the rest of kludge
 (`~/.kludge/lance/` by default; override with `KLUDGE_LANCE_PATH=…`).
 
 To poke at any of these from inside kludge without leaving the app,
-jump to **tab 5 (DB)** — read-only LanceDB browser with inline
+jump to **the DB view** (Notes tab, then `L`) — read-only LanceDB browser with inline
 vector search.
 
 ## Embedding model

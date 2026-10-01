@@ -30,7 +30,8 @@ another, so one window can talk to `dev` while the next talks to `prod`.
 - `s` in the Settings tab (Profiles branch) makes the open profile this
   session's.
 - In the HTTP tab, `E` (from anywhere) opens the sidebar's Profiles
-  view; `Enter` on a profile uses it.
+  view; `Enter` on a profile makes it this session's (app) profile,
+  `s` pins it for the HTTP tab only, `=` follows the app profile again.
 
 ## `{{KEY}}` in the HTTP tab
 
@@ -147,9 +148,11 @@ Only in the **Settings tab**: `s` use this profile here, `c` copy the
 var or range to another profile (into the same section), `u` history
 (`Enter` restores a version).
 
-Only in the **HTTP sidebar**: the list of profiles above the grid (`*`
-marks this terminal's; `Enter` uses one; `l` / `Right` enters the grid,
-`h` / `Left` / `Esc` goes back; moving the list is refused while the
+Only in the **HTTP sidebar**: the list of profiles above the grid (`@`
+marks this terminal's app profile, `*` an HTTP-only pin; `Enter` sets
+the app profile, `s` pins the HTTP one, `=` un-pins; a footer line
+lists them; `l` / `Right` enters the grid, `h` / `Left` / `Esc` goes
+back, `Esc` in the list returns to Collections; moving the list is refused while the
 grid has unsaved edits - `w` saves them, `r` reverts), `H` / `L` switch
 the sidebar between Collections and Profiles.
 

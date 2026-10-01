@@ -199,6 +199,22 @@ pub struct NotesTab {
     /// render; switching notes invalidates entries that don't appear
     /// on the new note so we don't grow unbounded.
     image_cache: HashMap<String, ratatui_image::protocol::StatefulProtocol>,
+
+    /// The DB browser, embedded as the tab's second view (`Notes | DB`
+    /// across the top, `H` / `L` switch). Handed in by the shell
+    /// (`with_db_view`), so this crate never depends on the DB tab's.
+    db: Option<Box<dyn Tab>>,
+    view: NotesView,
+    /// The DB view has been shown: from then on its channels are
+    /// drained every loop, so a write finishing elsewhere still lands.
+    db_seen: bool,
+}
+
+/// The Notes tab's two views.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotesView {
+    Notes,
+    Db,
 }
 
 enum Msg {
@@ -240,6 +256,9 @@ impl NotesTab {
             pending_action: None,
             picker,
             image_cache: HashMap::new(),
+            db: None,
+            view: NotesView::Notes,
+            db_seen: false,
         };
         tab.reload();
         // One-shot migration: notes saved before inline-image
@@ -1511,17 +1530,19 @@ impl NotesTab {
     }
 }
 
-impl Tab for NotesTab {
-    fn name(&self) -> &str {
+/// The Notes view's own `Tab` surface; `impl Tab` routes to these or to
+/// the embedded DB view.
+impl NotesTab {
+    fn notes_name(&self) -> &str {
         "Notes"
     }
 
     /// Merge async results here, every loop — never in `render`.
-    fn poll(&mut self) -> bool {
+    fn notes_poll(&mut self) -> bool {
         self.drain_async()
     }
 
-    fn render(&mut self, frame: &mut Frame, area: Rect) {
+    fn notes_render(&mut self, frame: &mut Frame, area: Rect) {
         // If we're editing, the inline buffer takes over the whole tab
         // body (modal). Restore the list/detail split when it closes.
         let edit_active = matches!(self.mode, Mode::Editing(_));
@@ -1595,7 +1616,7 @@ impl Tab for NotesTab {
         }
     }
 
-    fn handle_event(&mut self, event: &Event) {
+    fn notes_handle_event(&mut self, event: &Event) {
         // Editing mode: the Buffer takes every key.
         if let Mode::Editing(state) = &mut self.mode {
             let outcome = state.buffer.handle_event_closing_on_esc(event);
@@ -1665,7 +1686,7 @@ impl Tab for NotesTab {
         }
     }
 
-    fn captures_input(&self) -> bool {
+    fn notes_captures_input(&self) -> bool {
         // Browse-mode key handling is keyed off plain chars (`n`, `e`,
         // `/`, `\`, `d`) — all of which collide with the global
         // shortcuts (`i` to focus chat, `1`..`9` to switch tabs, etc.)
@@ -1675,11 +1696,11 @@ impl Tab for NotesTab {
         !matches!(self.mode, Mode::Browse)
     }
 
-    fn take_pending_action(&mut self) -> Option<TabAction> {
+    fn notes_take_pending_action(&mut self) -> Option<TabAction> {
         self.pending_action.take()
     }
 
-    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+    fn notes_hints(&self) -> Vec<(&'static str, &'static str)> {
         match self.mode {
             Mode::Editing(_) => vec![
                 (":wq", "save & close"),
@@ -1714,7 +1735,7 @@ impl Tab for NotesTab {
         }
     }
 
-    fn help_sections(&self) -> Vec<HelpSection> {
+    fn notes_help_sections(&self) -> Vec<HelpSection> {
         vec![
             HelpSection {
                 title: "Notes tab - browse",
@@ -1757,7 +1778,7 @@ impl Tab for NotesTab {
         ]
     }
 
-    fn chat_context(&self) -> Option<ChatContext> {
+    fn notes_chat_context(&self) -> Option<ChatContext> {
         let summary = match &self.mode {
             Mode::Search(s) => format!(
                 "notes tab | vector search '{}' | {} hits",
@@ -1778,6 +1799,190 @@ impl Tab for NotesTab {
             summary,
             attachments,
         })
+    }
+}
+
+/// `H` / `L` between the views, and the one-line `Notes | DB` header.
+const VIEWS_HELP: (&str, &str) = ("H / L", "Switch the view: Notes | DB (the DB browser)");
+
+impl NotesTab {
+    /// Embed `db` (the DB browser) as the tab's second view.
+    pub fn with_db_view(mut self, db: Box<dyn Tab>) -> Self {
+        self.db = Some(db);
+        self
+    }
+
+    /// The view in front.
+    pub fn view(&self) -> NotesView {
+        self.view
+    }
+
+    /// The embedded DB view (tests, downcasts).
+    pub fn db_view_mut(&mut self) -> Option<&mut Box<dyn Tab>> {
+        self.db.as_mut()
+    }
+
+    fn set_view(&mut self, view: NotesView) {
+        if view == NotesView::Db && self.db.is_none() {
+            return;
+        }
+        self.view = view;
+        if view == NotesView::Db {
+            self.db_seen = true;
+        }
+    }
+
+    /// The DB view, while it is the one in front.
+    fn db_front(&self) -> Option<&dyn Tab> {
+        match self.view {
+            NotesView::Db => self.db.as_deref(),
+            NotesView::Notes => None,
+        }
+    }
+
+    fn render_views_header(&self, frame: &mut Frame, area: Rect) {
+        let on = Style::default()
+            .fg(Color::LightMagenta)
+            .add_modifier(Modifier::BOLD);
+        let off = Style::default().fg(Color::DarkGray);
+        let (n, d) = match self.view {
+            NotesView::Notes => (on, off),
+            NotesView::Db => (off, on),
+        };
+        let line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled("Notes", n),
+            Span::styled(" | ", off),
+            Span::styled("DB", d),
+            Span::styled("   H / L switch", off),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+    }
+}
+
+impl Tab for NotesTab {
+    fn name(&self) -> &str {
+        self.notes_name()
+    }
+
+    fn poll(&mut self) -> bool {
+        let mut changed = self.notes_poll();
+        if (self.view == NotesView::Db || self.db_seen)
+            && let Some(db) = self.db.as_mut()
+        {
+            changed |= db.poll();
+        }
+        changed
+    }
+
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
+        if self.db.is_none() {
+            return self.notes_render(frame, area);
+        }
+        let [head, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+        self.render_views_header(frame, head);
+        match (self.view, self.db.as_mut()) {
+            (NotesView::Db, Some(db)) => db.render(frame, body),
+            _ => self.notes_render(frame, body),
+        }
+    }
+
+    fn handle_event(&mut self, event: &Event) {
+        // `H` / `L` switch the views when the view in front isn't taking
+        // every key (a filter, an editor, a popup).
+        if self.db.is_some()
+            && !self.captures_input()
+            && let Event::Key(k) = event
+            && k.kind == KeyEventKind::Press
+            && k.modifiers.is_empty()
+            && let KeyCode::Char(c @ ('H' | 'L')) = k.code
+        {
+            self.set_view(if c == 'H' {
+                NotesView::Notes
+            } else {
+                NotesView::Db
+            });
+            return;
+        }
+        match (self.view, self.db.as_mut()) {
+            (NotesView::Db, Some(db)) => db.handle_event(event),
+            _ => self.notes_handle_event(event),
+        }
+    }
+
+    fn shed_caches(&mut self) {
+        self.image_cache.clear();
+        if let Some(db) = self.db.as_mut() {
+            db.shed_caches();
+        }
+    }
+
+    fn config_changed(&mut self, config: &Arc<kludge_config::Config>) {
+        if let Some(db) = self.db.as_mut() {
+            db.config_changed(config);
+        }
+    }
+
+    fn profile_changed(&mut self, name: &str) {
+        if let Some(db) = self.db.as_mut() {
+            db.profile_changed(name);
+        }
+    }
+
+    fn captures_input(&self) -> bool {
+        match self.db_front() {
+            Some(db) => db.captures_input(),
+            None => self.notes_captures_input(),
+        }
+    }
+
+    fn take_pending_action(&mut self) -> Option<TabAction> {
+        if let Some(a) = self.notes_take_pending_action() {
+            return Some(a);
+        }
+        self.db.as_mut().and_then(|db| db.take_pending_action())
+    }
+
+    fn hints(&self) -> Vec<(&'static str, &'static str)> {
+        let mut v = match self.db_front() {
+            Some(db) => db.hints(),
+            None => self.notes_hints(),
+        };
+        if self.db.is_some() && !self.captures_input() {
+            v.push(("H/L", "notes / db"));
+        }
+        v
+    }
+
+    /// The view in front's sections first, then the other's, so the
+    /// chat's help text knows both.
+    fn help_sections(&self) -> Vec<HelpSection> {
+        let Some(db) = self.db.as_deref() else {
+            return self.notes_help_sections();
+        };
+        let views = HelpSection {
+            title: "Notes tab - views",
+            bindings: vec![VIEWS_HELP],
+        };
+        let (mut a, b) = match self.view {
+            NotesView::Db => (db.help_sections(), self.notes_help_sections()),
+            NotesView::Notes => (self.notes_help_sections(), db.help_sections()),
+        };
+        a.push(views);
+        a.extend(b);
+        a
+    }
+
+    fn chat_context(&self) -> Option<ChatContext> {
+        match self.db_front() {
+            Some(db) => db.chat_context(),
+            None => self.notes_chat_context(),
+        }
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 }
 
@@ -2796,5 +3001,118 @@ mod editing_esc_tests {
         assert!(f.tab.poll(), "a merged message asks for a redraw");
         assert_eq!(f.tab.last_status.as_deref(), Some("indexed"));
         assert!(!f.tab.poll(), "nothing queued -> nothing to draw");
+    }
+
+    /// A stand-in for the DB view: records what the Notes tab forwards.
+    #[derive(Default)]
+    struct StubDb {
+        keys: Arc<Mutex<Vec<KeyCode>>>,
+        polls: Arc<Mutex<usize>>,
+        sheds: Arc<Mutex<usize>>,
+        typing: bool,
+    }
+
+    impl Tab for StubDb {
+        fn name(&self) -> &str {
+            "DB"
+        }
+        fn render(&mut self, frame: &mut Frame, area: Rect) {
+            frame.render_widget(Paragraph::new("stub db view"), area);
+        }
+        fn handle_event(&mut self, event: &Event) {
+            if let Event::Key(k) = event {
+                self.keys.lock().unwrap().push(k.code);
+                if k.code == KeyCode::Char('/') {
+                    self.typing = true;
+                }
+            }
+        }
+        fn poll(&mut self) -> bool {
+            *self.polls.lock().unwrap() += 1;
+            false
+        }
+        fn shed_caches(&mut self) {
+            *self.sheds.lock().unwrap() += 1;
+        }
+        fn captures_input(&self) -> bool {
+            self.typing
+        }
+        fn take_pending_action(&mut self) -> Option<TabAction> {
+            Some(TabAction::FocusChat)
+        }
+        fn help_sections(&self) -> Vec<HelpSection> {
+            vec![HelpSection {
+                title: "DB tab - stub",
+                bindings: vec![("d", "delete")],
+            }]
+        }
+    }
+
+    fn screen(tab: &mut NotesTab) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+        term.draw(|fr| tab.render(fr, fr.area())).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    /// `H` / `L` switch Notes | DB; the DB view gets the keys, polls,
+    /// sheds and its pending action; a typing DB view keeps `H` / `L`.
+    #[test]
+    fn h_l_switch_between_notes_and_the_db_view() {
+        let f = fixture();
+        let stub = StubDb::default();
+        let (keys, polls, sheds) = (stub.keys.clone(), stub.polls.clone(), stub.sheds.clone());
+        let mut tab = f.tab.with_db_view(Box::new(stub));
+        assert_eq!(tab.view(), NotesView::Notes);
+        let s = screen(&mut tab);
+        assert!(s.starts_with(" Notes | DB   H / L switch"), "{s}");
+        tab.poll();
+        assert_eq!(*polls.lock().unwrap(), 0, "not polled before it is shown");
+        press(&mut tab, KeyCode::Char('L'));
+        assert_eq!(tab.view(), NotesView::Db);
+        assert!(screen(&mut tab).contains("stub db view"));
+        press(&mut tab, KeyCode::Char('d'));
+        assert_eq!(*keys.lock().unwrap(), [KeyCode::Char('d')]);
+        assert!(
+            tab.help_sections()[0].title.starts_with("DB tab"),
+            "the DB's first"
+        );
+        assert!(
+            tab.take_pending_action().is_some(),
+            "the DB's action reaches the shell"
+        );
+        tab.poll();
+        tab.shed_caches();
+        assert_eq!((*polls.lock().unwrap(), *sheds.lock().unwrap()), (1, 1));
+        // Typing in the DB view: `H` is a character for it.
+        press(&mut tab, KeyCode::Char('/'));
+        assert!(tab.captures_input());
+        press(&mut tab, KeyCode::Char('H'));
+        assert_eq!(tab.view(), NotesView::Db);
+        assert_eq!(keys.lock().unwrap().last(), Some(&KeyCode::Char('H')));
+        // Back to Notes (a fresh stub isn't typing).
+        let mut tab = fixture().tab.with_db_view(Box::new(StubDb::default()));
+        press(&mut tab, KeyCode::Char('L'));
+        press(&mut tab, KeyCode::Char('H'));
+        assert_eq!(tab.view(), NotesView::Notes);
+        tab.poll();
+        assert!(tab.help_sections()[0].title.starts_with("Notes tab"));
+    }
+
+    /// Without the DB view (`tab-notes` without `tab-db`) there is no
+    /// header and `L` does nothing.
+    #[test]
+    fn without_a_db_view_notes_is_the_whole_tab() {
+        let mut f = fixture();
+        assert!(!screen(&mut f.tab).contains("Notes | DB"));
+        press(&mut f.tab, KeyCode::Char('L'));
+        assert_eq!(f.tab.view(), NotesView::Notes);
     }
 }

@@ -16,7 +16,7 @@ The server owns the documents and parses them at start; reload at
 runtime with **`!reload`** in chat. The text is stored verbatim, so
 comments and ordering survive.
 
-**In the app:** the **Settings tab** (tab 7) edits every document as a
+**In the app:** the **Settings tab** (tab 6) edits every document as a
 property grid or as raw TOML, validates before it saves, reloads every
 terminal on save and restores earlier versions. See
 [settings.md](settings.md).
@@ -143,7 +143,7 @@ to hand-edit. See [`init`](#init) below.
 [editor]  # editor tab, plus the detached-session cache shed
 [lsp]     # language-server lifecycle
 [search]  # workspace search modal: Ask agent, exclusions
-[ui]      # overlay background
+[ui]      # overlay background, tab order
 [profiles] # the profile (KEY=value set) a session starts on
 ```
 
@@ -405,12 +405,28 @@ the next `!index` (or `i` in the modal). `!reload` applies a change.
 | Key                  | Type   | Default     | Effect |
 | -------------------- | ------ | ----------- | ------ |
 | `overlay_background` | string | `"#141620"` | Background painted under every popup / overlay (help, palette, which-key sheet, search, pickers, completion / hover popups, Git modals and review view, HTTP / Notes popups). `"#rrggbb"`, or `"none"` to keep overlays on the terminal's default background |
+| `tabs` | list of strings | `["editor", "git", "http", "cloud", "notes", "settings", "files"]` | The tab bar's order, and so what the digit keys jump to. Names are case-insensitive (`explorer` works for `files`) |
 
 kludge paints no background anywhere else, so tabs keep the terminal's
 own palette. An overlay cleared to the *default* background is
 see-through in a transparent terminal and whatever is behind the window
 bleeds into its text; the opaque fill keeps it readable. An
 unparseable value behaves like `"none"`. `!reload` applies a change.
+
+`tabs` lists tabs by name; tabs you leave out follow in the default
+order, so `tabs = ["files"]` just moves Files to the front. An unknown
+name is ignored with a load warning (in the chat at start-up and after
+`!reload`), and so is `"db"`: the DB browser is the Notes tab's second
+view now (`H` / `L` inside Notes). A tab your build doesn't have (an
+addon left out with `--no-default-features`) is skipped. The order is
+read when a session starts: `!reload` warns about bad names, but the
+running sessions keep their order - open a new terminal (or `kludge
+--attach` a new session) to see it.
+
+```toml
+[ui]
+tabs = ["files", "editor", "git"]   # Files first; HTTP, Cloud, Notes, Settings follow
+```
 
 ## `[cloud]`
 

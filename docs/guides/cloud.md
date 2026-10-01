@@ -1,6 +1,6 @@
 # Cloud tab
 
-Tab 8 browses **Valkey** (and Redis), **S3** and **DynamoDB** with the
+Tab 4 browses **Valkey** (and Redis), **S3** and **DynamoDB** with the
 credentials of the profile active in this terminal. It is an addon
 (`tab-cloud`, on by default; `cargo build --no-default-features` leaves
 it out).

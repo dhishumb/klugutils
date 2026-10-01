@@ -45,9 +45,9 @@ Collections view:
 | --- | --- |
 | `j/k g/G` | move |
 | `Enter` | collection / folder: run it (`Prompt::Run`, `y/n`; `runner.rs`); request: open in its request tab (`open_request_tab`) |
-| `l` / `o` | collection / folder: fold; request: open |
+| `l` / `Right` / `o` | collection / folder: fold; request: open |
+| `h` / `Left` | collection / folder: fold an open one, else go to the parent row |
 | `e` | collection / folder: its inherited settings as `.bru` text (`inherit.rs`) |
-| `Right` | the request pane (`l` keeps the tree meaning) |
 | `a` | save the working request as a new one in the cursor's folder (footer prompt) |
 | `n` / `N` | new request / folder in the cursor's folder (form) |
 | `c` | clone the request (form, `<name> copy`) |
@@ -106,25 +106,31 @@ focuses, the grid's keys edit, `w` saves (a disabled var keeps its flag),
 
 Three areas: the sidebar, the request (the URL bar is its top: `k` /
 `Up` at the top of the request pane goes up, `j` / `Down` in the URL bar
-comes back - `request_at_top`) and the response. `]` / `[` cycle them
-wrapping (`cycle_focus`); `Right` / `Left` do the same without wrapping
-(`move_focus`), and `l` / `h` too wherever they had no meaning of their
-own. The resolution (plan test 4, `nav_tests`):
+comes back - `request_at_top`) and the response. **`]` / `[` are the
+only keys that move between them** (`cycle_focus`, wrapping). Arrows and
+`h j k l` move *inside* the focused area and never leave it (the v3.15
+user feedback: pass 2's "an arrow at the edge moves to the next area"
+made `Right` in the tree jump panes; `move_focus` is gone). The
+resolution (`nav_tests`):
 
-| Where | `h` / `Left` | `l` / `Right` |
-| ----- | ------------ | ------------- |
-| Collections tree | `h`, `Left`: nothing (left edge) | `l`: the tree's fold / open; `Right`: request pane |
-| Collection vars grid | back to the tree (as before) | the grid's own |
-| Profiles list | nothing | the grid (as before) |
-| Profiles grid | back to the list (as before) | the grid's own, else the request pane |
-| URL bar | method, then from the method the sidebar | URL field, then from the URL the response |
-| Request pane | sidebar | response |
-| Response pane | request pane | nothing (right edge) |
+| Where | `h` / `Left` | `l` / `Right` | `j k` / `Down Up` |
+| ----- | ------------ | ------------- | ----------------- |
+| Collections tree | fold the open collection / folder, else the row's parent (`tree_left`) | fold / open, a request into its tab (`open_selected`) | rows |
+| Collection vars grid | back to the tree | the grid's own, else nothing | the grid's rows |
+| Profiles list | nothing | the grid | profiles |
+| Profiles grid | back to the list | the grid's own, else nothing | the grid's rows |
+| URL bar | the method | the URL field | `j`: the request pane |
+| Request pane | previous sub-tab (`step_request_tab`) | next sub-tab | rows; `k` / `Up` at the top: the URL bar |
+| Key / value table (Headers, Params, Form body) | `Left`: the key column, past it the previous sub-tab; `h`: previous sub-tab | `Right`: the value column, past it the next sub-tab; `l`: next sub-tab | rows |
+| Response pane (Body) | scroll left 8 (`hscroll`, like `zh`) | scroll right 8 | lines |
+| Response pane (other sub-tabs, WS) | nothing | nothing | - |
 
-The key / value and multipart tables lost `l` / `Right` as an alias for
-edit (`e` / `Enter` remain). Nothing that is being edited sees any of
-this: the one-line editors (`edit_target`), the tree / save forms, the
-profile grids' popups and the body buffer run before `route_key`.
+The table's column cursor is `kv_col` (tab-level, reset to the key on a
+sub-tab change), drawn underlined on the selected row; `e` / `Enter`
+edit that cell. Nothing that is being edited sees any of this: the
+one-line editors (`edit_target`), the tree / save forms, the profile
+grids' popups and the body buffer run before `route_key`, so a field
+being edited keeps every key.
 
 `Tab` / `S-Tab` switch the request / response sub-tabs. The shell only
 hands a plain `Tab` to a tab whose `Tab::claims_tab_key()` is true (the
@@ -344,29 +350,35 @@ KV writes.
 `profile_changed`: the tab bar's `profile:<name>`, whose `env` part
 spawned processes get) and the *HTTP* profile (`env_active`: `{{KEY}}`,
 cookies, history). The HTTP one follows the app one unless
-`http_override` pins it: `Enter` in the Profiles list pins (`*`), `p`
-posts `SetProfile` (the app one, `@`), `=` un-pins. Per session tab
-state, not persisted. `Tab::profile_note` gives the shell ` http:<name>`
-for the tab bar while they differ; the sidebar title says `Profiles
-(http: follows app)` / `(http: qa)` (shortened to fit).
+`http_override` pins it: `Enter` in the Profiles list sets the **app**
+profile (posts `SetProfile`; marked `@`), `s` pins an HTTP-only profile
+(marked `*`, only while pinned), `=` un-pins. Per session tab state, not
+persisted. `Tab::profile_note` gives the shell ` http:<name>` for the
+tab bar while they differ; the sidebar title says `Profiles (http:
+follows app)` / `(http: qa)` (shortened to fit).
 
 **The sidebar's Profiles view** (`profiles.rs`). The sidebar has two
 views, `SideView::{Collections, Profiles}`, named in its border title
 (`Collections | Profiles (http: ...)`, the open one highlighted); `H` / `L` in the
-sidebar switch (the sidebar had no `H`/`L`; `[`/`]` stay pane cycling,
+sidebar switch (the sidebar had no `H`/`L`; `[`/`]` stay the area keys,
 `Tab` in the sidebar stays the shell's), and `E` from any pane calls `focus_profiles`
 (sidebar focus, Profiles view, list focus, cursor on the active
-profile). The view is a list (`prof_cursor` into `envs`; `*` = this
-session's; `Nh Me` var counts; at most a third of the height) above the
+profile). The view is a list (`prof_cursor` into `envs`; `@` = the app
+profile, `*` = an HTTP-only pin; `Nh Me` var counts; at most a third of the height) above the
 shared `kludge_tab_api::ProfileGrid` for the profile under the cursor
 (`prof_grid`), both inside the sidebar (25% of the width). `ProfFocus::
 {List, Grid}` says which has the keys: `profiles_key` runs before the
 tab's single-letter globals whenever the sidebar shows Profiles (the
 grid binds `S`, `I`, `E`, `y`, `p`, `v`...), and returns `false` for
-keys it doesn't own so `[`/`]`, `s`, `x`, ... still work. List:
-`j/k g/G` (refused while the grid is dirty), `Enter` pins the HTTP
-profile, `p` posts `SetProfile`, `=` follows the app again, `l`/`Right`
--> grid, `n` new (the grid's form). Grid:
+keys it doesn't own so `[`/`]`, `x`, ... still work (`s` sends only
+from the grid: in the list it pins). List:
+`j/k g/G` (refused while the grid is dirty), `Enter` sets the app
+profile (`SetProfile`), `s` pins the HTTP profile, `=` follows the app
+again, `l`/`Right` -> grid, `n` new (the grid's form), `Esc` -> the
+Collections view; `[`/`]` leave like any area. A permanent footer
+(`PROFILES_FOOTER`, `footer_lines` wraps it at its two-space gaps when
+the sidebar is narrower than its 70 columns) reads `Enter app profile
+s http only  = follow app  n new  l edit  [ ] leave`. Grid:
 the shared grid's keys; `h`/`Left`/`Esc` -> list. Either: `w` saves the
 grid's working copy into `envs[i]` + the store (the jar as last known
 stays), `r` reverts, `R` opens raw mode (`prof_raw`: the vim buffer
@@ -390,10 +402,13 @@ Pre/post scripts run with the session's child env
 keeps the ctx it was built with), `KLUDGE_CTX` set after it. Scripts
 stay external (`node` / `python3` on `$PATH`, no embedded engine).
 
-Pass 2 tests: `nav_tests` (plan test 4: `Right` / `Left` / `h` / `l` /
-`]` / `[` across the areas, the URL bar via `k` / `j`, `Tab` sub-tabs and
-`claims_tab_key`, arrows and `h` / `l` inside the one-line editors, a
-cell and the body buffer, the tree's `l`), `tabs::tests` (plan test 5:
+Pass 2 tests: `nav_tests` (rewritten for the v3.15 feedback: only `]` /
+`[` cross areas - `Right` from the sidebar never leaves it, `]` does;
+`Left` / `Right` / `h` / `l` switch request sub-tabs; the URL bar's ends;
+the key / value column (`left_right_in_a_kv_table_pick_the_column`); the
+tree's `h` (`h_folds_or_goes_to_the_parent_in_the_tree`) and `l` /
+`Right`; `Tab` sub-tabs and `claims_tab_key`; arrows and `h` / `l` inside
+the one-line editors, a cell and the body buffer), `tabs::tests` (plan test 5:
 three tabs, `gt` / `gT`, Enter focusing an open one, `x` with the
 response following, the dirty `+` and its `y/n`, the strip restored in
 a new session in the same directory and not in another; the 12 cap and
@@ -418,8 +433,8 @@ import -> export -> import equal; the `#[ignore]` release probe),
 `tree::tests` (plan test 3 tree ops + persistence + refs; `I` in the
 background and a second session following; plan test 8 `R` and the
 watcher; the collection-vars grid; a sidebar sample), fixtures in
-`tests/fixtures/`. `enter_pins_the_http_profile_p_sets_the_app_one_and_
-equals_relinks`, `keys_resolve_http_then_env_then_shared`,
+`tests/fixtures/`. `enter_sets_the_app_profile_s_pins_http_and_equals_relinks`,
+`the_profiles_footer_and_its_keys`, `keys_resolve_http_then_env_then_shared`,
 `profile_vars_come_from_the_store_and_secrets_stay_masked`,
 `the_sidebar_profiles_view_sets_edits_and_saves`,
 `e_from_anywhere_focuses_the_profiles_view`,

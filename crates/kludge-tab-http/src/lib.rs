@@ -1175,6 +1175,9 @@ pub struct HttpTab {
     resp_io: Option<mpsc::Receiver<Result<String, String>>>,
     /// `g` pressed: `gt` / `gT` switch request tabs, `gg` is the old `g`.
     g_pending: bool,
+    /// The key / value tables' column cursor (`Left` / `Right`); `e` /
+    /// `Enter` edit that cell.
+    kv_col: KvColumn,
     /// The last key that may have edited a tab; the strip is saved once
     /// they have been quiet for a moment (`tabs::save_strip_if_quiet`).
     strip_touched: Option<Instant>,
@@ -1412,6 +1415,7 @@ impl HttpTab {
             resp_form: None,
             resp_io: None,
             g_pending: false,
+            kv_col: KvColumn::Key,
             strip_touched: None,
             prompt: None,
             dd_pending: false,
@@ -1657,16 +1661,16 @@ impl HttpTab {
         self.edit_target = None;
     }
 
-    /// `Left` / `Right` / `h` / `l` at the pane level: the same order as
-    /// `[` / `]`, without wrapping.
-    fn move_focus(&mut self, right: bool) {
-        let at_edge = matches!(
-            (self.focused, right),
-            (Pane::Sidebar, false) | (Pane::Response, true)
-        );
-        if !at_edge {
-            self.cycle_focus(right);
-        }
+    /// `h` / `l` / `Left` / `Right` in the request pane: the previous /
+    /// next sub-tab, wrapping (the column cursor starts on the key).
+    fn step_request_tab(&mut self, forward: bool) {
+        let n = REQUEST_TABS.len();
+        self.request_tab = if forward {
+            (self.request_tab + 1) % n
+        } else {
+            (self.request_tab + n - 1) % n
+        };
+        self.kv_col = KvColumn::Key;
     }
 
     fn set_status(&mut self, msg: String, kind: StatusKind) {
@@ -2336,27 +2340,25 @@ impl HttpTab {
             }
             KeyCode::Char('a') => self.start_new_request(),
             KeyCode::Char('H') | KeyCode::Char('L') => self.toggle_side_view(),
-            // `Enter` / `l` / `o`: fold a collection or folder; open a
-            // request in its request tab (a new one unless it is open or
-            // this one is blank). `l` keeps this tree meaning - `Right`
-            // is the pane move.
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Char('o') => self.open_selected(),
-            KeyCode::Right => self.move_focus(true),
+            // `Enter` / `l` / `Right` / `o`: fold a collection or folder;
+            // open a request in its request tab (a new one unless it is
+            // open or this one is blank). Only `]` / `[` leave the
+            // sidebar.
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right | KeyCode::Char('o') => {
+                self.open_selected()
+            }
+            // `h` / `Left`: fold an open collection / folder, else go to
+            // the row's parent.
+            KeyCode::Char('h') | KeyCode::Left => self.tree_left(),
             _ => {}
         }
     }
 
     fn handle_url_normal_key(&mut self, code: KeyCode) {
         match code {
-            // `h` / `l` pick method / URL; past either end they move pane.
-            KeyCode::Char('h') | KeyCode::Left => match self.url_field {
-                UrlField::Url => self.url_field = UrlField::Method,
-                UrlField::Method => self.move_focus(false),
-            },
-            KeyCode::Char('l') | KeyCode::Right => match self.url_field {
-                UrlField::Method => self.url_field = UrlField::Url,
-                UrlField::Url => self.move_focus(true),
-            },
+            // `h` / `l` pick method / URL; the bar's ends are its edges.
+            KeyCode::Char('h') | KeyCode::Left => self.url_field = UrlField::Method,
+            KeyCode::Char('l') | KeyCode::Right => self.url_field = UrlField::Url,
             KeyCode::Char('j') | KeyCode::Down => self.focused = Pane::Request,
             KeyCode::Char(' ') | KeyCode::Char('m') => {
                 self.method_idx = (self.method_idx + 1) % METHODS.len();
@@ -2401,15 +2403,21 @@ impl HttpTab {
 
     fn handle_request_key(&mut self, code: KeyCode) {
         match code {
-            KeyCode::Char('H') | KeyCode::BackTab => {
-                self.request_tab =
-                    (self.request_tab + REQUEST_TABS.len() - 1) % REQUEST_TABS.len();
+            KeyCode::Char('H') | KeyCode::BackTab | KeyCode::Char('h') => {
+                self.step_request_tab(false)
             }
-            KeyCode::Char('L') | KeyCode::Tab => {
-                self.request_tab = (self.request_tab + 1) % REQUEST_TABS.len();
+            KeyCode::Char('L') | KeyCode::Tab | KeyCode::Char('l') => self.step_request_tab(true),
+            // A key / value table: `Left` / `Right` move between its key
+            // and value columns, past either one the sub-tab. Elsewhere
+            // they are `h` / `l`.
+            KeyCode::Left | KeyCode::Right => {
+                let right = code == KeyCode::Right;
+                match (self.kv_table_in_focus().is_some(), self.kv_col, right) {
+                    (true, KvColumn::Key, true) => self.kv_col = KvColumn::Value,
+                    (true, KvColumn::Value, false) => self.kv_col = KvColumn::Key,
+                    _ => self.step_request_tab(right),
+                }
             }
-            KeyCode::Char('h') | KeyCode::Left => self.move_focus(false),
-            KeyCode::Char('l') | KeyCode::Right => self.move_focus(true),
             KeyCode::Char('k') | KeyCode::Up if self.request_at_top() => {
                 self.focused = Pane::Url;
             }
@@ -2427,6 +2435,16 @@ impl HttpTab {
                 }
                 _ => {}
             },
+        }
+    }
+
+    /// The key / value table the request pane shows, if any.
+    fn kv_table_in_focus(&self) -> Option<KvWhich> {
+        match REQUEST_TABS[self.request_tab] {
+            "Headers" => Some(KvWhich::Headers),
+            "Params" => Some(KvWhich::Params),
+            "Body" if self.body_kind == BodyKind::Form => Some(KvWhich::Form),
+            _ => None,
         }
     }
 
@@ -2492,7 +2510,7 @@ impl HttpTab {
                     self.start_edit(EditTarget::KvCell {
                         which,
                         row: cur,
-                        column: KvColumn::Key,
+                        column: self.kv_col,
                     });
                 }
             }
@@ -2864,26 +2882,14 @@ impl HttpTab {
         }
     }
 
-    /// The response pane's keys `resp_key` left: pane moves (and, for a
-    /// WS session, its transcript keys).
+    /// The response pane's keys `resp_key` left: a WS session's
+    /// transcript keys (only `]` / `[` leave the pane).
     fn handle_response_key(&mut self, code: KeyCode) {
         // WS sessions own the response pane completely. Bypass the
         // normal tab-cycling so `H` / `L` don't reach the
         // RESPONSE_TABS bar (it isn't drawn in WS mode).
         if self.ws_session.is_some() {
-            if matches!(code, KeyCode::Char('h') | KeyCode::Left)
-                && self.ws_session.as_ref().is_some_and(|s| !s.editing)
-            {
-                self.move_focus(false);
-                return;
-            }
             self.handle_ws_response_key(code);
-            return;
-        }
-        match code {
-            KeyCode::Char('h') | KeyCode::Left => self.move_focus(false),
-            KeyCode::Char('l') | KeyCode::Right => self.move_focus(true),
-            _ => {}
         }
     }
 
@@ -4813,7 +4819,7 @@ impl Tab for HttpTab {
             };
         }
         let mut v = vec![
-            ("[/] h/l", "pane"),
+            ("] / [", "next / previous area"),
             ("gt/gT", "request tab"),
             ("x", "close tab"),
             ("s", "send"),
@@ -4829,10 +4835,12 @@ impl Tab for HttpTab {
             Pane::Sidebar if self.side_view == SideView::Profiles => {
                 v.push(("H/L", "collections/profiles"));
                 v.push(("j/k", "nav"));
-                v.push(("Enter", "http profile here"));
-                v.push(("p", "app profile"));
+                v.push(("Enter", "app profile"));
+                v.push(("s", "http only (pin)"));
                 v.push(("=", "http follows app"));
+                v.push(("n", "new profile"));
                 v.push(("l", "edit vars"));
+                v.push(("Esc", "collections"));
                 v.push(("w", "save"));
             }
             Pane::Sidebar if self.coll_vars_focused() => {
@@ -4845,7 +4853,7 @@ impl Tab for HttpTab {
                 v.push(("H/L", "collections/profiles"));
                 v.push(("j/k", "nav"));
                 v.push(("Enter/o/l", "open (l/o fold a folder)"));
-                v.push(("Right", "request pane"));
+                v.push(("h", "fold / parent"));
                 v.push(("n/N", "+req/+folder"));
                 v.push(("c/r/m/d", "clone/rename/move/del"));
                 v.push(("J/K", "reorder"));
@@ -4857,17 +4865,18 @@ impl Tab for HttpTab {
                 v.push(("e", "inherited settings"));
             }
             Pane::Url => {
-                v.push(("h/l", "method/url (then pane)"));
+                v.push(("h/l", "method/url"));
                 v.push(("j", "request pane"));
                 v.push(("Space", "method"));
                 v.push(("e/Enter", "edit"));
             }
             Pane::Request => {
-                v.push(("Tab/H/L", "section"));
+                v.push(("h/l Tab/H/L", "section"));
                 v.push(("k (top)", "URL bar"));
                 match REQUEST_TABS[self.request_tab] {
                     "Headers" | "Params" => {
                         v.push(("j/k", "row"));
+                        v.push(("Left/Right", "key/value column"));
                         v.push(("a", "add"));
                         v.push(("dd", "del"));
                         v.push(("Space", "toggle"));
@@ -4937,6 +4946,7 @@ impl Tab for HttpTab {
                 v.push(("Tab/H/L", "section"));
                 v.push(("f", "full size"));
                 v.push(("j/k gg/G", "scroll"));
+                v.push(("h/l", "scroll sideways"));
                 v.push(("za/zM/zR", "folds"));
                 v.push(("/ n/N", "search"));
                 v.push(("y/V/Y/yh", "copy line/lines/body/headers"));
@@ -5018,11 +5028,11 @@ impl Tab for HttpTab {
                 bindings: vec![
                     (
                         "] / [",
-                        "Cycle the pane: sidebar -> request -> response (wraps)",
+                        "The only area keys: sidebar -> request -> response (wraps)",
                     ),
                     (
-                        "Left / Right, h / l",
-                        "The same move without wrapping (in a field being edited they move the cursor)",
+                        "arrows, h j k l",
+                        "Move inside the focused area, never out of it (a field being edited keeps them)",
                     ),
                     ("gt / gT, } / {", "Next / previous request tab"),
                     (
@@ -5066,10 +5076,13 @@ impl Tab for HttpTab {
                     ("j / k", "Cursor up/down"),
                     ("g / G", "Top / bottom"),
                     (
-                        "Enter / l / o",
+                        "Enter / l / Right / o",
                         "Request: open in its request tab (focus it if open, at most 12) | Collection / folder: l / o fold, Enter runs",
                     ),
-                    ("Right", "Focus the request pane"),
+                    (
+                        "h / Left",
+                        "Fold the open collection / folder, else go to the row's parent",
+                    ),
                     (
                         "a",
                         "Save the working request as a new one in the cursor's folder",
@@ -5144,17 +5157,19 @@ impl Tab for HttpTab {
                     let mut b: Vec<(&'static str, &'static str)> = vec![
                         (
                             "j / k",
-                            "(list) Move between profiles (* = HTTP profile, @ = app profile)",
+                            "(list) Move between profiles (@ = app profile, * = HTTP-only pin)",
                         ),
                         (
                             "Enter",
-                            "(list) The HTTP profile for {{KEY}} in this session (stops following the app)",
+                            "(list) Set the app profile (tab bar profile:<name>, spawned env); HTTP follows unless pinned",
                         ),
                         (
-                            "p",
-                            "(list) The app profile (tab bar profile:<name>, spawned env); http follows unless pinned",
+                            "s",
+                            "(list) Pin the HTTP profile only ({{KEY}}, cookies; marked *)",
                         ),
                         ("=", "(list) The HTTP profile follows the app profile again"),
+                        ("Esc", "(list) Back to the Collections view"),
+                        ("] / [", "Leave the sidebar, like any area"),
                         (
                             "l / Right",
                             "(list) Edit the profile's vars in the grid below",
@@ -5175,10 +5190,7 @@ impl Tab for HttpTab {
             HelpSection {
                 title: "HTTP - URL bar",
                 bindings: vec![
-                    (
-                        "h / l",
-                        "Focus method / URL (past either end: the next pane)",
-                    ),
+                    ("h / l, Left / Right", "Focus method / URL"),
                     ("j", "Down to the request pane (k at its top comes back)"),
                     ("Space / m", "Cycle method forward"),
                     ("M", "Cycle method back"),
@@ -5188,13 +5200,20 @@ impl Tab for HttpTab {
             HelpSection {
                 title: "HTTP - request pane",
                 bindings: vec![
-                    ("Tab / S-Tab, H / L", "Cycle request sub-tab"),
-                    ("k (at the top)", "Up to the URL bar"),
+                    (
+                        "h / l, Left / Right, Tab / S-Tab, H / L",
+                        "Previous / next request sub-tab",
+                    ),
+                    ("k / Up (at the top)", "Up to the URL bar"),
+                    (
+                        "(KV) Left / Right",
+                        "Key / value column (past either one: the sub-tab)",
+                    ),
                     ("(KV) j/k", "Move row"),
                     ("(KV) a", "Add row"),
                     ("(KV) dd", "Delete row"),
                     ("(KV) Space", "Toggle enabled"),
-                    ("(KV) e / Enter", "Edit row (key first)"),
+                    ("(KV) e / Enter", "Edit the cell under the column cursor"),
                     ("(KV-edit) Tab", "Swap key <-> value"),
                     ("(KV-edit) Esc / Enter", "Commit & stop"),
                     ("(Body) t / T", "Cycle kind: None / Raw / JSON / Form / Multipart"),
@@ -5256,7 +5275,7 @@ impl Tab for HttpTab {
                 title: "HTTP - response pane",
                 bindings: vec![
                     ("Tab / S-Tab, H / L", "Body | Headers | Cookies | Logs"),
-                    ("h / Left", "Back to the request pane"),
+                    ("h / l, Left / Right", "Scroll the body sideways"),
                     ("f", "Full size (f / q / Esc back)"),
                     ("j / k, PgDn / PgUp, gg / G", "Move / scroll the body"),
                     ("za / zo / zc", "Toggle / open / close the JSON fold here"),
@@ -5764,8 +5783,12 @@ impl HttpTab {
                 Color::DarkGray
             };
             let cursor_prefix = if selected { "> " } else { "  " };
+            // The column cursor: the cell `e` / `Enter` would edit.
+            let cell_on = |c: KvColumn| selected && self.kv_col == c;
             let key_style = if editing_key {
                 Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+            } else if cell_on(KvColumn::Key) {
+                Style::default().fg(Color::LightBlue).underlined()
             } else if !p.enabled {
                 Style::default().fg(Color::DarkGray)
             } else {
@@ -5773,6 +5796,8 @@ impl HttpTab {
             };
             let val_style = if editing_val {
                 Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
+            } else if cell_on(KvColumn::Value) {
+                Style::default().fg(Color::LightYellow).underlined()
             } else if !p.enabled {
                 Style::default().fg(Color::DarkGray)
             } else {
@@ -9036,7 +9061,7 @@ mod poll_tests {
         assert_eq!(store.history("dev").unwrap().len(), versions);
     }
 
-    /// The sidebar: `H`/`L` switch Collections | Profiles, `p` posts
+    /// The sidebar: `H`/`L` switch Collections | Profiles, `Enter` posts
     /// `SetProfile` (the profile moves only when the shell calls back),
     /// `l` enters the grid, `a` adds through the compact form, `w`
     /// saves; the request pane has no Vars sub-tab.
@@ -9050,15 +9075,16 @@ mod poll_tests {
         assert_eq!(t.prof_cursor, 1, "starts on this session's profile (dev)");
         let s = screen(&mut t, 160, 40);
         assert!(s.contains("Profiles (http: follows app)"), "{s}");
-        assert!(s.contains("*@ dev"), "{s}");
-        keys(&mut t, "jp");
+        assert!(s.contains(" @ dev"), "{s}");
+        assert!(!s.contains("*@ dev"), "* only marks an HTTP-only pin: {s}");
+        keys(&mut t, "j\n");
         match t.take_pending_action() {
             Some(TabAction::SetProfile(n)) => assert_eq!(n, "qa"),
-            _ => panic!("p posts SetProfile"),
+            _ => panic!("Enter posts SetProfile"),
         }
         assert_eq!(t.active_env_name(), "dev", "the shell decides");
         t.profile_changed("qa");
-        assert!(screen(&mut t, 160, 40).contains("*@ qa"));
+        assert!(screen(&mut t, 160, 40).contains(" @ qa"));
 
         keys(&mut t, "k");
         assert_eq!(t.prof_grid.as_ref().unwrap().name, "dev");
@@ -9095,21 +9121,23 @@ mod poll_tests {
         assert!(!REQUEST_TABS.contains(&"Vars"));
     }
 
-    /// Two selections per session: `Enter` pins the HTTP profile (`*`,
-    /// the tab bar's note, `{{KEY}}`), `p` sets the app profile (`@`;
-    /// the HTTP one follows while linked), `=` re-links.
+    /// Two selections per session: `Enter` sets the app profile (`@`;
+    /// the HTTP one follows while linked), `s` pins the HTTP profile
+    /// (`*`, the tab bar's note, `{{KEY}}`), `=` re-links.
     #[test]
-    fn enter_pins_the_http_profile_p_sets_the_app_one_and_equals_relinks() {
+    fn enter_sets_the_app_profile_s_pins_http_and_equals_relinks() {
         let rt = rt();
         let (mut t, _, _) = dev_tab(&rt);
         assert_eq!(t.profile_note(), None, "linked: nothing to add");
-        keys(&mut t, "Ej\n");
+        // `s` on qa: HTTP only.
+        keys(&mut t, "Ejs");
         assert_eq!(t.active_env_name(), "qa");
         assert_eq!(t.app_profile_name(), "dev");
         assert!(
             t.take_pending_action().is_none(),
-            "Enter leaves the app profile"
+            "s leaves the app profile"
         );
+        assert_eq!(t.focused, Pane::Sidebar, "s pins, it does not send");
         assert_eq!(t.profile_note().as_deref(), Some("http:qa"));
         assert_eq!(t.resolve_vars("{{HOST}}"), "{{HOST}}", "qa has no HOST");
         let s = screen(&mut t, 160, 40);
@@ -9123,17 +9151,88 @@ mod poll_tests {
         assert_eq!(t.active_env_name(), "prod");
         assert_eq!(t.profile_note(), None);
         assert!(screen(&mut t, 160, 40).contains("Profiles (http: follows app)"));
-        // `p` on dev: the shell calls back; linked, both move.
+        // `Enter` on dev: the shell calls back; linked, both move.
         keys(&mut t, "k");
         assert_eq!(t.prof_cursor, 1);
-        keys(&mut t, "p");
+        keys(&mut t, "\n");
         match t.take_pending_action() {
             Some(TabAction::SetProfile(n)) => assert_eq!(n, "dev"),
-            _ => panic!("p posts SetProfile"),
+            _ => panic!("Enter posts SetProfile"),
         }
         t.profile_changed("dev");
         assert_eq!((t.app_profile_name(), t.active_env_name()), ("dev", "dev"));
         assert_eq!(t.resolve_vars("{{HOST}}"), "dev.example");
+        // `Enter` while pinned: the app moves, the pin stays.
+        keys(&mut t, "js");
+        keys(&mut t, "k\n");
+        assert!(matches!(
+            t.take_pending_action(),
+            Some(TabAction::SetProfile(n)) if n == "dev"
+        ));
+        assert!(status(&t).unwrap().contains("pinned"), "{:?}", status(&t));
+    }
+
+    /// The Profiles view's permanent footer, `n` (new), `l` (edit), `Esc`
+    /// (back to Collections) and `]` / `[` (leave, like any area).
+    #[test]
+    fn the_profiles_footer_and_its_keys() {
+        use crate::test_support::press;
+        use crossterm::event::KeyCode;
+        let rt = rt();
+        let (mut t, _, _) = dev_tab(&rt);
+        keys(&mut t, "E");
+        let s = screen(&mut t, 320, 40);
+        assert!(
+            s.contains("Enter app profile  s http only  = follow app  n new  l edit  [ ] leave"),
+            "one line when it fits: {s}"
+        );
+        // Narrow: wrapped at its gaps, every key still shown.
+        let s = screen(&mut t, 120, 40);
+        for part in [
+            "Enter app profile",
+            "s http only",
+            "= follow app",
+            "[ ] leave",
+        ] {
+            assert!(s.contains(part), "{part}: {s}");
+        }
+        assert_eq!(
+            crate::profiles::footer_lines(crate::profiles::PROFILES_FOOTER, 30),
+            vec![
+                "Enter app profile  s http only",
+                "= follow app  n new  l edit",
+                "[ ] leave"
+            ]
+        );
+        // `l`: the grid; `Esc` there: the list; `Esc` again: Collections.
+        keys(&mut t, "l");
+        assert_eq!(t.prof_focus, ProfFocus::Grid);
+        keys(&mut t, "\x1b");
+        assert_eq!(t.prof_focus, ProfFocus::List);
+        keys(&mut t, "\x1b");
+        assert_eq!(t.side_view, SideView::Collections);
+        assert_eq!(t.focused, Pane::Sidebar);
+        // `n`: the new-profile form.
+        keys(&mut t, "E");
+        keys(&mut t, "n");
+        assert!(t.captures_input(), "n opens the grid's name form");
+        keys(&mut t, "\x1b");
+        assert!(!t.captures_input());
+        // `]` / `[` leave the view from the list and from the grid.
+        keys(&mut t, "]");
+        assert_eq!(t.focused, Pane::Request);
+        keys(&mut t, "El");
+        assert_eq!(t.prof_focus, ProfFocus::Grid);
+        keys(&mut t, "[");
+        assert_eq!(t.focused, Pane::Response, "[ from the grid leaves too");
+        // Arrows stay inside the sidebar.
+        keys(&mut t, "E");
+        press(&mut t, KeyCode::Right);
+        press(&mut t, KeyCode::Right);
+        assert_eq!(t.focused, Pane::Sidebar);
+        press(&mut t, KeyCode::Left);
+        press(&mut t, KeyCode::Left);
+        assert_eq!(t.focused, Pane::Sidebar);
     }
 
     /// `E` from any pane jumps to the sidebar's Profiles view.
@@ -9271,27 +9370,27 @@ mod nav_tests {
         tab_with_requests(rt, kv, 2)
     }
 
+    /// Only `]` / `[` move between the areas; arrows and `h j k l`
+    /// stay inside the focused one.
     #[test]
-    fn arrows_and_brackets_walk_sidebar_request_response() {
+    fn only_brackets_walk_sidebar_request_response() {
         let rt = rt();
         let mut t = tab(&rt);
         assert_eq!(t.focused, Pane::Sidebar);
-        press(&mut t, KeyCode::Right);
-        assert_eq!(t.focused, Pane::Request, "Right: sidebar -> request");
-        press(&mut t, KeyCode::Right);
-        assert_eq!(t.focused, Pane::Response, "Right again: the response");
-        press(&mut t, KeyCode::Right);
-        assert_eq!(t.focused, Pane::Response, "the right edge stays");
-        press(&mut t, KeyCode::Left);
-        assert_eq!(t.focused, Pane::Request);
-        keys(&mut t, "h");
-        assert_eq!(t.focused, Pane::Sidebar, "h is Left at the pane level");
-        press(&mut t, KeyCode::Left);
-        assert_eq!(t.focused, Pane::Sidebar, "the left edge stays");
+        for code in [KeyCode::Right, KeyCode::Right, KeyCode::Left, KeyCode::Left] {
+            press(&mut t, code);
+            assert_eq!(
+                t.focused,
+                Pane::Sidebar,
+                "{code:?} never leaves the sidebar"
+            );
+        }
+        keys(&mut t, "hl");
+        assert_eq!(t.focused, Pane::Sidebar, "nor do h / l");
 
-        // `]` / `[`: the same order, wrapping.
+        // `]` / `[`: the areas, wrapping.
         keys(&mut t, "]");
-        assert_eq!(t.focused, Pane::Request);
+        assert_eq!(t.focused, Pane::Request, "] does");
         keys(&mut t, "]");
         assert_eq!(t.focused, Pane::Response);
         keys(&mut t, "]");
@@ -9301,23 +9400,109 @@ mod nav_tests {
         keys(&mut t, "[[");
         assert_eq!(t.focused, Pane::Sidebar);
 
-        // The URL bar is the top of the request area.
-        keys(&mut t, "]k");
+        // The response: arrows scroll sideways, never leave.
+        keys(&mut t, "[");
+        for code in [KeyCode::Left, KeyCode::Right, KeyCode::Right] {
+            press(&mut t, code);
+        }
+        keys(&mut t, "hl");
+        assert_eq!(t.focused, Pane::Response);
+
+        // The request pane: Left / Right / h / l are sub-tabs.
+        keys(&mut t, "[");
+        assert_eq!(t.focused, Pane::Request);
+        t.request_tab = REQUEST_TABS.iter().position(|n| *n == "Body").unwrap();
+        press(&mut t, KeyCode::Left);
+        assert_eq!(
+            REQUEST_TABS[t.request_tab], "Headers",
+            "Left: the previous sub-tab"
+        );
+        assert_eq!(t.focused, Pane::Request);
+        t.request_tab = REQUEST_TABS.iter().position(|n| *n == "Body").unwrap();
+        press(&mut t, KeyCode::Right);
+        assert_eq!(REQUEST_TABS[t.request_tab], "Auth", "Right: the next one");
+        keys(&mut t, "h");
+        assert_eq!(REQUEST_TABS[t.request_tab], "Body");
+        keys(&mut t, "l");
+        assert_eq!(REQUEST_TABS[t.request_tab], "Auth");
+        assert_eq!(t.focused, Pane::Request);
+
+        // The URL bar is the top of the request area; its ends are edges.
+        t.request_tab = 0;
+        keys(&mut t, "k");
         assert_eq!(t.focused, Pane::Url, "k at the top of Params goes up");
         keys(&mut t, "j");
         assert_eq!(t.focused, Pane::Request);
-        keys(&mut t, "k");
+        press(&mut t, KeyCode::Up);
         assert!(t.focused == Pane::Url && t.url_field == UrlField::Method);
-        keys(&mut t, "l");
-        assert!(t.focused == Pane::Url && t.url_field == UrlField::Url);
-        keys(&mut t, "l");
-        assert_eq!(
-            t.focused,
-            Pane::Response,
-            "past the URL field: the response"
+        press(&mut t, KeyCode::Left);
+        assert!(
+            t.focused == Pane::Url && t.url_field == UrlField::Method,
+            "the left end"
         );
-        keys(&mut t, "[khh");
-        assert_eq!(t.focused, Pane::Sidebar, "past the method: the sidebar");
+        keys(&mut t, "ll");
+        assert!(
+            t.focused == Pane::Url && t.url_field == UrlField::Url,
+            "the right end"
+        );
+        press(&mut t, KeyCode::Right);
+        assert_eq!(t.focused, Pane::Url);
+    }
+
+    /// In a key / value table `Left` / `Right` move between the key and
+    /// value columns (then the sub-tab); `e` edits the column's cell.
+    #[test]
+    fn left_right_in_a_kv_table_pick_the_column() {
+        let rt = rt();
+        let mut t = tab(&rt);
+        t.headers.push(KvPair::new());
+        t.headers[0].key = "Accept".into();
+        keys(&mut t, "]");
+        t.request_tab = REQUEST_TABS.iter().position(|n| *n == "Headers").unwrap();
+        assert_eq!(t.kv_col, KvColumn::Key);
+        press(&mut t, KeyCode::Right);
+        assert_eq!(t.kv_col, KvColumn::Value);
+        assert_eq!(REQUEST_TABS[t.request_tab], "Headers");
+        keys(&mut t, "e");
+        assert_eq!(
+            t.edit_target,
+            Some(EditTarget::KvCell {
+                which: KvWhich::Headers,
+                row: 0,
+                column: KvColumn::Value
+            }),
+            "e edits the value column"
+        );
+        press(&mut t, KeyCode::Esc);
+        press(&mut t, KeyCode::Left);
+        assert_eq!(t.kv_col, KvColumn::Key);
+        press(&mut t, KeyCode::Left);
+        assert_eq!(
+            REQUEST_TABS[t.request_tab], "Params",
+            "past the key: the sub-tab"
+        );
+        assert_eq!(t.focused, Pane::Request);
+    }
+
+    /// The tree: `l` / `Right` open or fold, `h` / `Left` fold or go to
+    /// the parent.
+    #[test]
+    fn h_folds_or_goes_to_the_parent_in_the_tree() {
+        let rt = rt();
+        let mut t = tab(&rt);
+        keys(&mut t, "jj");
+        assert!(matches!(
+            t.cursor_row(),
+            Some(SidebarRow::Request { req: 1, .. })
+        ));
+        press(&mut t, KeyCode::Left);
+        assert_eq!(t.sidebar_cursor, 0, "a request's parent: the collection");
+        assert_eq!(t.tree_rows().len(), 3, "still open");
+        keys(&mut t, "h");
+        assert_eq!(t.tree_rows().len(), 1, "h on the open collection folds it");
+        press(&mut t, KeyCode::Right);
+        assert_eq!(t.tree_rows().len(), 3, "Right opens it again");
+        assert_eq!(t.focused, Pane::Sidebar);
     }
 
     #[test]
@@ -9325,7 +9510,7 @@ mod nav_tests {
         let rt = rt();
         let mut t = tab(&rt);
         assert!(!t.claims_tab_key(), "the sidebar leaves Tab to the shell");
-        press(&mut t, KeyCode::Right);
+        keys(&mut t, "]");
         assert!(t.claims_tab_key());
         assert_eq!(REQUEST_TABS[t.request_tab], "Params");
         press(&mut t, KeyCode::Tab);
@@ -9334,7 +9519,7 @@ mod nav_tests {
         assert_eq!(REQUEST_TABS[t.request_tab], "Body");
         press(&mut t, KeyCode::BackTab);
         assert_eq!(REQUEST_TABS[t.request_tab], "Headers");
-        press(&mut t, KeyCode::Right);
+        keys(&mut t, "]");
         press(&mut t, KeyCode::Tab);
         assert_eq!(RESPONSE_TABS[t.response_tab], "Headers");
     }
@@ -9380,7 +9565,7 @@ mod nav_tests {
     }
 
     #[test]
-    fn in_the_tree_l_opens_and_right_moves() {
+    fn in_the_tree_l_opens_and_right_stays() {
         let rt = rt();
         let mut t = tab(&rt);
         keys(&mut t, "jl");
@@ -9396,13 +9581,12 @@ mod nav_tests {
         keys(&mut t, "gg");
         keys(&mut t, "l");
         assert_eq!(t.tree_rows().len(), 1, "l on the collection folds it");
-        keys(&mut t, "h");
+        press(&mut t, KeyCode::Right);
         assert_eq!(
             t.focused,
             Pane::Sidebar,
-            "h has no tree meaning: the left edge"
+            "Right is l: never the request pane"
         );
-        press(&mut t, KeyCode::Right);
-        assert_eq!(t.focused, Pane::Request);
+        assert_eq!(t.tree_rows().len(), 3);
     }
 }

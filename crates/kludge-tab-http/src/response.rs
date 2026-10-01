@@ -611,6 +611,9 @@ impl HttpTab {
                 view.cursor = view.hidden.snap(doc.lines().saturating_sub(1));
             }
             KeyCode::Char('z') => view.pending = Some('z'),
+            // Sideways, like `zh` / `zl` (only `]` / `[` leave the pane).
+            KeyCode::Char('h') | KeyCode::Left => view.hscroll = view.hscroll.saturating_sub(8),
+            KeyCode::Char('l') | KeyCode::Right => view.hscroll += 8,
             KeyCode::Char('/') => view.input = Some(String::new()),
             KeyCode::Char('n') | KeyCode::Char('N') => {
                 let back = code == KeyCode::Char('N');

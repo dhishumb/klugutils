@@ -37,26 +37,29 @@ bar, the **request tabs** strip (see [Request tabs](#request-tabs)).
 
 ## Navigation
 
+`]` / `[` are the **only** keys that move between the three areas.
+Arrows and `h` / `j` / `k` / `l` move *inside* the area that has focus
+and never take you out of it.
+
 | Key                    | Action                                                 |
 | ---------------------- | ------------------------------------------------------ |
 | `]` / `[`              | Next / previous area: sidebar -> request -> response, wrapping |
-| `Right` / `Left`       | The same, without wrapping                             |
-| `l` / `h`              | The same in the request and response panes (see below for the sidebar and URL bar) |
-| `k` / `Up` at the top of the request pane | Up to the URL bar                   |
+| `k` / `Up` at the top of the request pane | Up to the URL bar (the top row of the request area) |
 | `j` / `Down` in the URL bar | Back down to the request pane                     |
 | `Tab` / `S-Tab`        | Next / previous sub-tab of the request or response pane |
 
-Where `h` / `l` already meant something they keep it:
+Inside each area:
 
-| Where | `h` / `Left` | `l` / `Right` |
-| ----- | ------------ | ------------- |
-| Collections tree | `h`: nothing (the left edge); `Left`: nothing | `l`: fold / open the row (the tree's); `Right`: the request pane |
-| Collection vars grid | back to the tree | the grid's own |
-| Profiles list | nothing | the grid below |
-| Profiles grid | back to the list | the grid's own, else the request pane |
-| URL bar | method, then (on the method) the sidebar | URL field, then (on the URL) the response |
-| Request pane | the sidebar | the response |
-| Response pane | the request pane | nothing (the right edge) |
+| Where | `h` / `Left` | `l` / `Right` | `j` `k` / `Down` `Up` |
+| ----- | ------------ | ------------- | --------------------- |
+| Collections tree | fold the open collection / folder, else go to the row's parent | fold / open the row; a request opens in its tab | rows |
+| Collection vars grid | back to the tree | the grid's own | the grid's rows |
+| Profiles list | nothing | the grid below | profiles |
+| Profiles grid | back to the list | the grid's own | the grid's rows |
+| URL bar | the method | the URL field | `j`: the request pane |
+| Request pane | previous sub-tab | next sub-tab | rows |
+| Key / value tables (Params, Headers, a Form body) | `Left`: the key column, then the previous sub-tab; `h`: previous sub-tab | `Right`: the value column, then the next sub-tab; `l`: next sub-tab | rows |
+| Response body | scroll left | scroll right | lines |
 
 A field being edited keeps every key: in the one-line editors
 (URL, key / value cells, auth fields, the compact forms) the arrows
@@ -109,9 +112,9 @@ says `[linked]`.
 | --------------- | -------------------------------------------- |
 | `j` / `k`, `g` / `G` | Move over the tree                      |
 | `Enter`         | Collection / folder: **run** its requests (after `y/n`, [Runner](#runner)) · Request: open it in its request tab (focuses it if already open) |
-| `l` / `o`       | Collection / folder: fold · Request: open it (like `Enter`) |
+| `l` / `Right` / `o` | Collection / folder: fold · Request: open it (like `Enter`) |
+| `h` / `Left`    | Fold the open collection / folder, else go to the row's parent |
 | `e`             | Collection / folder: edit what its requests inherit - auth, headers, vars ([Inheritance](#inheritance)) |
-| `Right`         | Focus the request pane                        |
 | `a`             | Save the working request as a new one in the cursor's folder |
 | `n` / `N`       | New (blank) request / new folder in the cursor's folder |
 | `c`             | Clone the request (suggests `<name> copy`)    |
@@ -257,10 +260,10 @@ Settings · Scripts · Assert**.
 
 | Key              | Action                          |
 | ---------------- | ------------------------------- |
-| `S-Tab` / `H`    | Previous sub-tab                |
-| `Tab` / `L`      | Next sub-tab                    |
+| `S-Tab` / `H` / `h` / `Left` | Previous sub-tab        |
+| `Tab` / `L` / `l` / `Right`  | Next sub-tab            |
 
-`h` / `l` move to the sidebar / response ([Navigation](#navigation)).
+Only `]` / `[` leave the request pane ([Navigation](#navigation)).
 
 ### Params, Headers (KV tables)
 
@@ -274,7 +277,8 @@ Disabled rows are skipped on send.
 | `Space`      | Toggle the cursor row's enabled flag                    |
 | `a`          | Add a new row (drops you into editing the key)          |
 | `dd`         | Delete the cursor row                                   |
-| `e` / `Enter` | Edit the cursor row (key field first; `l` no longer does) |
+| `Left` / `Right` | The key / value column (underlined); past either one, the previous / next sub-tab |
+| `e` / `Enter` | Edit the cell under the column cursor                 |
 | `Tab`        | (while editing) swap key ↔ value                        |
 | `Esc` / `Enter` | (while editing) commit and stop                      |
 
@@ -706,7 +710,7 @@ Four sub-tabs: **Body · Headers · Cookies · Logs**.
 | Key                  | Action                          |
 | -------------------- | ------------------------------- |
 | `Tab` / `S-Tab`, `L` / `H` | Cycle sub-tab forward/back |
-| `h` / `Left`         | Back to the request pane        |
+| `h` / `l`, `Left` / `Right` | (Body) Scroll sideways (like `zh` / `zl`) |
 | `f`                  | Full size: the response takes the whole tab (`f` / `q` / `Esc` back) |
 
 - **Body** — a scrollable view. JSON (by `Content-Type`, or a body that
@@ -781,18 +785,20 @@ environment of what this terminal spawns, and the `{{KEY}}` fallback).
 Each terminal has two selections. The **app profile** is the tab bar's
 `profile:dev` (its `[env]` part is what this terminal spawns; Settings
 `s` sets it too), marked `@` in the list. The **HTTP profile** is what
-`{{KEY}}` and the cookie jar use, marked `*` and named in the
-Collections view's footer (`http: dev`); by default it **follows the
-app profile**. `Enter` pins a different one for this terminal - the tab
+`{{KEY}}` and the cookie jar use; by default it **follows the app
+profile**.
+
+**To change the app profile, put the cursor on it and press `Enter`.**
+`s` instead pins a profile for the HTTP tab only (marked `*`) - the tab
 bar then reads `profile:dev http:qa` and the sidebar title `Profiles
 (http: qa)` - and `=` makes it follow the app profile again (`Profiles
 (http: follows app)`). The pin lasts while the session does; it is not
-saved across restarts.
+saved across restarts. The view's last line always lists these keys.
 
 ```
 ┌ Profiles (http: follows app) ────┐
 │   local                    0h 0e │
-│*@ dev                      2h 1e │
+│ @ dev                      2h 1e │
 │   qa                       0h 0e │
 │┌ profile: dev | active here ────┐│
 ││- [http]  2 vars                ││
@@ -801,6 +807,9 @@ saved across restarts.
 ││- [env]  1 var                  ││
 ││  RUST_LOG   debug              ││
 │└────────────────────────────────┘│
+│Enter app profile  s http only  = │
+│follow app  n new  l edit  [ ]    │
+│leave                             │
 └──────────────────────────────────┘
 ```
 
@@ -809,9 +818,11 @@ saved across restarts.
 | `E` (any pane) | Focus the sidebar's Profiles view (on this terminal's profile) |
 | `H` / `L` (sidebar) | Switch Collections / Profiles |
 | `j` / `k`, `g` / `G` | (list) Move; refused while the grid has unsaved edits |
-| `Enter` | (list) Use it as this terminal's HTTP profile (`*`; pinned) |
-| `p` | (list) Make it this terminal's app profile (`@`, the tab bar's) |
+| `Enter` | (list) Make it this terminal's app profile (`@`, the tab bar's); HTTP follows unless pinned |
+| `s` | (list) Pin it as the HTTP profile only (`*`) |
 | `=` | (list) The HTTP profile follows the app profile again |
+| `Esc` | (list) Back to the Collections view |
+| `]` / `[` | Leave the sidebar, like from any area |
 | `l` / `Right` | (list) Edit its vars in the grid below |
 | `h` / `Left` / `Esc` | (grid) Back to the list |
 | `n` | New profile (name form) |
@@ -826,7 +837,8 @@ import / export, `zc` / `zo` fold, `C` / `D` clone / delete - see
 [profiles.md](profiles.md#the-profile-grid). Secrets show as
 `********`. While the sidebar shows Profiles, its keys win over the
 HTTP tab's single-letter globals (`S` marks a secret there rather than
-saving the request); `[` / `]` still cycle panes.
+saving the request, and `s` in the list pins rather than sends); `[` /
+`]` still move between the areas.
 
 ### Variables
 

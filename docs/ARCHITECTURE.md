@@ -42,7 +42,7 @@ the daemon path.
 
 ```
 ┌────────────────────────────────────────────────────────────┐
-│ [1 Files] [2 HTTP] [3 Editor] [4 Git] [5 DB]               │  TabBar (1 row)
+│ [1 Editor] [2 Git] [3 HTTP] [4 Cloud] [5 Notes] ...        │  TabBar (1 row, [ui] tabs order)
 ├────────────────────────────────────────────────────────────┤
 │                                                            │
 │                                                            │

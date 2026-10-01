@@ -1,4 +1,4 @@
-# The database (DB tab and `kludge db`)
+# The database (the DB view and `kludge db`)
 
 Everything kludge keeps - config documents, profiles, HTTP collections
 and history, chat transcripts, editor workspaces, notes, the coder
@@ -25,15 +25,31 @@ versions removed); deleting half of them took a table from 278 537 to
 no longer be checked out - kludge never does that; its own history
 (`u` in the Settings tab) lives in separate rows and is unaffected.
 
-## The DB tab (tab 5)
+## The DB view (inside the Notes tab)
+
+The DB browser is the Notes tab's second view: the Notes tab (`5` in
+the default order) shows `Notes | DB` across its top, and `L` / `H`
+switch to it and back (`H` / `L` are plain letters while a filter or
+search prompt is typing). It is not a tab of its own any more; a build
+with `tab-db` brings `tab-notes` with it.
 
 Three columns: **Trees** (every table, with its row count and size on
 disk - `items (2, 2.7K)`), **Entries** (the keys, 200 at a time) and
-**Detail** (the value at the cursor, decoded).
+**Detail** (the value at the cursor, decoded). The bottom row always
+says which keys work from where you are:
+
+```
+ j/k move  Enter open  d delete  D drop  C compact  / filter  ? help
+```
+
+(the Entries pane; Trees drops `d delete` and adds `v search`, a
+prompt names `F1 help` because `?` is a character there).
 
 | Key | Action |
 | --- | --- |
-| `j` / `k`, `h` / `l`, `Tab` | Move; change column |
+| `j` / `k`, `Down` / `Up` | Move the cursor in the column |
+| `h` / `l`, `Left` / `Right`, `Tab` | Change column |
+| `Enter` | Trees: open the table's entries; Entries: the entry's detail; vector results: open the chunk in the Editor |
 | `g` / `G` | Top / bottom |
 | `R` | Re-discover tables (rows, sizes) |
 | `M` | Next 200 keys (vector mode: double top-K) |
@@ -42,6 +58,8 @@ disk - `items (2, 2.7K)`), **Entries** (the keys, 200 at a time) and
 | `d` (Entries) | Delete the selected row: `delete `k` from `t`? y/n` |
 | `D` | Drop the focused table: a table with rows wants its name typed; an empty one is a `y`/`n` |
 | `C` | Compact the focused table: `compacted `t`: 277.1K -> 1.3K (42 old versions removed)` |
+| `?` | Help (every DB key); `F1` while a prompt is typing |
+| `H` / `L` | Back to Notes / to the DB view |
 
 The writes run off the render path; the list follows when they finish.
 `config/docs` (your config documents) and `env/profiles` (your

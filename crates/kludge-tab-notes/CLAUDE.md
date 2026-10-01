@@ -8,6 +8,34 @@ created_at, updated_at }`; on save the editor re-embeds `title +
 Gated by the `tab-notes` cargo feature on `kludge-core`
 (default-on).
 
+## Views: Notes | DB
+
+The tab has two views (`NotesView::{Notes, Db}`). The second is the DB
+browser, handed in by kludge-core as a `Box<dyn Tab>`
+(`with_db_view(Box::new(DbTab::new(..)))` under `tab-db`) - so this
+crate never depends on `kludge-tab-db`. With a DB view the top row is
+the header ` Notes | DB   H / L switch` (the view in front highlighted)
+and the view renders below it; without one (`tab-notes` without
+`tab-db`) there is no header and the notes take the whole area.
+
+`H` / `L` switch (Notes / DB) - not `]` / `[`, which are the HTTP tab's
+area keys - and only while the view in front doesn't capture input (a
+filter, search or the editor gets them as letters). The Notes view's
+own `Tab` surface is the inherent `notes_*` methods; `impl Tab` routes
+each call to them or to the DB view: `render`, `handle_event`,
+`captures_input`, `chat_context`, `hints` (+ `H/L`) by the view in
+front; `help_sections` the front view's first, then a `Notes tab -
+views` section, then the other's (so the chat's help text knows both);
+`take_pending_action` the notes' then the DB's (its vector hit's
+`OpenInEditorTab`); `config_changed` / `profile_changed` /
+`shed_caches` to the DB view always; `poll` to the DB view once it has
+been shown (`db_seen`), so a delete finishing after `H` still merges.
+`view()` / `db_view_mut()` are for the shell's tests. Tests:
+`h_l_switch_between_notes_and_the_db_view` (a recording stub DB view),
+`without_a_db_view_notes_is_the_whole_tab`; kludge-core's
+`notes_l_shows_the_db_view_which_deletes_and_compacts` over a real
+(isolated) store.
+
 ## Edit flow
 
 Inline `kludge_buffer::Buffer` popup via
@@ -66,6 +94,7 @@ underlined cyan for visibility, but not directly clickable in v2).
 | `C` | Filter by category substring                  |
 | `s` | Vector search prompt ("**s**earch")           |
 | `R` | Reload from store                             |
+| `H` / `L` | The Notes / DB view (with `tab-db`)     |
 
 ## Categories
 

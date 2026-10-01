@@ -841,6 +841,41 @@ impl DbTab {
         frame.render_widget(para, area);
     }
 
+    /// The permanent key row under the panes: what the keys do from
+    /// the pane (or prompt) in front. While a prompt types, `?` is a
+    /// character, so it names `F1`.
+    pub(crate) fn footer(&self) -> &'static str {
+        if let Some(m) = &self.modal {
+            return match m {
+                Modal::DropTyped { .. } => "type the table's name  Enter drop  Esc cancel  F1 help",
+                _ => "y confirm  any other key cancels  F1 help",
+            };
+        }
+        if self.filter_input.is_some() {
+            return "type to filter keys  Enter keep  Backspace erase  Esc cancel  F1 help";
+        }
+        match self.vector.as_ref().map(|v| v.mode) {
+            Some(VectorMode::Editing) => return "type a query  Enter search  Esc cancel  F1 help",
+            Some(VectorMode::Browsing) => {
+                return "j/k move  Enter open in Editor  M more  Esc close  ? help";
+            }
+            None => {}
+        }
+        match self.focus {
+            Pane::Trees => "j/k move  Enter open  D drop  C compact  / filter  v search  ? help",
+            Pane::Entries => "j/k move  Enter open  d delete  D drop  C compact  / filter  ? help",
+            Pane::Detail => "h back  D drop  C compact  / filter  ? help",
+        }
+    }
+
+    fn render_footer(&self, frame: &mut Frame, area: Rect) {
+        let line = Line::from(Span::styled(
+            format!(" {}", self.footer()),
+            Style::default().fg(Color::DarkGray),
+        ));
+        frame.render_widget(Paragraph::new(line), area);
+    }
+
     fn render_status(&self, frame: &mut Frame, area: Rect) {
         let line = match &self.last_status {
             Some(s) => Line::from(Span::styled(
@@ -868,7 +903,12 @@ impl Tab for DbTab {
     }
 
     fn render(&mut self, frame: &mut Frame, area: Rect) {
-        let v = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(area);
+        let v = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
         let cols = Layout::horizontal([
             Constraint::Percentage(22),
             Constraint::Percentage(33),
@@ -879,6 +919,7 @@ impl Tab for DbTab {
         self.render_entries(frame, cols[1]);
         self.render_detail(frame, cols[2]);
         self.render_status(frame, v[1]);
+        self.render_footer(frame, v[2]);
         self.render_modal(frame, v[0]);
 
         // Refresh detail every render so the right column stays in sync
@@ -1029,11 +1070,14 @@ impl Tab for DbTab {
                     self.refresh_detail_for_cursor();
                 }
             }
-            KeyCode::Enter => {
-                if self.vector.is_some() {
-                    self.jump_to_focused_chunk();
-                }
-            }
+            // Vector results: open the chunk. Browse: a table opens its
+            // entries, an entry its detail.
+            KeyCode::Enter => match (self.vector.is_some(), self.focus) {
+                (true, _) => self.jump_to_focused_chunk(),
+                (false, Pane::Trees) => self.focus = Pane::Entries,
+                (false, Pane::Entries) => self.focus = Pane::Detail,
+                (false, Pane::Detail) => {}
+            },
             _ => {}
         }
     }
@@ -1046,6 +1090,7 @@ impl Tab for DbTab {
         vec![
             ("j/k", "move"),
             ("h/l/Tab", "focus column"),
+            ("Enter", "open table / entry"),
             ("/", "filter keys"),
             ("v", "vector search"),
             ("M", "load more"),
@@ -1062,10 +1107,18 @@ impl Tab for DbTab {
             HelpSection {
                 title: "DB tab - navigation",
                 bindings: vec![
-                    ("j / k", "Move cursor in the focused column"),
-                    ("h / l (or Tab / S-Tab)", "Move focus between Trees / Entries / Detail"),
+                    ("j / k, Down / Up", "Move the cursor in the focused column"),
+                    (
+                        "h / l, Left / Right",
+                        "Move focus between Tables / Entries / Detail",
+                    ),
+                    (
+                        "Enter",
+                        "Tables: open the table's entries; Entries: the entry's detail",
+                    ),
                     ("g / G", "Top / bottom of the focused column"),
                     ("R", "Re-discover tables (rows, size on disk)"),
+                    ("? (F1 while a prompt types)", "This help"),
                 ],
             },
             HelpSection {
@@ -1753,5 +1806,74 @@ mod write_tests {
             t.last_status.as_deref(),
             Some("compacted `t`: 4.0K -> 1.0K (3 old versions removed)")
         );
+    }
+
+    /// The footer row names the keys from every pane and prompt, and
+    /// says `F1` (not `?`) while a prompt is typing.
+    #[test]
+    fn the_footer_names_the_keys_per_pane() {
+        let rt = rt();
+        let kv = Arc::new(RecKv::with(&[("t", &["k1", "k2"])]));
+        let mut t = tab(&rt, kv);
+        let s = screen(&mut t);
+        assert!(
+            s.contains("j/k move  Enter open  D drop  C compact  / filter  v search  ? help"),
+            "{s}"
+        );
+        key(&mut t, '\n');
+        assert!(
+            t.focus == Pane::Entries,
+            "Enter on a table opens its entries"
+        );
+        let s = screen(&mut t);
+        assert!(
+            s.contains("j/k move  Enter open  d delete  D drop  C compact  / filter  ? help"),
+            "{s}"
+        );
+        key(&mut t, '\n');
+        assert!(t.focus == Pane::Detail, "Enter on an entry: its detail");
+        assert!(screen(&mut t).contains("h back  D drop  C compact  / filter  ? help"));
+        key(&mut t, '/');
+        assert!(t.captures_input(), "? is typed into the filter");
+        let s = screen(&mut t);
+        assert!(s.contains("Esc cancel  F1 help"), "{s}");
+        key(&mut t, '\x1b');
+        keys(&mut t, "hd");
+        assert!(screen(&mut t).contains("y confirm  any other key cancels  F1 help"));
+        key(&mut t, 'n');
+        assert!(t.modal.is_none());
+    }
+
+    /// Every DB key is in the help sections, with a description.
+    #[test]
+    fn help_lists_every_key() {
+        let rt = rt();
+        let kv = Arc::new(RecKv::with(&[("t", &["k"])]));
+        let t = tab(&rt, kv);
+        let rows: Vec<(&str, &str)> = t
+            .help_sections()
+            .into_iter()
+            .flat_map(|s| s.bindings)
+            .collect();
+        for k in [
+            "j / k",
+            "h / l",
+            "Enter",
+            "g / G",
+            "R",
+            "d (Entries)",
+            "D",
+            "C",
+            "/",
+            "v",
+            "M (browse)",
+            "?",
+        ] {
+            assert!(
+                rows.iter()
+                    .any(|(key, desc)| key.starts_with(k) && !desc.is_empty()),
+                "{k} missing from {rows:?}"
+            );
+        }
     }
 }

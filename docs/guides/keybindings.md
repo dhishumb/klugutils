@@ -16,8 +16,8 @@ shows the same data, scoped to the current focused widget.
 | `F1`           | The same modal, from **anywhere** — a bare `?` is typed as text inside an editor buffer / HTTP field / notes editor |
 | `<leader> ?`   | The same modal — the shell and the editor both answer this chord |
 | `q`            | Quit                                                |
-| `Tab` / `S-Tab`| Cycle tabs (Files · HTTP · Editor · Git · DB · Notes) |
-| `1`–`9`        | Jump to tab N                                       |
+| `Tab` / `S-Tab`| Cycle tabs (default order: Editor · Git · HTTP · Cloud · Notes · Settings · Files; `[ui] tabs` reorders) |
+| `1`–`9`        | Jump to tab N (N in the configured order)           |
 | `<leader> 1`–`9` | Jump to tab N — also from an editor buffer in normal mode |
 | `F3`           | Workspace search modal, from anywhere               |
 | `F4`           | Cross-app command palette (App / Tab / Chat entries), from anywhere |
@@ -86,15 +86,16 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 
 | Key  | Action                                                      |
 | ---- | ----------------------------------------------------------- |
-| `]`  | Cycle focused pane forward (sidebar → URL → req → resp)     |
-| `[`  | Cycle focused pane backward                                 |
+| `]`  | Next area (sidebar → request (URL bar on top) → response) - the only way between them |
+| `[`  | Previous area                                               |
+| arrows, `h` `j` `k` `l` | Move inside the focused area, never out of it |
 | `}` / `{` | Cycle the active request slot (multi-slot via swap-on-switch) |
 | `x`  | Close the active slot (last slot resets to default)         |
 | `s`  | Send request                                                |
 | `S`  | Save current request to its collection                      |
 | `A`  | New collection (prompt)                                     |
 | `v`  | New profile (prompt), used in this terminal                 |
-| `E`  | Focus the sidebar's Profiles view (`Enter` there uses one)  |
+| `E`  | Focus the sidebar's Profiles view (`Enter` there sets the app profile, `s` an HTTP-only one) |
 | `H` / `L` | (sidebar) Switch Collections / Profiles               |
 | `I`  | Import curl from clipboard                                  |
 | `Y`  | Yank the full URL to clipboard (`yy` chord works too)       |
@@ -106,7 +107,8 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | Key             | Action                                                |
 | --------------- | ----------------------------------------------------- |
 | `j` / `k` / `g` / `G` | Up · down · top · bottom (over flattened tree)  |
-| `Enter` / `l` / `o` | Collection: expand · Request: load               |
+| `Enter` / `l` / `Right` / `o` | Collection: expand · Request: load     |
+| `h` / `Left`    | Fold the open collection / folder, else the parent row |
 | `a`             | New request in cursor's collection                    |
 | `r`             | Rename                                                |
 | `dd`            | Delete (with confirm)                                 |
@@ -115,8 +117,9 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 
 | Key             | Action                                                |
 | --------------- | ----------------------------------------------------- |
-| `h` / `←`       | Focus method                                          |
-| `l` / `→`       | Focus URL field                                       |
+| `h` / `←`       | Focus method (the bar's left end)                     |
+| `l` / `→`       | Focus URL field (the right end)                       |
+| `j` / `↓`       | Down to the request pane                              |
 | `Space` / `m`   | Cycle method forward                                  |
 | `M`             | Cycle method back                                     |
 | `e` / `Enter`   | Edit URL                                              |
@@ -125,9 +128,10 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 
 | Key | Action                                                              |
 | --- | ------------------------------------------------------------------- |
-| `H` / `L` | Cycle request sub-tab (Params / Headers / Body / Auth / Vars / Scripts) |
+| `H` / `L`, `h` / `l`, `←` / `→`, `S-Tab` / `Tab` | Previous / next request sub-tab (Params / Headers / Body / Auth / Settings / Scripts / Assert) |
+| `k` / `↑` at the top | Up to the URL bar                             |
 
-### KV sub-tabs (Params, Headers, Vars)
+### KV sub-tabs (Params, Headers, a Form body)
 
 | Key             | Action                                                 |
 | --------------- | ------------------------------------------------------ |
@@ -135,7 +139,8 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `Space`         | Toggle the cursor row's enabled flag                   |
 | `a`             | Add a new row (drops into editing the key)             |
 | `dd`            | Delete the cursor row                                  |
-| `e` / `Enter`   | Edit the cursor row (key field first)                  |
+| `←` / `→`       | Key / value column; past either one, the sub-tab       |
+| `e` / `Enter`   | Edit the cell under the column cursor                  |
 | `Tab`           | (while editing) swap key ↔ value                       |
 | `Esc` / `Enter` | (while editing) commit and stop                        |
 
@@ -161,7 +166,8 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 
 | Key                        | Action                                  |
 | -------------------------- | --------------------------------------- |
-| `h` / `l` / `H` / `L`      | Cycle sub-tab (Body / Headers / Cookies / Logs) |
+| `H` / `L`, `Tab` / `S-Tab` | Cycle sub-tab (Body / Headers / Cookies / Logs) |
+| `h` / `l`, `←` / `→`       | (Body) Scroll sideways                  |
 
 ### WebSocket (when method = `WS`)
 
@@ -174,7 +180,7 @@ The response pane is replaced with a streaming transcript.
 | `Esc`           | Leave input mode                                        |
 | `x`             | Close the socket + dismiss the WS pane                 |
 
-## Editor tab (tab 3)
+## Editor tab (tab 1)
 
 `<leader>` defaults to `Space` — set in `[editor] leader`.
 
@@ -271,7 +277,7 @@ Notes). Bare keys only.
 
 Completion auto-triggers on identifier characters / `.` / `:` in insert mode.
 
-## Git tab (tab 4)
+## Git tab (tab 2)
 
 | Key                      | Action                                  |
 | ------------------------ | --------------------------------------- |
@@ -310,15 +316,18 @@ PR popup keys (after `H`):
 | `h` / `Backspace`    | Back (detail → list, threads → detail)       |
 | `q` / `Esc`          | Close                                        |
 
-## DB tab (tab 5)
+## DB view (inside the Notes tab, tab 5)
 
 Browser over the embedded LanceDB store + inline vector search, with
-delete / drop / compact ([db.md](db.md)).
+delete / drop / compact ([db.md](db.md)). `L` in the Notes tab shows
+it, `H` goes back; a footer row lists the keys for the pane in front.
 
 | Key                            | Action                                     |
 | ------------------------------ | ------------------------------------------ |
 | `j` / `k`                      | Move cursor in the focused column          |
 | `h` / `l` (or `Tab` / `S-Tab`) | Move focus between Trees / Entries / Detail |
+| `Enter`                        | Trees: open the table's entries; Entries: the detail |
+| `?` (`F1` in a prompt)         | Help: every DB key                         |
 | `g` / `G`                      | Top / bottom of the focused column         |
 | `R`                            | Re-discover trees                          |
 | `M`                            | Load more (next 200 keys, or 2× top-K in vector mode) |
@@ -329,10 +338,11 @@ delete / drop / compact ([db.md](db.md)).
 | `D`                            | Drop the focused table (type its name; config / profile tables refused) |
 | `C`                            | Compact the focused table                  |
 
-## Notes tab (tab 6)
+## Notes tab (tab 5)
 
 | Key             | Action                                          |
 | --------------- | ----------------------------------------------- |
+| `H` / `L`       | The Notes / DB view (named across the tab's top) |
 | `j` / `k` / `g` / `G` | Move list cursor                          |
 | `h` / `l` / `Tab` | Focus list / detail                          |
 | `n` / `e` / `d` | New / edit (vim-modal popup) / delete (`y/N`)  |

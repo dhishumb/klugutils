@@ -101,6 +101,15 @@ no-op.
   it; `Services::new` and `!reload` hand the result to
   `kludge_tab_api::overlay::set_background`. `DEFAULT_TOML` is an
   `r##"..."##` literal because this value contains `"#`.
+  `tabs` (default `DEFAULT_TABS`: `editor git http cloud notes settings
+  files`) is the tab bar's order. `UiConfig::tab_order()` resolves it:
+  names case-insensitive (`explorer` = `files`), each once, the listed
+  ones first, every unlisted one appended in default order;
+  `UiConfig::warnings()` (in `from_value`'s warnings) names unknown
+  entries and `db` (a view in Notes now). kludge-core's `order_tabs`
+  lays the built tabs out by it in `App::new_session`, skipping names
+  the build has no tab for - so it is read at session start, not on
+  `!reload`. Test: `ui_tabs_order_and_warnings`.
 - `[profiles]` — `active` (default `"local"`): the profile (`KEY=value`
   set) a **new** session starts on (`ProfilesConfig::starting_profile()`,
   empty = `local`; the field is `Config::profiles`). Read once per

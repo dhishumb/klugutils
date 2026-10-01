@@ -8,7 +8,7 @@
 //! ```text
 //! +- Collections | [Profiles] -------+
 //! |   local          0h 0e           |
-//! | * dev            2h 1e           |
+//! | *@ dev           2h 1e           |
 //! |   qa             0h 0e           |
 //! |+ profile: dev | active here ----+|
 //! ||- [http]  2 vars                ||
@@ -17,16 +17,23 @@
 //! ||- [env]  1 var                  ||
 //! ||  RUST_LOG  debug               ||
 //! |+--------------------------------+|
+//! |Enter app profile  s http only  =|
+//! |follow app  n new  l edit  [ ] le|
 //! +----------------------------------+
 //! ```
 //!
-//! List keys: `j/k g/G` move (refused while the grid has unsaved edits),
-//! `Enter` makes the profile this session's (`TabAction::SetProfile`),
-//! `l` / `Right` moves into the grid, `n` new. Grid keys are the shared
-//! grid's (`a`, `Enter`, `d`, `y`/`p`, `V`, `S`, `v`, `I`/`E`, `zc`/`zo`,
-//! `C`/`n`/`D`); `h` / `Left` / `Esc` go back to the list. Either focus:
-//! `w` saves the grid's edits (history kept by the store), `r` reverts
-//! them, `R` opens the raw `.env` text over the request / response panes.
+//! `@` marks the app profile, `*` an HTTP-only pin. List keys: `j/k g/G`
+//! move (refused while the grid has unsaved edits), `Enter` makes the
+//! profile this session's app profile (`TabAction::SetProfile`; HTTP
+//! follows unless pinned), `s` pins it as the HTTP profile only, `=`
+//! follows the app profile again, `l` / `Right` moves into the grid, `n`
+//! new, `Esc` back to Collections; `]` / `[` leave the sidebar like any
+//! area. A permanent footer (`PROFILES_FOOTER`) lists them. Grid keys
+//! are the shared grid's (`a`, `Enter`, `d`, `y`/`p`, `V`, `S`, `v`,
+//! `I`/`E`, `zc`/`zo`, `C`/`n`/`D`); `h` / `Left` / `Esc` go back to the
+//! list. Either focus: `w` saves the grid's edits (history kept by the
+//! store), `r` reverts them, `R` opens the raw `.env` text over the
+//! request / response panes.
 //!
 //! Store writes (save, new, clone, delete) go through the store on the
 //! key path like the tab's other KV writes; `.env` file reads and writes
@@ -49,6 +56,43 @@ use ratatui::{
 };
 
 use crate::{Env, HttpTab, Pane, StatusKind};
+
+/// The Profiles view's permanent key footer.
+pub(crate) const PROFILES_FOOTER: &str =
+    "Enter app profile  s http only  = follow app  n new  l edit  [ ] leave";
+
+/// `text` in rows of at most `width` columns, broken at its two-space
+/// gaps (a lone item wider than `width` is cut).
+pub(crate) fn footer_lines(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for item in text.split("  ") {
+        let need = if cur.is_empty() {
+            item.len()
+        } else {
+            cur.len() + 2 + item.len()
+        };
+        if need <= width || cur.is_empty() {
+            if !cur.is_empty() {
+                cur.push_str("  ");
+            }
+            cur.push_str(item);
+        } else {
+            rows.push(std::mem::take(&mut cur));
+            cur.push_str(item);
+        }
+    }
+    if !cur.is_empty() {
+        rows.push(cur);
+    }
+    for r in rows.iter_mut() {
+        if r.len() > width {
+            r.truncate(width);
+        }
+    }
+    rows
+}
 
 /// The sidebar's two views.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -280,9 +324,25 @@ impl HttpTab {
                     self.prof_focus = ProfFocus::Grid;
                 }
             }
-            // `Enter`: the HTTP profile only (`{{KEY}}`, cookies); it stops
-            // following the app profile until `=`.
+            // `Enter`: the app profile (tab bar, spawned env) - the
+            // shell's; HTTP follows it unless pinned.
             KeyCode::Enter => {
+                let Some(name) = self.envs.get(self.prof_cursor).map(|e| e.name.clone()) else {
+                    return true;
+                };
+                self.pending = Some(TabAction::SetProfile(name.clone()));
+                let tail = match &self.http_override {
+                    None => " (http follows)".to_string(),
+                    Some(p) => format!(" (http stays pinned to {p}: = follows)"),
+                };
+                self.set_status(
+                    format!("profile:{name} (this session){tail}"),
+                    StatusKind::Info,
+                );
+            }
+            // `s`: the HTTP profile only (`{{KEY}}`, cookies); it stops
+            // following the app profile until `=`.
+            KeyCode::Char('s') => {
                 let Some(name) = self.envs.get(self.prof_cursor).map(|e| e.name.clone()) else {
                     return true;
                 };
@@ -297,22 +357,6 @@ impl HttpTab {
                 };
                 self.set_status(msg, StatusKind::Info);
             }
-            // `p`: the app profile (tab bar, spawned env) - the shell's.
-            KeyCode::Char('p') => {
-                let Some(name) = self.envs.get(self.prof_cursor).map(|e| e.name.clone()) else {
-                    return true;
-                };
-                self.pending = Some(TabAction::SetProfile(name.clone()));
-                let tail = if self.http_override.is_none() {
-                    " (http follows)"
-                } else {
-                    ""
-                };
-                self.set_status(
-                    format!("profile:{name} (this session){tail}"),
-                    StatusKind::Info,
-                );
-            }
             KeyCode::Char('=') => {
                 self.set_http_profile(None);
                 let msg = format!(
@@ -321,6 +365,8 @@ impl HttpTab {
                 );
                 self.set_status(msg, StatusKind::Info);
             }
+            // `Esc` in the list: back to the Collections view.
+            KeyCode::Esc => self.toggle_side_view(),
             KeyCode::Char('n') => self.start_new_env(),
             _ => return false,
         }
@@ -554,7 +600,7 @@ impl HttpTab {
         self.prof_cursor = idx;
         self.sync_prof_grid();
         self.set_status(
-            format!("created profile {name} | Enter uses it here"),
+            format!("created profile {name} | Enter uses it here, s for http only"),
             StatusKind::Info,
         );
     }
@@ -573,7 +619,7 @@ impl HttpTab {
         self.resolve_active_env();
         self.sync_prof_grid();
         let note = if name == self.env_active {
-            " (still the HTTP profile here until Enter picks another)"
+            " (still the HTTP profile here until s pins another)"
         } else {
             ""
         };
@@ -684,6 +730,21 @@ impl HttpTab {
     /// The Profiles view inside the sidebar's border: the list, then the
     /// selected profile's grid.
     pub(crate) fn render_profiles(&mut self, frame: &mut Frame, area: Rect) {
+        // The permanent key footer: one line when the sidebar is wide
+        // enough, wrapped at its gaps otherwise.
+        let foot = footer_lines(PROFILES_FOOTER, area.width as usize);
+        let foot_h = (foot.len() as u16).min(area.height.saturating_sub(1));
+        let [area, foot_area] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(foot_h)]).areas(area);
+        let dim = Style::default().fg(Color::DarkGray);
+        frame.render_widget(
+            Paragraph::new(
+                foot.into_iter()
+                    .map(|l| Line::styled(l, dim))
+                    .collect::<Vec<_>>(),
+            ),
+            foot_area,
+        );
         if self.envs.is_empty() {
             let msg = if self.env_ready {
                 "(no profiles) | n creates one"
@@ -709,7 +770,9 @@ impl HttpTab {
             .skip(start)
             .take(list_h as usize)
             .map(|(i, e)| {
-                let http = if e.name == self.env_active { "*" } else { " " };
+                // `*`: pinned as the HTTP profile; `@`: the app profile.
+                let pinned = self.http_override.as_deref() == Some(e.name.as_str());
+                let http = if pinned { "*" } else { " " };
                 let app = if e.name == self.app_profile { "@" } else { " " };
                 let w = area.width as usize;
                 let counts = format!("{}h {}e", e.http.len(), e.env.len());

@@ -45,14 +45,13 @@ The name is on purpose.
 - [First 10 minutes (guided tour)](#first-10-minutes-guided-tour)
 - [The layout](#the-layout)
 - [Global keybindings](#global-keybindings)
-- [Tab 1 — Files](#tab-1--files)
-- [Tab 2 — HTTP](#tab-2--http)
-- [Tab 3 — Editor](#tab-3--editor)
-- [Tab 4 — Git](#tab-4--git)
-- [Tab 5 — DB](#tab-5--db)
-- [Tab 6 — Notes](#tab-6--notes)
-- [Tab 7 — Settings](#tab-7--settings)
-- [Tab 8 — Cloud](#tab-8--cloud)
+- [Tab 1 — Editor](#tab-1--editor)
+- [Tab 2 — Git](#tab-2--git)
+- [Tab 3 — HTTP](#tab-3--http)
+- [Tab 4 — Cloud](#tab-4--cloud)
+- [Tab 5 — Notes](#tab-5--notes) (with the DB view)
+- [Tab 6 — Settings](#tab-6--settings)
+- [Tab 7 — Files](#tab-7--files)
 - [The chat pane](#the-chat-pane)
 - [Inline terminal](#inline-terminal)
 - [System / process popup](#system--process-popup)
@@ -67,7 +66,8 @@ The name is on purpose.
 
 ## What you get
 
-A single binary with (eight tabs as of v1.0.0):
+A single binary with seven tabs (in the default order - `[ui] tabs`
+reorders them):
 
 - **Files tab** — three-pane explorer (parent / current / preview) with
   text/image/SVG preview, a modal in-place editor (LSP diagnostics
@@ -95,18 +95,16 @@ A single binary with (eight tabs as of v1.0.0):
   `p`/`s`/`f`/`d` + `J`/`K` reorder + `x` execute, `Y`/`N` for
   continue/abort). Full `gh` PR flow incl. review threads + replies
   (`H` → `t` → `r`).
-- **DB tab** — read-only browser for the embedded LanceDB (chunks,
-  meta, transcripts, workspaces, HTTP collections, notes, …) plus
-  an inline vector-search UI over the indexed code.
 - **Notes tab** — vector-searchable markdown notes with YAML-lite
   front-matter (`title` / `tags` / `pinned` / `category`).
   Inline image attachments via `i` (file path prompt) — images
   render at the position the markdown declares using a custom
   `kludge://image/<id>` URL scheme. `[[wiki-link]]` cross-references
   with `f` to follow. Filter by tag (`t`) or category (`C`).
-  Master-password unlock, grouped browse + search, tap to copy with
-  auto-clearing clipboard.
-  without leaving kludge.
+  Its second view (`L`) is the **DB browser** for the embedded
+  LanceDB (chunks, meta, transcripts, workspaces, HTTP collections,
+  notes, …) with row deletes, table drops and compaction, plus an
+  inline vector-search UI over the indexed code.
 - **Settings tab** — the config documents (`config`, `keymaps`,
   `debug`, `rules`, config overlays shown as `overlay:<name>`) as a
   property grid with types, folds, compact add forms, delete / yank /
@@ -371,7 +369,7 @@ The installer seeds nothing. The first server start creates:
 
 There is no config file. The config documents — `config`, `keymaps`,
 `debug`, `rules` and `profile:<name>` — are rows in `lance/`, each
-keeping its last 20 versions; edit them in the Settings tab (tab 7, or
+keeping its last 20 versions; edit them in the Settings tab (tab 6, or
 `kludge config edit [doc]`, which opens it when a server runs and
 `$EDITOR` otherwise), or `kludge config export [doc]` / `kludge config
 import <doc> <file>`, and `kludge config list` shows what's stored. A repo's own
@@ -417,7 +415,8 @@ Run this top-to-bottom; it exercises the most-used paths in every tab.
 cargo run --release
 ```
 
-You should land on the **Files** tab in the directory you launched from.
+You should land on the **Editor** tab (empty: no buffer is open yet);
+the **Files** tab is `7`, in the directory you launched from.
 Bottom of the screen has the chat pane. If the screen is blank, your
 terminal might be too narrow — kludge needs ~100 cols to be usable.
 
@@ -426,7 +425,7 @@ move around it, `/` searches, `q` dismisses it.
 
 ### 1. Files tab — browse, preview, search
 
-1. Use `j` / `k` to move the cursor in the middle pane.
+1. Press `7` for the Files tab. Use `j` / `k` to move the cursor in the middle pane.
 2. `l` (or `→`) to enter a directory. `h` (or `←`) to go up. The right
    pane previews whatever the cursor is on.
 3. Press `.` — hidden files toggle on/off.
@@ -441,7 +440,7 @@ move around it, `/` searches, `q` dismisses it.
 
 ### 2. Editor tab — splits & buffers
 
-1. Press `3` (or `Tab` until you reach Editor).
+1. Press `1` (or `Tab` until you reach Editor).
 2. `:e src/main.rs` (or any path) to open a buffer.
 3. `:vsp src/app.rs` to split vertically. `:sp` for horizontal.
 4. `<space> h` / `<space> l` to bounce between panes (`<space>` is
@@ -470,7 +469,7 @@ repos = ["~/source"]   # or wherever you keep code
 
 Then:
 
-1. Press `4`.
+1. Press `2`.
 2. `r` opens the repo dropdown — pick one. (Auto-rescan happens once
    per launch; press `r` again to refresh.)
 3. `S` to focus the Status pane. Stage with `s`, unstage with `u`,
@@ -517,7 +516,7 @@ jump to [Troubleshooting](#troubleshooting).
 
 ```
 +---------------------------------------------------+
-| [1 Files] [2 HTTP] [3 Editor] ... profile:local   |  tab bar
+| [1 Editor] [2 Git] [3 HTTP] ...  profile:local   |  tab bar
 +---------------------------------------------------+
 |                                                   |
 |             active tab body                       |
@@ -529,7 +528,7 @@ jump to [Troubleshooting](#troubleshooting).
 ```
 
 The tab bar's `profile:<name>` is this terminal's active profile (see
-[Tab 7 — Settings](#tab-7--settings)): what `{{KEY}}` resolves from in
+[Tab 6 — Settings](#tab-6--settings)): what `{{KEY}}` resolves from in
 the HTTP tab, and the environment (its `[env]` part) of what this
 terminal spawns. Each terminal has its own.
 
@@ -668,144 +667,7 @@ auto-workspace machinery carries the actual buffer set + split
 layout + cursors; the session blob just remembers which project
 to re-enter. Missing files are silently skipped on restore.
 
-## Tab 1 — Files
-
-Three panes: parent dir · current dir · preview of the selection. Text
-files preview with syntax highlighting, images render inline (where the
-terminal supports it), SVGs are rasterized, directories show their
-child listing.
-
-| Key            | Action                                  |
-| -------------- | --------------------------------------- |
-| `j` / `k`      | Cursor down / up                        |
-| `h` / `l`      | Up to parent / enter dir or open file   |
-| `g` / `G`      | Top / bottom                            |
-| `.`            | Toggle hidden files                     |
-| `R`            | Re-read directory                       |
-| `e` / `E`      | Open in `$EDITOR` / promote to Editor tab |
-| `o`            | Open in OS default app                  |
-| `Y`            | Copy path to system clipboard           |
-| `f` / `/`      | Fuzzy-find files / fuzzy-grep text      |
-| `y` / `x` / `p`| Yank / cut / paste                      |
-| `a` / `r`      | Add (`name/` for dir) / rename          |
-| `dd`           | Delete (with confirm)                   |
-
-Pressing `l` on a text file drops the right pane into a modal editor —
-`:w`, `:q`, `:wq`, `ZZ`, `ZQ`, `:open` (hand off to `$EDITOR`) all
-work. For real editing, prefer the Editor tab.
-
-### Things to test
-
-- [ ] Browse into a directory you know has lots of files; preview should
-      stay snappy.
-- [ ] Hover over a `.png`, `.jpg`, `.svg` — image renders in the
-      preview pane (terminals without inline-graphics support will show
-      a placeholder; that's expected, not a bug).
-- [ ] `dd` on an empty file or scratch dir; confirm the dialog, watch
-      it disappear.
-- [ ] Yank with `y` then `p` in a different directory.
-- [ ] `Y` on a file, then paste somewhere else — full path arrives.
-
-Detail: [`docs/guides/files.md`](docs/guides/files.md).
-
-## Tab 2 — HTTP
-
-A request builder: collection sidebar on the left, method + URL bar on
-top, tabs in the middle for params / headers / body / auth, response
-pane (status / headers / body) underneath. `]` / `[` (or `Right` /
-`Left`, `l` / `h`) move between the sidebar, the request and the
-response; `Tab` / `S-Tab` switch the sub-tabs of the request or response
-pane.
-
-**Request tabs.** `Enter` / `o` on a request opens it in a tab in the
-strip above the URL bar (or focuses the tab it is already in), up to
-12; `gt` / `gT` switch, `x` closes (asking when it has unsaved edits,
-marked `+`). The strip comes back in the next session started in the
-same directory.
-
-**Editors.** The body, GraphQL query and variables and the scripts open
-in kludge's vim buffer, the size of the request pane, highlighted as
-JSON / GraphQL / JavaScript / Python / by `Content-Type`: `=` re-indents
-JSON at 2 spaces, `:w` applies (a JSON body that doesn't parse is still
-applied and the status says where), `:q` / `Esc` close.
-
-**Response view.** `f` gives the response the whole tab. JSON is
-pretty-printed (key order kept) and folds with `za` / `zM` / `zR`; `/`
-searches the whole body (`n` / `N`, the count in the title); `y` copies
-the line (or a `V` selection), `Y` the body, `yh` the headers; `o`
-opens the body in the Editor tab as a scratch buffer, `s` saves it to a
-file. The view is windowed, so a 2 MB response scrolls like a small one.
-
-Body kinds: `None` / `Raw` / `JSON` / `Form` / `Multipart` / `GraphQL`.
-`t` / `T` cycles forward / backward.
-
-- **GraphQL** splits the body pane into query (top 2/3) + variables
-  JSON (bottom 1/3). `q` (or `Enter`) edits the query, `v` edits
-  the variables. Send auto-forces POST + `application/json` and
-  wraps the body as `{"query":..., "variables":...}` — the
-  method-picker selection stays put so flipping body kind doesn't
-  clobber it.
-- **WebSocket** — pick `WS` from the method picker. Send opens a
-  streaming session via `tokio-tungstenite` (rustls). Response pane
-  becomes a transcript (`> sent` / `< received` / `- system`).
-  Bottom input bar: `i` to type, `Enter` to send, `Esc` to leave
-  input mode, `x` to close the socket.
-
-Collections hold folders and requests. In the sidebar: `n` / `N` new
-request / folder, `c` clone, `r` rename, `m` move (a picker), `d`
-delete, `J` / `K` reorder, `y` / `p` copy a request into any
-collection, `v` the collection's vars (a grid under the tree).
-**Import** with `I` (or `kludge http import <path> [--link]`): a Bruno
-collection folder (its `environments/*.bru` into the same-named
-profiles' `[http]` part, existing keys kept), a Postman v2.1 export or
-an OpenAPI 3 file, detected by content. A Bruno folder can stay
-**linked**: `R` re-reads it (`refreshed <name>: +added ~updated
--removed`, your history kept), `[http] watch_linked = true` re-reads it
-when its files change, and kludge never writes into it - `X` exports a
-collection to a new Bruno folder.
-
-**Inheritance.** A collection and each folder carry auth, headers and
-vars their requests inherit: `e` on one in the tree edits them as
-`.bru` text (a Bruno folder's `collection.bru` / `folder.bru` import
-them). A request whose auth is `Inherit` uses the innermost folder's,
-else the collection's; inherited headers go out unless the request sets
-the same name; folder vars sit between the collection's and the
-profile's. The request pane shows what is inherited dimmed, `(from
-<folder>)`.
-
-**Checks and the runner.** The `Assert` sub-tab holds one check per
-line - `status == 200`, `time < 500ms`, `body.items[0].id exists`,
-`headers.x-id matches ^\d+$` - run with every response (the status line
-says `checks 3/4`). `Enter` on a folder or collection (then `y`) runs its
-requests in order and shows a pass / fail table with the total time;
-`Esc` cancels, `gr` reopens the results (the last 20 runs are kept).
-
-**cURL and response tools.** `yc` copies the request as a `curl` command
-(vars and secrets resolved); a `curl` pasted into the URL field fills
-the request, and `kludge http import --curl '<cmd>'` adds one to a
-`curl` collection. In the response: `.` narrows JSON to a path
-(`.data.items[0]`), `x` puts the value on the line into a profile var,
-`e` saves the response as a named example and `D` diffs the current one
-against it. Chunked and SSE bodies render as they arrive (an elapsed
-counter; `Esc` stops). A profile's `[http]` part can set `_timeout_ms`,
-`_redirects`, `_proxy` and `_tls_verify` for every request. Scripts stay
-external: `node` / `python3` from `$PATH`.
-
-Collections, history, and OAuth tokens persist into LanceDB under
-`http/*` tables. `{{KEY}}` resolves from the terminal's **HTTP
-profile** - its `[http]` part, then its `[env]` part - falling back to
-a `shared` profile, then the collection's vars. The HTTP profile
-follows the app profile (`profile:<name>` in the tab bar) unless you
-pin another: in the sidebar's **Profiles** view (`E` from anywhere, or
-`H` / `L` in the sidebar) `Enter` pins the HTTP profile (the tab bar
-then shows `profile:dev http:qa`), `p` sets the app profile, `=`
-follows again, and the grid below edits the vars - the same grid as the
-Settings tab; secrets show as `********`. See
-[`docs/guides/profiles.md`](docs/guides/profiles.md).
-
-Detail: [`docs/guides/http.md`](docs/guides/http.md).
-
-## Tab 3 — Editor
+## Tab 1 — Editor
 
 The canonical place to actually edit files. Multi-buffer, arbitrary
 recursive splits, modal editing (normal / insert / visual), LSP
@@ -964,7 +826,7 @@ code units (LSP) on every boundary, so source with non-BMP characters
 - [ ] `ciwfoo<Esc>`, then `w.` — the next word becomes `foo`; `u` twice
       undoes both.
 
-## Tab 4 — Git
+## Tab 2 — Git
 
 lazygit-flavored repo browser. Header shows the active repo and
 current branch; lazygit's shape below it: a left column stacking
@@ -1111,80 +973,150 @@ templating inside replies, hosted-issue browsing.
       `Enter` shows the detail; `c` opens `$EDITOR`, save → comment
       lands on the PR.
 
-## Tab 5 — DB
+## Tab 3 — HTTP
 
-A browser for the embedded LanceDB store, with the few writes that
-clean it up. Three columns: **Tables** (every named table on disk,
-with its row count and size on disk) · **Entries** (the rows in the
-focused table, paginated) · **Detail** (the value at the focused row,
-decoded).
+A request builder: collection sidebar on the left, method + URL bar on
+top, tabs in the middle for params / headers / body / auth, response
+pane (status / headers / body) underneath. `]` / `[` - and only they -
+move between the sidebar, the request and the response; arrows and `h`
+/ `j` / `k` / `l` move inside the area you are in (rows, the request's
+sub-tabs, a table's key / value column, the response sideways).
+`Tab` / `S-Tab` switch the sub-tabs of the request or response pane.
 
-The right-hand pane decodes JSON-shaped payloads pretty-printed;
-opaque binary blobs (e.g. attachment image bytes) render as
-`(binary, N bytes)` plus a small hex preview. New tables that get
-added later show up automatically with the same generic decoder —
-no config required.
+**Request tabs.** `Enter` / `o` on a request opens it in a tab in the
+strip above the URL bar (or focuses the tab it is already in), up to
+12; `gt` / `gT` switch, `x` closes (asking when it has unsaved edits,
+marked `+`). The strip comes back in the next session started in the
+same directory.
 
-| Key                  | Action                                          |
-| -------------------- | ----------------------------------------------- |
-| `j` / `k`            | Move cursor in the focused column               |
-| `h` / `l` (or `Tab` / `S-Tab`) | Move focus between Tables / Entries / Detail |
-| `g` / `G`            | Top / bottom of the focused column              |
-| `R`                  | Re-discover tables + reload the focused one     |
-| `M`                  | Load more (next 200 keys, or 2× top-K in vector mode) |
-| `/`                  | Inline filter on the focused table's keys (Esc cancels) |
-| `v`                  | Vector-search prompt (top-K cosine over indexed chunks) |
-| `Enter` (vector)     | Open the selected chunk's file in the Editor tab |
-| `d` (Entries)        | Delete the selected row (`y` confirms)          |
-| `D`                  | Drop the focused table: type its name (`y`/`n` when empty). `config/docs` and `env/profiles` are refused here |
-| `C`                  | Compact the focused table: merge files, prune old versions |
+**Editors.** The body, GraphQL query and variables and the scripts open
+in kludge's vim buffer, the size of the request pane, highlighted as
+JSON / GraphQL / JavaScript / Python / by `Content-Type`: `=` re-indents
+JSON at 2 spaces, `:w` applies (a JSON body that doesn't parse is still
+applied and the status says where), `:q` / `Esc` close.
 
-Every write runs off the render path. A LanceDB delete doesn't shrink
-anything on its own - the old versions keep the files - so `C` (or
-`kludge db compact`) is where the space comes back. The same from a
-shell:
+**Response view.** `f` gives the response the whole tab. JSON is
+pretty-printed (key order kept) and folds with `za` / `zM` / `zR`; `/`
+searches the whole body (`n` / `N`, the count in the title); `y` copies
+the line (or a `V` selection), `Y` the body, `yh` the headers; `o`
+opens the body in the Editor tab as a scratch buffer, `s` saves it to a
+file. The view is windowed, so a 2 MB response scrolls like a small one.
 
-| Command | Does |
-| ------- | ---- |
-| `kludge db list` | Tables, rows, size on disk; the total |
-| `kludge db delete <table> <key> [--prefix]` | Delete a row (or every row whose key starts with `<key>`) |
-| `kludge db drop <table> [--force]` | Drop a table; one with rows needs its name typed; `config/docs` / `env/profiles` need `--force` |
-| `kludge db compact [table]` | Compact one table, or all |
-| `kludge db clear-history [config\|profiles\|http] [--keep N]` | Keep the newest N (5) history rows per document / profile / of the HTTP log |
-| `kludge db clear-index` | Empty the coder index (`!index` rebuilds it) |
-| `kludge db vacuum` | Remove table directories with no readable version |
+Body kinds: `None` / `Raw` / `JSON` / `Form` / `Multipart` / `GraphQL`.
+`t` / `T` cycles forward / backward.
 
-Destructive commands print what they will do, then want `y` typed (a
-terminal) or `--yes` (a script). With a server running they run
-through it. Guide: [`docs/guides/db.md`](docs/guides/db.md).
+- **GraphQL** splits the body pane into query (top 2/3) + variables
+  JSON (bottom 1/3). `q` (or `Enter`) edits the query, `v` edits
+  the variables. Send auto-forces POST + `application/json` and
+  wraps the body as `{"query":..., "variables":...}` — the
+  method-picker selection stays put so flipping body kind doesn't
+  clobber it.
+- **WebSocket** — pick `WS` from the method picker. Send opens a
+  streaming session via `tokio-tungstenite` (rustls). Response pane
+  becomes a transcript (`> sent` / `< received` / `- system`).
+  Bottom input bar: `i` to type, `Enter` to send, `Esc` to leave
+  input mode, `x` to close the socket.
 
-### Vector search
+Collections hold folders and requests. In the sidebar: `n` / `N` new
+request / folder, `c` clone, `r` rename, `m` move (a picker), `d`
+delete, `J` / `K` reorder, `y` / `p` copy a request into any
+collection, `v` the collection's vars (a grid under the tree).
+**Import** with `I` (or `kludge http import <path> [--link]`): a Bruno
+collection folder (its `environments/*.bru` into the same-named
+profiles' `[http]` part, existing keys kept), a Postman v2.1 export or
+an OpenAPI 3 file, detected by content. A Bruno folder can stay
+**linked**: `R` re-reads it (`refreshed <name>: +added ~updated
+-removed`, your history kept), `[http] watch_linked = true` re-reads it
+when its files change, and kludge never writes into it - `X` exports a
+collection to a new Bruno folder.
 
-`v` opens an inline `vector>` prompt at the top of the entries column.
-Type a query, hit `Enter`, and the entries list flips to ranked chunk
-hits with score, path, line range. `M` doubles top-K and re-runs.
-`Esc` returns to plain browsing.
+**Inheritance.** A collection and each folder carry auth, headers and
+vars their requests inherit: `e` on one in the tree edits them as
+`.bru` text (a Bruno folder's `collection.bru` / `folder.bru` import
+them). A request whose auth is `Inherit` uses the innermost folder's,
+else the collection's; inherited headers go out unless the request sets
+the same name; folder vars sit between the collection's and the
+profile's. The request pane shows what is inherited dimmed, `(from
+<folder>)`.
 
-`Enter` on a hit fires `OpenInEditorTab` — the Editor tab opens (or
-focuses) the file. The chunk's repo-relative path is resolved to an
-absolute path by reading `repo_root` from the matching chunk record,
-so this works across repos as long as the index recorded them.
+**Checks and the runner.** The `Assert` sub-tab holds one check per
+line - `status == 200`, `time < 500ms`, `body.items[0].id exists`,
+`headers.x-id matches ^\d+$` - run with every response (the status line
+says `checks 3/4`). `Enter` on a folder or collection (then `y`) runs its
+requests in order and shows a pass / fail table with the total time;
+`Esc` cancels, `gr` reopens the results (the last 20 runs are kept).
 
-### Things to test
+**cURL and response tools.** `yc` copies the request as a `curl` command
+(vars and secrets resolved); a `curl` pasted into the URL field fills
+the request, and `kludge http import --curl '<cmd>'` adds one to a
+`curl` collection. In the response: `.` narrows JSON to a path
+(`.data.items[0]`), `x` puts the value on the line into a profile var,
+`e` saves the response as a named example and `D` diffs the current one
+against it. Chunked and SSE bodies render as they arrive (an elapsed
+counter; `Esc` stops). A profile's `[http]` part can set `_timeout_ms`,
+`_redirects`, `_proxy` and `_tls_verify` for every request. Scripts stay
+external: `node` / `python3` from `$PATH`.
 
-- [ ] Open the tab — Tables column should list `coder/index/{chunks,meta}`
-      after a `!index` run, plus `chat/transcripts` if you've saved any.
-- [ ] Move cursor in Entries — Detail should decode JSON payloads
-      pretty-printed; an image-attachment row under `notes/images`
-      should show a hex preview.
-- [ ] `v` → type `parse error handling` (or any query) → results
-      should populate within a second or two.
-- [ ] `Enter` on a vector hit → flips to the Editor tab with the file
-      open.
-- [ ] `M` in browse mode on a big table (e.g. `coder/index/chunks`) →
-      next 200 keys load.
+Collections, history, and OAuth tokens persist into LanceDB under
+`http/*` tables. `{{KEY}}` resolves from the terminal's **HTTP
+profile** - its `[http]` part, then its `[env]` part - falling back to
+a `shared` profile, then the collection's vars. The HTTP profile
+follows the app profile (`profile:<name>` in the tab bar) unless you
+pin another: in the sidebar's **Profiles** view (`E` from anywhere, or
+`H` / `L` in the sidebar) `Enter` sets the **app** profile, `s` pins
+an HTTP-only one (marked `*`; the tab bar then shows `profile:dev
+http:qa`), `=` follows again - the view's last line always lists these
+keys - and the grid below edits the vars - the same grid as the
+Settings tab; secrets show as `********`. See
+[`docs/guides/profiles.md`](docs/guides/profiles.md).
 
-## Tab 6 — Notes
+Detail: [`docs/guides/http.md`](docs/guides/http.md).
+
+## Tab 4 — Cloud
+
+Valkey, S3 and DynamoDB (addon, feature `tab-cloud`, default-on). Three
+views - `1` Valkey, `2` S3, `3` DynamoDB (or `]` / `[`; `<leader> N` still
+jumps tabs) - each a list on the left and the selected thing on the
+right, and a status row with the profile, region, credential state
+(`static` / `token 42m left` / `not configured`) and the last error.
+No AWS SDK: S3 and DynamoDB are signed HTTPS (SigV4, built in), Valkey
+is RESP over TCP / TLS. Full guide: [`docs/guides/cloud.md`](docs/guides/cloud.md).
+
+It reads the active profile's **env** part (the `http` part is the
+fallback for a key the env part lacks):
+
+| Key | For |
+| --- | --- |
+| `AWS_REGION` | every AWS call (also `AWS_DEFAULT_REGION`) |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | static credentials (the token is optional) |
+| `CLOUD_USER`, `CLOUD_PASSWORD` | the account login (temporary credentials; **not wired yet** - the tab says `account login flow not specified yet`) |
+| `VALKEY_URL` | `redis://[user:password@]host:6379[/db]`, `rediss://` for TLS - wins when set |
+| `VALKEY_HOST`, `VALKEY_PORT`, `VALKEY_USER` | ElastiCache IAM auth instead (a SigV4 token from the AWS credentials); `VALKEY_CACHE`, `VALKEY_SERVERLESS`, `VALKEY_TLS` optional |
+| `S3_ENDPOINT`, `DYNAMODB_ENDPOINT` | optional: MinIO / LocalStack / DynamoDB Local |
+
+Until the keys a view needs are set, it lists them instead.
+Credentials are fetched on a worker, cached in memory per terminal and
+profile, refreshed before they expire, and never written anywhere or
+shown.
+
+| Key            | Action                                  |
+| -------------- | --------------------------------------- |
+| `1` / `2` / `3`, `]` / `[` | Valkey / S3 / DynamoDB view   |
+| `j` / `k`, `g` / `G`, `PgDn` / `PgUp` | Move in the list, or scroll the detail |
+| `Enter` / `l`  | Open: a key; a bucket, prefix or object; a table or item |
+| `h` / `Esc`    | Back to the list; in the list, up a level |
+| `/`            | Filter (Valkey: the `SCAN MATCH` pattern; a bare word is `*word*`) |
+| `y`            | Copy the row, or the whole value from the detail |
+| `R` / `m`      | Re-read the level / the next page       |
+| `D` / `P`      | Delete / put (an S3 object from a local file, a DynamoDB item as JSON) - only with `[cloud] allow_writes = true`, and always `y/n` |
+
+S3 previews read the first 1 MB of an object; every list and body is
+drawn a window at a time, so a 10k-key scan scrolls as fast as ten.
+
+## Tab 5 — Notes
+
+Two views, named across the tab's top: **Notes** and the **DB**
+browser ([below](#the-db-view-l-in-the-notes-tab)); `H` / `L` switch.
 
 Vector-searchable markdown notebook. Notes are persisted as rows in
 the LanceDB `notes/items` table with payloads `{ title, body_md,
@@ -1240,7 +1172,88 @@ On chat startup, kludge runs a one-shot migration: any note with
 attachments but no body refs gets `![alt](kludge://image/<id>)`
 lines injected so existing image-only notes render correctly.
 
-## Tab 7 — Settings
+### The DB view (`L` in the Notes tab)
+
+The DB browser lives inside the Notes tab now: `Notes | DB` across
+the tab's top, `L` shows it, `H` comes back (they are letters while a
+prompt is typing). The bottom row always lists the keys that work from
+the pane in front, and `?` (`F1` while a prompt types) opens its help.
+
+A browser for the embedded LanceDB store, with the few writes that
+clean it up. Three columns: **Tables** (every named table on disk,
+with its row count and size on disk) · **Entries** (the rows in the
+focused table, paginated) · **Detail** (the value at the focused row,
+decoded).
+
+The right-hand pane decodes JSON-shaped payloads pretty-printed;
+opaque binary blobs (e.g. attachment image bytes) render as
+`(binary, N bytes)` plus a small hex preview. New tables that get
+added later show up automatically with the same generic decoder —
+no config required.
+
+| Key                  | Action                                          |
+| -------------------- | ----------------------------------------------- |
+| `j` / `k`            | Move cursor in the focused column               |
+| `h` / `l` (or `Tab` / `S-Tab`) | Move focus between Tables / Entries / Detail |
+| `Enter`              | Tables: open the table's entries; Entries: the row's detail |
+| `g` / `G`            | Top / bottom of the focused column              |
+| `R`                  | Re-discover tables + reload the focused one     |
+| `M`                  | Load more (next 200 keys, or 2× top-K in vector mode) |
+| `/`                  | Inline filter on the focused table's keys (Esc cancels) |
+| `v`                  | Vector-search prompt (top-K cosine over indexed chunks) |
+| `Enter` (vector)     | Open the selected chunk's file in the Editor tab |
+| `d` (Entries)        | Delete the selected row (`y` confirms)          |
+| `D`                  | Drop the focused table: type its name (`y`/`n` when empty). `config/docs` and `env/profiles` are refused here |
+| `C`                  | Compact the focused table: merge files, prune old versions |
+| `?` (`F1` in a prompt) | Help: every DB key                            |
+| `H` / `L`            | Back to Notes / the DB view                     |
+
+Every write runs off the render path. A LanceDB delete doesn't shrink
+anything on its own - the old versions keep the files - so `C` (or
+`kludge db compact`) is where the space comes back. The same from a
+shell:
+
+| Command | Does |
+| ------- | ---- |
+| `kludge db list` | Tables, rows, size on disk; the total |
+| `kludge db delete <table> <key> [--prefix]` | Delete a row (or every row whose key starts with `<key>`) |
+| `kludge db drop <table> [--force]` | Drop a table; one with rows needs its name typed; `config/docs` / `env/profiles` need `--force` |
+| `kludge db compact [table]` | Compact one table, or all |
+| `kludge db clear-history [config\|profiles\|http] [--keep N]` | Keep the newest N (5) history rows per document / profile / of the HTTP log |
+| `kludge db clear-index` | Empty the coder index (`!index` rebuilds it) |
+| `kludge db vacuum` | Remove table directories with no readable version |
+
+Destructive commands print what they will do, then want `y` typed (a
+terminal) or `--yes` (a script). With a server running they run
+through it. Guide: [`docs/guides/db.md`](docs/guides/db.md).
+
+#### Vector search
+
+`v` opens an inline `vector>` prompt at the top of the entries column.
+Type a query, hit `Enter`, and the entries list flips to ranked chunk
+hits with score, path, line range. `M` doubles top-K and re-runs.
+`Esc` returns to plain browsing.
+
+`Enter` on a hit fires `OpenInEditorTab` — the Editor tab opens (or
+focuses) the file. The chunk's repo-relative path is resolved to an
+absolute path by reading `repo_root` from the matching chunk record,
+so this works across repos as long as the index recorded them.
+
+#### Things to test
+
+- [ ] Open the view (Notes tab, `L`) — Tables column should list `coder/index/{chunks,meta}`
+      after a `!index` run, plus `chat/transcripts` if you've saved any.
+- [ ] Move cursor in Entries — Detail should decode JSON payloads
+      pretty-printed; an image-attachment row under `notes/images`
+      should show a hex preview.
+- [ ] `v` → type `parse error handling` (or any query) → results
+      should populate within a second or two.
+- [ ] `Enter` on a vector hit → flips to the Editor tab with the file
+      open.
+- [ ] `M` in browse mode on a big table (e.g. `coder/index/chunks`) →
+      next 200 keys load.
+
+## Tab 6 — Settings
 
 The config documents, edited in place (addon, feature `tab-settings`,
 default-on). Left: a tree of documents — `config`, `keymaps`, `debug`,
@@ -1315,46 +1328,45 @@ line. Guide: [`docs/guides/config.md`](docs/guides/config.md).
 
 
 
-## Tab 8 — Cloud
+## Tab 7 — Files
 
-Valkey, S3 and DynamoDB (addon, feature `tab-cloud`, default-on). Three
-views - `1` Valkey, `2` S3, `3` DynamoDB (or `]` / `[`; `<leader> N` still
-jumps tabs) - each a list on the left and the selected thing on the
-right, and a status row with the profile, region, credential state
-(`static` / `token 42m left` / `not configured`) and the last error.
-No AWS SDK: S3 and DynamoDB are signed HTTPS (SigV4, built in), Valkey
-is RESP over TCP / TLS. Full guide: [`docs/guides/cloud.md`](docs/guides/cloud.md).
-
-It reads the active profile's **env** part (the `http` part is the
-fallback for a key the env part lacks):
-
-| Key | For |
-| --- | --- |
-| `AWS_REGION` | every AWS call (also `AWS_DEFAULT_REGION`) |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | static credentials (the token is optional) |
-| `CLOUD_USER`, `CLOUD_PASSWORD` | the account login (temporary credentials; **not wired yet** - the tab says `account login flow not specified yet`) |
-| `VALKEY_URL` | `redis://[user:password@]host:6379[/db]`, `rediss://` for TLS - wins when set |
-| `VALKEY_HOST`, `VALKEY_PORT`, `VALKEY_USER` | ElastiCache IAM auth instead (a SigV4 token from the AWS credentials); `VALKEY_CACHE`, `VALKEY_SERVERLESS`, `VALKEY_TLS` optional |
-| `S3_ENDPOINT`, `DYNAMODB_ENDPOINT` | optional: MinIO / LocalStack / DynamoDB Local |
-
-Until the keys a view needs are set, it lists them instead.
-Credentials are fetched on a worker, cached in memory per terminal and
-profile, refreshed before they expire, and never written anywhere or
-shown.
+Three panes: parent dir · current dir · preview of the selection. Text
+files preview with syntax highlighting, images render inline (where the
+terminal supports it), SVGs are rasterized, directories show their
+child listing.
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
-| `1` / `2` / `3`, `]` / `[` | Valkey / S3 / DynamoDB view   |
-| `j` / `k`, `g` / `G`, `PgDn` / `PgUp` | Move in the list, or scroll the detail |
-| `Enter` / `l`  | Open: a key; a bucket, prefix or object; a table or item |
-| `h` / `Esc`    | Back to the list; in the list, up a level |
-| `/`            | Filter (Valkey: the `SCAN MATCH` pattern; a bare word is `*word*`) |
-| `y`            | Copy the row, or the whole value from the detail |
-| `R` / `m`      | Re-read the level / the next page       |
-| `D` / `P`      | Delete / put (an S3 object from a local file, a DynamoDB item as JSON) - only with `[cloud] allow_writes = true`, and always `y/n` |
+| `j` / `k`      | Cursor down / up                        |
+| `h` / `l`      | Up to parent / enter dir or open file   |
+| `g` / `G`      | Top / bottom                            |
+| `.`            | Toggle hidden files                     |
+| `R`            | Re-read directory                       |
+| `e` / `E`      | Open in `$EDITOR` / promote to Editor tab |
+| `o`            | Open in OS default app                  |
+| `Y`            | Copy path to system clipboard           |
+| `f` / `/`      | Fuzzy-find files / fuzzy-grep text      |
+| `y` / `x` / `p`| Yank / cut / paste                      |
+| `a` / `r`      | Add (`name/` for dir) / rename          |
+| `dd`           | Delete (with confirm)                   |
 
-S3 previews read the first 1 MB of an object; every list and body is
-drawn a window at a time, so a 10k-key scan scrolls as fast as ten.
+Pressing `l` on a text file drops the right pane into a modal editor —
+`:w`, `:q`, `:wq`, `ZZ`, `ZQ`, `:open` (hand off to `$EDITOR`) all
+work. For real editing, prefer the Editor tab.
+
+### Things to test
+
+- [ ] Browse into a directory you know has lots of files; preview should
+      stay snappy.
+- [ ] Hover over a `.png`, `.jpg`, `.svg` — image renders in the
+      preview pane (terminals without inline-graphics support will show
+      a placeholder; that's expected, not a bug).
+- [ ] `dd` on an empty file or scratch dir; confirm the dialog, watch
+      it disappear.
+- [ ] Yank with `y` then `p` in a different directory.
+- [ ] `Y` on a file, then paste somewhere else — full path arrives.
+
+Detail: [`docs/guides/files.md`](docs/guides/files.md).
 
 ## The chat pane
 
@@ -1581,9 +1593,9 @@ saved loads its built-in default. Sample `[[agents]]` / routing / rules snippets
 [`docs/guides/agents.md`](docs/guides/agents.md) and
 [`docs/guides/rules.md`](docs/guides/rules.md).
 
-To inspect what's actually persisted, jump to the **DB tab** (tab 5)
-inside kludge — it's a read-only LanceDB browser that discovers
-tables automatically.
+To inspect what's actually persisted, open the **DB view** inside
+kludge (the Notes tab, `5`, then `L`) — a LanceDB browser that
+discovers tables automatically.
 
 If kludge ever gets into a weird state, deleting `~/.kludge/lance/`
 is safe — you'll lose saved transcripts, named workspaces, notes,

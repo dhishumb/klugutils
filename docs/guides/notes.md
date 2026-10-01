@@ -10,6 +10,17 @@ in the body and as a backlinks footer in the detail pane.
 The Notes tab is an addon: compile gate `tab-notes` on
 `kludge-core` (default-on); drop with `--no-default-features`.
 
+## Two views: Notes | DB
+
+The tab's top row reads `Notes | DB   H / L switch`. `L` shows the
+**DB browser** (the embedded LanceDB's tables, rows, sizes, deletes and
+compaction - see [db.md](db.md#the-db-view-inside-the-notes-tab)) and
+`H` comes back to the notes. They are `H` / `L` (not `]` / `[`, which
+move between areas in the HTTP tab) and, like there, they only switch
+when nothing is being typed: in a filter, search or the editor they
+are letters. The DB view keeps its own keys, footer and `?` help. A
+build with `tab-notes` but not `tab-db` has no header and no DB view.
+
 ## Browse / edit
 
 | Key             | Action                                                  |
@@ -19,6 +30,7 @@ The Notes tab is an addon: compile gate `tab-notes` on
 | `e`             | Edit selected note                                       |
 | `d`             | Delete (`y/N` confirm)                                  |
 | `R`             | Reload from store                                       |
+| `H` / `L`       | The Notes / DB view                                      |
 | `/`             | Substring filter on title                               |
 | `t`             | Tag-filter prompt (substring on any tag)                |
 | `C`             | Category-filter prompt (slash-delimited path)           |

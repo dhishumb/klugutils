@@ -142,6 +142,9 @@ impl HttpTab {
                     }
                     self.sync_coll_vars();
                 }
+                // Inside the sidebar: never the tree's open, never a
+                // pane move (only `]` / `[` leave).
+                KeyCode::Char('l') | KeyCode::Right => {}
                 _ => return false,
             }
             return true;

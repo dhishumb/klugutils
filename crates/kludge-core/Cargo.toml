@@ -19,7 +19,9 @@ path = "src/main.rs"
 # build of just the core tabs (Explorer, Editor, Git).
 default = ["tab-http", "tab-db", "tab-notes", "tab-settings", "tab-cloud", "bundled-embeddings"]
 tab-http      = ["dep:kludge-tab-http"]
-tab-db        = ["dep:kludge-tab-db"]
+# The DB browser: the Notes tab's second view (`Notes | DB`), so it
+# brings the Notes tab with it.
+tab-db        = ["dep:kludge-tab-db", "tab-notes"]
 tab-notes     = ["dep:kludge-tab-notes"]
 tab-settings  = ["dep:kludge-tab-settings"]
 # Tab 8: Valkey / S3 / DynamoDB (no AWS SDK; SigV4 + RESP in-crate).

@@ -18,30 +18,34 @@ project. Update it when architecture, conventions, or planned tabs change.
 Build a single binary that bundles a growing set of terminal utilities behind
 one consistent interface:
 
-- **Tab 1 — File explorer.** Three-pane [yazi]-style layout: parent
-  directory · current directory · preview of the selection (file contents
-  for text, metadata for binary, child listing for directories). Browse,
-  preview, open, move/copy/delete files.
-- **Tab 2 — HTTP client.** [Bruno]-style layout: left sidebar with the
-  collection tree, top bar with method + URL + send, tabbed middle pane for
-  request params/headers/body/auth, and a response pane underneath showing
-  status/headers/body. Collections, history, and environments persisted in
-  the embedded [LanceDB].
-- **Tab 3 — Editor.** Vim-modal text editor (powered by a vendored `edtui`) with code folding,
+- **Tab 1 — Editor.** Vim-modal text editor (powered by a vendored `edtui`) with code folding,
   syntect highlighting, an LSP bridge for diagnostics, and a DAP bridge
   for step-debugging. Multi-buffer with arbitrary recursive splits.
   Inherits the host terminal's palette — no painted background.
-- **Tab 4 — Git.** lazygit-flavored browser: repo dropdown from
+- **Tab 2 — Git.** lazygit-flavored browser: repo dropdown from
   `[git] repos`, panes for branches / status / log, with PRs / stashes /
   a diff preview on the right; inline commit + push/pull + `gh` PR
   integration. `Enter` on a file, commit, PR or stash opens the
   full-tab review view (file list + collapsible in-process diffs,
   viewed marks, hunk / line staging).
-- **Tab 5 — DB.** Read-only browser over the embedded LanceDB plus
-  vector-search over the coder index.
-- **Tab 6 — Notes (addon).** Markdown notes persisted as rows in the
+- **Tab 3 — HTTP client.** [Bruno]-style layout: left sidebar with the
+  collection tree, top bar with method + URL + send, tabbed middle pane for
+  request params/headers/body/auth, and a response pane underneath showing
+  status/headers/body. Collections, history, and environments persisted in
+  the embedded [LanceDB].
+- **Tab 4 — Cloud (addon).** Valkey / S3 / DynamoDB browser over the
+  active profile's credentials (static keys, or an account login -
+  stubbed until specified), cached in memory per session. No AWS SDK:
+  SigV4 and RESP in-crate; clients behind traits with mocks. Read-only
+  unless `[cloud] allow_writes`; writes confirm.
+- **Tab 5 — Notes (addon).** Markdown notes persisted as rows in the
   `notes/items` vector table. Inline editor, vector search.
-- **Tab 7 — Settings (addon).** The config documents (`config`,
+  Its second view is the **DB browser** (`Notes | DB` across the top,
+  `H` / `L` switch): a read-only-by-default browser over the embedded
+  LanceDB (rows, sizes, delete / drop / compact) plus vector-search over
+  the coder index - the `kludge-tab-db` crate, embedded behind
+  `tab-db`; it is no longer a tab of its own.
+- **Tab 6 — Settings (addon).** The config documents (`config`,
   `keymaps`, `debug`, `rules`, and the config overlays stored as
   `profile:<name>`, shown as `overlay:<name>`) as a property grid over
   `toml_edit` (comments survive), a raw-TOML mode validated by the real
@@ -51,11 +55,14 @@ one consistent interface:
   shared profile grid (`kludge_tab_api::profile_grid`), which the HTTP
   tab's sidebar uses too. "Profile" means only these; config overlays
   are "overlays".
-- **Tab 8 — Cloud (addon).** Valkey / S3 / DynamoDB browser over the
-  active profile's credentials (static keys, or an account login -
-  stubbed until specified), cached in memory per session. No AWS SDK:
-  SigV4 and RESP in-crate; clients behind traits with mocks. Read-only
-  unless `[cloud] allow_writes`; writes confirm.
+- **Tab 7 — File explorer.** Three-pane [yazi]-style layout: parent
+  directory · current directory · preview of the selection (file contents
+  for text, metadata for binary, child listing for directories). Browse,
+  preview, open, move/copy/delete files.
+- **Tab order.** The default above is `[ui] tabs` (`editor git http
+  cloud notes settings files`); a config can reorder it, unlisted tabs
+  follow. Nothing may route by position: role-y routes go through the
+  `TabRole` map, the rest by name (`App::activate_named`).
 - **Bottom chat pane.** Always-on chat agent that routes to ollama /
   ACP-backed agents (claude / aider / copilot). Can dispatch typed
   commands to the active tab.
@@ -114,7 +121,7 @@ kludge-tab-explorer/     # core (files / yazi-style)
 kludge-tab-editor/       # core (multi-buffer + splits + LSP + breakpoints)
 kludge-tab-git/          # core (lazygit-flavored + gh PRs)
 kludge-tab-http/         # addon, feature `tab-http` (default-on)
-kludge-tab-db/           # addon, feature `tab-db` (default-on)
+kludge-tab-db/           # addon, feature `tab-db` (default-on; implies `tab-notes`) — the Notes tab's DB view
 kludge-tab-notes/        # addon, feature `tab-notes` (default-on)
 kludge-tab-settings/     # addon, feature `tab-settings` (default-on)
 kludge-tab-cloud/        # addon, feature `tab-cloud` (default-on) — Valkey / S3 / DynamoDB
@@ -123,7 +130,10 @@ vendor/edtui/            # edtui 0.11.3 (MIT) with KLUDGE-PATCH hunks — a work
 ```
 
 Addon tab crates are pulled in via `optional = true` deps on `kludge-core`,
-gated by `tab-http` / `tab-db` / `tab-notes` / `tab-settings` / `tab-cloud` features. Every crate lives
+gated by `tab-http` / `tab-db` / `tab-notes` / `tab-settings` / `tab-cloud` features
+(`tab-db` is the Notes tab's DB view: core hands a `DbTab` to
+`NotesTab::with_db_view` as a `Box<dyn Tab>`, so the Notes crate still
+never depends on the DB crate). Every crate lives
 in this repo — kludge has no cross-repo path dependencies, so it builds
 anywhere it's cloned. `cargo check
 -p kludge-core --no-default-features` produces a slim build of just the
@@ -173,8 +183,8 @@ are touched:
   `gh` PR flow
 - [`kludge-tab-http`](crates/kludge-tab-http/CLAUDE.md) — HTTP tab,
   GraphQL, WebSocket, collections / envs / OAuth
-- [`kludge-tab-db`](crates/kludge-tab-db/CLAUDE.md) — DB tab +
-  vector search
+- [`kludge-tab-db`](crates/kludge-tab-db/CLAUDE.md) — the DB view
+  (inside Notes) + vector search
 - [`kludge-tab-notes`](crates/kludge-tab-notes/CLAUDE.md) — Notes
   tab, backlinks, image attachments
 - [`kludge-tab-settings`](crates/kludge-tab-settings/CLAUDE.md) —
@@ -191,7 +201,7 @@ See `docs/ARCHITECTURE.md` for the module diagram and data flow.
 
 ```
 +-------------------------------------------------------------------------------+
-| [1 Files] [2 HTTP] [3 Editor] [4 Git] [5 DB] [6 Notes] [7 Settings] [8 Cloud] |  tab bar
+| [1 Editor] [2 Git] [3 HTTP] [4 Cloud] [5 Notes] [6 Settings] [7 Files]        |  tab bar
 +-------------------------------------------------------------------------------+
 |                                                                               |
 |             active tab body                                                   |
@@ -345,7 +355,7 @@ codec carries every modifier, and the `keymaps` document accepts `alt+` /
 | `<leader> ?`   | Same modal — the chord the editor answers too |
 | `q`            | Quit (when chat not focused)            |
 | `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input and doesn't `claims_tab_key()` — the HTTP tab claims it for its sub-tabs; use `<leader> N` / digits there) |
-| `1`..`9`       | Jump to tab N (when active tab doesn't capture input; the Cloud tab keeps `1`..`3` for its views - `Tab::claims_digit_key`) |
+| `1`..`9`       | Jump to tab N in the configured order (`[ui] tabs`; when active tab doesn't capture input; the Cloud tab keeps `1`..`3` for its views - `Tab::claims_digit_key`) |
 | `<leader> 1`..`9` | Jump to tab N — the shell's leader, or the editor's in normal mode |
 | `F4`           | Open the cross-app command palette (works from anywhere) |
 | `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere) |
@@ -416,8 +426,12 @@ See `.claude/skills/add-tab/SKILL.md` for the step-by-step. Short form:
    `members = ["crates/*"]`), then as a dep on `kludge-core`. For
    core tabs, dep is mandatory; for addons, make it `optional = true`
    and add a `tab-<name>` feature flag.
-4. Register the tab in `crates/kludge-core/src/app.rs::App::new`,
-   wrapped in `#[cfg(feature = "tab-<name>")]` if it's an addon.
+4. Register the tab in `crates/kludge-core/src/app.rs::App::new_session`
+   (`built.push(("<name>", ...))`), wrapped in
+   `#[cfg(feature = "tab-<name>")]` if it's an addon, and add `<name>` to
+   `kludge_config::DEFAULT_TABS` where it belongs in the default order
+   (`order_tabs` lays the tabs out by `[ui] tabs`). Never address a tab
+   by index - use its `TabRole` or its name.
 
 ## Working agreements for AI contributors
 

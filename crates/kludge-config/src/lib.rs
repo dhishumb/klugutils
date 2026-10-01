@@ -135,17 +135,79 @@ pub struct UiConfig {
     /// `"none"` (or empty) keeps overlays on the terminal's default
     /// background — see-through in a transparent terminal.
     pub overlay_background: String,
+    /// The tab bar's order, by tab name (case-insensitive): `editor`,
+    /// `git`, `http`, `cloud`, `notes`, `settings`, `files` (alias
+    /// `explorer`). Unknown names are ignored with a load warning; tabs
+    /// not listed follow in `DEFAULT_TABS` order. Read when a session
+    /// starts.
+    pub tabs: Vec<String>,
 }
+
+/// Default for `[ui] tabs`: every tab kludge knows, in the default order.
+pub const DEFAULT_TABS: [&str; 7] = [
+    "editor", "git", "http", "cloud", "notes", "settings", "files",
+];
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             overlay_background: DEFAULT_OVERLAY_BACKGROUND.into(),
+            tabs: DEFAULT_TABS.iter().map(|s| s.to_string()).collect(),
         }
     }
 }
 
+/// One `[ui] tabs` entry as a `DEFAULT_TABS` name, if it is one.
+fn canonical_tab(name: &str) -> Option<&'static str> {
+    let n = name.trim().to_ascii_lowercase();
+    if n == "explorer" {
+        return Some("files");
+    }
+    DEFAULT_TABS.iter().copied().find(|t| *t == n)
+}
+
 impl UiConfig {
+    /// `tabs` resolved: every `DEFAULT_TABS` name exactly once, the
+    /// listed ones first in their order, the rest after in the default
+    /// order. Unknown and repeated names are skipped (`warnings` says
+    /// which). A build without a tab just doesn't place it.
+    pub fn tab_order(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        for t in self.tabs.iter().filter_map(|n| canonical_tab(n)) {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        for t in DEFAULT_TABS {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    /// Complaints about `[ui]` values that parse but mean nothing.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for n in &self.tabs {
+            if canonical_tab(n).is_some() {
+                continue;
+            }
+            if n.trim().eq_ignore_ascii_case("db") {
+                out.push(
+                    "[ui] tabs: \"db\" is a view inside the Notes tab now (H / L there) - ignored"
+                        .into(),
+                );
+            } else {
+                out.push(format!(
+                    "[ui] tabs: unknown tab \"{n}\" ignored (known: {})",
+                    DEFAULT_TABS.join(", ")
+                ));
+            }
+        }
+        out
+    }
+
     /// `overlay_background` as RGB; `None` for `"none"`, empty, or an
     /// unparseable value.
     pub fn overlay_rgb(&self) -> Option<(u8, u8, u8)> {
@@ -1345,6 +1407,11 @@ ask_agent = ""
 # whatever is behind the window bleed through its text. Hex colour
 # "#rrggbb", or "none" to keep overlays transparent.
 overlay_background = "#141620"
+# The tab bar's order (and so the digit keys). Names are case-insensitive:
+# editor, git, http, cloud, notes, settings, files. Tabs left out follow
+# in this default order; a tab missing from the build is skipped. The DB
+# browser is a view inside Notes (H / L there). Applies to new sessions.
+tabs = ["editor", "git", "http", "cloud", "notes", "settings", "files"]
 
 # Profiles: named KEY=value sets in two parts - [http] (the HTTP tab's
 # {{KEY}}: base URLs, tokens) and [env] (exported to what the session
@@ -1451,6 +1518,7 @@ impl Config {
             .try_into()
             .map_err(|e: toml::de::Error| e.to_string())?;
         warnings.extend(cfg.editor.warnings());
+        warnings.extend(cfg.ui.warnings());
         Ok((cfg, warnings))
     }
 
@@ -1557,6 +1625,40 @@ mod tests {
 
     fn no_profiles(_: &str) -> Result<Option<String>, String> {
         Ok(None)
+    }
+
+    /// `[ui] tabs`: the default order; a custom one (case-insensitive,
+    /// `explorer` = `files`), the rest appended in default order;
+    /// unknown names and `db` warned about and skipped.
+    #[test]
+    fn ui_tabs_order_and_warnings() {
+        let cfg = Config::default();
+        assert_eq!(cfg.ui.tab_order(), DEFAULT_TABS.to_vec());
+        let (d, _) = Config::load_from(DEFAULT_TOML, &no_profiles);
+        assert_eq!(d.ui.tab_order(), DEFAULT_TABS.to_vec());
+
+        let base = "[ui]\ntabs = [\"Files\", \"GIT\", \"nope\", \"db\", \"git\", \"Explorer\"]\n";
+        let (cfg, warn) = Config::load_from(base, &no_profiles);
+        assert_eq!(
+            cfg.ui.tab_order(),
+            vec![
+                "files", "git", "editor", "http", "cloud", "notes", "settings"
+            ]
+        );
+        let warn = warn.unwrap();
+        assert!(warn.contains("unknown tab \"nope\" ignored"), "{warn}");
+        assert!(
+            warn.contains("\"db\" is a view inside the Notes tab"),
+            "{warn}"
+        );
+
+        let (cfg, warn) = Config::load_from("[ui]\ntabs = []\n", &no_profiles);
+        assert_eq!(warn, None);
+        assert_eq!(
+            cfg.ui.tab_order(),
+            DEFAULT_TABS.to_vec(),
+            "empty: the default"
+        );
     }
 
     /// Plan test 3 (config half): the built-in default text parses to the

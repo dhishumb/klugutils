@@ -1,12 +1,12 @@
-# Settings tab (tab 7)
+# Settings tab (tab 6)
 
 The Settings tab edits kludge's config documents in place: the same
 `config`, `keymaps`, `debug`, `rules` and config-overlay documents
 (stored as `profile:<name>`, shown as `overlay:<name>`) that live in the
 database since v3.8 (see [config.md](config.md)) - and the profiles,
 the `KEY=value` sets (see [profiles.md](profiles.md)).
-Open it with `7` (or `<leader> 7`, or `Tab 7: Settings` in the `F4`
-palette), or from a shell with `kludge config edit` while a server is
+Open it with `6` in the default order (`[ui] tabs` moves it; or
+`<leader> 6`, or `Tab 6: Settings` in the `F4` palette), or from a shell with `kludge config edit` while a server is
 running.
 
 It is an addon: compile gate `tab-settings` on `kludge-core`

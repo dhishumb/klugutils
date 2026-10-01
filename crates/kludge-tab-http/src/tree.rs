@@ -314,6 +314,56 @@ impl HttpTab {
         }
     }
 
+    /// `h` / `Left` in the tree: fold the open collection / folder under
+    /// the cursor, else move to the row's parent (a folder or the
+    /// collection). A folded collection is the left edge.
+    pub(crate) fn tree_left(&mut self) {
+        let Some(row) = self.cursor_row() else {
+            return;
+        };
+        let (col, parent) = match row {
+            SidebarRow::Collection { col } => {
+                if let Some(e) = self.expanded.get_mut(col).filter(|e| **e) {
+                    *e = false;
+                }
+                return;
+            }
+            SidebarRow::Folder { col, folder } => {
+                let Some(c) = self.collections.get(col) else {
+                    return;
+                };
+                let Some(f) = c.folders.get(folder) else {
+                    return;
+                };
+                let k = (c.name.clone(), f.clone());
+                if !self.tree.collapsed.contains(&k) {
+                    self.tree.collapsed.insert(k);
+                    return;
+                }
+                (col, parent_of(f).to_string())
+            }
+            SidebarRow::Request { col, req } => {
+                let Some(r) = self.collections.get(col).and_then(|c| c.requests.get(req)) else {
+                    return;
+                };
+                (col, r.folder.clone())
+            }
+        };
+        let rows = self.tree_rows();
+        let target = rows.iter().position(|r| match *r {
+            SidebarRow::Collection { col: c } => c == col && parent.is_empty(),
+            SidebarRow::Folder { col: c, folder } => {
+                c == col
+                    && !parent.is_empty()
+                    && self.collections[c].folders.get(folder) == Some(&parent)
+            }
+            SidebarRow::Request { .. } => false,
+        });
+        if let Some(i) = target {
+            self.sidebar_cursor = i;
+        }
+    }
+
     /// Put the cursor on request `req` of `col`, unfolding its way there.
     pub(crate) fn select_req(&mut self, col: usize, req: usize) {
         let Some(c) = self.collections.get(col) else {

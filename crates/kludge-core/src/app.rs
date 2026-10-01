@@ -261,6 +261,23 @@ fn build_agent_registry() -> kludge_agents::AgentRegistry {
     registry
 }
 
+/// `built` (each tab under its `[ui] tabs` name) laid out in `order`
+/// (`UiConfig::tab_order`: every known name once). A name this build
+/// has no tab for is skipped; a built tab `order` misses goes last.
+fn order_tabs(
+    mut built: Vec<(&'static str, Box<dyn Tab>)>,
+    order: &[&'static str],
+) -> Vec<Box<dyn Tab>> {
+    let mut tabs = Vec::with_capacity(built.len());
+    for name in order {
+        if let Some(i) = built.iter().position(|(n, _)| n == name) {
+            tabs.push(built.remove(i).1);
+        }
+    }
+    tabs.extend(built.into_iter().map(|(_, t)| t));
+    tabs
+}
+
 /// The shared handles a session's search modal needs, with the
 /// session's own `ctx` (agents run where *this* terminal is).
 pub(crate) fn search_deps(s: &Services, ctx: SessionCtx) -> SearchDeps {
@@ -424,67 +441,91 @@ impl App {
         // parsed config it's built from is shared.
         let dap = Arc::new(DapManager::new(rt.clone(), hub.debug()));
 
-        let mut tabs: Vec<Box<dyn Tab>> = Vec::new();
+        // Each tab under its `[ui] tabs` name; `order_tabs` lays them
+        // out in the configured order (a tab this build lacks is just
+        // absent). Every route to a tab goes by role or name, never by
+        // position, so any order works.
+        let mut built: Vec<(&'static str, Box<dyn Tab>)> = Vec::new();
         // Notes tab also needs the picker for image attachments. Clone
         // is cheap — Picker is just a capability snapshot, not a live
         // protocol stream.
+        #[cfg(feature = "tab-notes")]
         let notes_picker = picker.clone();
-        tabs.push(Box::new(ExplorerTab::new(
-            picker,
-            lsp.clone(),
-            ctx.clone(),
-            docs.clone(),
-        )));
+        built.push((
+            "files",
+            Box::new(ExplorerTab::new(
+                picker,
+                lsp.clone(),
+                ctx.clone(),
+                docs.clone(),
+            )),
+        ));
         #[cfg(feature = "tab-http")]
         {
             let mut http = HttpTab::new(kv.clone(), rt.clone(), &ctx);
             // `[http] watch_linked`; reloads arrive via `config_changed`.
             http.config_changed(&config);
-            tabs.push(Box::new(http));
+            built.push(("http", Box::new(http)));
         }
-        tabs.push(Box::new(EditorTab::new(
-            lsp,
-            config.clone(),
-            kv.clone(),
-            Some(dap.clone()),
-            ctx.clone(),
-            docs.clone(),
-        )));
-        tabs.push(Box::new(GitTab::new(
-            rt.clone(),
-            config.clone(),
-            ctx.clone(),
-            kv.clone(),
-        )));
-        #[cfg(feature = "tab-db")]
-        tabs.push(Box::new(DbTab::new(kv.clone(), index.clone(), rt.clone())));
+        built.push((
+            "editor",
+            Box::new(EditorTab::new(
+                lsp,
+                config.clone(),
+                kv.clone(),
+                Some(dap.clone()),
+                ctx.clone(),
+                docs.clone(),
+            )),
+        ));
+        built.push((
+            "git",
+            Box::new(GitTab::new(
+                rt.clone(),
+                config.clone(),
+                ctx.clone(),
+                kv.clone(),
+            )),
+        ));
+        // Notes, with the DB browser as its second view (`Notes | DB`,
+        // `H` / `L`) when `tab-db` is on.
         #[cfg(feature = "tab-notes")]
-        tabs.push(Box::new(NotesTab::new(
-            kv.clone(),
-            vec.clone(),
-            embed_client.clone(),
-            rt.clone(),
-            notes_picker,
-        )));
+        {
+            let notes = NotesTab::new(
+                kv.clone(),
+                vec.clone(),
+                embed_client.clone(),
+                rt.clone(),
+                notes_picker,
+            );
+            #[cfg(feature = "tab-db")]
+            let notes =
+                notes.with_db_view(Box::new(DbTab::new(kv.clone(), index.clone(), rt.clone())));
+            built.push(("notes", Box::new(notes)));
+        }
         // The config documents. The keymap / rules parsers live here in
         // core, so the tab gets the hub's validator and defaults.
         #[cfg(feature = "tab-settings")]
-        tabs.push(Box::new(SettingsTab::new(
-            kv.clone(),
-            DocSchema {
-                validate: crate::config_hub::validate,
-                default_text: crate::config_hub::default_text,
-            },
-            &ctx,
-        )));
-        // Tab 8: Valkey / S3 / DynamoDB. No I/O until it is in front;
+        built.push((
+            "settings",
+            Box::new(SettingsTab::new(
+                kv.clone(),
+                DocSchema {
+                    validate: crate::config_hub::validate,
+                    default_text: crate::config_hub::default_text,
+                },
+                &ctx,
+            )),
+        ));
+        // Valkey / S3 / DynamoDB. No I/O until it is in front;
         // `[cloud] allow_writes` arrives via `config_changed`.
         #[cfg(feature = "tab-cloud")]
         {
             let mut cloud = CloudTab::new(kv.clone(), rt.clone(), &ctx);
             cloud.config_changed(&config);
-            tabs.push(Box::new(cloud));
+            built.push(("cloud", Box::new(cloud)));
         }
+        let mut tabs = order_tabs(built, &config.ui.tab_order());
         // Every tab learns the session's starting profile before the
         // first key (the HTTP tab loads its vars from it).
         let profile_active = config.profiles.starting_profile().to_string();
@@ -2979,6 +3020,7 @@ mod search_tests {
         std::fs::write(&file, body).unwrap();
         let mut app = test_app(test_services(), dir.clone());
         let ed = *app.roles.get(&TabRole::Editor).expect("editor tab");
+        app.active = app.roles[&TabRole::Explorer];
         assert_ne!(app.active, ed);
         app.open_at(OpenTarget {
             path: file.clone(),
@@ -3138,10 +3180,11 @@ mod search_tests {
     fn leader_digit_jumps_tabs_from_the_files_tab() {
         let dir = crate::search::test_dir("ldigit");
         let mut app = test_app(test_services(), dir.clone());
-        app.active = 0;
-        assert!(!app.tabs[0].captures_input());
+        let files = app.roles[&TabRole::Explorer];
+        app.active = files;
+        assert!(!app.tabs[files].captures_input());
         press(&mut app, KeyCode::Char('3'), KeyModifiers::ALT);
-        assert_eq!(app.active, 0, "Alt+3 is not a kludge binding");
+        assert_eq!(app.active, files, "Alt+3 is not a kludge binding");
         press(&mut app, KeyCode::Char(' '), NONE);
         press(&mut app, KeyCode::Char('3'), NONE);
         assert_eq!(app.active, 2);
@@ -3466,7 +3509,7 @@ mod glyph_guard_tests {
 
         // The Git tab reached from the Files tab, the way a user does.
         if has_git && let Some(&git) = app.roles.get(&TabRole::Git) {
-            app.active = 0;
+            app.active = app.roles[&TabRole::Explorer];
             press(&mut app, KeyCode::Char(char::from(b'1' + git as u8)), NONE);
             // Let the async refresh land so the panes show real
             // branches / status, not the loading placeholders.
@@ -3591,6 +3634,8 @@ mod glyph_guard_tests {
             app.active = notes;
             press(&mut app, KeyCode::Char('R'), NONE);
             let buf = settle(&mut app, 3, |t| t.contains("Guard note"));
+            #[cfg(feature = "tab-db")]
+            assert!(screen_text(&buf).contains(" Notes | DB   H / L switch"));
             out.push(("notes:note".into(), buf));
             press(&mut app, KeyCode::Char('e'), NONE);
             out.push(("notes:editor".into(), settle(&mut app, 1, |_| true)));
@@ -3598,12 +3643,21 @@ mod glyph_guard_tests {
             type_str(&mut app, ":q!\n");
         }
 
-        // DB: re-discover (the HTTP / Notes steps created tables), then
-        // the Entries pane on the first table and its Detail pane.
-        if let Some(db) = tab_named(&app, "DB") {
-            app.active = db;
+        // DB, the Notes tab's second view (`L`): re-discover (the HTTP /
+        // Notes steps created tables), then the Entries pane on the first
+        // table and its Detail pane.
+        #[cfg(feature = "tab-db")]
+        if let Some(notes) = tab_named(&app, "Notes") {
+            app.active = notes;
+            press(&mut app, KeyCode::Char('L'), NONE);
             press(&mut app, KeyCode::Char('R'), NONE);
-            let _ = settle(&mut app, 3, |t| t.contains("items ("));
+            let buf = settle(&mut app, 3, |t| t.contains("items ("));
+            let t = screen_text(&buf);
+            assert!(
+                t.contains("Notes | DB") && t.contains("j/k move  Enter open  D drop"),
+                "the header and the tables footer: {t}"
+            );
+            out.push(("db:tables-footer".into(), buf));
             press(&mut app, KeyCode::Char('l'), NONE);
             out.push(("db:entries".into(), settle(&mut app, 2, |_| true)));
             // `d` on the selected row: its y/n confirm (cancelled). The
@@ -3637,6 +3691,18 @@ mod glyph_guard_tests {
             );
             out.push(("db:drop-name-form".into(), buf));
             press(&mut app, KeyCode::Esc, NONE);
+            // The filter prompt: its footer names F1, which opens help
+            // even though the prompt takes `?`.
+            press(&mut app, KeyCode::Char('/'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("Esc cancel  F1 help"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("db:filter-footer".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            press(&mut app, KeyCode::Char('H'), NONE);
         }
 
         // Settings: the property grid on `config`, raw mode, and history
@@ -3792,7 +3858,7 @@ mod glyph_guard_tests {
             // The HTTP profile pinned to another one: the sidebar title and
             // the tab bar say so.
             press(&mut app, KeyCode::Char('j'), NONE);
-            press(&mut app, KeyCode::Enter, NONE);
+            press(&mut app, KeyCode::Char('s'), NONE);
             let buf = snapshot(&mut app, W, H);
             let t = screen_text(&buf);
             assert!(
@@ -4004,10 +4070,19 @@ mod glyph_guard_tests {
                 mocks
             };
             app.active = cloud;
-            // Eight tabs fit the bar at 120 columns (the wordmark yields).
+            // The default order fits the bar at 120 columns: Editor
+            // first, Files last, no DB tab (it is a view in Notes).
             let bar = row_text(&snapshot(&mut app, W, H), 0);
+            let at = |s: &str| bar.find(s).unwrap_or_else(|| panic!("{s} in {bar}"));
             assert!(
-                bar.contains(" 8 Cloud ") && bar.contains("profile:"),
+                at(" 1 Editor ") < at(" 2 Git ")
+                    && at(" 2 Git ") < at(" 3 HTTP ")
+                    && at(" 3 HTTP ") < at(" 4 Cloud ")
+                    && at(" 4 Cloud ") < at(" 5 Notes ")
+                    && at(" 5 Notes ") < at(" 6 Settings ")
+                    && at(" 6 Settings ") < at(" 7 Explorer ")
+                    && !bar.contains(" DB ")
+                    && bar.contains("profile:"),
                 "{bar}"
             );
             install(&mut app, CloudEnv::new("guard", vec![], vec![]), false);
@@ -4101,7 +4176,9 @@ mod glyph_guard_tests {
             }
         }
 
-        app.active = 0;
+        // The shell keys below (F1, F4, F3, `~`) from the Files tab, by
+        // role: the first tab is the Editor now.
+        app.active = app.roles[&TabRole::Explorer];
         press(&mut app, KeyCode::F(1), NONE);
         assert!(app.help.is_some(), "F1 opens help");
         out.push(("help".into(), snapshot(&mut app, W, H)));
@@ -4398,7 +4475,7 @@ mod follow_root_tests {
         fake_repo(&dir);
         let mut app = test_app(test_services(), dir.clone());
         let git = *app.roles.get(&TabRole::Git).unwrap();
-        app.active = 0;
+        app.active = app.roles[&TabRole::Explorer];
         press(&mut app, KeyCode::Char(char::from(b'1' + git as u8)), NONE);
         assert_eq!(app.active, git);
         let followed = git_root(&app).expect("Git follows the Files cwd");
@@ -4443,7 +4520,7 @@ mod follow_root_tests {
 
         let mut app = test_app(test_services(), dir.clone());
         let git_tab = *app.roles.get(&TabRole::Git).unwrap();
-        app.active = 0;
+        app.active = app.roles[&TabRole::Explorer];
         // Quiet baseline, so a `true` below can only be the Git tab's.
         assert!(!app.poll_async(), "nothing else owes a redraw");
         press(
@@ -5483,8 +5560,8 @@ mod env_tests {
     }
 
     /// `E` in the HTTP tab: the sidebar's Profiles view lists the store's
-    /// profiles. `Enter` pins session A's HTTP profile only (the tab bar
-    /// says `http:<name>`), `p` sets A's app profile; B sees neither.
+    /// profiles. `s` pins session A's HTTP profile only (the tab bar
+    /// says `http:<name>`), `Enter` sets A's app profile; B sees neither.
     #[cfg(feature = "tab-http")]
     #[test]
     fn the_http_sidebar_sets_the_session_profile() {
@@ -5508,12 +5585,16 @@ mod env_tests {
                 .collect()
         };
         assert!(
-            text.contains("Profiles (http: follows app)") && text.contains("*@ local"),
+            text.contains("Profiles (http: follows app)") && text.contains(" @ local"),
             "{text}"
+        );
+        assert!(
+            text.contains("Enter app profile") && text.contains("s http only"),
+            "the footer: {text}"
         );
         // local dev qa prod sandbox shared -> dev: the HTTP profile only.
         press(&mut a, KeyCode::Char('j'), KeyModifiers::NONE);
-        press(&mut a, KeyCode::Enter, KeyModifiers::NONE);
+        press(&mut a, KeyCode::Char('s'), KeyModifiers::NONE);
         assert!(a.tabs[a.active].take_pending_action().is_none());
         assert_eq!(a.profile_active, "local");
         let ta = tab_bar(&mut a);
@@ -5526,10 +5607,10 @@ mod env_tests {
             "{tb}"
         );
         assert_eq!(http_resolve(&mut b, "{{DB_URL}}"), "postgres://local-db");
-        // `=` re-links, `p` sets the app profile; both move.
+        // `=` re-links, `Enter` sets the app profile; both move.
         press(&mut a, KeyCode::Char('='), KeyModifiers::NONE);
         assert!(!tab_bar(&mut a).contains("http:"));
-        press(&mut a, KeyCode::Char('p'), KeyModifiers::NONE);
+        press(&mut a, KeyCode::Enter, KeyModifiers::NONE);
         let action = a.tabs[a.active].take_pending_action().expect("SetProfile");
         a.perform_action(action, &mut NoTty).unwrap();
         assert_eq!(a.profile_active, "dev");
@@ -5666,11 +5747,6 @@ mod cloud_tests {
         let dir = crate::search::test_dir("cloud-digits");
         let mut a = test_app(test_services(), dir.clone());
         let cloud = a.tabs.iter().position(|t| t.name() == "Cloud").unwrap();
-        assert_eq!(
-            cloud,
-            a.tabs.len() - 1,
-            "Cloud is the last tab (8 in the default build)"
-        );
         a.activate(cloud);
         press(&mut a, KeyCode::Char('2'), KeyModifiers::NONE);
         assert_eq!(a.active, cloud, "2 is the S3 view here");
@@ -5678,11 +5754,261 @@ mod cloud_tests {
         press(&mut a, KeyCode::Char('1'), KeyModifiers::NONE);
         assert_eq!(a.active, 0, "<leader> 1 still jumps");
         a.activate(cloud);
-        press(&mut a, KeyCode::Char('4'), KeyModifiers::NONE);
-        assert_eq!(a.active, 3, "4 is not a Cloud view: the tab jump");
+        press(&mut a, KeyCode::Char('5'), KeyModifiers::NONE);
+        assert_eq!(a.active, 4, "5 is not a Cloud view: the tab jump");
         // Elsewhere digits jump as before.
         press(&mut a, KeyCode::Char('1'), KeyModifiers::NONE);
         assert_eq!(a.active, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tab_order_tests {
+    use super::test_support::*;
+    use super::*;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+
+    fn names(app: &App) -> Vec<&str> {
+        app.tabs.iter().map(|t| t.name()).collect()
+    }
+
+    fn with_tabs(order: &[&str]) -> Config {
+        let mut c = Config::default();
+        c.ui.tabs = order.iter().map(|s| s.to_string()).collect();
+        c
+    }
+
+    fn text(app: &mut App) -> String {
+        let buf = snapshot(app, 160, 40);
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    /// The default order: Editor, Git, HTTP, Cloud, Notes, Settings,
+    /// Files - no DB tab of its own; the tab bar and the digits follow.
+    #[cfg(all(
+        feature = "tab-http",
+        feature = "tab-cloud",
+        feature = "tab-notes",
+        feature = "tab-settings"
+    ))]
+    #[test]
+    fn the_default_order() {
+        let dir = crate::search::test_dir("order-default");
+        let mut app = test_app(test_services(), dir.clone());
+        assert_eq!(
+            names(&app),
+            [
+                "Editor", "Git", "HTTP", "Cloud", "Notes", "Settings", "Explorer"
+            ]
+        );
+        assert_eq!(app.active, 0, "a session starts on the first tab");
+        let bar = text(&mut app);
+        assert!(
+            bar.lines().next().unwrap().contains("1 Editor")
+                && bar.contains("4 Cloud")
+                && bar.contains("7 Explorer"),
+            "{bar}"
+        );
+        assert!(!names(&app).contains(&"DB"));
+        // Digits jump by the configured position.
+        app.active = app.roles[&TabRole::Explorer];
+        press(&mut app, KeyCode::Char('2'), NONE);
+        assert_eq!(app.tabs[app.active].name(), "Git");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A custom `[ui] tabs`: listed first, the rest in default order;
+    /// every role route still lands on the right tab.
+    #[test]
+    fn a_custom_order_keeps_every_role_route() {
+        let dir = crate::search::test_dir("order-custom");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "hello order\n").unwrap();
+        let services = test_services_with(with_tabs(&["Files", "notes", "nope", "GIT"]));
+        let mut app = test_app(services, dir.clone());
+        let n = names(&app);
+        assert_eq!(n[0], "Explorer");
+        assert_eq!(
+            n[1..].first(),
+            Some(&if cfg!(feature = "tab-notes") {
+                "Notes"
+            } else {
+                "Git"
+            })
+        );
+        let git = app.roles[&TabRole::Git];
+        let ed = app.roles[&TabRole::Editor];
+        assert_eq!(app.tabs[git].name(), "Git");
+        assert_eq!(app.tabs[ed].name(), "Editor");
+        assert!(ed > git, "editor is no longer first");
+        assert_eq!(app.roles[&TabRole::Explorer], 0);
+
+        // Files -> Editor: Enter on a file posts OpenInEditorTab.
+        app.active = 0;
+        let action = TabAction::OpenInEditorTab(file.clone());
+        app.perform_action(action, &mut NoTty).unwrap();
+        assert_eq!(app.active, ed);
+        assert_eq!(app.tabs[ed].open_buffers(), 1);
+        assert!(text(&mut app).contains("hello order"));
+
+        // OpenScratch / OpenAt go by role too.
+        app.active = 0;
+        app.perform_action(
+            TabAction::OpenScratch {
+                name: "s".into(),
+                text: "scratch text".into(),
+                ext: "txt".into(),
+            },
+            &mut NoTty,
+        )
+        .unwrap();
+        assert_eq!(app.active, ed);
+
+        // Files -> Git by digit: Git follows the browsed repo.
+        let repo = dir.join("repo");
+        let refs = repo.join(".git/refs/heads");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(refs.join("main"), "abc1234\n").unwrap();
+        let services = test_services_with(with_tabs(&["files", "notes"]));
+        let mut app = test_app(services, repo.clone());
+        let git = app.roles[&TabRole::Git];
+        app.active = app.roles[&TabRole::Explorer];
+        press(&mut app, KeyCode::Char(char::from(b'1' + git as u8)), NONE);
+        assert_eq!(app.active, git);
+        let root = app.tabs[git]
+            .search_root()
+            .expect("Git follows the Files cwd");
+        assert!(
+            root == repo || std::fs::canonicalize(&root).ok() == std::fs::canonicalize(&repo).ok(),
+            "{root:?} vs {repo:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `kludge config edit` (`OpenTab { "Settings" }`) finds Settings by
+    /// name wherever it sits.
+    #[cfg(feature = "tab-settings")]
+    #[test]
+    fn open_tab_by_name_in_any_order() {
+        let dir = crate::search::test_dir("order-named");
+        let services = test_services_with(with_tabs(&["settings"]));
+        let mut app = test_app(services, dir.clone());
+        assert_eq!(app.tabs[0].name(), "Settings");
+        app.active = app.roles[&TabRole::Editor];
+        app.activate_named("Settings");
+        assert_eq!(app.active, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The DB browser inside Notes: `L` shows it (header, footer), its
+    /// `d` deletes and `C` compacts through the store, `?` opens help
+    /// in browse and `F1` while its filter prompt takes `?`; `H` back.
+    #[cfg(feature = "tab-db")]
+    #[test]
+    fn notes_l_shows_the_db_view_which_deletes_and_compacts() {
+        let dir = crate::search::test_dir("order-db");
+        let services = test_services();
+        // `a0/` sorts first, so the view opens on it.
+        for k in ["k1", "k2"] {
+            services
+                .kv
+                .put("a0/guard", k.as_bytes(), b"{\"v\":1}")
+                .unwrap();
+        }
+        let mut app = test_app(services.clone(), dir.clone());
+        let notes = app.tabs.iter().position(|t| t.name() == "Notes").unwrap();
+        app.activate(notes);
+        assert!(text(&mut app).contains(" Notes | DB "));
+        press(&mut app, KeyCode::Char('L'), NONE);
+        let settle = |app: &mut App, done: &dyn Fn(&str) -> bool| -> String {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                app.poll_async();
+                let t = text(app);
+                if done(&t) || Instant::now() > deadline {
+                    return t;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let t = settle(&mut app, &|t| t.contains("guard (2"));
+        assert!(t.contains("j/k move  Enter open  D drop  C compact"), "{t}");
+
+        // `?` in browse: the help modal, the DB's sections first.
+        press(&mut app, KeyCode::Char('?'), NONE);
+        assert!(app.help.is_some(), "? opens help from the DB view");
+        app.help = None;
+        assert!(
+            app.tabs[notes].help_sections()[0]
+                .title
+                .starts_with("DB tab")
+        );
+        // Its filter prompt takes `?`; F1 still opens help.
+        press(&mut app, KeyCode::Char('/'), NONE);
+        assert!(app.tabs[notes].captures_input());
+        press(&mut app, KeyCode::Char('?'), NONE);
+        assert!(app.help.is_none(), "? is filter text here");
+        press(&mut app, KeyCode::F(1), NONE);
+        assert!(app.help.is_some(), "F1 opens help while the filter types");
+        app.help = None;
+        press(&mut app, KeyCode::Esc, NONE);
+        // H / L are letters to the filter, not view switches.
+        press(&mut app, KeyCode::Char('/'), NONE);
+        press(&mut app, KeyCode::Char('H'), NONE);
+        assert!(text(&mut app).contains("filter>"), "still the DB view");
+        press(&mut app, KeyCode::Esc, NONE);
+
+        // Enter opens the table's entries; `d` + `y` deletes the row.
+        press(&mut app, KeyCode::Enter, NONE);
+        let t = settle(&mut app, &|t| t.contains("d delete"));
+        assert!(
+            t.contains("j/k move  Enter open  d delete  D drop  C compact  / filter  ? help"),
+            "{t}"
+        );
+        let _ = settle(&mut app, &|t| t.contains("k1"));
+        press(&mut app, KeyCode::Char('d'), NONE);
+        press(&mut app, KeyCode::Char('y'), NONE);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while services.kv.len("a0/guard").unwrap() != 1 && Instant::now() < deadline {
+            app.poll_async();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(services.kv.len("a0/guard").unwrap(), 1, "d y deleted a row");
+        let t = settle(&mut app, &|t| t.contains("deleted"));
+        assert!(t.contains("deleted"), "{t}");
+        // `C`: compact, reported on the status line.
+        press(&mut app, KeyCode::Char('C'), NONE);
+        let t = settle(&mut app, &|t| t.contains("compacted"));
+        assert!(t.contains("compacted `a0/guard`"), "{t}");
+
+        // `H`: back to the notes.
+        press(&mut app, KeyCode::Char('H'), NONE);
+        assert!(!text(&mut app).contains("C compact"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A frontend with no terminal: for driving `perform_action`.
+    struct NoTty;
+
+    impl Frontend for NoTty {
+        fn draw(&mut self, _: &mut App) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn next_event(&mut self, _: Duration) -> std::io::Result<Option<Event>> {
+            Ok(None)
+        }
+        fn run_op(&mut self, _: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
+            Ok(Default::default())
+        }
     }
 }

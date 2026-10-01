@@ -6,6 +6,38 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **HTTP: only `]` / `[` move between the sidebar, the request and the
+  response.** Arrows and `h` / `j` / `k` / `l` now move inside the area
+  you are in and never out of it: rows in the lists; in the request
+  pane `Left` / `Right` (and `h` / `l`) switch sub-tabs; in the Params /
+  Headers / Form tables `Left` / `Right` move between the key and value
+  columns (`e` / `Enter` edit that cell); in the response body they
+  scroll sideways; in the tree `l` / `Right` fold or open and `h` /
+  `Left` fold or go to the parent. The URL bar stays the request
+  area's top row (`k`). Fields being edited keep every key.
+- **HTTP Profiles view: `Enter` sets the app profile.** `s` pins a
+  profile for the HTTP tab only (marked `*`; the app profile is `@`),
+  `=` follows the app profile again, `Esc` returns to Collections, and
+  a permanent footer lists the keys: `Enter app profile  s http only  =
+  follow app  n new  l edit  [ ] leave`. (Was: `Enter` pinned the HTTP
+  profile, `p` set the app one.)
+- **DB: a footer row names the keys** for the pane in front (`j/k move
+  Enter open  d delete  D drop  C compact  / filter  ? help`; prompts
+  say `F1 help`, since `?` is typed there), `Enter` opens a table's
+  entries / an entry's detail, and the help lists every DB key.
+- **Tab order: Editor, Git, HTTP, Cloud, Notes, Settings, Files** - and
+  configurable with `[ui] tabs = ["editor", "git", "http", "cloud",
+  "notes", "settings", "files"]` (case-insensitive; unknown names are
+  ignored with a load warning; unlisted tabs follow in the default
+  order; tabs missing from the build are skipped). The digit keys follow
+  the configured order; every cross-tab route goes by role or name.
+- **The DB browser moved inside the Notes tab** as its second view:
+  `Notes | DB` across the top, `H` / `L` switch. There is no separate DB
+  tab any more; the `tab-db` feature gates the view and now implies
+  `tab-notes`.
+
 ### Fixed
 
 - **Semantic search from the Editor returned nothing.** Two causes. The
