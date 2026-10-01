@@ -213,6 +213,16 @@ saves, with history (`u`) like a document.
 | `Y` | Yank the whole profile as `.env` text, both parts under `# [http]` / `# [env]` markers, **secrets with their real values** (the status line counts them, never shows one) |
 | `P` | Replace the profile's vars from such text on the clipboard: every line must parse (`P: not replaced: line N: ...`); a confirm shows `http N, env M (added a, changed c, unchanged u, removed r)`; `y` saves at once, with history. Lines before any marker go to `env`; a part the text doesn't mention ends up empty |
 
+`n` and `C` names are lowercase (profile names are case-insensitive),
+and a new or cloned profile gets the empty cloud keys in `[env]`
+(`AWS_REGION`, `CLOUD_USER`, `CLOUD_PASSWORD`, `CLOUD_ROLE`,
+`CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD`, `VALKEY_URL`). The Cloud tab's `e`
+on a "not configured" screen opens the profile here, on its grid.
+
+`?` opens on **Here: <state>** - the tree, the config grid, a
+profile, raw mode, history, a form or the filter - with every key of
+that state described.
+
 ## From the command line
 
 `kludge config edit` with a server running opens a new session with

@@ -6,6 +6,11 @@
 //! per-category hit counts on the left, rows on the right, and a prompt
 //! on the bottom line.
 //!
+//! The first category is **Here**: the keys of the pane / state the user
+//! was in when they pressed `?` (`Tab::help_here`, the same table as
+//! `Tab::hint_row`), selected on open — "which key, from here?" answered
+//! before anything else.
+//!
 //! Two modes, switched by the user rather than by the query, so vim
 //! keys navigate instead of typing themselves into the filter:
 //!
@@ -170,9 +175,11 @@ struct Row {
 }
 
 impl HelpState {
-    /// Build the modal's contents from the global bindings, the active
-    /// tab's reference, and the tab's own short list.
+    /// Build the modal's contents from the focused pane's keys (`here`,
+    /// first and selected), the global bindings, the active tab's
+    /// reference, and the tab's own short list.
     pub fn new(
+        here: HelpSection,
         global: Vec<HelpSection>,
         tab: Vec<HelpSection>,
         tab_name: &str,
@@ -184,8 +191,19 @@ impl HelpState {
         let mut categories: Vec<String> = Vec::new();
         let mut entries: Vec<Entry> = Vec::new();
 
-        // The active tab's most-used keys lead, since that's what the
-        // hint bar used to put in front of you.
+        // The focused pane's keys lead (category 0, selected on open):
+        // the answer to "which key, from here?".
+        if !here.bindings.is_empty() {
+            categories.push(here.title.to_string());
+            for (k, d) in here.bindings {
+                entries.push(Entry {
+                    key: k.to_string(),
+                    desc: d.to_string(),
+                    category: 0,
+                });
+            }
+        }
+        // Then the active tab's most-used keys.
         if !tab_hints.is_empty() {
             categories.push(format!("{tab_name} - most used"));
             let ci = categories.len() - 1;
@@ -961,6 +979,7 @@ mod tests {
     /// browse mode starts on the rows the test declared.
     fn state_from(sections: Vec<HelpSection>) -> HelpState {
         HelpState::new(
+            section("Here", &[]),
             sections,
             Vec::new(),
             "Editor",
@@ -991,6 +1010,7 @@ mod tests {
 
     fn state() -> HelpState {
         HelpState::new(
+            section("Here", &[]),
             vec![section(
                 "Global",
                 &[("q", "Quit"), ("?", "Toggle help overlay"), ("i", "Focus chat input")],
@@ -1002,6 +1022,41 @@ mod tests {
             None,
             Arc::new(Mutex::new(SemanticState::default())),
         )
+    }
+
+    /// The focused pane's keys come first and are what the modal opens
+    /// on; an empty "Here" adds no category.
+    #[test]
+    fn the_here_section_leads_and_is_selected() {
+        let s = HelpState::new(
+            section(
+                "Here: status pane",
+                &[("s", "Stage the file"), ("c", "Commit")],
+            ),
+            vec![section("Global", &[("q", "Quit")])],
+            vec![section("Editor", &[(":w", "Save")])],
+            "Git",
+            vec![("j/k", "move")],
+            None,
+            None,
+            Arc::new(Mutex::new(SemanticState::default())),
+        );
+        assert_eq!(s.categories[0], "Here: status pane");
+        assert_eq!(s.category, 0, "selected on open");
+        assert_eq!(s.categories[1], "Git - most used");
+        let mut s = s;
+        let keys: Vec<String> = s
+            .rows()
+            .iter()
+            .map(|r| s.entries[r.entry].key.clone())
+            .collect();
+        assert_eq!(keys, ["s", "c"]);
+        // `/` search still reaches every category, Here included.
+        for c in "commit".chars() {
+            s.push_query(c);
+        }
+        assert!(s.rows().iter().any(|r| s.entries[r.entry].key == "c"));
+        assert_eq!(state().categories[0], "Editor - most used");
     }
 
     #[test]

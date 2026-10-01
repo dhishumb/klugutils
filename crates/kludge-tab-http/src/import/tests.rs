@@ -636,3 +636,48 @@ fn bruno_collection_and_folder_settings_are_inherited() {
     assert_eq!(again.folder_settings, c.folder_settings);
     assert_eq!(req(&again, "list").auth.kind, AuthKind::Inherit);
 }
+
+/// Profile names are case-insensitive: a Bruno environment called `QA`
+/// merges into the existing `qa` (no second profile), the line names
+/// `qa`; a new uppercase one is created lowercase, with the cloud keys.
+#[test]
+fn an_uppercase_environment_merges_into_the_lowercase_profile() {
+    let kv = store();
+    let envs = EnvStore::new(kv.clone());
+    let mut qa = EnvProfile::new("qa");
+    qa.set(Section::Http, "baseUrl", "http://qa.local");
+    envs.save(&qa).unwrap();
+    let imported = [
+        ImportedEnv {
+            name: "QA".into(),
+            vars: vec![
+                ("baseUrl".into(), "http://other".into()),
+                ("extra".into(), "1".into()),
+            ],
+            secrets: vec![],
+        },
+        ImportedEnv {
+            name: "Stage".into(),
+            vars: vec![("baseUrl".into(), "http://stage".into())],
+            secrets: vec![],
+        },
+    ];
+    let lines = merge_envs(&envs, &imported);
+    assert_eq!(envs.list().unwrap(), ["qa", "stage"], "{lines:?}");
+    assert!(
+        lines[0].starts_with("profile `qa` [http]: +1 new, 1 kept"),
+        "{lines:?}"
+    );
+    assert!(lines[1].starts_with("profile `stage` (new)"), "{lines:?}");
+    let qa = envs.load("qa").unwrap().unwrap();
+    assert_eq!(
+        qa.get(Section::Http, "baseUrl").unwrap().value,
+        "http://qa.local"
+    );
+    assert_eq!(qa.get(Section::Http, "extra").unwrap().value, "1");
+    let stage = envs.load("STAGE").unwrap().unwrap();
+    assert!(
+        stage.get(Section::Env, "AWS_REGION").is_some(),
+        "seeded with the cloud keys"
+    );
+}

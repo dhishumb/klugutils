@@ -794,6 +794,10 @@ bar then reads `profile:dev http:qa` and the sidebar title `Profiles
 (http: qa)` - and `=` makes it follow the app profile again (`Profiles
 (http: follows app)`). The pin lasts while the session does; it is not
 saved across restarts. The view's last line always lists these keys.
+From anywhere else, `<leader> P` (the profile picker) sets the app
+profile, and the palette's "Set HTTP profile..." pins one for this tab.
+Profile names are lowercase: a Bruno environment called `QA` merges
+into `qa` on import.
 
 ```
 ┌ Profiles (http: follows app) ────┐
@@ -1001,5 +1005,9 @@ dropped (its unsaved copy, if any, stays as an unsaved tab).
 ## Help overlay
 
 `?` from anywhere in the HTTP tab brings up a sectioned reference of
-every HTTP-tab keybinding. Mode-aware: editing / prompt / KV-edit each
-get their own subset.
+every HTTP-tab keybinding, opened on **Here: <area>**: the keys
+of where you are - the Collections tree, the Profiles list (`Enter app
+s http-only = follow n new l edit`) or grid, the URL bar, the request
+pane (by sub-tab and body kind, then the keys every area answers), the
+response, the body editor, a prompt, a field being edited, the runner
+results. While a field types, `?` is text: use `F1` or `<leader> ?`.

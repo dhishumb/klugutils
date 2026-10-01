@@ -534,3 +534,12 @@ replies) is in. Remaining v2 candidates: suggestion blocks
 inside replies (`\`\`\`suggestion`); inline per-line comments
 keyed off the Diff pane (needs position → GitHub-position
 mapping); diff3-style base section in the resolve popup.
+
+## The `?` Here section
+
+`hints` was already per state (each pane, the review view, the PR /
+stash / blame / resolve / rebase popups, the message editor, the repo
+dropdown, a confirm), so `hint_row` is `hints()` and `help_here` titles
+it `Here: <state>` (`Here: Status pane`, `Here: Preview pane`, `Here: PR
+detail`, ...); the review view's Here is the whole `review::KEYS` list.
+The review view's own footer stays.

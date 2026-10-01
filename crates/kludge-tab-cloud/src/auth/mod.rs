@@ -125,6 +125,25 @@ impl CloudEnv {
         find(&self.env, key).or_else(|| find(&self.http, key))
     }
 
+    /// A copy with every key in `drop` removed from both parts and `add`
+    /// appended to the env part (a Valkey connection over the profile's
+    /// `VALKEY_*` keys).
+    pub fn with_overrides(&self, drop: &[&str], add: Vec<(String, String)>) -> CloudEnv {
+        let keep = |v: &[(String, String)]| {
+            v.iter()
+                .filter(|(k, _)| !drop.contains(&k.as_str()))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut env = keep(&self.env);
+        env.extend(add);
+        CloudEnv {
+            profile: self.profile.clone(),
+            env,
+            http: keep(&self.http),
+        }
+    }
+
     /// `AWS_REGION` (else `AWS_DEFAULT_REGION`).
     pub fn region(&self) -> Option<&str> {
         self.get("AWS_REGION")

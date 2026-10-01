@@ -317,3 +317,19 @@ flow live in [`crates/kludge-dap/CLAUDE.md`](../kludge-dap/CLAUDE.md).
 Editor-side debug bindings (`<leader> D <action>` chord, F-keys,
 breakpoint toggle, etc.) live in this tab's source; check
 `lib.rs::handle_leader_key` and `handle_leader_d_key`.
+
+## The `?` Here section (`EditorTab::here`)
+
+`hint_row` / `help_here` from one `HereKey` table per state, first match
+wins: a debug picker (`EDITOR_PICKER_HERE`), the explorer sidebar
+(`EDITOR_EXPLORER_HERE`), the tab-level `:` line (`EDITOR_COMMAND_HERE`),
+no buffer open (`EDITOR_EMPTY_HERE`), else the active buffer's mode -
+insert (`EDITOR_INSERT_HERE`), visual (`EDITOR_VISUAL_HERE`), `/` search
+(`EDITOR_SEARCH_HERE`), normal (`EDITOR_NORMAL_HERE`: `i/a/o`, `v/V`,
+`:w`/`:q`, `u`/`U`, `/ n N`, `dd yy p`, folds, `<leader> d a f / e
+h/j/k/l P 1..9`, the debug F-keys, `<leader> ?`). Titles `Here:
+<state>`.
+
+`<leader> P` (and in the explorer sidebar) posts
+`TabAction::OpenProfilePicker` - the shell's profile picker; `p` stays
+"previous pane". Both trees list it (`every_leader_chord_is_declared`).

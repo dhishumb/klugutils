@@ -1286,7 +1286,16 @@ mod tests {
             ServerMsg::Refused { reason } => assert!(reason.contains("line 2"), "{reason}"),
             other => panic!("{other:?}"),
         }
-        assert!(store.load("dev").unwrap().unwrap().env.is_empty());
+        // Nothing saved: only the empty seeded cloud keys are there.
+        assert!(
+            store
+                .load("dev")
+                .unwrap()
+                .unwrap()
+                .env
+                .iter()
+                .all(|v| v.value.is_empty())
+        );
         let g = kludge_storage::env_generation();
         let ok = handle_control(
             ClientMsg::EnvPut {

@@ -417,7 +417,7 @@ unparseable value behaves like `"none"`. `!reload` applies a change.
 order, so `tabs = ["files"]` just moves Files to the front. An unknown
 name is ignored with a load warning (in the chat at start-up and after
 `!reload`), and so is `"db"`: the DB browser is the Notes tab's second
-view now (`H` / `L` inside Notes). A tab your build doesn't have (an
+view now (`1` / `2` inside Notes). A tab your build doesn't have (an
 addon left out with `--no-default-features`) is skipped. The order is
 read when a session starts: `!reload` warns about bad names, but the
 running sessions keep their order - open a new terminal (or `kludge

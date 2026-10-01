@@ -45,7 +45,7 @@ pub(crate) fn import_text(
     let mut p = store
         .load(profile)
         .map_err(|e| eyre!(e))?
-        .unwrap_or_else(|| EnvProfile::new(profile));
+        .unwrap_or_else(|| EnvProfile::new_seeded(profile));
     let mut c = MergeCounts::default();
     for s in Section::ALL {
         let m = p.merge_pairs(s, parsed.pairs(s));
@@ -250,7 +250,17 @@ mod tests {
         let c = import_text(&s, "dev", Section::Env, text).unwrap();
         assert_eq!((c.added, c.replaced), (3, 0));
         let dev = s.load("dev").unwrap().unwrap();
-        assert_eq!((dev.http.len(), dev.env.len()), (0, 3), "env by default");
+        let own = |p: &kludge_storage::EnvProfile| {
+            p.env
+                .iter()
+                .filter(|v| !kludge_storage::CLOUD_SEED_KEYS.contains(&v.key.as_str()))
+                .count()
+        };
+        assert_eq!(
+            (dev.http.len(), own(&dev)),
+            (0, 3),
+            "env by default (next to the seeded cloud keys)"
+        );
         import_text(&s, "dev", Section::Http, "BASE_URL=http://x\n").unwrap();
 
         let all = export_text(&s, "dev", ExportPart::All).unwrap();
@@ -289,6 +299,22 @@ mod tests {
         assert!(import_text(&s, "../x", Section::Env, "A=1\n").is_err());
         assert!(export_text(&s, "nope", ExportPart::All).is_err());
 
+        // Names are case-insensitive: `QA` is `qa` for import and export.
+        import_text(&s, "QA", Section::Http, "EXTRA=1\n").unwrap();
+        assert!(
+            s.list().unwrap().iter().all(|n| n != "QA"),
+            "no second profile"
+        );
+        assert_eq!(
+            export_text(&s, "QA", ExportPart::One(Section::Http)).unwrap(),
+            export_text(&s, "qa", ExportPart::One(Section::Http)).unwrap()
+        );
+        assert!(
+            export_text(&s, "QA", ExportPart::One(Section::Http))
+                .unwrap()
+                .contains("EXTRA=1")
+        );
+
         // A new profile is created by import.
         import_text(&s, "staging", Section::Env, "HOST=s\n").unwrap();
         let lines = list_lines(&s, "local").unwrap();
@@ -300,7 +326,9 @@ mod tests {
         );
         assert!(lines.iter().any(|l| l.starts_with("staging")));
         let dev = lines.iter().find(|l| l.starts_with("dev ")).unwrap();
-        assert!(dev.contains("    1     3        1"), "{dev}");
+        // 1 http, 3 + the 7 seeded cloud keys env, 2 secrets (API_TOKEN and
+        // the empty CLOUD_PASSWORD).
+        assert!(dev.contains("    1    10        2"), "{dev}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

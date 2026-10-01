@@ -8,8 +8,14 @@ strings, tokens, `RUST_LOG`, `AWS_PROFILE` - in **two parts**:
 | `[http]` | `{{KEY}}` in the HTTP tab (resolved first) |
 | `[env]` | the environment of what the terminal's session spawns - and the `{{KEY}}` fallback after `[http]` |
 
-kludge ships five empty profiles - `local`, `dev`, `qa`, `prod`,
-`sandbox` - and you can add as many as you like. They live in kludge's
+kludge ships five profiles - `local`, `dev`, `qa`, `prod`, `sandbox` -
+and you can add as many as you like. **Names are case-insensitive**:
+they are stored and shown lowercase, so `QA` (typed, imported from a
+Bruno environment, given to `kludge profile`, or in `[profiles] active`)
+is `qa`. Every profile starts with the cloud keys in its `[env]` part,
+empty: `AWS_REGION`, `CLOUD_USER`, `CLOUD_PASSWORD` (secret),
+`CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD`, `VALKEY_URL` (see
+[cloud.md](cloud.md)) - fill them, or delete the ones you don't use. They live in kludge's
 database (the `env/profiles` table), not in files, and are shared by the
 Settings tab and the HTTP tab.
 
@@ -27,6 +33,11 @@ another, so one window can talk to `dev` while the next talks to `prod`.
 - A new session starts on `[profiles] active` from the `config`
   document (`"local"` by default; see [config.md](config.md)). `[env]`
   is the old name of that table: still read, with a load warning.
+- **`<leader> P`** from any tab (also inside an editor buffer) opens the
+  profile picker: `@` marks this session's profile, `Enter` makes the
+  one under the cursor this session's, `Esc` cancels. The palette (`F4`)
+  has it as "Set app profile..."; in the HTTP tab it also has "Set HTTP
+  profile...", the same as `s` in its Profiles view.
 - `s` in the Settings tab (Profiles branch) makes the open profile this
   session's.
 - In the HTTP tab, `E` (from anywhere) opens the sidebar's Profiles
@@ -44,6 +55,12 @@ order of precedence:
 3. the `shared` profile, when one exists (make it with `n`) - `[http]`
    then `[env]`: the place for values every profile has in common,
 4. the request's collection vars (the HTTP tab's Vars sub-tab).
+
+An **empty** value: one of the seeded cloud keys left empty is unset -
+it neither substitutes as `""` nor hides the `shared` profile's or a
+collection's value, so `{{AWS_REGION}}` stays visible as `{{AWS_REGION}}`
+until something sets it. Any other key you set to an empty value still
+substitutes as `""`, as before.
 
 Pre/post-script `mut:env:` updates are saved to the active profile (in
 the part the key already lives in; a new key goes to `[http]`), and the
@@ -70,7 +87,8 @@ environment, to what **this session** starts:
 
 A value overrides the inherited variable; an **empty value unsets it**
 (`HTTPS_PROXY=` in a profile removes a proxy for that terminal's
-children). Secrets are just values here - masked on screen only.
+children) - except the seven seeded cloud keys, where empty means "not
+set here" and the variable is inherited as it was. Secrets are just values here - masked on screen only.
 
 Switching profile applies to what starts afterwards; a shell already
 running in the inline terminal keeps the environment it started with
@@ -219,6 +237,18 @@ a note) for one release.
 
 ## Upgrading
 
+- **To v3.18.** At the first start the server merges profiles whose
+  names differ only by case into the lowercase one - `QA` into `qa`:
+  keys from the other copy fill gaps and never overwrite, cookies are
+  merged, its history moves under the lowercase name, its row is
+  removed, and the server log says `profiles: merged \`QA\` into \`qa\`
+  (N key(s) filled in)` for each. Then every profile gets the empty
+  cloud keys it lacks, once (values are never touched; a key you delete
+  later stays deleted), logged as `profiles: added the empty cloud keys
+  to N profile(s)`. An empty seeded key is not exported to what a
+  terminal spawns (it used to mean "unset this variable"; for those
+  seven keys it now means "not set here"), so your shell's own
+  `AWS_REGION` is still inherited.
 - **From v3.10.** Profiles gain the `[env]` part; what you had is the
   `[http]` part (stored under the same `vars` field, so there is no data
   migration and older rows load with an empty `[env]`). `env:<name>` in

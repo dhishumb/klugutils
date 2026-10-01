@@ -268,3 +268,20 @@ clipboard through `SettingsTab::set_clip` - never the real one) /
 
 Measurement probes (`#[ignore]`, release): `measure_open_on_a_300_line_config`
 here, `measure_settings_save_to_reload` in `kludge-core`.
+
+## The `?` Here section and `open_target`
+
+`SettingsTab::here` per state: a form, the filter, a confirm, raw TOML,
+raw `.env`, history, the copy-to-profile picker, the tree, the config
+grid, or a profile (the shared `profile_grid::HERE` plus `s`, `w`, `R`,
+`u`, `c`, `Y/P`, `h`), titled `Here: <state>`.
+
+`Tab::open_target("profile:<name>")` (`TabAction::OpenTabAt`, the Cloud
+tab's `e`): the name lowercased, the profile node opened through
+`open_node` (unsaved edits ask first), or straight through `open_env`
+when the tree hasn't listed it yet (refused with a status line while
+something is dirty); it also stands in for the first-sight `config`
+open. `n` names come back lowercase from the grid and carry the empty
+cloud keys (`EnvProfile::new_seeded`); `C` adds the ones the copy
+lacks. Test: kludge-core `picker_tests::cloud_e_opens_the_profile_in_settings`,
+`tests::add_delete_secret_and_profile_ops`.

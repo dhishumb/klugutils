@@ -1739,6 +1739,59 @@ impl HttpTab {
         true
     }
 
+    /// This state's "Here" title and where its rows come from.
+    fn here(&self) -> (&'static str, HttpHere) {
+        if self.history_open {
+            return ("Here: history", HttpHere::State);
+        }
+        if self.prof_raw.is_some() {
+            return ("Here: profile raw .env", HttpHere::Table(HTTP_RAW_HERE));
+        }
+        if self.runner.view.is_some() {
+            return ("Here: runner results", HttpHere::Table(HTTP_RUNNER_HERE));
+        }
+        if self.prompt.is_some() {
+            return ("Here: prompt", HttpHere::State);
+        }
+        if self.body_edit.is_some() {
+            return ("Here: body editor", HttpHere::Table(HTTP_BODY_EDIT_HERE));
+        }
+        if self.resp_view.input.is_some() {
+            return ("Here: response search", HttpHere::State);
+        }
+        if self.edit_target.is_some() {
+            return ("Here: editing a field", HttpHere::State);
+        }
+        match self.focused {
+            Pane::Sidebar if self.side_view == profiles::SideView::Profiles => {
+                match self.prof_focus {
+                    profiles::ProfFocus::List => (
+                        "Here: Profiles list",
+                        HttpHere::Table(HTTP_PROFILES_LIST_HERE),
+                    ),
+                    profiles::ProfFocus::Grid => (
+                        "Here: Profiles grid",
+                        HttpHere::Table(HTTP_PROFILES_GRID_HERE),
+                    ),
+                }
+            }
+            Pane::Sidebar if self.coll_vars_focused() => ("Here: collection vars", HttpHere::Pane),
+            Pane::Sidebar => ("Here: Collections tree", HttpHere::Table(HTTP_TREE_HERE)),
+            Pane::Url => ("Here: URL bar", HttpHere::Pane),
+            Pane::Request => ("Here: request pane", HttpHere::Pane),
+            Pane::Response => ("Here: response", HttpHere::Table(HTTP_RESPONSE_HERE)),
+        }
+    }
+
+    /// `hints` with the area's own keys first, the globals after.
+    fn pane_hints_first(&self) -> Vec<(&'static str, &'static str)> {
+        let all = self.hints();
+        let n = HTTP_GLOBAL_HINTS.len().min(all.len());
+        let mut v = all[n..].to_vec();
+        v.extend_from_slice(&all[..n]);
+        v
+    }
+
     fn resolve_active_env(&mut self) {
         self.active_env = self.envs.iter().position(|e| e.name == self.env_active);
         self.prof_cursor = self.prof_cursor.min(self.envs.len().saturating_sub(1));
@@ -3598,6 +3651,14 @@ impl HttpTab {
                 .iter()
                 .chain(e.http.iter())
                 .filter(|p| !p.key.is_empty())
+                // An empty seeded cloud key (`AWS_REGION`, ...) is a
+                // placeholder: unset, so it neither overrides `shared` /
+                // collection vars nor turns `{{KEY}}` into "". Any other
+                // empty value still substitutes as "" (unchanged).
+                .filter(|p| {
+                    !(p.value.is_empty()
+                        && kludge_storage::CLOUD_SEED_KEYS.contains(&p.key.as_str()))
+                })
                 .map(|p| (p.key.clone(), p.value.clone()))
                 .collect::<Vec<_>>()
         };
@@ -4591,6 +4652,24 @@ impl Tab for HttpTab {
         (self.env_active != self.app_profile).then(|| format!("http:{}", self.env_active))
     }
 
+    /// The palette's "Set HTTP profile...": the shell's picker pins one.
+    fn profile_pin_label(&self) -> Option<&'static str> {
+        Some("HTTP")
+    }
+
+    /// The picker's pin: what `s` in the Profiles view does.
+    fn pin_profile(&mut self, name: &str) {
+        let name = kludge_storage::normalize_profile_name(name);
+        self.set_http_profile(Some(name.clone()));
+        self.set_status(
+            format!(
+                "http:{name} for {{{{KEY}}}} here | app stays profile:{} (= in Profiles follows)",
+                self.app_profile
+            ),
+            StatusKind::Info,
+        );
+    }
+
     /// `[http] watch_linked` may have changed.
     fn config_changed(&mut self, config: &Arc<kludge_config::Config>) {
         self.tree.watch_linked = config.http.watch_linked;
@@ -4818,19 +4897,7 @@ impl Tab for HttpTab {
                 EditTarget::Asserts | EditTarget::Inherited => vec![("Esc", "stop")],
             };
         }
-        let mut v = vec![
-            ("] / [", "next / previous area"),
-            ("gt/gT", "request tab"),
-            ("x", "close tab"),
-            ("s", "send"),
-            ("S", "save"),
-            ("A", "+coll"),
-            ("v", "+profile"),
-            ("E", "profiles"),
-            ("Y/y...", "yank url/parts"),
-            ("yc", "copy as curl"),
-            ("gr", "runner results"),
-        ];
+        let mut v = HTTP_GLOBAL_HINTS.to_vec();
         match self.focused {
             Pane::Sidebar if self.side_view == SideView::Profiles => {
                 v.push(("H/L", "collections/profiles"));
@@ -5019,6 +5086,34 @@ impl Tab for HttpTab {
             summary,
             attachments,
         })
+    }
+
+    /// The focused area / state's keys, short: its own first, then the
+    /// keys that work from every area. The Profiles list reads `Enter app
+    /// s http-only = follow n new l edit`.
+    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
+        let (_, rows) = self.here();
+        match rows {
+            HttpHere::Table(t) => kludge_tab_api::here_hints(t),
+            HttpHere::Pane => self.pane_hints_first(),
+            HttpHere::State => self.hints(),
+        }
+    }
+
+    /// The `?` modal's Here section for the focused area / state.
+    fn help_here(&self) -> HelpSection {
+        let (title, rows) = self.here();
+        match rows {
+            HttpHere::Table(t) => kludge_tab_api::here_section(title, t),
+            HttpHere::Pane => HelpSection {
+                title,
+                bindings: self.pane_hints_first(),
+            },
+            HttpHere::State => HelpSection {
+                title,
+                bindings: self.hints(),
+            },
+        }
     }
 
     fn help_sections(&self) -> Vec<HelpSection> {
@@ -8043,6 +8138,236 @@ fn var_at_cursor(text: &str, cursor: usize) -> Option<String> {
     }
     None
 }
+
+/// The keys every area of the HTTP tab answers (`hints` leads with them;
+/// the Here section puts them after the area's own).
+const HTTP_GLOBAL_HINTS: &[(&str, &str)] = &[
+    ("] / [", "next / previous area"),
+    ("gt/gT", "request tab"),
+    ("x", "close tab"),
+    ("s", "send"),
+    ("S", "save"),
+    ("A", "+coll"),
+    ("v", "+profile"),
+    ("E", "profiles"),
+    ("Y/y...", "yank url/parts"),
+    ("yc", "copy as curl"),
+    ("gr", "runner results"),
+];
+
+/// Where a "Here" section's rows come from.
+enum HttpHere {
+    /// A fixed table with full descriptions.
+    Table(&'static [kludge_tab_api::HereKey]),
+    /// The area's dynamic `hints` (sub-tab / body kind), then the globals.
+    Pane,
+    /// A popup / editor's `hints` as they are.
+    State,
+}
+
+/// The sidebar's Profiles list (the brief's hint row, exactly).
+const HTTP_PROFILES_LIST_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "Enter",
+        "app",
+        "Make the profile under the cursor this session's app profile (@)",
+    ),
+    (
+        "s",
+        "http-only",
+        "Pin it for {{KEY}} in this tab only (*); the app profile stays",
+    ),
+    (
+        "=",
+        "follow",
+        "Un-pin: {{KEY}} follows the app profile again",
+    ),
+    (
+        "n",
+        "new",
+        "A new profile (lowercase, with the empty cloud keys)",
+    ),
+    ("l", "edit", "Edit its vars in the grid below"),
+];
+
+/// The Collections tree.
+const HTTP_TREE_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Rows of the tree"),
+    (
+        "Enter",
+        "open / run",
+        "A request: open it in its tab; a collection / folder: run it (y/n)",
+    ),
+    (
+        "l / o",
+        "open / fold",
+        "Open a request; fold / unfold a collection or folder",
+    ),
+    (
+        "h",
+        "fold / parent",
+        "Fold the open collection / folder, else go to the parent row",
+    ),
+    (
+        "n / N",
+        "+request / +folder",
+        "A new request / folder in the cursor's folder",
+    ),
+    (
+        "c / r / m / d",
+        "clone / rename / move / delete",
+        "The request (or folder / collection) at the cursor",
+    ),
+    ("J / K", "reorder", "Swap with the next / previous sibling"),
+    (
+        "y / p",
+        "yank / paste",
+        "Yank the request; paste it at the cursor",
+    ),
+    (
+        "a",
+        "save here",
+        "Save the working request as a new one in this folder",
+    ),
+    (
+        "e",
+        "settings",
+        "The collection / folder's inherited auth, headers and vars as .bru text",
+    ),
+    ("v", "vars", "The collection's vars grid"),
+    (
+        "I / X",
+        "import / export",
+        "Import Bruno / Postman / OpenAPI / curl; export to a Bruno folder",
+    ),
+    ("R", "re-read", "Re-read a linked collection"),
+    ("H / L", "views", "Collections / Profiles"),
+];
+
+/// The response pane.
+const HTTP_RESPONSE_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "Tab / H / L",
+        "sub-tab",
+        "Body / Headers / Cookies / Timeline / Logs ...",
+    ),
+    ("j / k  gg / G", "scroll", "Lines of the body; top / bottom"),
+    ("h / l", "sideways", "Scroll left / right"),
+    (
+        "za zM zR",
+        "fold",
+        "Toggle the fold / close all / open all (JSON)",
+    ),
+    ("/ n N", "search", "Search the body; next / previous hit"),
+    (
+        "y / V / Y / yh",
+        "copy",
+        "The line / a range / the body / the headers",
+    ),
+    (
+        "f",
+        "full size",
+        "The response over the whole tab (f / q / Esc back)",
+    ),
+    (
+        "o",
+        "editor",
+        "Open the body in the Editor as a scratch buffer",
+    ),
+    ("s", "save body", "Write the body to a file"),
+    (".", "JSON filter", "Show the value at a path (.a.b[0])"),
+    (
+        "x",
+        "extract",
+        "Save the value under the cursor as a profile var",
+    ),
+    (
+        "e / D",
+        "example / diff",
+        "Save as an example / diff against one",
+    ),
+    ("Esc", "stop", "Stop a streaming response"),
+];
+
+/// The body / script editor (the vim buffer over the request pane).
+const HTTP_BODY_EDIT_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "vim keys",
+        "edit",
+        "The shared vim buffer, highlighted for the body kind",
+    ),
+    (
+        ":w",
+        "apply",
+        "Write the text into the field (JSON is checked, saved anyway)",
+    ),
+    (":wq / :x", "apply + close", "Write and close"),
+    ("=", "format", "Re-indent JSON (normal mode)"),
+    ("q / Esc / :q", "close", "Close when clean"),
+    (":q!", "discard", "Close, dropping the edits"),
+];
+
+/// The profile's raw `.env` text.
+const HTTP_RAW_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "vim keys",
+        "edit",
+        "Both parts under # [http] / # [env] markers",
+    ),
+    (
+        ":w / :wq",
+        "save",
+        "Parse and save (bad lines refused by number) / and close",
+    ),
+    ("q / Esc / :q", "close", "Close when clean"),
+    (":q!", "discard", "Close, dropping the edits"),
+];
+
+/// A collection / folder run's results.
+const HTTP_RUNNER_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k  g / G", "move", "The steps of the run"),
+    ("Enter", "open", "The step's request and response"),
+    (
+        "H / L",
+        "older / newer",
+        "The previous / next run (the last 20 are kept)",
+    ),
+    (
+        "Esc",
+        "stop / close",
+        "Stop a running run, else close the view",
+    ),
+    ("q", "close", "Close the view (gr reopens it)"),
+];
+
+/// The Profiles grid (the shared profile editor) plus the host's keys.
+const HTTP_PROFILES_GRID_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "The profile's vars ([http] and [env])"),
+    ("Enter", "edit", "Edit the value; on a header, fold"),
+    (
+        "a / d",
+        "add / delete",
+        "Add a var under the section / delete it (y confirms)",
+    ),
+    (
+        "y / p",
+        "yank / paste",
+        "Yank the value / paste a value or .env lines",
+    ),
+    (
+        "V / S / v",
+        "range / secret / reveal",
+        "Range, toggle secret, reveal the value",
+    ),
+    ("I / E", "import / export", "A .env file in / out"),
+    (
+        "w / r",
+        "save / revert",
+        "Save the grid's edits / drop them",
+    ),
+    ("R", "raw", "Raw .env text (# [http] / # [env])"),
+    ("h / Esc", "list", "Back to the profile list"),
+];
 
 fn apply_vars(input: &str, vars: &BTreeMap<String, String>) -> String {
     // Iterate so values may reference other variables. Capped to keep

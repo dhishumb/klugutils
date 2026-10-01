@@ -433,7 +433,8 @@ pub fn merge_envs(store: &EnvStore, envs: &[ImportedEnv]) -> Vec<String> {
         }
         let (mut p, created) = match store.load(&e.name) {
             Ok(Some(p)) => (p, false),
-            Ok(None) => (EnvProfile::new(&e.name), true),
+            // Names are case-insensitive: `QA` merges into `qa`.
+            Ok(None) => (EnvProfile::new_seeded(&e.name), true),
             Err(err) => {
                 lines.push(format!("environment `{}` skipped: {err}", e.name));
                 continue;
@@ -470,12 +471,12 @@ pub fn merge_envs(store: &EnvStore, envs: &[ImportedEnv]) -> Vec<String> {
         if (added > 0 || created)
             && let Err(err) = store.save(&p)
         {
-            lines.push(format!("profile `{}` not saved: {err}", e.name));
+            lines.push(format!("profile `{}` not saved: {err}", p.name));
             continue;
         }
         let mut line = format!(
             "profile `{}`{} [http]: +{added} new",
-            e.name,
+            p.name,
             if created { " (new)" } else { "" }
         );
         if kept > 0 {

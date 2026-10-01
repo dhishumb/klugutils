@@ -10,9 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// produced, until they expire (`kludge cloud logout` removes them).
 pub const CLOUD_CREDS_TABLE: &str = "cloud/creds";
 
+/// The Cloud tab's Valkey connections, one row per connection (key =
+/// name): `{v, name, url, auth}` - a `url` connection's URL may hold a
+/// password, so the table is masked too.
+pub const CLOUD_VALKEY_TABLE: &str = "cloud/valkey";
+
 /// Tables whose values are secrets: the DB browser shows each value as
 /// `********` (`kludge db list` still counts the rows).
-pub const MASKED_TABLES: &[&str] = &[CLOUD_CREDS_TABLE];
+pub const MASKED_TABLES: &[&str] = &[CLOUD_CREDS_TABLE, CLOUD_VALKEY_TABLE];
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 

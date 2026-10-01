@@ -44,6 +44,9 @@ pub enum PaletteKind {
     /// User completes arguments and presses Enter to run (or just
     /// Enter for a no-arg command).
     Chat(&'static str),
+    /// Open the profile picker to pin the active tab's own profile (the
+    /// HTTP tab's `{{KEY}}` one), labelled by `Tab::profile_pin_label`.
+    PinProfile,
 }
 
 /// Live overlay state. `None` on `App` when the palette is closed.
@@ -217,6 +220,11 @@ pub fn build_entries(
             label: "Search workspace - files | text | semantic | ask".into(),
             hint: "<leader> f | <leader> / | F3".into(),
             kind: PaletteKind::App(Action::Search),
+        },
+        PaletteEntry {
+            label: "Set app profile...".into(),
+            hint: "pick this session's profile | <leader> P".into(),
+            kind: PaletteKind::App(Action::ProfilePick),
         },
         PaletteEntry {
             label: "keys - pin the which-key sheet".into(),

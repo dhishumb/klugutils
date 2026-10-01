@@ -29,6 +29,7 @@
 pub mod auth;
 pub mod aws;
 pub mod check;
+pub mod connections;
 pub mod detail;
 pub mod dynamo;
 pub mod export;
@@ -48,7 +49,7 @@ use std::time::SystemTime;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use kludge_storage::{EnvProfile, EnvStore, KvStore};
 use kludge_tab_api::{
-    ChatContext, Clip, Form, FormOutcome, HelpSection, SessionCtx, Tab, profile_grid,
+    ChatContext, Clip, Form, FormOutcome, HelpSection, SessionCtx, Tab, TabAction, profile_grid,
 };
 use ratatui::{
     Frame,
@@ -64,6 +65,7 @@ use crate::auth::{
     AuthError, CloudEnv, CredCache, CredInfo, CredStore, CredentialSource, source_in,
 };
 use crate::aws::Access;
+use crate::connections::{ConnAuth, ConnStore, PROFILE_CONN, ValkeyConn};
 use crate::detail::DetailAct;
 use crate::dynamo::TableStore;
 use crate::export::{ExportForm, FormKey};
@@ -117,6 +119,9 @@ struct Done {
     /// The `env_epoch` the job started in: a result from before a
     /// profile switch is dropped.
     epoch: u64,
+    /// The `valkey_epoch` it started in: a Valkey result from before a
+    /// connection switch is dropped.
+    conn_epoch: u64,
     /// A long job's progress: more is coming (`loading` stays).
     partial: bool,
     /// The job loaded the middle pane (`Base::paging` clears).
@@ -134,6 +139,7 @@ struct Reply {
     tx: mpsc::Sender<Done>,
     view: ViewId,
     epoch: u64,
+    conn_epoch: u64,
     page: bool,
     export: bool,
     sent: bool,
@@ -152,6 +158,7 @@ impl Drop for Reply {
             let _ = self.tx.send(Done {
                 view: self.view,
                 epoch: self.epoch,
+                conn_epoch: self.conn_epoch,
                 partial: false,
                 page: self.page,
                 export: self.export,
@@ -183,6 +190,21 @@ enum Mode {
     },
     /// `s`: the export chooser.
     Export(ExportForm),
+    /// `n` / `e` in the Valkey connections: add (`old: None`) or edit one.
+    ConnForm {
+        old: Option<String>,
+        form: Form,
+    },
+    /// `d` on a stored Valkey connection: `y` removes it.
+    ConnDelete {
+        name: String,
+    },
+}
+
+/// A connection-store answer: the list, or a write's note / error.
+enum ConnDone {
+    Listed(Result<Vec<ValkeyConn>, String>),
+    Wrote(Result<String, String>),
 }
 
 /// What the refused-write message says.
@@ -240,6 +262,23 @@ pub struct CloudTab {
     cred_info: Option<CredInfo>,
     mode: Mode,
     clip: Box<dyn Clip>,
+    /// The Valkey connections (`cloud/valkey`); `None` in tests that
+    /// don't give one.
+    conn_store: Option<ConnStore>,
+    conns: Vec<ValkeyConn>,
+    conn_rx: Option<mpsc::Receiver<ConnDone>>,
+    /// `connections::generation()` when `conns` was read (`u64::MAX`:
+    /// never).
+    conns_gen: u64,
+    /// `R` on the connections: read them again.
+    conns_wanted: bool,
+    /// The connection this session picked (`Enter`); `None` = the
+    /// profile's own, when it has one.
+    valkey_conn: Option<String>,
+    /// Bumped on every connect: older Valkey results are dropped.
+    valkey_epoch: u64,
+    /// A `TabAction` for the shell (`e`: open the profile in Settings).
+    pending: Option<TabAction>,
 }
 
 impl CloudTab {
@@ -253,7 +292,8 @@ impl CloudTab {
             Backends::real(),
             Box::new(SystemClip),
         );
-        t.creds = Arc::new(CredCache::new().with_store(CredStore::new(kv)));
+        t.creds = Arc::new(CredCache::new().with_store(CredStore::new(kv.clone())));
+        t.conn_store = Some(ConnStore::new(kv));
         t
     }
 
@@ -300,6 +340,262 @@ impl CloudTab {
             cred_info: None,
             mode: Mode::Normal,
             clip,
+            conn_store: None,
+            conns: Vec::new(),
+            conn_rx: None,
+            conns_gen: u64::MAX,
+            conns_wanted: false,
+            valkey_conn: None,
+            valkey_epoch: 0,
+            pending: None,
+        }
+    }
+
+    /// Tests: keep the Valkey connections in `store`.
+    #[doc(hidden)]
+    pub fn set_conn_store(&mut self, store: ConnStore) {
+        self.conn_store = Some(store);
+        self.conns_gen = u64::MAX;
+    }
+
+    /// The Valkey connections read so far (tests).
+    pub fn valkey_connections(&self) -> &[ValkeyConn] {
+        &self.conns
+    }
+
+    /// The Valkey connection this session uses: its name and the env it
+    /// connects with, or why not; `None` when nothing is picked.
+    fn valkey_target(&self) -> Option<(String, Result<CloudEnv, String>)> {
+        let env = self.env.as_ref()?;
+        match &self.valkey_conn {
+            Some(n) => connections::resolve(env, &self.conns, n).map(|r| (n.clone(), r)),
+            // The profile's own (also when there is no list at all, so the
+            // "not configured" screen says what to set).
+            None if connections::profile_names_one(env) || self.conns.is_empty() => {
+                Some((PROFILE_CONN.to_string(), Ok(env.clone())))
+            }
+            None => None,
+        }
+    }
+
+    /// [`Self::valkey_target`]'s env, when it resolves.
+    fn valkey_env(&self) -> Option<CloudEnv> {
+        self.valkey_target().and_then(|(_, r)| r.ok())
+    }
+
+    /// Hand the view its connection rows (after a list read, a profile
+    /// load, a connect).
+    fn sync_valkey_rows(&mut self) {
+        let Some(env) = self.env.as_ref() else { return };
+        let entries = connections::entries(env, &self.conns);
+        let connected = self.valkey_target().map(|(n, _)| n);
+        self.valkey.set_conns(entries, connected);
+    }
+
+    /// Read the connections on a std thread (the store `block_on`s).
+    fn load_conns(&mut self) {
+        let Some(store) = self.conn_store.clone() else {
+            return;
+        };
+        self.conns_wanted = false;
+        self.conns_gen = connections::generation();
+        let (tx, rx) = mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("kludge-cloud-valkey".into())
+            .spawn(move || {
+                let _ = tx.send(ConnDone::Listed(store.list()));
+            });
+        if started.is_ok() {
+            self.conn_rx = Some(rx);
+        }
+    }
+
+    /// Write to the connection store on a std thread; `what` is the note.
+    fn write_conn(
+        &mut self,
+        what: String,
+        op: impl FnOnce(&ConnStore) -> Result<(), String> + Send + 'static,
+    ) {
+        let Some(store) = self.conn_store.clone() else {
+            self.error = Some("valkey connections: no store".into());
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("kludge-cloud-valkey".into())
+            .spawn(move || {
+                let _ = tx.send(ConnDone::Wrote(op(&store).map(|()| what)));
+            });
+        match started {
+            Ok(_) => self.conn_rx = Some(rx),
+            Err(e) => self.error = Some(format!("valkey connections: {e}")),
+        }
+    }
+
+    fn merge_conns(&mut self) -> bool {
+        let Some(rx) = &self.conn_rx else {
+            return false;
+        };
+        let done = match rx.try_recv() {
+            Ok(d) => d,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.conn_rx = None;
+                return true;
+            }
+        };
+        self.conn_rx = None;
+        match done {
+            ConnDone::Listed(Ok(list)) => {
+                self.conns = list;
+                // The picked one went away: back to the profile's own.
+                if let Some(n) = &self.valkey_conn
+                    && n != PROFILE_CONN
+                    && !self.conns.iter().any(|c| c.name == *n)
+                {
+                    self.valkey_conn = None;
+                    self.reset_valkey();
+                }
+                self.sync_valkey_rows();
+            }
+            ConnDone::Listed(Err(e)) => self.error = Some(format!("valkey connections: {e}")),
+            ConnDone::Wrote(Ok(note)) => {
+                self.error = None;
+                self.note = Some(note);
+                // Re-read (the generation moved).
+                self.conns_wanted = true;
+            }
+            ConnDone::Wrote(Err(e)) => self.error = Some(format!("valkey connections: {e}")),
+        }
+        true
+    }
+
+    /// Start the Valkey view over (a new connection): its in-flight
+    /// results are dropped, `poll` lists it again.
+    fn reset_valkey(&mut self) {
+        self.valkey_epoch += 1;
+        self.valkey = ValkeyView::default();
+        self.sync_valkey_rows();
+    }
+
+    /// `Enter` on a connection: use it in this session.
+    fn connect(&mut self, name: String) {
+        self.valkey_conn = Some(name.clone());
+        self.reset_valkey();
+        self.valkey.base_mut().focus = views::Focus::Middle;
+        match self.valkey_target() {
+            Some((_, Err(e))) => self.error = Some(e),
+            _ => {
+                self.error = None;
+                self.note = Some(format!("valkey: {name}"));
+            }
+        }
+    }
+
+    /// `n` (add) / `e` (edit `old`) a Valkey connection.
+    fn conn_form(&mut self, old: Option<&ValkeyConn>) {
+        let (title, name, url, auth) = match old {
+            Some(c) => (
+                format!("edit Valkey connection {}", c.name),
+                c.name.as_str(),
+                c.url.as_str(),
+                c.auth.as_str(),
+            ),
+            None => ("add a Valkey connection".to_string(), "", "", "url"),
+        };
+        let form = Form::new(title, "save")
+            .field("name", name)
+            .field("url", url)
+            .field("auth: url | aws", auth)
+            // A URL with a password is drawn as `*`s.
+            .mask_when(1, 1, connections::url_has_password);
+        self.mode = Mode::ConnForm {
+            old: old.map(|c| c.name.clone()),
+            form,
+        };
+    }
+
+    fn submit_conn(&mut self, old: Option<String>, form: Form) {
+        let Some(auth) = ConnAuth::parse(form.value(2)) else {
+            self.error = Some("auth: url (credentials in the url) or aws (IAM token)".into());
+            self.mode = Mode::ConnForm { old, form };
+            return;
+        };
+        let c = match ValkeyConn::checked(form.value(0), form.value(1), auth) {
+            Ok(c) => c,
+            Err(e) => {
+                self.error = Some(e);
+                self.mode = Mode::ConnForm { old, form };
+                return;
+            }
+        };
+        let taken = self
+            .conns
+            .iter()
+            .any(|o| o.name == c.name && old.as_deref() != Some(c.name.as_str()));
+        if taken {
+            self.error = Some(format!("a connection `{}` exists: e edits it", c.name));
+            self.mode = Mode::ConnForm { old, form };
+            return;
+        }
+        // Editing the one in use: reconnect with the new settings.
+        if old.is_some() && old == self.valkey_conn {
+            self.valkey_conn = Some(c.name.clone());
+            self.reset_valkey();
+        }
+        let note = format!("saved Valkey connection {}", c.name);
+        let old_name = old.unwrap_or_else(|| c.name.clone());
+        self.write_conn(note, move |s| s.replace(&old_name, &c));
+    }
+
+    /// `e` where the profile is what's missing: open it in Settings.
+    fn edit_profile_in_settings(&mut self) {
+        let p = self
+            .env
+            .as_ref()
+            .map(|e| e.profile.clone())
+            .unwrap_or_else(|| self.profile.clone());
+        self.pending = Some(TabAction::OpenTabAt {
+            name: "settings".into(),
+            target: format!("profile:{p}"),
+        });
+    }
+
+    /// `n` / `e` / `d` on the Valkey connections (left pane). Returns
+    /// whether the key was one of them.
+    fn conn_key(&mut self, key: &KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Char('n') => {
+                self.conn_form(None);
+                true
+            }
+            KeyCode::Char('e') => {
+                match self.valkey.selected_conn().cloned() {
+                    Some(c) if c.implicit => self.edit_profile_in_settings(),
+                    Some(c) => {
+                        if let Some(stored) = self.conns.iter().find(|s| s.name == c.name).cloned()
+                        {
+                            self.conn_form(Some(&stored));
+                        }
+                    }
+                    None => self.note = Some("e edits a connection: move to one".into()),
+                }
+                true
+            }
+            KeyCode::Char('d') => {
+                match self.valkey.selected_conn().cloned() {
+                    Some(c) if c.implicit => {
+                        self.note = Some(
+                            "the profile's own connection: e edits the profile's VALKEY_* keys"
+                                .into(),
+                        )
+                    }
+                    Some(c) => self.mode = Mode::ConnDelete { name: c.name },
+                    None => self.note = Some("d removes a connection: move to one".into()),
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -489,6 +785,7 @@ impl CloudTab {
             self.login_hold = false;
             self.auto_after = None;
         }
+        self.sync_valkey_rows();
     }
 
     // ------------------------------------------------------------ login
@@ -582,9 +879,8 @@ impl CloudTab {
     fn view_needs_creds(&self, v: ViewId) -> bool {
         match v {
             ViewId::Valkey => self
-                .env
-                .as_ref()
-                .and_then(|e| valkey::target_from_env(e).ok())
+                .valkey_env()
+                .and_then(|e| valkey::target_from_env(&e).ok())
                 .is_some_and(|t| t.iam.is_some()),
             _ => true,
         }
@@ -602,7 +898,25 @@ impl CloudTab {
             self.error = Some(READ_ONLY.into());
             return;
         }
-        let source = if job.needs_creds(&env) {
+        // Valkey runs against the picked connection: its env is the
+        // profile with the connection's `VALKEY_*` keys (credentials are
+        // still fetched for the profile itself).
+        let access_env = if job.view() == ViewId::Valkey {
+            match self.valkey_target() {
+                Some((_, Ok(e))) => e,
+                Some((_, Err(e))) => {
+                    self.error = Some(e);
+                    return;
+                }
+                None => {
+                    self.note = Some("not connected: Enter on a connection connects".into());
+                    return;
+                }
+            }
+        } else {
+            env.clone()
+        };
+        let source = if job.needs_creds(&access_env) {
             match &self.source {
                 Some(s) => Some(s.clone()),
                 None => {
@@ -625,10 +939,12 @@ impl CloudTab {
             base.paging = true;
         }
         let epoch = self.env_epoch;
+        let conn_epoch = self.valkey_epoch;
         let reply = Reply {
             tx: self.tx.clone(),
             view,
             epoch,
+            conn_epoch,
             page,
             export,
             sent: false,
@@ -641,6 +957,7 @@ impl CloudTab {
             let mut done = Done {
                 view,
                 epoch,
+                conn_epoch,
                 partial: false,
                 page,
                 export,
@@ -663,12 +980,16 @@ impl CloudTab {
                 },
                 None => None,
             };
-            let access = Access { env, creds };
+            let access = Access {
+                env: access_env,
+                creds,
+            };
             let progress = move |o: Outcome| {
                 let tx = progress_tx.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = tx.send(Done {
                     view,
                     epoch,
+                    conn_epoch,
                     partial: true,
                     page: false,
                     export: false,
@@ -683,8 +1004,11 @@ impl CloudTab {
     }
 
     fn merge_done(&mut self, d: Done) {
-        if d.epoch != self.env_epoch {
-            // Started under another profile (the views were reset).
+        if d.epoch != self.env_epoch
+            || (d.view == ViewId::Valkey && d.conn_epoch != self.valkey_epoch)
+        {
+            // Started under another profile or Valkey connection (the
+            // view was reset).
             return;
         }
         let base = self.view_mut(d.view).base_mut();
@@ -820,6 +1144,7 @@ impl CloudTab {
                     self.mode = Mode::Export(form);
                 }
             }
+            Act::Connect(name) => self.connect(name),
         }
     }
 
@@ -939,6 +1264,19 @@ impl CloudTab {
                 FormKey::Cancel => self.note = Some("cancelled".into()),
                 FormKey::Continue => self.mode = Mode::Export(form),
             },
+            Mode::ConnForm { old, mut form } => match form.handle_key(&key) {
+                FormOutcome::Submit => self.submit_conn(old, form),
+                FormOutcome::Cancel => self.note = Some("cancelled".into()),
+                FormOutcome::Continue => self.mode = Mode::ConnForm { old, form },
+            },
+            Mode::ConnDelete { name } => {
+                if key.code == KeyCode::Char('y') {
+                    let note = format!("removed Valkey connection {name}");
+                    self.write_conn(note, move |s| s.remove(&name).map(|_| ()));
+                } else {
+                    self.note = Some("cancelled".into());
+                }
+            }
             Mode::Confirm { job, .. } => {
                 if key.code == KeyCode::Char('y') {
                     if let Job::Export { cancel, .. } = &job {
@@ -1002,6 +1340,19 @@ impl CloudTab {
         if key.code == KeyCode::Esc && self.cancel_running() {
             return;
         }
+        // The "not configured" screens: `e` opens the profile in the
+        // Settings tab; in Valkey `n` adds a connection.
+        if self.not_configured(v).is_some() {
+            match key.code {
+                KeyCode::Char('e') => return self.edit_profile_in_settings(),
+                KeyCode::Char('n') if v == ViewId::Valkey => return self.conn_form(None),
+                _ => {}
+            }
+        }
+        // The Valkey connections (left pane): `n` / `e` / `d`.
+        if v == ViewId::Valkey && focus == Focus::Left && self.conn_key(&key) {
+            return;
+        }
         match key.code {
             KeyCode::Char(c @ '1'..='3') => {
                 return self.switch(ViewId::ALL[(c as u8 - b'1') as usize]);
@@ -1023,6 +1374,10 @@ impl CloudTab {
                     if !self.view_ref(v).base().loaded {
                         return;
                     }
+                }
+                if v == ViewId::Valkey && focus == Focus::Left {
+                    // Another process (the CLI) may have added one.
+                    self.conns_wanted = true;
                 }
                 let a = self.view_mut(v).refresh(focus);
                 return self.act(a);
@@ -1253,6 +1608,14 @@ impl CloudTab {
             },
             self.cred_label()
         );
+        if self.view == ViewId::Valkey
+            && let Some((name, Ok(_))) = self.valkey_target()
+            && (self.valkey_conn.is_some()
+                || !self.conns.is_empty()
+                || self.valkey.conn_count() > 0)
+        {
+            s.push_str(&format!("  valkey:{name}"));
+        }
         if let Some(e) = &self.error {
             s.push_str("  | ");
             s.push_str(e);
@@ -1271,9 +1634,9 @@ impl CloudTab {
         };
         let aws = env.region().is_some() && self.source.is_some() && self.auth_note.is_none();
         match v {
-            ViewId::Valkey => match valkey::target_from_env(env) {
-                Ok(t) => t.iam.is_none() || aws,
-                Err(_) => false,
+            ViewId::Valkey => match self.valkey_env().map(|e| valkey::target_from_env(&e)) {
+                Some(Ok(t)) => t.iam.is_none() || aws,
+                _ => false,
             },
             _ => aws,
         }
@@ -1318,7 +1681,16 @@ impl CloudTab {
             }
             (!missing.is_empty() || self.auth_note.is_some()).then_some(l)
         };
+        let edit = format!("  e  edit profile `{p}` in the Settings tab");
+        let with_edit = |mut l: Vec<String>| {
+            l.push(String::new());
+            l.push(edit.clone());
+            l
+        };
         match v {
+            // With stored connections the panes stay up: the left lists
+            // them, and a connection's problem is the status line's.
+            ViewId::Valkey if !self.conns.is_empty() => None,
             ViewId::Valkey => match valkey::target_from_env(env) {
                 Err(e) => Some(vec![
                     format!("Valkey is not configured for profile `{p}`: {e}."),
@@ -1331,21 +1703,27 @@ impl CloudTab {
                     "  VALKEY_CACHE (default: the host's first label)".into(),
                     "  VALKEY_SERVERLESS=true   VALKEY_TLS=false   (optional)".into(),
                     "  + AWS credentials (below) to sign the auth token".into(),
+                    String::new(),
+                    "  n  add a Valkey connection instead (name, url, auth url | aws)".into(),
+                    edit.clone(),
                 ]),
                 Ok(t) if t.iam.is_some() => creds_lines(
                     "Valkey IAM auth",
                     "  (the token is signed for VALKEY_USER on VALKEY_CACHE)",
-                ),
+                )
+                .map(with_edit),
                 Ok(_) => None,
             },
             ViewId::S3 => creds_lines(
                 "S3",
                 "  S3_ENDPOINT             (optional: MinIO / LocalStack)",
-            ),
+            )
+            .map(with_edit),
             ViewId::Dynamo => creds_lines(
                 "DynamoDB",
                 "  DYNAMODB_ENDPOINT       (optional: DynamoDB Local)",
-            ),
+            )
+            .map(with_edit),
         }
     }
 
@@ -1508,6 +1886,12 @@ impl Tab for CloudTab {
             Mode::Confirm { msg, .. } => {
                 profile_grid::render_confirm(frame, rows[1], &sanitize(msg, 0, 400))
             }
+            Mode::ConnForm { form, .. } => form.render(frame, rows[1]),
+            Mode::ConnDelete { name } => profile_grid::render_confirm(
+                frame,
+                rows[1],
+                &sanitize(&format!("remove Valkey connection {name}?"), 0, 400),
+            ),
         }
     }
 
@@ -1515,7 +1899,7 @@ impl Tab for CloudTab {
         match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.handle_key(*k),
             Event::Paste(text) => match &mut self.mode {
-                Mode::Form { form, .. } => form.paste(text),
+                Mode::Form { form, .. } | Mode::ConnForm { form, .. } => form.paste(text),
                 Mode::Export(form) => form.paste(text),
                 _ => {
                     let f = self.focus();
@@ -1549,6 +1933,16 @@ impl Tab for CloudTab {
             }
             changed |= self.merge_env();
         }
+        // The Valkey connections: read on first sight, after a write
+        // here (the generation moved) and on `R` in the left pane.
+        if self.conn_store.is_some()
+            && self.conn_rx.is_none()
+            && (self.conns_wanted || self.conns_gen != connections::generation())
+        {
+            self.load_conns();
+            changed = true;
+        }
+        changed |= self.merge_conns();
         // The login: its answer, then a new one when nothing valid is
         // resident (first entry, a profile change, the refresh margin).
         changed |= self.merge_login();
@@ -1589,7 +1983,15 @@ impl Tab for CloudTab {
                 changed = true;
             }
         }
-        changed || self.in_flight() > 0 || self.env_rx.is_some() || self.login_rx.is_some()
+        changed
+            || self.in_flight() > 0
+            || self.env_rx.is_some()
+            || self.login_rx.is_some()
+            || self.conn_rx.is_some()
+    }
+
+    fn take_pending_action(&mut self) -> Option<TabAction> {
+        self.pending.take()
     }
 
     fn config_changed(&mut self, config: &Arc<kludge_config::Config>) {
@@ -1625,6 +2027,17 @@ impl Tab for CloudTab {
     fn claims_help_key(&self) -> bool {
         // `?` is the Valkey value search; F1 / `<leader> ?` still help.
         self.view == ViewId::Valkey
+    }
+
+    /// The focused pane / popup's keys, short.
+    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
+        kludge_tab_api::here_hints(self.here().1)
+    }
+
+    /// The `?` modal's Here section for the focused pane / popup.
+    fn help_here(&self) -> HelpSection {
+        let (title, rows) = self.here();
+        kludge_tab_api::here_section(title, rows)
     }
 
     fn help_sections(&self) -> Vec<HelpSection> {
@@ -1677,6 +2090,11 @@ impl Tab for CloudTab {
                         "P",
                         "Put a local file / an item (needs [cloud] allow_writes; confirms)",
                     ),
+                    (
+                        "n / e / d (Valkey, left)",
+                        "Add / edit / remove a Valkey connection (name, url, auth url | aws); Enter connects",
+                    ),
+                    ("e (not configured)", "Open the profile in the Settings tab"),
                 ],
             },
             HelpSection {
@@ -1714,6 +2132,235 @@ impl Tab for CloudTab {
         Some(self)
     }
 }
+
+impl CloudTab {
+    /// The focused pane / popup's "Here" table and its title.
+    fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
+        match &self.mode {
+            Mode::Form { .. } | Mode::ConnForm { .. } | Mode::Export(_) => {
+                return ("Here: form", CLOUD_FORM_HERE);
+            }
+            Mode::Confirm { .. } | Mode::ConnDelete { .. } => {
+                return ("Here: confirm", CLOUD_CONFIRM_HERE);
+            }
+            Mode::Normal => {}
+        }
+        let v = self.view;
+        if self.env.is_some() && self.not_configured(v).is_some() {
+            return if v == ViewId::Valkey {
+                ("Here: Valkey not configured", CLOUD_VALKEY_UNSET_HERE)
+            } else {
+                ("Here: not configured", CLOUD_UNSET_HERE)
+            };
+        }
+        let base = self.view_ref(v).base();
+        if base.pane(base.focus).is_some_and(|p| p.prompt.is_some()) {
+            return ("Here: prompt", CLOUD_PROMPT_HERE);
+        }
+        match (v, base.focus) {
+            (_, Focus::Detail) => ("Here: detail", CLOUD_DETAIL_HERE),
+            (ViewId::Valkey, Focus::Left) => ("Here: Valkey connections", CLOUD_VALKEY_LEFT_HERE),
+            (ViewId::Valkey, _) => ("Here: Valkey keys", CLOUD_VALKEY_MID_HERE),
+            (ViewId::S3, Focus::Left) => ("Here: S3 buckets", CLOUD_LEFT_HERE),
+            (ViewId::S3, _) => ("Here: S3 objects", CLOUD_S3_MID_HERE),
+            (ViewId::Dynamo, Focus::Left) => ("Here: DynamoDB tables", CLOUD_LEFT_HERE),
+            (ViewId::Dynamo, _) => ("Here: DynamoDB items", CLOUD_DDB_MID_HERE),
+        }
+    }
+}
+
+/// The Cloud tab's "Here" keys per pane / popup: `(key, short, full)`.
+const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "j / k",
+        "move",
+        "Connections (@ = this session's), then namespaces",
+    ),
+    (
+        "Enter",
+        "connect / open",
+        "Connect to the connection; on a namespace, list its keys",
+    ),
+    (
+        "n",
+        "add",
+        "Add a Valkey connection: name, url, auth url | aws",
+    ),
+    (
+        "e",
+        "edit",
+        "Edit the connection (the profile's own: open it in Settings)",
+    ),
+    ("d", "remove", "Remove the stored connection (y confirms)"),
+    ("/", "filter", "Filter the list live"),
+    ("R", "re-read", "Re-read the connections and the keys"),
+    ("] / [", "panes", "Next / previous pane"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+];
+
+const CLOUD_VALKEY_MID_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Keys (type and TTL fill in)"),
+    ("Enter / l", "open", "The key's value in the detail"),
+    ("/", "filter", "Filter live; Enter also sets SCAN MATCH"),
+    (
+        "?",
+        "value search",
+        "Search the listed keys' values (Esc cancels)",
+    ),
+    (
+        "G / m",
+        "load all / more",
+        "Keep loading pages / the next page",
+    ),
+    ("y", "copy", "Copy the key"),
+    (
+        "s",
+        "export",
+        "Export the listed keys {key, type, ttl, value}",
+    ),
+    ("h / [", "connections", "The left pane"),
+    ("R", "re-read", "SCAN again"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+];
+
+const CLOUD_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Buckets / tables"),
+    ("Enter / l", "open", "List its objects / items"),
+    ("/", "filter", "Filter live"),
+    ("y", "copy", "Copy the name"),
+    ("R", "re-read", "List again"),
+    ("] / [", "panes", "Next / previous pane"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+];
+
+const CLOUD_S3_MID_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Prefixes and objects"),
+    (
+        "Enter / l",
+        "open",
+        "A prefix: into it; an object: its body in the detail",
+    ),
+    (
+        "h / Backspace",
+        "up",
+        "Up a prefix; at the top, the buckets",
+    ),
+    ("/", "filter", "Filter live"),
+    (
+        "G / m",
+        "load all / more",
+        "Keep loading pages / the next page",
+    ),
+    ("s", "export", "Export the listing"),
+    (
+        "D / P",
+        "delete / put",
+        "Delete the object / put a local file ([cloud] allow_writes)",
+    ),
+    ("y", "copy", "Copy the key"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+];
+
+const CLOUD_DDB_MID_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Items of the scan"),
+    (
+        "Enter / l",
+        "open",
+        "The item in the detail (r there: raw typed JSON)",
+    ),
+    ("/", "filter", "Filter the items' JSON live"),
+    (
+        "G / m",
+        "load all / more",
+        "Keep loading batches / the next batch",
+    ),
+    (
+        "s",
+        "export",
+        "Export all / the selected items as jsonl / csv",
+    ),
+    (
+        "D / P",
+        "delete / put",
+        "Delete the item / put one ([cloud] allow_writes)",
+    ),
+    ("h", "tables", "Back to the tables"),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+];
+
+const CLOUD_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k  g / G", "scroll", "Lines of the value"),
+    ("za zM zR", "fold", "Toggle / close all / open all"),
+    ("/ n N", "search", "Search the value; next / previous hit"),
+    (
+        "V  y / Y",
+        "copy",
+        "Select lines; copy them / the whole value",
+    ),
+    (
+        "f",
+        "full size",
+        "The detail over the whole tab (f / q / Esc back)",
+    ),
+    (
+        ".",
+        "JSON filter",
+        "The value at a path (.a.b[0]; . alone clears)",
+    ),
+    ("r", "raw", "DynamoDB: raw attribute-typed JSON / plain"),
+    ("m", "more", "S3: read the next 1 MB"),
+    ("h / Backspace", "back", "Back to the list"),
+];
+
+const CLOUD_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "e",
+        "edit profile",
+        "Open the profile in the Settings tab to set the keys",
+    ),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+    ("R", "retry", "Try the login again"),
+];
+
+const CLOUD_VALKEY_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "n",
+        "add connection",
+        "Add a Valkey connection (name, url, auth url | aws)",
+    ),
+    (
+        "e",
+        "edit profile",
+        "Open the profile in the Settings tab (VALKEY_URL / VALKEY_HOST)",
+    ),
+    ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
+];
+
+const CLOUD_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "type",
+        "query",
+        "The filter (applied live) or the value search",
+    ),
+    (
+        "Enter",
+        "keep / search",
+        "Keep the filter (Valkey: SCAN MATCH) / run the value search",
+    ),
+    ("Esc", "clear", "Clear the filter / drop the search"),
+];
+
+const CLOUD_FORM_HERE: &[kludge_tab_api::HereKey] = &[
+    ("type", "edit", "The field's text"),
+    ("Tab / S-Tab", "next field", "Move between the fields"),
+    ("Enter", "submit", "Save / run it"),
+    ("Esc", "cancel", "Nothing changes"),
+];
+
+const CLOUD_CONFIRM_HERE: &[kludge_tab_api::HereKey] = &[
+    ("y", "yes", "Do it"),
+    ("any other key", "cancel", "Nothing changes"),
+];
 
 /// An in-memory clipboard for tests.
 #[doc(hidden)]

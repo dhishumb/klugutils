@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crossterm::event::{Event, KeyCode, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -1778,6 +1778,23 @@ impl NotesTab {
         ]
     }
 
+    /// The notes view's "Here" table for its mode, and its title.
+    fn notes_here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
+        match self.mode {
+            Mode::Editing(_) => ("Here: editing a note", NOTES_EDIT_HERE),
+            Mode::Filter(_) | Mode::TagFilter(_) | Mode::CategoryFilter(_) => {
+                ("Here: filter", NOTES_FILTER_HERE)
+            }
+            Mode::Search(_) => ("Here: vector search", NOTES_SEARCH_HERE),
+            Mode::DeleteConfirm(_) => ("Here: delete?", NOTES_CONFIRM_HERE),
+            Mode::ExportPrompt(_) | Mode::AttachPrompt(_) => {
+                ("Here: path prompt", NOTES_PROMPT_HERE)
+            }
+            Mode::DetachPending => ("Here: detach an image", NOTES_DETACH_HERE),
+            Mode::Browse => ("Here: browse", NOTES_BROWSE_HERE),
+        }
+    }
+
     fn notes_chat_context(&self) -> Option<ChatContext> {
         let summary = match &self.mode {
             Mode::Search(s) => format!(
@@ -1802,8 +1819,97 @@ impl NotesTab {
     }
 }
 
-/// `H` / `L` between the views, and the one-line `Notes | DB` header.
-const VIEWS_HELP: (&str, &str) = ("H / L", "Switch the view: Notes | DB (the DB browser)");
+/// The Notes view's "Here" keys per mode: `(key, short, full)`.
+const NOTES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Cursor in the list"),
+    ("h / l", "list / detail", "Focus the list / the detail pane"),
+    ("n", "new", "A new note (inline vim editor)"),
+    ("e", "edit", "Edit the selected note"),
+    ("d", "delete", "Delete the note (y to confirm)"),
+    ("/", "filter", "Substring filter on the title"),
+    (
+        "t / C",
+        "tag / category",
+        "Filter by tag / by category path",
+    ),
+    ("s", "search", "Vector search over every note"),
+    ("f", "follow link", "Follow the [[link]] under the cursor"),
+    (
+        "i / da",
+        "attach / detach",
+        "Attach an image file; da then 0-9 removes the Nth",
+    ),
+    ("P", "pin", "Pin the note to the top"),
+    (
+        "E",
+        "export",
+        "Write every note as <slug>.md into a directory",
+    ),
+    ("R", "reload", "Re-read the notes from the store"),
+];
+
+const NOTES_EDIT_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "i / a / o",
+        "insert",
+        "Insert mode (vim motions in normal mode)",
+    ),
+    (":wq", "save", "Save (re-embedded) and close"),
+    (
+        "Esc",
+        "normal / close",
+        "Insert -> normal; in normal mode close when clean",
+    ),
+    (":q!", "discard", "Close without saving"),
+    (":export", "write .md", "Write the note as a markdown file"),
+];
+
+const NOTES_FILTER_HERE: &[kludge_tab_api::HereKey] = &[
+    ("type", "narrow", "The list narrows as you type"),
+    ("Enter", "keep", "Keep the filter and go back to the list"),
+    ("Esc", "clear", "Clear the filter"),
+];
+
+const NOTES_SEARCH_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "type",
+        "query",
+        "What to search for (by meaning, not substring)",
+    ),
+    ("Enter", "search", "Run the vector search"),
+    ("Esc", "cancel", "Back to the list"),
+];
+
+const NOTES_CONFIRM_HERE: &[kludge_tab_api::HereKey] = &[
+    ("y", "delete", "Delete the note"),
+    ("n / Esc", "cancel", "Keep it"),
+];
+
+const NOTES_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "type",
+        "path",
+        "A directory (export) or an image file (attach)",
+    ),
+    ("Enter", "go", "Export / attach"),
+    ("Esc", "cancel", "Back to the list"),
+];
+
+const NOTES_DETACH_HERE: &[kludge_tab_api::HereKey] = &[
+    ("0-9", "remove Nth", "Remove the Nth attachment of the note"),
+    ("Esc", "cancel", "Back"),
+];
+
+/// `1` / `2` (and `]` / `[`) between the views, the Notes | DB keys the
+/// Here section adds while nothing is typed.
+const VIEWS_HERE: &[(&str, &str)] = &[("1 / 2", "Notes / DB view"), ("] / [", "cycle the views")];
+
+/// `1` / `2` (and `]` / `[`) between the views, and the one-line
+/// `1 Notes | 2 DB` header - the Cloud tab's pattern.
+const VIEWS_HELP: (&str, &str) = (
+    "1 / 2  ] / [",
+    "Switch the view: 1 Notes | 2 DB (the DB browser); ] / [ cycle. 3..9 still jump kludge tabs",
+);
 
 impl NotesTab {
     /// Embed `db` (the DB browser) as the tab's second view.
@@ -1851,10 +1957,9 @@ impl NotesTab {
         };
         let line = Line::from(vec![
             Span::raw(" "),
-            Span::styled("Notes", n),
+            Span::styled("1 Notes", n),
             Span::styled(" | ", off),
-            Span::styled("DB", d),
-            Span::styled("   H / L switch", off),
+            Span::styled("2 DB", d),
         ]);
         frame.render_widget(Paragraph::new(line), area);
     }
@@ -1889,20 +1994,28 @@ impl Tab for NotesTab {
     }
 
     fn handle_event(&mut self, event: &Event) {
-        // `H` / `L` switch the views when the view in front isn't taking
-        // every key (a filter, an editor, a popup).
+        // `1` / `2` pick a view and `]` / `[` cycle them, while the view
+        // in front isn't taking every key (a filter, an editor, a popup).
+        // Shift is allowed: terminals report some of these with it.
         if self.db.is_some()
             && !self.captures_input()
             && let Event::Key(k) = event
-            && k.kind == KeyEventKind::Press
-            && k.modifiers.is_empty()
-            && let KeyCode::Char(c @ ('H' | 'L')) = k.code
+            && k.kind != KeyEventKind::Release
+            && !k
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && let KeyCode::Char(c @ ('1' | '2' | ']' | '[')) = k.code
         {
-            self.set_view(if c == 'H' {
-                NotesView::Notes
-            } else {
-                NotesView::Db
-            });
+            let view = match c {
+                '1' => NotesView::Notes,
+                '2' => NotesView::Db,
+                // Two views: either direction is the other one.
+                _ => match self.view {
+                    NotesView::Notes => NotesView::Db,
+                    NotesView::Db => NotesView::Notes,
+                },
+            };
+            self.set_view(view);
             return;
         }
         match (self.view, self.db.as_mut()) {
@@ -1937,6 +2050,12 @@ impl Tab for NotesTab {
         }
     }
 
+    /// `1` / `2` are the views while nothing is being typed (`3`..`9`
+    /// still jump kludge tabs).
+    fn claims_digit_key(&self, c: char) -> bool {
+        self.db.is_some() && !self.captures_input() && matches!(c, '1' | '2')
+    }
+
     fn take_pending_action(&mut self) -> Option<TabAction> {
         if let Some(a) = self.notes_take_pending_action() {
             return Some(a);
@@ -1950,9 +2069,38 @@ impl Tab for NotesTab {
             None => self.notes_hints(),
         };
         if self.db.is_some() && !self.captures_input() {
-            v.push(("H/L", "notes / db"));
+            v.push(("1/2", "notes / db"));
         }
         v
+    }
+
+    /// The view in front's keys, plus `1/2` (the views) while nothing is
+    /// typed.
+    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
+        let mut v = match self.db_front() {
+            Some(db) => db.hint_row(),
+            None => kludge_tab_api::here_hints(self.notes_here().1),
+        };
+        if self.db.is_some() && !self.captures_input() {
+            v.push(("1/2", "views"));
+        }
+        v
+    }
+
+    /// The `?` modal's Here section: the view in front's, plus the view
+    /// keys while nothing is typed.
+    fn help_here(&self) -> HelpSection {
+        let mut h = match self.db_front() {
+            Some(db) => db.help_here(),
+            None => {
+                let (title, rows) = self.notes_here();
+                kludge_tab_api::here_section(title, rows)
+            }
+        };
+        if self.db.is_some() && !self.captures_input() {
+            h.bindings.extend_from_slice(VIEWS_HERE);
+        }
+        h
     }
 
     /// The view in front's sections first, then the other's, so the
@@ -3062,20 +3210,23 @@ mod editing_esc_tests {
             .collect()
     }
 
-    /// `H` / `L` switch Notes | DB; the DB view gets the keys, polls,
-    /// sheds and its pending action; a typing DB view keeps `H` / `L`.
+    /// `1` / `2` switch Notes | DB (claimed from the shell while nothing
+    /// is typed) and `]` / `[` cycle; the DB view gets the keys, polls,
+    /// sheds and its pending action; a typing DB view keeps the digits.
     #[test]
-    fn h_l_switch_between_notes_and_the_db_view() {
+    fn digits_switch_between_notes_and_the_db_view() {
         let f = fixture();
         let stub = StubDb::default();
         let (keys, polls, sheds) = (stub.keys.clone(), stub.polls.clone(), stub.sheds.clone());
         let mut tab = f.tab.with_db_view(Box::new(stub));
         assert_eq!(tab.view(), NotesView::Notes);
         let s = screen(&mut tab);
-        assert!(s.starts_with(" Notes | DB   H / L switch"), "{s}");
+        assert!(s.starts_with(" 1 Notes | 2 DB "), "{s}");
+        assert!(tab.claims_digit_key('1') && tab.claims_digit_key('2'));
+        assert!(!tab.claims_digit_key('3'), "3..9 still jump kludge tabs");
         tab.poll();
         assert_eq!(*polls.lock().unwrap(), 0, "not polled before it is shown");
-        press(&mut tab, KeyCode::Char('L'));
+        press(&mut tab, KeyCode::Char('2'));
         assert_eq!(tab.view(), NotesView::Db);
         assert!(screen(&mut tab).contains("stub db view"));
         press(&mut tab, KeyCode::Char('d'));
@@ -3091,28 +3242,54 @@ mod editing_esc_tests {
         tab.poll();
         tab.shed_caches();
         assert_eq!((*polls.lock().unwrap(), *sheds.lock().unwrap()), (1, 1));
-        // Typing in the DB view: `H` is a character for it.
+        // Typing in the DB view: `1` is a character for it.
         press(&mut tab, KeyCode::Char('/'));
         assert!(tab.captures_input());
-        press(&mut tab, KeyCode::Char('H'));
+        assert!(!tab.claims_digit_key('1'));
+        press(&mut tab, KeyCode::Char('1'));
         assert_eq!(tab.view(), NotesView::Db);
-        assert_eq!(keys.lock().unwrap().last(), Some(&KeyCode::Char('H')));
-        // Back to Notes (a fresh stub isn't typing).
+        assert_eq!(keys.lock().unwrap().last(), Some(&KeyCode::Char('1')));
+        // Back to Notes (a fresh stub isn't typing); `]` / `[` cycle, with
+        // or without the Shift some terminals add.
         let mut tab = fixture().tab.with_db_view(Box::new(StubDb::default()));
-        press(&mut tab, KeyCode::Char('L'));
-        press(&mut tab, KeyCode::Char('H'));
+        press(&mut tab, KeyCode::Char('2'));
+        press(&mut tab, KeyCode::Char('1'));
+        assert_eq!(tab.view(), NotesView::Notes);
+        press(&mut tab, KeyCode::Char(']'));
+        assert_eq!(tab.view(), NotesView::Db);
+        tab.handle_event(&Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('['),
+            crossterm::event::KeyModifiers::SHIFT,
+        )));
         assert_eq!(tab.view(), NotesView::Notes);
         tab.poll();
         assert!(tab.help_sections()[0].title.starts_with("Notes tab"));
     }
 
+    /// A note being edited keeps every digit: `2` is text (a count), not
+    /// the DB view, and the shell is not asked to route it.
+    #[test]
+    fn digits_typed_while_editing_a_note_stay_text() {
+        let mut tab = fixture().tab.with_db_view(Box::new(StubDb::default()));
+        press(&mut tab, KeyCode::Char('n'));
+        assert!(tab.captures_input(), "the editor is up");
+        assert!(!tab.claims_digit_key('2'));
+        press(&mut tab, KeyCode::Char('2'));
+        press(&mut tab, KeyCode::Char(']'));
+        assert_eq!(tab.view(), NotesView::Notes);
+    }
+
     /// Without the DB view (`tab-notes` without `tab-db`) there is no
-    /// header and `L` does nothing.
+    /// header and the digits stay the shell's.
     #[test]
     fn without_a_db_view_notes_is_the_whole_tab() {
         let mut f = fixture();
-        assert!(!screen(&mut f.tab).contains("Notes | DB"));
-        press(&mut f.tab, KeyCode::Char('L'));
+        assert!(!screen(&mut f.tab).contains("Notes | 2 DB"));
+        assert!(
+            !f.tab.claims_digit_key('2'),
+            "2 still jumps to kludge tab 2"
+        );
+        press(&mut f.tab, KeyCode::Char(']'));
         assert_eq!(f.tab.view(), NotesView::Notes);
     }
 }

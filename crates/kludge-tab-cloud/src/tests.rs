@@ -117,10 +117,18 @@ fn three_views_render_with_mocks() {
         s.contains("keys  match *  6") && s.contains("profile:1") && s.contains("user:2"),
         "{s}"
     );
-    // The left pane: namespaces from the keys seen; the middle: type + TTL.
+    // The left pane: the profile's own connection (`@`: in use), then
+    // namespaces from the keys seen; the middle: type + TTL.
     assert!(
-        s.contains("namespaces  3") && s.contains("user:*  2") && s.contains("zset  ttl 90s"),
+        s.contains("connections 1  namespa")
+            && s.contains("@ profile  url  VALKEY_U")
+            && s.contains("user:*  2")
+            && s.contains("zset  ttl 90s"),
         "{s}"
+    );
+    assert!(
+        s.contains("valkey:profile"),
+        "the status names the connection: {s}"
     );
     assert!(
         s.contains("profile:dev") && s.contains("region:us-east-1") && s.contains("read-only"),
@@ -1017,8 +1025,8 @@ fn three_pane_navigation_per_view() {
     press(&mut t, KeyCode::Char('1'));
     assert_eq!(t.focus(), Focus::Middle);
     press(&mut t, KeyCode::Char('['));
-    // `*`, profile:*, queue:*, user:*
-    typ(&mut t, "jjj\n");
+    // the `profile` connection, `*`, profile:*, queue:*, user:*
+    typ(&mut t, "jjjj\n");
     settle(&mut t);
     let s = screen(&mut t);
     assert!(
@@ -1034,7 +1042,7 @@ fn three_pane_navigation_per_view() {
     press(&mut t, KeyCode::Char('h'));
     assert_eq!(
         (t.focus(), t.pane_state(Focus::Left).unwrap().0),
-        (Focus::Left, 3)
+        (Focus::Left, 4)
     );
 }
 
@@ -1684,4 +1692,177 @@ fn measure_two_mb_object_detail() {
         "OBJECT {size} bytes: first 1 MB opened median {:.2} ms max {:.2} ms; whole object as JSON median {:.2} ms max {:.2} ms",
         first[7], first[14], whole[7], whole[14]
     );
+}
+
+/// Valkey connections in the app: the profile's own entry first, the
+/// stored ones after (passwords masked); `Enter` connects each over its
+/// auth path (a `url` one without AWS credentials, an `aws` one with the
+/// IAM target and the profile's credentials); `n` adds one through the
+/// form, `e` edits, `d` + `y` removes; the status names the connection.
+#[test]
+fn valkey_connections_list_connect_add_edit_remove() {
+    use crate::connections::{ConnAuth, ConnStore, ValkeyConn};
+    let mocks = Mocks::sample();
+    let (mut t, _) = tab(&mocks, configured_env("dev"));
+    let store = ConnStore::new(Arc::new(crate::mock::MemStore::default()));
+    store
+        .save(
+            &ValkeyConn::checked("local", "redis://u:pw-SECRET@10.1.1.1:7000", ConnAuth::Url)
+                .unwrap(),
+        )
+        .unwrap();
+    store
+        .save(
+            &ValkeyConn::checked(
+                "prod",
+                "rediss://app@cache-1.x.cache.amazonaws.com:6380",
+                ConnAuth::Aws,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    t.set_conn_store(store.clone());
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("@ profile  url") && s.contains("  local  url") && s.contains("  prod  aws"),
+        "{s}"
+    );
+    assert!(!s.contains("pw-SECRET"), "{s}");
+    assert!(s.contains("valkey:profile"), "{s}");
+    let last = |m: &Mocks| {
+        m.kv.targets
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        last(&mocks),
+        "redis://mock.invalid:6379 nocreds",
+        "the profile's VALKEY_URL"
+    );
+
+    // `url` connection: the URL's target, no AWS credentials.
+    press(&mut t, KeyCode::Char('['));
+    assert_eq!(t.focus(), Focus::Left);
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    assert_eq!(last(&mocks), "redis://10.1.1.1:7000 (acl) nocreds");
+    let s = screen(&mut t);
+    assert!(s.contains("@ local") && s.contains("valkey:local"), "{s}");
+    assert_eq!(t.focus(), Focus::Middle, "connecting moves to the keys");
+
+    // `aws` connection: the IAM target, signed with the profile's keys.
+    press(&mut t, KeyCode::Char('['));
+    typ(&mut t, "j\n");
+    settle(&mut t);
+    assert_eq!(
+        last(&mocks),
+        "rediss://cache-1.x.cache.amazonaws.com:6380 (iam) creds"
+    );
+    assert!(t.status_text().contains("valkey:prod"));
+
+    // `n`: the form (name, url, auth); a bad auth keeps it open.
+    press(&mut t, KeyCode::Char('['));
+    press(&mut t, KeyCode::Char('n'));
+    assert!(t.captures_input(), "the form is up");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("add a Valkey connection") && s.contains("auth: url | aws"),
+        "{s}"
+    );
+    typ(&mut t, "Stage");
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, "redis://stage:6379");
+    press(&mut t, KeyCode::Tab);
+    for _ in 0..3 {
+        press(&mut t, KeyCode::Backspace);
+    }
+    typ(&mut t, "nope\n");
+    assert!(
+        t.captures_input() && t.status_text().contains("auth: url"),
+        "{}",
+        t.status_text()
+    );
+    for _ in 0..4 {
+        press(&mut t, KeyCode::Backspace);
+    }
+    typ(&mut t, "url\n");
+    settle(&mut t);
+    let names: Vec<String> = t
+        .valkey_connections()
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    assert_eq!(names, ["local", "prod", "stage"], "saved lowercase");
+    assert!(t.status_text().contains("saved Valkey connection stage"));
+
+    // `e` on a stored one: the form, prefilled (the password masked).
+    press(&mut t, KeyCode::Char('g'));
+    typ(&mut t, "j");
+    press(&mut t, KeyCode::Char('e'));
+    let s = screen(&mut t);
+    assert!(
+        s.contains("edit Valkey connection local") && !s.contains("pw-SECRET"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Esc);
+    // `e` on the profile's own: the profile in the Settings tab.
+    press(&mut t, KeyCode::Char('g'));
+    press(&mut t, KeyCode::Char('e'));
+    match t.take_pending_action() {
+        Some(TabAction::OpenTabAt { name, target }) => {
+            assert_eq!(
+                (name.as_str(), target.as_str()),
+                ("settings", "profile:dev")
+            )
+        }
+        _ => panic!("e on the profile entry opens Settings"),
+    }
+
+    // `d` + `y`: removed (profile, local, prod, stage, then namespaces).
+    press(&mut t, KeyCode::Char('g'));
+    typ(&mut t, "jjj");
+    press(&mut t, KeyCode::Char('d'));
+    assert!(screen(&mut t).contains("remove Valkey connection stage?"));
+    press(&mut t, KeyCode::Char('y'));
+    settle(&mut t);
+    let names: Vec<String> = t
+        .valkey_connections()
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    assert_eq!(names, ["local", "prod"]);
+    assert_eq!(store.list().unwrap().len(), 2, "the store has it gone");
+}
+
+/// The "not configured" screens: `e` opens the profile in the Settings
+/// tab (by name); in Valkey with no connection at all, `n` adds one.
+#[test]
+fn not_configured_e_opens_settings_and_n_adds_a_connection() {
+    let mocks = Mocks::sample();
+    let (mut t, _) = tab(&mocks, CloudEnv::new("qa", vec![], vec![]));
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("not configured") && s.contains("e  edit profile `qa` in the Settings tab"),
+        "{s}"
+    );
+    assert!(s.contains("n  add a Valkey connection"), "{s}");
+    press(&mut t, KeyCode::Char('e'));
+    assert!(matches!(
+        t.take_pending_action(),
+        Some(TabAction::OpenTabAt { ref name, ref target }) if name == "settings" && target == "profile:qa"
+    ));
+    press(&mut t, KeyCode::Char('2'));
+    let s = screen(&mut t);
+    assert!(
+        s.contains("S3: not configured") && s.contains("e  edit profile `qa`"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Char('1'));
+    press(&mut t, KeyCode::Char('n'));
+    assert!(screen(&mut t).contains("add a Valkey connection"));
 }

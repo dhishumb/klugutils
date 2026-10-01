@@ -342,16 +342,17 @@ impl SettingsTab {
                 Err(e) => self.set_error(format!("export: {e}")),
             },
             GridOutcome::NewProfile(name) => self.run(io::Job::EnvCreate {
-                profile: EnvProfile::new(&name),
+                profile: EnvProfile::new_seeded(&name),
             }),
             GridOutcome::CloneProfile(name) => {
                 let Some(d) = &self.env else { return };
-                let profile = EnvProfile {
-                    name,
+                let mut profile = EnvProfile {
+                    name: kludge_storage::normalize_profile_name(&name),
                     http: d.work.http.clone(),
                     env: d.work.env.clone(),
                     cookies: Vec::new(),
                 };
+                profile.ensure_cloud_keys();
                 self.run(io::Job::EnvCreate { profile });
             }
             GridOutcome::DeleteProfile => {

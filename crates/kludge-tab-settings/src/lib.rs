@@ -1597,6 +1597,163 @@ impl SettingsTab {
     }
 }
 
+impl SettingsTab {
+    /// The focused state's "Here" table and its title.
+    fn here(&self) -> (&'static str, Vec<kludge_tab_api::HereKey>) {
+        let fixed = |t: &'static str, r: &[kludge_tab_api::HereKey]| (t, r.to_vec());
+        match &self.mode {
+            Mode::Form { .. } => return fixed("Here: form", SETTINGS_FORM_HERE),
+            Mode::Filter { .. } => return fixed("Here: filter", SETTINGS_FILTER_HERE),
+            Mode::Confirm { .. } => {
+                return fixed("Here: confirm", SETTINGS_CONFIRM_HERE);
+            }
+            Mode::Raw { .. } => return fixed("Here: raw TOML", SETTINGS_RAW_HERE),
+            Mode::EnvRaw { .. } => return fixed("Here: raw .env", SETTINGS_RAW_HERE),
+            Mode::History { .. } => {
+                return fixed("Here: history", SETTINGS_HISTORY_HERE);
+            }
+            Mode::EnvPick { .. } => {
+                return fixed("Here: copy to profile", SETTINGS_PICK_HERE);
+            }
+            Mode::Grid => {}
+        }
+        if self.focus == Focus::Tree {
+            return fixed("Here: tree", SETTINGS_TREE_HERE);
+        }
+        if self.env.is_some() {
+            let mut rows = profile_grid::HERE.to_vec();
+            rows.extend_from_slice(SETTINGS_PROFILE_HERE);
+            return ("Here: profile", rows);
+        }
+        fixed("Here: config grid", SETTINGS_GRID_HERE)
+    }
+}
+
+/// The Settings tab's "Here" keys per state: `(key, short, full)`.
+const SETTINGS_TREE_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Config documents, overlays, profiles"),
+    (
+        "l / Enter",
+        "open",
+        "Open the document or profile in the grid",
+    ),
+    (
+        "s",
+        "use profile",
+        "With a profile open: make it this session's (profile:<name>)",
+    ),
+    ("w", "save", "Save the open document / profile"),
+    (
+        "R / u",
+        "raw / history",
+        "Raw text / saved versions of the open one",
+    ),
+    ("/", "filter", "Filter the open document's keys and values"),
+];
+
+const SETTINGS_GRID_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Rows of the document"),
+    ("h", "tree", "Back to the tree"),
+    (
+        "Enter",
+        "edit / fold",
+        "Edit the value in a form; on a table, fold",
+    ),
+    ("a / A", "add", "Add a property under the table / a table"),
+    ("d", "delete", "Delete the row (y confirms)"),
+    (
+        "y / p",
+        "yank / paste",
+        "Yank the value (a table as TOML) / paste into it",
+    ),
+    (
+        "Y / P",
+        "whole doc",
+        "Yank the whole document / replace it from the clipboard",
+    ),
+    ("/", "filter", "Filter keys and values"),
+    (
+        "w",
+        "save",
+        "Validate, save (history kept), reload every session",
+    ),
+    ("R", "raw", "Raw TOML at this row"),
+    ("u", "history", "The document's saved versions"),
+    ("zc / zo", "fold", "Close / open the table"),
+];
+
+const SETTINGS_PROFILE_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "s",
+        "use profile",
+        "Make this profile this session's (profile:<name> in the tab bar)",
+    ),
+    ("w", "save", "Save the profile (history kept)"),
+    ("R", "raw", "Raw .env text (# [http] / # [env] markers)"),
+    ("u", "history", "The profile's saved versions"),
+    ("c", "copy", "Copy the var or range to another profile"),
+    (
+        "Y / P",
+        "whole profile",
+        "Yank it as .env text / replace it from the clipboard",
+    ),
+    ("h", "tree", "Back to the tree"),
+];
+
+const SETTINGS_FORM_HERE: &[kludge_tab_api::HereKey] = &[
+    ("type", "edit", "The field's text"),
+    ("Tab / S-Tab", "next field", "Move between the fields"),
+    ("Enter", "submit", "Apply it"),
+    ("Esc", "cancel", "Leave the document as it was"),
+];
+
+const SETTINGS_FILTER_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "type",
+        "filter",
+        "Keys and values that match (applied as typed)",
+    ),
+    ("Enter", "keep", "Keep the filter"),
+    ("Esc", "clear", "Clear it"),
+];
+
+const SETTINGS_CONFIRM_HERE: &[kludge_tab_api::HereKey] = &[
+    ("y", "confirm", "Do it"),
+    ("n / Esc", "cancel", "Nothing changes"),
+];
+
+const SETTINGS_RAW_HERE: &[kludge_tab_api::HereKey] = &[
+    ("vim keys", "edit", "The shared vim buffer"),
+    (
+        ":w",
+        "save",
+        "Validate and save; line N: <error> keeps it unsaved",
+    ),
+    (":wq", "save + back", "Save and back to the grid"),
+    (":q / Esc", "back", "Back to the grid when clean"),
+    (":q!", "discard", "Back, dropping the edits"),
+];
+
+const SETTINGS_HISTORY_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "j / k",
+        "move",
+        "Versions; the diff shows what restoring would change",
+    ),
+    (
+        "Enter",
+        "restore",
+        "Restore the version (itself a save with history)",
+    ),
+    ("Esc / q", "back", "Back to the grid"),
+];
+
+const SETTINGS_PICK_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "The profile to copy into"),
+    ("Enter", "copy", "Copy the vars into its same parts"),
+    ("Esc", "cancel", "Nothing copied"),
+];
+
 fn type_color(ty: &str) -> Color {
     match ty {
         "str" => Color::Green,
@@ -1920,6 +2077,35 @@ impl Tab for SettingsTab {
         self.pending.take()
     }
 
+    /// `profile:<name>` (`TabAction::OpenTabAt`, the Cloud tab's `e`):
+    /// open that profile in the grid, asking first when the open document
+    /// or profile has unsaved edits. Other targets are ignored.
+    fn open_target(&mut self, target: &str) {
+        let Some(name) = target.strip_prefix("profile:") else {
+            return;
+        };
+        let name = kludge_storage::normalize_profile_name(name);
+        if name.is_empty() || !matches!(self.mode, Mode::Grid) {
+            return;
+        }
+        // The config document is not wanted on first sight any more.
+        self.started = true;
+        if let Some(idx) = self.tree.iter().position(|n| *n == Node::Env(name.clone())) {
+            self.open_node(idx);
+            return;
+        }
+        let dirty = self.loaded.as_ref().is_some_and(|l| l.dirty)
+            || self.env.as_ref().is_some_and(ProfileGrid::dirty);
+        if dirty {
+            self.set_error(format!(
+                "unsaved edits here: w or discard them, then open profile {name}"
+            ));
+            return;
+        }
+        self.open_env(&name);
+        self.focus = Focus::Grid;
+    }
+
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }
@@ -1959,6 +2145,18 @@ impl Tab for SettingsTab {
             ("u", "history"),
             ("/", "filter"),
         ]
+    }
+
+    /// The focused state's keys (tree, config grid, profile grid, a
+    /// form, the filter, raw mode, history), short.
+    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
+        kludge_tab_api::here_hints(&self.here().1)
+    }
+
+    /// The `?` modal's Here section for the focused state.
+    fn help_here(&self) -> HelpSection {
+        let (title, rows) = self.here();
+        kludge_tab_api::here_section(title, &rows)
     }
 
     fn help_sections(&self) -> Vec<HelpSection> {

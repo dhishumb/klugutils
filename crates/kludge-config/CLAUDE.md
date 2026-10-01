@@ -113,7 +113,8 @@ no-op.
   the build has no tab for - so it is read at session start, not on
   `!reload`. Test: `ui_tabs_order_and_warnings`.
 - `[profiles]` — `active` (default `"local"`): the profile (`KEY=value`
-  set) a **new** session starts on (`ProfilesConfig::starting_profile()`,
+  set) a **new** session starts on (`ProfilesConfig::starting_profile()`, lowercased - profile names are
+  case-insensitive -,
   empty = `local`; the field is `Config::profiles`). Read once per
   session by `App::new_session`; each session then keeps its own
   (`App::profile_active`), so a reload doesn't move running sessions.

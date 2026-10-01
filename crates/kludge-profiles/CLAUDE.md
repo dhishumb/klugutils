@@ -19,14 +19,32 @@ lancedb). Deps: `serde`, `serde_json` (cookies are opaque JSON),
   new key gets `is_secret_key`. `lookup` / `vars_map` = `http` over
   `env` (the HTTP tab adds `shared` below). `child_env()` = the `env`
   part in order, empty value = unset (applied by
-  `kludge_tab_api::apply_env`). `same_vars` compares both parts (what
-  history and "dirty" use).
+  `kludge_tab_api::apply_env`) - **except** an empty `CLOUD_SEED_KEYS`
+  key, which is left out (inherit: it is a placeholder, and unsetting
+  the user's own `AWS_REGION` in every child would be a regression).
+  `same_vars` compares both parts (what history and "dirty" use).
+- **Names.** `normalize_profile_name` (trim + ASCII lowercase) is the
+  one rule: profile names are case-insensitive and stored lowercase.
+  `EnvProfile::new` normalizes; `kludge-storage`'s `EnvStore` normalizes
+  every name it is given; the profile grid's `n` / `C` forms emit
+  lowercase.
+- **Cloud keys.** `CLOUD_SEED_KEYS` = `AWS_REGION CLOUD_USER
+  CLOUD_PASSWORD CLOUD_ROLE CLOUD_ACCOUNT CLOUD_LOGIN_CMD VALKEY_URL`.
+  `EnvProfile::new_seeded(name)` = `new` + `ensure_cloud_keys()`, which
+  adds each one missing from both parts to `env`, empty (the password
+  one secret by `is_secret_key`), and returns how many. The seed, the
+  editors' `n` and `C` (clone: the keys it lacks), CLI-created profiles
+  and Bruno-created ones use it.
 - **Text.** `parse_dotenv` (markers are comments), `parse_sections(text,
   default)` (`# [http]` / `# [env]` lines switch the part; before any
   marker = `default`; `section_marker` is the matcher, case-insensitive,
   `#[env]` and `# [ ENV ]` too), `to_dotenv`, `to_sectioned_dotenv`
   (skips an empty part), `masked_dotenv(revealed)` (always both
   markers) / `replace_from_sections(parsed, masked)` for raw mode.
+
+Tests for names and the cloud keys live in `kludge-storage`
+(`names_are_case_insensitive`, `prepare_merges_profiles_that_differ_only_by_case`,
+`cloud_keys_are_seeded_and_added_once`).
 
 Tests (`cargo test -p kludge-profiles`): quotes / export / comments /
 bad lines, export round-trip, masked raw round-trip across both parts,

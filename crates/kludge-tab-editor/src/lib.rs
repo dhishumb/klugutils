@@ -2476,6 +2476,18 @@ impl Tab for EditorTab {
         h
     }
 
+    /// The keys of the focused state (explorer, a picker, the `:` line,
+    /// the buffer's normal / insert / visual mode, no buffer), short.
+    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
+        kludge_tab_api::here_hints(self.here().1)
+    }
+
+    /// The `?` modal's Here section for the focused state.
+    fn help_here(&self) -> HelpSection {
+        let (title, rows) = self.here();
+        kludge_tab_api::here_section(title, rows)
+    }
+
     fn help_sections(&self) -> Vec<HelpSection> {
         vec![
             HelpSection {
@@ -2794,6 +2806,204 @@ impl Tab for EditorTab {
     }
 }
 
+impl EditorTab {
+    /// The focused state's "Here" table and its title.
+    fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
+        if self.dap_picker.is_some() || self.dap_exception_picker.is_some() {
+            return ("Here: debug picker", EDITOR_PICKER_HERE);
+        }
+        if self.explorer_focused {
+            return ("Here: explorer sidebar", EDITOR_EXPLORER_HERE);
+        }
+        if self.command.is_some() {
+            return ("Here: command line", EDITOR_COMMAND_HERE);
+        }
+        if self.layout.is_none() {
+            return ("Here: no buffer open", EDITOR_EMPTY_HERE);
+        }
+        match self.active_buffer().map(|b| b.editor.mode) {
+            Some(edtui::EditorMode::Insert) => ("Here: insert mode", EDITOR_INSERT_HERE),
+            Some(edtui::EditorMode::Visual) => ("Here: visual mode", EDITOR_VISUAL_HERE),
+            Some(edtui::EditorMode::Search) => ("Here: search prompt", EDITOR_SEARCH_HERE),
+            _ => ("Here: normal mode", EDITOR_NORMAL_HERE),
+        }
+    }
+}
+
+/// The Editor's "Here" keys per state: `(key, short, full)`.
+const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "i / a / o",
+        "insert",
+        "Insert mode before / after the cursor, on a new line below",
+    ),
+    ("v / V", "visual", "Visual (characters) / visual line mode"),
+    (
+        ":w / :q",
+        "save / close",
+        "Write the buffer / close it (:q! discards, :wq both)",
+    ),
+    (
+        "u / U",
+        "undo / redo",
+        "Undo / redo (U is redo: no Ctrl needed)",
+    ),
+    ("/ n N", "search", "Search the buffer; next / previous hit"),
+    (
+        "dd yy p",
+        "cut / yank / put",
+        "Delete / yank the line, put after the cursor (the system clipboard)",
+    ),
+    ("za zM zR", "fold", "Toggle the fold / close all / open all"),
+    ("<leader> d", "definition", "Go to definition (LSP)"),
+    (
+        "<leader> a",
+        "code actions",
+        "LSP code actions at the cursor",
+    ),
+    (
+        "<leader> f / <leader> /",
+        "search files / text",
+        "The workspace search modal: Files / Text",
+    ),
+    ("<leader> e", "explorer", "Toggle the file explorer sidebar"),
+    (
+        "<leader> h/j/k/l",
+        "focus pane",
+        "Focus the pane in that direction (:vsp / :sp split)",
+    ),
+    (
+        "<leader> P",
+        "profile",
+        "The profile picker: this session's app profile",
+    ),
+    ("<leader> 1..9", "tab N", "Jump to kludge tab N"),
+    (
+        "F5 F9 F10 F11",
+        "debug",
+        "Launch / continue, breakpoint, step over, step into",
+    ),
+    (
+        "<leader> ? / F1",
+        "help",
+        "This help (a bare ? is text in a buffer)",
+    ),
+];
+
+const EDITOR_INSERT_HERE: &[kludge_tab_api::HereKey] = &[
+    ("Esc", "normal", "Back to normal mode"),
+    (
+        "type",
+        "insert",
+        "Text goes into the buffer (completion pops up from the LSP)",
+    ),
+    (
+        "Tab / Enter",
+        "complete",
+        "Accept the completion item when the popup is up",
+    ),
+    ("PgUp / PgDn", "page", "Page up / down"),
+    (
+        "F4",
+        "palette",
+        "The command palette (works in insert mode)",
+    ),
+    ("F1", "help", "This help"),
+];
+
+const EDITOR_VISUAL_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "h j k l w b",
+        "extend",
+        "Extend the selection with any motion",
+    ),
+    ("y", "yank", "Yank the selection (the system clipboard)"),
+    ("d / x", "delete", "Delete the selection"),
+    ("c", "change", "Delete the selection and insert"),
+    ("> / <", "indent", "Indent / outdent the selected lines"),
+    (
+        "i... / a...",
+        "object",
+        "Select inside / around: iw i\" i( a{ ...",
+    ),
+    ("Esc", "normal", "Back to normal mode"),
+];
+
+const EDITOR_SEARCH_HERE: &[kludge_tab_api::HereKey] = &[
+    ("type", "pattern", "The search pattern"),
+    (
+        "Enter",
+        "find",
+        "Jump to the first hit (n / N then walk them)",
+    ),
+    ("Esc", "cancel", "Back to normal mode"),
+];
+
+const EDITOR_COMMAND_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "type",
+        "command",
+        "An ex command: :e <path>, :enew, :vsp, :grep <pat>, :wsave <name>, :tab N",
+    ),
+    ("Enter", "run", "Run it"),
+    ("Esc", "cancel", "Back without running"),
+];
+
+const EDITOR_EMPTY_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        ":e <path>",
+        "open",
+        "Open a file (created on :w when missing)",
+    ),
+    (
+        ":enew",
+        "scratch",
+        "A new unnamed buffer (:w <path> saves it)",
+    ),
+    (
+        ":wload <name>",
+        "workspace",
+        "Restore a saved workspace (:wlist lists them)",
+    ),
+    ("<leader> e", "explorer", "The file explorer sidebar"),
+    (
+        "<leader> f",
+        "find file",
+        "The workspace search modal, Files mode",
+    ),
+    ("<leader> P", "profile", "The profile picker"),
+    (":", "command line", "Any ex command"),
+];
+
+const EDITOR_EXPLORER_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Cursor in the tree"),
+    (
+        "l / o / Enter",
+        "open",
+        "Open the file in the active pane, or expand the directory",
+    ),
+    (
+        "h",
+        "collapse",
+        "Collapse the directory, or go to its parent",
+    ),
+    (".", "hidden", "Show / hide hidden files"),
+    ("R", "refresh", "Re-read the tree from disk"),
+    ("S-Left / S-Right", "resize", "Narrow / widen the sidebar"),
+    ("<leader> l / Esc", "leave", "Back to the panes"),
+    ("<leader> e", "close", "Hide the sidebar"),
+];
+
+const EDITOR_PICKER_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "j / k",
+        "move",
+        "Pick a launch configuration / exception filter",
+    ),
+    ("Enter", "choose", "Use it"),
+    ("Esc", "cancel", "Close the picker"),
+];
+
 /// Every chord `handle_leader_key` acts on, as whitespace-separated
 /// tokens. This is the canonical table behind the which-key sheet —
 /// `?`'s help sections stay prose, this stays exact. Descriptions are
@@ -2811,6 +3021,7 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("a", "code actions"),
     ("n", "next pane"),
     ("p", "previous pane"),
+    ("P", "profile picker"),
     ("o", "toggle debug panel"),
     ("Tab", "next pane"),
     ("1-9", "jump to kludge tab"),
@@ -2841,6 +3052,7 @@ const EXPLORER_LEADER_TREE: &[(&str, &str)] = &[
     ("s", "cycle inline terminal"),
     ("l", "leave explorer -> panes"),
     ("e", "toggle explorer sidebar"),
+    ("P", "profile picker"),
 ];
 
 /// Group names for the two-stage chords, keyed by the prefix path.
@@ -2886,6 +3098,12 @@ impl EditorTab {
                     query: None,
                     root: None,
                 });
+                true
+            }
+            // `<leader> P` — the shell's profile picker (`p` is the
+            // previous pane here, so the picker is the capital).
+            KeyCode::Char('P') => {
+                self.pending_action = Some(TabAction::OpenProfilePicker);
                 true
             }
             // `<leader> o` — toggle the debug-output panel that
@@ -3035,6 +3253,10 @@ impl EditorTab {
             }
             KeyCode::Char('e') => {
                 self.toggle_explorer();
+                true
+            }
+            KeyCode::Char('P') => {
+                self.pending_action = Some(TabAction::OpenProfilePicker);
                 true
             }
             _ => false,
@@ -6299,7 +6521,7 @@ mod which_key_tests {
     #[test]
     fn the_explorer_sidebar_shows_only_the_chords_it_handles() {
         let sheet = leader_sheet(' ', true, &[]);
-        assert_eq!(keys(&sheet), vec!["c", "e", "l", "s"]);
+        assert_eq!(keys(&sheet), vec!["c", "e", "l", "P", "s"]);
     }
 
     #[test]
@@ -6326,7 +6548,10 @@ mod which_key_tests {
             .iter()
             .map(|(c, _)| c.split_whitespace().next().unwrap())
             .collect();
-        for want in ["c", "s", "i", "e", "z", "d", "a", "n", "p", "o", "f", "/", "Tab", "1-9", "h/j/k/l"] {
+        for want in [
+            "c", "s", "i", "e", "z", "d", "a", "n", "p", "P", "o", "f", "/", "Tab", "1-9",
+            "h/j/k/l",
+        ] {
             assert!(top.contains(&want), "`{want}` missing from LEADER_TREE");
         }
         assert!(LEADER_TREE.iter().all(|(_, d)| d.chars().count() <= 28));

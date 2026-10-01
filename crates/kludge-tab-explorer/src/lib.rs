@@ -893,6 +893,18 @@ impl Tab for ExplorerTab {
         }
     }
 
+    /// The state's keys (browse, the inline editor, a prompt, the delete
+    /// confirm), short.
+    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
+        kludge_tab_api::here_hints(self.here().1)
+    }
+
+    /// The `?` modal's Here section: the state's keys, in full.
+    fn help_here(&self) -> HelpSection {
+        let (title, rows) = self.here();
+        kludge_tab_api::here_section(title, rows)
+    }
+
     fn chat_context(&self) -> Option<ChatContext> {
         let mut attachments = Vec::new();
         let summary;
@@ -1870,3 +1882,92 @@ mod shed_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+impl ExplorerTab {
+    /// This state's "Here" table and its title.
+    fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
+        if self.edit.is_some() {
+            ("Here: inline edit", FILES_EDIT_HERE)
+        } else if matches!(self.prompt, Some(Prompt::DeleteConfirm(_))) {
+            ("Here: delete?", FILES_CONFIRM_HERE)
+        } else if self.prompt.is_some() {
+            ("Here: name prompt", FILES_PROMPT_HERE)
+        } else {
+            ("Here: browse", FILES_BROWSE_HERE)
+        }
+    }
+}
+
+/// The Files tab's "Here" keys, per state: `(key, short, full)`.
+const FILES_BROWSE_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Cursor down / up"),
+    (
+        "l / Enter",
+        "open",
+        "Enter the directory, or open the file in the Editor tab",
+    ),
+    ("h", "parent", "Up to the parent directory"),
+    (
+        "Space",
+        "mark",
+        "Toggle the mark on the entry (and step down)",
+    ),
+    (
+        "y / x / p",
+        "yank / cut / paste",
+        "Yank or cut the marked entries (or the cursor's), paste into this directory",
+    ),
+    (
+        "a",
+        "new",
+        "Add a file or directory (a trailing / makes a directory)",
+    ),
+    ("r", "rename", "Rename the entry"),
+    ("dd", "delete", "Delete the entry (asks y / n)"),
+    (
+        "I",
+        "inline edit",
+        "Edit the file here, in the preview pane (vim keys)",
+    ),
+    ("e", "$EDITOR", "Open the file in $EDITOR"),
+    ("o", "OS open", "Open with the OS default app"),
+    ("Y", "copy path", "Copy the entry's path to the clipboard"),
+    (
+        "f / /",
+        "find / grep",
+        "Fuzzy file find / text grep through fzf",
+    ),
+    (".", "hidden", "Show / hide hidden files"),
+    ("u", "clear marks", "Clear every mark"),
+];
+
+const FILES_EDIT_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        "i / a / o",
+        "insert",
+        "Insert mode (vim motions in normal mode)",
+    ),
+    (
+        "Esc",
+        "normal / close",
+        "Insert -> normal; in normal mode close when clean (as :q)",
+    ),
+    (":w", "save", "Write the file"),
+    (":wq / ZZ", "save + close", "Write and close the editor"),
+    (":q!", "discard", "Close without saving"),
+    (
+        ":open",
+        "$EDITOR",
+        "Save if dirty and hand the file to $EDITOR",
+    ),
+];
+
+const FILES_CONFIRM_HERE: &[kludge_tab_api::HereKey] = &[
+    ("y", "delete", "Delete the entry"),
+    ("n / Esc", "cancel", "Keep it"),
+];
+
+const FILES_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
+    ("Enter", "submit", "Create / rename with the typed name"),
+    ("Esc", "cancel", "Back to the listing, nothing changed"),
+];

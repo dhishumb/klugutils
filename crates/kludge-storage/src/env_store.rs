@@ -21,10 +21,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use kludge_profiles::{
-    DEFAULT_PROFILES, Dotenv, DotenvError, EnvProfile, EnvVar, MASK, MergeCounts, RawCounts,
-    SHARED_PROFILE, Section, SectionedDotenv, SetOutcome, dotenv_line, is_secret_key, is_valid_key,
-    is_valid_profile_name, parse_dotenv, parse_sections, section_marker, to_dotenv,
-    to_sectioned_dotenv,
+    CLOUD_SEED_KEYS, DEFAULT_PROFILES, Dotenv, DotenvError, EnvProfile, EnvVar, MASK, MergeCounts,
+    RawCounts, SHARED_PROFILE, Section, SectionedDotenv, SetOutcome, dotenv_line, is_secret_key,
+    is_valid_key, is_valid_profile_name, normalize_profile_name, parse_dotenv, parse_sections,
+    section_marker, to_dotenv, to_sectioned_dotenv,
 };
 
 use crate::traits::{KvHandle, StorageResult};
@@ -41,6 +41,8 @@ pub const ENV_HISTORY_KEEP: usize = 20;
 /// The HTTP tab's own environments from before the env store, migrated once.
 const HTTP_ENVS_TABLE: &str = "http/envs";
 const META_HTTP_MIGRATED: &str = "http_migrated";
+/// Set once every profile got the empty [`CLOUD_SEED_KEYS`] it lacked.
+const META_CLOUD_KEYS: &str = "cloud_keys_v1";
 const META_SAVED_PREFIX: &str = "saved/";
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -129,9 +131,11 @@ pub struct EnvStore {
     kv: KvHandle,
 }
 
-fn check_name(name: &str) -> StorageResult<()> {
-    if is_valid_profile_name(name) {
-        Ok(())
+/// `name` normalized (lowercase), or why it is no name.
+fn check_name(name: &str) -> StorageResult<String> {
+    let n = normalize_profile_name(name);
+    if is_valid_profile_name(&n) {
+        Ok(n)
     } else {
         Err(format!(
             "bad profile name `{name}` (letters, digits, - _ . only)"
@@ -173,10 +177,11 @@ impl EnvStore {
     }
 
     /// The profile called `name`, `None` when there is none.
+    /// Names are case-insensitive: `QA` finds `qa`.
     pub fn load(&self, name: &str) -> StorageResult<Option<EnvProfile>> {
-        check_name(name)?;
+        let name = check_name(name)?;
         match self.kv.get(ENV_PROFILES_TABLE, name.as_bytes())? {
-            Some(b) => Ok(Some(decode(name, &b)?)),
+            Some(b) => Ok(Some(decode(&name, &b)?)),
             None => Ok(None),
         }
     }
@@ -184,8 +189,16 @@ impl EnvStore {
     /// Save `p`. When its vars (either part) differ from the stored
     /// ones, the stored profile goes to history first (trimmed to
     /// [`ENV_HISTORY_KEEP`]).
+    /// The name is stored lowercase (`QA` saves as `qa`).
     pub fn save(&self, p: &EnvProfile) -> StorageResult<()> {
-        check_name(&p.name)?;
+        let name = check_name(&p.name)?;
+        let owned;
+        let p = if name == p.name {
+            p
+        } else {
+            owned = EnvProfile { name, ..p.clone() };
+            &owned
+        };
         let now = now_ms();
         if let Some(prev) = self.load(&p.name)?
             && !prev.same_vars(p)
@@ -222,7 +235,8 @@ impl EnvStore {
 
     /// Remove profile `name`; it goes to history like a save.
     pub fn remove(&self, name: &str) -> StorageResult<()> {
-        check_name(name)?;
+        let name = check_name(name)?;
+        let name = name.as_str();
         if let Some(prev) = self.load(name)? {
             self.push_history(&prev, now_ms())?;
         }
@@ -263,7 +277,7 @@ impl EnvStore {
 
     /// Previous versions of `name`, newest first.
     pub fn history(&self, name: &str) -> StorageResult<Vec<EnvHistoryEntry>> {
-        check_name(name)?;
+        let name = check_name(name)?;
         let prefix = format!("{name}/");
         let mut out = Vec::new();
         for (k, v) in self.kv.iter(ENV_HISTORY_TABLE, 0, usize::MAX)? {
@@ -292,7 +306,8 @@ impl EnvStore {
     /// Make history entry `id` the current vars (both parts) of `name`
     /// (the cookie jar stays). A save, so the vars it replaces become a new entry.
     pub fn restore(&self, name: &str, id: &str) -> StorageResult<EnvProfile> {
-        check_name(name)?;
+        let name = check_name(name)?;
+        let name = name.as_str();
         if !id.starts_with(&format!("{name}/")) {
             return Err(format!("history entry `{id}` does not belong to `{name}`"));
         }
@@ -310,6 +325,7 @@ impl EnvStore {
 
     /// When `name` was last saved, unix ms.
     pub fn saved_ms(&self, name: &str) -> StorageResult<Option<u64>> {
+        let name = normalize_profile_name(name);
         Ok(self
             .kv
             .get(
@@ -327,10 +343,140 @@ impl EnvStore {
         }
         let mut made = Vec::new();
         for n in DEFAULT_PROFILES {
-            self.save(&EnvProfile::new(n))?;
+            self.save(&EnvProfile::new_seeded(n))?;
             made.push(n.to_string());
         }
+        // Seeded with the cloud keys already: no later top-up needed.
+        self.kv
+            .put(ENV_META_TABLE, META_CLOUD_KEYS.as_bytes(), b"seed")?;
         Ok(made)
+    }
+
+    /// Merge profiles whose names differ only by case into the lowercase
+    /// one (created from the first copy when missing): keys from the other
+    /// copies fill gaps, never overwrite; cookies are merged (no
+    /// duplicates); their history moves under the lowercase name; the
+    /// other rows (and their `saved/` meta) go. Returns one log line per
+    /// merge. A store with lowercase names only is untouched.
+    pub fn merge_case_duplicates(&self) -> StorageResult<Vec<String>> {
+        let mut rows: Vec<(String, EnvProfile)> = Vec::new();
+        for (k, v) in self.kv.iter(ENV_PROFILES_TABLE, 0, usize::MAX)? {
+            let key = String::from_utf8_lossy(&k).into_owned();
+            match serde_json::from_slice::<EnvProfile>(&v) {
+                Ok(p) => rows.push((key, p)),
+                Err(_) => continue,
+            }
+        }
+        let odd: Vec<&(String, EnvProfile)> = rows
+            .iter()
+            .filter(|(k, _)| normalize_profile_name(k) != *k)
+            .collect();
+        if odd.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut groups: std::collections::BTreeMap<String, Vec<&(String, EnvProfile)>> =
+            Default::default();
+        for r in odd {
+            groups
+                .entry(normalize_profile_name(&r.0))
+                .or_default()
+                .push(r);
+        }
+        let history: Vec<(Vec<u8>, Vec<u8>)> = self.kv.iter(ENV_HISTORY_TABLE, 0, usize::MAX)?;
+        for (lower, copies) in groups {
+            if !is_valid_profile_name(&lower) {
+                continue;
+            }
+            let existing = rows
+                .iter()
+                .find(|(k, _)| *k == lower)
+                .map(|(_, p)| p.clone());
+            let created = existing.is_none();
+            let mut target = existing.unwrap_or_else(|| EnvProfile::new(&lower));
+            let mut filled = 0usize;
+            for (_, copy) in &copies {
+                for s in Section::ALL {
+                    for v in copy.vars(s) {
+                        if target.get(s, &v.key).is_none() {
+                            target.vars_mut(s).push(v.clone());
+                            filled += 1;
+                        }
+                    }
+                }
+                for c in &copy.cookies {
+                    if !target.cookies.contains(c) {
+                        target.cookies.push(c.clone());
+                    }
+                }
+            }
+            target.name = lower.clone();
+            self.write(&target, now_ms())?;
+            for (key, _) in &copies {
+                let prefix = format!("{key}/");
+                for (hk, hv) in &history {
+                    let Ok(hkey) = std::str::from_utf8(hk) else {
+                        continue;
+                    };
+                    if let Some(ms) = hkey.strip_prefix(&prefix) {
+                        let moved = match serde_json::from_slice::<EnvProfile>(hv) {
+                            Ok(mut p) => {
+                                p.name = lower.clone();
+                                serde_json::to_vec(&p).map_err(|e| e.to_string())?
+                            }
+                            Err(_) => hv.clone(),
+                        };
+                        self.kv.put(
+                            ENV_HISTORY_TABLE,
+                            format!("{lower}/{ms}").as_bytes(),
+                            &moved,
+                        )?;
+                        self.kv.delete(ENV_HISTORY_TABLE, hk)?;
+                    }
+                }
+                self.kv.delete(ENV_PROFILES_TABLE, key.as_bytes())?;
+                self.kv.delete(
+                    ENV_META_TABLE,
+                    format!("{META_SAVED_PREFIX}{key}").as_bytes(),
+                )?;
+            }
+            let names: Vec<String> = copies.iter().map(|(k, _)| format!("`{k}`")).collect();
+            out.push(format!(
+                "profiles: merged {} into `{lower}`{} ({filled} key(s) filled in)",
+                names.join(", "),
+                if created { " (new)" } else { "" }
+            ));
+        }
+        bump();
+        Ok(out)
+    }
+
+    /// Once: give every profile the empty [`CLOUD_SEED_KEYS`] its `env`
+    /// part lacks (never touching a value). Marked done in `env/meta`, so
+    /// a key the user later deletes stays deleted. Returns how many
+    /// profiles got keys.
+    pub fn seed_cloud_keys(&self) -> StorageResult<usize> {
+        if self
+            .kv
+            .get(ENV_META_TABLE, META_CLOUD_KEYS.as_bytes())?
+            .is_some()
+        {
+            return Ok(0);
+        }
+        let mut n = 0;
+        for mut p in self.load_all()? {
+            if p.ensure_cloud_keys() > 0 {
+                // Not a history version: nothing the user had changed.
+                self.write(&p, now_ms())?;
+                n += 1;
+            }
+        }
+        self.kv.put(
+            ENV_META_TABLE,
+            META_CLOUD_KEYS.as_bytes(),
+            now_ms().to_string().as_bytes(),
+        )?;
+        Ok(n)
     }
 
     /// One-time move of the HTTP tab's `http/envs` rows into profiles' `http`
@@ -428,16 +574,28 @@ impl EnvStore {
         Ok(r)
     }
 
-    /// Startup work: seed the defaults, migrate the HTTP envs once, then
+    /// Startup work: merge names that differ only by case, seed the
+    /// defaults, add the cloud keys once, migrate the HTTP envs once, then
     /// delete the migrated `http/envs` rows. Returns the log lines.
     pub fn prepare(&self) -> Vec<String> {
         let mut out = Vec::new();
+        match self.merge_case_duplicates() {
+            Ok(lines) => out.extend(lines),
+            Err(e) => out.push(format!("profiles: case merge failed: {e}")),
+        }
         match self.seed_defaults() {
             Ok(made) if !made.is_empty() => {
                 out.push(format!("profiles: seeded {}", made.join(", ")))
             }
             Ok(_) => {}
             Err(e) => out.push(format!("profiles: seed failed: {e}")),
+        }
+        match self.seed_cloud_keys() {
+            Ok(0) => {}
+            Ok(n) => out.push(format!(
+                "profiles: added the empty cloud keys to {n} profile(s)"
+            )),
+            Err(e) => out.push(format!("profiles: cloud keys failed: {e}")),
         }
         match self.migrate_http_envs() {
             Ok(r) => out.extend(r.log_lines()),
@@ -564,7 +722,10 @@ mod tests {
         assert!(dev.get(h, "API_TOKEN").unwrap().secret, "flagged by name");
         assert!(!dev.get(h, "BASE_URL").unwrap().secret);
         assert!(dev.get(h, "OFF").is_none());
-        assert!(dev.env.is_empty(), "HTTP envs land in the http part");
+        assert!(
+            dev.env.iter().all(|v| v.value.is_empty()),
+            "HTTP envs land in the http part (the env part holds only the empty cloud keys)"
+        );
         assert_eq!(dev.cookies.len(), 1);
         assert_eq!(
             s.load("staging")
@@ -643,6 +804,195 @@ mod tests {
             "{log:?}"
         );
         assert_eq!(kv2.len(HTTP_ENVS_TABLE).unwrap(), 0);
+    }
+
+    /// Names are case-insensitive: `QA` saves, loads and removes `qa`,
+    /// and an import of `QA` into an existing `qa` merges into it.
+    #[test]
+    fn names_are_case_insensitive() {
+        let (s, kv) = mem();
+        let mut qa = EnvProfile::new("qa");
+        qa.set(Section::Http, "BASE", "http://qa");
+        s.save(&qa).unwrap();
+        let mut up = s.load("QA").unwrap().expect("QA finds qa");
+        assert_eq!(up.name, "qa");
+        up.set(Section::Http, "TOKEN", "t");
+        s.save(&EnvProfile {
+            name: "Qa".into(),
+            ..up
+        })
+        .unwrap();
+        assert_eq!(s.list().unwrap(), ["qa"], "one profile, stored lowercase");
+        assert_eq!(kv.len(ENV_PROFILES_TABLE).unwrap(), 1);
+        assert_eq!(s.load("qa").unwrap().unwrap().http.len(), 2);
+        assert_eq!(s.history("QA").unwrap().len(), 1);
+        assert!(s.saved_ms("QA").unwrap().is_some());
+        assert_eq!(EnvProfile::new(" Dev ").name, "dev");
+        s.remove("QA").unwrap();
+        assert!(s.list().unwrap().is_empty());
+    }
+
+    /// Startup merge: `QA` and `qa` become `qa` - the uppercase copy's
+    /// keys fill gaps but never overwrite, cookies merge, its history
+    /// moves, the row goes, one log line; a second run does nothing.
+    #[test]
+    fn prepare_merges_profiles_that_differ_only_by_case() {
+        let (s, kv) = mem();
+        let mut qa = EnvProfile::new("qa");
+        qa.set(Section::Http, "BASE", "http://lower");
+        qa.cookies.push(serde_json::json!({"name": "a"}));
+        s.save(&qa).unwrap();
+        // Rows an older version wrote with uppercase names.
+        let mut upper = EnvProfile {
+            name: "QA".into(),
+            ..EnvProfile::default()
+        };
+        upper.set(Section::Http, "BASE", "http://upper");
+        upper.set(Section::Http, "EXTRA", "x");
+        upper.set(Section::Env, "RUST_LOG", "debug");
+        upper.cookies.push(serde_json::json!({"name": "a"}));
+        upper.cookies.push(serde_json::json!({"name": "b"}));
+        kv.put(
+            ENV_PROFILES_TABLE,
+            b"QA",
+            &serde_json::to_vec(&upper).unwrap(),
+        )
+        .unwrap();
+        kv.put(
+            ENV_HISTORY_TABLE,
+            b"QA/5",
+            &serde_json::to_vec(&upper).unwrap(),
+        )
+        .unwrap();
+        kv.put(ENV_META_TABLE, b"saved/QA", b"5").unwrap();
+        let only_upper = EnvProfile {
+            name: "Stage".into(),
+            http: vec![EnvVar::new("H", "1")],
+            ..EnvProfile::default()
+        };
+        kv.put(
+            ENV_PROFILES_TABLE,
+            b"Stage",
+            &serde_json::to_vec(&only_upper).unwrap(),
+        )
+        .unwrap();
+
+        let log = s.prepare();
+        let merges: Vec<&String> = log.iter().filter(|l| l.contains("merged")).collect();
+        assert_eq!(merges.len(), 2, "{log:?}");
+        assert!(
+            log.iter()
+                .any(|l| l == "profiles: merged `QA` into `qa` (2 key(s) filled in)"),
+            "{log:?}"
+        );
+        assert!(
+            log.iter().any(|l| l.contains("`Stage` into `stage` (new)")),
+            "{log:?}"
+        );
+        let qa = s.load("qa").unwrap().unwrap();
+        assert_eq!(
+            qa.get(Section::Http, "BASE").unwrap().value,
+            "http://lower",
+            "never overwritten"
+        );
+        assert_eq!(
+            qa.get(Section::Http, "EXTRA").unwrap().value,
+            "x",
+            "gaps filled"
+        );
+        assert_eq!(qa.get(Section::Env, "RUST_LOG").unwrap().value, "debug");
+        assert_eq!(qa.cookies.len(), 2, "cookies merged without duplicates");
+        assert!(
+            kv.get(ENV_PROFILES_TABLE, b"QA").unwrap().is_none(),
+            "the uppercase row went"
+        );
+        assert!(kv.get(ENV_META_TABLE, b"saved/QA").unwrap().is_none());
+        assert!(
+            s.history("qa").unwrap().iter().any(|h| h.id == "qa/5"),
+            "its history moved"
+        );
+        assert!(kv.get(ENV_HISTORY_TABLE, b"QA/5").unwrap().is_none());
+        assert_eq!(
+            s.load("stage")
+                .unwrap()
+                .unwrap()
+                .get(Section::Http, "H")
+                .unwrap()
+                .value,
+            "1"
+        );
+        let names = s.list().unwrap();
+        assert!(names.iter().all(|n| *n == n.to_lowercase()), "{names:?}");
+        assert!(
+            s.prepare().iter().all(|l| !l.contains("merged")),
+            "a second run does nothing"
+        );
+    }
+
+    /// The cloud keys: seeded profiles carry them (empty, the password
+    /// one secret), existing profiles get the missing ones once - values
+    /// untouched - and an empty seeded key is no child env (inherit).
+    #[test]
+    fn cloud_keys_are_seeded_and_added_once() {
+        let (s, _) = mem();
+        s.seed_defaults().unwrap();
+        let local = s.load("local").unwrap().unwrap();
+        for k in CLOUD_SEED_KEYS {
+            let v = local.get(Section::Env, k).unwrap_or_else(|| panic!("{k}"));
+            assert!(v.value.is_empty(), "{k}");
+        }
+        assert!(local.get(Section::Env, "CLOUD_PASSWORD").unwrap().secret);
+        assert!(
+            local.child_env().is_empty(),
+            "placeholders are not exported"
+        );
+        assert_eq!(s.seed_cloud_keys().unwrap(), 0, "the seed marked it done");
+
+        // A store from before: the keys arrive once, values kept.
+        let (s, _) = mem();
+        let mut dev = EnvProfile::new("dev");
+        dev.set(Section::Env, "AWS_REGION", "eu-west-1");
+        dev.set(Section::Http, "VALKEY_URL", "redis://h:1");
+        s.save(&dev).unwrap();
+        assert_eq!(s.seed_cloud_keys().unwrap(), 1);
+        let dev = s.load("dev").unwrap().unwrap();
+        assert_eq!(
+            dev.get(Section::Env, "AWS_REGION").unwrap().value,
+            "eu-west-1"
+        );
+        assert!(
+            dev.get(Section::Env, "VALKEY_URL").is_none(),
+            "set in http: not added"
+        );
+        assert!(
+            dev.get(Section::Env, "CLOUD_LOGIN_CMD")
+                .unwrap()
+                .value
+                .is_empty()
+        );
+        assert_eq!(
+            dev.child_env(),
+            [("AWS_REGION".to_string(), "eu-west-1".to_string())]
+        );
+        assert!(
+            s.history("dev").unwrap().is_empty(),
+            "not a history version"
+        );
+        let mut dev = dev;
+        dev.remove(Section::Env, "CLOUD_ROLE");
+        s.save(&dev).unwrap();
+        assert_eq!(
+            s.seed_cloud_keys().unwrap(),
+            0,
+            "once: a deleted key stays deleted"
+        );
+        assert!(
+            s.load("dev")
+                .unwrap()
+                .unwrap()
+                .get(Section::Env, "CLOUD_ROLE")
+                .is_none()
+        );
     }
 
     /// A save that changes only the `env` part is a version too.

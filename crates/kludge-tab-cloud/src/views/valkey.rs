@@ -1,4 +1,7 @@
-//! Valkey: namespaces (`user:*`, from the keys seen so far) on the left,
+//! Valkey: the connections (the profile's own `VALKEY_*` one, then the
+//! stored `cloud/valkey` rows; `@` = this session's, `Enter` connects)
+//! and, once connected, the namespaces (`user:*`, from the keys seen so
+//! far) on the left,
 //! the keys `SCAN MATCH` finds in the middle (type and TTL filled in by a
 //! follow-up job), the selected key's value on the right. `/` in the
 //! middle filters the loaded keys live and, on `Enter`, becomes the
@@ -12,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::{Act, Base, Focus, View, count};
+use crate::connections::ConnEntry;
 use crate::detail::Detail;
 use crate::export::{ExportForm, ExportSpec, Pending, file_name};
 use crate::jobs::{Job, Outcome, ViewId, ttl_text};
@@ -32,6 +36,15 @@ pub struct ValueSearch {
     search_id: u64,
 }
 
+/// A left-pane row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeftRow {
+    /// A connection, by name.
+    Conn(String),
+    /// A namespace (`*` = every key).
+    Ns(String),
+}
+
 /// The Valkey view.
 #[derive(Debug)]
 pub struct ValkeyView {
@@ -48,7 +61,11 @@ pub struct ValkeyView {
     /// Namespace (`user:*`) -> keys seen in it.
     namespaces: BTreeMap<String, usize>,
     seen: HashSet<String>,
-    ns_rows: Vec<String>,
+    ns_rows: Vec<LeftRow>,
+    /// The connections listed first on the left (`set_conns`).
+    conns: Vec<ConnEntry>,
+    /// The connection this session uses (`@`), when one is.
+    pub connected: Option<String>,
     /// The key the detail pane is for.
     open_key: Option<String>,
     pub vsearch: Option<ValueSearch>,
@@ -70,6 +87,8 @@ impl Default for ValkeyView {
             namespaces: BTreeMap::new(),
             seen: HashSet::new(),
             ns_rows: Vec::new(),
+            conns: Vec::new(),
+            connected: None,
             open_key: None,
             vsearch: None,
             vgen: 0,
@@ -90,19 +109,71 @@ impl ValkeyView {
         }
     }
 
+    /// The connections to list (`entries`) and the one in use. With
+    /// nothing connected the left pane takes the keys.
+    pub fn set_conns(&mut self, entries: Vec<ConnEntry>, connected: Option<String>) {
+        let first = self.conns.is_empty() && self.ns_rows.is_empty();
+        self.conns = entries;
+        self.connected = connected;
+        if self.connected.is_none() && !self.conns.is_empty() && first {
+            self.base.focus = Focus::Left;
+        }
+        self.rebuild_left();
+    }
+
+    /// The connection under the left cursor, if that row is one.
+    pub fn selected_conn(&self) -> Option<&ConnEntry> {
+        match self
+            .base
+            .left
+            .selected()
+            .and_then(|i| self.ns_rows.get(i))?
+        {
+            LeftRow::Conn(n) => self.conns.iter().find(|c| c.name == *n),
+            LeftRow::Ns(_) => None,
+        }
+    }
+
+    /// How many connections the left pane lists.
+    pub fn conn_count(&self) -> usize {
+        self.conns.len()
+    }
+
     fn rebuild_left(&mut self) {
         let sel = self
             .base
             .left
             .selected()
-            .and_then(|i| self.ns_rows.get(i).cloned());
-        let mut rows = vec![format!("*  all keys  {}", self.seen.len())];
-        let mut ns = vec!["*".to_string()];
-        for (n, c) in &self.namespaces {
-            rows.push(format!("{n}  {c}"));
-            ns.push(n.clone());
+            .and_then(|i| self.ns_rows.get(i).cloned())
+            .or_else(|| self.connected.clone().map(LeftRow::Conn));
+        let mut rows = Vec::new();
+        let mut keys = Vec::new();
+        for c in &self.conns {
+            let mark = if self.connected.as_deref() == Some(c.name.as_str()) {
+                '@'
+            } else {
+                ' '
+            };
+            rows.push(format!("{mark} {}  {}  {}", c.name, c.auth, c.shown));
+            keys.push(LeftRow::Conn(c.name.clone()));
         }
-        let hay = ns.iter().map(|n| n.to_ascii_lowercase()).collect();
+        // Namespaces only mean something with a connection (or with no
+        // connection list at all: the profile's own, as before).
+        if self.connected.is_some() || self.conns.is_empty() {
+            rows.push(format!("*  all keys  {}", self.seen.len()));
+            keys.push(LeftRow::Ns("*".into()));
+            for (n, c) in &self.namespaces {
+                rows.push(format!("{n}  {c}"));
+                keys.push(LeftRow::Ns(n.clone()));
+            }
+        }
+        let hay = keys
+            .iter()
+            .map(|k| match k {
+                LeftRow::Conn(n) | LeftRow::Ns(n) => n.to_ascii_lowercase(),
+            })
+            .collect();
+        let ns = keys;
         self.ns_rows = ns;
         self.base.left.set_rows_with(rows, hay, true);
         if let Some(i) = sel.and_then(|s| self.ns_rows.iter().position(|n| *n == s)) {
@@ -220,13 +291,15 @@ impl View for ValkeyView {
     }
 
     fn open_left(&mut self) -> Act {
-        let Some(ns) = self
+        let ns = match self
             .base
             .left
             .selected()
             .and_then(|i| self.ns_rows.get(i).cloned())
-        else {
-            return Act::None;
+        {
+            Some(LeftRow::Ns(ns)) => ns,
+            Some(LeftRow::Conn(name)) => return Act::Connect(name),
+            None => return Act::None,
         };
         self.ns = ns.clone();
         self.pattern = ns;
@@ -271,11 +344,16 @@ impl View for ValkeyView {
 
     fn copy_row(&self, f: Focus) -> Option<String> {
         match f {
-            Focus::Left => self
+            Focus::Left => match self
                 .base
                 .left
                 .selected()
-                .and_then(|i| self.ns_rows.get(i).cloned()),
+                .and_then(|i| self.ns_rows.get(i))?
+            {
+                LeftRow::Ns(n) => Some(n.clone()),
+                // A connection's name (never its URL: it may hold a password).
+                LeftRow::Conn(n) => Some(n.clone()),
+            },
             _ => self
                 .base
                 .mid
@@ -442,7 +520,15 @@ impl View for ValkeyView {
     }
 
     fn left_title(&self) -> String {
-        format!("namespaces  {}", self.namespaces.len())
+        if self.conns.is_empty() {
+            format!("namespaces  {}", self.namespaces.len())
+        } else {
+            format!(
+                "connections {}  namespaces {}",
+                self.conns.len(),
+                self.namespaces.len()
+            )
+        }
     }
 
     fn mid_title(&self) -> String {
@@ -459,7 +545,11 @@ impl View for ValkeyView {
     }
 
     fn mid_hint(&self) -> &'static str {
-        "(no keys match)  R re-reads"
+        if self.connected.is_none() && !self.conns.is_empty() {
+            "(not connected)  Enter on a connection connects  n adds one"
+        } else {
+            "(no keys match)  R re-reads"
+        }
     }
 
     fn summary(&self) -> String {

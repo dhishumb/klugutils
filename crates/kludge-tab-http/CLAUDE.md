@@ -583,3 +583,36 @@ Logs surface in the `Logs` response tab.
 authorization code, password, refresh_token). OAuth tokens
 persist on the auth struct so subsequent sends in the same slot
 reuse them.
+
+## The `?` Here section (`HttpTab::here`)
+
+`hint_row` / `help_here` (kludge-tab-api) per area / state. `here()`
+picks a title and a source: a fixed `HereKey` table (full
+descriptions), the area's dynamic `hints` with its own keys first and
+the `HTTP_GLOBAL_HINTS` after (`pane_hints_first`: the URL bar, the
+request pane by sub-tab and body kind, the collection vars), or a
+popup's `hints` as they are. The permanent Profiles footer stays.
+
+| State | Title | Rows |
+| --- | --- | --- |
+| history / a prompt / a field being edited / response search | `Here: history` / `Here: prompt` / `Here: editing a field` / `Here: response search` | `hints` |
+| profile raw `.env` | `Here: profile raw .env` | `HTTP_RAW_HERE` |
+| runner results | `Here: runner results` | `HTTP_RUNNER_HERE` (`j/k g/G`, `Enter`, `H/L` older / newer run, `Esc`, `q`) |
+| body / script editor | `Here: body editor` | `HTTP_BODY_EDIT_HERE` (`:w`, `:wq`, `=`, `q/Esc`, `:q!`) |
+| Profiles list | `Here: Profiles list` | `HTTP_PROFILES_LIST_HERE`: `Enter app  s http-only  = follow  n new  l edit` |
+| Profiles grid | `Here: Profiles grid` | `HTTP_PROFILES_GRID_HERE` (the grid's keys + `w/r`, `R`, `h/Esc`) |
+| Collections tree | `Here: Collections tree` | `HTTP_TREE_HERE` |
+| collection vars / URL bar / request pane (and its tab strip: `gt`/`gT`, `x`) | `Here: collection vars` / `Here: URL bar` / `Here: request pane` | `pane_hints_first` |
+| response | `Here: response` | `HTTP_RESPONSE_HERE` |
+
+`Tab::profile_pin_label` is `Some("HTTP")` (the palette's "Set HTTP
+profile..."), `pin_profile(name)` does what the Profiles list's `s`
+does. `{{KEY}}`: an empty seeded cloud key (`kludge_storage::
+CLOUD_SEED_KEYS`) is left out of `active_env_vars_map` - unset, so it
+neither overrides `shared` / collection vars nor substitutes as `""`;
+any other empty value still substitutes as `""`, as before. A Bruno
+environment named `QA` merges into `qa` (names are case-insensitive);
+a new one is created lowercase with the empty cloud keys. Tests:
+`import::tests::an_uppercase_environment_merges_into_the_lowercase_profile`,
+kludge-core `picker_tests::help_opens_on_the_here_section` /
+`the_palette_sets_the_app_or_pins_the_http_profile`.

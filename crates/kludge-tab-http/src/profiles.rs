@@ -566,17 +566,18 @@ impl HttpTab {
                 }),
                 Err(e) => self.set_status(format!("export: {e}"), StatusKind::Error),
             },
-            GridOutcome::NewProfile(name) => self.prof_create(EnvProfile::new(&name)),
+            GridOutcome::NewProfile(name) => self.prof_create(EnvProfile::new_seeded(&name)),
             GridOutcome::CloneProfile(name) => {
                 let Some(g) = self.prof_grid.as_ref() else {
                     return;
                 };
-                let p = EnvProfile {
-                    name,
+                let mut p = EnvProfile {
+                    name: kludge_storage::normalize_profile_name(&name),
                     http: g.work.http.clone(),
                     env: g.work.env.clone(),
                     cookies: Vec::new(),
                 };
+                p.ensure_cloud_keys();
                 self.prof_create(p);
             }
             GridOutcome::DeleteProfile => self.prof_delete(),

@@ -89,3 +89,12 @@ External binaries (all assumed on `$PATH`):
 
 If `fzf` itself is missing the suspend just no-ops; the app keeps
 running.
+
+## The `?` Here section
+
+`ExplorerTab::here` per state - browse (`FILES_BROWSE_HERE`), the inline
+editor (`FILES_EDIT_HERE`), a create / rename prompt
+(`FILES_PROMPT_HERE`), the delete confirm (`FILES_CONFIRM_HERE`) - feeds
+`hint_row` and `help_here` (titled `Here: <state>`; the tab
+is named Explorer in the bar). The glyph guard asserts `Here:
+browse` on its `help` screen.

@@ -35,13 +35,16 @@ one consistent interface:
   the embedded [LanceDB].
 - **Tab 4 — Cloud (addon).** Valkey / S3 / DynamoDB browser over the
   active profile's credentials (static keys, or an account login -
-  stubbed until specified), cached in memory per session. No AWS SDK:
+  stubbed until specified), cached in memory per session. Valkey
+  connections are managed in the app (`cloud/valkey`: `n` / `e` / `d`,
+  `Enter` connects; `kludge cloud valkey`). No AWS SDK:
   SigV4 and RESP in-crate; clients behind traits with mocks. Read-only
   unless `[cloud] allow_writes`; writes confirm.
 - **Tab 5 — Notes (addon).** Markdown notes persisted as rows in the
   `notes/items` vector table. Inline editor, vector search.
-  Its second view is the **DB browser** (`Notes | DB` across the top,
-  `H` / `L` switch): a read-only-by-default browser over the embedded
+  Its second view is the **DB browser** (`1 Notes | 2 DB` across the
+  top; `1` / `2` pick a view and `]` / `[` cycle, the Cloud tab's pattern,
+  while nothing is typed - `3`..`9` still jump tabs): a read-only-by-default browser over the embedded
   LanceDB (rows, sizes, delete / drop / compact) plus vector-search over
   the coder index - the `kludge-tab-db` crate, embedded behind
   `tab-db`; it is no longer a tab of its own.
@@ -352,12 +355,12 @@ codec carries every modifier, and the `keymaps` document accepts `alt+` /
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
-| `?`            | Searchable keybinding modal (categories · fuzzy · semantic); a tab may claim a plain `?` (`Tab::claims_help_key`: Cloud's Valkey value search) |
+| `?`            | Searchable keybinding modal, opened on **Here** - the focused pane's keys - then categories · fuzzy · semantic; a tab may claim a plain `?` (`Tab::claims_help_key`: Cloud's Valkey value search) |
 | `F1`           | Same modal — works from input-capturing tabs, where a bare `?` is typed |
 | `<leader> ?`   | Same modal — the chord the editor answers too |
 | `q`            | Quit (when chat not focused)            |
 | `Tab` / `S-Tab`| Cycle tabs (when active tab doesn't capture input and doesn't `claims_tab_key()` — the HTTP tab claims it for its sub-tabs; use `<leader> N` / digits there) |
-| `1`..`9`       | Jump to tab N in the configured order (`[ui] tabs`; when active tab doesn't capture input; the Cloud tab keeps `1`..`3` for its views - `Tab::claims_digit_key`) |
+| `1`..`9`       | Jump to tab N in the configured order (`[ui] tabs`; when active tab doesn't capture input; the Cloud tab keeps `1`..`3` and Notes `1`..`2` for their views - `Tab::claims_digit_key`) |
 | `<leader> 1`..`9` | Jump to tab N — the shell's leader, or the editor's in normal mode |
 | `F4`           | Open the cross-app command palette (works from anywhere) |
 | `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere) |
@@ -367,6 +370,7 @@ codec carries every modifier, and the `keymaps` document accepts `alt+` /
 | `Esc`          | Defocus chat input → return to tab      |
 | `<leader> c`   | Cycle chat: collapsed → normal → maximized (alias: `\`) |
 | `<leader> s`   | Cycle inline terminal: hidden → normal → maximized (alias: `` ` ``) |
+| `<leader> P`   | Profile picker: `@` on this session's app profile, `Enter` sets it, `Esc` cancels (the editor answers it too; `p` is its previous pane). Palette: "Set app profile..." everywhere, "Set HTTP profile..." (a pin) in the HTTP tab |
 | `!`            | Suspend to `$SHELL` (exit shell to return) |
 | `~`            | Toggle the system / process popup overlay |
 
@@ -404,16 +408,24 @@ input-capturing tabs, so F2 →
 in-line comments (`kludge config export keymaps`) for the full action
 list.
 
-There is no hint bar. The full reference is the `?` modal: browse by
-category with `j`/`k` and `h`/`l`, or press `/` to fuzzy-search every
-binding with matched characters highlighted; an embedding pass appends
-`~related` bindings the fuzzy match missed, when an embedding backend
-is reachable. `Tab::hints()`
-still feeds the modal — it becomes the "<Tab> - most used" category.
-What the bar used to be *good* at — "which key, from here?" — is the
-which-key sheet: a pending chord prefix opens it over the bottom of the
-tab after a short pause, costing nothing the rest of the time. The `?`
-modal is unchanged.
+There is no hint bar; `?` opens on the **Here** section for the current
+pane. Its first category, selected on open, is the focused pane /
+state's keys with full descriptions (`Tab::help_here`), titled `Here:
+<state>`; `Tab::hint_row` is the same table's short form, kept as
+the data source (nothing draws it). Each tab keeps one
+`kludge_tab_api::HereKey` table `(key, short, full)` per state and
+derives both with `here_hints` / `here_section`, so they can't drift. A
+state with no table falls back to the first eight of `Tab::hints()`,
+which still feeds the modal's "<Tab> - most used" category. Then the
+global and tab categories; `j`/`k` and `h`/`l` browse, `/` fuzzy-searches
+every binding (Here included) with matched characters highlighted, and
+an embedding pass appends `~related` bindings the fuzzy match missed,
+when an embedding backend is reachable. Mid-chord, "which key, from
+here?" is the which-key sheet: a pending chord prefix opens it over the
+bottom of the tab after a short pause, costing nothing the rest of the
+time. The tab-local footers that existed already (the DB view's, the
+HTTP Profiles view's, the Git review view's) stay; don't add new ones -
+add a Here table. When a tab gains a state, give it one.
 
 ## Adding a new tab
 

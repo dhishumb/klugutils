@@ -36,6 +36,25 @@ pub struct MockKv {
     pub calls: Mutex<Vec<String>>,
     /// Every `GET` waits this long first (a slow server, for cancels).
     pub get_delay: Option<std::time::Duration>,
+    /// Per `SCAN` / `PING`: the target it was asked for and whether AWS
+    /// credentials came along - `<label> creds` / `<label> nocreds` (the
+    /// connection tests read it).
+    pub targets: Mutex<Vec<String>>,
+}
+
+impl MockKv {
+    fn note_target(&self, a: &Access) {
+        let label = match crate::valkey::target_from_env(&a.env) {
+            Ok(t) => t.label(),
+            Err(e) => format!("error: {e}"),
+        };
+        let creds = if a.creds.is_some() {
+            "creds"
+        } else {
+            "nocreds"
+        };
+        log(&self.targets, format!("{label} {creds}"));
+    }
 }
 
 impl MockKv {
@@ -82,6 +101,7 @@ impl MockKv {
             keys,
             calls: Mutex::new(Vec::new()),
             get_delay: None,
+            targets: Mutex::new(Vec::new()),
         }
     }
 
@@ -99,6 +119,7 @@ impl MockKv {
             keys,
             calls: Mutex::new(Vec::new()),
             get_delay: None,
+            targets: Mutex::new(Vec::new()),
         }
     }
 
@@ -120,6 +141,7 @@ impl KvBrowser for MockKv {
         count: u32,
     ) -> BoxFut<'a, CloudResult<ScanPage>> {
         log(&self.calls, format!("SCAN {cursor} {pattern}"));
+        self.note_target(_a);
         let from = cursor as usize;
         let n = count.max(1) as usize;
         let keys = self
@@ -229,6 +251,7 @@ impl KvBrowser for MockKv {
 
     fn ping<'a>(&'a self, _a: &'a Access) -> BoxFut<'a, CloudResult<String>> {
         log(&self.calls, "PING".into());
+        self.note_target(_a);
         ready(Ok("PONG".into()))
     }
 }

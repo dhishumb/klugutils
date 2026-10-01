@@ -2,10 +2,11 @@
 
 Since the v3.15 feedback this is **not a tab of its own**: kludge-core
 builds a `DbTab` and hands it to `NotesTab::with_db_view` as a
-`Box<dyn Tab>`, and the Notes tab shows it as its second view (`Notes |
-DB` across the top, `H` / `L` switch; Notes forwards `poll`,
-`config_changed`, `shed_caches`, `captures_input`, `help_sections`,
-`hints`, `chat_context` and `take_pending_action`). Feature `tab-db`
+`Box<dyn Tab>`, and the Notes tab shows it as its second view (`1 Notes
+| 2 DB` across the top, `1` / `2` or `]` / `[` switch; Notes forwards
+`poll`, `config_changed`, `shed_caches`, `captures_input`,
+`help_sections`, `hints`, `hint_row`, `help_here`, `chat_context` and
+`take_pending_action`). Feature `tab-db`
 still gates it and implies `tab-notes`. It still implements `Tab`
 whole - keys, footer, help - so it doesn't know it is embedded.
 
@@ -70,7 +71,7 @@ While a prompt captures input `?` is a character, so those rows name
 input-capturing tab (`is_global_help_key`). `help_sections` lists every
 key with a one-line description (`help_lists_every_key`). Tests:
 `the_footer_names_the_keys_per_pane`, `help_lists_every_key`; in
-kludge-core `tab_order_tests::notes_l_shows_the_db_view_which_deletes_and_compacts`
+kludge-core `tab_order_tests::notes_2_shows_the_db_view_which_deletes_and_compacts`
 (`?` in browse and `F1` in the filter open the modal) and the glyph
 guard's `db:tables-footer` / `db:filter-footer`.
 
@@ -123,3 +124,11 @@ about "this entry" have the decoded body in scope.
 
 Out of scope: `put`, tree-level exports, schema-aware decoders per
 tree, multi-key selection.
+
+## The `?` Here section
+
+`DbTab::here` mirrors `footer()` state for state - tables, entries,
+detail, the key filter, the vector prompt / hits, a confirm, the typed
+drop - with full descriptions (`DB_*_HERE`), titled `Here: <state>`;
+the footer row stays. Inside Notes the host appends `1 / 2` and `] / [`
+(the views) while nothing is typed.

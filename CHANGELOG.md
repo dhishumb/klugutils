@@ -4,6 +4,58 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`?` opens on "Here".** The keybinding modal's first category,
+  selected on open, is the focused pane / state's keys with a full
+  description each - `Here: Profiles list`, `Here:
+  insert mode`, `Here: Status pane`, `Here: Valkey keys` -
+  for every tab and its main states (Editor normal / insert / visual /
+  explorer, Git panes and the review view, HTTP sidebar / request /
+  response / body editor, Cloud per pane, Notes and DB, Settings,
+  Files). Tabs keep one table per state (`Tab::hint_row` /
+  `Tab::help_here`). There is still no hint bar.
+- **Profile picker: `<leader> P` from any tab** (in an editor buffer
+  too): `@` marks this terminal's app profile, `Enter` sets it. The
+  palette has "Set app profile..." and, in the HTTP tab, "Set HTTP
+  profile..." (pins one for `{{KEY}}` there). Keymap action
+  `profile.pick`.
+- **Valkey connections managed in the app** (`cloud/valkey`): the
+  Valkey view's left pane lists the profile's own connection, then the
+  stored ones (`n` add - name, url, auth `url` or `aws` -, `e` edit, `d`
+  remove; `Enter` connects this terminal, the status row says
+  `valkey:<name>`); `aws` connections sign the AUTH token with the
+  profile's credentials. `kludge cloud valkey list | add | rm`;
+  `kludge cloud check --valkey <name> | --all-valkey`.
+- **Cloud "not configured" screens: `e`** opens the profile in the
+  Settings tab (`TabAction::OpenTabAt`); the Valkey one also takes `n`.
+- **Every profile carries the cloud keys** (`AWS_REGION`, `CLOUD_USER`,
+  `CLOUD_PASSWORD`, `CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD`,
+  `VALKEY_URL`) in its `[env]` part, empty: the five defaults, `n` / `C`
+  new ones, and - once, at startup - existing profiles.
+
+### Changed
+
+- **Notes | DB switch like the Cloud tab:** `1` Notes, `2` DB, `]` / `[`
+  cycle, while nothing is typed (`3`..`9` still jump tabs). The header
+  reads `1 Notes | 2 DB`.
+- **Profile names are case-insensitive**, stored lowercase: create,
+  import (a Bruno `QA` merges into `qa`), lookups, `kludge profile`,
+  `[profiles] active`. At startup, profiles that differ only by case are
+  merged into the lowercase one (gaps filled, nothing overwritten,
+  cookies merged, history kept, one log line each).
+- An empty seeded cloud key means "not set here": it is not exported to
+  what a terminal spawns (the inherited variable stays) and does not
+  substitute in `{{KEY}}`.
+
+### Fixed
+
+- **`H` / `L` never switched Notes | DB** in a real terminal (it sends
+  `L` with Shift; the check wanted no modifier) - replaced by the digit
+  keys above.
+
 ## [3.17.1] — 2026-10-01
 
 ### Added

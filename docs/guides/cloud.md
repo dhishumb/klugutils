@@ -32,8 +32,17 @@ it out).
 
 Everything comes from the active profile (Settings tab > Profiles, or
 the HTTP tab's Profiles view; `profile:<name>` in the tab bar says which
-one). The tab reads the profile's **env** part; a key the env part
-doesn't set (or leaves empty) is looked up in its **http** part.
+one, `<leader> P` switches it). The tab reads the profile's **env**
+part; a key the env part doesn't set (or leaves empty) is looked up in
+its **http** part. Every profile already has the cloud keys in its env
+part, empty - `AWS_REGION`, `CLOUD_USER`, `CLOUD_PASSWORD` (a secret),
+`CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD`, `VALKEY_URL` - so you
+fill in values rather than remember names. Empty means unset
+everywhere: here, in `{{KEY}}` (an empty seeded key doesn't substitute;
+the `shared` profile's or a collection's value still can) and in what a
+terminal spawns (an empty seeded key is not exported, so your shell's
+own `AWS_REGION` survives). On a "not configured" screen, **`e`** opens
+the profile in the Settings tab.
 
 ### AWS (S3, DynamoDB, Valkey IAM auth)
 
@@ -161,11 +170,52 @@ to answer once.
 
 A view that can't run shows what to set instead of a list.
 
+### Valkey connections
+
+Connections you use often live in the app instead of a profile: the
+`cloud/valkey` table, one row per connection - `{name, url, auth}`.
+
+| auth | url | AUTH |
+| --- | --- | --- |
+| `url` | `redis://[user[:password]@]host[:port][/db]`, `rediss://` for TLS | what the URL carries |
+| `aws` | `host:port`, `rediss://[user@]host:port` or `redis://...` (TLS unless `redis://`) | an ElastiCache IAM token presigned with the active profile's AWS credentials (the user: the URL's, else `VALKEY_USER`; the cache: the host's first label; `VALKEY_SERVERLESS` from the profile) |
+
+The Valkey view's left pane lists them, after the profile's own
+connection when the profile sets `VALKEY_URL` or `VALKEY_HOST` (shown as
+`profile`; the old `VALKEY_HOST` / `VALKEY_PORT` / `VALKEY_USER` keys keep
+working as an implicit `aws` connection named `profile`), and then -
+once connected - the namespaces. `@` marks the connection this terminal
+uses; the status row says `valkey:<name>`.
+
+| Key (left pane) | |
+| --- | --- |
+| `Enter` | Connect this terminal to it (another terminal keeps its own) |
+| `n` | Add one: a form with `name`, `url`, `auth: url \| aws` (a URL with a password is drawn as `*`s) |
+| `e` | Edit it; on `profile`, open the profile in the Settings tab |
+| `d` | Remove it (`y` confirms) |
+| `R` | Re-read the list (a CLI change from another terminal) |
+
+From a shell:
+
+```
+kludge cloud valkey list
+kludge cloud valkey add prod-cache rediss://app@cache-1.abc.cache.amazonaws.com:6379 --aws
+kludge cloud valkey add local redis://:secret@127.0.0.1:6379/0      # --url is the default
+kludge cloud valkey rm local
+```
+
+Names are lowercase (`letters digits - _ .`; `profile` is taken); a
+password never prints (`redis://:***@127.0.0.1:6379/0`).
+
 ### Checking a profile: `kludge cloud check`
 
 ```
-kludge cloud check [profile]
+kludge cloud check [profile] [--valkey <name> | --all-valkey]
 ```
+
+Valkey is the profile's own connection, else the first stored one;
+`--valkey <name>` probes that one (`profile` = the profile's own) and
+`--all-valkey` probes each, one `valkey:<name>` line apiece.
 
 Resolves the profile's credentials (default: the `[profiles] active`
 profile) and runs one read-only probe per configured service with the

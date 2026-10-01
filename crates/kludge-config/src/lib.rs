@@ -74,10 +74,15 @@ impl Default for ProfilesConfig {
 }
 
 impl ProfilesConfig {
-    /// `active`, or `local` when empty.
-    pub fn starting_profile(&self) -> &str {
+    /// `active` (lowercased: profile names are case-insensitive), or
+    /// `local` when empty.
+    pub fn starting_profile(&self) -> String {
         let a = self.active.trim();
-        if a.is_empty() { DEFAULT_PROFILE } else { a }
+        if a.is_empty() {
+            DEFAULT_PROFILE.to_string()
+        } else {
+            a.to_ascii_lowercase()
+        }
     }
 }
 
@@ -1987,6 +1992,9 @@ mod tests {
         assert_eq!(cfg.profiles.starting_profile(), "dev");
         let cfg: Config = toml::from_str("[profiles]\nactive = \" \"\n").unwrap();
         assert_eq!(cfg.profiles.starting_profile(), "local");
+        // Names are case-insensitive: `QA` starts on `qa`.
+        let cfg: Config = toml::from_str("[profiles]\nactive = \"QA\"\n").unwrap();
+        assert_eq!(cfg.profiles.starting_profile(), "qa");
     }
 
     /// `[env]` still loads, as `[profiles]`, with a warning; `[profiles]`

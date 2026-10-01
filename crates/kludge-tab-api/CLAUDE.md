@@ -25,6 +25,27 @@ tab crates don't have to learn the whole app shell to compile.
 - **`HelpSection`** — `(title, Vec<(key, desc)>)` rows surfaced in
   the `?` overlay and stitched into the chat agent's help system
   prompt.
+- **`Tab::hint_row` / `Tab::help_here` + `HereKey`** — the `?` modal's
+  **Here** section (there is no hint bar). `HereKey = (key, short,
+  full)`; a tab keeps one `&'static [HereKey]` table per pane / state
+  and answers `hint_row()` with `here_hints(table)` (the short pairs:
+  the data source, nothing draws it) and `help_here()` with
+  `here_section("Here: <state>", table)` (full descriptions),
+  which the shell puts first in the modal and selects on open. Defaults:
+  `hint_row` = the first eight of `hints()`, `help_here` = those under
+  `Here`. Called on the key path: no I/O. Every built-in tab implements
+  both per state (the tables are in each tab crate; the shared profile
+  grid's is `profile_grid::HERE`).
+- **`TabAction::OpenTabAt { name, target }` + `Tab::open_target`** —
+  bring the tab called `name` (any case) forward and hand it `target`;
+  the Settings tab opens `profile:<name>`. Posted by the Cloud tab's
+  "not configured" `e`. Default `open_target`: ignore.
+- **`TabAction::OpenProfilePicker`** — the shell's profile picker, for
+  the editor's `<leader> P` (it owns the leader in a buffer).
+- **`Tab::profile_pin_label` / `Tab::pin_profile`** — a tab with a
+  profile of its own (the HTTP tab's `{{KEY}}` one) returns
+  `Some("HTTP")`: the palette then offers "Set HTTP profile...", and the
+  picker's pick goes to `pin_profile(name)`. Defaults: `None` / ignore.
 - **`whichkey`** — the which-key sheet's *content* layer:
   `WhichKeySheet` / `WhichKeyEntry`, `which_key_rows` (one level of a
   tab's chord tree), `wk_transition` (`Clear` / `Arm` / `Pin` /
@@ -107,7 +128,9 @@ tab crates don't have to learn the whole app shell to compile.
   `profile:<name>` (after a space) while it is `Some`: the HTTP tab's
   `http:<name>` when its `{{KEY}}` profile is pinned to another one.
   Called every render; no I/O. Default `None`.
-- **`form`** — the compact form popup (`Form`, `FormOutcome`): one or
+- **`form`** — the compact form popup (also the Cloud tab's Valkey
+  connection form: name, url, `auth: url | aws`, the url masked while it
+  holds a password) (`Form`, `FormOutcome`): one or
   more single-line fields in a `fields + 3`-row box (borders, a hint
   line: `Enter <verb>   Tab next field   Esc cancel`), centred, 52..=76
   columns, cleared through `overlay::clear`. Typing inserts
@@ -189,8 +212,8 @@ and tests, which is why the change was behaviour-preserving.
   default impl so existing addons don't break (see `as_any_mut`,
   added in v2.0 to enable typed downcast from `Box<dyn Tab>` for
   session restore).
-- **Cheap snapshots.** `chat_context()` and `hints()` are called
-  every render tick — no I/O, no allocation churn.
+- **Cheap snapshots.** `chat_context()`, `hints()`, `hint_row()` and
+  `help_here()` run on the key path — no I/O, no allocation churn.
 
 ## When to edit this crate
 

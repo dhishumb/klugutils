@@ -14,27 +14,43 @@ The tab has two views (`NotesView::{Notes, Db}`). The second is the DB
 browser, handed in by kludge-core as a `Box<dyn Tab>`
 (`with_db_view(Box::new(DbTab::new(..)))` under `tab-db`) - so this
 crate never depends on `kludge-tab-db`. With a DB view the top row is
-the header ` Notes | DB   H / L switch` (the view in front highlighted)
-and the view renders below it; without one (`tab-notes` without
-`tab-db`) there is no header and the notes take the whole area.
+the header ` 1 Notes | 2 DB` (the view in front highlighted) and the
+view renders below it; without one (`tab-notes` without `tab-db`) there
+is no header and the notes take the whole area.
 
-`H` / `L` switch (Notes / DB) - not `]` / `[`, which are the HTTP tab's
-area keys - and only while the view in front doesn't capture input (a
-filter, search or the editor gets them as letters). The Notes view's
-own `Tab` surface is the inherent `notes_*` methods; `impl Tab` routes
-each call to them or to the DB view: `render`, `handle_event`,
-`captures_input`, `chat_context`, `hints` (+ `H/L`) by the view in
-front; `help_sections` the front view's first, then a `Notes tab -
+The Cloud tab's pattern (v3.18; it was `H` / `L`): `1` = Notes, `2` =
+DB, claimed from the shell through `Tab::claims_digit_key` only while the
+view in front doesn't capture input (`3`..`9` still jump kludge tabs),
+and `]` / `[` cycle the two (neither view binds them). Shift and Release
+are tolerated, Ctrl / Alt are not. While a filter, a search prompt or the
+note editor types, every digit and bracket is text.
+
+**Why `H` / `L` never switched** (the v3.17.1 report): the check
+required `k.modifiers.is_empty()`, but a real terminal reports `L` as
+`Char('L')` *with* `SHIFT` - only the unit tests (which press with
+`NONE`) ever saw it switch. Digits arrive unshifted, and the new check
+ignores Shift anyway.
+
+The Notes view's own `Tab` surface is the inherent `notes_*` methods;
+`impl Tab` routes each call to them or to the DB view: `render`,
+`handle_event`, `captures_input`, `chat_context`, `hints` (+ `1/2`),
+`hint_row` / `help_here` (the front view's Here table - `notes_here()`
+per mode: browse, editing, a filter, vector search, the delete confirm,
+a path prompt, detach - plus `1 / 2` and `] / [` while nothing is typed)
+by the view in front; `help_sections` the front view's first, then a `Notes tab -
 views` section, then the other's (so the chat's help text knows both);
 `take_pending_action` the notes' then the DB's (its vector hit's
 `OpenInEditorTab`); `config_changed` / `profile_changed` /
 `shed_caches` to the DB view always; `poll` to the DB view once it has
-been shown (`db_seen`), so a delete finishing after `H` still merges.
+been shown (`db_seen`), so a delete finishing after `1` still merges.
 `view()` / `db_view_mut()` are for the shell's tests. Tests:
-`h_l_switch_between_notes_and_the_db_view` (a recording stub DB view),
+`digits_switch_between_notes_and_the_db_view` (a recording stub DB
+view: `2` shows DB, `1` back, `]` / `[` cycle with Shift too, a typing DB
+view keeps the digit), `digits_typed_while_editing_a_note_stay_text`,
 `without_a_db_view_notes_is_the_whole_tab`; kludge-core's
-`notes_l_shows_the_db_view_which_deletes_and_compacts` over a real
-(isolated) store.
+`notes_2_shows_the_db_view_which_deletes_and_compacts` over a real
+(isolated) store (and `3` still jumps to tab 3),
+`cloud_takes_one_to_three_and_other_digits_still_jump`.
 
 ## Edit flow
 
@@ -94,7 +110,7 @@ underlined cyan for visibility, but not directly clickable in v2).
 | `C` | Filter by category substring                  |
 | `s` | Vector search prompt ("**s**earch")           |
 | `R` | Reload from store                             |
-| `H` / `L` | The Notes / DB view (with `tab-db`)     |
+| `1` / `2`, `]` / `[` | The Notes / DB view (with `tab-db`) |
 
 ## Categories
 

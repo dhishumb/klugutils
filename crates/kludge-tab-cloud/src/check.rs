@@ -2,6 +2,8 @@
 //! read-only probe per configured service - S3 `ListBuckets`, DynamoDB
 //! `ListTables`, Valkey `PING` + `INFO server` - through the same
 //! [`Backends`] the tab uses (real clients from the CLI, mocks in tests).
+//! Valkey is the profile's own connection or a stored one
+//! ([`ValkeyPick`]); `--all-valkey` probes every one, a line each.
 //! Nothing secret is printed: the credentials line names the source
 //! kind and the expiry, never a value.
 
@@ -11,6 +13,7 @@ use crate::Backends;
 use crate::auth::command::rfc3339;
 use crate::auth::{AuthError, CloudEnv, CredCache, CredKind, Creds, SOURCE_KEYS, source_for};
 use crate::aws::Access;
+use crate::connections::{self, PROFILE_CONN, ValkeyConn};
 use crate::valkey;
 use crate::window::sanitize;
 
@@ -26,10 +29,24 @@ pub enum Status {
     Skip(String),
 }
 
-/// One checked thing: `credentials`, `s3`, `dynamodb`, `valkey`.
+/// Which Valkey connection(s) a check probes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ValkeyPick {
+    /// The profile's own (`VALKEY_URL` / `VALKEY_HOST`), else the first
+    /// stored connection.
+    #[default]
+    Default,
+    /// The connection called this (`profile` = the profile's own).
+    Named(String),
+    /// Every connection, one `valkey:<name>` line each.
+    All,
+}
+
+/// One checked thing: `credentials`, `s3`, `dynamodb`, `valkey`
+/// (`valkey:<name>` with `--all-valkey`).
 #[derive(Clone, Debug)]
 pub struct Line {
-    pub what: &'static str,
+    pub what: String,
     pub status: Status,
     /// How long it took (`None` when nothing ran).
     pub took: Option<Duration>,
@@ -112,6 +129,61 @@ fn cred_detail(source: &str, c: &Creds, now: SystemTime) -> String {
     }
 }
 
+/// One Valkey probe (`PING` + `INFO server`) against `venv`'s target.
+async fn probe_valkey(
+    what: String,
+    venv: &CloudEnv,
+    named: bool,
+    b: &Backends,
+    creds_ok: &Option<Creds>,
+    no_creds: Status,
+) -> Line {
+    match valkey::target_from_env(venv) {
+        Err(e) if !named => Line {
+            what,
+            status: Status::Skip(format!("not configured ({e})")),
+            took: None,
+        },
+        Err(e) => Line {
+            what,
+            status: Status::Fail(e),
+            took: None,
+        },
+        Ok(t) if t.iam.is_some() && creds_ok.is_none() => Line {
+            what,
+            status: match no_creds {
+                Status::Skip(_) => {
+                    Status::Fail("IAM auth needs AWS credentials, and the profile has none".into())
+                }
+                s => s,
+            },
+            took: None,
+        },
+        Ok(_) => {
+            let access = Access {
+                env: venv.clone(),
+                creds: creds_ok.clone(),
+            };
+            let t = Instant::now();
+            let status = match b.kv.ping(&access).await {
+                Err(e) => Status::Fail(e),
+                Ok(pong) => match b.kv.info(&access).await {
+                    Ok(info) => Status::Ok(match server_version(&info) {
+                        Some(v) => format!("PING: {pong}, {v}"),
+                        None => format!("PING: {pong}, INFO: no version"),
+                    }),
+                    Err(e) => Status::Fail(format!("PING ok, INFO server: {e}")),
+                },
+            };
+            Line {
+                what,
+                status,
+                took: Some(t.elapsed()),
+            }
+        }
+    }
+}
+
 /// `valkey 8.0.0` / `redis 7.2.4` from an `INFO server` reply.
 fn server_version(info: &str) -> Option<String> {
     for (field, name) in [("valkey_version:", "valkey"), ("redis_version:", "redis")] {
@@ -128,8 +200,21 @@ fn server_version(info: &str) -> Option<String> {
 }
 
 /// Check `env` against `b`, credentials through `cache`, `now` for the
-/// expiry labels.
+/// expiry labels; Valkey is the profile's own connection.
 pub async fn run(env: &CloudEnv, b: &Backends, cache: &CredCache, now: SystemTime) -> Report {
+    run_with(env, b, cache, now, &[], &ValkeyPick::Default).await
+}
+
+/// [`run`] with the stored Valkey connections `conns` and which of them
+/// (and the profile's own) to probe.
+pub async fn run_with(
+    env: &CloudEnv,
+    b: &Backends,
+    cache: &CredCache,
+    now: SystemTime,
+    conns: &[ValkeyConn],
+    pick: &ValkeyPick,
+) -> Report {
     let mut lines = Vec::new();
 
     // Credentials.
@@ -137,7 +222,7 @@ pub async fn run(env: &CloudEnv, b: &Backends, cache: &CredCache, now: SystemTim
     let creds: Option<Result<Creds, AuthError>> = match &source {
         None => {
             lines.push(Line {
-                what: "credentials",
+                what: "credentials".into(),
                 status: Status::Skip(format!(
                     "not configured (set {SOURCE_KEYS}, and AWS_REGION)"
                 )),
@@ -153,7 +238,7 @@ pub async fn run(env: &CloudEnv, b: &Backends, cache: &CredCache, now: SystemTim
                 Err(e) => Status::Fail(format!("{} - {e}", src.name())),
             };
             lines.push(Line {
-                what: "credentials",
+                what: "credentials".into(),
                 status,
                 took: Some(t.elapsed()),
             });
@@ -179,13 +264,13 @@ pub async fn run(env: &CloudEnv, b: &Backends, cache: &CredCache, now: SystemTim
             Err(e) => Status::Fail(e),
         };
         lines.push(Line {
-            what: "s3",
+            what: "s3".into(),
             status,
             took: Some(t.elapsed()),
         });
     } else {
         lines.push(Line {
-            what: "s3",
+            what: "s3".into(),
             status: no_creds(),
             took: None,
         });
@@ -217,61 +302,66 @@ pub async fn run(env: &CloudEnv, b: &Backends, cache: &CredCache, now: SystemTim
             Status::Ok(format!("ListTables: {}{more}", plural(n, "table")))
         });
         lines.push(Line {
-            what: "dynamodb",
+            what: "dynamodb".into(),
             status,
             took: Some(t.elapsed()),
         });
     } else {
         lines.push(Line {
-            what: "dynamodb",
+            what: "dynamodb".into(),
             status: no_creds(),
             took: None,
         });
     }
 
-    // Valkey: only when the profile names one.
-    let named = env.get("VALKEY_URL").is_some() || env.get("VALKEY_HOST").is_some();
-    let line = match valkey::target_from_env(env) {
-        Err(e) if !named => Line {
-            what: "valkey",
+    // Valkey: the picked connection(s); with none named, the profile's
+    // own (skipped when it names none).
+    let entries = connections::entries(env, conns);
+    let targets: Vec<String> = match pick {
+        ValkeyPick::All => entries.iter().map(|e| e.name.clone()).collect(),
+        ValkeyPick::Named(n) => vec![n.trim().to_ascii_lowercase()],
+        ValkeyPick::Default => entries
+            .first()
+            .map(|e| e.name.clone())
+            .into_iter()
+            .collect(),
+    };
+    let all = *pick == ValkeyPick::All;
+    if targets.is_empty() {
+        let e = valkey::target_from_env(env).err().unwrap_or_default();
+        lines.push(Line {
+            what: "valkey".into(),
             status: Status::Skip(format!("not configured ({e})")),
             took: None,
-        },
-        Err(e) => Line {
-            what: "valkey",
-            status: Status::Fail(e),
-            took: None,
-        },
-        Ok(t) if t.iam.is_some() && creds_ok.is_none() => Line {
-            what: "valkey",
-            status: match no_creds() {
-                Status::Skip(_) => {
-                    Status::Fail("IAM auth needs AWS credentials, and the profile has none".into())
-                }
-                s => s,
+        });
+    }
+    for name in targets {
+        let what = if all {
+            format!("valkey:{name}")
+        } else {
+            "valkey".into()
+        };
+        let resolved = connections::resolve(env, conns, &name);
+        let line = match resolved {
+            None => Line {
+                what,
+                status: Status::Fail(format!(
+                    "no Valkey connection `{name}` (kludge cloud valkey list)"
+                )),
+                took: None,
             },
-            took: None,
-        },
-        Ok(_) => {
-            let t = Instant::now();
-            let status = match b.kv.ping(&access).await {
-                Err(e) => Status::Fail(e),
-                Ok(pong) => match b.kv.info(&access).await {
-                    Ok(info) => Status::Ok(match server_version(&info) {
-                        Some(v) => format!("PING: {pong}, {v}"),
-                        None => format!("PING: {pong}, INFO: no version"),
-                    }),
-                    Err(e) => Status::Fail(format!("PING ok, INFO server: {e}")),
-                },
-            };
-            Line {
-                what: "valkey",
-                status,
-                took: Some(t.elapsed()),
+            Some(Err(e)) => Line {
+                what,
+                status: Status::Fail(e),
+                took: None,
+            },
+            Some(Ok(venv)) => {
+                let named = name != PROFILE_CONN || connections::profile_names_one(env);
+                probe_valkey(what, &venv, named, b, &creds_ok, no_creds()).await
             }
-        }
-    };
-    lines.push(line);
+        };
+        lines.push(line);
+    }
 
     Report {
         profile: env.profile.clone(),
@@ -436,6 +526,73 @@ mod tests {
         assert!(!t.contains("SECRET"), "{t}");
         assert_eq!(r.exit_code(), 1);
         assert!(m.s3.calls.lock().unwrap().is_empty());
+    }
+
+    /// Stored connections: the default is the profile's own, else the
+    /// first stored one; `Named` picks one (`aws` signs with the profile's
+    /// credentials); `All` probes each on its own line; an unknown name
+    /// fails.
+    #[test]
+    fn valkey_connections_are_checked_by_pick() {
+        use crate::connections::{ConnAuth, ValkeyConn};
+        let m = Mocks::sample();
+        let conns = vec![
+            ValkeyConn::checked("a-local", "redis://127.0.0.1:7000", ConnAuth::Url).unwrap(),
+            ValkeyConn::checked("b-prod", "rediss://app@cache-1.x:6380", ConnAuth::Aws).unwrap(),
+        ];
+        let go = |env: &CloudEnv, pick: ValkeyPick| {
+            untimed(
+                &rt()
+                    .block_on(run_with(
+                        env,
+                        &m.backends(),
+                        &CredCache::new(),
+                        SystemTime::now(),
+                        &conns,
+                        &pick,
+                    ))
+                    .render(),
+            )
+        };
+        // The profile names one: it is the default.
+        let t = go(&configured_env("dev"), ValkeyPick::Default);
+        assert!(t.contains("valkey       ok    PING: PONG"), "{t}");
+        assert_eq!(
+            m.kv.targets.lock().unwrap().last().unwrap(),
+            "redis://mock.invalid:6379 creds"
+        );
+        // It names none: the first stored one.
+        let no_valkey = CloudEnv::new(
+            "kv",
+            vec![("AWS_REGION".into(), "us-east-1".into())],
+            vec![],
+        );
+        let t = go(&no_valkey, ValkeyPick::Default);
+        assert!(t.contains("valkey       ok"), "{t}");
+        assert_eq!(
+            m.kv.targets.lock().unwrap().last().unwrap(),
+            "redis://127.0.0.1:7000 nocreds"
+        );
+        // Named, an `aws` one: the IAM target with the profile's keys.
+        let t = go(&configured_env("dev"), ValkeyPick::Named("B-PROD".into()));
+        assert!(t.contains("valkey       ok"), "{t}");
+        assert_eq!(
+            m.kv.targets.lock().unwrap().last().unwrap(),
+            "rediss://cache-1.x:6380 (iam) creds"
+        );
+        // ... without credentials it fails, saying why.
+        let t = go(&no_valkey, ValkeyPick::Named("b-prod".into()));
+        assert!(
+            t.contains("valkey       fail: IAM auth needs AWS credentials"),
+            "{t}"
+        );
+        // All: one line each, the profile's first.
+        let t = go(&configured_env("dev"), ValkeyPick::All);
+        for l in ["valkey:profile ok", "valkey:a-local ok", "valkey:b-prod ok"] {
+            assert!(t.contains(l), "{l}: {t}");
+        }
+        let t = go(&configured_env("dev"), ValkeyPick::Named("nope".into()));
+        assert!(t.contains("fail: no Valkey connection `nope`"), "{t}");
     }
 
     #[test]

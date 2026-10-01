@@ -43,6 +43,7 @@ use crate::{
     keymaps::{Action, KeyMap},
     palette::{self, PaletteKind, PaletteState},
     process_view::{ProcessOutcome, ProcessView},
+    profile_picker::{PickFor, PickOutcome, ProfilePicker},
     search::{OpenTarget, SearchDeps, SearchKeyOutcome, SearchModal, SearchSession},
     sysmon::SysMonitor,
     term::TerminalPane,
@@ -144,6 +145,9 @@ pub struct App {
     /// The workspace search modal. `Some` while open; per session, like
     /// every other overlay — results answer "for whom?".
     search: Option<SearchModal>,
+    /// The profile picker (`<leader> P`, the palette's "Set app
+    /// profile..." / "Set HTTP profile..."). Per session.
+    profile_picker: Option<ProfilePicker>,
     /// What the search modal remembers between opens in this session:
     /// recent roots (`F6`) and the filter form (`F7`).
     search_session: SearchSession,
@@ -185,6 +189,7 @@ const GLOBAL_LEADER_TREE: &[(&str, &str)] = &[
     ("1-9", "jump to tab"),
     ("c", "cycle chat"),
     ("f", "search files"),
+    ("P", "profile picker"),
     ("s", "cycle terminal"),
 ];
 
@@ -606,6 +611,7 @@ impl App {
             )),
             ctx,
             search: None,
+            profile_picker: None,
             search_session: SearchSession::default(),
             search_deps,
             draws: 0,
@@ -827,7 +833,23 @@ impl App {
     /// auto-excluded.
     fn open_palette(&mut self) {
         let tab_names: Vec<&str> = self.tabs.iter().map(|t| t.name()).collect();
-        let entries = palette::build_entries(&tab_names, ChatPane::commands());
+        let mut entries = palette::build_entries(&tab_names, ChatPane::commands());
+        // A tab with a profile of its own (HTTP's `{{KEY}}` one) gets its
+        // pin entry while it is in front, right after the app one.
+        if let Some(label) = self.tabs[self.active].profile_pin_label() {
+            let at = entries
+                .iter()
+                .position(|e| matches!(e.kind, PaletteKind::App(Action::ProfilePick)))
+                .map_or(0, |i| i + 1);
+            entries.insert(
+                at,
+                palette::PaletteEntry {
+                    label: format!("Set {label} profile..."),
+                    hint: format!("pin a profile for the {label} tab only"),
+                    kind: PaletteKind::PinProfile,
+                },
+            );
+        }
         self.palette = Some(PaletteState::new(entries));
     }
 
@@ -857,6 +879,11 @@ impl App {
             PaletteKind::Tab(idx) => {
                 if idx < self.tabs.len() {
                     self.activate(idx);
+                }
+            }
+            PaletteKind::PinProfile => {
+                if let Some(label) = self.tabs[self.active].profile_pin_label() {
+                    self.open_profile_picker(PickFor::Pin(label));
                 }
             }
             PaletteKind::Chat(cmd) => {
@@ -935,7 +962,11 @@ impl App {
         let tab_active = self.tabs[self.active].poll();
         // The search modal's workers report here, never in render.
         let search_active = self.search.as_mut().is_some_and(|s| s.poll());
-        chat_active || tab_active || search_active || config_changed
+        let picker = self
+            .profile_picker
+            .as_mut()
+            .is_some_and(|p| p.poll() || p.loading());
+        chat_active || tab_active || search_active || config_changed || picker
     }
 
     /// The session loop.
@@ -1103,6 +1134,12 @@ impl App {
             TabAction::SetProfile(name) => {
                 self.set_profile(&name);
             }
+            TabAction::OpenTabAt { name, target } => {
+                self.open_tab_at(&name, &target);
+            }
+            TabAction::OpenProfilePicker => {
+                self.open_profile_picker(PickFor::App);
+            }
             TabAction::OpenScratch { name, text, ext } => {
                 if let Some(&idx) = self.roles.get(&TabRole::Editor) {
                     self.tabs[idx].open_scratch(&name, &text, &ext);
@@ -1130,11 +1167,56 @@ impl App {
     /// session's children (`SessionCtx::child_env`). Other sessions keep
     /// theirs.
     pub(crate) fn set_profile(&mut self, name: &str) {
-        self.profile_active = name.to_string();
+        // Profile names are case-insensitive: stored, shown and compared
+        // lowercase.
+        let name = kludge_storage::normalize_profile_name(name);
+        self.profile_active = name.clone();
         for tab in self.tabs.iter_mut() {
-            tab.profile_changed(name);
+            tab.profile_changed(&name);
         }
         self.refresh_child_env();
+    }
+
+    /// Open the profile picker for `purpose` (per session; the names are
+    /// read off the session thread).
+    pub(crate) fn open_profile_picker(&mut self, purpose: PickFor) {
+        self.profile_picker = Some(ProfilePicker::open(
+            self.services.kv.clone(),
+            purpose,
+            &self.profile_active,
+        ));
+    }
+
+    /// A key while the profile picker is up: it owns every key.
+    fn handle_picker_key(&mut self, key: crossterm::event::KeyEvent) {
+        let Some(p) = self.profile_picker.as_mut() else {
+            return;
+        };
+        match p.handle_key(key) {
+            PickOutcome::Consumed => {}
+            PickOutcome::Close => self.profile_picker = None,
+            PickOutcome::Pick(name) => {
+                let purpose = p.purpose;
+                self.profile_picker = None;
+                match purpose {
+                    PickFor::App => self.set_profile(&name),
+                    PickFor::Pin(_) => self.tabs[self.active].pin_profile(&name),
+                }
+            }
+        }
+    }
+
+    /// `TabAction::OpenTabAt`: bring the tab called `name` forward (any
+    /// case) and hand it `target`. A build without it does nothing.
+    pub(crate) fn open_tab_at(&mut self, name: &str, target: &str) {
+        if let Some(idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.name().eq_ignore_ascii_case(name))
+        {
+            self.activate(idx);
+            self.tabs[idx].open_target(target);
+        }
     }
 
     /// Read the active profile's `env` part on its own thread (never on
@@ -1237,6 +1319,9 @@ impl App {
             if let Some(m) = self.search.as_ref() {
                 crate::search::render::render(m, frame);
             }
+            if let Some(p) = self.profile_picker.as_ref() {
+                p.render(frame, frame.area());
+            }
             if let Some(help) = self.help.as_mut() {
                 help.render(frame);
             }
@@ -1295,6 +1380,9 @@ impl App {
         if let Some(m) = self.search.as_ref() {
             crate::search::render::render(m, frame);
         }
+        if let Some(p) = self.profile_picker.as_ref() {
+            p.render(frame, frame.area());
+        }
         if let Some(help) = self.help.as_mut() {
             help.render(frame);
         }
@@ -1333,7 +1421,11 @@ impl App {
     /// win: a sheet under the help overlay would just be noise the user
     /// can't act on.
     fn which_key_sheet(&self) -> Option<WhichKeySheet> {
-        if self.help.is_some() || self.palette.is_some() || self.process_open || self.search.is_some()
+        if self.help.is_some()
+            || self.palette.is_some()
+            || self.process_open
+            || self.search.is_some()
+            || self.profile_picker.is_some()
         {
             return None;
         }
@@ -1532,6 +1624,12 @@ impl App {
             return;
         }
 
+        // The profile picker owns every key while open, too.
+        if self.profile_picker.is_some() {
+            self.handle_picker_key(*key);
+            return;
+        }
+
         if self.term_focused {
             // Esc is the single-key escape hatch: hide the terminal
             // entirely and return focus to whatever tab/chat the user
@@ -1660,6 +1758,11 @@ impl App {
                 self.open_search(SearchMode::Text, None, None);
                 return;
             }
+            LeaderOutcome::ProfilePicker => {
+                self.leader_pending = false;
+                self.open_profile_picker(PickFor::App);
+                return;
+            }
             LeaderOutcome::JumpTab(idx) => {
                 self.leader_pending = false;
                 if idx < self.tabs.len() {
@@ -1757,6 +1860,7 @@ impl App {
     /// Open the `?` modal, built fresh so it reflects the active tab.
     fn open_help(&mut self) {
         self.help = Some(HelpState::new(
+            self.tabs[self.active].help_here(),
             self.global_help(),
             self.tabs[self.active].help_sections(),
             self.tabs[self.active].name(),
@@ -1801,6 +1905,7 @@ impl App {
             Action::Palette => self.open_palette(),
             Action::WhichKey => self.toggle_which_key(),
             Action::Search => self.open_search(SearchMode::Files, None, None),
+            Action::ProfilePick => self.open_profile_picker(PickFor::App),
             // A keymap binding lands on the same confirmation the
             // palette entry asks.
             Action::EndSession => {
@@ -2146,6 +2251,8 @@ enum LeaderOutcome {
     SearchFiles,
     /// `<leader> /` — workspace search, Text mode.
     SearchText,
+    /// `<leader> P` — the profile picker.
+    ProfilePicker,
     /// `<leader> 1..9` — jump to tab N (0-based index here).
     JumpTab(usize),
     /// Arm the pending state; wait for the next key.
@@ -2241,6 +2348,7 @@ fn resolve_leader(
             KeyCode::Char('?') => LeaderOutcome::Help,
             KeyCode::Char('f') => LeaderOutcome::SearchFiles,
             KeyCode::Char('/') => LeaderOutcome::SearchText,
+            KeyCode::Char('P') => LeaderOutcome::ProfilePicker,
             KeyCode::Char(c @ '1'..='9') => LeaderOutcome::JumpTab(c as usize - '1' as usize),
             _ if is_leader => LeaderOutcome::ReplayLeaderThenArm,
             _ if synthetic => LeaderOutcome::DropLeaderThenKey,
@@ -2526,6 +2634,10 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ("F4", "Open the cross-app command palette (works from anywhere)"),
                 ("<leader> f / F3", "Workspace search - Files mode (F3 works from anywhere)"),
                 ("<leader> /", "Workspace search - Text (grep) mode"),
+                (
+                    "<leader> P",
+                    "Profile picker: @ marks this session's app profile; Enter sets it (also F4 > Set app profile...)",
+                ),
             ],
         },
         HelpSection {
@@ -2700,7 +2812,7 @@ mod which_key_tests {
         let rows = which_key_rows(GLOBAL_LEADER_TREE, &[], &[]);
         let mut keys: Vec<&str> = rows.iter().map(|e| e.key.as_str()).collect();
         keys.sort_unstable();
-        assert_eq!(keys, vec!["/", "1-9", "?", "c", "f", "s"]);
+        assert_eq!(keys, vec!["/", "1-9", "?", "P", "c", "f", "s"]);
         assert!(rows.iter().all(|e| !e.prefix));
     }
 
@@ -3724,7 +3836,7 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('R'), NONE);
             let buf = settle(&mut app, 3, |t| t.contains("Guard note"));
             #[cfg(feature = "tab-db")]
-            assert!(screen_text(&buf).contains(" Notes | DB   H / L switch"));
+            assert!(screen_text(&buf).contains(" 1 Notes | 2 DB"));
             out.push(("notes:note".into(), buf));
             press(&mut app, KeyCode::Char('e'), NONE);
             out.push(("notes:editor".into(), settle(&mut app, 1, |_| true)));
@@ -3738,12 +3850,12 @@ mod glyph_guard_tests {
         #[cfg(feature = "tab-db")]
         if let Some(notes) = tab_named(&app, "Notes") {
             app.active = notes;
-            press(&mut app, KeyCode::Char('L'), NONE);
+            press(&mut app, KeyCode::Char('2'), NONE);
             press(&mut app, KeyCode::Char('R'), NONE);
             let buf = settle(&mut app, 3, |t| t.contains("items ("));
             let t = screen_text(&buf);
             assert!(
-                t.contains("Notes | DB") && t.contains("j/k move  Enter open  D drop"),
+                t.contains("1 Notes | 2 DB") && t.contains("j/k move  Enter open  D drop"),
                 "the header and the tables footer: {t}"
             );
             out.push(("db:tables-footer".into(), buf));
@@ -3791,7 +3903,7 @@ mod glyph_guard_tests {
             );
             out.push(("db:filter-footer".into(), buf));
             press(&mut app, KeyCode::Esc, NONE);
-            press(&mut app, KeyCode::Char('H'), NONE);
+            press(&mut app, KeyCode::Char('1'), NONE);
         }
 
         // Settings: the property grid on `config`, raw mode, and history
@@ -4276,6 +4388,42 @@ mod glyph_guard_tests {
             ));
             press(&mut app, KeyCode::Char('['), NONE);
             out.push(("cloud:valkey-left".into(), snapshot(&mut app, W, H)));
+            // The Valkey connections: the add form (a password in the url
+            // is drawn as `*`s), the list with the stored one, the remove
+            // confirm.
+            press(&mut app, KeyCode::Char('n'), NONE);
+            type_str(&mut app, "guard-cache");
+            press(&mut app, KeyCode::Tab, NONE);
+            type_str(&mut app, "redis://u:conn-pw-SECRET@127.0.0.1:7000");
+            let buf = snapshot(&mut app, W, H);
+            assert!(screen_text(&buf).contains("add a Valkey connection"));
+            out.push(("cloud:valkey-conn-form".into(), buf));
+            press(&mut app, KeyCode::Enter, NONE);
+            let buf = settle(&mut app, 3, |t| t.contains("guard-cache  url"));
+            assert!(
+                screen_text(&buf).contains("guard-cache  url"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:valkey-connections".into(), buf));
+            press(&mut app, KeyCode::Char('g'), NONE);
+            press(&mut app, KeyCode::Char('j'), NONE);
+            press(&mut app, KeyCode::Char('d'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(screen_text(&buf).contains("remove Valkey connection guard-cache?"));
+            out.push(("cloud:valkey-conn-delete-confirm".into(), buf));
+            press(&mut app, KeyCode::Char('y'), NONE);
+            let _ = settle(&mut app, 3, |t| !t.contains("guard-cache  url"));
+            for (name, buf) in out
+                .iter()
+                .filter(|(n, _)| n.starts_with("cloud:valkey-conn"))
+            {
+                assert!(
+                    !screen_text(buf).contains("conn-pw-SECRET"),
+                    "{name} shows the password"
+                );
+            }
+            press(&mut app, KeyCode::Char('g'), NONE);
             press(&mut app, KeyCode::Char(']'), NONE);
             press(&mut app, KeyCode::Char('j'), NONE);
             press(&mut app, KeyCode::Enter, NONE);
@@ -4407,8 +4555,35 @@ mod glyph_guard_tests {
         app.active = app.roles[&TabRole::Explorer];
         press(&mut app, KeyCode::F(1), NONE);
         assert!(app.help.is_some(), "F1 opens help");
-        out.push(("help".into(), snapshot(&mut app, W, H)));
+        let buf = snapshot(&mut app, W, H);
+        // The modal opens on the focused pane's keys.
+        assert!(
+            screen_text(&buf).contains("Here: browse"),
+            "{}",
+            screen_text(&buf)
+        );
+        out.push(("help".into(), buf));
         app.help = None;
+
+        // The profile picker: `<leader> P`, `@` on this session's.
+        press(&mut app, KeyCode::Char(' '), NONE);
+        press(&mut app, KeyCode::Char('P'), KeyModifiers::SHIFT);
+        assert!(app.profile_picker.is_some(), "<leader> P opens the picker");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.profile_picker.as_ref().is_some_and(|p| p.loading()) && Instant::now() < deadline
+        {
+            app.poll_async();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let buf = snapshot(&mut app, W, H);
+        assert!(
+            screen_text(&buf).contains(" app profile "),
+            "{}",
+            screen_text(&buf)
+        );
+        out.push(("profile-picker".into(), buf));
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(app.profile_picker.is_none());
 
         press(&mut app, KeyCode::F(4), NONE);
         assert!(app.palette.is_some(), "F4 opens the palette");
@@ -4576,6 +4751,7 @@ mod glyph_guard_tests {
             "notes:editor",
             "http:move-picker",
             "help",
+            "profile-picker",
             "palette",
             "search",
             "search:chips",
@@ -5984,6 +6160,9 @@ mod cloud_tests {
         a.activate(cloud);
         press(&mut a, KeyCode::Char('5'), KeyModifiers::NONE);
         assert_eq!(a.active, 4, "5 is not a Cloud view: the tab jump");
+        // Notes (tab 5) claims `1` / `2` for its views; `6` still jumps.
+        press(&mut a, KeyCode::Char('6'), KeyModifiers::NONE);
+        assert_eq!(a.active, 5);
         // Elsewhere digits jump as before.
         press(&mut a, KeyCode::Char('1'), KeyModifiers::NONE);
         assert_eq!(a.active, 0);
@@ -6138,12 +6317,13 @@ mod tab_order_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The DB browser inside Notes: `L` shows it (header, footer), its
+    /// The DB browser inside Notes: `2` shows it (header, footer), its
     /// `d` deletes and `C` compacts through the store, `?` opens help
-    /// in browse and `F1` while its filter prompt takes `?`; `H` back.
+    /// in browse and `F1` while its filter prompt takes `?`; `1` back,
+    /// `]` / `[` cycle, and `3` still jumps to kludge tab 3.
     #[cfg(feature = "tab-db")]
     #[test]
-    fn notes_l_shows_the_db_view_which_deletes_and_compacts() {
+    fn notes_2_shows_the_db_view_which_deletes_and_compacts() {
         let dir = crate::search::test_dir("order-db");
         let services = test_services();
         // `a0/` sorts first, so the view opens on it.
@@ -6156,8 +6336,8 @@ mod tab_order_tests {
         let mut app = test_app(services.clone(), dir.clone());
         let notes = app.tabs.iter().position(|t| t.name() == "Notes").unwrap();
         app.activate(notes);
-        assert!(text(&mut app).contains(" Notes | DB "));
-        press(&mut app, KeyCode::Char('L'), NONE);
+        assert!(text(&mut app).contains(" 1 Notes | 2 DB"));
+        press(&mut app, KeyCode::Char('2'), NONE);
         let settle = |app: &mut App, done: &dyn Fn(&str) -> bool| -> String {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -6190,9 +6370,9 @@ mod tab_order_tests {
         assert!(app.help.is_some(), "F1 opens help while the filter types");
         app.help = None;
         press(&mut app, KeyCode::Esc, NONE);
-        // H / L are letters to the filter, not view switches.
+        // Digits are text to the filter, not view switches.
         press(&mut app, KeyCode::Char('/'), NONE);
-        press(&mut app, KeyCode::Char('H'), NONE);
+        press(&mut app, KeyCode::Char('1'), NONE);
         assert!(text(&mut app).contains("filter>"), "still the DB view");
         press(&mut app, KeyCode::Esc, NONE);
 
@@ -6219,9 +6399,16 @@ mod tab_order_tests {
         let t = settle(&mut app, &|t| t.contains("compacted"));
         assert!(t.contains("compacted `a0/guard`"), "{t}");
 
-        // `H`: back to the notes.
-        press(&mut app, KeyCode::Char('H'), NONE);
+        // `1`: back to the notes; `]` / `[` cycle the two.
+        press(&mut app, KeyCode::Char('1'), NONE);
         assert!(!text(&mut app).contains("C compact"));
+        press(&mut app, KeyCode::Char(']'), NONE);
+        assert!(text(&mut app).contains("C compact"), "] shows the DB view");
+        press(&mut app, KeyCode::Char('['), NONE);
+        assert!(!text(&mut app).contains("C compact"), "[ back to notes");
+        // `3` is not the tab's: it jumps to kludge tab 3.
+        press(&mut app, KeyCode::Char('3'), NONE);
+        assert_eq!(app.active, 2, "3 still jumps tabs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6238,5 +6425,216 @@ mod tab_order_tests {
         fn run_op(&mut self, _: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
             Ok(Default::default())
         }
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::test_support::*;
+    use super::*;
+    use kludge_storage::EnvStore;
+
+    /// A frontend with no terminal: for driving `perform_action`.
+    struct NoTty;
+
+    impl Frontend for NoTty {
+        fn draw(&mut self, _: &mut App) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn next_event(&mut self, _: Duration) -> std::io::Result<Option<Event>> {
+            Ok(None)
+        }
+        fn run_op(&mut self, _: ClientOp) -> std::io::Result<crate::frontend::OpOutcome> {
+            Ok(Default::default())
+        }
+    }
+
+    fn loaded(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.profile_picker.as_ref().is_some_and(|p| p.loading()) && Instant::now() < deadline
+        {
+            app.poll_async();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn app_with_profiles(tag: &str) -> (App, std::path::PathBuf) {
+        let dir = crate::search::test_dir(tag);
+        let services = test_services();
+        EnvStore::new(services.kv.clone()).prepare();
+        (test_app(services, dir.clone()), dir)
+    }
+
+    /// `<leader> P` from a tab that doesn't capture input: the picker,
+    /// `@` on this session's profile, `Enter` sets the app profile (the
+    /// tab bar follows), `Esc` closes; it owns every key while up.
+    #[test]
+    fn leader_p_picks_the_app_profile() {
+        let (mut app, dir) = app_with_profiles("picker-leader");
+        app.activate(app.roles[&TabRole::Explorer]);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('P'), KeyModifiers::SHIFT);
+        assert!(app.profile_picker.is_some());
+        loaded(&mut app);
+        let rows = app.profile_picker.as_ref().unwrap().rows();
+        assert_eq!(rows[0], "@ local", "{rows:?}");
+        // `q` is the picker's, not the shell's quit.
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.profile_picker.is_none());
+        assert_eq!(app.profile_active, "dev");
+        assert!(!app.quit);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('P'), KeyModifiers::NONE);
+        loaded(&mut app);
+        assert!(
+            app.profile_picker
+                .as_ref()
+                .unwrap()
+                .rows()
+                .contains(&"@ dev".to_string())
+        );
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(
+            app.profile_picker.is_none() && !app.quit,
+            "q closes the picker only"
+        );
+        // The palette entry opens the same picker; the keymap action too.
+        app.dispatch_action(Action::ProfilePick);
+        assert!(app.profile_picker.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The editor owns the leader in a buffer: its `<leader> P` posts
+    /// `TabAction::OpenProfilePicker`, which opens the shell's picker.
+    #[test]
+    fn the_editor_chord_opens_the_picker() {
+        let (mut app, dir) = app_with_profiles("picker-editor");
+        let ed = app.roles[&TabRole::Editor];
+        app.activate(ed);
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x\n").unwrap();
+        app.tabs[ed].open_path(&file);
+        assert!(app.tabs[ed].captures_input());
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('P'), KeyModifiers::SHIFT);
+        let action = app.tabs[ed]
+            .take_pending_action()
+            .expect("the editor posted it");
+        assert!(matches!(action, TabAction::OpenProfilePicker));
+        app.perform_action(action, &mut NoTty).unwrap();
+        assert!(app.profile_picker.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The palette: "Set app profile..." everywhere, "Set HTTP profile..."
+    /// only with the HTTP tab in front; the pin goes to the HTTP tab and
+    /// leaves the app profile alone.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn the_palette_sets_the_app_or_pins_the_http_profile() {
+        let (mut app, dir) = app_with_profiles("picker-palette");
+        let labels = |app: &App| -> Vec<String> {
+            app.palette
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .map(|e| e.label.clone())
+                .collect()
+        };
+        app.activate(app.roles[&TabRole::Explorer]);
+        app.open_palette();
+        let l = labels(&app);
+        assert!(l.iter().any(|s| s == "Set app profile..."));
+        assert!(!l.iter().any(|s| s == "Set HTTP profile..."), "{l:?}");
+        app.close_palette();
+        let http = app.tabs.iter().position(|t| t.name() == "HTTP").unwrap();
+        app.activate(http);
+        app.open_palette();
+        assert!(labels(&app).iter().any(|s| s == "Set HTTP profile..."));
+        let p = app.palette.as_mut().unwrap();
+        p.query = "set http".into();
+        p.update_filter();
+        app.dispatch_palette();
+        assert!(matches!(
+            app.profile_picker.as_ref().map(|p| p.purpose),
+            Some(PickFor::Pin("HTTP"))
+        ));
+        loaded(&mut app);
+        press(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.profile_active, "local", "the app profile stays");
+        assert_eq!(app.tabs[http].profile_note().as_deref(), Some("http:dev"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `?` opens on the focused pane's keys: the HTTP Profiles list reads
+    /// `Enter app  s http-only  = follow  n new  l edit`.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn help_opens_on_the_here_section() {
+        let (mut app, dir) = app_with_profiles("picker-here");
+        let http = app.tabs.iter().position(|t| t.name() == "HTTP").unwrap();
+        app.activate(http);
+        press(&mut app, KeyCode::Char('E'), KeyModifiers::SHIFT);
+        let row: Vec<String> = app.tabs[http]
+            .hint_row()
+            .iter()
+            .map(|(k, a)| format!("{k} {a}"))
+            .collect();
+        assert_eq!(
+            row.join("  "),
+            "Enter app  s http-only  = follow  n new  l edit"
+        );
+        app.open_help();
+        let h = app.help.as_ref().unwrap();
+        assert_eq!(h.categories[0], "Here: Profiles list");
+        assert_eq!(h.category, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `TabAction::OpenTabAt` (the Cloud tab's `e`): the Settings tab
+    /// comes forward on that profile, matched by name in any case.
+    #[cfg(all(feature = "tab-cloud", feature = "tab-settings"))]
+    #[test]
+    fn cloud_e_opens_the_profile_in_settings() {
+        let (mut app, dir) = app_with_profiles("picker-open-at");
+        let cloud = app.tabs.iter().position(|t| t.name() == "Cloud").unwrap();
+        app.activate(cloud);
+        {
+            let c = app.tabs[cloud]
+                .as_any_mut()
+                .unwrap()
+                .downcast_mut::<CloudTab>()
+                .unwrap();
+            let m = kludge_tab_cloud::mock::Mocks::sample();
+            c.install_for_tests(
+                m.backends(),
+                kludge_tab_cloud::auth::CloudEnv::new("qa", vec![], vec![]),
+            );
+        }
+        app.poll_async();
+        press(&mut app, KeyCode::Char('2'), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+        let action = app.tabs[cloud]
+            .take_pending_action()
+            .expect("e posts OpenTabAt");
+        app.perform_action(action, &mut NoTty).unwrap();
+        assert_eq!(app.active_tab_name(), "Settings");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll_async();
+            let s = app.tabs[app.active]
+                .chat_context()
+                .map(|c| c.summary)
+                .unwrap_or_default();
+            if s.contains("profile `qa`") || Instant::now() > deadline {
+                assert!(s.contains("profile `qa`"), "{s}");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

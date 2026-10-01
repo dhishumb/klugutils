@@ -12,13 +12,16 @@ The Notes tab is an addon: compile gate `tab-notes` on
 
 ## Two views: Notes | DB
 
-The tab's top row reads `Notes | DB   H / L switch`. `L` shows the
-**DB browser** (the embedded LanceDB's tables, rows, sizes, deletes and
-compaction - see [db.md](db.md#the-db-view-inside-the-notes-tab)) and
-`H` comes back to the notes. They are `H` / `L` (not `]` / `[`, which
-move between areas in the HTTP tab) and, like there, they only switch
-when nothing is being typed: in a filter, search or the editor they
-are letters. The DB view keeps its own keys, footer and `?` help. A
+The tab's top row reads `1 Notes | 2 DB`. `2` shows the **DB browser**
+(the embedded LanceDB's tables, rows, sizes, deletes and compaction -
+see [db.md](db.md#the-db-view-inside-the-notes-tab)) and `1` comes back
+to the notes; `]` / `[` cycle the two - the Cloud tab's `1` `2` `3`
+pattern. They only switch when nothing is being typed: in a filter, a
+search prompt or the note editor a digit is text. `3`..`9` still jump
+kludge tabs. (Before v3.18 the keys were `H` / `L`, which never worked
+in a real terminal: it sends `L` with Shift held, and the check wanted
+no modifier.) `?` opens on **Here: <mode>** (or **Here:
+<pane>**), the keys of where you are, with `1 / 2` and `] / [` listed. The DB view keeps its own keys, footer and `?` help. A
 build with `tab-notes` but not `tab-db` has no header and no DB view.
 
 ## Browse / edit
@@ -30,7 +33,7 @@ build with `tab-notes` but not `tab-db` has no header and no DB view.
 | `e`             | Edit selected note                                       |
 | `d`             | Delete (`y/N` confirm)                                  |
 | `R`             | Reload from store                                       |
-| `H` / `L`       | The Notes / DB view                                      |
+| `1` / `2`, `]` / `[` | The Notes / DB view; cycle them                     |
 | `/`             | Substring filter on title                               |
 | `t`             | Tag-filter prompt (substring on any tag)                |
 | `C`             | Category-filter prompt (slash-delimited path)           |

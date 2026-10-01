@@ -28,9 +28,11 @@ no longer be checked out - kludge never does that; its own history
 ## The DB view (inside the Notes tab)
 
 The DB browser is the Notes tab's second view: the Notes tab (`5` in
-the default order) shows `Notes | DB` across its top, and `L` / `H`
-switch to it and back (`H` / `L` are plain letters while a filter or
-search prompt is typing). It is not a tab of its own any more; a build
+the default order) shows `1 Notes | 2 DB` across its top; `2` switches
+to it and `1` back, `]` / `[` cycle the two (the Cloud tab's pattern).
+While a filter or search prompt is typing they are plain characters,
+and `3`..`9` always jump kludge tabs. `?` opens on **Here:
+<pane>**, the keys of the pane you are in. It is not a tab of its own any more; a build
 with `tab-db` brings `tab-notes` with it.
 
 Three columns: **Trees** (every table, with its row count and size on
@@ -59,7 +61,7 @@ prompt names `F1 help` because `?` is a character there).
 | `D` | Drop the focused table: a table with rows wants its name typed; an empty one is a `y`/`n` |
 | `C` | Compact the focused table: `compacted `t`: 277.1K -> 1.3K (42 old versions removed)` |
 | `?` | Help (every DB key); `F1` while a prompt is typing |
-| `H` / `L` | Back to Notes / to the DB view |
+| `1` / `2`, `]` / `[` | Notes / the DB view; cycle them |
 
 The writes run off the render path; the list follows when they finish.
 `config/docs` (your config documents) and `env/profiles` (your

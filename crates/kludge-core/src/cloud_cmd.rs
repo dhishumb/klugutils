@@ -7,6 +7,11 @@
 //! `kludge cloud logout [profile] | --all` removes stored credentials
 //! (and compacts the table, so they leave the old Lance versions too);
 //! through the server when one is up, so its sessions drop their copies.
+//!
+//! `kludge cloud valkey list | add <name> <url> [--aws|--url] | rm <name>`
+//! manages the Valkey connections (`cloud/valkey`) straight in LanceDB -
+//! tables are opened per call, so a running server's sessions see the
+//! change on their next read (`R` in the Valkey view, the next entry).
 
 use std::io::Write;
 use std::sync::Arc;
@@ -17,15 +22,29 @@ use kludge_ipc::DbOp;
 use kludge_storage::{ConfigStore, EnvStore, KvStore, LanceStore};
 use kludge_tab_cloud::Backends;
 use kludge_tab_cloud::auth::{CloudEnv, CredCache, CredStore};
-use kludge_tab_cloud::check;
+use kludge_tab_cloud::check::{self, ValkeyPick};
+use kludge_tab_cloud::connections::{ConnAuth, ConnStore, ValkeyConn};
 
 /// The check's report text and exit code for `profile` (default: the
 /// `[profiles] active` one) in `kv`, probing through `backends`.
+#[cfg(test)]
 pub(crate) fn check_text(
     kv: Arc<dyn KvStore>,
     profile: Option<&str>,
     backends: &Backends,
     rt: &tokio::runtime::Handle,
+) -> color_eyre::Result<(String, i32)> {
+    check_text_with(kv, profile, backends, rt, &ValkeyPick::Default)
+}
+
+/// [`check_text`] probing the Valkey connection(s) `pick` names (the
+/// stored ones from `cloud/valkey`).
+pub(crate) fn check_text_with(
+    kv: Arc<dyn KvStore>,
+    profile: Option<&str>,
+    backends: &Backends,
+    rt: &tokio::runtime::Handle,
+    pick: &ValkeyPick,
 ) -> color_eyre::Result<(String, i32)> {
     let name = profile_name(&kv, profile);
     let p = EnvStore::new(kv.clone())
@@ -33,9 +52,103 @@ pub(crate) fn check_text(
         .map_err(|e| eyre!(e))?
         .ok_or_else(|| eyre!("no profile `{name}` (see `kludge profile list`)"))?;
     let env = CloudEnv::from_profile(&p);
+    let conns = ConnStore::new(kv.clone()).list().map_err(|e| eyre!(e))?;
     let cache = CredCache::new().with_store(CredStore::new(kv));
-    let report = rt.block_on(check::run(&env, backends, &cache, SystemTime::now()));
+    let report = rt.block_on(check::run_with(
+        &env,
+        backends,
+        &cache,
+        SystemTime::now(),
+        &conns,
+        pick,
+    ));
     Ok((report.render(), report.exit_code()))
+}
+
+/// `kludge cloud valkey <args>` over `kv`: the lines to print.
+pub(crate) fn valkey_text(kv: Arc<dyn KvStore>, args: &[String]) -> color_eyre::Result<String> {
+    let store = ConnStore::new(kv);
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["list"] | [] => {
+            let list = store.list().map_err(|e| eyre!(e))?;
+            if list.is_empty() {
+                return Ok(
+                    "no Valkey connections (kludge cloud valkey add <name> <url> [--aws])\n".into(),
+                );
+            }
+            let w = list.iter().map(|c| c.name.len()).max().unwrap_or(4).max(4);
+            let mut out = String::new();
+            for c in list {
+                out.push_str(&format!(
+                    "{:<w$}  {:<3}  {}\n",
+                    c.name,
+                    c.auth.as_str(),
+                    c.display_url()
+                ));
+            }
+            Ok(out)
+        }
+        ["add", name, url, rest @ ..] if rest.len() <= 1 => {
+            let auth = match rest.first().copied() {
+                None | Some("--url") => ConnAuth::Url,
+                Some("--aws") => ConnAuth::Aws,
+                Some(f) => {
+                    return Err(eyre!(
+                        "cloud valkey add: unknown flag `{f}` (--aws or --url)"
+                    ));
+                }
+            };
+            let c = ValkeyConn::checked(name, url, auth).map_err(|e| eyre!(e))?;
+            let had = store.get(&c.name).map_err(|e| eyre!(e))?.is_some();
+            store.save(&c).map_err(|e| eyre!(e))?;
+            Ok(format!(
+                "{} Valkey connection `{}` ({}, {})\n",
+                if had { "replaced" } else { "added" },
+                c.name,
+                c.auth.as_str(),
+                c.display_url()
+            ))
+        }
+        ["rm", name] => {
+            if store.remove(name).map_err(|e| eyre!(e))? {
+                Ok(format!(
+                    "removed Valkey connection `{}`\n",
+                    name.to_ascii_lowercase()
+                ))
+            } else {
+                Err(eyre!(
+                    "no Valkey connection `{name}` (kludge cloud valkey list)"
+                ))
+            }
+        }
+        _ => Err(eyre!(
+            "cloud valkey: list | add <name> <url> [--aws|--url] | rm <name>"
+        )),
+    }
+}
+
+/// `[profile] [--valkey <name> | --all-valkey]` for `kludge cloud check`.
+fn check_args(rest: &[String]) -> Option<(Option<String>, ValkeyPick)> {
+    let mut profile = None;
+    let mut pick = ValkeyPick::Default;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--all-valkey" if pick == ValkeyPick::Default => pick = ValkeyPick::All,
+            "--valkey" if pick == ValkeyPick::Default => {
+                pick = ValkeyPick::Named(it.next()?.clone())
+            }
+            f if f.starts_with('-') => return None,
+            p if profile.is_none() => profile = Some(p.to_string()),
+            _ => return None,
+        }
+    }
+    Some((profile, pick))
 }
 
 /// `profile`, else the `[profiles] active` one.
@@ -105,14 +218,16 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             print_help();
             Ok(())
         }
-        (Some("check"), rest) if rest.len() <= 1 && !rest.iter().any(|a| a.starts_with('-')) => {
+        (Some("check"), rest) if check_args(rest).is_some() => {
+            let (profile, pick) = check_args(rest).unwrap_or_default();
             let lance =
                 LanceStore::open_default(rt.clone()).map_err(|e| eyre!("lance open: {e}"))?;
-            let (text, code) = check_text(
+            let (text, code) = check_text_with(
                 Arc::new(lance),
-                rest.first().map(String::as_str),
+                profile.as_deref(),
                 &Backends::real(),
                 &rt,
+                &pick,
             )?;
             let mut out = std::io::stdout().lock();
             out.write_all(text.as_bytes())?;
@@ -121,6 +236,20 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
                 std::process::exit(code);
             }
             Ok(())
+        }
+        (Some("valkey"), rest) => {
+            let lance =
+                LanceStore::open_default(rt.clone()).map_err(|e| eyre!("lance open: {e}"))?;
+            match valkey_text(Arc::new(lance), rest) {
+                Ok(text) => {
+                    print!("{text}");
+                    Ok(())
+                }
+                Err(e) => {
+                    print_help();
+                    Err(e)
+                }
+            }
         }
         (Some("logout"), rest) if rest.len() <= 1 => {
             let who = match rest.first().map(String::as_str) {
@@ -159,14 +288,22 @@ fn print_help() {
         "kludge cloud - the Cloud tab's services from the command line\n\
          \n\
          USAGE:\n  \
-             kludge cloud check [profile]\n      \
+             kludge cloud check [profile] [--valkey <name> | --all-valkey]\n      \
                  Resolve the profile's credentials (default: the [profiles] active\n      \
                  profile), then probe each configured service read-only: S3\n      \
-                 ListBuckets, DynamoDB ListTables, Valkey PING + INFO server. Prints\n      \
+                 ListBuckets, DynamoDB ListTables, Valkey PING + INFO server (the\n      \
+                 profile's own VALKEY_URL / VALKEY_HOST, else the first stored\n      \
+                 connection; --valkey picks one, --all-valkey probes each). Prints\n      \
                  ok / fail: <error> / skip per service with timings; exits 1 when a\n      \
                  configured service fails or nothing is configured. No server needed.\n      \
                  Stored temporary credentials are used while valid (`stored, 54m\n      \
                  left`); else the login runs and its set is stored.\n  \
+             kludge cloud valkey list | add <name> <url> [--aws|--url] | rm <name>\n      \
+                 The Valkey connections the Cloud tab lists. --url (default): the\n      \
+                 credentials are in the url (redis[s]://user:pass@host:port/db).\n      \
+                 --aws: ElastiCache IAM auth - url is host:port or rediss://[user@]host:port\n      \
+                 and the AUTH token is signed with the profile's AWS credentials.\n      \
+                 Passwords are never printed.\n  \
              kludge cloud logout [profile] | --all\n      \
                  Remove the stored temporary credentials of the profile (default: the\n      \
                  active one) or of every profile; the next use logs in again.\n\
@@ -251,6 +388,117 @@ mod tests {
 
         let err = check_text(kv, Some("nope"), &mocks.backends(), &rt).unwrap_err();
         assert!(err.to_string().contains("no profile `nope`"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `kludge cloud valkey list | add | rm` round trip (passwords never
+    /// printed), `check --valkey <name>` / `--all-valkey` over the stored
+    /// ones, and the argument parser.
+    #[test]
+    fn valkey_connections_from_the_cli() {
+        let (kv, dir) = crate::config_hub::tests::temp_lance("cloud-valkey");
+        let rt = crate::app::test_support::runtime();
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let t = valkey_text(kv.clone(), &args(&["list"])).unwrap();
+        assert!(t.starts_with("no Valkey connections"), "{t}");
+        let t = valkey_text(
+            kv.clone(),
+            &args(&["add", "Local", "redis://u:pw-SECRET@127.0.0.1:7000"]),
+        )
+        .unwrap();
+        assert_eq!(
+            t,
+            "added Valkey connection `local` (url, redis://u:***@127.0.0.1:7000)\n"
+        );
+        let t = valkey_text(
+            kv.clone(),
+            &args(&["add", "prod", "rediss://app@cache-1.x:6380", "--aws"]),
+        )
+        .unwrap();
+        assert!(t.starts_with("added Valkey connection `prod` (aws"), "{t}");
+        let t = valkey_text(kv.clone(), &args(&["list"])).unwrap();
+        assert_eq!(
+            t,
+            "local  url  redis://u:***@127.0.0.1:7000\nprod   aws  rediss://app@cache-1.x:6380\n"
+        );
+        assert!(!t.contains("SECRET"));
+        assert!(valkey_text(kv.clone(), &args(&["add", "x", "http://h"])).is_err());
+        assert!(valkey_text(kv.clone(), &args(&["add", "profile", "redis://h"])).is_err());
+        assert!(valkey_text(kv.clone(), &args(&["add", "x", "redis://h", "--nope"])).is_err());
+
+        // The check: a profile without its own Valkey, the stored ones.
+        save(
+            &kv,
+            "dev",
+            &[
+                ("AWS_REGION", "us-east-1"),
+                ("AWS_ACCESS_KEY_ID", "AKIACHECK"),
+                ("AWS_SECRET_ACCESS_KEY", "check-secret-never-printed"),
+            ],
+        );
+        let mocks = Mocks::sample();
+        let (text, code) = check_text_with(
+            kv.clone(),
+            Some("dev"),
+            &mocks.backends(),
+            &rt,
+            &ValkeyPick::Default,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("valkey       ok    PING: PONG"),
+            "the first stored one: {text}"
+        );
+        let (text, _) = check_text_with(
+            kv.clone(),
+            Some("dev"),
+            &mocks.backends(),
+            &rt,
+            &ValkeyPick::Named("prod".into()),
+        )
+        .unwrap();
+        assert!(text.contains("valkey       ok"), "{text}");
+        assert_eq!(
+            mocks.kv.targets.lock().unwrap().last().unwrap(),
+            "rediss://cache-1.x:6380 (iam) creds"
+        );
+        let (text, _) = check_text_with(
+            kv.clone(),
+            Some("dev"),
+            &mocks.backends(),
+            &rt,
+            &ValkeyPick::All,
+        )
+        .unwrap();
+        assert!(
+            text.contains("valkey:local ok") && text.contains("valkey:prod  ok"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("SECRET") && !text.contains("check-secret"),
+            "{text}"
+        );
+
+        assert_eq!(
+            valkey_text(kv.clone(), &args(&["rm", "LOCAL"])).unwrap(),
+            "removed Valkey connection `local`\n"
+        );
+        assert!(valkey_text(kv.clone(), &args(&["rm", "local"])).is_err());
+        assert_eq!(ConnStore::new(kv.clone()).list().unwrap().len(), 1);
+
+        assert_eq!(check_args(&args(&[])), Some((None, ValkeyPick::Default)));
+        assert_eq!(
+            check_args(&args(&["qa", "--valkey", "prod"])),
+            Some((Some("qa".into()), ValkeyPick::Named("prod".into())))
+        );
+        assert_eq!(
+            check_args(&args(&["--all-valkey"])),
+            Some((None, ValkeyPick::All))
+        );
+        assert_eq!(check_args(&args(&["--valkey"])), None);
+        assert_eq!(check_args(&args(&["a", "b"])), None);
+        assert_eq!(check_args(&args(&["--all-valkey", "--valkey", "x"])), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

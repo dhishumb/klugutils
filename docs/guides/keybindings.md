@@ -1,7 +1,9 @@
 # Keybinding cheatsheet
 
 One page with every binding kludge currently has. The in-app `?` overlay
-shows the same data, scoped to the current focused widget.
+shows the same data, and opens on **Here** - the keys of the pane,
+popup or mode you are in (`Here: <state>`), selected - before
+the categories. There is no hint bar.
 
 > kludge runs inside zellij, so there are intentionally no `Ctrl-`
 > shortcuts at the kludge level — they would collide with zellij's
@@ -12,12 +14,12 @@ shows the same data, scoped to the current focused widget.
 
 | Key            | Action                                              |
 | -------------- | --------------------------------------------------- |
-| `?`            | Searchable keybinding modal — `j`/`k` move, `h`/`l` switch category, `/` fuzzy-searches with highlights (`Enter` keeps the hits, `Esc` clears), `q` closes |
+| `?`            | Searchable keybinding modal, opened on **Here** (the focused pane's keys) — `j`/`k` move, `h`/`l` switch category, `/` fuzzy-searches with highlights (`Enter` keeps the hits, `Esc` clears), `q` closes |
 | `F1`           | The same modal, from **anywhere** — a bare `?` is typed as text inside an editor buffer / HTTP field / notes editor |
 | `<leader> ?`   | The same modal — the shell and the editor both answer this chord |
 | `q`            | Quit                                                |
 | `Tab` / `S-Tab`| Cycle tabs (default order: Editor · Git · HTTP · Cloud · Notes · Settings · Files; `[ui] tabs` reorders) |
-| `1`–`9`        | Jump to tab N (N in the configured order)           |
+| `1`–`9`        | Jump to tab N (N in the configured order; Cloud keeps `1`–`3`, Notes `1`–`2`, for their views) |
 | `<leader> 1`–`9` | Jump to tab N — also from an editor buffer in normal mode |
 | `F3`           | Workspace search modal, from anywhere               |
 | `F4`           | Cross-app command palette (App / Tab / Chat entries), from anywhere |
@@ -25,6 +27,7 @@ shows the same data, scoped to the current focused widget.
 | `Esc`          | Leave chat / terminal focus                         |
 | `<leader> c`   | Cycle chat pane: collapsed → normal → maximized (alias: `\`) |
 | `<leader> s`   | Cycle inline pty terminal: hidden → normal → maximized, state preserved (alias: `` ` ``) |
+| `<leader> P`   | Profile picker: `@` = this terminal's app profile, `Enter` sets it, `Esc` cancels (also in an editor buffer; F4 > "Set app profile...", and in the HTTP tab "Set HTTP profile..." pins one for `{{KEY}}`) |
 | `!`            | Suspend kludge to `$SHELL`                          |
 | `~`            | Toggle the system / process popup                   |
 
@@ -95,7 +98,7 @@ so global shortcuts (`q`, `i`, `Tab`, `1`–`9`) get forwarded.
 | `S`  | Save current request to its collection                      |
 | `A`  | New collection (prompt)                                     |
 | `v`  | New profile (prompt), used in this terminal                 |
-| `E`  | Focus the sidebar's Profiles view (`Enter` there sets the app profile, `s` an HTTP-only one) |
+| `E`  | Focus the sidebar's Profiles view (`Enter` there sets the app profile, `s` an HTTP-only one; its Here row: `Enter app  s http-only  = follow  n new  l edit`) |
 | `H` / `L` | (sidebar) Switch Collections / Profiles               |
 | `I`  | Import curl from clipboard                                  |
 | `Y`  | Yank the full URL to clipboard (`yy` chord works too)       |
@@ -342,7 +345,7 @@ it, `H` goes back; a footer row lists the keys for the pane in front.
 
 | Key             | Action                                          |
 | --------------- | ----------------------------------------------- |
-| `H` / `L`       | The Notes / DB view (named across the tab's top) |
+| `1` / `2`, `]` / `[` | The Notes / DB view (`1 Notes \| 2 DB` across the tab's top; `3`..`9` still jump tabs) |
 | `j` / `k` / `g` / `G` | Move list cursor                          |
 | `h` / `l` / `Tab` | Focus list / detail                          |
 | `n` / `e` / `d` | New / edit (vim-modal popup) / delete (`y/N`)  |
@@ -370,6 +373,26 @@ tags: [a, b]
 pinned: true
 ---
 ```
+
+## Cloud tab (tab 4)
+
+The full list is in [cloud.md](cloud.md); `?` / `F1` opens on **Here:
+<pane>** (in the Valkey view a bare `?` is the value search, so
+use `F1`).
+
+| Key | Action |
+| --- | --- |
+| `1` / `2` / `3` | Valkey / S3 / DynamoDB view |
+| `]` / `[` | Next / previous pane |
+| `Enter` (Valkey, left) | Connect to the connection under the cursor (`@` = this terminal's); on a namespace, list its keys |
+| `n` / `e` / `d` (Valkey, left) | Add / edit / remove a Valkey connection (name, url, auth `url` or `aws`); `e` on the `profile` entry opens the profile in Settings |
+| `e` (a "not configured" screen) | Open the profile in the Settings tab |
+| `n` (Valkey "not configured") | Add a Valkey connection |
+
+## Settings tab (tab 6)
+
+See [settings.md](settings.md); `?` opens on **Here:
+<state>** (tree, config grid, profile, raw, history, a form).
 
 ## Chat (focused via `i`)
 

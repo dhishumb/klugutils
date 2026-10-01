@@ -175,6 +175,26 @@ pub struct HelpSection {
     pub bindings: Vec<(&'static str, &'static str)>,
 }
 
+/// One key of a pane's "Here" table: `(key, short action, full
+/// description)`. The short form is [`Tab::hint_row`]'s, the full one
+/// [`Tab::help_here`]'s; a tab keeps one table per state and derives both
+/// with [`here_hints`] / [`here_section`], so they can't drift apart.
+pub type HereKey = (&'static str, &'static str, &'static str);
+
+/// The `(key, short action)` pairs of `rows`, for [`Tab::hint_row`].
+pub fn here_hints(rows: &[HereKey]) -> Vec<(&'static str, &'static str)> {
+    rows.iter().map(|(k, a, _)| (*k, *a)).collect()
+}
+
+/// The "Here" help section of `rows` (full descriptions), titled `title`
+/// (`"Here: status pane"`), for [`Tab::help_here`].
+pub fn here_section(title: &'static str, rows: &[HereKey]) -> HelpSection {
+    HelpSection {
+        title,
+        bindings: rows.iter().map(|(k, _, d)| (*k, *d)).collect(),
+    }
+}
+
 /// Which backend the workspace search modal opens in. `Tab` / `S-Tab`
 /// inside the modal cycle through them in declaration order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -286,6 +306,15 @@ pub enum TabAction {
         text: String,
         ext: String,
     },
+    /// Bring the tab called `name` forward (matched case-insensitively:
+    /// `"settings"`) and hand it `target` through [`Tab::open_target`]
+    /// (`"profile:<name>"` opens that profile in the Settings tab). Posted
+    /// by the Cloud tab's "not configured" screens (`e`). A build without
+    /// that tab ignores it.
+    OpenTabAt { name: String, target: String },
+    /// Open the shell's profile picker (`<leader> P`), for the editor,
+    /// which owns the leader while a buffer is open.
+    OpenProfilePicker,
 }
 
 /// Stable identity for "role" tabs the app shell needs to find by name
@@ -444,11 +473,48 @@ pub trait Tab {
     /// Called when the shell brings this tab forward, with the previous tab's `search_root()`; default no-op.
     fn follow_root(&mut self, _root: &Path) {}
 
-    /// Short context hints rendered in the persistent hint bar at the bottom
-    /// of the tab body. Order matters — most useful first. Keep it tight.
+    /// The tab's most-used keys, shown in the `?` modal as "<Tab> - most
+    /// used". Order matters — most useful first. Keep it tight.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {
         Vec::new()
     }
+
+    /// The keys that mean something in the focused pane / state right now,
+    /// as `(key, short action)` pairs, most useful first. The data source
+    /// of the `?` modal's "Here" section (see [`Tab::help_here`]); there is
+    /// no hint bar. Called on the key path: no I/O. Default: the first
+    /// eight of [`Tab::hints`].
+    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
+        self.hints().into_iter().take(8).collect()
+    }
+
+    /// The `?` modal's first section, selected when it opens: the focused
+    /// pane / state's keys with full descriptions (the same keys as
+    /// [`Tab::hint_row`]). Build both from one [`HereKey`] table with
+    /// [`here_hints`] / [`here_section`]. Default: titled `Here`, the
+    /// [`Tab::hint_row`] pairs.
+    fn help_here(&self) -> HelpSection {
+        HelpSection {
+            title: "Here",
+            bindings: self.hint_row(),
+        }
+    }
+
+    /// Open `target` after a [`TabAction::OpenTabAt`] brought this tab
+    /// forward (`"profile:<name>"` for the Settings tab). Default: ignore.
+    fn open_target(&mut self, _target: &str) {}
+
+    /// When this tab can pin a profile of its own (the HTTP tab's `{{KEY}}`
+    /// profile), what to call it in the palette: `Some("HTTP")` adds "Set
+    /// HTTP profile..." while the tab is in front. Default: `None`.
+    fn profile_pin_label(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Pin `name` as this tab's own profile (see
+    /// [`Tab::profile_pin_label`]); picked in the shell's profile picker.
+    /// Default: ignore.
+    fn pin_profile(&mut self, _name: &str) {}
 
     /// Full keybind reference shown in the `?` help overlay.
     fn help_sections(&self) -> Vec<HelpSection> {

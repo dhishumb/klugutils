@@ -533,20 +533,33 @@ jump to [Troubleshooting](#troubleshooting).
 The tab bar's `profile:<name>` is this terminal's active profile (see
 [Tab 6 — Settings](#tab-6--settings)): what `{{KEY}}` resolves from in
 the HTTP tab, and the environment (its `[env]` part) of what this
-terminal spawns. Each terminal has its own.
+terminal spawns. Each terminal has its own. Switch it from any tab with
+`<leader> P` — the **profile picker** (`@` marks the current one,
+`Enter` sets it, `Esc` cancels) — or the palette's "Set app profile...";
+in the HTTP tab the palette also has "Set HTTP profile...", which pins a
+profile for `{{KEY}}` there only. Profile names are case-insensitive
+(`QA` is `qa`), and every profile carries the cloud keys (`AWS_REGION`,
+`CLOUD_USER`, `CLOUD_PASSWORD`, `CLOUD_ROLE`, `CLOUD_ACCOUNT`,
+`CLOUD_LOGIN_CMD`, `VALKEY_URL`) in its `[env]` part, empty until you
+fill them - an empty one is unset, never exported as "".
 
 Press `?` at any time for the keybinding modal — it always knows the
 current bindings, including any chord/widget context. From a tab that
 captures input (an editor buffer, an HTTP field, the notes editor) a
 bare `?` is text, so use `F1` or `<leader> ?` instead — both
-open the same modal. It opens in
+open the same modal. It opens on **Here**: the keys of the pane (or
+popup, or editor mode) you were in, with a full description each —
+`Here: Profiles list`, `Here: insert mode`, `Here:
+Status pane` — so "which key, from here?" is the first thing you see.
+Below it are the tab's most-used keys and every other category, in
 browse mode: `j`/`k` move, `h`/`l` (or `Tab`) switch category, `q`
 closes. Press `/` for the search prompt on the bottom line: every
 binding in every category is fuzzy-ranked with the matched characters
 highlighted, and when an embedding backend is reachable, bindings that
 fuzzy missed but mean the same thing are appended as `~related`.
 `Enter` keeps the hits up so you can `j`/`k` through them; `Esc` clears
-the query. There is no hint bar — the row belongs to the tab.
+the query. There is no hint bar — the row belongs to the tab; the Here
+section is where a pane's keys live.
 Instead, pausing with a chord prefix pending (`<leader>`, or one of the
 editor's `<leader> w` / `D` / `t` groups, or its `z` fold / scroll
 chord) opens a **which-key sheet**
@@ -1103,7 +1116,21 @@ fallback for a key the env part lacks):
 | `VALKEY_HOST`, `VALKEY_PORT`, `VALKEY_USER` | ElastiCache IAM auth instead (a SigV4 token from the AWS credentials); `VALKEY_CACHE`, `VALKEY_SERVERLESS`, `VALKEY_TLS` optional |
 | `S3_ENDPOINT`, `DYNAMODB_ENDPOINT` | optional: MinIO / LocalStack / DynamoDB Local |
 
-Until the keys a view needs are set, it lists them instead.
+Every profile already has `AWS_REGION`, `CLOUD_USER`, `CLOUD_PASSWORD`,
+`CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD` and `VALKEY_URL` in its
+env part, empty (empty = unset). Until the keys a view needs are set, it
+lists them instead - and `e` there opens the profile in the Settings tab.
+
+**Valkey connections** live in the app too (table `cloud/valkey`): the
+Valkey view's left pane lists the profile's own (`profile`, from
+`VALKEY_URL` / `VALKEY_HOST`), then the stored ones, then - once
+connected - the namespaces. `n` adds one (name, url, auth `url` - the
+credentials are in the url - or `aws` - `host:port` /
+`rediss://[user@]host:port`, the AUTH token signed with the profile's
+AWS credentials), `e` edits, `d` removes, `Enter` connects this
+terminal (`@`, and `valkey:<name>` on the status row). From a shell:
+`kludge cloud valkey list | add <name> <url> [--aws] | rm <name>`;
+`kludge cloud check --valkey <name>` / `--all-valkey` probes them.
 The login is automatic: entering the tab (or changing its profile)
 starts it on a worker when no valid credentials are held, the first
 listing waits for it, and it runs again by itself once under five
@@ -1145,7 +1172,9 @@ or a 16 MB object scrolls as fast as ten lines.
 ## Tab 5 — Notes
 
 Two views, named across the tab's top: **Notes** and the **DB**
-browser ([below](#the-db-view-l-in-the-notes-tab)); `H` / `L` switch.
+browser ([below](#the-db-view-2-in-the-notes-tab)) - `1 Notes | 2 DB`;
+`1` / `2` switch, `]` / `[` cycle (while nothing is typed; `3`..`9`
+still jump tabs).
 
 Vector-searchable markdown notebook. Notes are persisted as rows in
 the LanceDB `notes/items` table with payloads `{ title, body_md,
@@ -1201,11 +1230,11 @@ On chat startup, kludge runs a one-shot migration: any note with
 attachments but no body refs gets `![alt](kludge://image/<id>)`
 lines injected so existing image-only notes render correctly.
 
-### The DB view (`L` in the Notes tab)
+### The DB view (`2` in the Notes tab)
 
-The DB browser lives inside the Notes tab now: `Notes | DB` across
-the tab's top, `L` shows it, `H` comes back (they are letters while a
-prompt is typing). The bottom row always lists the keys that work from
+The DB browser lives inside the Notes tab now: `1 Notes | 2 DB` across
+the tab's top, `2` shows it, `1` comes back, `]` / `[` cycle (they are
+characters while a prompt is typing). The bottom row always lists the keys that work from
 the pane in front, and `?` (`F1` while a prompt types) opens its help.
 
 A browser for the embedded LanceDB store, with the few writes that
@@ -1235,7 +1264,7 @@ no config required.
 | `D`                  | Drop the focused table: type its name (`y`/`n` when empty). `config/docs` and `env/profiles` are refused here |
 | `C`                  | Compact the focused table: merge files, prune old versions |
 | `?` (`F1` in a prompt) | Help: every DB key                            |
-| `H` / `L`            | Back to Notes / the DB view                     |
+| `1` / `2`, `]` / `[` | Back to Notes / the DB view; cycle them         |
 
 Every write runs off the render path. A LanceDB delete doesn't shrink
 anything on its own - the old versions keep the files - so `C` (or

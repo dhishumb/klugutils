@@ -144,8 +144,10 @@ removes what the bundle lacks (collections only when it has `[http]`).
 With a server: `ClientMsg::BundleImport` -> `server::bundle_import`
 (one `hub.reload()` when a document changed, a chat system line).
 
-`cloud_cmd.rs` is `kludge cloud check [profile]` (`check_text` takes a
-`Backends` so tests inject mocks; opens LanceDB directly, its
+`cloud_cmd.rs` is `kludge cloud check [profile] [--valkey <name> |
+--all-valkey]` (`check_text_with` takes a `Backends` so tests inject
+mocks, and a `check::ValkeyPick`; the stored connections come from
+`ConnStore`; opens LanceDB directly, its
 `CredCache` is over the `CredStore`, so a valid stored set is used and a
 fresh login's set is stored - the only write) and `kludge cloud logout
 [profile] | --all` (`logout_text(kv, who, run)`: counts the rows
@@ -156,6 +158,12 @@ delete / drop of `cloud/creds`, so the server's sessions drop their
 in-memory copies. `server::startup_services` runs
 `kludge_tab_cloud::auth::store::prepare` (expired rows removed, the table
 compacted) after `EnvStore::prepare`.
+`kludge cloud valkey list | add <name> <url> [--aws|--url] | rm <name>`
+(`valkey_text(kv, args)`) writes `cloud/valkey` straight to LanceDB
+(tables open per call, so a running server's sessions see it on their
+next read: `R` in the Valkey connections, or the next connection-list
+read); passwords print masked. Test:
+`cloud_cmd::tests::valkey_connections_from_the_cli`.
 `db_cmd.rs` is `kludge db list | delete | drop | compact | clear-history
 | clear-index | vacuum`. `confirm_needed(op, rows)` (pure) is the rule
 table - `Compact` none, `Drop` of `PROTECTED` without `force` refused,
@@ -193,8 +201,9 @@ before_caps` / `config_put_saves_and_reloads`.
 by the "for whom?" rule: switching in one terminal must not move
 another's `{{KEY}}` substitution or child environment.
 `App::new_session` starts it at `[profiles] active`
-(`ProfilesConfig::starting_profile`) and calls `Tab::profile_changed` on
-every tab; `TabAction::SetProfile(name)` (`Enter` in the HTTP sidebar's
+(`ProfilesConfig::starting_profile`, lowercased: profile names are
+case-insensitive) and calls `Tab::profile_changed` on every tab;
+`App::set_profile` lowercases too; `TabAction::SetProfile(name)` (`Enter` in the HTTP sidebar's
 Profiles view, the Settings tab's `s`) goes through `App::set_profile`,
 which sets it, calls `profile_changed` on this session's tabs only and
 re-reads the child env. `render_tab_bar` draws `profile:<name>` (a
@@ -220,9 +229,11 @@ queries behind `!ship`). The audit table is in `docs/guides/
 profiles.md`.
 
 The profiles themselves are `kludge_storage::EnvStore` rows.
-`server::startup_services` runs `EnvStore::prepare()` (seed the five
-defaults on the first start, migrate `http/envs` into `[http]` once,
-then delete those rows) and logs its lines before any TUI owns the
+`server::startup_services` runs `EnvStore::prepare()` (merge profiles
+whose names differ only by case into the lowercase one, seed the five
+defaults on the first start - with the empty cloud keys - add the empty
+cloud keys to every profile once, migrate `http/envs` into `[http]`
+once, then delete those rows) and logs its lines before any TUI owns the
 terminal; `Services::new` does not, so test `Services` start with an
 empty env table (tests call `prepare` when they want the seed).
 Cross-session freshness is pull, like the config hub:
@@ -370,7 +381,9 @@ Positions are the configured order's, and only digits / `<leader> N` /
 route goes by role or name: `OpenInEditorTab`, `OpenAt`, `OpenScratch`
 -> `roles[Editor]`; Git's `follow_root` -> the `Git` role in
 `activate`; `kludge config edit` (`ClientMsg::OpenTab`) ->
-`activate_named("Settings")`; `F3`'s root -> the active tab's
+`activate_named("Settings")`; `TabAction::OpenTabAt { name, target }`
+(the Cloud tab's `e`) -> `App::open_tab_at` (name any case, then
+`Tab::open_target(target)`: Settings opens `profile:<name>`); `F3`'s root -> the active tab's
 `search_root()`. The v3.15 index audit fixed the tests that assumed
 `tabs[0]` / `active = 0` was Files and `active = 1` was HTTP (they now
 use `roles[&TabRole::Explorer]`); the non-test code had none. The tab
@@ -409,7 +422,12 @@ Lists every globally addressable thing:
 
 - **App actions** — the `Action` enum in `keymaps.rs`: help,
   process popup, focus chat, cycle chat/terminal, suspend to shell,
-  tab next/prev, quit, palette (self).
+  tab next/prev, quit, palette (self), **Set app profile...**
+  (`Action::ProfilePick`, keymap `profile.pick`: the profile picker).
+- **Set HTTP profile...** (`PaletteKind::PinProfile`) — only while the
+  active tab's `Tab::profile_pin_label()` is `Some` (the HTTP tab's
+  `"HTTP"`), inserted after the app one: the picker in pin mode, whose
+  pick goes to `Tab::pin_profile` (the Profiles view's `s`).
 - **Tabs** — one row per registered tab; addons disabled via cargo
   features auto-drop.
 - **Chat slash-commands** — pulled from `ChatPane::commands()` so
@@ -438,6 +456,8 @@ it — its list is short enough that the hand-rolled scorer is fine.
 
 `crates/kludge-core/src/help.rs`. Replaces both the old filter-only
 overlay and the bottom hint bar — the bar's row goes back to the tab.
+There is still no hint bar: `?` opens on the **Here** section for the
+current pane (below).
 Shaped after plyterm's help: category sidebar with per-category counts
 on the left, rows on the right, and the search prompt on the bottom
 line (it's a prompt, not a title — it belongs where you type).
@@ -490,10 +510,18 @@ survives the wrap), and the `~related` / category tag rides the last
 visual line. Scrolling counts visual lines (`scroll_start`); the
 cursor, `move_cursor`, `jump_first` and `jump_last` still count rows.
 
-Contents are rebuilt on every open (`App::open_help`) from
-`global_help_sections()`, the active tab's `help_sections()`, and its
-`hints()` — the short list leads as "<Tab> - most used", which is what
-the hint bar used to put in front of you.
+Contents are rebuilt on every open (`App::open_help`) from, in order:
+the active tab's **`help_here()`** — the focused pane / state's keys with
+full descriptions, titled `Here: <state>` (`Here:
+Profiles list`, `Here: insert mode`), category 0 and so
+**selected on open**; an empty one adds no category — then its
+`hints()` as "<Tab> - most used", `global_help_sections()` and the tab's
+`help_sections()`. `/` search ranks every category, Here included.
+`HelpState::new(here, global, tab, name, hints, ..)`. Test:
+`help::tests::the_here_section_leads_and_is_selected`,
+`picker_tests::help_opens_on_the_here_section` (the HTTP Profiles
+list's row is `Enter app  s http-only  = follow  n new  l edit`), and the
+glyph guard's `help` screen (`Here: browse` on it).
 
 **Semantic pass.** Runs only while `EmbeddingClient::is_resident()` —
 opening help never loads the bundled model. On open, a background task embeds every binding's
@@ -524,6 +552,28 @@ ollama down, model missing) silently leaves the modal fuzzy-only.
 | `↑` / `↓`            | search | Move cursor through the hits         |
 | `Enter`              | search | Back to browse, query kept           |
 | `Esc`                | search | Clear the query, back to browse      |
+
+## Profile picker (`<leader> P`)
+
+`crates/kludge-core/src/profile_picker.rs`, `App::profile_picker:
+Option<ProfilePicker>` — per session, like every overlay. Opened by the
+shell's `<leader> P` (`LeaderOutcome::ProfilePicker`; `P` in
+`GLOBAL_LEADER_TREE`), the editor's `<leader> P` (it owns the leader in
+a buffer, `p` is its previous pane, so it posts
+`TabAction::OpenProfilePicker`; `P` is in its `LEADER_TREE` and
+`EXPLORER_LEADER_TREE`), the palette's "Set app profile..." /
+`profile.pick` (`PickFor::App`) and "Set HTTP profile..."
+(`PickFor::Pin("HTTP")`). The names are read with `EnvStore::list` on a
+`kludge-profile-list` thread and merged in `poll_async` (`loading...`
+until then) — never on the session thread. It owns every key while up
+(checked right after the search modal): `j`/`k`/arrows, `g`/`G`,
+`Enter` picks (`App`: `App::set_profile`; `Pin`: the active tab's
+`pin_profile`), `Esc` / `q` close. Rows `@ <name>` mark this session's
+app profile; the cursor opens on it. Drawn centred, `overlay::clear`ed,
+footer `Enter set app profile  Esc cancel` / `Enter pin  Esc cancel`.
+Tests: `profile_picker::tests`, `picker_tests` (leader, editor chord,
+palette pin, `q` closes the picker not the app) and the glyph guard's
+`profile-picker` screen (on the overlay background).
 
 ## Workspace search (`<leader> f` · `<leader> /` · `F3`)
 

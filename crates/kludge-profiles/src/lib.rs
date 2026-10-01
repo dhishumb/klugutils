@@ -24,6 +24,28 @@ pub const SHARED_PROFILE: &str = "shared";
 /// How a secret value is drawn.
 pub const MASK: &str = "********";
 
+/// The cloud keys every new profile carries in its `env` part, empty
+/// (the five defaults when seeded, `n` / `C` in the profile editors, and
+/// once at startup for profiles that predate them). Empty means unset:
+/// the Cloud tab treats it as missing, and [`EnvProfile::child_env`]
+/// leaves an empty one out (inherit) rather than unsetting the variable.
+pub const CLOUD_SEED_KEYS: [&str; 7] = [
+    "AWS_REGION",
+    "CLOUD_USER",
+    "CLOUD_PASSWORD",
+    "CLOUD_ROLE",
+    "CLOUD_ACCOUNT",
+    "CLOUD_LOGIN_CMD",
+    "VALKEY_URL",
+];
+
+/// A profile name as stored and compared: trimmed and lowercased. Names
+/// are case-insensitive (`QA` is `qa`); every create / import / rename /
+/// lookup goes through this.
+pub fn normalize_profile_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
 /// The two parts of a profile.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Section {
@@ -146,11 +168,34 @@ impl RawCounts {
 
 impl EnvProfile {
     /// An empty profile.
+    /// An empty profile called `name` (normalized: lowercase).
     pub fn new(name: &str) -> Self {
         Self {
-            name: name.to_string(),
+            name: normalize_profile_name(name),
             ..Self::default()
         }
+    }
+
+    /// [`EnvProfile::new`] plus the empty [`CLOUD_SEED_KEYS`] in the `env`
+    /// part: what the seed and the editors' `n` / `C` create.
+    pub fn new_seeded(name: &str) -> Self {
+        let mut p = Self::new(name);
+        p.ensure_cloud_keys();
+        p
+    }
+
+    /// Add each [`CLOUD_SEED_KEYS`] key missing from the `env` part, empty
+    /// (a key already set in either part is left alone, value untouched).
+    /// Returns how many were added.
+    pub fn ensure_cloud_keys(&mut self) -> usize {
+        let mut added = 0;
+        for k in CLOUD_SEED_KEYS {
+            if self.get(Section::Env, k).is_none() && self.get(Section::Http, k).is_none() {
+                self.env.push(EnvVar::new(k, ""));
+                added += 1;
+            }
+        }
+        added
     }
 
     /// The vars of one part.
@@ -263,6 +308,9 @@ impl EnvProfile {
     pub fn child_env(&self) -> Vec<(String, String)> {
         self.env
             .iter()
+            // An empty seeded cloud key is a placeholder, not a request to
+            // unset the variable: leave it out so the child inherits it.
+            .filter(|v| !(v.value.is_empty() && CLOUD_SEED_KEYS.contains(&v.key.as_str())))
             .map(|v| (v.key.clone(), v.value.clone()))
             .collect()
     }

@@ -206,6 +206,57 @@ pub const HELP: &[(&str, &str)] = &[
     ("C / n / D", "Clone / new / delete a profile"),
 ];
 
+/// The grid's "Here" keys (`(key, short, full)`), for the hosts' `?`
+/// Here section: the Settings tab and the HTTP tab's Profiles grid.
+pub const HERE: &[crate::HereKey] = &[
+    (
+        "j / k",
+        "move",
+        "Move through the vars (section headers included)",
+    ),
+    (
+        "Enter",
+        "edit",
+        "Edit the value (a hidden secret starts empty: Esc keeps it); on a header, fold",
+    ),
+    (
+        "a",
+        "add",
+        "Add a var under the cursor's section ([http] or [env])",
+    ),
+    (
+        "d",
+        "delete",
+        "Delete the var, or the V range (y to confirm)",
+    ),
+    (
+        "y / p",
+        "yank / paste",
+        "Yank the real value; paste a value, or .env lines as new pairs",
+    ),
+    (
+        "V",
+        "range",
+        "Start / extend a range (j / k); Esc clears it",
+    ),
+    (
+        "S / v",
+        "secret / reveal",
+        "Toggle secret; reveal / hide the value (this view only)",
+    ),
+    (
+        "I / E",
+        "import / export",
+        "Import a .env file / export http, env or all",
+    ),
+    (
+        "n / C / D",
+        "new / clone / delete",
+        "A new profile / a copy of this one / delete it",
+    ),
+    ("zc / zo", "fold", "Close / open the section"),
+];
+
 /// The status-line hint while the grid has focus.
 pub const HINT: &str =
     "a add | Enter edit | d del | y/p | V range | S secret | v reveal | I/E .env | zc/zo fold";
@@ -793,7 +844,8 @@ impl ProfileGrid {
                 GridOutcome::Export { path, text, count }
             }
             FormKind::New | FormKind::Clone => {
-                let name = f.value(0).trim().to_string();
+                // Names are case-insensitive: created lowercase.
+                let name = kludge_profiles::normalize_profile_name(f.value(0));
                 if !is_valid_profile_name(&name) {
                     let why = format!("bad profile name `{name}` (letters, digits, - _ . only)");
                     return keep(self, kind, f, why);

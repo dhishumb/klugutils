@@ -1,5 +1,6 @@
 //! The three views: each three panes over the shared [`Base`] - left
-//! (the top-level list: Valkey namespaces, S3 buckets, DynamoDB tables),
+//! (the top-level list: Valkey connections + namespaces, S3 buckets,
+//! DynamoDB tables),
 //! middle (the drill-down: keys, prefixes and objects, items) and the
 //! detail - behind the [`View`] trait the tab dispatches to. The tab
 //! owns the keys that mean the same everywhere (moving, `/`, paging,
@@ -91,6 +92,8 @@ pub enum Act {
     },
     /// `s`: the export chooser.
     Export(ExportForm),
+    /// `Enter` on a Valkey connection: connect this session to it.
+    Connect(String),
 }
 
 /// A list count: `1000 of ?` while there are more pages.

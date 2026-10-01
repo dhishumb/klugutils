@@ -63,6 +63,9 @@ pub enum Action {
     /// End this session for good — not just detach. Asks for
     /// confirmation in the palette first. Bound as `"session.end"`.
     EndSession,
+    /// Open the profile picker (`<leader> P`): pick this session's app
+    /// profile. Bound as `"profile.pick"`.
+    ProfilePick,
 }
 
 /// Loaded keymap. Lookups are by `(KeyCode, KeyModifiers)` — we strip
@@ -178,7 +181,8 @@ pub const DEFAULT_KEYMAPS_TOML: &str = r#"# kludge keymaps - additive overlay on
 # "F4"        = "palette"
 #
 # Not remappable here, but built in: `<leader> 1..9` jumps to tab N,
-# `<leader> c` / `<leader> s` cycle chat / terminal, `<leader> ?` help.
+# `<leader> c` / `<leader> s` cycle chat / terminal, `<leader> ?` help,
+# `<leader> P` the profile picker.
 
 # ── Common additions (uncomment / edit to enable) ──
 #
@@ -306,9 +310,10 @@ fn parse_action(s: &str) -> Result<Action, String> {
         "which_key.pin" => Action::WhichKey,
         "search" => Action::Search,
         "session.end" => Action::EndSession,
+        "profile.pick" => Action::ProfilePick,
         other => {
             return Err(format!(
-                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / palette / which_key.pin / search / session.end)"
+                "unknown action `{other}` (try help / process / quit / chat.focus / chat.cycle / terminal.cycle / shell.suspend / tab.next / tab.prev / tab.<1..9> / palette / which_key.pin / search / session.end / profile.pick)"
             ));
         }
     })

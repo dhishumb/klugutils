@@ -98,7 +98,11 @@ Vec<EnvVar>, env: Vec<EnvVar>, cookies: Vec<serde_json::Value> }` with
 HTTP tab's `StoredCookie`s). The `http` part is stored under the JSON
 key `vars` (its name before the split; `http` is accepted as an alias),
 so rows written by v3.10 load with an empty `env` - no data migration.
-Names are `is_valid_profile_name` (`[A-Za-z0-9._-]`, 1..=64). `save`
+Names are `is_valid_profile_name` (`[A-Za-z0-9._-]`, 1..=64) and
+**case-insensitive**: every name the store takes goes through
+`normalize_profile_name` (trim + lowercase) - `load`, `save` (a `QA`
+profile is written as `qa`), `remove`, `history`, `restore`,
+`saved_ms`, `set_cookies` - so `QA` and `qa` are one row. `save`
 pushes the replaced profile to `env/history` as `<name>/<unix_ms>` only
 when **either part's** vars changed (`same_vars`; a cookie-only change
 is not a version; `set_cookies` writes just the jar), 20 kept, keys
@@ -115,9 +119,19 @@ in `kludge-core`) compares it on `poll` and re-reads, so a write from
 another session, tab, or a CLI import through the server reaches them
 without a message.
 
-`prepare()` = `seed_defaults()` (the five empty profiles, only while
-the table is empty) + `migrate_http_envs()` (once, marked in
-`env/meta`): each `http/envs` row (`vars` as `[{key, value, enabled}]`
+`prepare()` = `merge_case_duplicates()` (rows whose key isn't
+lowercase - written before v3.18 - merge into the lowercase profile,
+created from the first copy when missing: the other copies' keys fill
+gaps and never overwrite, cookies merge without duplicates, their
+`env/history` rows move to `<lower>/<ms>`, their row and `saved/` meta
+go; one `profiles: merged `QA` into `qa` (N key(s) filled in)` line
+each; nothing on an all-lowercase store) + `seed_defaults()` (the five
+profiles, `EnvProfile::new_seeded`: the empty `CLOUD_SEED_KEYS` in
+`env`, only while the table is empty; it also sets the `cloud_keys_v1`
+marker) + `seed_cloud_keys()` (once, `env/meta` `cloud_keys_v1`: every
+profile gets the seeded keys it lacks, empty, values never touched, not
+a history version; a key deleted later stays deleted) +
+`migrate_http_envs()` (once, marked in `env/meta`): each `http/envs` row (`vars` as `[{key, value, enabled}]`
 or the oldest `{key: value}` map) merges into the same-named profile's
 `http` part — the HTTP value wins a conflict, reported in
 `MigrationReport::conflicts` — or becomes a new profile; disabled vars
@@ -165,6 +179,12 @@ Tables are owned by the tab that uses them:
 - `editor/workspaces`, `editor/breakpoints`
 - `coder/index/chunks` (vector), `coder/index/meta`
 - `notes/items` (vector)
+- `cloud/valkey` (the Cloud tab's Valkey connections,
+  `kludge_tab_cloud::connections::ConnStore`): one JSON row per
+  connection, key = the lowercase name, value `{v: 1, name, url, auth:
+  "url" | "aws"}`. A `url` connection's URL may hold a password, so the
+  table is in `MASKED_TABLES`; this crate owns only the name
+  (`CLOUD_VALKEY_TABLE`).
 - `cloud/creds` (the Cloud tab's `CredStore`, `kludge_tab_cloud::auth::store`):
   one JSON row per profile, key = the profile name, value `{v, profile,
   kind: "token", access_key_id, secret_access_key, session_token,

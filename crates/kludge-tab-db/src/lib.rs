@@ -875,6 +875,32 @@ impl DbTab {
         }
     }
 
+    /// The focused pane / prompt's "Here" table and its title (the same
+    /// keys as [`DbTab::footer`], with full descriptions).
+    fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
+        if let Some(m) = &self.modal {
+            return match m {
+                Modal::DropTyped { .. } => ("Here: drop a table", DB_DROP_HERE),
+                _ => ("Here: confirm", DB_CONFIRM_HERE),
+            };
+        }
+        if self.filter_input.is_some() {
+            return ("Here: key filter", DB_FILTER_HERE);
+        }
+        match self.vector.as_ref().map(|v| v.mode) {
+            Some(VectorMode::Editing) => {
+                return ("Here: vector search prompt", DB_VEC_PROMPT_HERE);
+            }
+            Some(VectorMode::Browsing) => return ("Here: vector hits", DB_VEC_HITS_HERE),
+            None => {}
+        }
+        match self.focus {
+            Pane::Trees => ("Here: tables", DB_TABLES_HERE),
+            Pane::Entries => ("Here: entries", DB_ENTRIES_HERE),
+            Pane::Detail => ("Here: detail", DB_DETAIL_HERE),
+        }
+    }
+
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
         let line = Line::from(Span::styled(
             format!(" {}", self.footer()),
@@ -1107,6 +1133,17 @@ impl Tab for DbTab {
             ("D", "drop table (type its name)"),
             ("C", "compact table"),
         ]
+    }
+
+    /// The focused pane's keys, short (the footer's).
+    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
+        kludge_tab_api::here_hints(self.here().1)
+    }
+
+    /// The `?` modal's Here section: the footer's keys, in full.
+    fn help_here(&self) -> HelpSection {
+        let (title, rows) = self.here();
+        kludge_tab_api::here_section(title, rows)
     }
 
     fn help_sections(&self) -> Vec<HelpSection> {
@@ -1943,3 +1980,74 @@ mod write_tests {
         }
     }
 }
+
+/// The DB view's "Here" keys per pane / prompt: `(key, short, full)`.
+const DB_TABLES_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Cursor in the table list"),
+    ("Enter / l", "open", "Open the table's entries"),
+    (
+        "D",
+        "drop",
+        "Drop the table (type its name; protected tables refused)",
+    ),
+    (
+        "C",
+        "compact",
+        "Compact the table: merge files, prune old versions",
+    ),
+    ("/", "filter", "Prefix filter on the keys"),
+    ("v", "search", "Vector search over the coder index"),
+    (
+        "R",
+        "refresh",
+        "Re-discover the tables (rows, size on disk)",
+    ),
+];
+
+const DB_ENTRIES_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Cursor in the entries"),
+    ("Enter / l", "open", "The entry's detail"),
+    ("h", "tables", "Back to the table list"),
+    ("d", "delete", "Delete the row (y confirms)"),
+    ("D / C", "drop / compact", "Drop / compact the table"),
+    ("/", "filter", "Prefix filter on the keys"),
+    ("M", "more", "Load the next 200 keys"),
+];
+
+const DB_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "scroll", "Scroll the value"),
+    ("h", "back", "Back to the entries"),
+    ("D / C", "drop / compact", "Drop / compact the table"),
+    ("/", "filter", "Prefix filter on the keys"),
+];
+
+const DB_FILTER_HERE: &[kludge_tab_api::HereKey] = &[
+    ("type", "filter", "Keys that start with the text"),
+    ("Enter", "keep", "Keep the filter"),
+    ("Backspace", "erase", "Erase a character"),
+    ("Esc", "cancel", "Drop the filter"),
+];
+
+const DB_VEC_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
+    ("type", "query", "What to search the coder index for"),
+    ("Enter", "search", "Run the vector search"),
+    ("Esc", "cancel", "Close the prompt"),
+];
+
+const DB_VEC_HITS_HERE: &[kludge_tab_api::HereKey] = &[
+    ("j / k", "move", "Cursor in the hits"),
+    ("Enter", "open", "Open the chunk's file in the Editor"),
+    ("M", "more", "Double top-K and run again"),
+    ("Esc", "close", "Back to the tables"),
+];
+
+const DB_CONFIRM_HERE: &[kludge_tab_api::HereKey] = &[
+    ("y", "confirm", "Delete / drop"),
+    ("any other key", "cancel", "Nothing changes"),
+];
+
+const DB_DROP_HERE: &[kludge_tab_api::HereKey] = &[
+    ("type", "name", "The table's name, exactly"),
+    ("Enter", "drop", "Drop it once the name matches"),
+    ("Esc", "cancel", "Nothing changes"),
+];

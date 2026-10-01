@@ -3415,6 +3415,56 @@ impl Tab for GitTab {
         }
     }
 
+    /// The focused pane / popup's keys: `hints` is already per state.
+    fn hint_row(&self) -> Vec<(&'static str, &'static str)> {
+        self.hints()
+    }
+
+    /// The `?` modal's Here section: the same keys under the state's
+    /// name; the review view lists all of its keys.
+    fn help_here(&self) -> HelpSection {
+        let title = if self.body_modal.is_some() {
+            "Here: message editor"
+        } else if self.review.is_some() {
+            return HelpSection {
+                title: "Here: review view",
+                bindings: review::KEYS.to_vec(),
+            };
+        } else if self.dropdown_open {
+            "Here: repo dropdown"
+        } else if self.pending_confirm.is_some() {
+            "Here: confirm"
+        } else if self.error.is_some() {
+            "Here: no repo"
+        } else if self.blame.is_some() {
+            "Here: blame"
+        } else if self.resolve.is_some() {
+            "Here: conflict resolution"
+        } else if self.rebase.is_some() {
+            "Here: interactive rebase"
+        } else if let Some(ui) = self.prs.as_ref() {
+            match ui.mode {
+                PrMode::List => "Here: PR list",
+                PrMode::Detail => "Here: PR detail",
+                PrMode::Threads(_) => "Here: PR threads",
+                _ => "Here: PRs loading",
+            }
+        } else {
+            match self.focus {
+                Pane::Status => "Here: Status pane",
+                Pane::Branches => "Here: Branches pane",
+                Pane::Log => "Here: Log pane",
+                Pane::Prs => "Here: PRs pane",
+                Pane::Stashes => "Here: Stashes pane",
+                Pane::Diff => "Here: Preview pane",
+            }
+        };
+        HelpSection {
+            title,
+            bindings: self.hint_row(),
+        }
+    }
+
     fn help_sections(&self) -> Vec<HelpSection> {
         vec![
             HelpSection {

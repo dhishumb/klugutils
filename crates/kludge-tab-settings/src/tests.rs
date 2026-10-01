@@ -662,6 +662,12 @@ fn env_fx() -> Fx {
     let kv: KvHandle = Arc::new(MemKv::default());
     let env = EnvStore::new(kv.clone());
     env.seed_defaults().unwrap();
+    // These tests are about the grid's parts: start the seeded profiles
+    // without their empty cloud keys (`kludge-storage` tests those).
+    for mut p in env.load_all().unwrap() {
+        p.env.clear();
+        env.save(&p).unwrap();
+    }
     let mut dev = env.load("dev").unwrap().unwrap();
     dev.set(Section::Http, "BASE_URL", "http://dev.example");
     dev.set(Section::Http, "API_TOKEN", SECRET);
@@ -1010,13 +1016,18 @@ fn add_delete_secret_and_profile_ops() {
     let dev2 = env_store(&f).load("dev2").unwrap().unwrap();
     assert_eq!(
         (dev2.http.len(), dev2.env.len()),
-        (1, 1),
-        "clone copies both parts"
+        (1, 1 + kludge_storage::CLOUD_SEED_KEYS.len()),
+        "clone copies both parts, and gets the empty cloud keys it lacked"
     );
+    assert_eq!(dev2.get(Section::Env, "RUST_LOG").unwrap().value, "debug");
     assert!(screen(&mut f.tab).contains("dev2"));
-    keys(&mut f.tab, "nscratch\n");
+    // `n` names are lowercase and carry the cloud keys, empty.
+    keys(&mut f.tab, "nScratch\n");
     settle(&mut f.tab);
     assert_eq!(f.tab.env.as_ref().unwrap().name, "scratch");
+    let scratch = env_store(&f).load("scratch").unwrap().unwrap();
+    assert_eq!(scratch.env.len(), kludge_storage::CLOUD_SEED_KEYS.len());
+    assert!(scratch.env.iter().all(|v| v.value.is_empty()));
     keys(&mut f.tab, "Dy");
     settle(&mut f.tab);
     assert!(env_store(&f).load("scratch").unwrap().is_none());

@@ -25,7 +25,8 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `auth/store.rs` | `CredStore` (`cloud/creds`: `load` / `save` / `remove` / `remove_all` / `prune_expired` / `list`), the PBKDF2 row fingerprint, `prepare` (startup prune + compact) |
 | `auth/account_login.rs` | `AccountLogin` over a `TokenExchange` (`name` / `inputs` / `exchange(env, region)`); the default exchange is `CommandExchange` |
 | `auth/command.rs` | `CommandExchange`: runs `CLOUD_LOGIN_CMD` (credential-process contract), `expand`, `shell_quote`, `parse_output`, RFC3339 helpers |
-| `check.rs` | `kludge cloud check`: resolve credentials, probe S3 / DynamoDB / Valkey read-only, `Report::render` / `exit_code` |
+| `check.rs` | `kludge cloud check`: resolve credentials, probe S3 / DynamoDB / Valkey read-only (`run_with(.., conns, ValkeyPick)`), `Report::render` / `exit_code` |
+| `connections.rs` | Valkey connections: `ValkeyConn { name, url, auth: ConnAuth::{Url, Aws} }` (`checked`, `apply`, `display_url` / `mask_url`), `ConnStore` (`cloud/valkey`: `list` / `get` / `save` / `remove` / `replace`), `entries` / `resolve` / `PROFILE_CONN`, `generation()` |
 | `aws.rs` | `Access` (env + creds for one call), `AwsRequest` (sign + send), the lazy process-wide `reqwest::Client` |
 | `valkey.rs` | RESP `encode` / `decode`, `Target` / `target_from_env`, `KvBrowser`, `inspect`, `RealValkey` |
 | `s3.rs` | `ObjectStore`, `parse_buckets` / `parse_list` / `parse_error`, `request` / `list_request`, `RealS3` |
@@ -142,10 +143,68 @@ All three traits return `BoxFut` (they're used as `dyn`), take an
   `get_item`, `put_item`, `delete_item`. Items stay DynamoDB JSON on
   the trait; `plain_item` for display. `DYNAMODB_ENDPOINT` overrides.
 
+## Valkey connections (`connections.rs`)
+
+Rows in `cloud/valkey` (key = the lowercase name; `profile` is taken),
+`{v: 1, name, url, auth}`. A connection is applied as an **override of
+the profile's `VALKEY_*` keys** (`ValkeyConn::apply` ->
+`CloudEnv::with_overrides(drop, add)`), so `target_from_env`,
+`needs_creds`, `RealValkey` and the checks see one `CloudEnv` and
+nothing downstream changed: `url` -> `VALKEY_URL = url` (every other
+`VALKEY_*` dropped); `aws` -> `VALKEY_HOST` / `VALKEY_PORT` /
+`VALKEY_TLS` from `[rediss://|redis://][user@]host[:port]` (TLS unless
+`redis://`; a password in it is refused), `VALKEY_USER` from the URL,
+else the profile's (else an error naming both), `VALKEY_CACHE` dropped
+(the cache is the host's first label), `VALKEY_SERVERLESS` kept from the
+profile; the IAM token is the existing presign. The profile's own
+`VALKEY_URL` / `VALKEY_HOST` (+ port / user) is the implicit `profile`
+connection (`entries` lists it first; `resolve(env, conns, "profile")`
+is the env as is).
+
+In the tab: `conn_store` (from `CloudTab::new`'s kv; tests
+`set_conn_store`), `conns` read on a `kludge-cloud-valkey` thread on
+first `poll`, after a write here (`connections::generation()` moved) and
+on `R` in the Valkey left pane (a CLI write from another process);
+writes run on the same kind of thread (`write_conn`) and re-read. The
+pick is **per session**: `valkey_conn` (`None` = the profile's own when
+it names one, or nothing to show when there are stored ones but no
+profile connection), `valkey_target()` -> `(name, Result<env>)`. `run`
+gives a Valkey job `Access { env: <the connection's env>, .. }` while
+credentials are still fetched for the profile's env (so the
+`CredCache` print is unchanged). `connect(name)` (`Act::Connect`, from
+`Enter` on a connection row) bumps `valkey_epoch` (results of the old
+connection, tagged `Done::conn_epoch`, are dropped), resets the view and
+focuses the keys; the status row adds `valkey:<name>`. The view
+(`ValkeyView::set_conns`) lists `@ name  auth  shown` rows, then -
+connected, or with no connection list at all - `* all keys` and the
+namespaces (`LeftRow::{Conn, Ns}`); nothing connected focuses the left
+pane and the middle says `(not connected)  Enter on a connection
+connects  n adds one`. Keys on the left pane: `n` (the form: `name`,
+`url`, `auth: url | aws`, the url masked while `url_has_password`), `e`
+(edit; on `profile`: `TabAction::OpenTabAt` to Settings), `d`
+(`Mode::ConnDelete`, `y`), `Enter`. With stored connections the Valkey
+view never shows the "not configured" screen (a connection's problem
+goes to the status line); without any, the old screen stays and takes
+`n`. Every "not configured" screen takes `e` (open the profile in
+Settings) and says so.
+
+`kludge cloud check` probes the profile's own connection, else the first
+stored one (`ValkeyPick::Default`), `--valkey <name>` (`Named`) or
+`--all-valkey` (`All`: one `valkey:<name>` line each); `Line::what` is a
+`String` now.
+
+## The Here section
+
+`CloudTab::here` per pane / popup (`CLOUD_*_HERE`): a form, a confirm,
+"not configured" (Valkey's with `n`), a prompt, the detail, the Valkey
+connections / keys, S3 buckets / objects, DynamoDB tables / items -
+titled `Here: <pane>`. In the Valkey view a bare `?` is still
+the value search; `F1` opens help there.
+
 ## The tab
 
-- **Three panes per view** (`views/`, `Base`): left = Valkey namespaces
-  (`ns:*`, from every key seen; `*` = all), S3 buckets, DynamoDB tables;
+- **Three panes per view** (`views/`, `Base`): left = Valkey connections
+  (above) then namespaces (`ns:*`, from every key seen; `*` = all), S3 buckets, DynamoDB tables;
   middle = keys (labels get `type  ttl` from a `KvMeta` follow-up job),
   a bucket's prefixes + objects under `prefix`, a table's scan items;
   right = `Detail`. Valkey starts focused on the middle, S3 / DynamoDB
@@ -288,7 +347,13 @@ sequence, the listing waits, a second tab over the store and a restart
 say `(stored)` with one command run), `poll_refreshes_before_expiry`
 (moving cache clock; not polled = nothing runs; the row replaced),
 `a_failed_login_is_shown_and_retried_on_r`,
-`a_short_token_does_not_loop_the_login`; every screen asserted ASCII
+`a_short_token_does_not_loop_the_login`; connections:
+`valkey_connections_list_connect_add_edit_remove` (the profile entry
+first, a `url` connection connects without credentials and an `aws` one
+with the IAM target and the profile's keys - `MockKv::targets` - the
+form, edit, `e` on `profile`, `d`), `not_configured_e_opens_settings_and_n_adds_a_connection`,
+`connections::tests` (CRUD round trip, checks and masking, the auth
+path per mode, the profile entry), `check::tests::valkey_connections_are_checked_by_pick`; every screen asserted ASCII
 and free of the mock secret). `detail::tests`, `export::tests` (CSV quoting and
 columns, the chooser). kludge-core: the glyph guard's `cloud:*` screens
 (every pane, prompts, value hits, folded / searched / full detail, raw
