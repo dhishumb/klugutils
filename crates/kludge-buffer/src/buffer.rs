@@ -689,32 +689,58 @@ impl Buffer {
             && !self.z_pending
     }
 
+    /// A terminal paste (bracketed paste: the whole text at once, not a
+    /// keystroke burst). The `:` line and `/` search take its first
+    /// line. Normal and insert mode insert it at the cursor, newlines
+    /// included, as one undo group (vim's bracketed paste does the same
+    /// from normal mode). Visual mode and read-only buffers ignore it.
+    /// edtui's own paste handler is not used: it overwrites the yank
+    /// register.
+    fn paste(&mut self, text: &str) {
+        if let Some(cmd) = self.command.as_mut() {
+            cmd.push_str(&kludge_tab_api::paste_line(text));
+            return;
+        }
+        let mode = self.editor.mode;
+        if mode == EditorMode::Search {
+            for c in kludge_tab_api::paste_line(text).chars() {
+                let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+                self.handler.on_key_event(key, &mut self.editor);
+            }
+            return;
+        }
+        if self.readonly || !matches!(mode, EditorMode::Normal | EditorMode::Insert) {
+            return;
+        }
+        let text = kludge_tab_api::paste_text(text);
+        if text.is_empty() {
+            return;
+        }
+        use edtui::actions::{Execute, InsertChar, LineBreak, SwitchMode};
+        self.hover = None;
+        self.completion = None;
+        let row = self.editor.cursor.row;
+        self.open_folds_touching(row, row);
+        // Entering insert from normal takes the undo snapshot, so the
+        // paste undoes on its own even mid-insert.
+        SwitchMode(EditorMode::Normal).execute(&mut self.editor);
+        SwitchMode(EditorMode::Insert).execute(&mut self.editor);
+        for ch in text.chars() {
+            if ch == '\n' {
+                LineBreak(1).execute(&mut self.editor);
+            } else {
+                InsertChar(ch).execute(&mut self.editor);
+            }
+        }
+        SwitchMode(mode).execute(&mut self.editor);
+        self.dirty = true;
+        self.text_rev += 1;
+        self.decor_dirty = true;
+    }
+
     fn handle_event_inner(&mut self, event: &Event) -> EditOutcome {
-        // Bracketed-paste: the terminal hands us the whole pasted
-        // string at once instead of a keystroke burst. Only honour
-        // it in insert mode (vim convention — pasting in normal
-        // mode would surprise users by overwriting characters).
-        // edtui itself wires paste to Ctrl+Y / Cmd+Y; this is the
-        // separate terminal-level path.
         if let Event::Paste(text) = event {
-            if self.readonly {
-                return EditOutcome::Continue;
-            }
-            if !matches!(self.editor.mode, edtui::EditorMode::Insert) {
-                return EditOutcome::Continue;
-            }
-            use edtui::actions::Execute;
-            let text = text.replace("\r\n", "\n").replace('\r', "\n");
-            for ch in text.chars() {
-                if ch == '\n' {
-                    edtui::actions::LineBreak(1).execute(&mut self.editor);
-                } else {
-                    edtui::actions::InsertChar(ch).execute(&mut self.editor);
-                }
-            }
-            self.dirty = true;
-            self.text_rev += 1;
-            self.decor_dirty = true;
+            self.paste(text);
             return EditOutcome::Continue;
         }
         let Event::Key(key) = event else {
@@ -4755,5 +4781,59 @@ mod window_tests {
         b.shed_caches();
         feed(&mut b, "zc");
         assert!(!b.fold.state.closed.is_empty(), "zc closed a fold");
+    }
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+
+    fn key(c: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(c, KeyModifiers::NONE))
+    }
+
+    fn typed(b: &mut Buffer, s: &str) {
+        for c in s.chars() {
+            b.handle_event(&key(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn a_paste_in_insert_mode_lands_at_the_cursor_with_its_newlines() {
+        let mut b = Buffer::scratch_host_persisted("[t]".into(), "ab".into());
+        typed(&mut b, "liQ");
+        b.handle_event(&Event::Paste("X=1\r\nY=2\n".into()));
+        assert_eq!(b.text(), "aQX=1\nY=2\nb");
+        assert!(matches!(b.editor.mode, EditorMode::Insert));
+        assert!(b.dirty);
+        // The paste is its own undo step: undo keeps what was typed
+        // before it, a second undo takes that too.
+        b.handle_event(&key(KeyCode::Esc));
+        typed(&mut b, "u");
+        assert_eq!(b.text(), "aQb");
+        typed(&mut b, "u");
+        assert_eq!(b.text(), "ab");
+    }
+
+    #[test]
+    fn a_paste_in_normal_mode_inserts_and_undoes_in_one_step() {
+        let mut b = Buffer::scratch_host_persisted("[t]".into(), "KEEP=1".into());
+        b.handle_event(&Event::Paste("A=1\nB=2\n".into()));
+        assert_eq!(b.text(), "A=1\nB=2\nKEEP=1");
+        assert!(b.is_normal_mode());
+        typed(&mut b, "u");
+        assert_eq!(b.text(), "KEEP=1");
+    }
+
+    #[test]
+    fn the_command_line_takes_the_first_line_and_readonly_ignores_it() {
+        let mut b = Buffer::scratch_host_persisted("[t]".into(), "x".into());
+        typed(&mut b, ":");
+        b.handle_event(&Event::Paste("set nu\nrm -rf".into()));
+        assert_eq!(b.command.as_deref(), Some(":set nu"));
+        let mut r = Buffer::scratch_host_persisted("[t]".into(), "x".into());
+        r.readonly = true;
+        r.handle_event(&Event::Paste("y".into()));
+        assert_eq!(r.text(), "x");
     }
 }

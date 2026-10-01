@@ -283,7 +283,7 @@ impl SettingsTab {
         }
     }
 
-    fn take_grid_note(&mut self) {
+    pub(crate) fn take_grid_note(&mut self) {
         if let Some((msg, err)) = self.env.as_mut().and_then(ProfileGrid::take_note) {
             self.status = Some((msg, err));
         }

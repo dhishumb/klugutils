@@ -506,12 +506,33 @@ impl ProfileGrid {
     /// A paste while a form is open goes into it; otherwise `false`.
     pub fn handle_paste(&mut self, text: &str) -> bool {
         match &mut self.popup {
-            Some(Popup::Form(_, f)) => {
-                f.paste(text);
-                true
-            }
-            _ => false,
+            Some(Popup::Form(_, f)) => f.paste(text),
+            // A confirm takes y / anything else, not text.
+            Some(_) => {}
+            None => self.paste_on_grid(text),
         }
+        true
+    }
+
+    /// A terminal paste on the grid itself (no value being edited).
+    /// Multi-line `KEY=value` text merges like `p`; a single `KEY=value`
+    /// line adds that pair. Anything else is refused rather than
+    /// overwriting the value under the cursor: a stray paste must not
+    /// clobber a var (Enter, then paste, sets one value).
+    fn paste_on_grid(&mut self, text: &str) {
+        let body = text.trim_matches(['\n', '\r']);
+        if body.trim().is_empty() {
+            return;
+        }
+        if body.lines().count() > 1 {
+            return self.paste_text(body);
+        }
+        let parsed = parse_sections(body, self.current_section());
+        let pairs: usize = Section::ALL.iter().map(|s| parsed.pairs(*s).len()).sum();
+        if parsed.errors.is_empty() && pairs == 1 {
+            return self.merge_parsed(&parsed);
+        }
+        self.error("paste: not KEY=value | Enter edits the value, then paste");
     }
 
     fn fold(&mut self, s: Section, how: Option<bool>) {
@@ -636,10 +657,16 @@ impl ProfileGrid {
     }
 
     fn paste(&mut self, clip: &mut dyn Clip) {
-        let text = match clip.get() {
-            Ok(t) => t,
-            Err(e) => return self.error(format!("clipboard: {e}")),
-        };
+        match clip.get() {
+            Ok(t) => self.paste_text(&t),
+            Err(e) => self.error(format!("clipboard: {e}")),
+        }
+    }
+
+    /// `p`'s work on `text`: one line sets the value under the cursor;
+    /// `.env` lines merge into the sections (added / replaced counts).
+    fn paste_text(&mut self, text: &str) {
+        let text = crate::paste::paste_text(text);
         let body = text.trim_end_matches(['\n', '\r']);
         if body.lines().count() <= 1 {
             let Some((s, v)) = self.current_var() else {
@@ -652,6 +679,10 @@ impl ProfileGrid {
         if !parsed.errors.is_empty() {
             return self.error(format!("not pasted: {}", parsed.error_summary()));
         }
+        self.merge_parsed(&parsed);
+    }
+
+    fn merge_parsed(&mut self, parsed: &SectionedDotenv) {
         let (mut added, mut replaced) = (0, 0);
         for s in Section::ALL {
             let into = self.only.as_ref().map_or(s, |(o, _, _)| *o);
@@ -1361,6 +1392,61 @@ mod tests {
         keys(&mut g, &mut clip, "Gd");
         keys(&mut g, &mut clip, "y");
         assert!(g.work.get(Section::Env, "A").is_none());
+    }
+
+    #[test]
+    fn a_terminal_paste_while_editing_goes_into_the_value() {
+        let mut g = sample();
+        let mut clip = MemClip::default();
+        // BASE_URL: Enter opens the edit form with the value; the paste
+        // appends its first line.
+        keys(&mut g, &mut clip, "j");
+        g.handle_key(code(KeyCode::Enter), &mut clip);
+        assert!(g.handle_paste("/v2\nignored"));
+        g.handle_key(code(KeyCode::Enter), &mut clip);
+        assert_eq!(
+            g.work.get(Section::Http, "BASE_URL").unwrap().value,
+            "http://dev/v2"
+        );
+        // A hidden secret starts empty; the paste fills it, masked.
+        keys(&mut g, &mut clip, "j");
+        g.handle_key(code(KeyCode::Enter), &mut clip);
+        assert!(g.handle_paste("new-s3cret"));
+        assert!(!draw(&mut g, 80, 20).contains("new-s3cret"));
+        g.handle_key(code(KeyCode::Enter), &mut clip);
+        assert_eq!(
+            g.work.get(Section::Http, "API_TOKEN").unwrap().value,
+            "new-s3cret"
+        );
+        assert_eq!(clip.0, "", "a terminal paste never touches the clipboard");
+    }
+
+    #[test]
+    fn a_block_paste_on_the_grid_merges_like_p_in_either_section() {
+        let mut g = sample();
+        let mut clip = MemClip::default();
+        // Cursor on [http]: the pairs land under http.
+        assert!(g.handle_paste("BASE_URL=http://prod\r\nNEW_KEY=1\n"));
+        assert_eq!(g.take_note().unwrap().0, "added 1, replaced 1 | w to save");
+        assert_eq!(g.work.get(Section::Http, "NEW_KEY").unwrap().value, "1");
+        assert_eq!(
+            g.work.get(Section::Http, "BASE_URL").unwrap().value,
+            "http://prod"
+        );
+        // Cursor in [env]: they land under env.
+        keys(&mut g, &mut clip, "G");
+        assert!(g.handle_paste("RUST_LOG=trace\nOTHER=x"));
+        assert_eq!(g.take_note().unwrap().0, "added 1, replaced 1 | w to save");
+        assert_eq!(g.work.get(Section::Env, "RUST_LOG").unwrap().value, "trace");
+        assert!(g.work.get(Section::Http, "OTHER").is_none());
+        // One KEY=value line adds that pair.
+        assert!(g.handle_paste("ONE=1\n"));
+        assert_eq!(g.work.get(Section::Env, "ONE").unwrap().value, "1");
+        // Plain text on the grid is refused, never written over a value.
+        let before = g.work.clone();
+        assert!(g.handle_paste("just some text"));
+        assert!(g.take_note().unwrap().1, "an error note");
+        assert!(g.work.same_vars(&before));
     }
 
     #[test]

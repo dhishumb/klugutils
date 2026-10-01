@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::{Act, Base, Focus, View, count};
-use crate::connections::ConnEntry;
+use crate::connections::{ConnAuth, ConnEntry};
 use crate::detail::Detail;
 use crate::export::{ExportForm, ExportSpec, Pending, file_name};
 use crate::jobs::{Job, Outcome, ViewId, ttl_text};
@@ -39,6 +39,9 @@ pub struct ValueSearch {
 /// A left-pane row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeftRow {
+    /// A section header: `[aws]` (IAM token from the profile's cloud
+    /// credentials) or `[manual]` (credentials in the URL).
+    Section(ConnAuth),
     /// A connection, by name.
     Conn(String),
     /// A namespace (`*` = every key).
@@ -130,6 +133,21 @@ impl ValkeyView {
             .and_then(|i| self.ns_rows.get(i))?
         {
             LeftRow::Conn(n) => self.conns.iter().find(|c| c.name == *n),
+            LeftRow::Section(_) | LeftRow::Ns(_) => None,
+        }
+    }
+
+    /// The section under the left cursor: its header, or the section of
+    /// the connection there. `n` adds into it.
+    pub fn selected_section(&self) -> Option<ConnAuth> {
+        match self
+            .base
+            .left
+            .selected()
+            .and_then(|i| self.ns_rows.get(i))?
+        {
+            LeftRow::Section(a) => Some(*a),
+            LeftRow::Conn(n) => self.conns.iter().find(|c| c.name == *n).map(|c| c.auth),
             LeftRow::Ns(_) => None,
         }
     }
@@ -148,14 +166,23 @@ impl ValkeyView {
             .or_else(|| self.connected.clone().map(LeftRow::Conn));
         let mut rows = Vec::new();
         let mut keys = Vec::new();
-        for c in &self.conns {
-            let mark = if self.connected.as_deref() == Some(c.name.as_str()) {
-                '@'
-            } else {
-                ' '
-            };
-            rows.push(format!("{mark} {}  {}  {}", c.name, c.auth, c.shown));
-            keys.push(LeftRow::Conn(c.name.clone()));
+        // Two sections, both always listed once there is anything: the
+        // legacy `profile` entry sits under the one its keys imply.
+        if !self.conns.is_empty() {
+            for sec in ConnAuth::SECTIONS {
+                let here: Vec<&ConnEntry> = self.conns.iter().filter(|c| c.auth == sec).collect();
+                rows.push(format!("[{}]  {}", sec.section(), here.len()));
+                keys.push(LeftRow::Section(sec));
+                for c in here {
+                    let mark = if self.connected.as_deref() == Some(c.name.as_str()) {
+                        '@'
+                    } else {
+                        ' '
+                    };
+                    rows.push(format!("  {mark} {}  {}", c.name, c.shown));
+                    keys.push(LeftRow::Conn(c.name.clone()));
+                }
+            }
         }
         // Namespaces only mean something with a connection (or with no
         // connection list at all: the profile's own, as before).
@@ -170,13 +197,23 @@ impl ValkeyView {
         let hay = keys
             .iter()
             .map(|k| match k {
+                LeftRow::Section(a) => format!("[{}]", a.section()),
                 LeftRow::Conn(n) | LeftRow::Ns(n) => n.to_ascii_lowercase(),
             })
             .collect();
         let ns = keys;
         self.ns_rows = ns;
         self.base.left.set_rows_with(rows, hay, true);
-        if let Some(i) = sel.and_then(|s| self.ns_rows.iter().position(|n| *n == s)) {
+        // Keep the cursor's row; with none yet, start on the first
+        // connection rather than a section header.
+        let at = sel
+            .and_then(|s| self.ns_rows.iter().position(|n| *n == s))
+            .or_else(|| {
+                self.ns_rows
+                    .iter()
+                    .position(|n| matches!(n, LeftRow::Conn(_)))
+            });
+        if let Some(i) = at {
             self.base.left.select_row(i);
         }
     }
@@ -299,6 +336,12 @@ impl View for ValkeyView {
         {
             Some(LeftRow::Ns(ns)) => ns,
             Some(LeftRow::Conn(name)) => return Act::Connect(name),
+            Some(LeftRow::Section(a)) => {
+                return Act::Note(format!(
+                    "[{}]: n adds a connection here, Enter on one connects",
+                    a.section()
+                ));
+            }
             None => return Act::None,
         };
         self.ns = ns.clone();
@@ -353,6 +396,7 @@ impl View for ValkeyView {
                 LeftRow::Ns(n) => Some(n.clone()),
                 // A connection's name (never its URL: it may hold a password).
                 LeftRow::Conn(n) => Some(n.clone()),
+                LeftRow::Section(_) => None,
             },
             _ => self
                 .base

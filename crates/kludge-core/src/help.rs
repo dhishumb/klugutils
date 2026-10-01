@@ -458,6 +458,19 @@ impl HelpState {
         self.request_semantic();
     }
 
+    /// A terminal paste: its first line extends the query, opening the
+    /// search prompt if it wasn't up.
+    pub fn paste_query(&mut self, text: &str) {
+        let line = kludge_tab_api::paste_line(text);
+        if line.is_empty() {
+            return;
+        }
+        self.mode = HelpMode::Search;
+        self.query.push_str(&line);
+        self.cursor = 0;
+        self.request_semantic();
+    }
+
     pub fn pop_query(&mut self) {
         self.query.pop();
         self.cursor = 0;

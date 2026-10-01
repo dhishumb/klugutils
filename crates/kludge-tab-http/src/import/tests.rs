@@ -681,3 +681,63 @@ fn an_uppercase_environment_merges_into_the_lowercase_profile() {
         "seeded with the cloud keys"
     );
 }
+
+/// A template environment (`sandbox.example`) folds into its base profile
+/// (`sandbox`): the keys it lacks arrive with the template's values (an
+/// empty one too, to be filled in), a key it has is never overwritten,
+/// and no `sandbox.example` profile is made. A template sorting before
+/// its real environment (`qa-example` < `qa`) still never beats it.
+#[test]
+fn a_template_environment_fills_its_base_profile_only_where_missing() {
+    let kv = store();
+    let envs = EnvStore::new(kv.clone());
+    let mut sandbox = EnvProfile::new("sandbox");
+    sandbox.set(Section::Http, "A", "set-in-kludge");
+    envs.save(&sandbox).unwrap();
+
+    let dir = linked_copy("bruno-template-env");
+    let env_dir = dir.join("environments");
+    std::fs::write(
+        env_dir.join("sandbox.example.bru"),
+        "vars {\n  A: example-a\n  B: \n}\n",
+    )
+    .unwrap();
+    std::fs::write(env_dir.join("qa.bru"), "vars {\n  host: qa.real\n}\n").unwrap();
+    std::fs::write(
+        env_dir.join("qa-example.bru"),
+        "vars {\n  host: qa.example\n  extra: e\n}\n",
+    )
+    .unwrap();
+    let rep = import_into_store(&kv, &dir, false).unwrap();
+
+    let names = envs.list().unwrap();
+    assert!(
+        !names.iter().any(|n| n.contains("example")),
+        "no template profile: {names:?}"
+    );
+    let sandbox = envs.load("sandbox").unwrap().unwrap();
+    assert_eq!(
+        sandbox.get(Section::Http, "A").unwrap().value,
+        "set-in-kludge",
+        "kept"
+    );
+    assert_eq!(
+        sandbox.get(Section::Http, "B").map(|v| v.value.as_str()),
+        Some(""),
+        "added empty"
+    );
+    assert!(
+        rep.lines
+            .iter()
+            .any(|l| l.starts_with("profile sandbox [http]: +1 from sandbox.example (template)")),
+        "{:?}",
+        rep.lines
+    );
+    let qa = envs.load("qa").unwrap().unwrap();
+    assert_eq!(qa.get(Section::Http, "host").unwrap().value, "qa.real");
+    assert_eq!(qa.get(Section::Http, "extra").unwrap().value, "e");
+    assert_eq!(template_base("Sandbox.Example").as_deref(), Some("sandbox"));
+    assert_eq!(template_base("svc_example").as_deref(), Some("svc"));
+    assert_eq!(template_base("example"), None);
+    assert_eq!(template_base("dev"), None);
+}

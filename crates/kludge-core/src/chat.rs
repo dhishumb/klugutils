@@ -173,6 +173,12 @@ impl ChatView {
         self.pending_attachments.push(a);
     }
 
+    /// The half-composed input line. For tests.
+    #[cfg(test)]
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
     /// Context queued for this session's next turn.
     #[cfg(test)]
     pub fn pending_attachments(&self) -> &[Attachment] {
@@ -978,9 +984,7 @@ impl ChatPane {
         // send (single Enter = newline-terminator depending on chat
         // state, the existing key handler decides).
         if let Event::Paste(text) = event {
-            for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
-                view.input.push(ch);
-            }
+            view.input.push_str(&kludge_tab_api::paste_text(text));
             return;
         }
         let Event::Key(key) = event else { return };

@@ -246,11 +246,24 @@ impl HttpTab {
         self.set_status(format!("reverted {name} vars"), StatusKind::Info);
     }
 
-    /// A paste while the vars grid has a form open.
+    /// A paste while the vars grid is focused: into its open form, or
+    /// merged like `p` (`KEY=value` lines) on the grid itself.
     pub(crate) fn coll_vars_paste(&mut self, text: &str) -> bool {
-        self.coll_vars
-            .as_mut()
-            .is_some_and(|cv| cv.focus && cv.grid.handle_paste(text))
+        if self.focused != Pane::Sidebar || !self.coll_vars_focused() {
+            return false;
+        }
+        if let Some(cv) = self.coll_vars.as_mut() {
+            cv.grid.handle_paste(text);
+        }
+        if let Some((msg, err)) = self.coll_vars.as_mut().and_then(|cv| cv.grid.take_note()) {
+            let kind = if err {
+                StatusKind::Error
+            } else {
+                StatusKind::Info
+            };
+            self.set_status(msg, kind);
+        }
+        true
     }
 
     /// Rows the grid wants under the tree in an `h`-row sidebar.

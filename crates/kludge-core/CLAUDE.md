@@ -404,6 +404,26 @@ opens text in the Editor as a scratch buffer with a grammar (the HTTP
 response `o`); `Tab::checkpoint()` runs on every tab at session end so
 per-session state (the HTTP request-tab strip) is flushed.
 
+## Terminal paste (`App::handle_paste`)
+
+The client enables bracketed paste, so a terminal paste arrives as one
+`Event::Paste(String)`; it rides `ClientMsg::Input` like any event
+(`kludge-ipc`'s codec test round-trips it) and `WireFrontend::absorb`
+hands it to the app. `handle_event_inner` used to open with `let
+Event::Key(key) = evt else { return }`, which dropped every paste
+before a tab saw it - so no paste worked in v3.18 and earlier. Now a
+paste goes to `handle_paste` first and follows the key precedence:
+process popup search, help query (opens its prompt), palette query, the
+search modal (query, or the open root / filter form), nothing for the
+profile picker, the inline terminal (written to the pty, wrapped in
+`ESC[200~ .. ESC[201~` when the program enabled bracketed paste), chat
+input (whole text), else the active tab - **whether or not it captures
+input**, and never a built-in (a pasted `q` is text). A pending leader
+is replayed to the tab first, as for any non-chord key. Each input
+decides what a paste means: single-line ones take
+`kludge_tab_api::paste_line` (first line), multi-line ones
+`paste_text`. Tests: `app::paste_tests`, `term::tests`.
+
 ## Command palette (`F4`)
 
 `End this session` (keymap action `session.end`) ends the session for

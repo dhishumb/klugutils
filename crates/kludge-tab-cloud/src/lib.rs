@@ -492,21 +492,29 @@ impl CloudTab {
         }
     }
 
-    /// `n` (add) / `e` (edit `old`) a Valkey connection.
-    fn conn_form(&mut self, old: Option<&ValkeyConn>) {
-        let (title, name, url, auth) = match old {
+    /// `n` (add, into `section` when the cursor is in one) / `e` (edit
+    /// `old`) a Valkey connection. The section field is `aws` (host only,
+    /// the token signed with the profile's cloud credentials) or `manual`
+    /// (credentials in the URL); left empty, the URL decides.
+    fn conn_form(&mut self, old: Option<&ValkeyConn>, section: Option<ConnAuth>) {
+        let (title, name, url, sec) = match old {
             Some(c) => (
                 format!("edit Valkey connection {}", c.name),
                 c.name.as_str(),
                 c.url.as_str(),
-                c.auth.as_str(),
+                c.auth.section(),
             ),
-            None => ("add a Valkey connection".to_string(), "", "", "url"),
+            None => (
+                "add a Valkey connection".to_string(),
+                "",
+                "",
+                section.map_or("", ConnAuth::section),
+            ),
         };
         let form = Form::new(title, "save")
             .field("name", name)
-            .field("url", url)
-            .field("auth: url | aws", auth)
+            .field("url / host", url)
+            .field("section: aws | manual", sec)
             // A URL with a password is drawn as `*`s.
             .mask_when(1, 1, connections::url_has_password);
         self.mode = Mode::ConnForm {
@@ -516,8 +524,16 @@ impl CloudTab {
     }
 
     fn submit_conn(&mut self, old: Option<String>, form: Form) {
-        let Some(auth) = ConnAuth::parse(form.value(2)) else {
-            self.error = Some("auth: url (credentials in the url) or aws (IAM token)".into());
+        let picked = form.value(2).trim();
+        let auth = if picked.is_empty() {
+            ConnAuth::infer(form.value(1))
+        } else if let Some(a) = ConnAuth::parse(picked) {
+            a
+        } else {
+            self.error = Some(
+                "section: aws (host, IAM token from the profile) or manual (credentials in the url)"
+                    .into(),
+            );
             self.mode = Mode::ConnForm { old, form };
             return;
         };
@@ -543,7 +559,7 @@ impl CloudTab {
             self.valkey_conn = Some(c.name.clone());
             self.reset_valkey();
         }
-        let note = format!("saved Valkey connection {}", c.name);
+        let note = format!("saved Valkey connection {} [{}]", c.name, c.auth.section());
         let old_name = old.unwrap_or_else(|| c.name.clone());
         self.write_conn(note, move |s| s.replace(&old_name, &c));
     }
@@ -566,7 +582,8 @@ impl CloudTab {
     fn conn_key(&mut self, key: &KeyEvent) -> bool {
         match key.code {
             KeyCode::Char('n') => {
-                self.conn_form(None);
+                let section = self.valkey.selected_section();
+                self.conn_form(None, section);
                 true
             }
             KeyCode::Char('e') => {
@@ -575,7 +592,7 @@ impl CloudTab {
                     Some(c) => {
                         if let Some(stored) = self.conns.iter().find(|s| s.name == c.name).cloned()
                         {
-                            self.conn_form(Some(&stored));
+                            self.conn_form(Some(&stored), None);
                         }
                     }
                     None => self.note = Some("e edits a connection: move to one".into()),
@@ -1345,7 +1362,7 @@ impl CloudTab {
         if self.not_configured(v).is_some() {
             match key.code {
                 KeyCode::Char('e') => return self.edit_profile_in_settings(),
-                KeyCode::Char('n') if v == ViewId::Valkey => return self.conn_form(None),
+                KeyCode::Char('n') if v == ViewId::Valkey => return self.conn_form(None, None),
                 _ => {}
             }
         }
@@ -1692,20 +1709,18 @@ impl CloudTab {
             // them, and a connection's problem is the status line's.
             ViewId::Valkey if !self.conns.is_empty() => None,
             ViewId::Valkey => match valkey::target_from_env(env) {
-                Err(e) => Some(vec![
-                    format!("Valkey is not configured for profile `{p}`: {e}."),
-                    "Set in the profile's env section:".into(),
+                Err(_) => Some(vec![
+                    "No Valkey connection yet.".into(),
                     String::new(),
-                    "  VALKEY_URL=redis://[user:password@]host:6379[/db]".into(),
-                    "             (rediss:// for TLS)".into(),
-                    "  or, for ElastiCache IAM auth:".into(),
-                    "  VALKEY_HOST, VALKEY_PORT (6379), VALKEY_USER".into(),
-                    "  VALKEY_CACHE (default: the host's first label)".into(),
-                    "  VALKEY_SERVERLESS=true   VALKEY_TLS=false   (optional)".into(),
-                    "  + AWS credentials (below) to sign the auth token".into(),
+                    "  n  add a connection, into one of two sections:".into(),
+                    "     [aws]     host[:port] or rediss://user@host:port - ElastiCache".into(),
+                    "               IAM auth, the token signed with the profile's".into(),
+                    format!("               cloud credentials (profile `{p}`)"),
+                    "     [manual]  redis://[user:password@]host:6379[/db] - the".into(),
+                    "               credentials are in the url (rediss:// for TLS)".into(),
                     String::new(),
-                    "  n  add a Valkey connection instead (name, url, auth url | aws)".into(),
-                    edit.clone(),
+                    "  or: kludge cloud valkey add <name> <url> --aws | --manual".into(),
+                    format!("  e  edit profile `{p}` in the Settings tab (its cloud credentials)"),
                 ]),
                 Ok(t) if t.iam.is_some() => creds_lines(
                     "Valkey IAM auth",
@@ -1903,14 +1918,17 @@ impl Tab for CloudTab {
                 Mode::Export(form) => form.paste(text),
                 _ => {
                     let f = self.focus();
-                    if let Some(p) = self.view_mut(self.view).base_mut().pane_mut(f)
+                    let base = self.view_mut(self.view).base_mut();
+                    if let Some(p) = base.pane_mut(f)
                         && let Some((kind, q)) = p.prompt.as_mut()
                     {
-                        q.push_str(text.lines().next().unwrap_or(""));
+                        q.push_str(&kludge_tab_api::paste_line(text));
                         if *kind == Prompt::Filter {
                             let q = q.clone();
                             p.set_filter(&q);
                         }
+                    } else if let Some(d) = base.detail.as_mut() {
+                        d.paste(text);
                     }
                 }
             },
@@ -2092,7 +2110,7 @@ impl Tab for CloudTab {
                     ),
                     (
                         "n / e / d (Valkey, left)",
-                        "Add / edit / remove a Valkey connection (name, url, auth url | aws); Enter connects",
+                        "Add / edit / remove a Valkey connection ([aws] host | [manual] url); Enter connects",
                     ),
                     ("e (not configured)", "Open the profile in the Settings tab"),
                 ],
@@ -2184,7 +2202,7 @@ const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "n",
         "add",
-        "Add a Valkey connection: name, url, auth url | aws",
+        "Add a Valkey connection into the cursor's section: [aws] host or [manual] url",
     ),
     (
         "e",
@@ -2326,12 +2344,12 @@ const CLOUD_VALKEY_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "n",
         "add connection",
-        "Add a Valkey connection (name, url, auth url | aws)",
+        "Add a Valkey connection: [aws] (host, IAM token) or [manual] (credentials in the url)",
     ),
     (
         "e",
         "edit profile",
-        "Open the profile in the Settings tab (VALKEY_URL / VALKEY_HOST)",
+        "Open the profile in the Settings tab (its cloud credentials)",
     ),
     ("1 / 2 / 3", "views", "Valkey / S3 / DynamoDB"),
 ];

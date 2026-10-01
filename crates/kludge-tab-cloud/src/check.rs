@@ -327,11 +327,15 @@ pub async fn run_with(
             .collect(),
     };
     let all = *pick == ValkeyPick::All;
+    // No connection at all: say how to add one (the profile's VALKEY_*
+    // keys are legacy).
     if targets.is_empty() {
-        let e = valkey::target_from_env(env).err().unwrap_or_default();
         lines.push(Line {
             what: "valkey".into(),
-            status: Status::Skip(format!("not configured ({e})")),
+            status: Status::Skip(
+                "not configured (no connection: n in the Cloud tab's Valkey view, or kludge cloud valkey add <name> <url> --aws|--manual)"
+                    .into(),
+            ),
             took: None,
         });
     }
@@ -482,7 +486,7 @@ mod tests {
         ));
         let t = untimed(&r.render());
         assert!(
-            t.contains("valkey       skip: not configured (set VALKEY_URL"),
+            t.contains("valkey       skip: not configured (no connection: n in the Cloud tab"),
             "{t}"
         );
         assert!(t.ends_with("result: nothing configured to check"), "{t}");

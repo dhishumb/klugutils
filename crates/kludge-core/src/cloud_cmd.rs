@@ -8,7 +8,7 @@
 //! (and compacts the table, so they leave the old Lance versions too);
 //! through the server when one is up, so its sessions drop their copies.
 //!
-//! `kludge cloud valkey list | add <name> <url> [--aws|--url] | rm <name>`
+//! `kludge cloud valkey list | add <name> <url> [--aws|--manual] | rm <name>`
 //! manages the Valkey connections (`cloud/valkey`) straight in LanceDB -
 //! tables are opened per call, so a running server's sessions see the
 //! change on their next read (`R` in the Valkey view, the next entry).
@@ -78,28 +78,31 @@ pub(crate) fn valkey_text(kv: Arc<dyn KvStore>, args: &[String]) -> color_eyre::
             let list = store.list().map_err(|e| eyre!(e))?;
             if list.is_empty() {
                 return Ok(
-                    "no Valkey connections (kludge cloud valkey add <name> <url> [--aws])\n".into(),
+                    "no Valkey connections (kludge cloud valkey add <name> <url> --aws|--manual)\n"
+                        .into(),
                 );
             }
             let w = list.iter().map(|c| c.name.len()).max().unwrap_or(4).max(4);
             let mut out = String::new();
             for c in list {
                 out.push_str(&format!(
-                    "{:<w$}  {:<3}  {}\n",
+                    "{:<w$}  {:<6}  {}\n",
                     c.name,
-                    c.auth.as_str(),
+                    c.auth.section(),
                     c.display_url()
                 ));
             }
             Ok(out)
         }
         ["add", name, url, rest @ ..] if rest.len() <= 1 => {
+            // The section; with no flag the url decides (as `n` does).
             let auth = match rest.first().copied() {
-                None | Some("--url") => ConnAuth::Url,
+                None => ConnAuth::infer(url),
+                Some("--manual" | "--url") => ConnAuth::Url,
                 Some("--aws") => ConnAuth::Aws,
                 Some(f) => {
                     return Err(eyre!(
-                        "cloud valkey add: unknown flag `{f}` (--aws or --url)"
+                        "cloud valkey add: unknown flag `{f}` (--aws or --manual)"
                     ));
                 }
             };
@@ -107,10 +110,10 @@ pub(crate) fn valkey_text(kv: Arc<dyn KvStore>, args: &[String]) -> color_eyre::
             let had = store.get(&c.name).map_err(|e| eyre!(e))?.is_some();
             store.save(&c).map_err(|e| eyre!(e))?;
             Ok(format!(
-                "{} Valkey connection `{}` ({}, {})\n",
+                "{} Valkey connection `{}` ([{}], {})\n",
                 if had { "replaced" } else { "added" },
                 c.name,
-                c.auth.as_str(),
+                c.auth.section(),
                 c.display_url()
             ))
         }
@@ -127,7 +130,7 @@ pub(crate) fn valkey_text(kv: Arc<dyn KvStore>, args: &[String]) -> color_eyre::
             }
         }
         _ => Err(eyre!(
-            "cloud valkey: list | add <name> <url> [--aws|--url] | rm <name>"
+            "cloud valkey: list | add <name> <url> [--aws|--manual] | rm <name>"
         )),
     }
 }
@@ -298,11 +301,13 @@ fn print_help() {
                  configured service fails or nothing is configured. No server needed.\n      \
                  Stored temporary credentials are used while valid (`stored, 54m\n      \
                  left`); else the login runs and its set is stored.\n  \
-             kludge cloud valkey list | add <name> <url> [--aws|--url] | rm <name>\n      \
-                 The Valkey connections the Cloud tab lists. --url (default): the\n      \
-                 credentials are in the url (redis[s]://user:pass@host:port/db).\n      \
-                 --aws: ElastiCache IAM auth - url is host:port or rediss://[user@]host:port\n      \
-                 and the AUTH token is signed with the profile's AWS credentials.\n      \
+             kludge cloud valkey list | add <name> <url> [--aws|--manual] | rm <name>\n      \
+                 The Valkey connections the Cloud tab lists, in two sections.\n      \
+                 --manual (alias --url): the credentials are in the url\n      \
+                 (redis[s]://user:pass@host:port/db). --aws: ElastiCache IAM auth -\n      \
+                 url is host:port or rediss://[user@]host:port and the AUTH token is\n      \
+                 signed with the profile's cloud credentials. No flag: the url\n      \
+                 decides (user:pass@ or no user = manual, a bare host or user@ = aws).\n      \
                  Passwords are never printed.\n  \
              kludge cloud logout [profile] | --all\n      \
                  Remove the stored temporary credentials of the profile (default: the\n      \
@@ -408,21 +413,38 @@ mod tests {
         .unwrap();
         assert_eq!(
             t,
-            "added Valkey connection `local` (url, redis://u:***@127.0.0.1:7000)\n"
+            "added Valkey connection `local` ([manual], redis://u:***@127.0.0.1:7000)\n"
         );
         let t = valkey_text(
             kv.clone(),
             &args(&["add", "prod", "rediss://app@cache-1.x:6380", "--aws"]),
         )
         .unwrap();
-        assert!(t.starts_with("added Valkey connection `prod` (aws"), "{t}");
+        assert!(
+            t.starts_with("added Valkey connection `prod` ([aws]"),
+            "{t}"
+        );
         let t = valkey_text(kv.clone(), &args(&["list"])).unwrap();
         assert_eq!(
             t,
-            "local  url  redis://u:***@127.0.0.1:7000\nprod   aws  rediss://app@cache-1.x:6380\n"
+            "local  manual  redis://u:***@127.0.0.1:7000\nprod   aws     rediss://app@cache-1.x:6380\n"
         );
         assert!(!t.contains("SECRET"));
         assert!(valkey_text(kv.clone(), &args(&["add", "x", "http://h"])).is_err());
+        // --manual, --url (its alias) and no flag (the url decides).
+        for (flags, want) in [
+            (&["--manual"][..], "[manual]"),
+            (&["--url"][..], "[manual]"),
+            (&[][..], "[manual]"),
+        ] {
+            let mut a = vec!["add", "tmp", "redis://127.0.0.1:6390"];
+            a.extend_from_slice(flags);
+            let t = valkey_text(kv.clone(), &args(&a)).unwrap();
+            assert!(t.contains(want), "{flags:?}: {t}");
+        }
+        let t = valkey_text(kv.clone(), &args(&["add", "tmp", "cache-9.x:6379"])).unwrap();
+        assert!(t.contains("[aws]"), "a bare host is aws: {t}");
+        valkey_text(kv.clone(), &args(&["rm", "tmp"])).unwrap();
         assert!(valkey_text(kv.clone(), &args(&["add", "profile", "redis://h"])).is_err());
         assert!(valkey_text(kv.clone(), &args(&["add", "x", "redis://h", "--nope"])).is_err());
 

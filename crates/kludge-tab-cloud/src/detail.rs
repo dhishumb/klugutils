@@ -248,6 +248,19 @@ impl Detail {
         }
     }
 
+    /// A terminal paste: its first line extends the open filter or
+    /// search line. `false` when neither is open.
+    pub fn paste(&mut self, text: &str) -> bool {
+        let line = kludge_tab_api::paste_line(text);
+        match (self.filter_input.as_mut(), self.view.input.as_mut()) {
+            (Some(q), _) | (None, Some(q)) => {
+                q.push_str(&line);
+                true
+            }
+            (None, None) => false,
+        }
+    }
+
     /// One key (the tab took its own first).
     pub fn key(&mut self, key: KeyEvent) -> DetailAct {
         let code = key.code;

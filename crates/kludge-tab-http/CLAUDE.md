@@ -77,9 +77,27 @@ dir with `bruno.json`; JSON with `info.schema`; `openapi:` / an
 `"openapi"` key), `import_into_store(kv, path, link)` writes the row
 (name made unique: `name (2)`) and merges Bruno environments into the
 same-named profiles' `http` part (`merge_envs`: missing keys added,
-existing ones kept and counted - never overwritten). Both `I` (on a
+existing ones kept and counted - never overwritten). A **template**
+environment (`template_base`: a name ending `.example` / `-example` /
+`_example`, any case) makes no profile: `merge_template` fills profile
+`<base>` (lowercase, created when missing) with the keys it lacks,
+template values as given (empty included), secrets empty, after every
+ordinary environment (so `qa-example`, sorting before `qa`, never
+beats the real values); the line is `profile <base> [http]: +N from
+<name> (template)` (`, K kept (already set)` when some were). Old
+`*.example` profiles from earlier imports are not touched. Both `I` (on a
 `kludge-http-tree` thread) and `kludge http import` use it. `.bru`: see
 `import/bruno.rs`'s table; unknown blocks go to the request's `notes`.
+**Terminal paste** (`handle_event`, `Event::Paste`): the profile raw
+buffer, the body / script editor (whole text), the response form /
+search / filter line, the name prompts (`NewRequest` / `NewCollection`
+/ `NewEnv`), the WebSocket input, then `profiles_paste` (the Profiles
+grid's popup, or the grid itself when focused - `ProfileGrid::handle_paste`),
+the tree form, the collection-vars grid (sidebar focused), then the
+field being edited (`insert_pasted_text`: a `curl ...` in the URL fills
+the request; single-line targets take `paste_line`, the body / scripts
+/ cells `paste_text`). Nothing being edited: dropped.
+
 Bruno scripts land in pre / post script as JavaScript (run by `node`
 like any kludge script; the `bru` / `req` API is not emulated).
 

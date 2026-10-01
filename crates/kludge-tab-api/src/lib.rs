@@ -19,9 +19,11 @@ use ratatui::{Frame, layout::Rect};
 
 pub mod form;
 pub mod overlay;
+pub mod paste;
 pub mod profile_grid;
 pub mod whichkey;
 pub use form::{Form, FormOutcome};
+pub use paste::{paste_line, paste_text};
 pub use profile_grid::{Clip, GridOutcome, GridView, ProfileGrid};
 pub use whichkey::{
     WhichKeyEntry, WhichKeySheet, WkLayout, WkOp, WK_COL_GAP, sort_key, wk_transition,

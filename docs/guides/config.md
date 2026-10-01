@@ -435,8 +435,9 @@ tabs = ["files", "editor", "git"]   # Files first; HTTP, Cloud, Notes, Settings 
 | `allow_writes` | bool | `false` | Let the Cloud tab put and delete (`P` / `D`: an S3 object, a DynamoDB item). Off, it is read-only and says so when you try; on, every write still asks `y/n`. Applies live on a reload |
 
 The credentials and endpoints are not config: they come from the active
-profile's `env` part (`AWS_REGION`, `AWS_ACCESS_KEY_ID`, ...,
-`VALKEY_URL`). See [cloud.md](cloud.md).
+profile's `env` part (`AWS_REGION`, `AWS_ACCESS_KEY_ID`, ...); Valkey
+connections are added in the Cloud tab's Valkey view. See
+[cloud.md](cloud.md).
 
 ## `[profiles]`
 

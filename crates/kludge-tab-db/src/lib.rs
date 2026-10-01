@@ -365,6 +365,29 @@ impl DbTab {
         });
     }
 
+    /// A terminal paste: its first line goes into the typed-name drop
+    /// form, the vector query or the filter, whichever is open.
+    fn paste(&mut self, text: &str) {
+        let line = kludge_tab_api::paste_line(text);
+        if let Some(m) = self.modal.as_mut() {
+            if let Modal::DropTyped { form, .. } = m {
+                form.paste(text);
+            }
+            return;
+        }
+        if let Some(v) = self.vector.as_mut()
+            && v.mode == VectorMode::Editing
+        {
+            v.query.push_str(&line);
+            return;
+        }
+        if let Some(s) = self.filter_input.as_mut() {
+            s.push_str(&line);
+            self.entry_cursor = 0;
+            self.refresh_detail_for_cursor();
+        }
+    }
+
     fn modal_key(&mut self, m: Modal, key: &crossterm::event::KeyEvent) {
         match m {
             Modal::Delete { table, key: k } => {
@@ -974,6 +997,10 @@ impl Tab for DbTab {
     }
 
     fn handle_event(&mut self, event: &Event) {
+        if let Event::Paste(text) = event {
+            self.paste(text);
+            return;
+        }
         let Event::Key(key) = event else { return };
         if !key.is_press() {
             return;

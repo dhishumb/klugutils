@@ -55,12 +55,38 @@ impl ConnAuth {
         }
     }
 
-    /// Parse `url` / `aws` (any case).
+    /// Parse `url` / `manual` / `aws` (any case).
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "url" => Some(ConnAuth::Url),
+            "url" | "manual" => Some(ConnAuth::Url),
             "aws" | "iam" => Some(ConnAuth::Aws),
             _ => None,
+        }
+    }
+
+    /// The Valkey view's section: `aws` / `manual`.
+    pub fn section(self) -> &'static str {
+        match self {
+            ConnAuth::Url => "manual",
+            ConnAuth::Aws => "aws",
+        }
+    }
+
+    /// The sections in the order the Valkey view lists them.
+    pub const SECTIONS: [ConnAuth; 2] = [ConnAuth::Aws, ConnAuth::Url];
+
+    /// The section a URL implies when none was picked: `user:password@`
+    /// in it, or a `redis[s]://` URL with no user, is `manual`; a bare
+    /// `host[:port]` or `rediss://user@host` (the IAM user) is `aws`.
+    pub fn infer(url: &str) -> Self {
+        let url = url.trim();
+        let Some((_, rest)) = url.split_once("://") else {
+            return ConnAuth::Aws;
+        };
+        match rest.rsplit_once('@') {
+            Some((auth, _)) if auth.contains(':') => ConnAuth::Url,
+            Some(_) => ConnAuth::Aws,
+            None => ConnAuth::Url,
         }
     }
 }
@@ -257,12 +283,13 @@ fn aws_parts(url: &str) -> Result<AwsParts, String> {
 }
 
 /// What the Valkey view's left pane lists: the profile's own connection
-/// (when it sets `VALKEY_URL` or `VALKEY_HOST`), then the stored ones.
+/// (legacy: only when it sets `VALKEY_URL` or `VALKEY_HOST`), then the
+/// stored ones. The view groups them by `auth` into `[aws]` / `[manual]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnEntry {
     pub name: String,
-    /// `url` / `aws`.
-    pub auth: &'static str,
+    /// The section: `Aws` = `[aws]`, `Url` = `[manual]`.
+    pub auth: ConnAuth,
     /// What is shown: the masked URL, or `VALKEY_URL` / `VALKEY_HOST`.
     pub shown: String,
     /// The implicit [`PROFILE_CONN`] entry.
@@ -280,21 +307,21 @@ pub fn entries(env: &CloudEnv, conns: &[ValkeyConn]) -> Vec<ConnEntry> {
     if let Some(u) = env.get("VALKEY_URL") {
         out.push(ConnEntry {
             name: PROFILE_CONN.into(),
-            auth: "url",
+            auth: ConnAuth::Url,
             shown: format!("VALKEY_URL {}", mask_url(u)),
             implicit: true,
         });
     } else if let Some(h) = env.get("VALKEY_HOST") {
         out.push(ConnEntry {
             name: PROFILE_CONN.into(),
-            auth: "aws",
+            auth: ConnAuth::Aws,
             shown: format!("VALKEY_HOST {h}"),
             implicit: true,
         });
     }
     out.extend(conns.iter().map(|c| ConnEntry {
         name: c.name.clone(),
-        auth: c.auth.as_str(),
+        auth: c.auth,
         shown: c.display_url(),
         implicit: false,
     }));
@@ -505,12 +532,36 @@ mod tests {
         let stored = [ValkeyConn::checked("z", "redis://h:1", ConnAuth::Url).unwrap()];
         let e = entries(&env(&[("VALKEY_URL", "redis://u:pw@h:1")]), &stored);
         assert_eq!(e.len(), 2);
-        assert!(e[0].implicit && e[0].name == "profile" && e[0].auth == "url");
+        assert!(e[0].implicit && e[0].name == "profile" && e[0].auth == ConnAuth::Url);
         assert!(!e[0].shown.contains("pw"), "{}", e[0].shown);
         let e = entries(&env(&[("VALKEY_HOST", "h"), ("VALKEY_USER", "u")]), &stored);
-        assert_eq!((e[0].auth, e[0].shown.as_str()), ("aws", "VALKEY_HOST h"));
+        assert_eq!(
+            (e[0].auth, e[0].shown.as_str()),
+            (ConnAuth::Aws, "VALKEY_HOST h")
+        );
         assert_eq!(entries(&env(&[]), &stored).len(), 1, "no profile entry");
+        assert_eq!(
+            entries(&env(&[("VALKEY_URL", ""), ("VALKEY_HOST", " ")]), &stored).len(),
+            1,
+            "an empty legacy key is no profile entry"
+        );
         assert!(resolve(&env(&[]), &stored, "nope").is_none());
         assert!(resolve(&env(&[]), &stored, "z").unwrap().is_ok());
+    }
+
+    /// No section picked: the URL decides.
+    #[test]
+    fn the_section_is_inferred_from_the_url() {
+        use ConnAuth::*;
+        for (url, want) in [
+            ("cache-1.x.cache.amazonaws.com:6379", Aws),
+            ("rediss://app@cache-1.x:6380", Aws),
+            ("redis://u:pw@127.0.0.1:7000", Url),
+            ("redis://127.0.0.1:6379/2", Url),
+        ] {
+            assert_eq!(ConnAuth::infer(url), want, "{url}");
+        }
+        assert_eq!(ConnAuth::parse("Manual"), Some(Url));
+        assert_eq!((Aws.section(), Url.section()), ("aws", "manual"));
     }
 }

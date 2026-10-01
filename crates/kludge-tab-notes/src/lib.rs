@@ -1668,6 +1668,19 @@ impl NotesTab {
                 }
             }
         }
+        if let Event::Paste(text) = event {
+            let line = kludge_tab_api::paste_line(text);
+            match &mut self.mode {
+                Mode::Filter(buf)
+                | Mode::TagFilter(buf)
+                | Mode::CategoryFilter(buf)
+                | Mode::ExportPrompt(buf)
+                | Mode::AttachPrompt(buf) => buf.push_str(&line),
+                Mode::Search(s) => s.query.push_str(&line),
+                _ => {}
+            }
+            return;
+        }
         let Event::Key(k) = event else { return };
         if k.kind != KeyEventKind::Press {
             return;

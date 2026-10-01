@@ -128,15 +128,21 @@ tab crates don't have to learn the whole app shell to compile.
   `profile:<name>` (after a space) while it is `Some`: the HTTP tab's
   `http:<name>` when its `{{KEY}}` profile is pinned to another one.
   Called every render; no I/O. Default `None`.
+- **`paste`** — `paste_line(text)` (a terminal paste for a single-line
+  input: the first line - leading newlines skipped -, a tab as a space,
+  other control characters dropped) and `paste_text(text)` (multi-line:
+  `\r\n` / `\r` folded to `\n`). Every tab's single-line prompt uses
+  these so the rule is one rule.
 - **`form`** — the compact form popup (also the Cloud tab's Valkey
-  connection form: name, url, `auth: url | aws`, the url masked while it
-  holds a password) (`Form`, `FormOutcome`): one or
+  connection form: name, `url / host`, `section: aws | manual`, the url
+  masked while it holds a password) (`Form`, `FormOutcome`): one or
   more single-line fields in a `fields + 3`-row box (borders, a hint
   line: `Enter <verb>   Tab next field   Esc cancel`), centred, 52..=76
   columns, cleared through `overlay::clear`. Typing inserts
   (control characters are dropped), `Left`/`Right`/`Home`/`End`,
   `Backspace`/`Delete`, `Tab`/`S-Tab`/`Up`/`Down` change field, `Enter`
-  -> `Submit`, `Esc` -> `Cancel`; `paste` takes the first line.
+  -> `Submit`, `Esc` -> `Cancel`; `paste` takes the first line
+  (`paste_line`), masked fields too (drawn as `*`s like typed text).
   `masked_field` always draws `*`s; `mask_when(key, value, rule)` masks
   the value field while `rule(key text)` holds (a secret-looking key).
   Pure state + `rect(area)` + `render` - the host decides what submit
@@ -158,6 +164,15 @@ tab crates don't have to learn the whole app shell to compile.
   `apply_raw()` give the host's raw `.env` buffer both parts under
   markers. `render(frame, area, view)` + `render_popup(frame, area)`;
   `captures_input()` while a popup, a `V` range or a pending `z` is up.
+  `handle_paste(text)` is a terminal paste (never the clipboard): into
+  the open form's field; swallowed by a confirm; on the bare grid,
+  multi-line text goes through `p`'s logic (`paste_text`: merge with
+  `added N, replaced M`) and a single `KEY=value` line adds that pair,
+  anything else is refused with a note (a stray paste must not
+  overwrite the value under the cursor). It always consumes, so hosts
+  call it only when the grid is in front (HTTP: the Profiles view with
+  the grid focused, or a popup; Settings: the env grid side or a
+  popup; collection vars: the sidebar with the grid focused).
   Used by the Settings tab and the HTTP tab's sidebar - neither depends
   on the other. `ProfileGrid::single(p, section, owner, label)` shows one
   part only, headed `[label]` and titled `<owner>: <name>` (the HTTP

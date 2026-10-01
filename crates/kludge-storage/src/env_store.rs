@@ -43,6 +43,8 @@ const HTTP_ENVS_TABLE: &str = "http/envs";
 const META_HTTP_MIGRATED: &str = "http_migrated";
 /// Set once every profile got the empty [`CLOUD_SEED_KEYS`] it lacked.
 const META_CLOUD_KEYS: &str = "cloud_keys_v1";
+/// Set once the empty `VALKEY_URL` the v3.18 seed added was removed.
+const META_VALKEY_UNSEEDED: &str = "valkey_url_unseeded_v1";
 const META_SAVED_PREFIX: &str = "saved/";
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -479,6 +481,37 @@ impl EnvStore {
         Ok(n)
     }
 
+    /// Once: drop the empty `VALKEY_URL` that v3.18 seeded into profiles'
+    /// `env` part (Valkey connections are UI-managed now). Only an empty
+    /// value goes; a set one is never touched. Marked done in `env/meta`.
+    /// Returns how many profiles lost the key.
+    pub fn unseed_valkey_url(&self) -> StorageResult<usize> {
+        if self
+            .kv
+            .get(ENV_META_TABLE, META_VALKEY_UNSEEDED.as_bytes())?
+            .is_some()
+        {
+            return Ok(0);
+        }
+        let mut n = 0;
+        for mut p in self.load_all()? {
+            let empty = p
+                .get(Section::Env, "VALKEY_URL")
+                .is_some_and(|v| v.value.is_empty());
+            if empty && p.remove(Section::Env, "VALKEY_URL") {
+                // Not a history version: the user never set it.
+                self.write(&p, now_ms())?;
+                n += 1;
+            }
+        }
+        self.kv.put(
+            ENV_META_TABLE,
+            META_VALKEY_UNSEEDED.as_bytes(),
+            now_ms().to_string().as_bytes(),
+        )?;
+        Ok(n)
+    }
+
     /// One-time move of the HTTP tab's `http/envs` rows into profiles' `http`
     /// part: a same-named profile gets the HTTP vars merged in (the HTTP
     /// value wins a conflict, reported), any other env becomes a new
@@ -596,6 +629,13 @@ impl EnvStore {
                 "profiles: added the empty cloud keys to {n} profile(s)"
             )),
             Err(e) => out.push(format!("profiles: cloud keys failed: {e}")),
+        }
+        match self.unseed_valkey_url() {
+            Ok(0) => {}
+            Ok(n) => out.push(format!(
+                "profiles: removed the empty VALKEY_URL from {n} profile(s)"
+            )),
+            Err(e) => out.push(format!("profiles: VALKEY_URL cleanup failed: {e}")),
         }
         match self.migrate_http_envs() {
             Ok(r) => out.extend(r.log_lines()),
@@ -929,6 +969,55 @@ mod tests {
         );
     }
 
+    /// The v3.18 seed's empty `VALKEY_URL` goes, once; a set one stays,
+    /// and so does one added (empty) after the cleanup ran.
+    #[test]
+    fn the_empty_seeded_valkey_url_is_removed_once_and_a_set_one_kept() {
+        let (s, _) = mem();
+        let mut dev = EnvProfile::new("dev");
+        dev.set(Section::Env, "AWS_REGION", "eu-west-1");
+        dev.set(Section::Env, "VALKEY_URL", "");
+        s.save(&dev).unwrap();
+        let mut qa = EnvProfile::new("qa");
+        qa.set(Section::Env, "VALKEY_URL", "redis://cache.invalid:6379");
+        s.save(&qa).unwrap();
+        assert_eq!(s.unseed_valkey_url().unwrap(), 1);
+        let dev = s.load("dev").unwrap().unwrap();
+        assert!(dev.get(Section::Env, "VALKEY_URL").is_none());
+        assert_eq!(
+            dev.get(Section::Env, "AWS_REGION").unwrap().value,
+            "eu-west-1"
+        );
+        assert!(
+            s.history("dev").unwrap().is_empty(),
+            "not a history version"
+        );
+        let qa = s.load("qa").unwrap().unwrap();
+        assert_eq!(
+            qa.get(Section::Env, "VALKEY_URL").unwrap().value,
+            "redis://cache.invalid:6379",
+            "a set value is never touched"
+        );
+        // Once: an empty one added later stays.
+        let mut dev = dev;
+        dev.set(Section::Env, "VALKEY_URL", "");
+        s.save(&dev).unwrap();
+        assert_eq!(s.unseed_valkey_url().unwrap(), 0);
+        assert!(
+            s.load("dev")
+                .unwrap()
+                .unwrap()
+                .get(Section::Env, "VALKEY_URL")
+                .is_some()
+        );
+        // A fresh store never had it.
+        let (s, _) = mem();
+        s.prepare();
+        let local = s.load("local").unwrap().unwrap();
+        assert!(local.get(Section::Env, "VALKEY_URL").is_none());
+        assert!(local.get(Section::Env, "AWS_REGION").is_some());
+    }
+
     /// The cloud keys: seeded profiles carry them (empty, the password
     /// one secret), existing profiles get the missing ones once - values
     /// untouched - and an empty seeded key is no child env (inherit).
@@ -952,7 +1041,7 @@ mod tests {
         let (s, _) = mem();
         let mut dev = EnvProfile::new("dev");
         dev.set(Section::Env, "AWS_REGION", "eu-west-1");
-        dev.set(Section::Http, "VALKEY_URL", "redis://h:1");
+        dev.set(Section::Http, "CLOUD_USER", "me");
         s.save(&dev).unwrap();
         assert_eq!(s.seed_cloud_keys().unwrap(), 1);
         let dev = s.load("dev").unwrap().unwrap();
@@ -961,8 +1050,12 @@ mod tests {
             "eu-west-1"
         );
         assert!(
-            dev.get(Section::Env, "VALKEY_URL").is_none(),
+            dev.get(Section::Env, "CLOUD_USER").is_none(),
             "set in http: not added"
+        );
+        assert!(
+            dev.get(Section::Env, "VALKEY_URL").is_none(),
+            "Valkey is no seeded key"
         );
         assert!(
             dev.get(Section::Env, "CLOUD_LOGIN_CMD")

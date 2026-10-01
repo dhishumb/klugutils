@@ -1270,3 +1270,28 @@ fn big_y_and_p_on_a_profile() {
     keys(&mut f.tab, "gjVjy");
     assert_eq!(*f.clip.0.lock().unwrap(), "BASE_URL=http://b\n");
 }
+
+/// A terminal paste (`Event::Paste`, not the clipboard): `KEY=value`
+/// lines on the env grid merge like `p`, the clipboard is untouched, and
+/// raw `.env` mode inserts the whole text into its buffer.
+#[test]
+fn a_terminal_paste_merges_on_the_grid_and_lands_whole_in_raw_mode() {
+    let mut f = env_fx();
+    f.tab.handle_event(&Event::Paste(
+        "BASE_URL=http://pasted\r\nNEW_ONE=1\n".into(),
+    ));
+    assert_eq!(f.tab.status_text(), Some("added 1, replaced 1 | w to save"));
+    assert_eq!(work_var(&f, "BASE_URL").as_deref(), Some("http://pasted"));
+    assert_eq!(work_var(&f, "NEW_ONE").as_deref(), Some("1"));
+    assert_eq!(*f.clip.0.lock().unwrap(), "", "the clipboard is not used");
+    // Raw mode: the paste goes into the buffer at the cursor, lines intact.
+    keys(&mut f.tab, "wR");
+    settle(&mut f.tab);
+    f.tab
+        .handle_event(&Event::Paste("RAW_A=1\nRAW_B=2\n".into()));
+    let Mode::EnvRaw { buffer, .. } = &f.tab.mode else {
+        panic!("raw mode")
+    };
+    let text = buffer.text();
+    assert!(text.contains("RAW_A=1\nRAW_B=2\n"), "{text}");
+}

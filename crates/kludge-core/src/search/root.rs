@@ -116,6 +116,14 @@ impl RootForm {
         self.form.value(0)
     }
 
+    /// A terminal paste into the path field: what was typed, not a
+    /// recent-roots pick.
+    pub fn paste(&mut self, text: &str) {
+        self.form.paste(text);
+        self.cursor = None;
+        self.error = None;
+    }
+
     /// Handle a key; `current` / `home` resolve the path on Enter.
     pub fn handle_key(
         &mut self,

@@ -2025,16 +2025,22 @@ impl Tab for SettingsTab {
             Event::Paste(text) => {
                 match &mut self.mode {
                     Mode::Filter { input } => {
-                        input.push_str(text.lines().next().unwrap_or(""));
+                        input.push_str(&kludge_tab_api::paste_line(text));
                         self.filter = input.clone();
                     }
                     Mode::Form { form, .. } => form.paste(text),
                     Mode::Raw { buffer, .. } | Mode::EnvRaw { buffer, .. } => {
                         buffer.handle_event(event);
                     }
+                    // The env grid: its open form, or (grid side
+                    // focused) `KEY=value` lines merged like `p`.
                     Mode::Grid => {
-                        if let Some(g) = self.env.as_mut() {
+                        let tree = self.focus == Focus::Tree;
+                        if let Some(g) = self.env.as_mut()
+                            && (g.has_popup() || !tree)
+                        {
                             g.handle_paste(text);
+                            self.take_grid_note();
                         }
                     }
                     _ => {}

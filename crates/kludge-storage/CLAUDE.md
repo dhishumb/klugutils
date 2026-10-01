@@ -131,6 +131,11 @@ profiles, `EnvProfile::new_seeded`: the empty `CLOUD_SEED_KEYS` in
 marker) + `seed_cloud_keys()` (once, `env/meta` `cloud_keys_v1`: every
 profile gets the seeded keys it lacks, empty, values never touched, not
 a history version; a key deleted later stays deleted) +
+`unseed_valkey_url()` (once, `env/meta` `valkey_url_unseeded_v1`: an
+`env`-part `VALKEY_URL` whose value is empty - the v3.18 seed - is
+removed, not a history version; a set one is never touched; one added
+empty later stays; logs `profiles: removed the empty VALKEY_URL from N
+profile(s)`) +
 `migrate_http_envs()` (once, marked in `env/meta`): each `http/envs` row (`vars` as `[{key, value, enabled}]`
 or the oldest `{key: value}` map) merges into the same-named profile's
 `http` part — the HTTP value wins a conflict, reported in

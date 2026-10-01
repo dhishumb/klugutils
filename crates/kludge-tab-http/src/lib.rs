@@ -3250,12 +3250,11 @@ impl HttpTab {
                 | EditTarget::KvCell { .. }
                 | EditTarget::MultipartCell { .. }
         );
+        // A single-line field takes the paste's first line.
         let normalised: String = if allow_newline {
-            text.replace("\r\n", "\n").replace('\r', "\n")
+            kludge_tab_api::paste_text(text)
         } else {
-            text.chars()
-                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-                .collect()
+            kludge_tab_api::paste_line(text)
         };
         if normalised.is_empty() {
             return;
@@ -4812,14 +4811,26 @@ impl Tab for HttpTab {
                 return;
             }
             if let Some(q) = self.resp_view.input.as_mut() {
-                q.push_str(text.lines().next().unwrap_or(""));
+                q.push_str(&kludge_tab_api::paste_line(text));
                 return;
             }
-            if self
-                .prof_grid
-                .as_mut()
-                .is_some_and(|g| g.handle_paste(text))
+            if let Some(q) = self.resp_view.filter_input.as_mut() {
+                q.push_str(&kludge_tab_api::paste_line(text));
+                return;
+            }
+            if let Some(ws) = self.ws_session.as_mut().filter(|s| s.editing) {
+                ws.input.push_str(&kludge_tab_api::paste_line(text));
+                return;
+            }
+            // The name prompts (new request / collection / env).
+            if let Some(
+                Prompt::NewRequest(buf) | Prompt::NewCollection(buf) | Prompt::NewEnv(buf),
+            ) = self.prompt.as_mut()
             {
+                buf.push_str(&kludge_tab_api::paste_line(text));
+                return;
+            }
+            if self.profiles_paste(text) {
                 return;
             }
             if self.tree_paste(text) || self.coll_vars_paste(text) {
@@ -9384,6 +9395,45 @@ mod poll_tests {
         );
         assert_eq!(store.load("dev").unwrap().unwrap().cookies.len(), 1);
         assert_eq!(store.history("dev").unwrap().len(), versions);
+    }
+
+    /// A terminal paste on the Profiles grid: ignored from the list,
+    /// merged like `p` once the grid has focus (http and env alike), and
+    /// into the value while an edit form is open.
+    #[test]
+    fn a_terminal_paste_on_the_profiles_grid_merges_or_fills_the_value() {
+        let rt = rt();
+        let (mut t, _store, clip) = dev_tab(&rt);
+        t.focused = Pane::Sidebar;
+        keys(&mut t, "L");
+        let block = "PASTED_HTTP=1\nOTHER=2\n";
+        t.handle_event(&Event::Paste(block.into()));
+        let g = t.prof_grid.as_ref().unwrap();
+        assert!(!g.dirty(), "the list has focus: nothing lands");
+        keys(&mut t, "l");
+        t.handle_event(&Event::Paste(block.into()));
+        let g = t.prof_grid.as_ref().unwrap();
+        assert_eq!(g.work.get(Section::Http, "PASTED_HTTP").unwrap().value, "1");
+        let st = t
+            .status
+            .as_ref()
+            .map(|(m, _)| m.clone())
+            .unwrap_or_default();
+        assert!(st.contains("added 2"), "{st}");
+        keys(&mut t, "G");
+        t.handle_event(&Event::Paste("PASTED_ENV=x\n".into()));
+        let g = t.prof_grid.as_ref().unwrap();
+        assert_eq!(g.work.get(Section::Env, "PASTED_ENV").unwrap().value, "x");
+        // Editing a value: the paste's first line goes into it.
+        keys(&mut t, "a");
+        t.handle_event(&Event::Paste("TYPED_KEY\nignored".into()));
+        keys(&mut t, "\tval\n");
+        let g = t.prof_grid.as_ref().unwrap();
+        assert_eq!(g.work.get(Section::Env, "TYPED_KEY").unwrap().value, "val");
+        assert!(
+            clip.0.lock().unwrap().is_empty(),
+            "the clipboard is not used"
+        );
     }
 
     /// The sidebar: `H`/`L` switch Collections | Profiles, `Enter` posts

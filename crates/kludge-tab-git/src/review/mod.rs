@@ -859,6 +859,13 @@ impl ReviewUi {
         vec![Cmd::SaveViewed]
     }
 
+    /// A terminal paste: its first line extends the `/` search prompt.
+    pub fn paste(&mut self, text: &str) {
+        if let Some(q) = self.search.as_mut() {
+            q.push_str(&kludge_tab_api::paste_line(text));
+        }
+    }
+
     /// Handle one key press. Ctrl / Alt chords are ignored: the review
     /// view has none (they collide with the multiplexer).
     pub fn handle_key(&mut self, key: &KeyEvent) -> Vec<Cmd> {

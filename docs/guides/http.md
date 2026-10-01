@@ -152,7 +152,7 @@ from a shell) imports a collection; the format is detected:
 
 | Source | Detected by | Becomes |
 | --- | --- | --- |
-| Bruno collection folder | a directory with `bruno.json` | folders, `.bru` requests (params, headers, JSON / text / XML / form / multipart / GraphQL bodies, bearer / basic / API-key / `inherit` auth, pre / post scripts, docs as notes), `collection.bru`'s and each `folder.bru`'s auth, headers and vars (what the requests inherit); `environments/<name>.bru` into profile `<name>`'s `[http]` part |
+| Bruno collection folder | a directory with `bruno.json` | folders, `.bru` requests (params, headers, JSON / text / XML / form / multipart / GraphQL bodies, bearer / basic / API-key / `inherit` auth, pre / post scripts, docs as notes), `collection.bru`'s and each `folder.bru`'s auth, headers and vars (what the requests inherit); `environments/<name>.bru` into profile `<name>`'s `[http]` part; a template `environments/<name>.example.bru` (or `-example` / `_example`) fills profile `<name>` instead (see below) |
 | A curl command | a file whose text starts with `curl` (what `kludge http import --curl` writes) | one request in the `curl` collection (made when missing), named `METHOD /path` |
 | Postman v2.1 export | a `.json` with `info.schema` | folders, requests (query in params, disabled rows kept), raw / urlencoded / formdata / GraphQL bodies, bearer / basic / API-key auth (inherited from a folder), pre-request / test scripts, the collection's `variable` list |
 | OpenAPI 3 (YAML or JSON) | `openapi:` | one request per operation, the first tag as folder, `{{baseUrl}}` (the first server, a collection var) + the path with `{id}` as `{{id}}`, query / header parameters with their example, the JSON example as body, bearer / basic / API-key security as `{{token}}` / `{{username}}` / `{{apiKey}}` |
@@ -160,7 +160,15 @@ from a shell) imports a collection; the format is detected:
 The collection gets the source's name (`name (2)` if taken). An
 environment's keys that the profile already has are **kept** (the
 import says how many, and how many had a different value); new keys
-are added, secret ones (`vars:secret`) empty. Bruno blocks kludge does
+are added, secret ones (`vars:secret`) empty. A **template
+environment** - `sandbox.example`, `sandbox-example`, `sandbox_example`
+- is not a profile of its own: it fills profile `sandbox`'s `[http]`
+part with the keys it lacks (empty values too, so they show up to be
+filled in), never overwriting one, after the real `sandbox`
+environment if the folder has both: `profile sandbox [http]: +2 from
+sandbox.example (template)`. A `sandbox.example` profile made by an
+earlier import is left alone - delete it in the Settings tab if you
+don't want it. Bruno blocks kludge does
 not map (`tests`, `assert`, `vars:pre-request`, other auth modes, ...)
 are kept in the request's notes, marked `[bru <block>] not imported`.
 Bruno scripts use Bruno's `bru` / `req` API: they are imported as the
@@ -887,7 +895,11 @@ cURL works both ways:
   any pane but the Collections tree (where `y` yanks the request).
 - **Paste** a `curl ...` command into the URL field (`e` on the URL,
   then your terminal's paste) and it fills the whole request instead of
-  landing in the URL.
+  landing in the URL. Any other paste into a single-line field (the URL,
+  a header or param cell, an auth field, a name prompt) takes its first
+  line; the body and script editors take it whole. The Profiles view's
+  grid takes `KEY=value` lines like `p` (see
+  [profiles.md](profiles.md#pasting-from-the-terminal)).
 - **`I`** from any pane but the Collections sidebar (where `I` imports
   a collection) imports one from the system clipboard.
 - **`kludge http import --curl '<command>'`** adds it to the `curl`

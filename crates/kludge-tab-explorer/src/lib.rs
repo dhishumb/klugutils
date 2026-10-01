@@ -657,6 +657,13 @@ impl ExplorerTab {
         frame.render_widget(Paragraph::new(line), area);
     }
 
+    /// A terminal paste into the create / rename prompt: its first line.
+    fn paste_into_prompt(&mut self, text: &str) {
+        if let Some(Prompt::Create(s) | Prompt::Rename { input: s, .. }) = self.prompt.as_mut() {
+            s.push_str(&kludge_tab_api::paste_line(text));
+        }
+    }
+
     fn handle_prompt_event(&mut self, key: &crossterm::event::KeyEvent) {
         let Some(prompt) = self.prompt.as_mut() else {
             return;
@@ -1044,6 +1051,10 @@ impl Tab for ExplorerTab {
             return;
         }
 
+        if let Event::Paste(text) = event {
+            self.paste_into_prompt(text);
+            return;
+        }
         let Event::Key(key) = event else { return };
         if !key.is_press() {
             return;

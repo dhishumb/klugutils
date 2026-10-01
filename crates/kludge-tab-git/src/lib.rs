@@ -2977,6 +2977,10 @@ impl Tab for GitTab {
     }
 
     fn handle_event(&mut self, event: &Event) {
+        if let Event::Paste(text) = event {
+            self.paste(event, text);
+            return;
+        }
         let Event::Key(key) = event else { return };
         if !key.is_press() {
             return;
@@ -4000,6 +4004,20 @@ impl GitTab {
     /// pristine template the finalize sees an empty body and aborts
     /// gracefully, so opening the modal and immediately `:q`-ing is safe.
     /// `Quit { force: true }` means `:q!` / `ZQ` — discard and clean up.
+    /// A terminal paste: the commit / PR body editor takes it whole; the
+    /// stash message and the review search take its first line.
+    fn paste(&mut self, event: &Event, text: &str) {
+        if self.body_modal.is_some() {
+            return self.handle_body_modal(event);
+        }
+        if let Some(ui) = self.review.as_mut() {
+            return ui.paste(text);
+        }
+        if let Some(StashMode::EnterMessage { buf }) = self.stashes.as_mut().map(|s| &mut s.mode) {
+            buf.push_str(&kludge_tab_api::paste_line(text));
+        }
+    }
+
     fn handle_body_modal(&mut self, event: &Event) {
         let Some(modal) = self.body_modal.as_mut() else { return };
         let outcome = modal.buffer.handle_event(event);

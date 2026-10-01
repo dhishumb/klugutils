@@ -29,6 +29,22 @@ code folding (`src/folds.rs`).
   `col`). Drained by the host so it can `open_or_focus` the
   target before placing the cursor.
 
+## Terminal paste (`Buffer::paste`)
+
+`Event::Paste` (bracketed paste: the whole text at once) is handled
+before any key logic: the `:` line and edtui's `/` search take its
+first line; normal **and** insert mode insert the whole text at the
+cursor, newlines included (vim's bracketed paste does this from normal
+mode too); visual mode and read-only buffers ignore it. It is one undo
+step: the insert is bracketed by `SwitchMode(Normal)` then
+`SwitchMode(Insert)` - entering insert from normal is where edtui takes
+its snapshot (`capture` is crate-private; `InsertChar` / `LineBreak`
+take none) - and the mode is restored after. edtui's own
+`PasteEventHandler` is not used: it overwrites the yank register
+(`state.clip`, the system clipboard here). Folds touching the cursor
+row open first; `text_rev` / `dirty` / `decor_dirty` move like any
+edit. Tests: `buffer::paste_tests`.
+
 ## Esc-to-close (host modals)
 
 `Buffer::handle_event_closing_on_esc` is `handle_event` for modals where

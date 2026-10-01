@@ -167,6 +167,12 @@ impl TerminalPane {
         if self.dead {
             return;
         }
+        if let Event::Paste(text) = event {
+            let bytes = paste_bytes(text, self.parser.screen().bracketed_paste());
+            let _ = self.writer.write_all(&bytes);
+            let _ = self.writer.flush();
+            return;
+        }
         let Event::Key(key) = event else { return };
         if !key.is_press() {
             return;
@@ -184,6 +190,18 @@ impl Drop for TerminalPane {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// What a paste writes to the pty: wrapped in the bracketed-paste
+/// markers when the program asked for them (a shell, vim), so it isn't
+/// run line by line; `\n` becomes `\r`, the Enter a terminal sends.
+fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let body = kludge_tab_api::paste_text(text).replace('\n', "\r");
+    if bracketed {
+        format!("\x1b[200~{body}\x1b[201~").into_bytes()
+    } else {
+        body.into_bytes()
     }
 }
 
@@ -257,6 +275,13 @@ fn key_to_bytes(code: KeyCode, mods: KeyModifiers) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_paste_reaches_the_pty_bracketed_when_the_program_asked() {
+        assert_eq!(paste_bytes("a\nb", false), b"a\rb");
+        assert_eq!(paste_bytes("a\r\nb", true), b"\x1b[200~a\rb\x1b[201~");
+    }
+
     use super::*;
 
     /// The pty's shell gets the session's child env: a value is set, an

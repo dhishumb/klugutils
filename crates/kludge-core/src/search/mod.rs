@@ -925,6 +925,22 @@ impl SearchModal {
         SearchKeyOutcome::Consumed
     }
 
+    /// A terminal paste: its first line extends the query (or the open
+    /// root / filter form's field).
+    pub fn paste(&mut self, text: &str) {
+        match self.overlay.as_mut() {
+            Some(Overlay::Root(f)) => f.paste(text),
+            Some(Overlay::Filter(f)) => f.paste(text),
+            None => {
+                let line = kludge_tab_api::paste_line(text);
+                if !line.is_empty() {
+                    self.query.push_str(&line);
+                    self.on_edit(Instant::now());
+                }
+            }
+        }
+    }
+
     /// True when `F2` would send the Ask to chat — drives the footer hint.
     pub fn can_send_to_chat(&self) -> bool {
         self.mode == SearchMode::Ask && ask::can_send_to_chat(&self.ask)

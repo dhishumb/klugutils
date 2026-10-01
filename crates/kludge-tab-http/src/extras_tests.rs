@@ -166,6 +166,9 @@ fn curl_both_ways() {
     t.start_edit(EditTarget::Url);
     t.handle_event(&Event::Paste("/more".into()));
     assert_eq!(t.url, "https://x.invalid/items/7/more");
+    // A single-line field keeps only a paste's first line.
+    t.handle_event(&Event::Paste("?q=1\nsecond line".into()));
+    assert_eq!(t.url, "https://x.invalid/items/7/more?q=1");
 
     // `kludge http import --curl` writes the command to a file and imports it.
     let dir = crate::import::scratch_dir("curl-import");

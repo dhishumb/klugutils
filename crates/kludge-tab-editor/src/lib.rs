@@ -2004,6 +2004,10 @@ impl Tab for EditorTab {
     }
 
     fn handle_event(&mut self, event: &Event) {
+        if let Event::Paste(text) = event {
+            self.paste(event, text);
+            return;
+        }
         let Event::Key(key) = event else { return };
         if !key.is_press() {
             return;
@@ -5148,6 +5152,34 @@ impl EditorTab {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// A terminal paste: the watch prompt or the tab's `:` line take its
+    /// first line; otherwise the active buffer gets it (which inserts it
+    /// in normal / insert mode). Pickers and the file tree ignore it.
+    fn paste(&mut self, event: &Event, text: &str) {
+        if self.dap_pane_focus == DapPaneFocus::Watches
+            && let Some(p) = self.dap_watch_prompt.as_mut()
+        {
+            p.buf.push_str(&kludge_tab_api::paste_line(text));
+            return;
+        }
+        if let Some(cmd) = self.command.as_mut() {
+            cmd.push_str(&kludge_tab_api::paste_line(text));
+            return;
+        }
+        let elsewhere = self.explorer_focused
+            || self.dap_picker.is_some()
+            || self.dap_exception_picker.is_some()
+            || !matches!(self.dap_pane_focus, DapPaneFocus::None);
+        if elsewhere {
+            return;
+        }
+        // A pending leader was a plain key after all.
+        self.leader_pending = false;
+        if let Some(buf) = self.active_buffer_mut() {
+            buf.handle_event(event);
         }
     }
 

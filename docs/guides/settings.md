@@ -83,7 +83,8 @@ The forms are small popups, 4-5 rows tall:
 ```
 
 Typing inserts, `Left` / `Right` / `Home` / `End` move, `Backspace`
-erases, a paste goes into the field, `Tab` / `S-Tab` change field,
+erases, a paste (your terminal's own) goes into the field - its first
+line, masked in a secret field -, `Tab` / `S-Tab` change field,
 `Enter` submits and `Esc` cancels (the document is left as it was). A
 refused input (an existing key, a bad name) keeps the form open with
 the reason in the status line.
@@ -202,6 +203,7 @@ saves, with history (`u`) like a document.
 | `a` / `Enter` / `d` | Add under the cursor's section (key + value form) / edit (one-field form) / delete (confirm) a var |
 | `zc` / `zo` / `za` | Fold the cursor's section |
 | `y` / `p` | Yank the real value / paste: one line into the value, `.env` lines add every pair (`added N, replaced M`) |
+| terminal paste | `KEY=value` lines (one or many) merge like `p` into the cursor's section; while a value is being edited, its first line goes into the value; in raw mode the whole text lands at the cursor. See [profiles.md](profiles.md#pasting-from-the-terminal) |
 | `V` | Select a range (`j` / `k`); then `y` yanks `KEY=value` lines, `d` deletes, `S` toggles secret, `v` reveals, `c` copies to another profile |
 | `S` / `v` | Toggle secret / reveal-hide the var |
 | `c` | Copy the var (or range) to another profile, into the same section (picker) |
@@ -216,7 +218,8 @@ saves, with history (`u`) like a document.
 `n` and `C` names are lowercase (profile names are case-insensitive),
 and a new or cloned profile gets the empty cloud keys in `[env]`
 (`AWS_REGION`, `CLOUD_USER`, `CLOUD_PASSWORD`, `CLOUD_ROLE`,
-`CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD`, `VALKEY_URL`). The Cloud tab's `e`
+`CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD`; Valkey connections are added in the
+Cloud tab, not here). The Cloud tab's `e`
 on a "not configured" screen opens the profile here, on its grid.
 
 `?` opens on **Here: <state>** - the tree, the config grid, a

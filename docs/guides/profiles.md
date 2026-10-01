@@ -14,8 +14,11 @@ they are stored and shown lowercase, so `QA` (typed, imported from a
 Bruno environment, given to `kludge profile`, or in `[profiles] active`)
 is `qa`. Every profile starts with the cloud keys in its `[env]` part,
 empty: `AWS_REGION`, `CLOUD_USER`, `CLOUD_PASSWORD` (secret),
-`CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD`, `VALKEY_URL` (see
-[cloud.md](cloud.md)) - fill them, or delete the ones you don't use. They live in kludge's
+`CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD` (see
+[cloud.md](cloud.md)) - fill them, or delete the ones you don't use.
+Valkey is not among them: its connections are added in the Cloud tab's
+Valkey view (`n`). The empty `VALKEY_URL` 3.18 seeded goes once at
+startup; one you set stays. They live in kludge's
 database (the `env/profiles` table), not in files, and are shared by the
 Settings tab and the HTTP tab.
 
@@ -176,6 +179,26 @@ the sidebar between Collections and Profiles.
 
 Relative `I` / `E` paths resolve in the directory the terminal was
 launched from; `~/` is your home.
+
+### Pasting from the terminal
+
+Your terminal's own paste (`Cmd+V`, middle click, a paste shortcut)
+works in every text input - kludge receives it as one paste, not as
+typed keys, so a pasted `q` or `i` is text, never a binding:
+
+- **A form field** (a value, a key, a name, a secret) takes the paste's
+  first line; a secret field stays masked as `*`s.
+- **On the grid itself** (focused, nothing being edited - `l` enters it
+  from the HTTP sidebar's list), `KEY=value` lines -
+  one or many - merge like `p` into the cursor's section (`[http]` or
+  `[env]`): `added N, replaced M | w to save`. Plain text that is not
+  `KEY=value` is refused rather than written over a value: `Enter`
+  edits a value, then paste.
+- **Raw `.env` mode** (`R`) inserts the whole text at the cursor, lines
+  intact, as one undo step.
+
+`p` (the clipboard) works as before; a terminal paste never touches the
+clipboard.
 
 ### Raw `.env` mode (`R`)
 

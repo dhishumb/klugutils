@@ -29,14 +29,15 @@ pub const MASK: &str = "********";
 /// once at startup for profiles that predate them). Empty means unset:
 /// the Cloud tab treats it as missing, and [`EnvProfile::child_env`]
 /// leaves an empty one out (inherit) rather than unsetting the variable.
-pub const CLOUD_SEED_KEYS: [&str; 7] = [
+/// No Valkey key: Valkey connections are managed in the Cloud tab (`n`),
+/// not as profile keys.
+pub const CLOUD_SEED_KEYS: [&str; 6] = [
     "AWS_REGION",
     "CLOUD_USER",
     "CLOUD_PASSWORD",
     "CLOUD_ROLE",
     "CLOUD_ACCOUNT",
     "CLOUD_LOGIN_CMD",
-    "VALKEY_URL",
 ];
 
 /// A profile name as stored and compared: trimmed and lowercased. Names

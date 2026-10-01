@@ -4,6 +4,48 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Pasting from the terminal works everywhere.** The client enables
+  bracketed paste, but the shell dropped every non-key event before any
+  tab saw it, so a paste went nowhere - secrets, `.env` blocks, URLs
+  alike. A paste now reaches whatever has the keys (never a built-in: a
+  pasted `q` is text). Single-line inputs take its first line (form
+  fields, masked secret fields too, the URL / header / auth fields, name
+  prompts, filters, the search / palette / help queries); multi-line
+  ones take it whole (raw `.env` and config raw mode, the body and
+  script editors, editor buffers, Notes, the commit / PR body, chat
+  input, the inline terminal - bracketed when the program asks). The
+  vim buffer inserts a paste in normal or insert mode at the cursor as
+  one undo step, and no longer touches the yank register.
+- **Bulk paste into a profile.** On the profile grid (Settings and the
+  HTTP Profiles view, `[http]` and `[env]` alike), a terminal paste of
+  `KEY=value` lines merges like `p` (`added N, replaced M`); while a
+  value is being edited, the paste goes into the value.
+
+### Changed
+
+- **Valkey connections are UI-managed.** `VALKEY_URL` is no longer a
+  seeded profile key; a one-time cleanup removes the empty one 3.18
+  seeded (a set value is never touched). The Valkey view lists
+  connections in two sections - `[aws]` (host only, the token signed
+  with the profile's cloud credentials) and `[manual]` (credentials in
+  the URL); `n` asks which (prefilled from the cursor, inferred from
+  the URL when left empty). The legacy `profile` entry shows only when
+  the profile sets `VALKEY_URL` / `VALKEY_HOST`, under its section. The
+  "not configured" screen and `kludge cloud check` point at `n` /
+  `kludge cloud valkey add <name> <url> --aws|--manual` (`--url` kept
+  as an alias; no flag = the URL decides).
+- **Bruno template environments fold into their base profile.**
+  `environments/sandbox.example.bru` (and `-example` / `_example`) no
+  longer makes a `sandbox.example` profile: it fills `sandbox`'s
+  `[http]` part with the keys it lacks (empty values too), never
+  overwriting one, after the real environment - `profile sandbox
+  [http]: +N from sandbox.example (template)`. Existing
+  `*.example` profiles are left alone.
+
 ## [3.18.0] — 2026-10-01
 
 ### Added

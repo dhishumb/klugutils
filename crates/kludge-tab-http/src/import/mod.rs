@@ -16,7 +16,10 @@
 //! Bruno environments (`environments/<name>.bru`) go into the `http`
 //! part of the same-named profile ([`merge_envs`]): keys the profile
 //! already has are kept (the log says how many), so a secret filled in
-//! kludge is never blanked by the file's empty one.
+//! kludge is never blanked by the file's empty one. A template
+//! environment (`<base>.example` / `-example` / `_example`) is no
+//! profile of its own: it fills the keys `<base>` lacks (empty values
+//! too, so they show up to be filled in) and never overwrites one.
 
 pub mod bruno;
 pub mod openapi;
@@ -417,13 +420,28 @@ pub fn remove_collection(kv: &dyn KvStore, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The profile a template environment fills: `sandbox.example`,
+/// `sandbox-example` and `sandbox_example` (any case) are templates of
+/// `sandbox`. `None` for an ordinary environment.
+pub fn template_base(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let base = [".example", "-example", "_example"]
+        .iter()
+        .find_map(|suf| lower.strip_suffix(suf))?;
+    (!base.is_empty()).then(|| base.to_string())
+}
+
 /// Merge imported environments into the `http` part of the same-named
 /// profiles (created when missing). A key the profile already has is
 /// kept, never overwritten; the returned lines count what was added and
-/// what was kept.
+/// what was kept. A template environment ([`template_base`]) merges into
+/// its base profile the same way, after every ordinary one, so the real
+/// environment's values land first.
 pub fn merge_envs(store: &EnvStore, envs: &[ImportedEnv]) -> Vec<String> {
     let mut lines = Vec::new();
-    for e in envs {
+    let (templates, plain): (Vec<&ImportedEnv>, Vec<&ImportedEnv>) =
+        envs.iter().partition(|e| template_base(&e.name).is_some());
+    for e in plain {
         if !is_valid_profile_name(&e.name) {
             lines.push(format!(
                 "environment `{}` skipped: not a valid profile name (letters, digits, - _ .)",
@@ -488,7 +506,59 @@ pub fn merge_envs(store: &EnvStore, envs: &[ImportedEnv]) -> Vec<String> {
         }
         lines.push(line);
     }
+    for e in templates {
+        let Some(base) = template_base(&e.name) else {
+            continue;
+        };
+        lines.push(merge_template(store, &base, e));
+    }
     lines
+}
+
+/// One template environment into profile `base` (created when missing):
+/// the keys it lacks, with the template's values (empty included).
+fn merge_template(store: &EnvStore, base: &str, e: &ImportedEnv) -> String {
+    if !is_valid_profile_name(base) {
+        return format!(
+            "template environment `{}` skipped: `{base}` is not a valid profile name",
+            e.name
+        );
+    }
+    let (mut p, created) = match store.load(base) {
+        Ok(Some(p)) => (p, false),
+        Ok(None) => (EnvProfile::new_seeded(base), true),
+        Err(err) => return format!("template environment `{}` skipped: {err}", e.name),
+    };
+    let (mut added, mut kept) = (0usize, 0usize);
+    let pairs = e.vars.iter().map(|(k, v)| (k, v.as_str(), false));
+    let secrets = e.secrets.iter().map(|k| (k, "", true));
+    for (k, v, secret) in pairs.chain(secrets) {
+        if p.get(Section::Http, k).is_some() {
+            kept += 1;
+        } else {
+            p.http.push(EnvVar {
+                key: k.clone(),
+                value: v.to_string(),
+                secret,
+            });
+            added += 1;
+        }
+    }
+    if (added > 0 || created)
+        && let Err(err) = store.save(&p)
+    {
+        return format!("profile `{}` not saved: {err}", p.name);
+    }
+    let mut line = format!(
+        "profile {}{} [http]: +{added} from {} (template)",
+        p.name,
+        if created { " (new)" } else { "" },
+        e.name
+    );
+    if kept > 0 {
+        line.push_str(&format!(", {kept} kept (already set)"));
+    }
+    line
 }
 
 /// Fold a fresh read of a linked folder into the stored collection `old`.

@@ -276,6 +276,25 @@ impl HttpTab {
                 .is_some_and(ProfileGrid::captures_input)
     }
 
+    /// A terminal paste for the Profiles view: into the grid's open form,
+    /// or (grid focused, nothing open) merged like `p`. `true` when it
+    /// was ours.
+    pub(crate) fn profiles_paste(&mut self, text: &str) -> bool {
+        let popup = self.prof_grid.as_ref().is_some_and(ProfileGrid::has_popup);
+        let on_grid = self.focused == Pane::Sidebar
+            && self.side_view == SideView::Profiles
+            && self.prof_focus == ProfFocus::Grid;
+        if !(popup || on_grid) {
+            return false;
+        }
+        let Some(g) = self.prof_grid.as_mut() else {
+            return false;
+        };
+        g.handle_paste(text);
+        self.take_grid_note();
+        true
+    }
+
     fn take_grid_note(&mut self) {
         if let Some((msg, err)) = self.prof_grid.as_mut().and_then(ProfileGrid::take_note) {
             let kind = if err {

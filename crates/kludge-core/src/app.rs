@@ -1594,6 +1594,9 @@ impl App {
     }
 
     fn handle_event_inner(&mut self, evt: &Event) {
+        if let Event::Paste(text) = evt {
+            return self.handle_paste(evt, text);
+        }
         let Event::Key(key) = evt else { return };
         if !key.is_press() {
             return;
@@ -1844,6 +1847,58 @@ impl App {
             }
             _ => self.keymap_or_tab(key, evt),
         }
+    }
+
+    /// A terminal paste (`Event::Paste`: the client enables bracketed
+    /// paste). It goes to whatever has the keys — the same precedence as
+    /// [`App::handle_event_inner`] — and never to a built-in: a paste is
+    /// text, not a binding. The tab gets it whether or not it captures
+    /// input; each input decides what a paste means to it.
+    fn handle_paste(&mut self, evt: &Event, text: &str) {
+        if self.process_open {
+            self.process_view.paste(text);
+            return;
+        }
+        if let Some(help) = self.help.as_mut() {
+            help.paste_query(text);
+            return;
+        }
+        if let Some(state) = self.palette.as_mut() {
+            if !state.confirm_end {
+                state.query.push_str(&kludge_tab_api::paste_line(text));
+                state.update_filter();
+            }
+            return;
+        }
+        if let Some(search) = self.search.as_mut() {
+            search.paste(text);
+            return;
+        }
+        // The profile picker has no text input.
+        if self.profile_picker.is_some() {
+            return;
+        }
+        if self.term_focused {
+            if let Some(term) = self.terminal.as_mut() {
+                term.handle_event(evt);
+            }
+            return;
+        }
+        if self.chat_focused {
+            let active = self.active;
+            let tabs = &self.tabs;
+            self.chat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handle_event(evt, || tabs[active].chat_context(), &mut self.chat_view);
+            return;
+        }
+        // A pending leader was the tab's own key after all, as with any
+        // non-chord key.
+        if std::mem::take(&mut self.leader_pending) && !std::mem::take(&mut self.leader_synthetic) {
+            self.replay_leader_to_tab();
+        }
+        self.tabs[self.active].handle_event(evt);
     }
 
     /// No built-in matched. Try the user keymap (additive only —
@@ -4399,21 +4454,22 @@ mod glyph_guard_tests {
             assert!(screen_text(&buf).contains("add a Valkey connection"));
             out.push(("cloud:valkey-conn-form".into(), buf));
             press(&mut app, KeyCode::Enter, NONE);
-            let buf = settle(&mut app, 3, |t| t.contains("guard-cache  url"));
+            let buf = settle(&mut app, 3, |t| t.contains("guard-cache  redis"));
             assert!(
-                screen_text(&buf).contains("guard-cache  url"),
+                screen_text(&buf).contains("guard-cache  redis"),
                 "{}",
                 screen_text(&buf)
             );
             out.push(("cloud:valkey-connections".into(), buf));
+            // Rows: [aws], [manual], profile, guard-cache.
             press(&mut app, KeyCode::Char('g'), NONE);
-            press(&mut app, KeyCode::Char('j'), NONE);
+            type_str(&mut app, "jjj");
             press(&mut app, KeyCode::Char('d'), NONE);
             let buf = snapshot(&mut app, W, H);
             assert!(screen_text(&buf).contains("remove Valkey connection guard-cache?"));
             out.push(("cloud:valkey-conn-delete-confirm".into(), buf));
             press(&mut app, KeyCode::Char('y'), NONE);
-            let _ = settle(&mut app, 3, |t| !t.contains("guard-cache  url"));
+            let _ = settle(&mut app, 3, |t| !t.contains("guard-cache  redis"));
             for (name, buf) in out
                 .iter()
                 .filter(|(n, _)| n.starts_with("cloud:valkey-conn"))
@@ -6636,5 +6692,100 @@ mod picker_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A terminal paste (`Event::Paste`) reaches whatever has the keys. The
+/// shell used to drop every non-key event on the floor, so no tab ever
+/// saw a paste.
+#[cfg(test)]
+mod paste_tests {
+    use super::test_support::*;
+    use super::*;
+
+    /// Records every paste it is handed (and every key, as its code).
+    struct Probe {
+        seen: Arc<Mutex<Vec<String>>>,
+        captures: bool,
+    }
+
+    impl Tab for Probe {
+        fn name(&self) -> &str {
+            "Probe"
+        }
+        fn render(&mut self, _: &mut Frame, _: Rect) {}
+        fn handle_event(&mut self, e: &Event) {
+            let s = match e {
+                Event::Paste(t) => format!("paste:{t}"),
+                Event::Key(k) => format!("key:{:?}", k.code),
+                _ => return,
+            };
+            self.seen.lock().unwrap().push(s);
+        }
+        fn captures_input(&self) -> bool {
+            self.captures
+        }
+    }
+
+    fn app_with_probe(captures: bool) -> (App, Arc<Mutex<Vec<String>>>) {
+        let dir = crate::search::test_dir("paste");
+        let mut app = test_app(test_services(), dir);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        app.tabs.push(Box::new(Probe {
+            seen: seen.clone(),
+            captures,
+        }));
+        app.active = app.tabs.len() - 1;
+        (app, seen)
+    }
+
+    #[test]
+    fn a_paste_reaches_the_active_tab_whether_or_not_it_captures_input() {
+        for captures in [false, true] {
+            let (mut app, seen) = app_with_probe(captures);
+            app.handle_event(&Event::Paste("API_KEY=abc\nq".into()));
+            assert_eq!(*seen.lock().unwrap(), vec!["paste:API_KEY=abc\nq"]);
+            assert!(!app.quit, "a pasted `q` is text, not the quit key");
+        }
+    }
+
+    #[test]
+    fn a_paste_with_the_leader_pending_replays_the_leader_first() {
+        let (mut app, seen) = app_with_probe(false);
+        let leader = app.leader;
+        press(&mut app, KeyCode::Char(leader), KeyModifiers::NONE);
+        assert!(app.leader_pending);
+        app.handle_event(&Event::Paste("x".into()));
+        assert!(!app.leader_pending);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![format!("key:Char({leader:?})"), "paste:x".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_paste_into_chat_keeps_every_line() {
+        let (mut app, seen) = app_with_probe(false);
+        app.focus_chat();
+        app.handle_event(&Event::Paste("line one\r\nline two".into()));
+        assert_eq!(app.chat_view.input(), "line one\nline two");
+        assert!(seen.lock().unwrap().is_empty(), "the tab never saw it");
+    }
+
+    #[test]
+    fn a_paste_into_the_search_and_palette_queries_takes_the_first_line() {
+        let (mut app, seen) = app_with_probe(false);
+        app.open_search(SearchMode::Files, None, None);
+        app.handle_event(&Event::Paste("needle\nsecond".into()));
+        assert_eq!(app.search.as_ref().unwrap().query, "needle");
+        app.search = None;
+        app.open_palette();
+        app.handle_event(&Event::Paste("help\nx".into()));
+        assert_eq!(app.palette.as_ref().unwrap().query, "help");
+        app.palette = None;
+        app.open_help();
+        app.handle_event(&Event::Paste("chat".into()));
+        assert_eq!(app.help.as_ref().unwrap().query, "chat");
+        assert!(seen.lock().unwrap().is_empty());
     }
 }

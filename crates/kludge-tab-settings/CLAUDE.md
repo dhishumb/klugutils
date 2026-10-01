@@ -102,6 +102,15 @@ tables are rebuilt without document positions (`fresh`) so they print
 after their parent. Returns `PasteCounts { keys, replaced }` ->
 `pasted: N keys (M replaced) under [t] | w to save`.
 
+## Terminal paste
+
+`Event::Paste` (`handle_event`): the filter line and forms take the
+first line; `Raw` / `EnvRaw` hand it to the vim buffer (whole text, one
+undo step); on `Mode::Grid` with a profile loaded it goes to
+`ProfileGrid::handle_paste` when the grid side is focused or a popup is
+up (`KEY=value` lines merge like `p`), then `take_grid_note` (now
+`pub(crate)` in `env.rs`). Test: `a_terminal_paste_merges_on_the_grid_and_lands_whole_in_raw_mode`.
+
 ## The compact forms
 
 `Mode::Form { kind: FormKind, form: kludge_tab_api::Form }` over the

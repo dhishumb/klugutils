@@ -47,6 +47,15 @@ impl ProcessView {
         }
     }
 
+    /// A terminal paste: its first line extends the process search while
+    /// the `/` prompt is up.
+    pub fn paste(&mut self, text: &str) {
+        if self.search_active {
+            self.search.push_str(&kludge_tab_api::paste_line(text));
+            self.selected = 0;
+        }
+    }
+
     pub fn handle_event(
         &mut self,
         event: &Event,

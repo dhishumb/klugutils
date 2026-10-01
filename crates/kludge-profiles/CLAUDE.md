@@ -29,7 +29,8 @@ lancedb). Deps: `serde`, `serde_json` (cookies are opaque JSON),
   every name it is given; the profile grid's `n` / `C` forms emit
   lowercase.
 - **Cloud keys.** `CLOUD_SEED_KEYS` = `AWS_REGION CLOUD_USER
-  CLOUD_PASSWORD CLOUD_ROLE CLOUD_ACCOUNT CLOUD_LOGIN_CMD VALKEY_URL`.
+  CLOUD_PASSWORD CLOUD_ROLE CLOUD_ACCOUNT CLOUD_LOGIN_CMD` (no Valkey
+  key since v3.18.x: Valkey connections are the Cloud tab's).
   `EnvProfile::new_seeded(name)` = `new` + `ensure_cloud_keys()`, which
   adds each one missing from both parts to `env`, empty (the password
   one secret by `is_secret_key`), and returns how many. The seed, the

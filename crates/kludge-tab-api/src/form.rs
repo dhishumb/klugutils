@@ -194,14 +194,7 @@ impl Form {
     /// A paste: its first line goes into the focused field at the cursor
     /// (a tab becomes a space, other control characters are dropped).
     pub fn paste(&mut self, text: &str) {
-        let line: String = text
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .map(|c| if c == '\t' { ' ' } else { c })
-            .filter(|c| !c.is_control())
-            .collect();
+        let line = crate::paste::paste_line(text);
         if let Some(f) = self.fields.get_mut(self.focus) {
             f.insert(&line);
         }
@@ -386,6 +379,28 @@ mod tests {
         assert!(draw(&s, 60, 7).contains("hunter2"));
         let hidden = Form::new("edit", "set").masked_field("value", "abc");
         assert!(!draw(&hidden, 60, 6).contains("abc"));
+    }
+
+    #[test]
+    fn a_paste_lands_in_the_focused_field_first_line_only() {
+        let mut f = Form::new("add", "add").field("key", "").field("value", "");
+        f.paste("API_URL\nsecond line");
+        assert_eq!((f.value(0), f.value(1)), ("API_URL", ""));
+        f.handle_key(&key(KeyCode::Tab));
+        f.paste("https://x.invalid\r\n");
+        assert_eq!(f.value(1), "https://x.invalid");
+    }
+
+    #[test]
+    fn a_paste_into_a_masked_field_is_kept_and_stays_hidden() {
+        let mut f = Form::new("edit", "set").masked_field("value", "");
+        f.paste("s3cr3t-token\ntrailing");
+        assert_eq!(f.value(0), "s3cr3t-token");
+        let text = draw(&f, 60, 6);
+        assert!(
+            !text.contains("s3cr3t") && text.contains("************"),
+            "{text}"
+        );
     }
 
     #[test]
