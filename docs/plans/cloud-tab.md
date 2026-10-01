@@ -57,6 +57,40 @@ details and the views' features are filled in with the user.
   cursors and credential cache, poll-vs-render, addon crate behind
   `tab-cloud` (default-on), no dependency on other tab crates.
 
+## Design (views — second run)
+
+- **Three panes in every view**: left = the top-level list (S3 buckets,
+  DynamoDB tables, Valkey key namespaces / SCAN pattern), middle = the
+  drill-down (S3 prefixes and objects under the bucket, Dynamo items
+  from a scan or query, Valkey keys matching the pattern with type and
+  TTL), right = the detail (object body, item JSON, key value). `[` /
+  `]` move between panes, arrows and `h j k l` move within; `Enter`
+  drills in, `h`/`Backspace` steps back up.
+- **Search string at every level.** `/` filters the focused list
+  (buckets or tables by name, prefixes/objects by key, items by any
+  attribute text, Valkey keys by `SCAN MATCH` pattern), live as you
+  type; `n`/`N` step through matches in the detail. Valkey additionally
+  gets value search: `?` scans values of the listed keys (bounded, on a
+  worker, with a count and a cancel).
+- **Detail is the HTTP response viewer**: pretty JSON with folds, `/`
+  search, `V`+`y` / `Y` copy, `f` full size, `.` JSON path filter;
+  S3 objects: text/JSON shown directly, binary shows headers and size,
+  range reads for large objects; Dynamo items: attribute-typed JSON
+  (`{"S": ..}` unwrapped to plain JSON for reading, raw with `r`).
+- **Export** (`s` in any pane, path form): the current object body;
+  the selected item or every item in the current scan/query as JSON
+  lines or CSV (prompted); the listed Valkey keys as JSON (`{key, type,
+  ttl, value}`) or the one key's value; a bucket prefix listing as CSV.
+  Writes go on a worker with progress and never overwrite without a
+  confirm.
+- **Pagination**: S3 continuation tokens, Dynamo `LastEvaluatedKey` and
+  Valkey SCAN cursors drive "load more" on reaching the end of the
+  middle pane (`G` keeps loading); counts show `200 of ?`.
+- **Performance**: every list is windowed; scans run on workers,
+  merged in `poll`, cancellable with `Esc`; detail bodies > 1 MB are
+  windowed like the HTTP response view; nothing runs per keystroke
+  except the local list filter.
+
 ## Files
 
 - `crates/kludge-tab-cloud/` (new): `auth/{mod,sigv4,static_keys,
@@ -85,6 +119,21 @@ details and the views' features are filled in with the user.
 Binary size delta ≤ 1.5 MB; server start unchanged; opening the tab
 with mocks under 5 ms; listing a 10k-key mock SCAN windowed at ≤ 1 ms
 per frame.
+
+## Tests (views)
+
+8. Three-pane navigation per view with mocks: `[`/`]`, `Enter` drills,
+   `Backspace` returns, cursor and scroll preserved per pane.
+9. `/` filters each level; Valkey `?` value search returns only
+   matching keys and is cancellable.
+10. Detail: JSON item/object folds and searches; Dynamo attribute types
+    unwrap and `r` shows raw.
+11. Export: object body, items as JSON lines and CSV, keys as JSON;
+    refuses to overwrite without confirm.
+12. Pagination: a 2,500-item mock scan loads in pages on `G`; counts
+    read `1000 of ?` then `2500`.
+13. Glyph guards for every pane state; probes: list filter ≤ 1 ms per
+    keystroke on 10k entries, 2 MB object detail opens < 50 ms.
 
 ## Builder brief
 
