@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.17.0] — 2026-10-01
 
 ### Added
 
@@ -43,6 +43,11 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 - The HTTP tab's response model and JSON helpers moved to
   `kludge-buffer` (`json`, `json_view`), shared with the Cloud tab's
   detail. No behaviour change.
+
+### Upgrading
+
+Pull, check out `v3.17.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`.
 
 ## [3.16.0] — 2026-09-30
 
