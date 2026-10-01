@@ -1068,6 +1068,7 @@ impl Buffer {
                 self.editor.execute(JoinLines { spaces, count });
             }
             Command::Z(c) => self.z_command(c),
+            Command::FoldEdge { end } => self.fold_edge(end),
             Command::Dot { count } => self.repeat_last_change(count),
         }
     }
@@ -1322,7 +1323,7 @@ impl Buffer {
                 self.editor.set_viewport_offset(x, top);
                 return;
             }
-            'a' | 'o' | 'c' | 'R' | 'M' | 'j' | 'k' if !self.fold.enabled => {
+            'a' | 'o' | 'c' | 'v' | 'R' | 'M' | 'j' | 'k' | 'J' | 'K' if !self.fold.enabled => {
                 self.set_status_info("folding is off in this editor");
                 return;
             }
@@ -1361,14 +1362,32 @@ impl Buffer {
             },
             'R' => st.open_all(),
             'M' => st.close_all(),
-            'j' => {
-                if let Some(r) = st.next_start(row) {
-                    self.editor.cursor = Index2::new(r, 0);
+            // Every fold is closed? Still one keystroke per header: the
+            // hops only land on headers that are on screen.
+            'v' => {
+                // Open every fold the cursor is in, its own header's too.
+                if !st.open_touching(row, row) {
+                    self.status = Some(("no closed fold at cursor".into(), StatusKind::Info));
                 }
             }
-            'k' => {
-                if let Some(r) = st.prev_end(row) {
-                    self.editor.cursor = Index2::new(r, 0);
+            'j' | 'k' | 'J' | 'K' => {
+                let closed_only = c.is_uppercase();
+                let next = if c.eq_ignore_ascii_case(&'j') {
+                    st.next_header(row, closed_only)
+                } else {
+                    st.prev_header(row, closed_only)
+                };
+                match next {
+                    Some(r) => self.editor.cursor = Index2::new(r, 0),
+                    None => {
+                        let what = if closed_only { "closed fold" } else { "fold" };
+                        let dir = if c.eq_ignore_ascii_case(&'j') {
+                            "below"
+                        } else {
+                            "above"
+                        };
+                        self.status = Some((format!("no {what} {dir}"), StatusKind::Info));
+                    }
                 }
             }
             // Anything else just cancels the chord.
@@ -1379,6 +1398,33 @@ impl Buffer {
         let r = self.editor.cursor.row;
         if self.editor.hidden.is_hidden(r) {
             self.editor.cursor = Index2::new(self.editor.hidden.snap(r), 0);
+        }
+    }
+
+    /// `]z` / `[z`: to the last line / the header of the innermost open
+    /// fold around the cursor.
+    fn fold_edge(&mut self, end: bool) {
+        if !self.fold.enabled {
+            self.set_status_info("folding is off in this editor");
+            return;
+        }
+        let row = self.editor.cursor.row;
+        let st = &self.fold.state;
+        let to = if end {
+            st.open_fold_end(row)
+        } else {
+            st.open_fold_start(row)
+        };
+        match to {
+            Some(r) => {
+                self.editor.cursor = Index2::new(r, 0);
+                // An open fold's last line can still sit in a closed
+                // inner fold; snap like any other motion.
+                if self.editor.hidden.is_hidden(r) {
+                    self.editor.cursor = Index2::new(self.editor.hidden.snap(r), 0);
+                }
+            }
+            None => self.status = Some(("no open fold at cursor".into(), StatusKind::Info)),
         }
     }
 
@@ -3663,6 +3709,102 @@ mod vim_fold_tests {
             matches!(out, EditOutcome::Continue),
             "Esc cancels `z`, doesn't close"
         );
+        assert!(!b.has_pending_input());
+    }
+
+    /// Five top-level folds (headers 0, 3, 6, 10, 13); the third nests a
+    /// fold of its own (header 7).
+    const FIVE: &str =
+        "f0:\n  a\n  b\nf1:\n  a\n  b\nf2:\n  g:\n    x\n  c\nf4:\n  a\n  b\nf5:\n  a\n  b";
+
+    #[test]
+    fn zj_and_zk_hop_header_to_header_with_everything_closed() {
+        let (mut b, _) = folded(FIVE);
+        let headers: Vec<usize> = b.folds().ranges.iter().map(|r| r.start).collect();
+        assert_eq!(headers, vec![0, 3, 6, 7, 10, 13], "{:?}", b.folds().ranges);
+        feed(&mut b, "zMgg");
+        let mut seen = vec![cur(&b).0];
+        for _ in 0..4 {
+            feed(&mut b, "zj");
+            seen.push(cur(&b).0);
+        }
+        // The nested header (7) is inside a closed fold: not on screen, skipped.
+        assert_eq!(seen, vec![0, 3, 6, 10, 13]);
+        feed(&mut b, "zj");
+        assert_eq!(cur(&b).0, 13, "no fold below: stays");
+        assert_eq!(
+            b.status.as_ref().map(|s| s.0.as_str()),
+            Some("no fold below")
+        );
+        for want in [10, 6, 3, 0] {
+            feed(&mut b, "zk");
+            assert_eq!(cur(&b).0, want);
+        }
+        // Open the third fold: now its nested header is a stop too.
+        feed(&mut b, "zjzjzv");
+        assert_eq!(cur(&b).0, 6);
+        assert!(
+            !b.folds().is_closed(6),
+            "zv opened the fold under the cursor"
+        );
+        feed(&mut b, "zj");
+        assert_eq!(cur(&b).0, 7, "nested header, now visible");
+        feed(&mut b, "zj");
+        assert_eq!(cur(&b).0, 10);
+    }
+
+    #[test]
+    fn capital_zj_zk_skip_open_folds() {
+        let (mut b, _) = folded(FIVE);
+        feed(&mut b, "zMgg");
+        // Open folds 3 and 10.
+        at(&mut b, 3, 0);
+        feed(&mut b, "zo");
+        at(&mut b, 10, 0);
+        feed(&mut b, "zo");
+        at(&mut b, 0, 0);
+        feed(&mut b, "zJ");
+        assert_eq!(cur(&b).0, 6, "skips open fold 3");
+        feed(&mut b, "zJ");
+        assert_eq!(cur(&b).0, 13, "skips open fold 10 (and hidden 7)");
+        feed(&mut b, "zK");
+        assert_eq!(cur(&b).0, 6);
+        feed(&mut b, "zK");
+        assert_eq!(cur(&b).0, 0);
+        feed(&mut b, "zK");
+        assert_eq!(
+            b.status.as_ref().map(|s| s.0.as_str()),
+            Some("no closed fold above")
+        );
+    }
+
+    #[test]
+    fn bracket_z_lands_on_the_edges_of_the_current_fold() {
+        let (mut b, _) = folded(FIVE);
+        // Inside fold 6..=9, in its nested fold 7..=8.
+        at(&mut b, 8, 2);
+        feed(&mut b, "]z");
+        assert_eq!(cur(&b).0, 9, "8 ends the inner fold, so the outer end");
+        at(&mut b, 4, 0);
+        feed(&mut b, "]z");
+        assert_eq!(cur(&b), (5, 0), "last line of fold 3..=5");
+        feed(&mut b, "[z");
+        assert_eq!(cur(&b).0, 3, "its header");
+        at(&mut b, 8, 0);
+        feed(&mut b, "[z");
+        assert_eq!(cur(&b).0, 7, "innermost header first");
+        // A closed fold isn't "current": `]z` on a closed header uses
+        // the open fold around it, or says there is none.
+        feed(&mut b, "zMgg");
+        feed(&mut b, "]z");
+        assert_eq!(cur(&b).0, 0);
+        assert_eq!(
+            b.status.as_ref().map(|s| s.0.as_str()),
+            Some("no open fold at cursor")
+        );
+        // `]` then anything else is cancelled, and deletes nothing.
+        feed(&mut b, "]x");
+        assert_eq!(b.text(), FIVE);
         assert!(!b.has_pending_input());
     }
 

@@ -22,7 +22,11 @@ use kludge_agents::{AgentEvent, AgentRegistry, UserMsg, index::Hit, index::Index
 use kludge_config::{AgentConfig, Config};
 use kludge_tab_api::SessionCtx;
 
-use super::semantic::{canonical_root, embedding_error, filter_to_root, no_index_message};
+use kludge_agents::index::{canonical_root, is_under};
+
+use super::semantic::{
+    SemFilters, embedding_error, filter_to_root, hit_filter, no_index_message, unavailable,
+};
 
 /// Most sources put in front of the agent.
 pub const ASK_HITS: usize = 8;
@@ -89,8 +93,12 @@ pub enum AskMsg {
     Token(String),
     Done,
     Error(String),
-    /// A degraded state (no index, no agent) — shown instead of an answer.
+    /// A degraded state (no agent, no embedder) — shown instead of an
+    /// answer.
     Degraded(String),
+    /// Nothing indexed covers the root — shown instead of an answer;
+    /// `i` indexes it.
+    NoIndex(String),
 }
 
 /// A running Ask. Dropping it (the modal closed, or a new question was
@@ -116,8 +124,14 @@ pub struct AskDeps {
     pub ctx: SessionCtx,
 }
 
-/// Retrieve, prompt and stream an answer for `question` on a std thread.
-pub fn spawn_ask(deps: AskDeps, root: std::path::PathBuf, question: String) -> AskJob {
+/// Retrieve (filtered by `filters`), prompt and stream an answer for
+/// `question` (filter tokens already parsed out) on a std thread.
+pub fn spawn_ask(
+    deps: AskDeps,
+    root: std::path::PathBuf,
+    question: String,
+    filters: SemFilters,
+) -> AskJob {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
@@ -129,9 +143,13 @@ pub fn spawn_ask(deps: AskDeps, root: std::path::PathBuf, question: String) -> A
         if tx.send(AskMsg::Agent(agent.name.clone())).is_err() {
             return;
         }
-        let hits = match retrieve(&deps, &root, &question) {
+        let hits = match retrieve(&deps, &root, &question, &filters) {
             Ok(h) => h,
-            Err(msg) => {
+            Err(Retrieval::NoIndex(msg)) => {
+                let _ = tx.send(AskMsg::NoIndex(msg));
+                return;
+            }
+            Err(Retrieval::Failed(msg)) => {
                 let _ = tx.send(AskMsg::Degraded(msg));
                 return;
             }
@@ -153,19 +171,42 @@ pub fn spawn_ask(deps: AskDeps, root: std::path::PathBuf, question: String) -> A
     AskJob { rx, cancel }
 }
 
-fn retrieve(deps: &AskDeps, root: &Path, question: &str) -> Result<Vec<Hit>, String> {
-    if deps.index.chunk_count() == 0 {
-        return Err(no_index_message(root));
+/// Why retrieval produced nothing to answer from.
+enum Retrieval {
+    NoIndex(String),
+    Failed(String),
+}
+
+fn retrieve(
+    deps: &AskDeps,
+    root: &Path,
+    question: &str,
+    filters: &SemFilters,
+) -> Result<Vec<Hit>, Retrieval> {
+    if let Some(msg) = unavailable(&deps.index) {
+        return Err(Retrieval::Failed(msg));
     }
+    let canon = canonical_root(root);
+    if deps.index.covering_root(&canon).is_none() {
+        return Err(Retrieval::NoIndex(no_index_message(root)));
+    }
+    let accept = hit_filter(&canon, filters);
     let res = if deps.config.coder.multihop_retrieval {
-        deps.index.search_multihop(question, ASK_FETCH)
+        deps.index
+            .search_multihop(question, ASK_FETCH)
+            .map(|hits| filter_to_root(hits, &canon, ASK_HITS, &*accept))
     } else {
-        deps.index.search(question, ASK_FETCH)
+        deps.index
+            .search_where(question, ASK_HITS, ASK_FETCH, &|h| {
+                is_under(&h.abs_path(), &canon) && accept(h)
+            })
     };
-    let hits = res.map_err(|e| embedding_error(&e))?;
-    let kept = filter_to_root(hits, &canonical_root(root), ASK_HITS);
+    let kept = res.map_err(|e| Retrieval::Failed(embedding_error(&e)))?;
     if kept.is_empty() {
-        return Err(no_index_message(root));
+        return Err(Retrieval::Failed(format!(
+            "no indexed sources under {} match",
+            root.display()
+        )));
     }
     Ok(kept)
 }
@@ -275,6 +316,8 @@ pub struct AskState {
     pub answer: String,
     /// A degraded-state line (no index / no agent), shown in the results.
     pub message: Option<String>,
+    /// `message` is the no-index line: `i` indexes the root.
+    pub no_index: bool,
     pub status: AskStatus,
     pub job: Option<AskJob>,
     pub started: Option<Instant>,
@@ -289,6 +332,7 @@ impl Default for AskState {
             sources: Vec::new(),
             answer: String::new(),
             message: None,
+            no_index: false,
             status: AskStatus::Idle,
             job: None,
             started: None,
@@ -324,6 +368,11 @@ impl AskState {
             AskMsg::Error(e) => self.finish(AskStatus::Failed(e)),
             AskMsg::Degraded(m) => {
                 self.message = Some(m);
+                self.finish(AskStatus::Done);
+            }
+            AskMsg::NoIndex(m) => {
+                self.message = Some(m);
+                self.no_index = true;
                 self.finish(AskStatus::Done);
             }
         }

@@ -43,7 +43,7 @@ use crate::{
     keymaps::{Action, KeyMap},
     palette::{self, PaletteKind, PaletteState},
     process_view::{ProcessOutcome, ProcessView},
-    search::{OpenTarget, SearchDeps, SearchKeyOutcome, SearchModal},
+    search::{OpenTarget, SearchDeps, SearchKeyOutcome, SearchModal, SearchSession},
     sysmon::SysMonitor,
     term::TerminalPane,
     whichkey::WhichKey,
@@ -144,6 +144,9 @@ pub struct App {
     /// The workspace search modal. `Some` while open; per session, like
     /// every other overlay — results answer "for whom?".
     search: Option<SearchModal>,
+    /// What the search modal remembers between opens in this session:
+    /// recent roots (`F6`) and the filter form (`F7`).
+    search_session: SearchSession,
     /// Shared handles the search modal is built from, with this
     /// session's `ctx`.
     search_deps: SearchDeps,
@@ -340,6 +343,7 @@ impl Services {
             )
             .map_err(|e| color_eyre::eyre::eyre!("open coder index: {e}"))?,
         );
+        index.set_search_exclude(&config.search.exclude);
         let sysmon = SysMonitor::spawn(&rt);
         let docs = kludge_buffer::new_shared_docs();
 
@@ -561,6 +565,7 @@ impl App {
             )),
             ctx,
             search: None,
+            search_session: SearchSession::default(),
             search_deps,
             draws: 0,
             services: services.clone(),
@@ -593,6 +598,8 @@ impl App {
         self.shed_after = cfg.editor.detached_shed();
         self.keymap = hub.keymap();
         self.search_deps.config = cfg.clone();
+        // `[search] exclude` also shapes the shared index's walk.
+        self.services.index.set_search_exclude(&cfg.search.exclude);
         self.dap.set_config(hub.debug());
         let rule_warnings = self.chat_view.reload_rules(hub.user_rules().as_ref());
         for tab in self.tabs.iter_mut() {
@@ -660,19 +667,50 @@ impl App {
 
     /// Open the workspace search modal over the active tab's workspace:
     /// its `search_root()`, else the repo root of this session's cwd —
-    /// never the process cwd.
-    pub(crate) fn open_search(&mut self, mode: SearchMode, query: Option<String>) {
-        let root = self.tabs[self.active]
+    /// never the process cwd. `root` (`:grep --root <dir>`) overrides
+    /// it, resolved like the `F6` form (`~`, relative to that root, `..`).
+    pub(crate) fn open_search(
+        &mut self,
+        mode: SearchMode,
+        query: Option<String>,
+        root: Option<String>,
+    ) {
+        let mut base = self.tabs[self.active]
             .search_root()
             .unwrap_or_else(|| kludge_agents::coder::find_repo_root(self.ctx.cwd()));
-        self.search = Some(SearchModal::new(self.search_deps.clone(), root, mode, query));
+        let mut notice = None;
+        if let Some(r) = root {
+            let home = crate::search::root::home_dir();
+            match crate::search::root::resolve_root(&r, &base, home.as_deref()) {
+                Ok(p) => {
+                    self.search_session.remember(&base);
+                    self.search_session.remember(&p);
+                    base = p;
+                }
+                Err(e) => notice = Some(format!("--root: {e}")),
+            }
+        }
+        let mut m = SearchModal::with_session(
+            self.search_deps.clone(),
+            base,
+            mode,
+            query,
+            self.search_session.clone(),
+        );
+        m.notice = notice;
+        self.search = Some(m);
     }
 
     /// Keys while the search modal is open. It owns every key — nothing
     /// reaches the shell or the tab underneath.
     fn handle_search_key(&mut self, key: crossterm::event::KeyEvent) {
         let Some(m) = self.search.as_mut() else { return };
-        match m.handle_key(key) {
+        let outcome = m.handle_key(key);
+        // Recent roots and the filter form outlive this open.
+        if m.session != self.search_session {
+            self.search_session = m.session.clone();
+        }
+        match outcome {
             SearchKeyOutcome::Consumed => {}
             SearchKeyOutcome::Close => self.search = None,
             SearchKeyOutcome::Open(t) => {
@@ -1012,8 +1050,8 @@ impl App {
             TabAction::IndexProject(root) => {
                 self.chat.lock().unwrap_or_else(|e| e.into_inner()).start_background_index(root);
             }
-            TabAction::OpenSearch { mode, query } => {
-                self.open_search(mode, query);
+            TabAction::OpenSearch { mode, query, root } => {
+                self.open_search(mode, query, root);
             }
             TabAction::OpenAt { path, line, col } => {
                 self.open_at(OpenTarget { path, line, col });
@@ -1496,7 +1534,7 @@ impl App {
         if let Some(g) = global_key(key.code, key.modifiers) {
             match g {
                 GlobalKey::Help => self.open_help(),
-                GlobalKey::Search => self.open_search(SearchMode::Files, None),
+                GlobalKey::Search => self.open_search(SearchMode::Files, None, None),
                 GlobalKey::Palette => self.open_palette(),
             }
             return;
@@ -1573,12 +1611,12 @@ impl App {
             }
             LeaderOutcome::SearchFiles => {
                 self.leader_pending = false;
-                self.open_search(SearchMode::Files, None);
+                self.open_search(SearchMode::Files, None, None);
                 return;
             }
             LeaderOutcome::SearchText => {
                 self.leader_pending = false;
-                self.open_search(SearchMode::Text, None);
+                self.open_search(SearchMode::Text, None, None);
                 return;
             }
             LeaderOutcome::JumpTab(idx) => {
@@ -1716,7 +1754,7 @@ impl App {
             }
             Action::Palette => self.open_palette(),
             Action::WhichKey => self.toggle_which_key(),
-            Action::Search => self.open_search(SearchMode::Files, None),
+            Action::Search => self.open_search(SearchMode::Files, None, None),
             // A keymap binding lands on the same confirmation the
             // palette entry asks.
             Action::EndSession => {
@@ -2452,8 +2490,30 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ("Up / Down | PgUp / PgDn", "Move the selection"),
                 ("S-Up / S-Down", "Scroll the preview"),
                 ("Enter", "Open the selection in the Editor at its line"),
-                ("Enter (Ask)", "Ask a new question; again with the same one opens the selected source"),
-                ("F2 (Ask)", "Send the finished answer + sources to chat as context for your next turn"),
+                (
+                    "Enter (Ask)",
+                    "Ask a new question; again with the same one opens the selected source",
+                ),
+                (
+                    "F2 (Ask)",
+                    "Send the finished answer + sources to chat as context for your next turn",
+                ),
+                (
+                    "F6",
+                    "Search another folder: path, ~/x, or relative to the root (..); Up/Down recent roots",
+                ),
+                (
+                    "F7",
+                    "Filter form: types, include globs, exclude globs, path prefix (kept for the session)",
+                ),
+                (
+                    "i (Semantic / Ask)",
+                    "When it says 'no index for <root>': index the root, then re-run",
+                ),
+                (
+                    "t:py g:a/** !g:*_test.py in:src/",
+                    "Filter tokens in the query (override the F7 form)",
+                ),
                 ("Esc", "Close the modal"),
             ],
         },
@@ -2804,6 +2864,55 @@ mod search_tests {
     use super::*;
 
     const NONE: KeyModifiers = KeyModifiers::NONE;
+
+    /// `:grep --root <dir>` (`TabAction::OpenSearch { root }` lands in
+    /// `open_search`) opens
+    /// over that folder; the session remembers roots and the F7 filter
+    /// across opens, and another session doesn't see them.
+    #[test]
+    fn grep_root_and_the_search_session_outlive_one_open() {
+        let dir = crate::search::test_dir("grep-root");
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let services = test_services();
+        let mut app = test_app(services.clone(), dir.clone());
+        let base = kludge_agents::coder::find_repo_root(&dir);
+        app.active = 1;
+        app.open_search(
+            SearchMode::Text,
+            Some("needle".into()),
+            Some(format!("{}/other", dir.display())),
+        );
+        let m = app.search.as_ref().expect("opened");
+        assert_eq!(m.root, dir.join("other"));
+        assert_eq!(m.query, "needle");
+        assert_eq!(m.session.recent_roots[0], dir.join("other"));
+        // A bad --root falls back to the tab's root and says why.
+        press(&mut app, KeyCode::Esc, NONE);
+        app.open_search(SearchMode::Text, None, Some("no/such/dir".into()));
+        let m = app.search.as_ref().unwrap();
+        assert_eq!(m.root, base);
+        let notice = m.notice.as_deref().unwrap_or_default();
+        assert!(notice.starts_with("--root: not a folder"), "{notice}");
+        // The F7 filter survives a close and reopen.
+        press(&mut app, KeyCode::F(7), NONE);
+        for c in "py".chars() {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        press(&mut app, KeyCode::Enter, NONE);
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(app.search.is_none());
+        press(&mut app, KeyCode::F(3), NONE);
+        let m = app.search.as_ref().unwrap();
+        assert_eq!(m.session.filter.types, vec!["py"]);
+        assert_eq!(m.chips(), vec!["t:py"]);
+        assert_eq!(m.session.recent_roots[0], dir.join("other"));
+        // Per session: a second terminal starts clean.
+        let mut other = test_app(services, dir.clone());
+        other.active = 1;
+        press(&mut other, KeyCode::F(3), NONE);
+        assert!(other.search.as_ref().unwrap().chips().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// Plan test 10: with the modal open nothing leaks to the shell or
     /// the tab; `Tab` cycles the mode keeping the query; `Esc` closes.
@@ -4020,6 +4129,43 @@ mod glyph_guard_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         out.push(("search".into(), snapshot(&mut app, W, H)));
+        // Filter chips in the header (tokens; one unknown type).
+        for c in "t:py t:nosuch g:services/a/** !g:*_test.py in:src/ x".chars() {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        out.push(("search:chips".into(), snapshot(&mut app, W, H)));
+        // The F6 root form, with a bad path's error in its title.
+        press(&mut app, KeyCode::F(6), NONE);
+        for c in "no-such-dir".chars() {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        press(&mut app, KeyCode::Enter, NONE);
+        out.push(("search:root-form".into(), snapshot(&mut app, W, H)));
+        press(&mut app, KeyCode::Esc, NONE);
+        // The F7 filter form.
+        press(&mut app, KeyCode::F(7), NONE);
+        for c in "py rs".chars() {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        out.push(("search:filter-form".into(), snapshot(&mut app, W, H)));
+        press(&mut app, KeyCode::Esc, NONE);
+        // Semantic: no index for the root, then indexing it (`i`).
+        if let Some(m) = app.search.as_mut() {
+            m.mode = SearchMode::Semantic;
+            m.sem.shown = Some(crate::search::semantic::SemOutcome::NoIndex(
+                crate::search::semantic::no_index_message(&m.root),
+            ));
+        }
+        out.push(("search:semantic-empty".into(), snapshot(&mut app, W, H)));
+        if let Some(m) = app.search.as_mut() {
+            let mut job = crate::search::index_job::IndexJob::stub(m.root.clone());
+            job.progress = kludge_agents::index::IndexProgress {
+                done: 120,
+                total: 400,
+            };
+            m.indexing = Some(job);
+        }
+        out.push(("search:indexing".into(), snapshot(&mut app, W, H)));
         app.search = None;
 
         // Process popup, filtered to nothing: process names are the
@@ -4129,6 +4275,9 @@ mod glyph_guard_tests {
             "help",
             "palette",
             "search",
+            "search:chips",
+            "search:semantic-empty",
+            "search:indexing",
             "process",
         ];
         for (name, buf) in &screens {

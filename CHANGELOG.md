@@ -4,6 +4,58 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Semantic search from the Editor returned nothing.** Two causes. The
+  coder index kept one meta row for every root, so indexing a second
+  root swept the first root's chunks as stale; each root now keeps its
+  own meta (`repo_meta:<root>`, the old shared row is adopted once by
+  the root it belonged to) and indexing one root never touches
+  another's. And the modal kept a hit only when its stored `repo_root`
+  equalled the root string exactly, so a symlinked root, a `/var` vs
+  `/private/var` spelling, a trailing slash or an Editor project root
+  inside the indexed repo dropped every hit; both sides are now
+  canonical and compared by path components (a subfolder keeps its own
+  hits). The vector search widens until enough hits under the root
+  pass, so a small root in a store holding big ones still fills its
+  page.
+- **Semantic / Ask now say why they are empty**: `no index for <root>
+  (press i to index it)`, `embeddings: loading model...`, `embeddings
+  unavailable: <reason>` (missing model files name `kludge
+  fetch-models`), or `no matches under <root> [for this filter]`.
+
+### Added
+
+- **`i` in Semantic / Ask indexes the root** when the results say there
+  is no index (the `!index` equivalent, on a worker): the footer shows
+  `indexing 120/400 files`, then the query (or the question) re-runs.
+  Anywhere else `i` is just a character.
+- **Search any folder.** `F6` in the search modal opens a root form: an
+  absolute path, `~/...`, or a path relative to the current root
+  (`..` works); `Up` / `Down` walk this session's last 8 roots; `Enter`
+  sets the root for every mode and re-runs, `Esc` cancels. The header
+  shows `F6 <root>`. `:grep --root <dir> <pattern>` opens Text mode
+  over `<dir>`.
+- **Exclusions.** `[search] exclude = [...]` (gitignore syntax, empty by
+  default; the shipped config shows `["target/", "*.lock",
+  "node_modules/"]` commented) and a per-repo `.kludge/search-ignore`
+  keep paths out of Files, Text (`rg --ignore-file` / `--glob !`, plus
+  the in-process walk) and `!index`.
+- **Include filters.** Query tokens `t:py` / `t:rs` (rg's type names via
+  `rg --type-list`, else a built-in map of ~35), `g:services/billing/**`
+  (repeatable), `!g:*_test.py` and `in:src/` narrow every mode (Files,
+  Text, Semantic, Ask) and show as chips in the header (`t:x?` for an
+  unknown type). `F7` opens a filter form (types, include globs, exclude
+  globs, path prefix) remembered for the session; a query's tokens
+  override its fields one by one.
+- **Fold hopping.** `zj` / `zk` jump to the next / previous fold header,
+  open or closed (only headers on screen, so after `zM` one hop per
+  fold); `zJ` / `zK` the same for closed folds only; `]z` / `[z` go to
+  the last line / header of the open fold around the cursor (the old
+  `zj` / `zk` edge moves); `zv` opens the fold(s) under the cursor.
+
 ## [3.15.1] — 2026-09-30
 
 ### Added

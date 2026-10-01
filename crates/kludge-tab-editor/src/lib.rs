@@ -1334,13 +1334,15 @@ impl EditorTab {
             }
             return;
         }
-        // `:grep <pattern>` — the shell's workspace search modal, in
-        // Text mode, pre-filled. Bare `:grep` opens it empty.
+        // `:grep [--root <dir>] <pattern>` — the shell's workspace
+        // search modal, in Text mode, pre-filled (over `<dir>` when
+        // given). Bare `:grep` opens it empty.
         if cmd == ":grep" || strip_prefix_word(cmd, ":grep").is_some() {
-            let pattern = strip_prefix_word(cmd, ":grep").unwrap_or("").trim();
+            let (root, pattern) = parse_grep_args(strip_prefix_word(cmd, ":grep").unwrap_or(""));
             self.pending_action = Some(TabAction::OpenSearch {
                 mode: SearchMode::Text,
                 query: (!pattern.is_empty()).then(|| pattern.to_string()),
+                root,
             });
             return;
         }
@@ -2541,7 +2543,13 @@ impl Tab for EditorTab {
                     ("zR / zM", "Open all / close all folds"),
                     (
                         "zj / zk",
-                        "Move to the start of the next fold / end of the previous one",
+                        "Next / previous fold header, open or closed (one hop per fold after zM)",
+                    ),
+                    ("zJ / zK", "Next / previous closed fold header"),
+                    ("zv", "Open the fold(s) under the cursor"),
+                    (
+                        "]z / [z",
+                        "Last line / header of the open fold around the cursor",
                     ),
                     (
                         "zz / zt / zb",
@@ -2637,7 +2645,14 @@ impl Tab for EditorTab {
                 bindings: vec![
                     ("<leader> f", "Workspace search modal - Files mode (fuzzy path)"),
                     ("<leader> /", "Workspace search modal - Text mode (grep)"),
-                    (":grep <pattern>", "Workspace search modal in Text mode, pre-filled with <pattern>"),
+                    (
+                        ":grep <pattern>",
+                        "Workspace search modal in Text mode, pre-filled with <pattern>",
+                    ),
+                    (
+                        ":grep --root <dir> <pattern>",
+                        "The same, searching <dir> (~, .. and relative paths work)",
+                    ),
                 ],
             },
             HelpSection {
@@ -2861,6 +2876,7 @@ impl EditorTab {
                 self.pending_action = Some(TabAction::OpenSearch {
                     mode: SearchMode::Files,
                     query: None,
+                    root: None,
                 });
                 true
             }
@@ -2868,6 +2884,7 @@ impl EditorTab {
                 self.pending_action = Some(TabAction::OpenSearch {
                     mode: SearchMode::Text,
                     query: None,
+                    root: None,
                 });
                 true
             }
@@ -3364,8 +3381,11 @@ const Z_TREE: &[(&str, &str)] = &[
     ("c", "close fold"),
     ("R", "open all folds"),
     ("M", "close all folds"),
-    ("j", "next fold start"),
-    ("k", "previous fold end"),
+    ("v", "open fold at cursor"),
+    ("j", "next fold header"),
+    ("k", "previous fold header"),
+    ("J", "next closed fold"),
+    ("K", "previous closed fold"),
     ("z", "scroll cursor to centre"),
     ("t", "scroll cursor to top"),
     ("b", "scroll cursor to bottom"),
@@ -3717,6 +3737,22 @@ fn strip_prefix_word<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     } else {
         None
     }
+}
+
+/// `:grep`'s arguments: an optional leading `--root <dir>` (or
+/// `--root=<dir>`), then the pattern (the rest, trimmed).
+fn parse_grep_args(args: &str) -> (Option<String>, &str) {
+    let args = args.trim_start();
+    if let Some(rest) = args.strip_prefix("--root=") {
+        let (dir, pat) = rest.split_once(' ').unwrap_or((rest, ""));
+        return ((!dir.is_empty()).then(|| dir.to_string()), pat.trim());
+    }
+    if let Some(rest) = strip_prefix_word(args, "--root") {
+        let rest = rest.trim_start();
+        let (dir, pat) = rest.split_once(' ').unwrap_or((rest, ""));
+        return ((!dir.is_empty()).then(|| dir.to_string()), pat.trim());
+    }
+    (None, args.trim())
 }
 
 
@@ -6435,6 +6471,28 @@ mod set_decoration_tests {
         let o = render_opts_from_config(&cfg);
         assert_eq!(o.whitespace, WhitespaceMode::Boundary);
         assert_eq!(o.indent_width, IndentWidth::Auto);
+    }
+}
+
+#[cfg(test)]
+mod grep_args_tests {
+    use super::parse_grep_args;
+
+    #[test]
+    fn grep_takes_an_optional_root_before_the_pattern() {
+        assert_eq!(parse_grep_args(" foo bar"), (None, "foo bar"));
+        assert_eq!(parse_grep_args(""), (None, ""));
+        assert_eq!(
+            parse_grep_args(" --root ../svc fn main"),
+            (Some("../svc".into()), "fn main")
+        );
+        assert_eq!(
+            parse_grep_args(" --root=~/src x"),
+            (Some("~/src".into()), "x")
+        );
+        assert_eq!(parse_grep_args(" --root /tmp"), (Some("/tmp".into()), ""));
+        // `--rootless` is a pattern, not the flag.
+        assert_eq!(parse_grep_args(" --rootless"), (None, "--rootless"));
     }
 }
 

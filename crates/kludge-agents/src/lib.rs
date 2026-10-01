@@ -19,6 +19,7 @@ pub mod index;
 pub mod ollama;
 pub mod plan;
 pub mod router;
+pub mod walk;
 
 /// Events streamed from an agent back to the chat pane.
 pub enum AgentEvent {

@@ -11,7 +11,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use edtui::actions::kludge::{Find, Motion, Operator, Target, TextObject};
 
 /// The `z` chord's second keys, for the which-key sheet and the help.
-pub const Z_KEYS: &[&str] = &["a", "o", "c", "R", "M", "j", "k", "z", "t", "b"];
+pub const Z_KEYS: &[&str] = &[
+    "a", "o", "c", "v", "R", "M", "j", "k", "J", "K", "z", "t", "b",
+];
 
 /// What a completed key sequence asks the buffer to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,8 +39,14 @@ pub enum Command {
         spaces: bool,
         count: usize,
     },
-    /// `z` then this key: folds (`a o c R M j k`) and scrolling (`z t b`).
+    /// `z` then this key: folds (`a o c v R M j k J K`) and scrolling
+    /// (`z t b`).
     Z(char),
+    /// `]z` (`end = true`) / `[z`: the last line / the header of the
+    /// innermost open fold around the cursor.
+    FoldEdge {
+        end: bool,
+    },
     /// `.`, with the count that overrides the recorded one.
     Dot {
         count: Option<usize>,
@@ -61,6 +69,8 @@ enum Pending {
     None,
     G,
     Z,
+    /// `[` (`false`) or `]` (`true`) waiting for its `z`.
+    Bracket(bool),
     Find {
         forward: bool,
         till: bool,
@@ -234,6 +244,13 @@ impl VimKeys {
                     Outcome::Cancelled
                 }
             },
+            Pending::Bracket(end) => {
+                self.reset();
+                match c {
+                    Some('z') => Outcome::Run(Command::FoldEdge { end }),
+                    _ => Outcome::Cancelled,
+                }
+            }
             Pending::Find { forward, till } => match c {
                 Some(ch) => {
                     let f = self.find(forward, till, ch);
@@ -324,6 +341,11 @@ impl VimKeys {
             Some('z') if !visual => {
                 self.count = None;
                 self.pending = Pending::Z;
+                Outcome::Pending
+            }
+            Some(ch @ ('[' | ']')) if !visual => {
+                self.count = None;
+                self.pending = Pending::Bracket(ch == ']');
                 Outcome::Pending
             }
             Some(ch @ ('f' | 't' | 'F' | 'T')) => {

@@ -11,9 +11,9 @@
 //! re-embed, plus the persisted directory snapshot) still lives in a
 //! KV table.
 
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use ignore::WalkBuilder;
@@ -27,14 +27,86 @@ use super::embeddings::EmbeddingClient;
 
 const CHUNKS_TREE: &str = "coder/index/chunks";
 const META_TREE: &str = "coder/index/meta";
-const REPO_META_KEY: &[u8] = b"repo_meta";
+/// Pre-v3.16 single meta row, shared by every root — which made each
+/// `index_repo` sweep every *other* root's chunks as stale. Read once,
+/// for the root `dir_map` says it belongs to, and then superseded by
+/// the per-root [`repo_meta_key`].
+const LEGACY_REPO_META_KEY: &[u8] = b"repo_meta";
 const DIR_MAP_KEY: &[u8] = b"dir_map";
+/// Every root indexed so far (canonical strings, JSON list).
+const ROOTS_KEY: &[u8] = b"roots";
+
+fn repo_meta_key(root: &str) -> Vec<u8> {
+    format!("repo_meta:{root}").into_bytes()
+}
+
+/// Canonical form of a root, the form `repo_root` is stored in: symlinks
+/// resolved (`/var` -> `/private/var` on macOS), `.` / `..` and trailing
+/// slashes gone. A path that doesn't exist is still made absolute and
+/// normalised lexically, so it compares the same way. Does I/O.
+pub fn canonical_root(root: &Path) -> PathBuf {
+    if let Ok(c) = root.canonicalize() {
+        return c;
+    }
+    let abs = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(root)
+    };
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    // Resolve symlinks in the part that does exist.
+    let mut tail = Vec::new();
+    let mut head = out.as_path();
+    while let Some(parent) = head.parent() {
+        if let Ok(c) = head.canonicalize() {
+            let mut r = c;
+            r.extend(tail.iter().rev());
+            return r;
+        }
+        tail.push(head.file_name().map(PathBuf::from).unwrap_or_default());
+        head = parent;
+    }
+    out
+}
+
+/// Whether `path` is `root` or inside it, compared by path components
+/// (so `/r/a` is not under `/r/ab`). Both should be canonical.
+pub fn is_under(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+/// Whether an index over `indexed` has chunks for files under `root`:
+/// `root` is the indexed root, inside it, or contains it.
+pub fn root_covers(indexed: &Path, root: &Path) -> bool {
+    is_under(root, indexed) || is_under(indexed, root)
+}
+
+/// Progress of one `index_repo` run, reported after each file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexProgress {
+    /// Files looked at so far (embedded or skipped).
+    pub done: usize,
+    /// Files the walk found.
+    pub total: usize,
+}
 
 /// Cap on the number of symbols we append to the second-hop query.
 /// Picked empirically: more than ~8 starts to dilute the embedding
 /// (the symbol soup overwhelms the original utterance); fewer than
 /// ~3 doesn't pivot meaningfully.
 const MULTIHOP_MAX_SYMBOLS: usize = 6;
+
+/// Widest vector search [`Index::search_where`] widens to.
+pub const MAX_FILTERED_FETCH: usize = 4_000;
 
 /// Payload columns stored alongside the embedding in the chunks vector
 /// table. Kept as JSON for v1 — schema-aware Lance columns are a
@@ -102,12 +174,29 @@ pub struct Hit {
     pub snippet: String,
 }
 
+impl Hit {
+    /// The hit's file as an absolute path.
+    pub fn abs_path(&self) -> PathBuf {
+        Path::new(&self.repo_root).join(&self.path)
+    }
+}
+
 pub struct Index {
     kv: Arc<dyn kludge_storage::KvStore>,
     vec: Arc<dyn kludge_storage::VectorStore>,
     embedder: Arc<EmbeddingClient>,
     rt: Handle,
     cfg: CoderIndexConfig,
+    /// `[search] exclude`, applied to the walk with the root's
+    /// `.kludge/search-ignore`. Follows `!reload` via
+    /// [`Index::set_search_exclude`].
+    search_exclude: Mutex<Vec<String>>,
+    /// One lock per root: the background index, the file watcher, a
+    /// `!index` and the search modal's `i` can all ask for the same
+    /// root at once, and each run is a read-modify-write of its meta.
+    root_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Guards the [`ROOTS_KEY`] read-modify-write.
+    roots_lock: Mutex<()>,
 }
 
 impl Index {
@@ -124,7 +213,86 @@ impl Index {
             embedder,
             rt,
             cfg,
+            search_exclude: Mutex::new(Vec::new()),
+            root_locks: Mutex::new(HashMap::new()),
+            roots_lock: Mutex::new(()),
         })
+    }
+
+    /// Replace the `[search] exclude` patterns the walk honours.
+    pub fn set_search_exclude(&self, patterns: &[String]) {
+        *self
+            .search_exclude
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = patterns.to_vec();
+    }
+
+    /// The `[search] exclude` patterns in force.
+    pub fn search_exclude(&self) -> Vec<String> {
+        self.search_exclude
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Every root indexed so far, canonical. Falls back to the root of
+    /// the persisted directory map for an index built before roots were
+    /// recorded.
+    pub fn indexed_roots(&self) -> Vec<PathBuf> {
+        let listed: Vec<String> = self
+            .kv
+            .get(META_TREE, ROOTS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if !listed.is_empty() {
+            return listed.into_iter().map(PathBuf::from).collect();
+        }
+        self.load_dir_map()
+            .filter(|m| !m.root.is_empty())
+            .map(|m| vec![PathBuf::from(m.root)])
+            .unwrap_or_default()
+    }
+
+    /// The indexed root whose chunks cover `root` (see [`root_covers`]),
+    /// if any. `root` must be canonical.
+    pub fn covering_root(&self, root: &Path) -> Option<PathBuf> {
+        if self.chunk_count() == 0 {
+            return None;
+        }
+        self.indexed_roots()
+            .into_iter()
+            .find(|r| root_covers(r, root))
+    }
+
+    fn record_root(&self, root: &str) -> Result<(), String> {
+        let _g = self.roots_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut roots: Vec<String> = self
+            .kv
+            .get(META_TREE, ROOTS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if roots.iter().any(|r| r == root) {
+            return Ok(());
+        }
+        roots.push(root.to_string());
+        roots.sort();
+        let bytes = serde_json::to_vec(&roots).map_err(|e| e.to_string())?;
+        self.kv
+            .put(META_TREE, ROOTS_KEY, &bytes)
+            .map_err(|e| e.to_string())
+    }
+
+    fn root_lock(&self, root: &str) -> Arc<Mutex<()>> {
+        self.root_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(root.to_string())
+            .or_default()
+            .clone()
     }
 
     /// Stored chunk count.
@@ -141,13 +309,26 @@ impl Index {
     /// describing what happened. Synchronous wrapper that drives the
     /// async embed calls on the runtime.
     pub fn index_repo(&self, root: &Path) -> Result<IndexStats, String> {
-        let start = std::time::Instant::now();
-        let root = root
-            .canonicalize()
-            .unwrap_or_else(|_| root.to_path_buf());
-        let repo_str = root.display().to_string();
+        self.index_repo_with_progress(root, &|_| {})
+    }
 
-        let mut repo_meta = self.load_repo_meta();
+    /// [`Index::index_repo`], calling `progress` after every file.
+    ///
+    /// Each root keeps its own meta, so indexing one root never touches
+    /// another's chunks; runs for the same root are serialised.
+    pub fn index_repo_with_progress(
+        &self,
+        root: &Path,
+        progress: &dyn Fn(IndexProgress),
+    ) -> Result<IndexStats, String> {
+        let start = std::time::Instant::now();
+        let root = canonical_root(root);
+        let repo_str = root.display().to_string();
+        let lock = self.root_lock(&repo_str);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut repo_meta = self.load_repo_meta(&repo_str);
+        let excludes = crate::walk::Excludes::load(&root, &self.search_exclude());
         let mut walker = WalkBuilder::new(&root);
         walker
             .git_ignore(self.cfg.respect_gitignore)
@@ -155,26 +336,18 @@ impl Index {
             .git_global(self.cfg.respect_gitignore)
             .hidden(false)
             .follow_links(false);
-        let walker = walker.build();
+        if !excludes.is_empty() {
+            walker.filter_entry(move |e| {
+                let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+                !excludes.is_excluded(e.path(), is_dir)
+            });
+        }
 
-        let mut walked = 0usize;
-        let mut indexed = 0usize;
-        let mut skipped = 0usize;
-        let mut chunks_added = 0usize;
-        let mut chunks_removed = 0usize;
-        let mut still_present: Vec<String> = Vec::new();
-        // Every file the walker surfaced (excluded ones included). Used
-        // to build the persisted directory map so the agent has a
-        // structural picture of the repo without iterating HNSW chunks.
-        let mut all_files: Vec<String> = Vec::new();
-
-        for entry in walker {
+        // Walk first, so progress has a denominator.
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        for entry in walker.build() {
             let Ok(entry) = entry else { continue };
-            if !entry
-                .file_type()
-                .map(|t| t.is_file())
-                .unwrap_or(false)
-            {
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 continue;
             }
             let abs = entry.path();
@@ -182,6 +355,27 @@ impl Index {
                 continue;
             };
             let rel_str = rel.to_string_lossy().into_owned();
+            files.push((abs.to_path_buf(), rel_str));
+        }
+        let total = files.len();
+        progress(IndexProgress { done: 0, total });
+
+        let mut walked = 0usize;
+        let mut indexed = 0usize;
+        let mut skipped = 0usize;
+        let mut chunks_added = 0usize;
+        let mut chunks_removed = 0usize;
+        let mut still_present: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Every file the walker surfaced (excluded ones included). Used
+        // to build the persisted directory map so the agent has a
+        // structural picture of the repo without iterating HNSW chunks.
+        let mut all_files: Vec<String> = Vec::new();
+
+        for (i, (abs, rel_str)) in files.into_iter().enumerate() {
+            if i > 0 {
+                progress(IndexProgress { done: i, total });
+            }
+            let abs = abs.as_path();
             walked += 1;
             all_files.push(rel_str.clone());
 
@@ -202,7 +396,7 @@ impl Index {
             let prev = repo_meta.files.get(&rel_str).cloned();
             if let Some(p) = &prev {
                 if p.mtime_secs == mtime_secs && p.mtime_nanos == mtime_nanos {
-                    still_present.push(rel_str.clone());
+                    still_present.insert(rel_str.clone());
                     continue;
                 }
             }
@@ -235,6 +429,9 @@ impl Index {
                 let embed = match self.embed_blocking(&content) {
                     Ok(v) => v,
                     Err(e) => {
+                        // Keep what was embedded so far: the next run
+                        // resumes instead of starting over.
+                        let _ = self.store_repo_meta(&repo_str, &repo_meta);
                         return Err(format!("embed failed for {rel_str}: {e}"));
                     }
                 };
@@ -271,15 +468,17 @@ impl Index {
                     chunk_ids,
                 },
             );
-            still_present.push(rel_str.clone());
+            still_present.insert(rel_str.clone());
             indexed += 1;
         }
+        progress(IndexProgress { done: total, total });
 
-        // Drop chunks for files that vanished from the walk.
+        // Drop chunks for files of *this root* that vanished from the
+        // walk (deleted, or newly excluded).
         let stale: Vec<String> = repo_meta
             .files
             .keys()
-            .filter(|k| !still_present.iter().any(|s| s == *k))
+            .filter(|k| !still_present.contains(*k))
             .cloned()
             .collect();
         for s in stale {
@@ -291,7 +490,8 @@ impl Index {
             }
         }
 
-        self.store_repo_meta(&repo_meta)?;
+        self.store_repo_meta(&repo_str, &repo_meta)?;
+        self.record_root(&repo_str)?;
         let _ = self.kv.flush();
 
         all_files.sort();
@@ -323,25 +523,62 @@ impl Index {
             return Ok(Vec::new());
         }
         let q = self.embed_blocking(query)?;
+        self.search_vec(&q, top_k)
+    }
+
+    /// Up to `want` hits that pass `accept` (a root / path filter), best
+    /// first. Embeds once, then widens the vector search (`fetch`, ×4 per
+    /// round, up to [`MAX_FILTERED_FETCH`]) until enough pass or the
+    /// table runs out — so a small root in a store holding several big
+    /// ones still fills its page.
+    pub fn search_where(
+        &self,
+        query: &str,
+        want: usize,
+        fetch: usize,
+        accept: &dyn Fn(&Hit) -> bool,
+    ) -> Result<Vec<Hit>, String> {
+        if want == 0 {
+            return Ok(Vec::new());
+        }
+        let q = self.embed_blocking(query)?;
+        let mut k = fetch.max(want);
+        loop {
+            let raw = self.search_vec(&q, k)?;
+            let got = raw.len();
+            let mut kept: Vec<Hit> = raw.into_iter().filter(|h| accept(h)).collect();
+            if kept.len() >= want || got < k || k >= MAX_FILTERED_FETCH {
+                kept.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                kept.truncate(want);
+                return Ok(kept);
+            }
+            k = (k * 4).min(MAX_FILTERED_FETCH);
+        }
+    }
+
+    fn search_vec(&self, q: &[f32], top_k: usize) -> Result<Vec<Hit>, String> {
         let hits = self
             .vec
-            .search(CHUNKS_TREE, &q, top_k)
+            .search(CHUNKS_TREE, q, top_k)
             .map_err(|e| format!("vec search: {e}"))?;
-        let mut out: Vec<Hit> = Vec::with_capacity(hits.len());
-        for h in hits {
-            let Ok(payload) = serde_json::from_value::<ChunkPayload>(h.payload) else {
-                continue;
-            };
-            out.push(Hit {
-                repo_root: payload.repo_root,
-                path: payload.path,
-                start_line: payload.start_line,
-                end_line: payload.end_line,
-                score: 1.0 - h.distance,
-                snippet: payload.content,
-            });
-        }
-        Ok(out)
+        Ok(hits
+            .into_iter()
+            .filter_map(|h| {
+                let payload = serde_json::from_value::<ChunkPayload>(h.payload).ok()?;
+                Some(Hit {
+                    repo_root: payload.repo_root,
+                    path: payload.path,
+                    start_line: payload.start_line,
+                    end_line: payload.end_line,
+                    score: 1.0 - h.distance,
+                    snippet: payload.content,
+                })
+            })
+            .collect())
     }
 
     /// Multi-hop retrieval: do a normal `search`, mine the top hits
@@ -419,18 +656,23 @@ impl Index {
         self.rt.block_on(async move { client.embed(&text).await })
     }
 
-    fn load_repo_meta(&self) -> RepoMeta {
-        let bytes = match self.kv.get(META_TREE, REPO_META_KEY) {
-            Ok(Some(b)) => b,
-            _ => return RepoMeta::default(),
-        };
-        serde_json::from_slice(&bytes).unwrap_or_default()
+    fn load_repo_meta(&self, root: &str) -> RepoMeta {
+        if let Ok(Some(b)) = self.kv.get(META_TREE, &repo_meta_key(root)) {
+            return serde_json::from_slice(&b).unwrap_or_default();
+        }
+        // An index from before per-root meta: its one meta row describes
+        // the root the directory map was last written for.
+        let legacy_is_ours = self.load_dir_map().is_some_and(|m| m.root == root);
+        if legacy_is_ours && let Ok(Some(b)) = self.kv.get(META_TREE, LEGACY_REPO_META_KEY) {
+            return serde_json::from_slice(&b).unwrap_or_default();
+        }
+        RepoMeta::default()
     }
 
-    fn store_repo_meta(&self, meta: &RepoMeta) -> Result<(), String> {
+    fn store_repo_meta(&self, root: &str, meta: &RepoMeta) -> Result<(), String> {
         let bytes = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
         self.kv
-            .put(META_TREE, REPO_META_KEY, &bytes)
+            .put(META_TREE, &repo_meta_key(root), &bytes)
             .map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -838,3 +1080,144 @@ mod multihop_tests {
     }
 }
 
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn tmp(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "kludge-index-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn index(rt: &tokio::runtime::Runtime) -> Index {
+        let lance =
+            Arc::new(kludge_storage::LanceStore::open(tmp("lance"), rt.handle().clone()).unwrap());
+        Index::open(
+            lance.clone(),
+            lance,
+            Arc::new(EmbeddingClient::with_fake_model(
+                Duration::ZERO,
+                Duration::ZERO,
+            )),
+            rt.handle().clone(),
+            CoderIndexConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn repo(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let d = tmp(tag);
+        for (p, body) in files {
+            let f = d.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, body).unwrap();
+        }
+        d
+    }
+
+    /// The semantic-search root cause: one meta row shared by every root
+    /// made indexing root B sweep all of root A's chunks as "stale".
+    #[test]
+    fn indexing_a_second_root_keeps_the_first_roots_chunks() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ix = index(&rt);
+        let a = repo("a", &[("src/a.rs", "fn alpha() {}\n")]);
+        let b = repo("b", &[("src/b.rs", "fn beta() {}\n")]);
+        ix.index_repo(&a).unwrap();
+        let stats = ix.index_repo(&b).unwrap();
+        assert_eq!(stats.chunks_removed, 0, "B's run removed A's chunks");
+        let ca = canonical_root(&a);
+        let hits = ix
+            .search_where("alpha", 5, 5, &|h| is_under(&h.abs_path(), &ca))
+            .unwrap();
+        assert_eq!(hits.len(), 1, "A still has its chunk");
+        assert_eq!(hits[0].path, "src/a.rs");
+        // Re-indexing A is incremental: nothing embedded, nothing removed.
+        let again = ix.index_repo(&a).unwrap();
+        assert_eq!((again.files_indexed, again.chunks_removed), (0, 0));
+        let mut roots = ix.indexed_roots();
+        roots.sort();
+        let mut want = vec![ca.clone(), canonical_root(&b)];
+        want.sort();
+        assert_eq!(roots, want);
+        let _ = std::fs::remove_dir_all(a);
+        let _ = std::fs::remove_dir_all(b);
+    }
+
+    #[test]
+    fn a_symlinked_or_sloppy_root_is_the_same_root() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ix = index(&rt);
+        let real = repo("real", &[("m.rs", "fn m() {}\n")]);
+        let link = real.with_file_name(format!(
+            "{}-link",
+            real.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        ix.index_repo(&link).unwrap();
+        let canon = canonical_root(&real);
+        for asked in [
+            link.clone(),
+            PathBuf::from(format!("{}/", real.display())),
+            real.join("sub/.."),
+        ] {
+            assert_eq!(canonical_root(&asked), canon, "{asked:?}");
+            assert_eq!(
+                ix.covering_root(&canonical_root(&asked)),
+                Some(canon.clone())
+            );
+        }
+        // A subfolder of an indexed root is covered; a sibling is not.
+        assert!(root_covers(&canon, &canon.join("src")));
+        assert!(!root_covers(&canon, Path::new("/nowhere/else")));
+        assert!(!is_under(Path::new("/r/ab/x"), Path::new("/r/a")));
+        let _ = std::fs::remove_file(link);
+        let _ = std::fs::remove_dir_all(real);
+    }
+
+    #[test]
+    fn search_exclude_and_the_repo_ignore_file_keep_files_out_of_the_index() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ix = index(&rt);
+        ix.set_search_exclude(&["target/".into(), "*.lock".into()]);
+        let r = repo(
+            "ex",
+            &[
+                ("src/keep.rs", "fn keep() {}\n"),
+                ("target/debug/gen.rs", "fn gen() {}\n"),
+                ("Cargo.lock", "lock\n"),
+                ("vendor/v.rs", "fn v() {}\n"),
+                (".kludge/search-ignore", "vendor/\n"),
+            ],
+        );
+        let progress = std::sync::Mutex::new(Vec::new());
+        let stats = ix
+            .index_repo_with_progress(&r, &|p| progress.lock().unwrap().push(p))
+            .unwrap();
+        let root = canonical_root(&r);
+        let all = ix.search_where("fn", 50, 50, &|_| true).unwrap();
+        let paths: Vec<&str> = all.iter().map(|h| h.path.as_str()).collect();
+        assert!(paths.contains(&"src/keep.rs"), "{paths:?}");
+        for gone in ["target/debug/gen.rs", "Cargo.lock", "vendor/v.rs"] {
+            assert!(!paths.contains(&gone), "{gone} indexed: {paths:?}");
+        }
+        assert!(all.iter().all(|h| is_under(&h.abs_path(), &root)));
+        // keep.rs + the ignore file itself.
+        assert_eq!(stats.files_walked, 2, "{stats:?}");
+        let p = progress.lock().unwrap();
+        assert_eq!(p.first(), Some(&IndexProgress { done: 0, total: 2 }));
+        assert_eq!(p.last(), Some(&IndexProgress { done: 2, total: 2 }));
+        let _ = std::fs::remove_dir_all(r);
+    }
+}

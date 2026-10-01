@@ -62,7 +62,7 @@ where they get undo capture and the yank register for free.
   counts (a leading `0` stays a motion; `2d3w` multiplies), operators
   `d c y > <` + motion / text object / find / doubled form, `f t F T`
   + `; ,`, `r{c}`, the `g` prefix (`gg`, `ge`, `gJ`, `{n}gg`), the `z`
-  prefix, `.`, and the aliases `Y S C s D J` (parsed here so their
+  prefix, `[z` / `]z`, `.`, and the aliases `Y S C s D J` (parsed here so their
   counts are native). Anything else is `PassThrough { count }`: fed to
   edtui `count` times inside one undo group, stopping once it enters
   insert / search (`3i` inserts once).
@@ -129,6 +129,19 @@ where they get undo capture and the yank register for free.
   `n N * #`, `{n}G`), otherwise it's moved to the fold's header.
   `jump_to(row, col)` is the host-facing jump (go-to-def, search hits,
   DAP stops, `:N`).
+- **Fold hops go header to header.** `zj` / `zk` → `next_header` /
+  `prev_header` (any state); `zJ` / `zK` the same with `closed_only`.
+  Only *visible* headers count (`header_visible`: no closed fold above
+  hides it) — landing on a hidden nested header would just snap back,
+  so with `zM` each hop is one top-level fold. `]z` / `[z` (a
+  `Pending::Bracket` in `vim.rs`, `Command::FoldEdge`) go to the last
+  line / header of the innermost *open* fold around the cursor
+  (`open_fold_end` picks one ending below the cursor, so a repeat walks
+  outwards) — the old `zj`/`zk` "fold edge" moves. `zv` opens every
+  closed fold containing the cursor row, its own header's included
+  (`open_touching(row, row)`). `vim::Z_KEYS` lists the `z` second keys
+  for the which-key sheet. Tests: `zj_and_zk_hop_header_to_header_*`,
+  `capital_zj_zk_skip_open_folds`, `bracket_z_lands_on_the_edges_*`.
 - Rendering: `ScreenMap::build_with_hidden` skips hidden rows exactly
   as the patched `EditorView` does (`screen_map_matches_edtui_closed_fold`
   pins it); the post-pass paints `  ... N lines` after each closed

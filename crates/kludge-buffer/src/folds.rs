@@ -225,16 +225,62 @@ impl FoldState {
         HiddenRows::new(out)
     }
 
-    /// Header of the next fold starting after `row` (`zj`).
+    /// Whether the header row `start` is drawn: no closed fold hides it.
     #[must_use]
-    pub fn next_start(&self, row: usize) -> Option<usize> {
-        self.ranges.iter().map(|r| r.start).find(|s| *s > row)
+    pub fn header_visible(&self, start: usize) -> bool {
+        !self
+            .ranges
+            .iter()
+            .take_while(|r| r.start < start)
+            .any(|r| start <= r.end && self.closed.contains(&r.start))
     }
 
-    /// End of the closest fold ending before `row` (`zk`).
+    /// The next visible fold header after `row` (`zj`; `closed_only`
+    /// for `zJ`). Headers inside a closed fold are skipped — they aren't
+    /// on screen, and landing there would only snap back.
     #[must_use]
-    pub fn prev_end(&self, row: usize) -> Option<usize> {
-        self.ranges.iter().map(|r| r.end).filter(|e| *e < row).max()
+    pub fn next_header(&self, row: usize, closed_only: bool) -> Option<usize> {
+        let from = self.ranges.partition_point(|r| r.start <= row);
+        self.ranges[from..]
+            .iter()
+            .map(|r| r.start)
+            .find(|&s| (!closed_only || self.is_closed(s)) && self.header_visible(s))
+    }
+
+    /// The previous visible fold header before `row` (`zk`; `closed_only`
+    /// for `zK`).
+    #[must_use]
+    pub fn prev_header(&self, row: usize, closed_only: bool) -> Option<usize> {
+        let upto = self.ranges.partition_point(|r| r.start < row);
+        self.ranges[..upto]
+            .iter()
+            .rev()
+            .map(|r| r.start)
+            .find(|&s| (!closed_only || self.is_closed(s)) && self.header_visible(s))
+    }
+
+    /// `]z`: the last line of the innermost *open* fold containing `row`
+    /// that ends below it (so a repeat from the end walks outwards).
+    #[must_use]
+    pub fn open_fold_end(&self, row: usize) -> Option<usize> {
+        let upto = self.ranges.partition_point(|r| r.start <= row);
+        self.ranges[..upto]
+            .iter()
+            .filter(|r| r.contains(row) && r.end > row && !self.is_closed(r.start))
+            .min_by_key(|r| r.end - r.start)
+            .map(|r| r.end)
+    }
+
+    /// `[z`: the header of the innermost *open* fold containing `row`
+    /// that starts above it.
+    #[must_use]
+    pub fn open_fold_start(&self, row: usize) -> Option<usize> {
+        let upto = self.ranges.partition_point(|r| r.start < row);
+        self.ranges[..upto]
+            .iter()
+            .filter(|r| r.contains(row) && !self.is_closed(r.start))
+            .min_by_key(|r| r.end - r.start)
+            .map(|r| r.start)
     }
 }
 

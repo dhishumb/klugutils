@@ -85,6 +85,14 @@ impl LazyModel {
         }
     }
 
+    /// The error the last load failed with, while the slot is `Failed`.
+    pub fn failure(&self) -> Option<String> {
+        match &*self.slot() {
+            Slot::Failed(e) => Some(e.clone()),
+            _ => None,
+        }
+    }
+
     /// Time since the last embed call (or since construction).
     pub fn last_used_age(&self) -> Duration {
         self.last_used

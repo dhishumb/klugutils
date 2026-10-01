@@ -171,6 +171,11 @@ pub struct SearchConfig {
     /// Agent (an `[[agents]]` name) that answers the modal's Ask mode.
     /// Empty = `Config::default_agent()`.
     pub ask_agent: String,
+    /// Gitignore-syntax patterns, relative to the root being searched,
+    /// that the modal's Files / Text modes and the coder index's
+    /// `!index` walk skip (on top of `.gitignore` and the root's own
+    /// `.kludge/search-ignore`). Empty by default.
+    pub exclude: Vec<String>,
 }
 
 /// Role-keyed routing overrides. `[policy.roles.<role>]` pins both
@@ -1326,6 +1331,11 @@ image_protocol = "auto"
 # Agent that answers Ask mode - one-shot, off the chat transcript.
 # Must name an [[agents]] entry. Empty = the chat's default agent.
 ask_agent = ""
+# Paths the Files / Text modes and `!index` skip, on top of .gitignore.
+# Gitignore syntax, relative to the root being searched: `target/` is any
+# directory named target, `/build` only the root's, `!keep.lock`
+# re-includes. A repo can add its own in .kludge/search-ignore.
+# exclude = ["target/", "*.lock", "node_modules/"]
 
 # Shell-wide look.
 [ui]
@@ -1747,6 +1757,20 @@ mod tests {
         assert_eq!(cfg.search_ask_agent().map(|a| a.name.as_str()), Some("echo"));
         cfg.search.ask_agent = "nope".into();
         assert!(cfg.search_ask_agent().is_none());
+    }
+
+    #[test]
+    fn search_exclude_is_empty_by_default_and_parses() {
+        assert!(Config::default().search.exclude.is_empty());
+        let shipped: Config = toml::from_str(DEFAULT_TOML).unwrap();
+        assert!(
+            shipped.search.exclude.is_empty(),
+            "the example stays commented"
+        );
+        assert!(DEFAULT_TOML.contains("# exclude = [\"target/\", \"*.lock\", \"node_modules/\"]"));
+        let cfg: Config =
+            toml::from_str("[search]\nexclude = [\"target/\", \"*.lock\"]\n").unwrap();
+        assert_eq!(cfg.search.exclude, vec!["target/", "*.lock"]);
     }
 
     #[test]

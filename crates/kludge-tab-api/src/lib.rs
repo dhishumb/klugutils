@@ -250,10 +250,13 @@ pub enum TabAction {
     RunChatCommand(String),
     /// Open the shell's workspace search modal in `mode`, optionally
     /// pre-filled with `query`. Posted by the editor for `<leader> f`,
-    /// `<leader> /` and `:grep <pat>`.
+    /// `<leader> /` and `:grep [--root <dir>] <pat>`. `root`, as typed,
+    /// overrides the active tab's root (the shell resolves `~`, `..`
+    /// and relative paths against it).
     OpenSearch {
         mode: SearchMode,
         query: Option<String>,
+        root: Option<String>,
     },
     /// Open `path` in the [`TabRole::Editor`] tab with the cursor at the
     /// 1-based `line` / `col` (either may be `None`), then activate it.

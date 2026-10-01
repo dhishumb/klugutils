@@ -86,6 +86,14 @@ no-op.
   names the `[[agents]]` entry that answers Ask mode (one-shot, off
   the chat transcript); empty = `Config::default_agent()`.
   `Config::search_ask_agent()` does the resolution.
+  `exclude` (default `[]`; `DEFAULT_TOML` shows `["target/", "*.lock",
+  "node_modules/"]` commented out) — gitignore-syntax patterns the
+  modal's Files / Text walks and the coder index's `!index` walk skip,
+  on top of the per-repo `.kludge/search-ignore`
+  (`kludge_agents::walk::Excludes`). kludge-core hands it to
+  `Index::set_search_exclude` at startup and on reload.
+  `search_exclude_is_empty_by_default_and_parses` keeps the default,
+  the commented example and parsing in agreement.
 - `[ui]` — shell-wide look. `overlay_background` (default
   `"#141620"`) is the `#rrggbb` fill every popup / overlay gets;
   `"none"` keeps overlays on the terminal's default background (see-

@@ -78,6 +78,36 @@ stays delegated to the configured ACP agents.
   stored as vector rows: id (sha256-derived) + embedding
   (FixedSizeList) + payload_json (path / line range / snippet /
   repo_root / indexed_at).
+- **Roots.** `repo_root` is stored canonical (`index::canonical_root`:
+  symlinks resolved — `/var` → `/private/var` — `.` / `..` / trailing
+  slashes gone; a missing path normalised lexically), and every
+  comparison is by path components (`is_under`, `root_covers`), never
+  string equality. Each root keeps its own meta row
+  (`repo_meta:<root>` in `coder/index/meta`) and the list of indexed
+  roots (`roots`), so `index_repo(B)` never sweeps root A's chunks — the
+  pre-fix shared `repo_meta` row did exactly that and is now read once,
+  only by the root `dir_map` says it belonged to. Runs for one root are
+  serialised (`root_locks`); `covering_root(root)` answers "is anything
+  indexed here?" for the search modal's `no index` state.
+- **`index_repo_with_progress(root, &|IndexProgress { done, total }|)`**
+  walks first (so there is a denominator), then reports after every
+  file — the search modal's `i` drives its footer with it. An embed
+  failure mid-run stores the meta gathered so far, so the next run
+  resumes.
+- **`search_where(query, want, fetch, accept)`**: one embed, then the
+  vector search widens ×4 per round (to `MAX_FILTERED_FETCH` = 4000)
+  until `want` hits pass `accept` or the table runs out — the root /
+  include-filter / exclusion filter of Semantic and Ask.
+- **Exclusions** (`walk.rs`, `Excludes`): `[search] exclude` patterns
+  (`Index::set_search_exclude`, set by kludge-core at startup and on
+  reload) plus the root's `.kludge/search-ignore`, gitignore syntax,
+  compiled into one `Gitignore` at the walk root and applied in the
+  index walk's `filter_entry`. A newly excluded file's chunks are swept
+  as stale on the next run. The search modal's Files / Text walkers use
+  the same type.
+- `EmbeddingClient::unavailable_reason()` — the disabled backend's
+  message or the lazy model's failed load (`LazyModel::failure`), for
+  "embeddings unavailable: ..." lines.
 
 ## ChatContext
 

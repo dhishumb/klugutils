@@ -11,6 +11,10 @@
 //! (`rg -F`, or `regex::escape` in-process), so typing `foo(` searches
 //! for `foo(` instead of erroring on the unbalanced paren.
 
+use kludge_agents::walk::Excludes;
+
+use super::filter::{FilterSpec, PathFilter};
+
 use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -86,15 +90,57 @@ fn detect_rg() -> bool {
         .unwrap_or(false)
 }
 
+/// What a Text search is narrowed by besides the pattern.
+#[derive(Clone, Debug, Default)]
+pub struct TextFilters {
+    /// Include filters (types, globs, path prefix).
+    pub spec: FilterSpec,
+    /// `[search] exclude` patterns (the root's `.kludge/search-ignore`
+    /// is read on the worker).
+    pub exclude: Vec<String>,
+}
+
+/// The compiled filters, built on the worker.
+struct Narrow {
+    filter: PathFilter,
+    excludes: Excludes,
+}
+
+impl Narrow {
+    fn keep(&self, root: &Path, path: &Path) -> bool {
+        !self.excludes.is_excluded(path, false) && self.filter.matches_abs(root, path)
+    }
+}
+
 /// Spawn a search for `query` under `root` and return the receiver. Every
 /// message carries `generation`. `force_inproc` skips `rg` even when it's
 /// installed (tests and the fallback measurement). The worker exits when
 /// the work is done or the receiver is dropped (the next `send` errors).
+/// Unfiltered — tests and measurements; the modal uses [`spawn_filtered`].
+#[cfg(test)]
 pub fn spawn_search(
     query: String,
     root: PathBuf,
     generation: u64,
     force_inproc: bool,
+) -> Receiver<(u64, GrepMsg)> {
+    spawn_filtered(
+        query,
+        root,
+        generation,
+        force_inproc,
+        TextFilters::default(),
+    )
+}
+
+/// [`spawn_search`], narrowed by `filters`: only hits in files that pass
+/// count toward the cap.
+pub fn spawn_filtered(
+    query: String,
+    root: PathBuf,
+    generation: u64,
+    force_inproc: bool,
+    filters: TextFilters,
 ) -> Receiver<(u64, GrepMsg)> {
     let (tx, rx) = mpsc::channel::<(u64, GrepMsg)>();
     super::spawn_named("kludge-search-grep", move || {
@@ -103,10 +149,14 @@ pub fn spawn_search(
         if tx.send((generation, GrepMsg::Backend(use_rg))).is_err() {
             return;
         }
+        let narrow = Narrow {
+            filter: PathFilter::new(&filters.spec),
+            excludes: Excludes::load(&root, &filters.exclude),
+        };
         if use_rg {
-            run_rg(&pat, &root, generation, &tx);
+            run_rg(&pat, &root, &filters, &narrow, generation, &tx);
         } else {
-            run_inprocess(&pat, &root, generation, &tx);
+            run_inprocess(&pat, &root, &narrow, generation, &tx);
         }
     });
     rx
@@ -123,8 +173,17 @@ fn clip_preview(mut s: String) -> String {
     s
 }
 
-fn run_rg(pat: &TextPattern, root: &Path, g: u64, tx: &Sender<(u64, GrepMsg)>) {
+fn run_rg(
+    pat: &TextPattern,
+    root: &Path,
+    filters: &TextFilters,
+    narrow: &Narrow,
+    g: u64,
+    tx: &Sender<(u64, GrepMsg)>,
+) {
     let mut cmd = Command::new("rg");
+    // Globs and the ignore file resolve against the root, like the walk.
+    cmd.current_dir(root);
     cmd.args([
         "--no-heading",
         "--line-number",
@@ -135,10 +194,33 @@ fn run_rg(pat: &TextPattern, root: &Path, g: u64, tx: &Sender<(u64, GrepMsg)>) {
     if pat.literal {
         cmd.arg("--fixed-strings");
     }
+    // Exclusions up front so rg doesn't descend into them; every hit is
+    // still checked against the compiled filters below.
+    if let Some(f) = narrow.excludes.ignore_file() {
+        cmd.arg("--ignore-file").arg(f);
+    }
+    for p in &filters.exclude {
+        let p = p.trim();
+        if !p.is_empty() && !p.starts_with('#') && !p.starts_with('!') {
+            cmd.arg("--glob").arg(format!("!{p}"));
+        }
+    }
+    // `in:` narrows the walk itself.
+    let prefix = filters
+        .spec
+        .prefix
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/');
+    let target = if prefix.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(prefix)
+    };
     let mut child = match cmd
         .arg("--")
         .arg(&pat.pattern)
-        .arg(root)
+        .arg(&target)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -162,6 +244,9 @@ fn run_rg(pat: &TextPattern, root: &Path, g: u64, tx: &Sender<(u64, GrepMsg)>) {
             break;
         }
         if let Some(mut hit) = parse_rg_line(&line) {
+            if !narrow.keep(root, &hit.path) {
+                continue;
+            }
             count += 1;
             hit.preview = clip_preview(hit.preview);
             if tx.send((g, GrepMsg::Hit(hit))).is_err() {
@@ -208,7 +293,13 @@ fn split_once_path_col(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn run_inprocess(pat: &TextPattern, root: &Path, g: u64, tx: &Sender<(u64, GrepMsg)>) {
+fn run_inprocess(
+    pat: &TextPattern,
+    root: &Path,
+    narrow: &Narrow,
+    g: u64,
+    tx: &Sender<(u64, GrepMsg)>,
+) {
     let source = if pat.literal {
         regex::escape(&pat.pattern)
     } else {
@@ -222,10 +313,15 @@ fn run_inprocess(pat: &TextPattern, root: &Path, g: u64, tx: &Sender<(u64, GrepM
         }
     };
 
+    let excludes = narrow.excludes.clone();
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
         .git_exclude(true)
+        .filter_entry(move |e| {
+            e.file_name() != ".git"
+                && !excludes.is_excluded(e.path(), e.file_type().is_some_and(|t| t.is_dir()))
+        })
         .build();
 
     let mut count = 0usize;
@@ -237,6 +333,9 @@ fn run_inprocess(pat: &TextPattern, root: &Path, g: u64, tx: &Sender<(u64, GrepM
             continue;
         }
         let path = entry.path();
+        if !narrow.filter.matches_abs(root, path) {
+            continue;
+        }
         let Ok(contents) = std::fs::read_to_string(path) else {
             // Likely a binary file — skip silently.
             continue;

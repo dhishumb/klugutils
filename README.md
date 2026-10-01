@@ -582,6 +582,41 @@ tiling window managers (AeroSpace). Global keys are F-keys or
 `<leader>` chords; the debugger owns `F5` and `F8`–`F11`. To leave a
 tab that is capturing input, press `Esc` first.
 
+### Workspace search
+
+`F3` / `<leader> f` (Files) and `<leader> /` (Text) open one modal that
+searches the workspace four ways — **Files** (fuzzy path), **Text**
+(grep: `rg` if installed, else in-process), **Semantic** (vector search
+over the coder index) and **Ask** (a one-shot answer citing indexed
+sources); `Tab` / `S-Tab` switch mode and keep the query.
+
+| Key | Action |
+| --- | --- |
+| type / `Backspace` | Edit the query |
+| `Tab` / `S-Tab` | Cycle Files / Text / Semantic / Ask |
+| `Up` / `Down`, `PgUp` / `PgDn` | Move the selection; `S-Up` / `S-Down` scroll the preview |
+| `Enter` | Open in the Editor at the line (Ask: send the question first) |
+| `F6` | Search another folder: a path, `~/...`, or relative to the current root (`..` works); `Up` / `Down` recall this session's last 8 roots |
+| `F7` | Filter form: types, include globs, exclude globs, path prefix — kept for the session |
+| `i` | When Semantic / Ask says `no index for <root> (press i to index it)`: index it, with `indexing N/M files` in the footer, then re-run |
+| `F2` | (Ask) send the finished answer to chat as context |
+| `Esc` | Close |
+
+Filter tokens in the query narrow every mode and show as chips in the
+header: `t:py` / `t:rs` (file types — rg's names), `g:services/billing/**`
+(include glob, repeatable), `!g:*_test.py` (exclude glob), `in:src/`
+(path prefix). A token overrides the same field of the `F7` form for
+that query. A glob with a `/` matches the path from the root, one
+without matches the file name.
+
+`[search] exclude = ["target/", "*.lock", "node_modules/"]` and a
+per-repo `.kludge/search-ignore` (both gitignore syntax) keep paths out
+of Files, Text and `!index`. When Semantic or Ask comes back empty the
+modal says why: no index for the root, the model loading, or
+`embeddings unavailable: <reason>` (missing bundled model files name
+`kludge fetch-models`). `:grep --root <dir> <pattern>` opens Text mode
+over another folder from the editor.
+
 ### Command palette
 
 `F4` opens a fuzzy palette listing every app action (help,
@@ -805,7 +840,7 @@ buffer, or the explorer sidebar.
 | `:set nu` / `:set rnu` / `:set nonu` | Line numbers: absolute / relative / off |
 | `:wsave <name>` / `:wload <name>`    | Save / load a named workspace           |
 | `<leader> w n` / `<leader> w p`      | Cycle workspaces                        |
-| `:grep <pattern>`                    | Project-wide search overlay (rg if present, in-process fallback) |
+| `:grep [--root <dir>] <pattern>`     | Workspace search modal, Text mode, pre-filled (over `<dir>` when given) |
 | `K` (normal mode)                    | LSP hover at the cursor                 |
 | `<leader> d` (normal mode)           | LSP go-to-definition (opens / focuses target file, seeks cursor) |
 | `<leader> a` (normal mode)           | LSP code actions popup                  |
@@ -818,8 +853,11 @@ buffer, or the explorer sidebar.
 ### Folding
 
 `za` toggles the fold at the cursor, `zo` / `zc` open / close it,
-`zR` / `zM` open / close every fold, and `zj` / `zk` move to the next
-fold's start / the previous one's end. A closed fold shows as its first
+`zR` / `zM` open / close every fold, `zj` / `zk` hop to the next /
+previous fold header (`zJ` / `zK`: closed folds only), `zv` opens the
+fold under the cursor, and `]z` / `[z` go to the end / start of the
+fold you're in. With everything folded (`zM`), `zj` visits one fold per
+keystroke. A closed fold shows as its first
 line plus a dim `... N lines`, and a `+` (closed) or `-` (open) marker
 sits left of the line numbers (`[editor] fold_gutter = false` hides the
 markers).

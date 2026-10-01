@@ -142,6 +142,7 @@ to hand-edit. See [`init`](#init) below.
 [routes]  # rule-router patterns → agent name lists
 [editor]  # editor tab, plus the detached-session cache shed
 [lsp]     # language-server lifecycle
+[search]  # workspace search modal: Ask agent, exclusions
 [ui]      # overlay background
 [profiles] # the profile (KEY=value set) a session starts on
 ```
@@ -378,6 +379,26 @@ guide](../../crates/kludge-tab-editor/CLAUDE.md).
 
 A server with any file open is never stopped. The check runs every 30
 seconds, so a server stops up to half a minute after the interval.
+
+## `[search]`
+
+The workspace search modal (`<leader> f` / `<leader> /` / `F3`).
+
+| Key         | Type     | Default | Effect |
+| ----------- | -------- | ------- | ------ |
+| `ask_agent` | string   | `""`    | The `[[agents]]` entry that answers Ask mode (one-shot, off the chat transcript). Empty = the chat's default agent |
+| `exclude`   | [string] | `[]`    | Paths the modal's Files and Text modes and `!index` skip, on top of `.gitignore`. Gitignore syntax relative to the root being searched: `target/` is any directory named target, `/build` only the root's, `*.lock` any lock file, `!keep.lock` re-includes |
+
+```toml
+[search]
+exclude = ["target/", "*.lock", "node_modules/"]
+```
+
+The shipped config carries that line commented out. A repository can
+add its own patterns in `.kludge/search-ignore` (same syntax, one per
+line) — it applies whenever that folder is the search root or is being
+indexed. A file excluded after it was indexed drops out of the index on
+the next `!index` (or `i` in the modal). `!reload` applies a change.
 
 ## `[ui]`
 

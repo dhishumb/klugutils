@@ -497,18 +497,63 @@ resolves them in `resolve_leader`; the editor, which owns the leader
 with a buffer open, posts `TabAction::OpenSearch` for the same chords.
 `F3` opens Files from anywhere (`GLOBAL_KEYS`, next to F1 and F4 — an
 F-key because Ctrl collides with zellij and Alt with AeroSpace). Also the palette entry and the `search` keymap action.
-`:grep <pat>` opens Text mode pre-filled.
+`:grep <pat>` opens Text mode pre-filled; `:grep --root <dir> <pat>`
+over `<dir>` (`TabAction::OpenSearch { root }`, resolved by the shell
+against the default root like the `F6` form; a bad one opens at the
+default root with a `--root: ...` footer note).
 
-**The root** is fixed at open and shown top-right: the active tab's
-`Tab::search_root()` (editor → project root, Files → its cwd, Git → the
-selected repo), else `find_repo_root(ctx.cwd())`. Never the process cwd.
+**The root** starts as the active tab's `Tab::search_root()` (editor →
+project root, Files → its cwd, Git → the selected repo), else
+`find_repo_root(ctx.cwd())` — never the process cwd — and is shown
+top-right as `F6 <root>`. `F6` opens the root form (`search/root.rs`,
+a `kludge_tab_api::form` with one field): an absolute path, `~` / `~/x`
+(`$HOME` — one user, so the daemon's is the client's), or a path
+relative to the current root, `..` folded lexically (`resolve_root`,
+one `stat`); `Up` / `Down` walk the session's recent roots (last 8,
+most recent first); `Enter` calls `SearchModal::set_root` (restarts the
+walk, drops Text / Semantic / Ask results, re-runs the query); a bad
+path keeps the form open with the reason in its title; `Esc` cancels.
+
+**Per-session memory.** `SearchSession { recent_roots, filter }` lives
+on `App` (`search_session`), is handed to `SearchModal::with_session`
+at open, and copied back after every key — so recent roots and the
+`F7` form survive close / reopen, and another terminal starts clean.
+
+**Exclusions** (`kludge_agents::walk::Excludes`): `[search] exclude`
+(gitignore syntax, relative to the root) plus the root's
+`.kludge/search-ignore`, compiled into one `Gitignore`. Files' walk
+and the in-process grep skip them in `filter_entry` (and `.git`); `rg`
+gets `--ignore-file <that file>` and `--glob !<pat>` per config
+pattern, run with `current_dir(root)`, and every hit is re-checked;
+the shared `Index` gets the patterns via `set_search_exclude` (at
+`Services::with_embed` and in `sync_config`) for `!index`, and Semantic
+drops hits in excluded paths at query time too.
+
+**Include filters** (`search/filter.rs`). Query tokens — whitespace
+words `t:<type>`, `g:<glob>`, `!g:<glob>`, `in:<prefix>`; `g` / `!g` /
+`t` repeat — are parsed out (`parse_query`; a value-less `t:` mid-typing
+is dropped) and the rest is the query text the backend sees. The `F7`
+form (types, include globs, exclude globs, path prefix; lists split on
+spaces / commas) sets the session's `FilterSpec`; tokens override it
+field by field (`FilterSpec::overlay`). `PathFilter` compiles the
+result: a glob with a `/` matches the root-relative path (`*` stays in
+one directory, `**` crosses), one without matches the file name; types
+come from `rg --type-list` (probed once, on the walk thread —
+`prewarm_types`) else a built-in map (`builtin_types`, ~35 names; `rs`
+aliases rg's `rust`); an unknown type matches nothing and its chip
+reads `t:x?`. Files ranks the filtered view (`FilesState::view`,
+rebuilt — and the `Ranker` cache reset — when the filter signature or
+the walk length changes); Text filters hits before the 500 cap (`in:`
+also narrows rg's search path); Semantic / Ask filter inside
+`Index::search_where`. Results are cached / de-duplicated by
+`run_key()` = query (tokens included) + the form's signature.
 
 | Mode | Backend | Fires |
 | --- | --- | --- |
 | Files | `ignore` walk (gitignore-aware, files only, `.git` skipped, cap 200k), streamed in batches from a std thread at open; `nucleo-matcher` ranks top 200 with match indices | every keystroke, in-process |
 | Text | `search/grep.rs` (moved from the editor): `rg` if on `$PATH`, else `ignore` + `regex`. A query that isn't a valid regex is a literal (`rg -F` / `regex::escape`). Cap 500 hits | debounced 150 ms |
-| Semantic | `Index::search(q, 120)` on a std thread, filtered to hits whose `repo_root` is the (canonical) root, top 30, cosine score shown. Cached by query for the modal's lifetime | debounced 400 ms, ≥ 3 chars |
-| Ask | `search_multihop` (or `search`, per `[coder] multihop_retrieval`) filtered to root, top 8 → `build_ask_prompt` (`[n] path:start-end` snippets, ≤ 60 lines each) → a one-shot `Session` from the shared `Services::agents_registry` (`[search] ask_agent`, else the default agent) | Enter only |
+| Semantic | `Index::search_where(q, 30, 120, accept)` on a std thread: one embed, the vector search widened ×4 per round (to 4000) until 30 hits pass — under the canonical root by path components (`is_under`, so a symlinked / `/private/var` / trailing-slash / subfolder root matches), the include filters and the exclusions. Cosine score shown. Cached by `run_key()` for the modal's lifetime | debounced 400 ms, ≥ 3 chars |
+| Ask | `search_where` (or `search_multihop` then the same filter, per `[coder] multihop_retrieval`), top 8 → `build_ask_prompt` (`[n] path:start-end` snippets, ≤ 60 lines each) → a one-shot `Session` from the shared `Services::agents_registry` (`[search] ask_agent`, else the default agent) | Enter only |
 
 | Key | Action |
 | --- | --- |
@@ -518,6 +563,9 @@ selected repo), else `find_repo_root(ctx.cwd())`. Never the process cwd.
 | `S-Up` / `S-Down` | Scroll the preview |
 | `Enter` | Open in the Editor at the line (`TabAction::OpenAt` semantics). In Ask: submit when the question changed (`should_submit`), else open the selected source |
 | `F2` (Ask) | Once the answer is `Done`: close, focus chat, and queue the question, answer and sources as context for this session's next turn |
+| `F6` | Root form: search another folder (see **The root**) |
+| `F7` | Filter form: types / include globs / exclude globs / path prefix |
+| `i` (Semantic / Ask) | Only while the results say `no index for <root> (press i to index it)`: index the root on a worker (`search/index_job.rs`, `Index::index_repo_with_progress`), footer `indexing N/M files`, then re-run the query / re-ask. Anywhere else `i` is query text |
 | `Esc` | Close |
 
 The modal owns **every** key while open (checked in
@@ -561,25 +609,52 @@ modes, still streaming, failed) `F2` is swallowed, so the user's own
   It uses `AgentRegistry::spawn`, not `kludge_agents::spawn_session`,
   which only knows the built-in kinds.
 
-**Degraded states** are one-line messages in the results pane: no
-embedding backend ("semantic search unavailable | ..."), no chunks for
-this root ("no index for <root> | run !index in chat"), no agent ("no
-agent for Ask | set [search] ask_agent"). A missing `rg` silently falls
-back and the footer says `in-proc`.
+**Degraded states** are one-line messages in the results pane that say
+*why* it is empty — `SearchModal::sem_message` for Semantic, in this
+order: `indexing N/M files...`; `embeddings unavailable: <reason>`
+(`EmbeddingClient::unavailable_reason`: a disabled backend's message —
+missing bundled model files name `kludge fetch-models` — or the lazy
+model's failed load); `type 3+ characters ...`; `embeddings: loading
+model...` (a query in flight while the model loads); `no index for
+<root> (press i to index it)` (no indexed root covers this one —
+`Index::covering_root`); `no matches under <root> [for this filter]`.
+Ask shows the same no-index line (`AskMsg::NoIndex`, `ask.no_index`)
+and "no agent for Ask | set [search] ask_agent". A missing `rg`
+silently falls back and the footer says `in-proc`.
+
+**The Semantic root bug (fixed after v3.15.1).** `Index` kept one `repo_meta` row
+for every root, so `index_repo(B)` swept every chunk of root A as
+stale — index the Editor's project after the chat's cwd and the first
+was gone. And the modal kept a hit only when `repo_root ==
+canonicalize(root)` as strings. Now: per-root meta, `canonical_root`
+on both sides, component-wise `is_under`. Tests:
+`semantic_finds_hits_through_a_symlinked_or_subfolder_root`,
+`indexing_a_second_root_keeps_the_first_roots_chunks`.
 
 **Layout.** 90% × 80% centred, `Clear`ed. Row 1: mode chips (active
-reversed) and the root; row 2: the query; body: results 45% left,
-preview 55% right — stacked (preview 40% below) when the panel is
-under 100 columns; footer: count | backend (`nucleo` / `rg` / `in-proc`
-/ `index` / agent name) | elapsed or a `|/-\` spinner.
+reversed), `F7` + the filter chips (`filter` when none; at most half
+the row), then `F6 <root>` right-aligned; row 2: the query; body:
+results 45% left, preview 55% right — stacked (preview 40% below) when
+the panel is under 100 columns; footer: count | backend (`nucleo` /
+`rg` / `in-proc` / `index` / agent name) | elapsed or a `|/-\` spinner
+— replaced by `indexing N/M files` while `i` runs, then by its result
+(`indexed N file(s), M chunk(s) added` / `index failed: ...`) or a
+`--root:` note. The `F6` / `F7` forms draw centred over the panel.
+Glyph-guard screens: `search`, `search:chips`, `search:root-form`,
+`search:filter-form`, `search:semantic-empty`, `search:indexing`.
 
 Tests: the pure helpers (`Ranker::rank`, `text_pattern`, `due` /
-`should_fire`, `is_current`, `filter_to_root`, `build_ask_prompt`,
+`should_fire`, `is_current`, `filter_to_root`, `parse_query`,
+`PathFilter`, `resolve_root`, `SearchSession::remember`, `build_ask_prompt`,
 `should_submit`, `can_send_to_chat`, `chat_context`, `resolve_leader`)
 are unit-tested; `app.rs`'s
 `search_tests` drive a real `App` over `test_support::test_services()`
 (an isolated LanceDB in a temp dir) for key routing, `OpenAt`,
-two-session isolation, and Ask → `F2` → chat (queued on this view only). `measure_idle_redraws_with_the_modal_open`
+two-session isolation, Ask → `F2` → chat (queued on this view only),
+and `grep_root_and_the_search_session_outlive_one_open`; `search::tests`
+drive a `SearchModal` over isolated services with a fake embedder for
+the empty states, `i`, `F6`, `F7`, tokens on a monorepo fixture (Files
+and Text with both `rg` and in-process) and exclusions. `measure_idle_redraws_with_the_modal_open`
 (`#[ignore]`) runs the real session loop against a counting frontend.
 
 ## Which-key sheet

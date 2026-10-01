@@ -33,12 +33,17 @@ pub enum WalkMsg {
 }
 
 /// Walk `root` (files only, `.gitignore`-aware, hidden files included
-/// like the grep backends) on a std thread, streaming batches. Stops at
-/// `cap` paths or when the receiver is dropped.
-pub fn spawn_walk(root: PathBuf, cap: usize) -> Receiver<WalkMsg> {
+/// like the grep backends) on a std thread, streaming batches. Skips
+/// what `exclude` (`[search] exclude`) and the root's
+/// `.kludge/search-ignore` exclude. Stops at `cap` paths or when the
+/// receiver is dropped.
+pub fn spawn_walk(root: PathBuf, cap: usize, exclude: Vec<String>) -> Receiver<WalkMsg> {
     let (tx, rx) = mpsc::channel();
     super::spawn_named("kludge-search-walk", move || {
+        // Warm the `t:` type map off the UI thread (one `rg` spawn).
+        super::filter::prewarm_types();
         let start = Instant::now();
+        let excludes = kludge_agents::walk::Excludes::load(&root, &exclude);
         let mut batch = Vec::with_capacity(BATCH);
         let mut total = 0usize;
         let mut capped = false;
@@ -48,7 +53,10 @@ pub fn spawn_walk(root: PathBuf, cap: usize) -> Receiver<WalkMsg> {
             .git_exclude(true)
             // A `.git` dir is hidden-but-not-ignored; its objects are
             // never what anyone is looking for.
-            .filter_entry(|e| e.file_name() != ".git")
+            .filter_entry(move |e| {
+                e.file_name() != ".git"
+                    && !excludes.is_excluded(e.path(), e.file_type().is_some_and(|t| t.is_dir()))
+            })
             .build();
         for entry in walker.flatten() {
             if !entry.file_type().is_some_and(|t| t.is_file()) {
@@ -154,6 +162,13 @@ fn narrows(prev: &str, q: &str) -> bool {
 }
 
 impl Ranker {
+    /// Forget every cached ranking — the path list changed in a way its
+    /// length doesn't show (a new filter over the same walk).
+    pub fn reset(&mut self) {
+        self.cache.clear();
+        self.prev = None;
+    }
+
     /// Fuzzy-rank `paths` against `query`, best first, at most `limit`
     /// rows, with match indices for the rows kept. An empty query
     /// returns the first `limit` paths in walk order.
@@ -307,7 +322,7 @@ mod tests {
     #[ignore]
     fn measure_rank_breakdown() {
         let root = std::env::var("KLUDGE_BENCH_ROOT").unwrap();
-        let (paths, _) = drain(spawn_walk(root.into(), MAX_PATHS));
+        let (paths, _) = drain(spawn_walk(root.into(), MAX_PATHS, Vec::new()));
         let mut r = Ranker::default();
         eprintln!("paths={} threads={}", paths.len(), r.matchers.len());
         for q in ["a", "s", "x", "ap", "app"] {
@@ -375,16 +390,45 @@ mod tests {
             std::fs::write(dir.join(format!("src/f{i}.rs")), "x").unwrap();
         }
 
-        let (all, capped) = drain(spawn_walk(dir.clone(), MAX_PATHS));
+        let (all, capped) = drain(spawn_walk(dir.clone(), MAX_PATHS, Vec::new()));
         assert!(!capped);
         assert!(all.iter().all(|p| !p.starts_with("target/")), "{all:?}");
         assert!(all.iter().all(|p| !p.starts_with(".git/")), "{all:?}");
         assert!(all.contains(&"src/f3.rs".to_string()), "{all:?}");
         assert_eq!(all.len(), 11, "10 sources + .gitignore: {all:?}");
 
-        let (few, capped) = drain(spawn_walk(dir.clone(), 4));
+        let (few, capped) = drain(spawn_walk(dir.clone(), 4, Vec::new()));
         assert!(capped);
         assert_eq!(few.len(), 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `[search] exclude` and the per-repo `.kludge/search-ignore` keep
+    /// their paths out of the walk.
+    #[test]
+    fn the_walk_skips_configured_and_per_repo_exclusions() {
+        let dir = crate::search::test_dir("walk-ex");
+        for f in [
+            "src/a.rs",
+            "node_modules/p/i.js",
+            "Cargo.lock",
+            "gen/out.rs",
+            ".kludge/search-ignore",
+        ] {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+        }
+        std::fs::write(dir.join(".kludge/search-ignore"), "gen/\n").unwrap();
+        let (all, _) = drain(spawn_walk(
+            dir.clone(),
+            MAX_PATHS,
+            vec!["node_modules/".into(), "*.lock".into()],
+        ));
+        assert!(all.contains(&"src/a.rs".to_string()), "{all:?}");
+        for gone in ["node_modules/p/i.js", "Cargo.lock", "gen/out.rs"] {
+            assert!(!all.contains(&gone.to_string()), "{gone}: {all:?}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

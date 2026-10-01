@@ -194,7 +194,7 @@ The response pane is replaced with a streaming transcript.
 | `Y` / `p` / `P`                      | Yank the line / put after / put before (the register is the system clipboard) |
 | `:set nu` / `:set rnu` / `:set nonu` | Line numbers absolute / relative / off  |
 | `:wsave <name>` / `:wload <name>`    | Save / load a named workspace           |
-| `:grep <pattern>`                    | Project-wide search overlay — `rg` if present, in-process `ignore` + `regex` fallback. `j`/`k` move, `Enter` opens + seeks, `Esc`/`q` close |
+| `:grep [--root <dir>] <pattern>`     | Workspace search modal, Text mode, pre-filled — over `<dir>` when given (`~`, `..`, relative to the project root). See "Workspace search modal" |
 | `:help` / `:h`                       | Pop the global `?` help overlay         |
 
 ### Folding
@@ -204,7 +204,10 @@ The response pane is replaced with a streaming transcript.
 | `za`             | Toggle the innermost fold at the cursor                       |
 | `zo` / `zc`      | Open / close it (`zc` outside any fold says so)               |
 | `zR` / `zM`      | Open all / close all folds                                    |
-| `zj` / `zk`      | Next fold's start / previous fold's end                       |
+| `zj` / `zk`      | Next / previous fold header (open or closed; after `zM`, one hop per fold) |
+| `zJ` / `zK`      | Next / previous closed fold header                            |
+| `zv`             | Open the fold(s) under the cursor                             |
+| `]z` / `[z`      | Last line / header of the open fold around the cursor         |
 | `zz` / `zt` / `zb` | Scroll the cursor line to centre / top / bottom             |
 
 `z` then any other key (or `Esc`) cancels. A closed fold is one line to
@@ -424,3 +427,39 @@ pinned: true
 | `Esc`           | Leave terminal focus (terminal stays open)            |
 | `` ` ``         | Close terminal (when focused, sent to inner shell)    |
 | Anything else   | Forwarded to the pty as the matching xterm sequence  |
+
+## Workspace search modal
+
+`F3` / `<leader> f` (Files) and `<leader> /` (Text) open one modal that
+searches the workspace four ways — **Files** (fuzzy path), **Text**
+(grep: `rg` if installed, else in-process), **Semantic** (vector search
+over the coder index) and **Ask** (a one-shot answer citing indexed
+sources); `Tab` / `S-Tab` switch mode and keep the query.
+
+| Key | Action |
+| --- | --- |
+| type / `Backspace` | Edit the query |
+| `Tab` / `S-Tab` | Cycle Files / Text / Semantic / Ask |
+| `Up` / `Down`, `PgUp` / `PgDn` | Move the selection; `S-Up` / `S-Down` scroll the preview |
+| `Enter` | Open in the Editor at the line (Ask: send the question first) |
+| `F6` | Search another folder: a path, `~/...`, or relative to the current root (`..` works); `Up` / `Down` recall this session's last 8 roots |
+| `F7` | Filter form: types, include globs, exclude globs, path prefix — kept for the session |
+| `i` | When Semantic / Ask says `no index for <root> (press i to index it)`: index it, with `indexing N/M files` in the footer, then re-run |
+| `F2` | (Ask) send the finished answer to chat as context |
+| `Esc` | Close |
+
+Filter tokens in the query narrow every mode and show as chips in the
+header: `t:py` / `t:rs` (file types — rg's names), `g:services/billing/**`
+(include glob, repeatable), `!g:*_test.py` (exclude glob), `in:src/`
+(path prefix). A token overrides the same field of the `F7` form for
+that query. A glob with a `/` matches the path from the root, one
+without matches the file name.
+
+`[search] exclude = ["target/", "*.lock", "node_modules/"]` and a
+per-repo `.kludge/search-ignore` (both gitignore syntax) keep paths out
+of Files, Text and `!index`. When Semantic or Ask comes back empty the
+modal says why: no index for the root, the model loading, or
+`embeddings unavailable: <reason>` (missing bundled model files name
+`kludge fetch-models`). `:grep --root <dir> <pattern>` opens Text mode
+over another folder from the editor.
+

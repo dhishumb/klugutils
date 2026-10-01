@@ -101,6 +101,13 @@ pub fn render(m: &SearchModal, frame: &mut Frame) {
     render_preview(m, frame, pv_inner);
 
     frame.render_widget(Paragraph::new(footer_line(m, rows[3].width)), rows[3]);
+
+    // A form (F6 root / F7 filters) sits over the panel and takes keys.
+    match &m.overlay {
+        Some(super::Overlay::Root(f)) => f.form.render(frame, area),
+        Some(super::Overlay::Filter(f)) => f.render(frame, area),
+        None => {}
+    }
 }
 
 fn chips_line(m: &SearchModal, width: u16) -> Line<'static> {
@@ -124,14 +131,27 @@ fn chips_line(m: &SearchModal, width: u16) -> Line<'static> {
         };
         spans.push(Span::styled(format!(" {label} "), st));
     }
+    // The filter in force as chips (F7 edits the form; tokens in the
+    // query override it), then the root (F6 changes it).
+    spans.push(Span::styled("  F7 ", Style::default().fg(Color::DarkGray)));
+    let chips = m.chips();
+    if chips.is_empty() {
+        spans.push(Span::styled("filter", Style::default().fg(Color::DarkGray)));
+    } else {
+        // At most half the row; the root keeps the rest.
+        let budget = (width as usize / 2).max(8);
+        let text = fit(&chips.join(" "), budget);
+        spans.push(Span::styled(text, Style::default().fg(Color::Yellow)));
+    }
     let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     let root = m.root.display().to_string();
-    let room = (width as usize).saturating_sub(used + 2);
+    let room = (width as usize).saturating_sub(used + 2 + 3);
     if room > 3 {
         let root = tail_fit(&root, room);
-        let gap = (width as usize).saturating_sub(used + root.chars().count());
+        let gap = (width as usize).saturating_sub(used + 3 + root.chars().count());
         spans.push(Span::raw(" ".repeat(gap)));
-        spans.push(Span::styled(root, Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled("F6 ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(root, Style::default().fg(Color::Gray)));
     }
     Line::from(spans)
 }
@@ -212,6 +232,12 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
             (count, timing)
         }
     };
+    // Indexing (`i`) and its outcome outrank the mode's own timing.
+    let timing = match (&m.indexing, &m.notice) {
+        (Some(job), _) => format!("{} {}", spin(), job.status()),
+        (None, Some(n)) => n.clone(),
+        (None, None) => timing,
+    };
     let left = format!(" {count} | {} | {timing}", m.backend());
     let keys = if m.can_send_to_chat() {
         "F2 send to chat | Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close "
@@ -267,16 +293,19 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
                     "walking..."
                 } else if m.files.paths.is_empty() {
                     "no files under this root"
+                } else if m.files.visible().is_empty() {
+                    "no files match the filter"
                 } else {
                     "no matches"
                 };
                 return message(frame, area, msg);
             }
+            let visible = m.files.visible();
             m.files
                 .ranked
                 .iter()
-                .map(|r| {
-                    let path = &m.files.paths[r.idx];
+                .filter_map(|r| visible.get(r.idx).map(|p| (p, r)))
+                .map(|(path, r)| {
                     let mut spans = Vec::new();
                     let mut hl = r.indices.iter().peekable();
                     for (i, ch) in path.chars().enumerate().take(w.saturating_sub(2)) {
@@ -299,7 +328,7 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
             if m.text.hits.is_empty() {
                 let msg = if let Some(e) = &m.text.error {
                     e.clone()
-                } else if m.query.is_empty() {
+                } else if m.query_text().trim().is_empty() {
                     "type to grep this workspace (regex, or literal if it isn't one)".into()
                 } else if m.text.rx.is_some()
                     || m.text.fired_for.as_deref() != Some(m.query.as_str())
@@ -328,11 +357,8 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
                 .collect()
         }
         SearchMode::Semantic => match &m.sem.shown {
-            _ if m.query.trim().chars().count() < super::semantic::MIN_CHARS => {
-                return message(frame, area, "type 3+ characters for a semantic search");
-            }
-            Some(SemOutcome::NoIndex(msg)) | Some(SemOutcome::Error(msg)) => {
-                return message(frame, area, msg);
+            _ if m.sem_message().is_some() => {
+                return message(frame, area, &m.sem_message().unwrap_or_default());
             }
             Some(SemOutcome::Hits(hits)) => hits
                 .iter()
@@ -352,12 +378,12 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
                     ])
                 })
                 .collect(),
-            None if m.deps.index.embedder().is_loading() => {
-                return message(frame, area, kludge_agents::embeddings::LOADING_STATUS);
-            }
-            None => return message(frame, area, "embedding..."),
+            _ => return message(frame, area, "embedding..."),
         },
         SearchMode::Ask => {
+            if let Some(job) = &m.indexing {
+                return message(frame, area, &format!("{}...", job.status()));
+            }
             if let Some(msg) = &m.ask.message {
                 return message(frame, area, msg);
             }

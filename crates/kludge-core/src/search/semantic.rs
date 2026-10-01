@@ -14,7 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kludge_agents::index::{Hit, Index};
+use kludge_agents::index::{Hit, Index, canonical_root, is_under};
+use kludge_agents::walk::Excludes;
+
+use super::filter::{FilterSpec, PathFilter, rel_string};
 
 /// Hits requested from the index per query — ×4 over what's shown,
 /// because hits from other indexed repos are filtered out afterwards.
@@ -29,10 +32,11 @@ pub const MIN_CHARS: usize = 3;
 /// What a semantic query came back with.
 #[derive(Clone, Debug)]
 pub enum SemOutcome {
+    /// Hits under the root that pass the filters (possibly none).
     Hits(Vec<Hit>),
-    /// Nothing indexed for this root (or at all). Carries the message.
+    /// Nothing indexed covers this root. Carries the message; `i` indexes.
     NoIndex(String),
-    /// The embedding / vector call failed.
+    /// The embedding / vector call failed, or no embedder can run.
     Error(String),
 }
 
@@ -42,26 +46,32 @@ pub fn due(now: Instant, last_edit: Instant, delay: Duration) -> bool {
 }
 
 /// Whether the debounced semantic query should fire now: long enough,
-/// quiet long enough, and not already fired (or cached) for this text.
+/// quiet long enough, and not already fired (or cached) for this key.
 pub fn should_fire(
     query: &str,
     last_edit: Option<Instant>,
     now: Instant,
     fired_for: Option<&str>,
+    key: &str,
 ) -> bool {
     let Some(last) = last_edit else { return false };
-    query.trim().chars().count() >= MIN_CHARS
-        && due(now, last, DEBOUNCE)
-        && fired_for != Some(query)
+    query.trim().chars().count() >= MIN_CHARS && due(now, last, DEBOUNCE) && fired_for != Some(key)
 }
 
-/// Keep the hits indexed against `root` (a canonicalized path string),
-/// best first, at most `limit`.
-pub fn filter_to_root(hits: Vec<Hit>, root: &str, limit: usize) -> Vec<Hit> {
-    let root = root.trim_end_matches('/');
+/// Keep the hits whose file is under `root` (canonical) and passes
+/// `accept`, best first, at most `limit`. Compared by path components,
+/// so a symlinked, `/private`-prefixed or trailing-slash root matches
+/// the canonical `repo_root` the index stored, and a subfolder of an
+/// indexed repo keeps that subfolder's hits.
+pub fn filter_to_root(
+    hits: Vec<Hit>,
+    root: &Path,
+    limit: usize,
+    accept: &dyn Fn(&Hit) -> bool,
+) -> Vec<Hit> {
     let mut out: Vec<Hit> = hits
         .into_iter()
-        .filter(|h| h.repo_root.trim_end_matches('/') == root)
+        .filter(|h| is_under(&h.abs_path(), root) && accept(h))
         .collect();
     out.sort_by(|a, b| {
         b.score
@@ -74,53 +84,89 @@ pub fn filter_to_root(hits: Vec<Hit>, root: &str, limit: usize) -> Vec<Hit> {
 
 /// The degraded message for "nothing indexed here".
 pub fn no_index_message(root: &Path) -> String {
-    format!("no index for {} | run !index in chat", root.display())
-}
-
-/// Canonical string form of `root`, the way `Index::index_repo` stores
-/// `repo_root`. Does I/O — call it on a worker.
-pub fn canonical_root(root: &Path) -> String {
-    root.canonicalize()
-        .unwrap_or_else(|_| root.to_path_buf())
-        .display()
-        .to_string()
+    format!("no index for {} (press i to index it)", root.display())
 }
 
 /// Absolute path of a hit.
 pub fn hit_path(h: &Hit) -> PathBuf {
-    Path::new(&h.repo_root).join(&h.path)
+    h.abs_path()
 }
 
-/// Run one semantic query for `query` on a std thread.
+/// What a query is filtered by: the effective include filters and the
+/// `[search] exclude` patterns (the root's `.kludge/search-ignore` is
+/// read on the worker).
+#[derive(Clone, Debug, Default)]
+pub struct SemFilters {
+    pub spec: FilterSpec,
+    pub exclude: Vec<String>,
+}
+
+/// The hit filter for `root` (canonical): include filters on the
+/// root-relative path, and the exclusions. Reads one file.
+pub fn hit_filter(root: &Path, f: &SemFilters) -> Box<dyn Fn(&Hit) -> bool + Send> {
+    let pf = PathFilter::new(&f.spec);
+    let ex = Excludes::load(root, &f.exclude);
+    let root = root.to_path_buf();
+    Box::new(move |h: &Hit| {
+        let abs = h.abs_path();
+        let Ok(rel) = abs.strip_prefix(&root) else {
+            return false;
+        };
+        pf.matches(&rel_string(rel)) && !ex.is_excluded(&abs, false)
+    })
+}
+
+/// Run one semantic query for `query` on a std thread. `key` comes back
+/// with the outcome (the cache key: query + form filter).
 pub fn spawn_query(
     index: Arc<Index>,
     root: PathBuf,
     query: String,
+    key: String,
+    filters: SemFilters,
     generation: u64,
 ) -> Receiver<(u64, String, SemOutcome)> {
     let (tx, rx) = mpsc::channel();
     super::spawn_named("kludge-search-semantic", move || {
-        let outcome = run_query(&index, &root, &query, FETCH, SHOW);
-        let _ = tx.send((generation, query, outcome));
+        let outcome = run_query(&index, &root, &query, &filters, FETCH, SHOW);
+        let _ = tx.send((generation, key, outcome));
     });
     rx
 }
 
-/// Search + root filter, shared by Semantic and Ask retrieval. Blocking
-/// — worker threads only.
-pub fn run_query(index: &Index, root: &Path, query: &str, fetch: usize, show: usize) -> SemOutcome {
-    if index.chunk_count() == 0 {
+/// Why no semantic query can run right now, as the line to show:
+/// `embeddings unavailable: <reason>` (missing model files name
+/// `kludge fetch-models`). `None` when the embedder can run.
+pub fn unavailable(index: &Index) -> Option<String> {
+    index
+        .embedder()
+        .unavailable_reason()
+        .map(|r| embedding_error(&r))
+}
+
+/// Search + root / filter / exclusion filtering, shared by Semantic and
+/// Ask retrieval. `query` is the text with filter tokens already parsed
+/// out. Blocking — worker threads only.
+pub fn run_query(
+    index: &Index,
+    root: &Path,
+    query: &str,
+    filters: &SemFilters,
+    fetch: usize,
+    show: usize,
+) -> SemOutcome {
+    if let Some(msg) = unavailable(index) {
+        return SemOutcome::Error(msg);
+    }
+    let canon = canonical_root(root);
+    if index.covering_root(&canon).is_none() {
         return SemOutcome::NoIndex(no_index_message(root));
     }
-    match index.search(query, fetch) {
-        Ok(hits) => {
-            let kept = filter_to_root(hits, &canonical_root(root), show);
-            if kept.is_empty() {
-                SemOutcome::NoIndex(no_index_message(root))
-            } else {
-                SemOutcome::Hits(kept)
-            }
-        }
+    let accept = hit_filter(&canon, filters);
+    match index.search_where(query, show, fetch, &|h| {
+        is_under(&h.abs_path(), &canon) && accept(h)
+    }) {
+        Ok(hits) => SemOutcome::Hits(hits),
         Err(e) => SemOutcome::Error(embedding_error(&e)),
     }
 }
@@ -129,7 +175,7 @@ pub fn run_query(index: &Index, root: &Path, query: &str, fetch: usize, show: us
 /// multi-line reqwest dump.
 pub fn embedding_error(e: &str) -> String {
     let first = e.lines().next().unwrap_or(e);
-    format!("semantic search unavailable | {first}")
+    format!("embeddings unavailable: {first}")
 }
 
 #[cfg(test)]
@@ -155,19 +201,28 @@ mod tests {
         assert!(due(later, t0, DEBOUNCE));
         assert!(!due(t0 + Duration::from_millis(399), t0, DEBOUNCE));
         // Under three chars never fires.
-        assert!(!should_fire("ab", Some(t0), later, None));
+        assert!(!should_fire("ab", Some(t0), later, None, "ab"));
         // Inside the window doesn't fire.
         assert!(!should_fire(
             "abc",
             Some(t0),
             t0 + Duration::from_millis(100),
-            None
+            None,
+            "abc"
         ));
         // After it, it does — once.
-        assert!(should_fire("abc", Some(t0), later, None));
-        assert!(!should_fire("abc", Some(t0), later, Some("abc")));
+        assert!(should_fire("abc", Some(t0), later, None, "abc"));
+        assert!(!should_fire("abc", Some(t0), later, Some("abc"), "abc"));
+        // The same text under a new filter is a new key: it fires.
+        assert!(should_fire(
+            "abc",
+            Some(t0),
+            later,
+            Some("abc"),
+            "abc\nt:py"
+        ));
         // Nothing typed yet: nothing to fire.
-        assert!(!should_fire("abc", None, later, None));
+        assert!(!should_fire("abc", None, later, None, "abc"));
     }
 
     /// Plan test 6.
@@ -178,14 +233,41 @@ mod tests {
             hits.push(hit("/r/mine", &format!("a{i}.rs"), i as f32 / 100.0));
             hits.push(hit("/r/other", &format!("b{i}.rs"), 0.99));
         }
-        let kept = filter_to_root(hits, "/r/mine", SHOW);
+        let all = |_: &Hit| true;
+        let kept = filter_to_root(hits.clone(), Path::new("/r/mine"), SHOW, &all);
         assert_eq!(kept.len(), 30);
         assert!(kept.iter().all(|h| h.repo_root == "/r/mine"));
         // Best first.
         assert!(kept.windows(2).all(|w| w[0].score >= w[1].score));
         assert_eq!(kept[0].path, "a49.rs");
         // A trailing slash on either side doesn't matter.
-        let kept = filter_to_root(vec![hit("/r/mine/", "x", 0.5)], "/r/mine", SHOW);
+        let kept = filter_to_root(
+            vec![hit("/r/mine/", "x", 0.5)],
+            Path::new("/r/mine"),
+            SHOW,
+            &all,
+        );
         assert_eq!(kept.len(), 1);
+        // A subfolder root keeps only its own hits, and `/r/mine` is not
+        // a prefix of `/r/mine2`.
+        let mixed = vec![
+            hit("/r/mine", "src/a.rs", 0.5),
+            hit("/r/mine", "docs/b.md", 0.6),
+        ];
+        let kept = filter_to_root(mixed, Path::new("/r/mine/src"), SHOW, &all);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, "src/a.rs");
+        let kept = filter_to_root(
+            vec![hit("/r/mine2", "x", 0.5)],
+            Path::new("/r/mine"),
+            SHOW,
+            &all,
+        );
+        assert!(kept.is_empty());
+        // `accept` drops what the filters reject.
+        let kept = filter_to_root(hits, Path::new("/r/mine"), SHOW, &|h: &Hit| {
+            h.path.ends_with("7.rs")
+        });
+        assert!(kept.iter().all(|h| h.path.ends_with("7.rs")) && !kept.is_empty());
     }
 }

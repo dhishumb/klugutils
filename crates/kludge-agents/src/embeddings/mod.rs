@@ -181,6 +181,17 @@ impl EmbeddingClient {
         }
     }
 
+    /// Why no embed can succeed right now: the disabled backend's
+    /// message (missing model files name `kludge fetch-models`), or the
+    /// in-process model's failed load. `None` when embeds can run.
+    pub fn unavailable_reason(&self) -> Option<String> {
+        match &self.backend {
+            Backend::Disabled(msg) => Some(msg.clone()),
+            Backend::Local(m) => m.failure(),
+            _ => None,
+        }
+    }
+
     /// True while an in-process model is loading.
     pub fn is_loading(&self) -> bool {
         self.model_state() == ModelState::Loading

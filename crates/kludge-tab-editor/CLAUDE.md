@@ -120,7 +120,10 @@ when `[editor] fold_gutter`), number.
 | `za`        | Toggle the innermost fold at the cursor                      |
 | `zo` / `zc` | Open / close it; `zc` on a line in no fold sets a status note |
 | `zR` / `zM` | Open all / close all                                         |
-| `zj` / `zk` | Start of the next fold / end of the previous one             |
+| `zj` / `zk` | Next / previous fold header, open or closed — only headers on screen, so after `zM` one hop per top-level fold |
+| `zJ` / `zK` | Next / previous *closed* fold header                         |
+| `zv`        | Open every fold around the cursor (its own header's too)     |
+| `]z` / `[z` | Last line / header of the innermost open fold around the cursor (the old `zj`/`zk` edge moves) |
 | `zz` / `zt` / `zb` | Scroll the cursor line to centre / top / bottom (every buffer, not just this tab) |
 
 `z` then anything else cancels; `Esc` too. The chord lives in
@@ -294,8 +297,11 @@ editor only opens it:
 | `<leader> f`        | Search modal, Files mode (fuzzy path)    |
 | `<leader> /`        | Search modal, Text mode (grep)           |
 | `:grep <pattern>`   | Search modal, Text mode, pre-filled (bare `:grep` opens it empty) |
+| `:grep --root <dir> <pattern>` | The same over `<dir>` (`--root=<dir>` too); `~`, `..` and paths relative to the project root work |
 
-All three post `TabAction::OpenSearch`. The modal's root is the
+All of them post `TabAction::OpenSearch` (`root: Option<String>` carries
+`--root` as typed; `parse_grep_args` splits it off, the shell resolves
+it). The modal's root is the
 editor's current project root (`Tab::search_root`), and Enter comes
 back through `TabAction::OpenAt` → `open_path_at`, which opens the file
 (switching auto-workspace like `open_path`) and puts the cursor on the

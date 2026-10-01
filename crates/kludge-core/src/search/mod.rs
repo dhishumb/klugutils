@@ -12,8 +12,11 @@
 
 pub mod ask;
 pub mod files;
+pub mod filter;
 pub mod grep;
+pub mod index_job;
 pub mod render;
+pub mod root;
 pub mod semantic;
 
 use std::{
@@ -32,8 +35,13 @@ pub use ask::AskDeps as SearchDeps;
 pub use ask::AskContext;
 use ask::{AskState, should_submit};
 use files::{Ranked, Ranker, WalkMsg};
+use filter::{FilterSpec, ParsedQuery, PathFilter, parse_query};
 use grep::{GrepHit, GrepMsg};
-use semantic::SemOutcome;
+use index_job::IndexJob;
+use kludge_tab_api::form::{Form, FormOutcome};
+pub use root::SearchSession;
+use root::{RootForm, RootOutcome};
+use semantic::{SemFilters, SemOutcome};
 
 /// Debounce between the last keystroke and a Text search.
 pub const TEXT_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -86,6 +94,10 @@ pub fn cycle_mode(m: SearchMode, back: bool) -> SearchMode {
 pub struct FilesState {
     /// Root-relative paths, walk order.
     pub paths: Vec<String>,
+    /// `paths` narrowed by the include filters (`None`: no filter).
+    pub view: Option<Vec<String>>,
+    /// `(filter signature, paths.len())` the view was built for.
+    view_key: (String, usize),
     pub walk_rx: Option<Receiver<WalkMsg>>,
     pub walk_elapsed: Option<Duration>,
     pub capped: bool,
@@ -96,6 +108,21 @@ pub struct FilesState {
     last_rank_at: Option<Instant>,
     /// How long the last ranking took — the per-keystroke cost.
     pub last_rank: Duration,
+}
+
+impl FilesState {
+    /// The paths ranked: the filtered view, or every walked path.
+    pub fn visible(&self) -> &[String] {
+        self.view.as_deref().unwrap_or(&self.paths)
+    }
+}
+
+/// A form open over the modal (it gets every key until it closes).
+pub enum Overlay {
+    /// `F6`: search another folder.
+    Root(RootForm),
+    /// `F7`: types / include globs / exclude globs / path prefix.
+    Filter(Form),
 }
 
 /// Text mode's state.
@@ -169,16 +196,46 @@ pub struct SearchModal {
     preview_rx: Receiver<(PreviewKey, Preview)>,
     /// Text mode skips `rg` (tests / the fallback measurement).
     pub force_inproc: bool,
+    /// Recent roots and the filter form, carried between opens by `App`.
+    pub session: SearchSession,
+    pub overlay: Option<Overlay>,
+    /// The query split into text + filter tokens (kept in step with
+    /// `query` by [`SearchModal::reparse`]).
+    parsed: ParsedQuery,
+    /// The form's filter with the query's tokens on top.
+    effective: FilterSpec,
+    filter: PathFilter,
+    /// `i` in Semantic / Ask: indexing the root.
+    pub indexing: Option<IndexJob>,
+    /// A one-line note for the footer: the last index run, a bad root.
+    pub notice: Option<String>,
 }
 
 impl SearchModal {
     /// Open over `root` in `mode`, optionally pre-filled with `query`.
     /// Starts the Files walk at once — it's what makes Files instant.
+    /// (Tests; the shell opens with [`SearchModal::with_session`].)
+    #[cfg(test)]
     pub fn new(deps: SearchDeps, root: PathBuf, mode: SearchMode, query: Option<String>) -> Self {
+        Self::with_session(deps, root, mode, query, SearchSession::default())
+    }
+
+    /// [`SearchModal::new`] carrying a session's recent roots and filter.
+    pub fn with_session(
+        deps: SearchDeps,
+        root: PathBuf,
+        mode: SearchMode,
+        query: Option<String>,
+        session: SearchSession,
+    ) -> Self {
         let (preview_tx, preview_rx) = mpsc::channel();
         let ask_agent = deps.config.search_ask_agent().map(|a| a.name.clone());
         let files = FilesState {
-            walk_rx: Some(files::spawn_walk(root.clone(), files::MAX_PATHS)),
+            walk_rx: Some(files::spawn_walk(
+                root.clone(),
+                files::MAX_PATHS,
+                deps.config.search.exclude.clone(),
+            )),
             ..FilesState::default()
         };
         let now = Instant::now();
@@ -204,9 +261,165 @@ impl SearchModal {
             preview_tx,
             preview_rx,
             force_inproc: false,
+            session,
+            overlay: None,
+            parsed: ParsedQuery::default(),
+            effective: FilterSpec::default(),
+            filter: PathFilter::default(),
+            indexing: None,
+            notice: None,
         };
+        m.reparse();
         m.fire_due(now);
         m
+    }
+
+    /// Re-split the query and recompile the effective filter.
+    fn reparse(&mut self) {
+        self.parsed = parse_query(&self.query);
+        self.effective = self.session.filter.overlay(&self.parsed.tokens);
+        self.filter = PathFilter::new(&self.effective);
+    }
+
+    /// The query text the backends search for (filter tokens removed).
+    pub fn query_text(&self) -> &str {
+        &self.parsed.text
+    }
+
+    /// Header chips for the filter in force; an unknown type gets a `?`.
+    pub fn chips(&self) -> Vec<String> {
+        let mut out = self.effective.chips();
+        for c in out.iter_mut() {
+            if let Some(t) = c.strip_prefix("t:")
+                && self.filter.unknown_types.iter().any(|u| u == t)
+            {
+                c.push('?');
+            }
+        }
+        out
+    }
+
+    /// What a Text / Semantic result is cached and de-duplicated by: the
+    /// query (tokens included) and the form's filter.
+    pub fn run_key(&self) -> String {
+        format!("{}\n{}", self.query, self.session.filter.signature())
+    }
+
+    fn exclude_patterns(&self) -> Vec<String> {
+        self.deps.config.search.exclude.clone()
+    }
+
+    fn sem_filters(&self) -> SemFilters {
+        SemFilters {
+            spec: self.effective.clone(),
+            exclude: self.exclude_patterns(),
+        }
+    }
+
+    /// Make a fresh query fire at once instead of after a debounce.
+    fn fire_now(&mut self, now: Instant) {
+        self.last_edit = Some(now.checked_sub(Duration::from_secs(5)).unwrap_or(now));
+    }
+
+    /// Search `root` instead, in every mode: restart the walk, drop the
+    /// old results and re-run the query. Both roots go on the session's
+    /// recent list.
+    pub fn set_root(&mut self, root: PathBuf) {
+        let now = Instant::now();
+        let old = std::mem::replace(&mut self.root, root.clone());
+        self.session.remember(&old);
+        self.session.remember(&root);
+        let used_rg = self.text.used_rg;
+        self.files = FilesState {
+            walk_rx: Some(files::spawn_walk(
+                root,
+                files::MAX_PATHS,
+                self.exclude_patterns(),
+            )),
+            ..FilesState::default()
+        };
+        self.text = TextState {
+            used_rg,
+            ..TextState::default()
+        };
+        self.sem = SemState::default();
+        self.ask = AskState::default();
+        self.generation += 1;
+        self.selected = 0;
+        self.preview_scroll = 0;
+        self.notice = None;
+        self.rank_files(now);
+        self.fire_now(now);
+        self.fire_due(now);
+    }
+
+    /// Replace the session's filter form and re-run the query.
+    pub fn set_filter(&mut self, spec: FilterSpec) {
+        let now = Instant::now();
+        self.session.filter = spec;
+        self.reparse();
+        self.generation += 1;
+        self.selected = 0;
+        self.preview_scroll = 0;
+        self.text.fired_for = None;
+        self.rank_files(now);
+        if !self.query.is_empty() {
+            self.fire_now(now);
+        }
+        self.fire_due(now);
+    }
+
+    /// `i` means "index this root" — the results say there is no index.
+    pub fn offers_index(&self) -> bool {
+        match self.mode {
+            SearchMode::Semantic => matches!(self.sem.shown, Some(SemOutcome::NoIndex(_))),
+            SearchMode::Ask => self.ask.no_index,
+            _ => false,
+        }
+    }
+
+    /// Start indexing the root (no-op while a run is going).
+    pub fn start_index(&mut self) {
+        if self.indexing.is_none() {
+            self.notice = None;
+            self.indexing = Some(IndexJob::spawn(self.deps.index.clone(), self.root.clone()));
+        }
+    }
+
+    fn poll_index(&mut self, now: Instant) -> bool {
+        let Some(job) = self.indexing.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        let Some(res) = job.poll(&mut changed) else {
+            return changed;
+        };
+        let done_root = job.root.clone();
+        self.indexing = None;
+        match res {
+            Ok(st) => {
+                self.notice = Some(format!(
+                    "indexed {} file(s), {} chunk(s) added",
+                    st.files_indexed, st.chunks_added
+                ));
+                if done_root == self.root {
+                    // Re-run: the cached "no index" answers are stale.
+                    self.sem = SemState::default();
+                    self.fire_now(now);
+                    if self.ask.no_index
+                        && let Some(q) = self.ask.last_asked.clone()
+                    {
+                        self.ask = AskState::default();
+                        self.submit_question(&q);
+                    }
+                }
+            }
+            Err(e) => {
+                let first = e.lines().next().unwrap_or(&e).to_string();
+                self.notice = Some(format!("index failed: {first}"));
+            }
+        }
+        true
     }
 
     /// The backend label for the footer.
@@ -246,6 +459,37 @@ impl SearchModal {
         }
     }
 
+    /// The line Semantic shows instead of hits, or `None` when there
+    /// are hits to draw. Says *why* it is empty: indexing, no embedder
+    /// (`embeddings unavailable: ...`), the model loading, no index for
+    /// the root (`i` indexes it), or no hit passing the filters.
+    pub fn sem_message(&self) -> Option<String> {
+        if let Some(job) = &self.indexing {
+            return Some(format!("{}...", job.status()));
+        }
+        if let Some(why) = semantic::unavailable(&self.deps.index) {
+            return Some(why);
+        }
+        if self.parsed.text.trim().chars().count() < semantic::MIN_CHARS {
+            return Some("type 3+ characters for a semantic search".into());
+        }
+        let loading = self.deps.index.embedder().is_loading();
+        if self.sem.rx.is_some() && loading {
+            return Some(kludge_agents::embeddings::LOADING_STATUS.into());
+        }
+        match &self.sem.shown {
+            Some(SemOutcome::NoIndex(msg) | SemOutcome::Error(msg)) => Some(msg.clone()),
+            Some(SemOutcome::Hits(h)) if h.is_empty() => Some(if self.effective.is_empty() {
+                format!("no matches under {}", self.root.display())
+            } else {
+                format!("no matches under {} for this filter", self.root.display())
+            }),
+            Some(SemOutcome::Hits(_)) => None,
+            None if loading => Some(kludge_agents::embeddings::LOADING_STATUS.into()),
+            None => Some("embedding...".into()),
+        }
+    }
+
     /// What Enter would open.
     pub fn selection(&self) -> Option<OpenTarget> {
         let i = self.selected;
@@ -253,7 +497,7 @@ impl SearchModal {
             SearchMode::Files => {
                 let r = self.files.ranked.get(i)?;
                 Some(OpenTarget {
-                    path: self.root.join(&self.files.paths[r.idx]),
+                    path: self.root.join(self.files.visible().get(r.idx)?),
                     line: None,
                     col: None,
                 })
@@ -277,6 +521,7 @@ impl SearchModal {
             || self.text.rx.is_some()
             || self.sem.rx.is_some()
             || self.ask.spinning()
+            || self.indexing.is_some()
             || !self.preview_pending.is_empty()
     }
 
@@ -290,6 +535,7 @@ impl SearchModal {
         changed |= self.poll_sem();
         changed |= self.ask.poll();
         changed |= self.poll_previews();
+        changed |= self.poll_index(now);
         changed |= self.fire_due(now);
         self.ensure_preview();
         changed || self.in_flight()
@@ -339,9 +585,24 @@ impl SearchModal {
 
     fn rank_files(&mut self, now: Instant) {
         let t = Instant::now();
+        let sig = self.effective.signature();
+        let key = self.run_key();
         let f = &mut self.files;
-        f.ranked = f.ranker.rank(&f.paths, &self.query, files::TOP_N);
-        f.ranked_query = self.query.clone();
+        if f.view_key != (sig.clone(), f.paths.len()) {
+            f.view = (!self.filter.is_empty()).then(|| {
+                f.paths
+                    .iter()
+                    .filter(|p| self.filter.matches(p))
+                    .cloned()
+                    .collect()
+            });
+            f.view_key = (sig, f.paths.len());
+            // Same length, different list: the per-query cache is void.
+            f.ranker.reset();
+        }
+        let visible = f.view.as_deref().unwrap_or(&f.paths);
+        f.ranked = f.ranker.rank(visible, &self.parsed.text, files::TOP_N);
+        f.ranked_query = key;
         f.ranked_len = f.paths.len();
         f.last_rank_at = Some(now);
         f.last_rank = t.elapsed();
@@ -401,7 +662,7 @@ impl SearchModal {
                 self.sem.elapsed = self.sem.started.map(|s| s.elapsed());
                 // Always worth caching; only shown if still the query.
                 self.sem.cache.insert(q.clone(), outcome.clone());
-                if is_current(g, self.generation) || q == self.query {
+                if is_current(g, self.generation) || q == self.run_key() {
                     self.sem.shown = Some(outcome);
                     self.sem.shown_for = Some(q);
                     if self.mode == SearchMode::Semantic {
@@ -433,8 +694,9 @@ impl SearchModal {
     fn fire_due(&mut self, now: Instant) -> bool {
         match self.mode {
             SearchMode::Text => {
-                let q = self.query.clone();
-                if q.is_empty() || self.text.fired_for.as_deref() == Some(q.as_str()) {
+                let key = self.run_key();
+                let q = self.parsed.text.clone();
+                if q.trim().is_empty() || self.text.fired_for.as_deref() == Some(key.as_str()) {
                     return false;
                 }
                 let Some(last) = self.last_edit else {
@@ -446,14 +708,18 @@ impl SearchModal {
                 // Each new query drops the previous receiver (its worker
                 // stops on the next send).
                 self.text = TextState {
-                    rx: Some(grep::spawn_search(
-                        q.clone(),
+                    rx: Some(grep::spawn_filtered(
+                        q,
                         self.root.clone(),
                         self.generation,
                         self.force_inproc,
+                        grep::TextFilters {
+                            spec: self.effective.clone(),
+                            exclude: self.exclude_patterns(),
+                        },
                     )),
                     generation: self.generation,
-                    fired_for: Some(q),
+                    fired_for: Some(key),
                     used_rg: self.text.used_rg,
                     started: Some(now),
                     ..TextState::default()
@@ -462,14 +728,21 @@ impl SearchModal {
                 true
             }
             SearchMode::Semantic => {
-                let q = self.query.clone();
-                if !semantic::should_fire(&q, self.last_edit, now, self.sem.fired_for.as_deref()) {
+                let key = self.run_key();
+                let q = self.parsed.text.clone();
+                if !semantic::should_fire(
+                    &q,
+                    self.last_edit,
+                    now,
+                    self.sem.fired_for.as_deref(),
+                    &key,
+                ) {
                     return false;
                 }
-                self.sem.fired_for = Some(q.clone());
-                if let Some(hit) = self.sem.cache.get(&q) {
+                self.sem.fired_for = Some(key.clone());
+                if let Some(hit) = self.sem.cache.get(&key) {
                     self.sem.shown = Some(hit.clone());
-                    self.sem.shown_for = Some(q);
+                    self.sem.shown_for = Some(key);
                     self.selected = 0;
                     return true;
                 }
@@ -477,6 +750,8 @@ impl SearchModal {
                     self.deps.index.clone(),
                     self.root.clone(),
                     q,
+                    key,
+                    self.sem_filters(),
                     self.generation,
                 ));
                 self.sem.started = Some(now);
@@ -522,10 +797,11 @@ impl SearchModal {
         self.last_edit = Some(now);
         self.selected = 0;
         self.preview_scroll = 0;
+        self.reparse();
         if self.mode == SearchMode::Files {
             self.rank_files(now);
         }
-        if self.query.is_empty() {
+        if self.parsed.text.trim().is_empty() {
             // Nothing to grep: drop the old hits (and any search in flight).
             let used_rg = self.text.used_rg;
             self.text = TextState {
@@ -543,17 +819,18 @@ impl SearchModal {
             self.last_edit = Some(now);
         }
         if mode == SearchMode::Files
-            && (self.files.ranked_query != self.query
+            && (self.files.ranked_query != self.run_key()
                 || self.files.ranked_len != self.files.paths.len())
         {
             self.rank_files(now);
         }
         // The Semantic cache answers a mode switch instantly.
+        let key = self.run_key();
         if mode == SearchMode::Semantic
-            && let Some(o) = self.sem.cache.get(&self.query)
+            && let Some(o) = self.sem.cache.get(&key)
         {
             self.sem.shown = Some(o.clone());
-            self.sem.shown_for = Some(self.query.clone());
+            self.sem.shown_for = Some(key);
         }
     }
 
@@ -574,9 +851,30 @@ impl SearchModal {
     /// it's tested without a terminal.
     pub fn handle_key(&mut self, key: KeyEvent) -> SearchKeyOutcome {
         let now = Instant::now();
+        if self.overlay.is_some() {
+            self.overlay_key(&key);
+            return SearchKeyOutcome::Consumed;
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Esc => return SearchKeyOutcome::Close,
+            KeyCode::F(6) => {
+                self.overlay = Some(Overlay::Root(RootForm::new(
+                    &self.root,
+                    self.session.recent_roots.clone(),
+                )));
+            }
+            KeyCode::F(7) => {
+                self.overlay = Some(Overlay::Filter(filter_form(&self.session.filter)))
+            }
+            // The results say "no index for <root> (press i ...)": `i`
+            // indexes it instead of being typed.
+            KeyCode::Char('i')
+                if key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+                    && self.offers_index() =>
+            {
+                self.start_index();
+            }
             KeyCode::Tab => self.set_mode(cycle_mode(self.mode, false), now),
             KeyCode::BackTab => self.set_mode(cycle_mode(self.mode, true), now),
             KeyCode::Up if shift => self.preview_scroll = self.preview_scroll.saturating_sub(3),
@@ -634,11 +932,63 @@ impl SearchModal {
 
     fn submit_ask(&mut self) {
         let q = self.query.trim().to_string();
-        let job = ask::spawn_ask(self.deps.clone(), self.root.clone(), q.clone());
-        self.ask.begin(&q, job);
+        self.submit_question(&q);
+    }
+
+    /// Ask `q` (the full query, tokens included).
+    fn submit_question(&mut self, q: &str) {
+        let parsed = parse_query(q);
+        let filters = SemFilters {
+            spec: self.session.filter.overlay(&parsed.tokens),
+            exclude: self.exclude_patterns(),
+        };
+        let job = ask::spawn_ask(self.deps.clone(), self.root.clone(), parsed.text, filters);
+        self.ask.begin(q, job);
         self.selected = 0;
         self.preview_scroll = 0;
     }
+
+    /// A key while a form is open over the modal.
+    fn overlay_key(&mut self, key: &KeyEvent) {
+        match self.overlay.as_mut() {
+            Some(Overlay::Root(f)) => {
+                let home = root::home_dir();
+                match f.handle_key(key, &self.root, home.as_deref()) {
+                    RootOutcome::Continue => {
+                        if let Some(e) = &f.error {
+                            f.form.title = format!("search root | {e}");
+                        }
+                    }
+                    RootOutcome::Cancel => self.overlay = None,
+                    RootOutcome::Set(p) => {
+                        self.overlay = None;
+                        self.set_root(p);
+                    }
+                }
+            }
+            Some(Overlay::Filter(f)) => match f.handle_key(key) {
+                FormOutcome::Continue => {}
+                FormOutcome::Cancel => self.overlay = None,
+                FormOutcome::Submit => {
+                    let spec =
+                        FilterSpec::from_form(f.value(0), f.value(1), f.value(2), f.value(3));
+                    self.overlay = None;
+                    self.set_filter(spec);
+                }
+            },
+            None => {}
+        }
+    }
+}
+
+/// The `F7` form, prefilled from the session's filter.
+fn filter_form(spec: &FilterSpec) -> Form {
+    let [t, i, x, p] = spec.form_values();
+    Form::new("search filters (space-separated)", "apply")
+        .field("types", &t)
+        .field("include globs", &i)
+        .field("exclude globs", &x)
+        .field("in path", &p)
 }
 
 fn hit_target(h: &Hit) -> Option<OpenTarget> {
@@ -930,6 +1280,7 @@ mod tests {
             &index,
             &root,
             "warm up the embedder",
+            &SemFilters::default(),
             semantic::FETCH,
             semantic::SHOW,
         );
@@ -943,7 +1294,14 @@ mod tests {
         let mut total = Duration::ZERO;
         for q in qs {
             let t = Instant::now();
-            let rx = semantic::spawn_query(index.clone(), root.clone(), q.into(), 1);
+            let rx = semantic::spawn_query(
+                index.clone(),
+                root.clone(),
+                q.into(),
+                q.into(),
+                SemFilters::default(),
+                1,
+            );
             let (_, _, out) = rx.recv().unwrap();
             let dt = t.elapsed();
             total += dt;
@@ -1155,6 +1513,555 @@ mod tests {
                 .unwrap()
                 .contains("binary")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- semantic root fix, empty states, `i`, roots, filters ----
+
+    use kludge_agents::embeddings::EmbeddingClient;
+    use std::sync::Arc;
+
+    fn fake_embed() -> Arc<EmbeddingClient> {
+        Arc::new(EmbeddingClient::with_fake_model(
+            Duration::ZERO,
+            Duration::ZERO,
+        ))
+    }
+
+    fn modal_over(s: &Arc<crate::app::Services>, root: PathBuf, mode: SearchMode) -> SearchModal {
+        SearchModal::new(
+            crate::app::search_deps(s, kludge_tab_api::SessionCtx::from_process_env()),
+            root,
+            mode,
+            None,
+        )
+    }
+
+    fn typed(m: &mut SearchModal, text: &str) {
+        for c in text.chars() {
+            m.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    /// Poll until `done` holds (or 20 s pass).
+    fn settle(m: &mut SearchModal, done: impl Fn(&SearchModal) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done(m) && Instant::now() < deadline {
+            m.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(done(m), "timed out");
+    }
+
+    fn walked(m: &mut SearchModal) -> Vec<String> {
+        settle(m, |m| m.files.walk_rx.is_none());
+        let mut v = m.files.paths.clone();
+        v.sort();
+        v
+    }
+
+    fn write_tree(root: &Path, files: &[(&str, &str)]) {
+        for (p, body) in files {
+            let f = root.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, body).unwrap();
+        }
+    }
+
+    fn sem_paths(m: &SearchModal) -> Vec<String> {
+        let mut v: Vec<String> = m.sem_hits().iter().map(|h| h.path.clone()).collect();
+        v.sort();
+        v
+    }
+
+    /// The reported bug: the modal's root (a symlink, a `/var` vs
+    /// `/private/var` spelling, a subfolder) never equalled the stored
+    /// `repo_root`, so every hit was filtered away.
+    #[test]
+    fn semantic_finds_hits_through_a_symlinked_or_subfolder_root() {
+        let s =
+            crate::app::test_support::test_services_with_embed(Default::default(), fake_embed());
+        let real = test_dir("sem-real");
+        write_tree(
+            &real,
+            &[("src/a.rs", "fn alpha() {}\n"), ("docs/b.md", "beta\n")],
+        );
+        s.index.index_repo(&real).unwrap();
+        let link = real.with_file_name(format!(
+            "{}-link",
+            real.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for (root, want) in [
+            (link.clone(), vec!["docs/b.md", "src/a.rs"]),
+            (
+                PathBuf::from(format!("{}/", real.display())),
+                vec!["docs/b.md", "src/a.rs"],
+            ),
+            (link.join("src"), vec!["src/a.rs"]),
+        ] {
+            let mut m = modal_over(&s, root.clone(), SearchMode::Semantic);
+            typed(&mut m, "alpha");
+            settle(&mut m, |m| m.sem.shown.is_some());
+            assert_eq!(sem_paths(&m), want, "root {root:?}: {:?}", m.sem_message());
+        }
+        let _ = std::fs::remove_file(link);
+        let _ = std::fs::remove_dir_all(real);
+    }
+
+    #[test]
+    fn semantic_says_why_it_is_empty() {
+        // No index for this root: says so, and how to fix it.
+        let s =
+            crate::app::test_support::test_services_with_embed(Default::default(), fake_embed());
+        let dir = test_dir("sem-empty");
+        write_tree(&dir, &[("a.rs", "fn a() {}\n")]);
+        let mut m = modal_over(&s, dir.clone(), SearchMode::Semantic);
+        assert_eq!(
+            m.sem_message().as_deref(),
+            Some("type 3+ characters for a semantic search")
+        );
+        typed(&mut m, "where");
+        settle(&mut m, |m| m.sem.shown.is_some());
+        let want = format!("no index for {} (press i to index it)", dir.display());
+        assert_eq!(m.sem_message(), Some(want));
+        assert!(m.offers_index());
+
+        // The model loading: a query in flight while it loads.
+        let slow = Arc::new(EmbeddingClient::with_fake_model(
+            Duration::from_secs(3),
+            Duration::ZERO,
+        ));
+        let s2 =
+            crate::app::test_support::test_services_with_embed(Default::default(), slow.clone());
+        let mut m2 = modal_over(&s2, dir.clone(), SearchMode::Semantic);
+        typed(&mut m2, "where");
+        slow.begin_load();
+        let (_tx, rx) = mpsc::channel();
+        m2.sem.rx = Some(rx);
+        assert_eq!(
+            m2.sem_message().as_deref(),
+            Some("embeddings: loading model...")
+        );
+
+        // No embedder at all: the reason, missing model files naming
+        // `kludge fetch-models`.
+        let cfg = kludge_config::EmbeddingsConfig {
+            backend: kludge_config::EmbeddingBackend::Disabled,
+            ..Default::default()
+        };
+        let s3 = crate::app::test_support::test_services_with_embed(
+            Default::default(),
+            Arc::new(EmbeddingClient::new(cfg)),
+        );
+        let m3 = modal_over(&s3, dir.clone(), SearchMode::Semantic);
+        assert_eq!(
+            m3.sem_message().as_deref(),
+            Some("embeddings unavailable: embeddings disabled by config")
+        );
+        #[cfg(feature = "bundled-embeddings")]
+        {
+            let mut cfg = kludge_config::EmbeddingsConfig {
+                backend: kludge_config::EmbeddingBackend::Bundled,
+                model: "no-such-model".into(),
+                ..Default::default()
+            };
+            cfg.bundled.model_dir = dir.join("models").display().to_string();
+            let s4 = crate::app::test_support::test_services_with_embed(
+                Default::default(),
+                Arc::new(EmbeddingClient::new(cfg)),
+            );
+            let msg = modal_over(&s4, dir.clone(), SearchMode::Semantic)
+                .sem_message()
+                .unwrap();
+            assert!(msg.starts_with("embeddings unavailable: "), "{msg}");
+            assert!(msg.contains("kludge fetch-models"), "{msg}");
+        }
+
+        // Indexed, but nothing passes the filter.
+        s.index.index_repo(&dir).unwrap();
+        let mut m5 = modal_over(&s, dir.clone(), SearchMode::Semantic);
+        typed(&mut m5, "where t:py");
+        settle(&mut m5, |m| m.sem.shown.is_some());
+        assert_eq!(
+            m5.sem_message(),
+            Some(format!(
+                "no matches under {} for this filter",
+                dir.display()
+            ))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn i_indexes_the_root_then_reruns_the_query() {
+        let s =
+            crate::app::test_support::test_services_with_embed(Default::default(), fake_embed());
+        let dir = test_dir("sem-i");
+        write_tree(
+            &dir,
+            &[
+                ("src/a.rs", "fn alpha() {}\n"),
+                ("src/b.rs", "fn beta() {}\n"),
+            ],
+        );
+        let mut m = modal_over(&s, dir.clone(), SearchMode::Semantic);
+        typed(&mut m, "alpha");
+        settle(&mut m, |m| m.offers_index());
+        m.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(m.query, "alpha", "`i` indexed instead of typing");
+        assert!(m.indexing.is_some());
+        let mut saw_progress = false;
+        settle(&mut m, |m| {
+            m.indexing.is_none() && matches!(m.sem.shown, Some(SemOutcome::Hits(_)))
+        });
+        // The footer line, as a job reports it.
+        let mut job = IndexJob::spawn(s.index.clone(), dir.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let mut changed = false;
+            if job.poll(&mut changed).is_some() {
+                break;
+            }
+            saw_progress |= job.progress.total == 2;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw_progress || job.progress.total == 2);
+        assert_eq!(job.status(), "indexing 2/2 files");
+        assert_eq!(sem_paths(&m), vec!["src/a.rs", "src/b.rs"]);
+        assert!(
+            m.notice
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("indexed 2 file(s)"),
+            "{:?}",
+            m.notice
+        );
+        // Once there are hits, `i` is a character again.
+        m.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(m.query, "alphai");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ask_offers_i_without_an_index_and_answers_after_it() {
+        let s =
+            crate::app::test_support::test_services_with_embed(Default::default(), fake_embed());
+        let dir = test_dir("ask-i");
+        write_tree(&dir, &[("src/a.rs", "fn alpha() {}\n")]);
+        let mut m = modal_over(&s, dir.clone(), SearchMode::Ask);
+        typed(&mut m, "what is alpha");
+        m.handle_key(key(KeyCode::Enter));
+        settle(&mut m, |m| !m.ask.spinning());
+        assert!(m.ask.no_index, "{:?}", m.ask.message);
+        assert!(
+            m.ask
+                .message
+                .as_deref()
+                .unwrap()
+                .ends_with("(press i to index it)")
+        );
+        m.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(m.query, "what is alpha");
+        settle(&mut m, |m| {
+            m.indexing.is_none() && !m.ask.spinning() && !m.ask.sources.is_empty()
+        });
+        assert_eq!(m.ask.sources[0].path, "src/a.rs");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn f6_changes_the_root_for_every_mode() {
+        let dir = test_dir("f6");
+        write_tree(
+            &dir,
+            &[
+                ("a/x.txt", "needle\n"),
+                ("b/y.txt", "needle\n"),
+                ("top.txt", "t\n"),
+            ],
+        );
+        let a = dir.join("a");
+        let mut m = modal(a.clone(), SearchMode::Files);
+        assert_eq!(walked(&mut m), vec!["x.txt"]);
+        m.handle_key(key(KeyCode::F(6)));
+        assert!(matches!(m.overlay, Some(Overlay::Root(_))));
+        typed(&mut m, "../b");
+        m.handle_key(key(KeyCode::Enter));
+        assert!(m.overlay.is_none());
+        assert_eq!(m.root, dir.join("b"));
+        assert_eq!(walked(&mut m), vec!["y.txt"]);
+        // Text follows the root too.
+        m.handle_key(key(KeyCode::Tab));
+        typed(&mut m, "needle");
+        m.force_inproc = true;
+        m.text.fired_for = None;
+        m.fire_now(Instant::now());
+        settle(&mut m, |m| {
+            m.text.fired_for.is_some() && m.text.rx.is_none()
+        });
+        assert_eq!(m.text.hits.len(), 1);
+        assert_eq!(m.text.hits[0].path, dir.join("b/y.txt"));
+        // `..` goes up; a bad path keeps the form open and says why.
+        m.handle_key(key(KeyCode::F(6)));
+        typed(&mut m, "nope");
+        m.handle_key(key(KeyCode::Enter));
+        match &m.overlay {
+            Some(Overlay::Root(f)) => {
+                assert!(f.form.title.contains("not a folder"), "{}", f.form.title)
+            }
+            _ => panic!("form closed on a bad path"),
+        }
+        for _ in 0..4 {
+            m.handle_key(key(KeyCode::Backspace));
+        }
+        typed(&mut m, "..");
+        m.handle_key(key(KeyCode::Enter));
+        assert_eq!(m.root, dir);
+        // Recent: most recent first; Up walks back through them.
+        assert_eq!(
+            m.session.recent_roots,
+            vec![dir.clone(), dir.join("b"), a.clone()]
+        );
+        m.handle_key(key(KeyCode::F(6)));
+        m.handle_key(key(KeyCode::Up));
+        m.handle_key(key(KeyCode::Up));
+        m.handle_key(key(KeyCode::Up));
+        m.handle_key(key(KeyCode::Enter));
+        assert_eq!(m.root, a);
+        // Esc cancels without a change.
+        m.handle_key(key(KeyCode::F(6)));
+        typed(&mut m, "..");
+        m.handle_key(key(KeyCode::Esc));
+        assert!(m.overlay.is_none());
+        assert_eq!(m.root, a);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two services, `.py` and `.rs` in each, plus a test file.
+    fn monorepo() -> PathBuf {
+        let dir = test_dir("mono");
+        write_tree(
+            &dir,
+            &[
+                ("services/a/app.py", "def charge():\n    pass\n"),
+                ("services/a/app_test.py", "def charge_test():\n    pass\n"),
+                ("services/a/lib.rs", "fn charge() {} // def\n"),
+                ("services/b/main.py", "def refund():\n    pass\n"),
+                ("services/b/lib.rs", "fn refund() {} // def\n"),
+            ],
+        );
+        dir
+    }
+
+    fn files_shown(m: &SearchModal) -> Vec<String> {
+        let mut v: Vec<String> = m
+            .files
+            .ranked
+            .iter()
+            .map(|r| m.files.visible()[r.idx].clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn text_shown(m: &mut SearchModal, rg: bool) -> Vec<String> {
+        m.force_inproc = !rg;
+        m.text.fired_for = None;
+        m.fire_now(Instant::now());
+        settle(m, |m| m.text.fired_for.is_some() && m.text.rx.is_none());
+        let mut v: Vec<String> = m
+            .text
+            .hits
+            .iter()
+            .map(|h| h.path.strip_prefix(&m.root).unwrap().display().to_string())
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    fn set_query(m: &mut SearchModal, q: &str) {
+        while !m.query.is_empty() {
+            m.handle_key(key(KeyCode::Backspace));
+        }
+        typed(m, q);
+    }
+
+    #[test]
+    fn filter_tokens_narrow_files_and_text() {
+        let dir = monorepo();
+        let mut m = modal(dir.clone(), SearchMode::Files);
+        walked(&mut m);
+        set_query(&mut m, "t:py");
+        assert_eq!(
+            files_shown(&m),
+            vec![
+                "services/a/app.py",
+                "services/a/app_test.py",
+                "services/b/main.py"
+            ]
+        );
+        assert_eq!(m.chips(), vec!["t:py"]);
+        set_query(&mut m, "t:py g:services/a/** !g:*_test.py");
+        assert_eq!(files_shown(&m), vec!["services/a/app.py"]);
+        set_query(&mut m, "in:services/b lib");
+        assert_eq!(files_shown(&m), vec!["services/b/lib.rs"]);
+        set_query(&mut m, "t:nosuch");
+        assert!(files_shown(&m).is_empty());
+        assert_eq!(m.chips(), vec!["t:nosuch?"]);
+
+        m.handle_key(key(KeyCode::Tab));
+        assert_eq!(m.mode, SearchMode::Text);
+        let backends: &[bool] = if grep::rg_available() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &rg in backends {
+            set_query(&mut m, "def t:py");
+            assert_eq!(
+                text_shown(&mut m, rg),
+                vec![
+                    "services/a/app.py",
+                    "services/a/app_test.py",
+                    "services/b/main.py"
+                ],
+                "rg={rg}"
+            );
+            set_query(&mut m, "def g:services/a/**");
+            assert_eq!(
+                text_shown(&mut m, rg),
+                vec![
+                    "services/a/app.py",
+                    "services/a/app_test.py",
+                    "services/a/lib.rs"
+                ],
+                "rg={rg}"
+            );
+            set_query(&mut m, "def !g:*_test.py t:py");
+            assert_eq!(
+                text_shown(&mut m, rg),
+                vec!["services/a/app.py", "services/b/main.py"],
+                "rg={rg}"
+            );
+            set_query(&mut m, "def in:services/b/");
+            assert_eq!(
+                text_shown(&mut m, rg),
+                vec!["services/b/lib.rs", "services/b/main.py"],
+                "rg={rg}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_f7_form_persists_across_modes_and_tokens_override_it() {
+        let dir = monorepo();
+        let mut m = modal(dir.clone(), SearchMode::Files);
+        walked(&mut m);
+        m.handle_key(key(KeyCode::F(7)));
+        assert!(matches!(m.overlay, Some(Overlay::Filter(_))));
+        typed(&mut m, "py"); // types
+        m.handle_key(key(KeyCode::Tab));
+        m.handle_key(key(KeyCode::Tab));
+        typed(&mut m, "*_test.py"); // exclude globs
+        m.handle_key(key(KeyCode::Enter));
+        assert!(m.overlay.is_none());
+        assert_eq!(m.session.filter.types, vec!["py"]);
+        assert_eq!(m.session.filter.exclude, vec!["*_test.py"]);
+        assert_eq!(
+            files_shown(&m),
+            vec!["services/a/app.py", "services/b/main.py"]
+        );
+        // Every mode keeps it.
+        m.handle_key(key(KeyCode::Tab));
+        assert_eq!(m.chips(), vec!["t:py", "!g:*_test.py"]);
+        set_query(&mut m, "def");
+        assert_eq!(
+            text_shown(&mut m, false),
+            vec!["services/a/app.py", "services/b/main.py"]
+        );
+        m.handle_key(key(KeyCode::BackTab));
+        assert_eq!(files_shown(&m).len(), 0, "`def` matches no path");
+        set_query(&mut m, "");
+        assert_eq!(
+            files_shown(&m),
+            vec!["services/a/app.py", "services/b/main.py"]
+        );
+        // A token overrides that field only.
+        set_query(&mut m, "t:rs");
+        assert_eq!(
+            files_shown(&m),
+            vec!["services/a/lib.rs", "services/b/lib.rs"]
+        );
+        assert_eq!(m.chips(), vec!["t:rs", "!g:*_test.py"]);
+        // The form reopens with what it holds; Esc leaves it be.
+        m.handle_key(key(KeyCode::F(7)));
+        match &m.overlay {
+            Some(Overlay::Filter(f)) => assert_eq!(f.value(0), "py"),
+            _ => panic!("no filter form"),
+        }
+        m.handle_key(key(KeyCode::Esc));
+        assert_eq!(m.session.filter.types, vec!["py"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn semantic_hits_outside_the_filter_are_dropped() {
+        let s =
+            crate::app::test_support::test_services_with_embed(Default::default(), fake_embed());
+        let dir = monorepo();
+        s.index.index_repo(&dir).unwrap();
+        let mut m = modal_over(&s, dir.clone(), SearchMode::Semantic);
+        typed(&mut m, "charge t:py !g:*_test.py");
+        settle(&mut m, |m| m.sem.shown.is_some());
+        assert_eq!(
+            sem_paths(&m),
+            vec!["services/a/app.py", "services/b/main.py"]
+        );
+        set_query(&mut m, "charge g:services/b/**");
+        settle(&mut m, |m| {
+            m.sem.shown_for.as_deref() == Some(m.run_key().as_str())
+        });
+        assert_eq!(
+            sem_paths(&m),
+            vec!["services/b/lib.rs", "services/b/main.py"]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn excluded_paths_stay_out_of_files_and_text() {
+        let mut cfg = kludge_config::Config::default();
+        cfg.search.exclude = vec!["target/".into(), "*.lock".into()];
+        let s = crate::app::test_support::test_services_with(cfg);
+        let dir = test_dir("excl");
+        write_tree(
+            &dir,
+            &[
+                ("src/a.rs", "needle\n"),
+                ("target/debug/b.rs", "needle\n"),
+                ("Cargo.lock", "needle\n"),
+                ("vendor/c.rs", "needle\n"),
+                (".kludge/search-ignore", "vendor/\n"),
+            ],
+        );
+        let mut m = modal_over(&s, dir.clone(), SearchMode::Files);
+        assert_eq!(walked(&mut m), vec![".kludge/search-ignore", "src/a.rs"]);
+        m.handle_key(key(KeyCode::Tab));
+        typed(&mut m, "needle");
+        let backends: &[bool] = if grep::rg_available() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &rg in backends {
+            assert_eq!(text_shown(&mut m, rg), vec!["src/a.rs"], "rg={rg}");
+        }
+        // The shared index follows `[search] exclude` too.
+        assert_eq!(s.index.search_exclude(), vec!["target/", "*.lock"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
