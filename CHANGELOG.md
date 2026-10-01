@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.18.0] — 2026-10-01
 
 ### Added
 
@@ -55,6 +55,14 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 - **`H` / `L` never switched Notes | DB** in a real terminal (it sends
   `L` with Shift; the check wanted no modifier) - replaced by the digit
   keys above.
+
+### Upgrading
+
+Pull, check out `v3.18.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`. The first start lowercases
+profile names (merging `QA` into `qa` and the like) and adds the empty
+cloud keys to every profile; a profile using `CLOUD_LOGIN_CMD` logs in
+once more because its inputs changed.
 
 ## [3.17.1] — 2026-10-01
 
