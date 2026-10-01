@@ -4,7 +4,7 @@ All notable changes to kludge will land here. Following [Keep a
 Changelog](https://keepachangelog.com/en/1.1.0/) loosely; versions
 follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.16.0] — 2026-09-30
 
 ### Changed
 
@@ -112,6 +112,13 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   fold); `zJ` / `zK` the same for closed folds only; `]z` / `[z` go to
   the last line / header of the open fold around the cursor (the old
   `zj` / `zk` edge moves); `zv` opens the fold(s) under the cursor.
+
+### Upgrading
+
+Pull, check out `v3.16.0`, run `cargo build --release`, then
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade`. Tabs are reordered
+(Editor, Git, HTTP, Cloud, Notes, Settings, Files; `[ui] tabs` to
+change) and the DB browser now lives inside Notes (`L`).
 
 ## [3.15.1] — 2026-09-30
 
