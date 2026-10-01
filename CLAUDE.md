@@ -229,6 +229,7 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge config edit`     | A new session with the Settings tab in front (`ClientMsg::OpenTab`); `$EDITOR` when no server runs |
 | `kludge profile list\|import <name> <file\|-> [--http\|--env]\|export <name> [--http\|--env\|--all]` | Profiles (`EnvStore`); `import` goes through the server (`ClientMsg::EnvPut`) when one runs. `kludge env ...` is a hidden alias for one release |
 | `kludge config bundle export <file\|-> [--http]` / `import <file\|-> [--merge\|--replace] [--only config\|profiles\|http]` | Every config document, overlay and profile (secrets in plain text) and optionally the HTTP collections in one TOML file; import validates all first, goes through the server (`ClientMsg::BundleImport`) when one runs |
+| `kludge cloud check [profile]` | Resolve a profile's cloud credentials (source + expiry, never values) and probe S3 ListBuckets / DynamoDB ListTables / Valkey PING + INFO server; exit 1 on a failure. Reads LanceDB directly, writes nothing (feature `tab-cloud`) |
 | `kludge db list\|delete\|drop\|compact\|clear-history\|clear-index\|vacuum` | Clean the LanceDB store; destructive ones print the plan and need `y` / `--yes` (a `drop` with rows: the name typed; `config/docs` / `env/profiles`: `--force`); writes go through the server (`ClientMsg::DbOp`) when one runs |
 
 Socket lives at `$XDG_RUNTIME_DIR/kludge/server.sock`, falling back to

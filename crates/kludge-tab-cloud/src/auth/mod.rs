@@ -5,12 +5,14 @@
 //! The active profile's **env** part supplies the inputs (its `http`
 //! part is the fallback for a key the env part lacks): `AWS_REGION`,
 //! then either static keys (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
-//! `AWS_SESSION_TOKEN`) -> [`StaticKeys`], or the account pair
-//! (`CLOUD_USER`, `CLOUD_PASSWORD`) -> [`AccountLogin`], whose token
-//! flow is not specified yet. Credentials live in memory only: never in
-//! the store, never on screen (`Debug` is redacted).
+//! `AWS_SESSION_TOKEN`) -> [`StaticKeys`], or a login command
+//! (`CLOUD_LOGIN_CMD`, the AWS credential-process contract, filled from
+//! `CLOUD_USER` / `CLOUD_PASSWORD` / `CLOUD_ROLE` / `CLOUD_ACCOUNT`) ->
+//! [`AccountLogin`] over [`CommandExchange`]. Credentials live in memory
+//! only: never in the store, never on screen (`Debug` is redacted).
 
 pub mod account_login;
+pub mod command;
 pub mod sigv4;
 pub mod static_keys;
 
@@ -22,6 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 pub use account_login::{AccountLogin, TokenExchange};
+pub use command::CommandExchange;
 pub use static_keys::StaticKeys;
 
 /// A boxed, sendable future: what the client and source traits return
@@ -35,8 +38,12 @@ pub const PROFILE_KEYS: &[&str] = &[
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
+    "CLOUD_LOGIN_CMD",
     "CLOUD_USER",
     "CLOUD_PASSWORD",
+    "CLOUD_ROLE",
+    "CLOUD_ACCOUNT",
+    "CLOUD_TOKEN_TTL_MIN",
     "VALKEY_URL",
     "VALKEY_HOST",
     "VALKEY_PORT",
@@ -95,6 +102,12 @@ impl CloudEnv {
                 .collect::<Vec<_>>()
         };
         Self::new(p.name.clone(), pairs(&p.env), pairs(&p.http))
+    }
+
+    /// The `env` part as pairs, in order: what a child the session
+    /// spawns gets ([`kludge_tab_api::apply_env`]; an empty value unsets).
+    pub fn env_part(&self) -> &[(String, String)] {
+        &self.env
     }
 
     /// `key`'s value: the env part's, else the http part's. Empty = unset.
@@ -238,21 +251,42 @@ pub trait CredentialSource: Send + Sync {
     fn name(&self) -> &'static str;
     /// The keys whose values determine the result (the cache key).
     fn inputs(&self) -> &'static [&'static str];
+    /// The cache key for `env` (in memory only): by default a hash of
+    /// [`CredentialSource::inputs`]' values.
+    fn fingerprint(&self, env: &CloudEnv) -> String {
+        env.fingerprint(self.inputs())
+    }
     /// Credentials for `env` (may call out: runs on a worker).
     fn credentials<'a>(&'a self, env: &'a CloudEnv) -> BoxFut<'a, Result<Creds, AuthError>>;
 }
 
 /// The source `env` calls for: static keys when `AWS_ACCESS_KEY_ID` is
-/// set, else the account login when `CLOUD_USER` is, else none.
+/// set, else the login command when `CLOUD_LOGIN_CMD` is, else none
+/// (the caller names [`SOURCE_KEYS`]).
 pub fn source_for(env: &CloudEnv) -> Option<Arc<dyn CredentialSource>> {
     if env.get("AWS_ACCESS_KEY_ID").is_some() {
         Some(Arc::new(StaticKeys))
-    } else if env.get("CLOUD_USER").is_some() {
+    } else if env.get(command::LOGIN_CMD).is_some() {
         Some(Arc::new(AccountLogin::new()))
     } else {
         None
     }
 }
+
+/// [`source_for`], with a login command run in `cwd` (the session's
+/// directory: under the daemon the process cwd is the server's).
+pub fn source_in(env: &CloudEnv, cwd: &std::path::Path) -> Option<Arc<dyn CredentialSource>> {
+    if env.get("AWS_ACCESS_KEY_ID").is_none() && env.get(command::LOGIN_CMD).is_some() {
+        return Some(Arc::new(AccountLogin::with_exchange(Arc::new(
+            CommandExchange::new().in_dir(cwd.to_path_buf()),
+        ))));
+    }
+    source_for(env)
+}
+
+/// What to set when [`source_for`] finds no source.
+pub const SOURCE_KEYS: &str =
+    "AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (static keys) or CLOUD_LOGIN_CMD (a login command)";
 
 /// Refresh credentials this long before they expire.
 pub const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
@@ -303,7 +337,7 @@ impl CredCache {
         env: &CloudEnv,
         source: &dyn CredentialSource,
     ) -> Result<Creds, AuthError> {
-        let print = format!("{}:{}", source.name(), env.fingerprint(source.inputs()));
+        let print = format!("{}:{}", source.name(), source.fingerprint(env));
         let mut map = self.entries.lock().await;
         if let Some((p, c)) = map.get(&env.profile)
             && *p == print
@@ -342,18 +376,27 @@ mod tests {
     }
 
     impl TokenExchange for FakeEndpoint {
+        fn name(&self) -> &'static str {
+            "fake login"
+        }
+
+        fn inputs(&self) -> &'static [&'static str] {
+            &["CLOUD_USER", "CLOUD_PASSWORD", "AWS_REGION"]
+        }
+
         fn exchange<'a>(
             &'a self,
-            user: &'a str,
-            password: &'a str,
+            env: &'a CloudEnv,
             region: &'a str,
         ) -> BoxFut<'a, Result<Creds, AuthError>> {
             Box::pin(async move {
                 let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-                self.seen
-                    .lock()
-                    .unwrap()
-                    .push((user.into(), password.into(), region.into()));
+                let get = |k| env.get(k).unwrap_or_default().to_string();
+                self.seen.lock().unwrap().push((
+                    get("CLOUD_USER"),
+                    get("CLOUD_PASSWORD"),
+                    region.into(),
+                ));
                 if *self.fail.lock().unwrap() {
                     return Err(AuthError::Failed("401 from the fake".into()));
                 }
@@ -461,22 +504,20 @@ mod tests {
         );
     }
 
-    /// Plan test 2 (the stub half): with no exchange wired the account
-    /// login says so, and names missing inputs first.
+    /// The account login asks for a region before running anything.
     #[test]
-    fn account_login_is_a_stub_until_specified() {
+    fn account_login_needs_a_region() {
         let rt = rt();
         let src = AccountLogin::new();
-        let e = rt.block_on(src.credentials(&env("dev", "pw"))).unwrap_err();
-        assert_eq!(
-            e,
-            AuthError::NotConfigured("account login flow not specified yet".into())
+        let partial = CloudEnv::new(
+            "dev",
+            vec![("CLOUD_LOGIN_CMD".into(), "true".into())],
+            vec![],
         );
-        let partial = CloudEnv::new("dev", vec![("CLOUD_USER".into(), "me".into())], vec![]);
         let e = rt.block_on(src.credentials(&partial)).unwrap_err();
         assert_eq!(
             e,
-            AuthError::NotConfigured("set CLOUD_PASSWORD, AWS_REGION in the profile".into())
+            AuthError::NotConfigured("set AWS_REGION in the profile".into())
         );
     }
 
@@ -520,7 +561,15 @@ mod tests {
             AuthError::NotConfigured("set AWS_SECRET_ACCESS_KEY, AWS_REGION in the profile".into())
         );
         assert!(source_for(&p).is_some_and(|s| s.name() == "static"));
-        assert!(source_for(&env("dev", "x")).is_some_and(|s| s.name() == "account login"));
+        // CLOUD_USER alone is no source any more: CLOUD_LOGIN_CMD is.
+        assert!(source_for(&env("dev", "x")).is_none());
+        let mut cmd = env("dev", "x");
+        cmd.env
+            .push(("CLOUD_LOGIN_CMD".into(), "login {user}".into()));
+        assert!(source_for(&cmd).is_some_and(|s| s.name() == "login command"));
+        // Static keys win over a login command.
+        cmd.env.push(("AWS_ACCESS_KEY_ID".into(), "AKIA".into()));
+        assert!(source_for(&cmd).is_some_and(|s| s.name() == "static"));
         assert!(source_for(&CloudEnv::default()).is_none());
     }
 

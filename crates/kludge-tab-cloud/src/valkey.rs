@@ -390,6 +390,8 @@ pub trait KvBrowser: Send + Sync {
     ) -> BoxFut<'a, CloudResult<Scored>>;
     /// `INFO` (the server section text).
     fn info<'a>(&'a self, a: &'a Access) -> BoxFut<'a, CloudResult<String>>;
+    /// `PING`: the reply (`PONG`).
+    fn ping<'a>(&'a self, a: &'a Access) -> BoxFut<'a, CloudResult<String>>;
 }
 
 fn show(b: &[u8]) -> String {
@@ -743,6 +745,13 @@ impl KvBrowser for RealValkey {
         Box::pin(async move {
             let v = self.command(a, &[b"INFO", b"server"]).await?;
             v.text().ok_or_else(|| "valkey: INFO reply".to_string())
+        })
+    }
+
+    fn ping<'a>(&'a self, a: &'a Access) -> BoxFut<'a, CloudResult<String>> {
+        Box::pin(async move {
+            let v = self.command(a, &[b"PING"]).await?;
+            v.text().ok_or_else(|| "valkey: PING reply".to_string())
         })
     }
 }

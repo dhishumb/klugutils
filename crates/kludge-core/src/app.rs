@@ -3829,6 +3829,7 @@ mod glyph_guard_tests {
                 press(&mut app, KeyCode::Char('n'), NONE);
             }
         }
+        #[cfg(feature = "tab-http")]
         if let Some(http) = tab_named(&app, "HTTP") {
             app.active = http;
             app.set_profile("dev");
@@ -4056,7 +4057,8 @@ mod glyph_guard_tests {
 
         // Cloud: every view not configured (no keys in the profile), then
         // the three views over the mocks - lists, details, the filter
-        // form, the account-login stub, a write's confirm and put form.
+        // form, a login command missing an input, a write's confirm and
+        // put form.
         #[cfg(feature = "tab-cloud")]
         if let Some(cloud) = tab_named(&app, "Cloud") {
             use kludge_tab_cloud::auth::CloudEnv;
@@ -4102,6 +4104,8 @@ mod glyph_guard_tests {
                 CloudEnv::new(
                     "work",
                     vec![
+                        // `{role}` has no value: refused before anything runs.
+                        ("CLOUD_LOGIN_CMD".into(), "my-login {user} {role}".into()),
                         ("CLOUD_USER".into(), "me".into()),
                         ("CLOUD_PASSWORD".into(), "pw".into()),
                         ("AWS_REGION".into(), "eu-west-1".into()),
@@ -4111,10 +4115,8 @@ mod glyph_guard_tests {
                 false,
             );
             press(&mut app, KeyCode::Char('2'), NONE);
-            let buf = settle(&mut app, 3, |t| {
-                t.contains("account login flow not specified yet")
-            });
-            out.push(("cloud:account-login-stub".into(), buf));
+            let buf = settle(&mut app, 3, |t| t.contains("set CLOUD_ROLE in the profile"));
+            out.push(("cloud:login-command-missing-input".into(), buf));
 
             let _mocks = install(&mut app, configured_env("dev"), true);
             press(&mut app, KeyCode::Char('1'), NONE);
@@ -5169,6 +5171,7 @@ mod config_reload_tests {
 
     /// Tick `app` until its active tab posts an action, then perform it
     /// the way `App::run` does.
+    #[cfg(feature = "tab-settings")]
     fn run_next_action(app: &mut App) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -5447,6 +5450,7 @@ mod env_tests {
         }
     }
 
+    #[cfg(any(feature = "tab-http", feature = "tab-settings"))]
     fn tab_bar(app: &mut App) -> String {
         let buf = snapshot(app, 120, 40);
         (0..buf.area.width).map(|x| buf[(x, 0)].symbol()).collect()

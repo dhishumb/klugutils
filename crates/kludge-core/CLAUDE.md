@@ -144,6 +144,8 @@ removes what the bundle lacks (collections only when it has `[http]`).
 With a server: `ClientMsg::BundleImport` -> `server::bundle_import`
 (one `hub.reload()` when a document changed, a chat system line).
 
+`cloud_cmd.rs` is `kludge cloud check [profile]` (`check_text` takes a
+`Backends` so tests inject mocks; reads LanceDB directly, writes nothing).
 `db_cmd.rs` is `kludge db list | delete | drop | compact | clear-history
 | clear-index | vacuum`. `confirm_needed(op, rows)` (pure) is the rule
 table - `Compact` none, `Drop` of `PROTECTED` without `force` refused,

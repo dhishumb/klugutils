@@ -40,6 +40,11 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The slim test build compiles again.** `cargo check
+  --no-default-features -p kludge-core --tests` failed on the glyph
+  guard's uncfg'd `HttpTab` downcasts; that block is now behind
+  `tab-http`, and two helpers only HTTP / Settings tests use are gated
+  likewise (no dead-code warnings in the slim build).
 - **Semantic search from the Editor returned nothing.** Two causes. The
   coder index kept one meta row for every root, so indexing a second
   root swept the first root's chunks as stale; each root now keeps its
@@ -59,6 +64,26 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   fetch-models`), or `no matches under <root> [for this filter]`.
 
 ### Added
+
+- **Cloud: the account login is a credential process.**
+  `CLOUD_LOGIN_CMD` is a command template (`{user}` `{password}`
+  `{region}` `{role}` `{account}` filled, shell-quoted, from
+  `CLOUD_USER` / `CLOUD_PASSWORD` / `AWS_REGION` / `CLOUD_ROLE` /
+  `CLOUD_ACCOUNT`) run with `sh -c` on a worker, the profile's env part
+  exported, 60 s at most. It prints AWS `credential_process` JSON
+  (`AccessKeyId`, `SecretAccessKey`, `SessionToken`, `Expiration`;
+  lowercase, `aws_access_key_id`-style and `aws sts assume-role` shapes
+  accepted; no `Expiration` = `CLOUD_TOKEN_TTL_MIN`, default 55). The
+  existing cache refreshes it five minutes before expiry. stdout is
+  never shown; a failure shows stderr with the password masked. A
+  placeholder with no value is named before anything runs. Replaces the
+  `CLOUD_USER` stub (`account login flow not specified yet`).
+- **`kludge cloud check [profile]`** - resolve a profile's credentials
+  (source and expiry, never values) and probe S3 `ListBuckets`,
+  DynamoDB `ListTables`, Valkey `PING` + `INFO server`: `ok` / `fail:
+  <error>` / `skip` per service with timings, exit 1 when a configured
+  service fails or nothing is configured. Reads the store directly; no
+  server needed, nothing written.
 
 - **`i` in Semantic / Ask indexes the root** when the results say there
   is no index (the `!index` equivalent, on a worker): the footer shows

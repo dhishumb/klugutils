@@ -1368,7 +1368,8 @@ watch_linked = false
 
 # Cloud tab - Valkey / S3 / DynamoDB, with the active profile's
 # credentials (AWS_REGION + AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, or
-# CLOUD_USER / CLOUD_PASSWORD; VALKEY_URL for Valkey). Read-only unless
+# CLOUD_LOGIN_CMD, a credential-process command; VALKEY_URL for Valkey;
+# `kludge cloud check` tests a profile). Read-only unless
 # allow_writes = true; every put / delete asks y/n even then.
 [cloud]
 allow_writes = false

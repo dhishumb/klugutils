@@ -216,6 +216,11 @@ impl KvBrowser for MockKv {
     fn info<'a>(&'a self, _a: &'a Access) -> BoxFut<'a, CloudResult<String>> {
         ready(Ok("# Server\r\nvalkey_version:8.0.0\r\n".into()))
     }
+
+    fn ping<'a>(&'a self, _a: &'a Access) -> BoxFut<'a, CloudResult<String>> {
+        log(&self.calls, "PING".into());
+        ready(Ok("PONG".into()))
+    }
 }
 
 /// Buckets of objects; list pages of `page` entries.
@@ -599,4 +604,179 @@ pub fn configured_env(profile: &str) -> CloudEnv {
         ],
         vec![],
     )
+}
+
+/// A backend that is down: every call of all three clients fails with
+/// its message (and is logged, so a test can see what was tried).
+pub struct Down {
+    pub msg: String,
+    pub calls: Mutex<Vec<String>>,
+}
+
+impl Down {
+    /// Every call answers `Err(msg)`.
+    pub fn new(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn fail<'a, T: Send + 'a>(&self, call: &str) -> BoxFut<'a, CloudResult<T>> {
+        log(&self.calls, call.to_string());
+        ready(Err(self.msg.clone()))
+    }
+}
+
+impl KvBrowser for Down {
+    fn scan<'a>(
+        &'a self,
+        _: &'a Access,
+        _: u64,
+        _: &'a str,
+        _: u32,
+    ) -> BoxFut<'a, CloudResult<ScanPage>> {
+        self.fail("SCAN")
+    }
+    fn key_type<'a>(&'a self, _: &'a Access, _: &'a str) -> BoxFut<'a, CloudResult<String>> {
+        self.fail("TYPE")
+    }
+    fn ttl<'a>(&'a self, _: &'a Access, _: &'a str) -> BoxFut<'a, CloudResult<i64>> {
+        self.fail("TTL")
+    }
+    fn get<'a>(&'a self, _: &'a Access, _: &'a str) -> BoxFut<'a, CloudResult<Option<Vec<u8>>>> {
+        self.fail("GET")
+    }
+    fn hgetall<'a>(&'a self, _: &'a Access, _: &'a str) -> BoxFut<'a, CloudResult<Pairs>> {
+        self.fail("HGETALL")
+    }
+    fn lrange<'a>(
+        &'a self,
+        _: &'a Access,
+        _: &'a str,
+        _: i64,
+        _: i64,
+    ) -> BoxFut<'a, CloudResult<Vec<Vec<u8>>>> {
+        self.fail("LRANGE")
+    }
+    fn smembers<'a>(&'a self, _: &'a Access, _: &'a str) -> BoxFut<'a, CloudResult<Vec<Vec<u8>>>> {
+        self.fail("SMEMBERS")
+    }
+    fn zrange<'a>(
+        &'a self,
+        _: &'a Access,
+        _: &'a str,
+        _: i64,
+        _: i64,
+    ) -> BoxFut<'a, CloudResult<Scored>> {
+        self.fail("ZRANGE")
+    }
+    fn info<'a>(&'a self, _: &'a Access) -> BoxFut<'a, CloudResult<String>> {
+        self.fail("INFO")
+    }
+    fn ping<'a>(&'a self, _: &'a Access) -> BoxFut<'a, CloudResult<String>> {
+        self.fail("PING")
+    }
+}
+
+impl ObjectStore for Down {
+    fn list_buckets<'a>(&'a self, _: &'a Access) -> BoxFut<'a, CloudResult<Vec<Bucket>>> {
+        self.fail("ListBuckets")
+    }
+    fn list<'a>(
+        &'a self,
+        _: &'a Access,
+        _: &'a str,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, CloudResult<ListPage>> {
+        self.fail("List")
+    }
+    fn head<'a>(
+        &'a self,
+        _: &'a Access,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFut<'a, CloudResult<ObjectMeta>> {
+        self.fail("Head")
+    }
+    fn get_range<'a>(
+        &'a self,
+        _: &'a Access,
+        _: &'a str,
+        _: &'a str,
+        _: u64,
+        _: u64,
+    ) -> BoxFut<'a, CloudResult<Vec<u8>>> {
+        self.fail("Get")
+    }
+    fn put<'a>(
+        &'a self,
+        _: &'a Access,
+        _: &'a str,
+        _: &'a str,
+        _: Vec<u8>,
+    ) -> BoxFut<'a, CloudResult<()>> {
+        self.fail("Put")
+    }
+    fn delete<'a>(&'a self, _: &'a Access, _: &'a str, _: &'a str) -> BoxFut<'a, CloudResult<()>> {
+        self.fail("Delete")
+    }
+}
+
+impl TableStore for Down {
+    fn list_tables<'a>(
+        &'a self,
+        _: &'a Access,
+        _: Option<&'a str>,
+    ) -> BoxFut<'a, CloudResult<TablesPage>> {
+        self.fail("ListTables")
+    }
+    fn describe<'a>(&'a self, _: &'a Access, _: &'a str) -> BoxFut<'a, CloudResult<TableDesc>> {
+        self.fail("DescribeTable")
+    }
+    fn scan<'a>(
+        &'a self,
+        _: &'a Access,
+        _: &'a str,
+        _: u32,
+        _: Option<&'a Value>,
+    ) -> BoxFut<'a, CloudResult<ItemsPage>> {
+        self.fail("Scan")
+    }
+    fn query<'a>(
+        &'a self,
+        _: &'a Access,
+        _: &'a str,
+        _: &'a QuerySpec,
+        _: u32,
+        _: Option<&'a Value>,
+    ) -> BoxFut<'a, CloudResult<ItemsPage>> {
+        self.fail("Query")
+    }
+    fn get_item<'a>(
+        &'a self,
+        _: &'a Access,
+        _: &'a str,
+        _: &'a Value,
+    ) -> BoxFut<'a, CloudResult<Option<Value>>> {
+        self.fail("GetItem")
+    }
+    fn put_item<'a>(
+        &'a self,
+        _: &'a Access,
+        _: &'a str,
+        _: &'a Value,
+    ) -> BoxFut<'a, CloudResult<()>> {
+        self.fail("PutItem")
+    }
+    fn delete_item<'a>(
+        &'a self,
+        _: &'a Access,
+        _: &'a str,
+        _: &'a Value,
+    ) -> BoxFut<'a, CloudResult<()>> {
+        self.fail("DeleteItem")
+    }
 }

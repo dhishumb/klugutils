@@ -238,14 +238,17 @@ fn not_configured_names_the_keys() {
         "AWS_REGION",
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
+        "CLOUD_LOGIN_CMD",
         "CLOUD_USER",
         "CLOUD_PASSWORD",
+        "CLOUD_ROLE",
+        "CLOUD_ACCOUNT",
         "S3_ENDPOINT",
     ] {
         assert!(s.contains(k), "{k}:\n{s}");
     }
     assert!(
-        s.contains("missing: AWS_REGION, AWS_ACCESS_KEY_ID or CLOUD_USER"),
+        s.contains("missing: AWS_REGION, AWS_ACCESS_KEY_ID or CLOUD_LOGIN_CMD"),
         "{s}"
     );
     press(&mut t, KeyCode::Char('3'));
@@ -275,14 +278,19 @@ fn not_configured_names_the_keys() {
     assert!(s.contains("Valkey IAM auth needs AWS credentials"), "{s}");
 }
 
-/// Plan test 2 through the tab: the account-login stub answers "not
-/// specified" and the view shows it; nothing reaches the backend.
+/// The login command through the tab: a placeholder with no value is
+/// named on the view (nothing runs, nothing reaches the backend, the
+/// password never shows).
 #[test]
-fn account_login_stub_is_shown() {
+fn login_command_inputs_are_named() {
     let mocks = Mocks::sample();
     let env = CloudEnv::new(
         "work",
         vec![
+            (
+                "CLOUD_LOGIN_CMD".into(),
+                "my-login {user} {password} {role}".into(),
+            ),
             ("CLOUD_USER".into(), "me".into()),
             ("CLOUD_PASSWORD".into(), "pw-never-shown".into()),
             ("AWS_REGION".into(), "eu-west-1".into()),
@@ -292,13 +300,16 @@ fn account_login_stub_is_shown() {
     let (mut t, _) = tab(&mocks, env);
     press(&mut t, KeyCode::Char('2'));
     assert!(
-        t.status_text().contains("creds:account login"),
+        t.status_text().contains("creds:login command"),
         "{}",
         t.status_text()
     );
     settle(&mut t);
     let s = screen(&mut t);
-    assert!(s.contains("account login flow not specified yet"), "{s}");
+    assert!(
+        s.contains("set CLOUD_ROLE in the profile (CLOUD_LOGIN_CMD uses it)"),
+        "{s}"
+    );
     assert!(
         s.contains("creds:not configured") && !s.contains("pw-never-shown"),
         "{s}"

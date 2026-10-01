@@ -21,6 +21,7 @@
 
 pub mod auth;
 pub mod aws;
+pub mod check;
 pub mod dynamo;
 pub mod jobs;
 pub mod mock;
@@ -49,7 +50,7 @@ use ratatui::{
 use serde_json::Value;
 use tokio::runtime::Handle;
 
-use crate::auth::{AuthError, CloudEnv, CredCache, CredInfo, CredentialSource, source_for};
+use crate::auth::{AuthError, CloudEnv, CredCache, CredInfo, CredentialSource, source_in};
 use crate::aws::Access;
 use crate::dynamo::TableStore;
 use crate::jobs::{Job, Outcome, ViewId};
@@ -363,7 +364,7 @@ impl CloudTab {
             old.profile == env.profile
                 && old.fingerprint(auth::PROFILE_KEYS) == env.fingerprint(auth::PROFILE_KEYS)
         });
-        self.source = source_for(&env);
+        self.source = source_in(&env, self.ctx.cwd());
         self.env = Some(env);
         if !same {
             self.env_epoch += 1;
@@ -795,9 +796,11 @@ impl CloudTab {
                 "  AWS_ACCESS_KEY_ID".into(),
                 "  AWS_SECRET_ACCESS_KEY".into(),
                 "  AWS_SESSION_TOKEN       (optional)".into(),
-                "  or the account login:".into(),
-                "  CLOUD_USER".into(),
-                "  CLOUD_PASSWORD".into(),
+                "  or a login command (prints credential-process JSON):".into(),
+                "  CLOUD_LOGIN_CMD         e.g. my-login {user} {role} {account}".into(),
+                "  CLOUD_USER CLOUD_PASSWORD CLOUD_ROLE CLOUD_ACCOUNT".into(),
+                "                          (fill {user} {password} {role} {account})".into(),
+                "  CLOUD_TOKEN_TTL_MIN     (optional: 55 when it prints no Expiration)".into(),
                 endpoint.to_string(),
             ];
             let mut missing = Vec::new();
@@ -805,7 +808,7 @@ impl CloudTab {
                 missing.push("AWS_REGION");
             }
             if self.source.is_none() {
-                missing.push("AWS_ACCESS_KEY_ID or CLOUD_USER");
+                missing.push("AWS_ACCESS_KEY_ID or CLOUD_LOGIN_CMD");
             }
             if !missing.is_empty() {
                 l.push(String::new());

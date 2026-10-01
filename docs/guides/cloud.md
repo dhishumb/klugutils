@@ -36,12 +36,98 @@ doesn't set (or leaves empty) is looked up in its **http** part.
 | `AWS_REGION` | Required (`AWS_DEFAULT_REGION` also works) |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Static credentials |
 | `AWS_SESSION_TOKEN` | Optional, with static temporary keys |
-| `CLOUD_USER`, `CLOUD_PASSWORD` | The account login: exchanged for temporary IAM credentials. **Not wired yet** - the tab answers `account login flow not specified yet` |
+| `CLOUD_LOGIN_CMD` | A login command that prints temporary credentials (see [Account login](#account-login-a-credential-process)) |
+| `CLOUD_USER`, `CLOUD_PASSWORD`, `CLOUD_ROLE`, `CLOUD_ACCOUNT` | Fill the login command's `{user}` `{password}` `{role}` `{account}` |
+| `CLOUD_TOKEN_TTL_MIN` | Optional: how long to trust credentials printed without an `Expiration` (default 55) |
 | `S3_ENDPOINT` | Optional: `http://localhost:9000` for MinIO / LocalStack (path-style) |
 | `DYNAMODB_ENDPOINT` | Optional: `http://localhost:8000` for DynamoDB Local |
 
 Static keys win when `AWS_ACCESS_KEY_ID` is set; otherwise
-`CLOUD_USER` picks the account login.
+`CLOUD_LOGIN_CMD` picks the account login. With neither, the views
+name both.
+
+### Account login: a credential process
+
+`CLOUD_LOGIN_CMD` follows AWS's
+[`credential_process`](https://docs.aws.amazon.com/sdkref/latest/guide/feature-process-credentials.html)
+contract: a command that prints one JSON object on stdout and exits 0.
+
+```json
+{
+  "Version": 1,
+  "AccessKeyId": "ASIA...",
+  "SecretAccessKey": "...",
+  "SessionToken": "...",
+  "Expiration": "2026-09-30T14:00:00Z"
+}
+```
+
+- `AccessKeyId` and `SecretAccessKey` are required; `SessionToken` and
+  `Expiration` (RFC 3339, any offset; epoch seconds also accepted) are
+  optional. `Version`, when present, must be `1`.
+- Key spelling is forgiving: `accessKeyId`, `aws_access_key_id`,
+  `AWS_ACCESS_KEY_ID` all work, and so does the
+  `aws sts assume-role` output (`{"Credentials": {...}}`).
+- No `Expiration`: the credentials are trusted for
+  `CLOUD_TOKEN_TTL_MIN` minutes (default 55).
+
+The command is a template. kludge fills these placeholders, each value
+**single-quoted for the shell** (so don't add your own quotes), and runs
+the result with `sh -c`:
+
+| Placeholder | From | Required |
+| --- | --- | --- |
+| `{user}` | `CLOUD_USER` | only if the template uses it |
+| `{password}` | `CLOUD_PASSWORD` | only if the template uses it |
+| `{region}` | `AWS_REGION` (or `AWS_DEFAULT_REGION`) | `AWS_REGION` always is |
+| `{role}` | `CLOUD_ROLE` | only if the template uses it |
+| `{account}` | `CLOUD_ACCOUNT` | only if the template uses it |
+
+A placeholder whose key is unset stops the login before anything runs,
+naming the key (`set CLOUD_ROLE in the profile (CLOUD_LOGIN_CMD uses
+it)`). Other text in braces is left alone.
+
+How it runs:
+
+- On a worker, the first time a call needs credentials, and again five
+  minutes before they expire (the same cache as static keys: per
+  terminal, per profile, in memory only). An edit to any of the keys
+  above, or to the profile's env part, logs in again.
+- The child gets the profile's **env** part exported (as every command
+  a terminal spawns does), plus the five values above as
+  `CLOUD_USER`, `CLOUD_PASSWORD`, `AWS_REGION`, `CLOUD_ROLE`,
+  `CLOUD_ACCOUNT` - so a script can read `$CLOUD_PASSWORD` instead of
+  taking it as an argument (arguments are visible in `ps`).
+- 60 seconds at most; stdin is closed.
+- stdout is parsed and never shown or logged. On a non-zero exit the
+  error is the command's stderr (one line, the password masked as
+  `***`): `CLOUD_LOGIN_CMD exited with code 1: <stderr>`.
+
+An example: a script that reads an env file and assumes a role with the
+AWS CLI.
+
+```sh
+#!/bin/sh
+# ~/bin/work-login - prints credential-process JSON for kludge.
+# Profile: CLOUD_LOGIN_CMD=~/bin/work-login {user} {role} {account} {region}
+set -e
+user=$1 role=$2 account=$3 region=$4
+# The password comes from the environment, not argv. `my-sso-login`
+# stands for however your organisation turns it into a token.
+token=$(my-sso-login --user "$user" --password-env CLOUD_PASSWORD)
+aws sts assume-role-with-web-identity \
+  --region "$region" \
+  --role-arn "arn:aws:iam::$account:role/$role" \
+  --role-session-name "kludge-$user" \
+  --web-identity-token "$token" \
+  --query Credentials --output json \
+| jq '{Version: 1} + .'
+```
+
+Any language works, as long as it prints the JSON: your existing
+"singleton that refreshes" code can become a small CLI that prints its
+current credentials. kludge does the refreshing; the command only has
+to answer once.
 
 ### Valkey
 
@@ -54,6 +140,33 @@ Static keys win when `AWS_ACCESS_KEY_ID` is set; otherwise
 | `VALKEY_TLS` | `false` to connect without TLS in host mode (IAM auth needs TLS; the default is on) |
 
 A view that can't run shows what to set instead of a list.
+
+### Checking a profile: `kludge cloud check`
+
+```
+kludge cloud check [profile]
+```
+
+Resolves the profile's credentials (default: the `[profiles] active`
+profile) and runs one read-only probe per configured service with the
+real clients - S3 `ListBuckets`, DynamoDB `ListTables` (every page),
+Valkey `PING` + `INFO server`. It needs no server and writes nothing.
+
+```
+kludge cloud check - profile `work`
+credentials  ok    login command, expires 2026-09-30T14:00:00Z (54m left)  (812 ms)
+s3           ok    ListBuckets: 3 buckets  (412 ms)
+dynamodb     ok    ListTables: 12 tables  (230 ms)
+valkey       skip: not configured (set VALKEY_URL, or VALKEY_HOST (+ VALKEY_PORT, VALKEY_USER))
+result: ok
+```
+
+Each line is `ok`, `fail: <error>` or `skip: <why>` (not configured in
+the profile), with its time. The credentials line names the source
+(`static`, `login command`) and the expiry, never a value. A failed
+login fails the AWS services without calling them
+(`fail: no credentials (see above)`). The exit code is 1 when a
+configured service fails, or when nothing is configured at all; else 0.
 
 ## Using it
 
@@ -121,9 +234,7 @@ is sent. The Valkey view has no writes yet.
 
 ## Not yet
 
-- The account login (`CLOUD_USER` / `CLOUD_PASSWORD`): the flow -
-  endpoint, request, token lifetime, refresh - is still to be
-  specified; everything around it (the cache, expiry, refresh) is in
-  place.
+- An HTTP account login (an endpoint instead of a command): the
+  `TokenExchange` trait is there for it.
 - DynamoDB queries, Valkey writes, S3 multipart uploads and paging
   past the first MB of an object.

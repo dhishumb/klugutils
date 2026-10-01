@@ -2,6 +2,8 @@ mod app;
 mod bundle;
 mod chat;
 mod client;
+#[cfg(feature = "tab-cloud")]
+mod cloud_cmd;
 mod config_cmd;
 mod config_hub;
 mod db_cmd;
@@ -80,6 +82,17 @@ fn main() -> color_eyre::Result<()> {
         Some("http") => {
             return Err(color_eyre::eyre::eyre!(
                 "this kludge was built without the HTTP tab (feature tab-http)"
+            ));
+        }
+        #[cfg(feature = "tab-cloud")]
+        Some("cloud") => {
+            let runtime = Runtime::spawn();
+            return cloud_cmd::run(runtime.handle().clone(), &args[1..]);
+        }
+        #[cfg(not(feature = "tab-cloud"))]
+        Some("cloud") => {
+            return Err(color_eyre::eyre::eyre!(
+                "this kludge was built without the Cloud tab (feature tab-cloud)"
             ));
         }
         Some("server") => return run_server_cmd(&args[1..]),
@@ -221,6 +234,7 @@ fn print_help() {
              kludge db <cmd>               list | delete | drop | compact | clear-history | clear-index | vacuum.\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
+             kludge cloud check [profile]  Resolve cloud credentials, probe S3 / DynamoDB / Valkey (read-only).\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
              kludge init [--force]         Interactive first-run wizard (config overlay + embedding backend).\n  \

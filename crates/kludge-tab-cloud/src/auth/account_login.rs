@@ -1,48 +1,32 @@
-//! The account login: `CLOUD_USER` + `CLOUD_PASSWORD` (+ `AWS_REGION`)
-//! exchanged for temporary IAM credentials.
-//!
-//! **A stub.** The exchange itself (endpoint, request / response shape,
-//! token lifetime, refresh) is not specified yet, so the default
-//! [`TokenExchange`] answers `NotConfigured("account login flow not
-//! specified yet")`. Everything around it is real: the input checks
-//! here, and the per-profile cache with expiry and refresh-before-use in
-//! [`super::CredCache`] (tested against a fake exchange).
+//! The account login: profile inputs exchanged for temporary IAM
+//! credentials through a [`TokenExchange`]. The one exchange today is
+//! [`super::command::CommandExchange`] (`CLOUD_LOGIN_CMD`, the AWS
+//! credential-process contract); the trait stays so an HTTP exchange
+//! can be added beside it. The per-profile cache with expiry and
+//! refresh-before-use is [`super::CredCache`].
 
 use std::sync::Arc;
 
-use super::{AuthError, BoxFut, CloudEnv, CredentialSource, Creds};
+use super::command::CommandExchange;
+use super::{AuthError, BoxFut, CloudEnv, CredentialSource, Creds, sigv4};
 
-/// The one piece left to specify: turn the account pair into temporary
-/// credentials (with their expiry, `CredKind::Token`).
+/// Turns a profile's inputs into temporary credentials (with their
+/// expiry, `CredKind::Token`).
 pub trait TokenExchange: Send + Sync {
-    /// Exchange `user` / `password` for credentials valid in `region`.
+    /// What the status row and `kludge cloud check` call it.
+    fn name(&self) -> &'static str;
+    /// The profile keys the result depends on (the cache key).
+    fn inputs(&self) -> &'static [&'static str];
+    /// Credentials for `env`, valid in `region` (may call out: runs on
+    /// a worker).
     fn exchange<'a>(
         &'a self,
-        user: &'a str,
-        password: &'a str,
+        env: &'a CloudEnv,
         region: &'a str,
     ) -> BoxFut<'a, Result<Creds, AuthError>>;
 }
 
-/// The placeholder exchange.
-pub struct Unspecified;
-
-/// What the placeholder says (and the status row shows).
-pub const NOT_SPECIFIED: &str = "account login flow not specified yet";
-
-impl TokenExchange for Unspecified {
-    fn exchange<'a>(
-        &'a self,
-        _user: &'a str,
-        _password: &'a str,
-        _region: &'a str,
-    ) -> BoxFut<'a, Result<Creds, AuthError>> {
-        Box::pin(async { Err(AuthError::NotConfigured(NOT_SPECIFIED.into())) })
-    }
-}
-
-/// `CLOUD_USER` / `CLOUD_PASSWORD` / `AWS_REGION` through a
-/// [`TokenExchange`].
+/// `AWS_REGION` plus whatever the [`TokenExchange`] reads.
 pub struct AccountLogin {
     exchange: Arc<dyn TokenExchange>,
 }
@@ -54,51 +38,44 @@ impl Default for AccountLogin {
 }
 
 impl AccountLogin {
-    /// The login with the (unspecified) default exchange.
+    /// The login through `CLOUD_LOGIN_CMD`.
     pub fn new() -> Self {
-        Self::with_exchange(Arc::new(Unspecified))
+        Self::with_exchange(Arc::new(CommandExchange::new()))
     }
 
-    /// The login over `exchange` (tests; the real flow once specified).
+    /// The login over `exchange`.
     pub fn with_exchange(exchange: Arc<dyn TokenExchange>) -> Self {
         Self { exchange }
     }
 }
 
-const INPUTS: &[&str] = &[
-    "CLOUD_USER",
-    "CLOUD_PASSWORD",
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-];
-
 impl CredentialSource for AccountLogin {
     fn name(&self) -> &'static str {
-        "account login"
+        self.exchange.name()
     }
 
     fn inputs(&self) -> &'static [&'static str] {
-        INPUTS
+        self.exchange.inputs()
+    }
+
+    fn fingerprint(&self, env: &CloudEnv) -> String {
+        // The exchange may read the exported env part too (a script's
+        // own variables): an edit there logs in again.
+        let mut text = env.fingerprint(self.inputs());
+        for (k, v) in env.env_part() {
+            text.push_str(&format!("\n{k}={v}"));
+        }
+        sigv4::sha256_hex(text.as_bytes())
     }
 
     fn credentials<'a>(&'a self, env: &'a CloudEnv) -> BoxFut<'a, Result<Creds, AuthError>> {
         Box::pin(async move {
-            let mut missing = env.missing(&["CLOUD_USER", "CLOUD_PASSWORD"]);
-            if env.region().is_none() {
-                missing.push("AWS_REGION");
-            }
-            if !missing.is_empty() {
-                return Err(AuthError::NotConfigured(format!(
-                    "set {} in the profile",
-                    missing.join(", ")
-                )));
-            }
-            let (user, pw) = (
-                env.get("CLOUD_USER").unwrap_or_default(),
-                env.get("CLOUD_PASSWORD").unwrap_or_default(),
-            );
-            let region = env.region().unwrap_or_default();
-            self.exchange.exchange(user, pw, region).await
+            let Some(region) = env.region() else {
+                return Err(AuthError::NotConfigured(
+                    "set AWS_REGION in the profile".into(),
+                ));
+            };
+            self.exchange.exchange(env, region).await
         })
     }
 }

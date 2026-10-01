@@ -21,7 +21,9 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `auth/mod.rs` | `CloudEnv` (profile vars: `env` part, then `http`), `Creds` (redacted `Debug`), `CredInfo`, `AuthError`, `CredentialSource`, `source_for`, `CredCache` |
 | `auth/sigv4.rs` | `hmac_sha256`, `uri_encode`, `AmzTime`, `sign` (header form), `presign` (query form), `elasticache_token` |
 | `auth/static_keys.rs` | `StaticKeys` |
-| `auth/account_login.rs` | `AccountLogin` over a `TokenExchange`; the default `Unspecified` exchange is the stub |
+| `auth/account_login.rs` | `AccountLogin` over a `TokenExchange` (`name` / `inputs` / `exchange(env, region)`); the default exchange is `CommandExchange` |
+| `auth/command.rs` | `CommandExchange`: runs `CLOUD_LOGIN_CMD` (credential-process contract), `expand`, `shell_quote`, `parse_output`, RFC3339 helpers |
+| `check.rs` | `kludge cloud check`: resolve credentials, probe S3 / DynamoDB / Valkey read-only, `Report::render` / `exit_code` |
 | `aws.rs` | `Access` (env + creds for one call), `AwsRequest` (sign + send), the lazy process-wide `reqwest::Client` |
 | `valkey.rs` | RESP `encode` / `decode`, `Target` / `target_from_env`, `KvBrowser`, `inspect`, `RealValkey` |
 | `s3.rs` | `ObjectStore`, `parse_buckets` / `parse_list` / `parse_error`, `request` / `list_request`, `RealS3` |
@@ -36,18 +38,27 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 - **Inputs** (`auth::PROFILE_KEYS`): the active profile's `env` part,
   its `http` part as the fallback for a key the env part lacks or leaves
   empty (`CloudEnv::get`). `AWS_REGION` (or `AWS_DEFAULT_REGION`).
-- **Source** (`source_for`): `AWS_ACCESS_KEY_ID` set -> `StaticKeys`
-  (+ `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`; never
-  expire); else `CLOUD_USER` set -> `AccountLogin` (+ `CLOUD_PASSWORD`);
-  else none (the views list the keys).
-- **`AccountLogin` is a stub**: its checks are real (missing inputs are
-  named), the exchange is `Unspecified` and answers
-  `NotConfigured("account login flow not specified yet")`. To finish
-  it, implement `TokenExchange` (endpoint, request / response, lifetime)
-  and hand it to `AccountLogin::with_exchange` in `source_for`.
+- **Source** (`source_for` / `source_in(env, cwd)` — the tab passes
+  `ctx.cwd()`): `AWS_ACCESS_KEY_ID` set -> `StaticKeys` (+
+  `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`; never expire);
+  else `CLOUD_LOGIN_CMD` set -> `AccountLogin` over `CommandExchange`;
+  else none (the views name `SOURCE_KEYS`).
+- **`CommandExchange`** runs `CLOUD_LOGIN_CMD` through `sh -c` on a
+  worker (stdin null, `kill_on_drop`, 60 s timeout, the profile's env
+  part applied, the five resolved values also exported as `CLOUD_*` /
+  `AWS_REGION` env vars) with `{user} {password} {region} {role}
+  {account}` single-quoted in one pass. stdout must be the AWS
+  `credential_process` JSON (`AccessKeyId`, `SecretAccessKey`, optional
+  `SessionToken`, `Expiration` RFC3339 or epoch; the `{"Credentials":…}`
+  shape from `aws sts assume-role` is accepted; key names matched
+  ignoring case / `_` / `-` / an `aws` prefix). No `Expiration` ->
+  now + `CLOUD_TOKEN_TTL_MIN` (55). Errors carry the exit code and
+  stderr tail with the password masked; stdout is never quoted. A
+  missing placeholder value is `NotConfigured` naming the key and
+  nothing runs. Add an HTTP variant by implementing `TokenExchange`.
 - **`CredCache`** (per session, `Arc` shared with the workers): keyed by
-  profile + a SHA-256 fingerprint of the source's inputs (in memory
-  only), so a profile edit logs in again. `get` returns a cached set
+  profile + `CredentialSource::fingerprint` (`AccountLogin` also hashes
+  the env part; in memory only), so a profile edit logs in again. `get` returns a cached set
   while `expires_at > now + REFRESH_MARGIN` (5 min), else fetches -
   holding the tokio mutex across the fetch, so concurrent jobs share
   one refresh. A failure is not cached. `peek` (`try_lock`) feeds the
@@ -79,7 +90,7 @@ query form of `get-vanilla` / `post-x-www-form-urlencoded`.
 All three traits return `BoxFut` (they're used as `dyn`), take an
 `&Access`, and are called only from jobs on the shared runtime.
 
-- **`KvBrowser`**: `scan`, `key_type`, `ttl`, `get`, `hgetall`,
+- **`KvBrowser`**: `ping`, `scan`, `key_type`, `ttl`, `get`, `hgetall`,
   `lrange`, `smembers`, `zrange` (WITHSCORES), `info`; `inspect` composes
   TYPE + TTL + the read for the type (collections capped at 1000).
   Target: `VALKEY_URL` (`redis://` / `rediss://`, `user:pass@`, `/db`)

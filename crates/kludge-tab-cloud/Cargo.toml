@@ -16,7 +16,7 @@ kludge-config  = { path = "../kludge-config" }
 
 crossterm = "0.29.0"
 ratatui = "0.30.0"
-tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time", "fs"] }
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time", "fs", "process"] }
 serde_json = "1.0.149"
 # SigV4 hashes; HMAC-SHA256 is built over it in `auth/sigv4.rs` (the
 # `hmac` crate is not in the tree).

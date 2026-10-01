@@ -1089,7 +1089,8 @@ fallback for a key the env part lacks):
 | --- | --- |
 | `AWS_REGION` | every AWS call (also `AWS_DEFAULT_REGION`) |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | static credentials (the token is optional) |
-| `CLOUD_USER`, `CLOUD_PASSWORD` | the account login (temporary credentials; **not wired yet** - the tab says `account login flow not specified yet`) |
+| `CLOUD_LOGIN_CMD` | the account login: a command printing AWS [credential-process](https://docs.aws.amazon.com/sdkref/latest/guide/feature-process-credentials.html) JSON (`AccessKeyId`, `SecretAccessKey`, `SessionToken`, `Expiration`), run via `sh -c` with the profile's env part, 60 s timeout |
+| `CLOUD_USER`, `CLOUD_PASSWORD`, `CLOUD_ROLE`, `CLOUD_ACCOUNT` | fill the command's `{user}` `{password}` `{role}` `{account}` (`{region}` is `AWS_REGION`), shell-quoted; `CLOUD_TOKEN_TTL_MIN` (55) when it prints no `Expiration` |
 | `VALKEY_URL` | `redis://[user:password@]host:6379[/db]`, `rediss://` for TLS - wins when set |
 | `VALKEY_HOST`, `VALKEY_PORT`, `VALKEY_USER` | ElastiCache IAM auth instead (a SigV4 token from the AWS credentials); `VALKEY_CACHE`, `VALKEY_SERVERLESS`, `VALKEY_TLS` optional |
 | `S3_ENDPOINT`, `DYNAMODB_ENDPOINT` | optional: MinIO / LocalStack / DynamoDB Local |
@@ -1098,6 +1099,13 @@ Until the keys a view needs are set, it lists them instead.
 Credentials are fetched on a worker, cached in memory per terminal and
 profile, refreshed before they expire, and never written anywhere or
 shown.
+
+`kludge cloud check [profile]` tests a profile from the shell: it
+resolves the credentials (printing the source and expiry, never a
+value) and runs S3 `ListBuckets`, DynamoDB `ListTables` and Valkey
+`PING` + `INFO server`, one `ok` / `fail: <error>` / `skip` line each
+with timings; exit 1 when a configured service fails. No server needed,
+nothing written.
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
