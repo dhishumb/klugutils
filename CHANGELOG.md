@@ -6,6 +6,17 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.18.1] — 2026-10-01
+
+### Upgrading
+
+`git pull && git checkout v3.18.1 && ./scripts/install.sh --upgrade`. No
+config changes needed. On first server start an empty `VALKEY_URL` row
+is removed from each profile (a set value stays); add Valkey
+connections with `n` in the Cloud tab or `kludge cloud valkey add`.
+If a `sandbox.example` profile exists from 3.18.0, delete it in
+Settings (`D`) - its keys now live in `sandbox`.
+
 ### Fixed
 
 - **Pasting from the terminal works everywhere.** The client enables
