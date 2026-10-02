@@ -151,8 +151,8 @@ tab crates don't have to learn the whole app shell to compile.
   `CursorProbe` (a `TestBackend` that reports visibility) and
   `cursor_of(w, h, draw)` are the test helpers.
 - **`form`** — the compact form popup (also the Cloud tab's Valkey
-  connection form: name, `url / host`, `section: aws | manual`, the url
-  masked while it holds a password) (`Form`, `FormOutcome`): one or
+  connection form: alias, section, host, port, user, password, timeout,
+  TLS) (`Form`, `FormOutcome`, `FieldKind`): one or
   more single-line fields in a `fields + 3`-row box (borders, a hint
   line: `Enter <verb>   Tab next field   Esc cancel`), centred, 52..=76
   columns, cleared through `overlay::clear`. Typing inserts
@@ -165,6 +165,18 @@ tab crates don't have to learn the whole app shell to compile.
   Pure state + `rect(area)` + `render` (the terminal cursor on the
   focused field's cursor cell, after the horizontal scroll; after the
   last `*` in a masked field) - the host decides what submit means.
+  Two more field kinds: `toggle(label, on)` (drawn `[x]` / `[ ]`;
+  `Space` / `Left` / `Right` flip, `y` on, `n` off; `is_on(i)` /
+  `set_on`; the cursor on the box's `x` cell) and `choice(label,
+  options, selected)` (drawn `[aws] manual`; `Space` / `Right` next,
+  `Left` previous; `value(i)` is the chosen option; the cursor on its
+  first letter); typing and pastes into either are ignored, and while
+  one is focused the hint reads `Space flips   Enter <verb>   Tab next
+  Esc cancel`. `set_disabled(i, Some(note))` draws a field as its note
+  (a toggle keeps its box: `[x] note`), ignores its keys and pastes,
+  and `Tab` / `S-Tab` skip it (`None` enables). `set_status(msg)` draws
+  `msg` (red) in place of the hint line until the next key - the
+  host's validation errors, with the form kept open.
   Used by the Settings config grid (`a`, `A`, `Enter`) and the profile
   grid.
 - **`profile_grid`** — the shared profile editor (`ProfileGrid`,

@@ -236,7 +236,9 @@ fn print_help() {
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
              kludge cloud check [profile] [--valkey <name>|--all-valkey]  Resolve cloud credentials, probe S3 / DynamoDB / Valkey (read-only).\n  \
-             kludge cloud valkey list|add <name> <url> --aws|--manual|rm <name>  The Cloud tab's Valkey connections.\n  \
+             kludge cloud valkey list|rm <name>  The Cloud tab's Valkey connections.\n  \
+             kludge cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls] [--timeout <ms>]\n  \
+             kludge cloud valkey add <name> <url> [--aws|--manual]  The same from a redis[s]:// url.\n  \
              kludge cloud logout [profile|--all]  Remove stored temporary cloud credentials.\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into LanceDB.\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \

@@ -40,7 +40,7 @@ pub struct ValueSearch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeftRow {
     /// A section header: `[aws]` (IAM token from the profile's cloud
-    /// credentials) or `[manual]` (credentials in the URL).
+    /// credentials) or `[manual]` (user / password typed).
     Section(ConnAuth),
     /// A connection, by name.
     Conn(String),

@@ -8,6 +8,8 @@
 //! profile's AWS credentials; the cache name is `VALKEY_CACHE`, else the
 //! host's first label; `VALKEY_SERVERLESS=true` for a serverless cache).
 //! IAM auth requires TLS, so host mode uses TLS unless `VALKEY_TLS=false`.
+//! Either way `VALKEY_TIMEOUT_MS` (default 5000) bounds the connect (TCP
+//! + TLS handshake) and every read.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -190,6 +192,22 @@ pub struct Target {
     /// IAM auth: `(cache name, serverless)`; the password is minted from
     /// the credentials at connect time.
     pub iam: Option<(String, bool)>,
+    /// Connect (TCP + TLS) and read timeout.
+    pub timeout: Duration,
+}
+
+/// The timeout when `VALKEY_TIMEOUT_MS` is unset.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(5000);
+
+/// `VALKEY_TIMEOUT_MS` (100..=120000), else [`DEFAULT_TIMEOUT`].
+fn timeout_from_env(env: &CloudEnv) -> CloudResult<Duration> {
+    match env.get("VALKEY_TIMEOUT_MS") {
+        None => Ok(DEFAULT_TIMEOUT),
+        Some(t) => match t.trim().parse::<u64>() {
+            Ok(ms) if (100..=120_000).contains(&ms) => Ok(Duration::from_millis(ms)),
+            _ => Err(format!("VALKEY_TIMEOUT_MS `{t}`: 100..120000")),
+        },
+    }
 }
 
 impl Target {
@@ -265,6 +283,7 @@ pub fn parse_url(url: &str) -> CloudResult<Target> {
         password,
         db,
         iam: None,
+        timeout: DEFAULT_TIMEOUT,
     })
 }
 
@@ -290,8 +309,9 @@ fn percent_decode(s: &str) -> String {
 
 /// The target the profile describes, or what to set.
 pub fn target_from_env(env: &CloudEnv) -> CloudResult<Target> {
+    let timeout = timeout_from_env(env)?;
     if let Some(url) = env.get("VALKEY_URL") {
-        return parse_url(url);
+        return parse_url(url).map(|t| Target { timeout, ..t });
     }
     let Some(host) = env.get("VALKEY_HOST") else {
         return Err("set VALKEY_URL, or VALKEY_HOST (+ VALKEY_PORT, VALKEY_USER)".into());
@@ -317,6 +337,7 @@ pub fn target_from_env(env: &CloudEnv) -> CloudResult<Target> {
         password: None,
         db: None,
         iam: Some((cache, env.flag("VALKEY_SERVERLESS").unwrap_or(false))),
+        timeout,
     })
 }
 
@@ -467,6 +488,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 struct Conn {
     stream: Box<dyn Stream>,
     buf: Vec<u8>,
+    timeout: Duration,
 }
 
 impl Conn {
@@ -484,7 +506,7 @@ impl Conn {
                 return Ok(v);
             }
             let mut chunk = [0u8; 16 * 1024];
-            let n = tokio::time::timeout(IO_TIMEOUT, self.stream.read(&mut chunk))
+            let n = tokio::time::timeout(self.timeout, self.stream.read(&mut chunk))
                 .await
                 .map_err(|_| "valkey: timed out".to_string())?
                 .map_err(|e| format!("valkey read: {e}"))?;
@@ -495,8 +517,6 @@ impl Conn {
         }
     }
 }
-
-const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The TLS client config (webpki roots, the ring provider rustls already
 /// uses here), built once.
@@ -518,7 +538,7 @@ fn tls_config() -> CloudResult<Arc<tokio_rustls::rustls::ClientConfig>> {
 
 async fn connect(t: &Target, a: &Access) -> CloudResult<Conn> {
     let addr = format!("{}:{}", t.host, t.port);
-    let tcp = tokio::time::timeout(IO_TIMEOUT, tokio::net::TcpStream::connect(&addr))
+    let tcp = tokio::time::timeout(t.timeout, tokio::net::TcpStream::connect(&addr))
         .await
         .map_err(|_| format!("valkey: connect to {addr} timed out"))?
         .map_err(|e| format!("valkey: connect to {addr}: {e}"))?;
@@ -526,10 +546,13 @@ async fn connect(t: &Target, a: &Access) -> CloudResult<Conn> {
     let stream: Box<dyn Stream> = if t.tls {
         let name = tokio_rustls::rustls::pki_types::ServerName::try_from(t.host.clone())
             .map_err(|e| format!("valkey: tls name {}: {e}", t.host))?;
-        let tls = tokio_rustls::TlsConnector::from(tls_config()?)
-            .connect(name, tcp)
-            .await
-            .map_err(|e| format!("valkey: tls: {e}"))?;
+        let tls = tokio::time::timeout(
+            t.timeout,
+            tokio_rustls::TlsConnector::from(tls_config()?).connect(name, tcp),
+        )
+        .await
+        .map_err(|_| format!("valkey: tls handshake with {addr} timed out"))?
+        .map_err(|e| format!("valkey: tls: {e}"))?;
         Box::new(tls)
     } else {
         Box::new(tcp)
@@ -537,6 +560,7 @@ async fn connect(t: &Target, a: &Access) -> CloudResult<Conn> {
     let mut c = Conn {
         stream,
         buf: Vec::new(),
+        timeout: t.timeout,
     };
     let password = match &t.iam {
         Some((cache, serverless)) => {
@@ -583,13 +607,14 @@ impl RealValkey {
         // What the connection was opened with (in memory only).
         let print = sigv4::sha256_hex(
             format!(
-                "{}|{:?}|{:?}|{:?}|{:?}|{}",
+                "{}|{:?}|{:?}|{:?}|{:?}|{}|{:?}",
                 t.label(),
                 t.user,
                 t.password,
                 t.db,
                 a.creds.as_ref().map(|c| &c.access_key_id),
-                t.tls
+                t.tls,
+                t.timeout
             )
             .as_bytes(),
         );
@@ -898,6 +923,63 @@ mod tests {
                 .unwrap()
                 .contains("VALKEY_URL")
         );
+        // VALKEY_TIMEOUT_MS, on either path; out of range is refused.
+        assert_eq!(target_from_env(&both).unwrap().timeout, DEFAULT_TIMEOUT);
+        let with = |t: &str| {
+            CloudEnv::new(
+                "dev",
+                vec![
+                    ("VALKEY_URL".into(), "redis://h:1".into()),
+                    ("VALKEY_TIMEOUT_MS".into(), t.into()),
+                ],
+                vec![],
+            )
+        };
+        assert_eq!(
+            target_from_env(&with("750")).unwrap().timeout,
+            Duration::from_millis(750)
+        );
+        for bad in ["99", "120001", "x"] {
+            let err = target_from_env(&with(bad)).err().unwrap();
+            assert!(err.contains("VALKEY_TIMEOUT_MS"), "{err}");
+        }
+    }
+
+    /// A server that accepts and never answers: the read gives up after
+    /// `VALKEY_TIMEOUT_MS`, not the old fixed 15 s.
+    #[test]
+    fn a_silent_server_times_out_at_the_connections_timeout() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let held = tokio::spawn(async move {
+                let (s, _) = l.accept().await.unwrap();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                drop(s);
+            });
+            let a = Access {
+                env: CloudEnv::new(
+                    "dev",
+                    vec![
+                        ("VALKEY_URL".into(), format!("redis://127.0.0.1:{port}")),
+                        ("VALKEY_TIMEOUT_MS".into(), "200".into()),
+                    ],
+                    vec![],
+                ),
+                creds: None,
+            };
+            let t0 = std::time::Instant::now();
+            let err = RealValkey::default().ping(&a).await.unwrap_err();
+            let took = t0.elapsed();
+            assert!(err.contains("timed out"), "{err}");
+            assert!(took < Duration::from_secs(3), "{took:?}");
+            held.abort();
+        });
     }
 
     #[test]

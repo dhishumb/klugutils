@@ -6,6 +6,38 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Cloud: Valkey connections are entered field by field**, like the
+  Redis VS Code extension: `n` / `e` open a form with **alias, section
+  (aws | manual), host, port (6379), user, password (masked), timeout
+  ms (5000), TLS `[x]`** - no URL string. In `[aws]` the password is the
+  IAM token kludge signs (`- token -`) and TLS is always on; in
+  `[manual]` both are yours. `e` shows a stored password as `********`
+  and keeps it unless changed. Errors (alias empty or taken, host, port
+  1..65535, timeout 100..120000) show in the form, which stays open.
+  List rows read `alias  host:port [tls]`.
+- **The stored shape is migrated.** `cloud/valkey` rows are now
+  `{v: 2, name, auth: "aws"|"manual", host, port, user?, password?, tls,
+  timeout_ms, db?}`; a v1 row (`url`) is read by parsing its url and
+  written in the new shape on its next save, so existing connections
+  keep working. An `aws` connection saved with `redis://` now uses TLS
+  (IAM auth needs it).
+- **The connection timeout is real.** A connection's timeout (and a
+  profile's `VALKEY_TIMEOUT_MS`) bounds the TCP connect, the TLS
+  handshake and every read; the default drops from a fixed 15 s to 5 s.
+- **CLI:** `kludge cloud valkey add <name> --aws|--manual --host <h>
+  [--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls]
+  [--timeout <ms>] [--db <n>]`; `add <name> <url> [--aws|--manual]`
+  still works (the url is parsed into the fields). `list` prints alias,
+  section, `host:port`, tls and user - never the password.
+
+### Added
+
+- `kludge_tab_api::Form` gains a toggle field (`Form::toggle`, `[x]` /
+  `[ ]`), a choice field (`Form::choice`), disabled fields
+  (`set_disabled`, skipped by `Tab`) and a status line (`set_status`).
+
 ## [3.20.0] — 2026-10-02
 
 ### Upgrading

@@ -27,12 +27,12 @@ pub use cursor::{
     cursor_mark, place_cursor, place_cursor_at_col, place_cursor_at_mark, spans_width,
     without_cursor,
 };
-pub use form::{Form, FormOutcome};
+pub use form::{FieldKind, Form, FormOutcome};
 pub use paste::{paste_line, paste_text};
 pub use profile_grid::{Clip, GridOutcome, GridView, ProfileGrid};
 pub use whichkey::{
-    WhichKeyEntry, WhichKeySheet, WkLayout, WkOp, WK_COL_GAP, sort_key, wk_transition,
-    which_key_layout, which_key_rows,
+    WK_COL_GAP, WhichKeyEntry, WhichKeySheet, WkLayout, WkOp, sort_key, which_key_layout,
+    which_key_rows, wk_transition,
 };
 
 /// Per-session working context — the directory and shell a session was

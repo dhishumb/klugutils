@@ -246,29 +246,34 @@ connection; nothing else needs them.
 | `VALKEY_CACHE` | The replication group / cache name the token is for (default: the host's first label) |
 | `VALKEY_SERVERLESS` | `true` for a serverless cache |
 | `VALKEY_TLS` | `false` to connect without TLS in host mode (IAM auth needs TLS; the default is on) |
+| `VALKEY_TIMEOUT_MS` | Connect (TCP + TLS) and read timeout, 100..120000 (default 5000) |
 
 A view that can't run shows what to set instead of a list.
 
 ### Valkey connections
 
 Valkey connections live in the app, not in a profile: the
-`cloud/valkey` table, one row per connection - `{name, url, auth}`. The
-Valkey view's left pane lists them in two sections:
+`cloud/valkey` table, one row per connection. You enter one field by
+field, the way the Redis VS Code extension asks: **alias, host, port,
+user, password, timeout, TLS** - no URL. The Valkey view's left pane
+lists them in two sections:
 
-| Section | auth | url | AUTH |
+| Section | user | password | TLS |
 | --- | --- | --- | --- |
-| `[aws]` | `aws` | the host: `host:port`, `rediss://[user@]host:port` or `redis://...` (TLS unless `redis://`) | an ElastiCache IAM token presigned with the active profile's cloud credentials (the user: the URL's, else `VALKEY_USER`; the cache: the host's first label; `VALKEY_SERVERLESS` from the profile) |
-| `[manual]` | `url` | `redis://[user[:password]@]host[:port][/db]`, `rediss://` for TLS | what the URL carries - no AWS involved |
+| `[aws]` | the IAM user (empty: the profile's `VALKEY_USER`) | none to type: an ElastiCache IAM token presigned with the active profile's cloud credentials (the cache: the host's first label; `VALKEY_SERVERLESS` from the profile) | always on |
+| `[manual]` | typed (optional) | typed (optional; masked) | the toggle |
 
 ```
 [aws]  1
-    prod-cache  rediss://app@cache-1.abc...
+    prod-cache  cache-1.abc.use1.cache.amazonaws.com:6379 tls
 [manual]  2
   @ profile  VALKEY_URL redis://...
-    local  redis://:***@127.0.0.1:6379/0
+    local  127.0.0.1:6379/0
 *  all keys  42
 user:*  12
 ```
+
+A row shows `alias  host:port[/db][ tls]` - never the password.
 
 A profile that still sets `VALKEY_URL` or `VALKEY_HOST` (legacy) adds
 the `profile` entry under the section its keys imply (`VALKEY_URL`:
@@ -281,25 +286,57 @@ so and points at `n`.
 | Key (left pane) | |
 | --- | --- |
 | `Enter` | Connect this terminal to it (another terminal keeps its own) |
-| `n` | Add one: a form with `name`, `url / host` and `section: aws \| manual`, prefilled with the section under the cursor; left empty, the url decides (`user:password@`, or a `redis[s]://` url with no user, is `manual`; a bare `host[:port]` or `rediss://user@host` is `aws`). A URL with a password is drawn as `*`s |
-| `e` | Edit it; on `profile`, open the profile in the Settings tab |
+| `n` | Add one: the form below, its section prefilled from the cursor (`manual` when the cursor is on neither) |
+| `e` | Edit it in the same form, prefilled; the password shows as `********` and is kept unless you change it. On `profile`, open the profile in the Settings tab |
 | `d` | Remove it (`y` confirms) |
 | `R` | Re-read the list (a CLI change from another terminal) |
+
+The form:
+
+```
++ add a Valkey connection ------------------------------------------+
+| alias      [cache-prod                                           ]|
+| section    [aws] manual                                           |
+| host       [cache-1.abc.use1.cache.amazonaws.com                 ]|
+| port       [6379                                                 ]|
+| user       [                                                     ]|
+| password   [- token -                                            ]|
+| timeout ms [5000                                                 ]|
+| TLS        [x] aws: always on                                     |
+|  Enter save   Tab next field   Esc cancel                         |
++-------------------------------------------------------------------+
+```
+
+`Tab` / `S-Tab` move between fields (a disabled one is skipped);
+`Space`, `Left` / `Right` flip the section and the TLS box (`y` / `n`
+set it); `Enter` saves. In `[aws]` the password reads `- token -` and
+TLS can't be turned off. Saving checks the alias (non-empty, unique,
+`letters digits - _ .`, not `profile`; stored lowercase), the host
+(non-empty, no scheme or path), the port (1..65535) and the timeout
+(100..120000 ms); a problem shows in the form's bottom line and the
+form stays open. The timeout bounds the connect (TCP + TLS) and each
+read.
 
 From a shell:
 
 ```
 kludge cloud valkey list
-kludge cloud valkey add prod-cache rediss://app@cache-1.abc.cache.amazonaws.com:6379 --aws
-kludge cloud valkey add local redis://:secret@127.0.0.1:6379/0 --manual   # --url is an alias
+kludge cloud valkey add prod-cache --aws --host cache-1.abc.cache.amazonaws.com --user app
+printf '%s\n' "$PW" | kludge cloud valkey add local --manual --host 127.0.0.1 \
+    --user me --password-stdin [--tls|--no-tls] [--port 6379] [--timeout 5000] [--db 0]
+kludge cloud valkey add local redis://:secret@127.0.0.1:6379/0 --manual   # a url still works
 kludge cloud valkey rm local
 ```
 
-With neither flag the url decides, as in the form. `list` prints each
-connection's section (`aws` / `manual`).
+A url is parsed into the same fields (with no `--aws` / `--manual` the
+url decides: `user:password@`, or a `redis[s]://` url with no user, is
+`manual`; a bare `host[:port]` or `rediss://user@host` is `aws`). `list`
+prints alias, section, `host:port`, `tls` / `-` and the user - never
+the password.
 
-Names are lowercase (`letters digits - _ .`; `profile` is taken); a
-password never prints (`redis://:***@127.0.0.1:6379/0`).
+Connections saved by an earlier version (a stored `url`) keep working: they are
+read by parsing the url into the fields and written in the new shape on
+the next save.
 
 ### Checking a profile: `kludge cloud check`
 
@@ -324,7 +361,7 @@ kludge cloud check - profile `work`
 credentials  ok    login command, expires 2026-09-30T14:00:00Z (54m left)  (812 ms)
 s3           ok    ListBuckets: 3 buckets  (412 ms)
 dynamodb     ok    ListTables: 12 tables  (230 ms)
-valkey       skip: not configured (no connection: n in the Cloud tab's Valkey view, or kludge cloud valkey add <name> <url> --aws|--manual)
+valkey       skip: not configured (no connection: n in the Cloud tab's Valkey view, or kludge cloud valkey add <name> --aws|--manual --host <h>)
 result: ok
 ```
 

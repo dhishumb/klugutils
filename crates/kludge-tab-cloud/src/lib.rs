@@ -492,68 +492,94 @@ impl CloudTab {
         }
     }
 
-    /// `n` (add, into `section` when the cursor is in one) / `e` (edit
-    /// `old`) a Valkey connection. The section field is `aws` (host only,
-    /// the token signed with the profile's cloud credentials) or `manual`
-    /// (credentials in the URL); left empty, the URL decides.
+    /// `n` (add, into `section` when the cursor is in one; else
+    /// `manual`) / `e` (edit `old`, its password shown as
+    /// [`connections::PASSWORD_KEPT`]) a Valkey connection: the fields
+    /// in [`conn_field`] order.
     fn conn_form(&mut self, old: Option<&ValkeyConn>, section: Option<ConnAuth>) {
-        let (title, name, url, sec) = match old {
-            Some(c) => (
-                format!("edit Valkey connection {}", c.name),
-                c.name.as_str(),
-                c.url.as_str(),
-                c.auth.section(),
-            ),
-            None => (
-                "add a Valkey connection".to_string(),
-                "",
-                "",
-                section.map_or("", ConnAuth::section),
-            ),
+        let fresh;
+        let (title, c) = match old {
+            Some(c) => (format!("edit Valkey connection {}", c.name), c),
+            None => {
+                fresh = ValkeyConn::new("", section.unwrap_or(ConnAuth::Manual), "");
+                ("add a Valkey connection".to_string(), &fresh)
+            }
         };
-        let form = Form::new(title, "save")
-            .field("name", name)
-            .field("url / host", url)
-            .field("section: aws | manual", sec)
-            // A URL with a password is drawn as `*`s.
-            .mask_when(1, 1, connections::url_has_password);
+        let password = match &c.password {
+            Some(_) => connections::PASSWORD_KEPT,
+            None => "",
+        };
+        let sections: Vec<&str> = ConnAuth::SECTIONS.iter().map(|a| a.section()).collect();
+        let mut form = Form::new(title, "save")
+            .field("alias", &c.name)
+            .choice("section", &sections, c.auth.section())
+            .field("host", &c.host)
+            .field("port", &c.port.to_string())
+            .field("user", c.user.as_deref().unwrap_or(""))
+            .masked_field("password", password)
+            .field("timeout ms", &c.timeout_ms.to_string())
+            .toggle("TLS", c.tls);
+        sync_conn_form(&mut form);
         self.mode = Mode::ConnForm {
             old: old.map(|c| c.name.clone()),
             form,
         };
     }
 
-    fn submit_conn(&mut self, old: Option<String>, form: Form) {
-        let picked = form.value(2).trim();
-        let auth = if picked.is_empty() {
-            ConnAuth::infer(form.value(1))
-        } else if let Some(a) = ConnAuth::parse(picked) {
-            a
-        } else {
-            self.error = Some(
-                "section: aws (host, IAM token from the profile) or manual (credentials in the url)"
-                    .into(),
-            );
-            self.mode = Mode::ConnForm { old, form };
-            return;
+    /// The connection the form describes, or why not (said in the
+    /// form's status line).
+    fn conn_from_form(&self, old: Option<&str>, form: &Form) -> Result<ValkeyConn, String> {
+        use conn_field::*;
+        let auth = ConnAuth::parse(form.value(SECTION)).unwrap_or(ConnAuth::Manual);
+        let stored = old.and_then(|o| self.conns.iter().find(|c| c.name == o));
+        let mut c = ValkeyConn::new(form.value(ALIAS), auth, form.value(HOST));
+        let port = form.value(PORT).trim();
+        if !port.is_empty() {
+            c.port = port
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| format!("port: 1..65535, not `{port}`"))?;
+        }
+        let timeout = form.value(TIMEOUT).trim();
+        if !timeout.is_empty() {
+            c.timeout_ms = timeout.parse::<u32>().map_err(|_| {
+                format!(
+                    "timeout: {}..{} ms, not `{timeout}`",
+                    connections::TIMEOUT_RANGE.start(),
+                    connections::TIMEOUT_RANGE.end()
+                )
+            })?;
+        }
+        c.user = Some(form.value(USER).to_string());
+        let typed = form.value(PASSWORD);
+        c.password = match stored {
+            Some(s) if typed == connections::PASSWORD_KEPT => s.password.clone(),
+            _ => Some(typed.to_string()),
         };
-        let c = match ValkeyConn::checked(form.value(0), form.value(1), auth) {
+        c.tls = form.is_on(TLS);
+        // Not in the form: a v1 URL's `/db` (or the CLI's `--db`) stays.
+        c.db = stored.and_then(|s| s.db);
+        let c = c.checked()?;
+        let taken = self
+            .conns
+            .iter()
+            .any(|o| o.name == c.name && old != Some(c.name.as_str()));
+        if taken {
+            return Err(format!("a connection `{}` exists: e edits it", c.name));
+        }
+        Ok(c)
+    }
+
+    fn submit_conn(&mut self, old: Option<String>, mut form: Form) {
+        let c = match self.conn_from_form(old.as_deref(), &form) {
             Ok(c) => c,
             Err(e) => {
-                self.error = Some(e);
+                form.set_status(e);
                 self.mode = Mode::ConnForm { old, form };
                 return;
             }
         };
-        let taken = self
-            .conns
-            .iter()
-            .any(|o| o.name == c.name && old.as_deref() != Some(c.name.as_str()));
-        if taken {
-            self.error = Some(format!("a connection `{}` exists: e edits it", c.name));
-            self.mode = Mode::ConnForm { old, form };
-            return;
-        }
         // Editing the one in use: reconnect with the new settings.
         if old.is_some() && old == self.valkey_conn {
             self.valkey_conn = Some(c.name.clone());
@@ -1284,7 +1310,10 @@ impl CloudTab {
             Mode::ConnForm { old, mut form } => match form.handle_key(&key) {
                 FormOutcome::Submit => self.submit_conn(old, form),
                 FormOutcome::Cancel => self.note = Some("cancelled".into()),
-                FormOutcome::Continue => self.mode = Mode::ConnForm { old, form },
+                FormOutcome::Continue => {
+                    sync_conn_form(&mut form);
+                    self.mode = Mode::ConnForm { old, form }
+                }
             },
             Mode::ConnDelete { name } => {
                 if key.code == KeyCode::Char('y') {
@@ -1714,14 +1743,14 @@ impl CloudTab {
                 Err(_) => Some(vec![
                     "No Valkey connection yet.".into(),
                     String::new(),
-                    "  n  add a connection, into one of two sections:".into(),
-                    "     [aws]     host[:port] or rediss://user@host:port - ElastiCache".into(),
-                    "               IAM auth, the token signed with the profile's".into(),
-                    format!("               cloud credentials (profile `{p}`)"),
-                    "     [manual]  redis://[user:password@]host:6379[/db] - the".into(),
-                    "               credentials are in the url (rediss:// for TLS)".into(),
+                    "  n  add a connection: alias, host, port, user, password,".into(),
+                    "     timeout and TLS, into one of two sections:".into(),
+                    "     [aws]     ElastiCache IAM auth: the password is a token".into(),
+                    "               signed with the profile's cloud credentials".into(),
+                    format!("               (profile `{p}`); TLS always on"),
+                    "     [manual]  user and password typed; TLS as you set it".into(),
                     String::new(),
-                    "  or: kludge cloud valkey add <name> <url> --aws | --manual".into(),
+                    "  or: kludge cloud valkey add <name> --aws|--manual --host <h> ...".into(),
                     format!("  e  edit profile `{p}` in the Settings tab (its cloud credentials)"),
                 ]),
                 Ok(t) if t.iam.is_some() => creds_lines(
@@ -2112,7 +2141,7 @@ impl Tab for CloudTab {
                     ),
                     (
                         "n / e / d (Valkey, left)",
-                        "Add / edit / remove a Valkey connection ([aws] host | [manual] url); Enter connects",
+                        "Add / edit / remove a Valkey connection (a form: alias, host, port, user, password, timeout, TLS); Enter connects",
                     ),
                     ("e (not configured)", "Open the profile in the Settings tab"),
                 ],
@@ -2189,6 +2218,32 @@ impl CloudTab {
     }
 }
 
+/// The Valkey connection form's fields, in order.
+mod conn_field {
+    pub const ALIAS: usize = 0;
+    pub const SECTION: usize = 1;
+    pub const HOST: usize = 2;
+    pub const PORT: usize = 3;
+    pub const USER: usize = 4;
+    pub const PASSWORD: usize = 5;
+    pub const TIMEOUT: usize = 6;
+    pub const TLS: usize = 7;
+}
+
+/// The connection form after a key: `aws` has no password (the token is
+/// signed) and TLS on for good; `manual` both editable.
+fn sync_conn_form(form: &mut Form) {
+    use conn_field::*;
+    if ConnAuth::parse(form.value(SECTION)) == Some(ConnAuth::Aws) {
+        form.set_disabled(PASSWORD, Some("- token -"));
+        form.set_on(TLS, true);
+        form.set_disabled(TLS, Some("aws: always on"));
+    } else {
+        form.set_disabled(PASSWORD, None);
+        form.set_disabled(TLS, None);
+    }
+}
+
 /// The Cloud tab's "Here" keys per pane / popup: `(key, short, full)`.
 const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     (
@@ -2204,7 +2259,7 @@ const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "n",
         "add",
-        "Add a Valkey connection into the cursor's section: [aws] host or [manual] url",
+        "Add a Valkey connection (alias, section, host, port, user, password, timeout, TLS), section from the cursor",
     ),
     (
         "e",
@@ -2372,6 +2427,11 @@ const CLOUD_PROMPT_HERE: &[kludge_tab_api::HereKey] = &[
 
 const CLOUD_FORM_HERE: &[kludge_tab_api::HereKey] = &[
     ("type", "edit", "The field's text"),
+    (
+        "Space / Left / Right",
+        "flip",
+        "A [x] toggle or a choice (section): flip it; y / n set a toggle",
+    ),
     ("Tab / S-Tab", "next field", "Move between the fields"),
     ("Enter", "submit", "Save / run it"),
     ("Esc", "cancel", "Nothing changes"),

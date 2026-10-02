@@ -4469,20 +4469,55 @@ mod glyph_guard_tests {
             ));
             press(&mut app, KeyCode::Char('['), NONE);
             out.push(("cloud:valkey-left".into(), snapshot(&mut app, W, H)));
-            // The Valkey connections: the add form (a password in the url
-            // is drawn as `*`s), the list with the stored one, the remove
+            // The Valkey connections: the add form in both sections (the
+            // password drawn as `*`s; aws: the token note and TLS locked),
+            // a validation error, the list with the stored one, the remove
             // confirm.
             press(&mut app, KeyCode::Char('n'), NONE);
             type_str(&mut app, "guard-cache");
             press(&mut app, KeyCode::Tab, NONE);
-            type_str(&mut app, "redis://u:conn-pw-SECRET@127.0.0.1:7000");
             let buf = snapshot(&mut app, W, H);
             assert!(screen_text(&buf).contains("add a Valkey connection"));
             out.push(("cloud:valkey-conn-form".into(), buf));
+            press(&mut app, KeyCode::Char(' '), NONE);
+            out.push((
+                "cloud:valkey-conn-other-section-form".into(),
+                snapshot(&mut app, W, H),
+            ));
+            if screen_text(&snapshot(&mut app, W, H)).contains("section    [aws]") {
+                press(&mut app, KeyCode::Char(' '), NONE);
+            }
+            press(&mut app, KeyCode::Tab, NONE);
+            type_str(&mut app, "127.0.0.1");
+            press(&mut app, KeyCode::Tab, NONE);
+            for _ in 0..4 {
+                press(&mut app, KeyCode::Backspace, NONE);
+            }
+            type_str(&mut app, "0");
             press(&mut app, KeyCode::Enter, NONE);
-            let buf = settle(&mut app, 3, |t| t.contains("guard-cache  redis"));
+            let buf = snapshot(&mut app, W, H);
             assert!(
-                screen_text(&buf).contains("guard-cache  redis"),
+                screen_text(&buf).contains("port: 1..65535"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:valkey-conn-error-form".into(), buf));
+            press(&mut app, KeyCode::Backspace, NONE);
+            type_str(&mut app, "7000");
+            press(&mut app, KeyCode::Tab, NONE);
+            type_str(&mut app, "u");
+            press(&mut app, KeyCode::Tab, NONE);
+            type_str(&mut app, "conn-pw-SECRET");
+            press(&mut app, KeyCode::Tab, NONE);
+            press(&mut app, KeyCode::Tab, NONE);
+            out.push((
+                "cloud:valkey-conn-filled-form".into(),
+                snapshot(&mut app, W, H),
+            ));
+            press(&mut app, KeyCode::Enter, NONE);
+            let buf = settle(&mut app, 3, |t| t.contains("guard-cache  127.0"));
+            assert!(
+                screen_text(&buf).contains("guard-cache  127.0"),
                 "{}",
                 screen_text(&buf)
             );
@@ -4495,7 +4530,7 @@ mod glyph_guard_tests {
             assert!(screen_text(&buf).contains("remove Valkey connection guard-cache?"));
             out.push(("cloud:valkey-conn-delete-confirm".into(), buf));
             press(&mut app, KeyCode::Char('y'), NONE);
-            let _ = settle(&mut app, 3, |t| !t.contains("guard-cache  redis"));
+            let _ = settle(&mut app, 3, |t| !t.contains("guard-cache  127.0"));
             for (name, buf) in out
                 .iter()
                 .filter(|(n, _)| n.starts_with("cloud:valkey-conn"))

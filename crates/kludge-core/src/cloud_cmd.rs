@@ -8,8 +8,11 @@
 //! (and compacts the table, so they leave the old Lance versions too);
 //! through the server when one is up, so its sessions drop their copies.
 //!
-//! `kludge cloud valkey list | add <name> <url> [--aws|--manual] | rm <name>`
-//! manages the Valkey connections (`cloud/valkey`) straight in LanceDB -
+//! `kludge cloud valkey list | add <name> --aws|--manual --host <h>
+//! [--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls]
+//! [--timeout <ms>] [--db <n>] | add <name> <url> [--aws|--manual] | rm
+//! <name>` manages the Valkey connections (`cloud/valkey`) straight in
+//! LanceDB -
 //! tables are opened per call, so a running server's sessions see the
 //! change on their next read (`R` in the Valkey view, the next entry).
 
@@ -65,8 +68,135 @@ pub(crate) fn check_text_with(
     Ok((report.render(), report.exit_code()))
 }
 
+/// The `add` syntax, for errors.
+const VALKEY_ADD_USAGE: &str = "cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls] [--timeout <ms>] [--db <n>], or add <name> <url> [--aws|--manual]";
+
+/// `kludge cloud valkey add <name> ...`: the connection the flags (or the
+/// URL) describe. `read_stdin` gives the password for `--password-stdin`.
+fn valkey_add(
+    name: &str,
+    rest: &[&str],
+    read_stdin: impl FnOnce() -> std::io::Result<String>,
+) -> color_eyre::Result<ValkeyConn> {
+    let mut url: Option<&str> = None;
+    let mut auth: Option<ConnAuth> = None;
+    let mut host = None;
+    let mut port = None;
+    let mut user = None;
+    let mut tls: Option<bool> = None;
+    let mut timeout = None;
+    let mut db = None;
+    let mut password_stdin = false;
+    let mut it = rest.iter().copied();
+    fn value<'a>(flag: &str, v: Option<&'a str>) -> color_eyre::Result<&'a str> {
+        v.ok_or_else(|| eyre!("cloud valkey add: {flag} needs a value ({VALKEY_ADD_USAGE})"))
+    }
+    let number = |flag: &str, v: &str| {
+        v.parse::<u64>()
+            .map_err(|_| eyre!("cloud valkey add: {flag} `{v}` is not a number"))
+    };
+    while let Some(a) = it.next() {
+        match a {
+            "--aws" | "--manual" | "--url" if auth.is_some() => {
+                return Err(eyre!("cloud valkey add: one of --aws / --manual"));
+            }
+            "--aws" => auth = Some(ConnAuth::Aws),
+            "--manual" | "--url" => auth = Some(ConnAuth::Manual),
+            "--host" => host = Some(value(a, it.next())?),
+            "--port" => {
+                let v = value(a, it.next())?;
+                port = Some(
+                    v.parse::<u16>()
+                        .ok()
+                        .filter(|p| *p != 0)
+                        .ok_or_else(|| eyre!("cloud valkey add: --port `{v}`: 1..65535"))?,
+                );
+            }
+            "--user" => user = Some(value(a, it.next())?),
+            "--password-stdin" => password_stdin = true,
+            "--tls" => tls = Some(true),
+            "--no-tls" => tls = Some(false),
+            "--timeout" => {
+                let v = value(a, it.next())?;
+                timeout = Some(u32::try_from(number(a, v)?).unwrap_or(u32::MAX));
+            }
+            "--db" => {
+                let v = value(a, it.next())?;
+                db = Some(u32::try_from(number(a, v)?).unwrap_or(u32::MAX));
+            }
+            f if f.starts_with('-') => {
+                return Err(eyre!(
+                    "cloud valkey add: unknown flag `{f}` ({VALKEY_ADD_USAGE})"
+                ));
+            }
+            u if url.is_none() => url = Some(u),
+            extra => {
+                return Err(eyre!(
+                    "cloud valkey add: unexpected `{extra}` ({VALKEY_ADD_USAGE})"
+                ));
+            }
+        }
+    }
+    let mut c = match (url, host) {
+        (Some(_), Some(_)) => {
+            return Err(eyre!("cloud valkey add: a url or --host, not both"));
+        }
+        // The url form: no section flag = the url decides (as before).
+        (Some(u), None) => {
+            ValkeyConn::from_url(name, u, auth.unwrap_or_else(|| ConnAuth::infer(u)))
+                .map_err(|e| eyre!(e))?
+        }
+        (None, Some(h)) => {
+            let auth = auth.ok_or_else(|| {
+                eyre!("cloud valkey add: --aws (IAM token) or --manual (user / password)")
+            })?;
+            ValkeyConn::new(name, auth, h)
+        }
+        (None, None) => return Err(eyre!("{VALKEY_ADD_USAGE}")),
+    };
+    let aws = c.auth == ConnAuth::Aws;
+    if let Some(p) = port {
+        c.port = p;
+    }
+    if let Some(u) = user {
+        c.user = Some(u.to_string());
+    }
+    if let Some(t) = timeout {
+        c.timeout_ms = t;
+    }
+    match tls {
+        Some(false) if aws => {
+            return Err(eyre!("cloud valkey add: --aws is always TLS (no --no-tls)"));
+        }
+        Some(t) => c.tls = t,
+        None => {}
+    }
+    if let Some(d) = db {
+        if aws {
+            return Err(eyre!("cloud valkey add: --db is for --manual connections"));
+        }
+        c.db = Some(d);
+    }
+    if password_stdin {
+        if aws {
+            return Err(eyre!(
+                "cloud valkey add: --aws has no password (the token is signed with the profile's credentials)"
+            ));
+        }
+        let text = read_stdin()?;
+        let pw = text.lines().next().unwrap_or("").to_string();
+        c.password = Some(pw);
+    }
+    c.checked().map_err(|e| eyre!(e))
+}
+
 /// `kludge cloud valkey <args>` over `kv`: the lines to print.
-pub(crate) fn valkey_text(kv: Arc<dyn KvStore>, args: &[String]) -> color_eyre::Result<String> {
+/// `read_stdin` is read only for `add ... --password-stdin`.
+pub(crate) fn valkey_text(
+    kv: Arc<dyn KvStore>,
+    args: &[String],
+    read_stdin: impl FnOnce() -> std::io::Result<String>,
+) -> color_eyre::Result<String> {
     let store = ConnStore::new(kv);
     match args
         .iter()
@@ -78,35 +208,34 @@ pub(crate) fn valkey_text(kv: Arc<dyn KvStore>, args: &[String]) -> color_eyre::
             let list = store.list().map_err(|e| eyre!(e))?;
             if list.is_empty() {
                 return Ok(
-                    "no Valkey connections (kludge cloud valkey add <name> <url> --aws|--manual)\n"
+                    "no Valkey connections (kludge cloud valkey add <name> --aws|--manual --host <h>)\n"
                         .into(),
                 );
             }
+            let addr = |c: &ValkeyConn| match c.db {
+                Some(d) => format!("{}:{}/{d}", c.host, c.port),
+                None => format!("{}:{}", c.host, c.port),
+            };
             let w = list.iter().map(|c| c.name.len()).max().unwrap_or(4).max(4);
+            let aw = list.iter().map(|c| addr(c).len()).max().unwrap_or(4);
             let mut out = String::new();
+            // Never the password.
             for c in list {
-                out.push_str(&format!(
-                    "{:<w$}  {:<6}  {}\n",
+                let line = format!(
+                    "{:<w$}  {:<6}  {:<aw$}  {:<3}  {}",
                     c.name,
                     c.auth.section(),
-                    c.display_url()
-                ));
+                    addr(&c),
+                    if c.tls { "tls" } else { "-" },
+                    c.user.as_deref().unwrap_or("-")
+                );
+                out.push_str(line.trim_end());
+                out.push('\n');
             }
             Ok(out)
         }
-        ["add", name, url, rest @ ..] if rest.len() <= 1 => {
-            // The section; with no flag the url decides (as `n` does).
-            let auth = match rest.first().copied() {
-                None => ConnAuth::infer(url),
-                Some("--manual" | "--url") => ConnAuth::Url,
-                Some("--aws") => ConnAuth::Aws,
-                Some(f) => {
-                    return Err(eyre!(
-                        "cloud valkey add: unknown flag `{f}` (--aws or --manual)"
-                    ));
-                }
-            };
-            let c = ValkeyConn::checked(name, url, auth).map_err(|e| eyre!(e))?;
+        ["add", name, rest @ ..] => {
+            let c = valkey_add(name, rest, read_stdin)?;
             let had = store.get(&c.name).map_err(|e| eyre!(e))?.is_some();
             store.save(&c).map_err(|e| eyre!(e))?;
             Ok(format!(
@@ -114,7 +243,7 @@ pub(crate) fn valkey_text(kv: Arc<dyn KvStore>, args: &[String]) -> color_eyre::
                 if had { "replaced" } else { "added" },
                 c.name,
                 c.auth.section(),
-                c.display_url()
+                c.display()
             ))
         }
         ["rm", name] => {
@@ -130,7 +259,7 @@ pub(crate) fn valkey_text(kv: Arc<dyn KvStore>, args: &[String]) -> color_eyre::
             }
         }
         _ => Err(eyre!(
-            "cloud valkey: list | add <name> <url> [--aws|--manual] | rm <name>"
+            "cloud valkey: list | add <name> --aws|--manual --host <h> [...] | add <name> <url> [--aws|--manual] | rm <name>"
         )),
     }
 }
@@ -243,7 +372,8 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         (Some("valkey"), rest) => {
             let lance =
                 LanceStore::open_default(rt.clone()).map_err(|e| eyre!("lance open: {e}"))?;
-            match valkey_text(Arc::new(lance), rest) {
+            let stdin = || std::io::read_to_string(std::io::stdin());
+            match valkey_text(Arc::new(lance), rest, stdin) {
                 Ok(text) => {
                     print!("{text}");
                     Ok(())
@@ -404,33 +534,28 @@ mod tests {
         let (kv, dir) = crate::config_hub::tests::temp_lance("cloud-valkey");
         let rt = crate::app::test_support::runtime();
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let t = valkey_text(kv.clone(), &args(&["list"])).unwrap();
+        let no_stdin =
+            || -> std::io::Result<String> { panic!("stdin read without --password-stdin") };
+        let run = |a: &[&str]| valkey_text(kv.clone(), &args(a), no_stdin);
+        let t = run(&["list"]).unwrap();
         assert!(t.starts_with("no Valkey connections"), "{t}");
-        let t = valkey_text(
-            kv.clone(),
-            &args(&["add", "Local", "redis://u:pw-SECRET@127.0.0.1:7000"]),
-        )
-        .unwrap();
+        let t = run(&["add", "Local", "redis://u:pw-SECRET@127.0.0.1:7000"]).unwrap();
         assert_eq!(
             t,
-            "added Valkey connection `local` ([manual], redis://u:***@127.0.0.1:7000)\n"
+            "added Valkey connection `local` ([manual], 127.0.0.1:7000)\n"
         );
-        let t = valkey_text(
-            kv.clone(),
-            &args(&["add", "prod", "rediss://app@cache-1.x:6380", "--aws"]),
-        )
-        .unwrap();
-        assert!(
-            t.starts_with("added Valkey connection `prod` ([aws]"),
-            "{t}"
-        );
-        let t = valkey_text(kv.clone(), &args(&["list"])).unwrap();
+        let t = run(&["add", "prod", "rediss://app@cache-1.x:6380", "--aws"]).unwrap();
         assert_eq!(
             t,
-            "local  manual  redis://u:***@127.0.0.1:7000\nprod   aws     rediss://app@cache-1.x:6380\n"
+            "added Valkey connection `prod` ([aws], cache-1.x:6380 tls)\n"
+        );
+        let t = run(&["list"]).unwrap();
+        assert_eq!(
+            t,
+            "local  manual  127.0.0.1:7000  -    u\nprod   aws     cache-1.x:6380  tls  app\n"
         );
         assert!(!t.contains("SECRET"));
-        assert!(valkey_text(kv.clone(), &args(&["add", "x", "http://h"])).is_err());
+        assert!(run(&["add", "x", "http://h"]).is_err());
         // --manual, --url (its alias) and no flag (the url decides).
         for (flags, want) in [
             (&["--manual"][..], "[manual]"),
@@ -439,14 +564,101 @@ mod tests {
         ] {
             let mut a = vec!["add", "tmp", "redis://127.0.0.1:6390"];
             a.extend_from_slice(flags);
-            let t = valkey_text(kv.clone(), &args(&a)).unwrap();
+            let t = run(&a).unwrap();
             assert!(t.contains(want), "{flags:?}: {t}");
         }
-        let t = valkey_text(kv.clone(), &args(&["add", "tmp", "cache-9.x:6379"])).unwrap();
+        let t = run(&["add", "tmp", "cache-9.x:6379"]).unwrap();
         assert!(t.contains("[aws]"), "a bare host is aws: {t}");
-        valkey_text(kv.clone(), &args(&["rm", "tmp"])).unwrap();
-        assert!(valkey_text(kv.clone(), &args(&["add", "profile", "redis://h"])).is_err());
-        assert!(valkey_text(kv.clone(), &args(&["add", "x", "redis://h", "--nope"])).is_err());
+        run(&["rm", "tmp"]).unwrap();
+        assert!(run(&["add", "profile", "redis://h"]).is_err());
+        assert!(run(&["add", "x", "redis://h", "--nope"]).is_err());
+
+        // The field flags and the URL form store the same row.
+        let store = ConnStore::new(kv.clone());
+        let row = |n: &str| store.get(n).unwrap().unwrap().to_json();
+        run(&[
+            "add",
+            "u1",
+            "rediss://me:p%40ss@10.0.0.5:6380/2",
+            "--manual",
+        ])
+        .unwrap();
+        let t = valkey_text(
+            kv.clone(),
+            &args(&[
+                "add",
+                "f1",
+                "--manual",
+                "--host",
+                "10.0.0.5",
+                "--port",
+                "6380",
+                "--user",
+                "me",
+                "--password-stdin",
+                "--tls",
+                "--db",
+                "2",
+            ]),
+            || Ok("p@ss\n".to_string()),
+        )
+        .unwrap();
+        assert!(t.contains("([manual], 10.0.0.5:6380/2 tls)"), "{t}");
+        let (mut a, mut b) = (row("u1"), row("f1"));
+        a["name"] = "-".into();
+        b["name"] = "-".into();
+        assert_eq!(a, b, "same row either way");
+        assert_eq!(a["password"], "p@ss");
+        run(&["add", "u2", "rediss://svc@cache-2.x:6379", "--aws"]).unwrap();
+        run(&["add", "f2", "--aws", "--host", "cache-2.x", "--user", "svc"]).unwrap();
+        let (mut a, mut b) = (row("u2"), row("f2"));
+        a["name"] = "-".into();
+        b["name"] = "-".into();
+        assert_eq!(a, b);
+        assert_eq!(
+            (a["tls"].clone(), a["port"].clone()),
+            (true.into(), 6379.into())
+        );
+        // A timeout, and the refusals.
+        run(&[
+            "add",
+            "f3",
+            "--manual",
+            "--host",
+            "h",
+            "--timeout",
+            "250",
+            "--no-tls",
+        ])
+        .unwrap();
+        assert_eq!(row("f3")["timeout_ms"], 250);
+        assert_eq!(row("f3")["tls"], false);
+        for bad in [
+            &["add", "z", "--host", "h"][..],
+            &["add", "z", "--manual"][..],
+            &["add", "z", "--manual", "--host", "h", "--port", "0"][..],
+            &["add", "z", "--manual", "--host", "h", "--port"][..],
+            &["add", "z", "--manual", "--host", "h", "--timeout", "50"][..],
+            &["add", "z", "--aws", "--host", "h", "--no-tls"][..],
+            &["add", "z", "--aws", "--host", "h", "--password-stdin"][..],
+            &["add", "z", "--aws", "--manual", "--host", "h"][..],
+            &["add", "z", "redis://h", "--host", "h"][..],
+        ] {
+            assert!(run(bad).is_err(), "{bad:?}");
+        }
+        // `list` never prints a password.
+        let t = run(&["list"]).unwrap();
+        assert!(
+            !t.contains("SECRET") && !t.contains("p@ss") && !t.contains("p%40ss"),
+            "{t}"
+        );
+        assert!(
+            t.contains("f1     manual  10.0.0.5:6380/2  tls  me\n"),
+            "{t}"
+        );
+        for n in ["u1", "f1", "u2", "f2", "f3"] {
+            run(&["rm", n]).unwrap();
+        }
 
         // The check: a profile without its own Valkey, the stored ones.
         save(
@@ -503,10 +715,10 @@ mod tests {
         );
 
         assert_eq!(
-            valkey_text(kv.clone(), &args(&["rm", "LOCAL"])).unwrap(),
+            run(&["rm", "LOCAL"]).unwrap(),
             "removed Valkey connection `local`\n"
         );
-        assert!(valkey_text(kv.clone(), &args(&["rm", "local"])).is_err());
+        assert!(run(&["rm", "local"]).is_err());
         assert_eq!(ConnStore::new(kv.clone()).list().unwrap().len(), 1);
 
         assert_eq!(check_args(&args(&[])), Some((None, ValkeyPick::Default)));

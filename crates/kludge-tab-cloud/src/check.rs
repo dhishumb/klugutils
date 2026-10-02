@@ -333,7 +333,7 @@ pub async fn run_with(
         lines.push(Line {
             what: "valkey".into(),
             status: Status::Skip(
-                "not configured (no connection: n in the Cloud tab's Valkey view, or kludge cloud valkey add <name> <url> --aws|--manual)"
+                "not configured (no connection: n in the Cloud tab's Valkey view, or kludge cloud valkey add <name> --aws|--manual --host <h>)"
                     .into(),
             ),
             took: None,
@@ -585,8 +585,8 @@ mod tests {
         use crate::connections::{ConnAuth, ValkeyConn};
         let m = Mocks::sample();
         let conns = vec![
-            ValkeyConn::checked("a-local", "redis://127.0.0.1:7000", ConnAuth::Url).unwrap(),
-            ValkeyConn::checked("b-prod", "rediss://app@cache-1.x:6380", ConnAuth::Aws).unwrap(),
+            ValkeyConn::from_url("a-local", "redis://127.0.0.1:7000", ConnAuth::Manual).unwrap(),
+            ValkeyConn::from_url("b-prod", "rediss://app@cache-1.x:6380", ConnAuth::Aws).unwrap(),
         ];
         let go = |env: &CloudEnv, pick: ValkeyPick| {
             untimed(

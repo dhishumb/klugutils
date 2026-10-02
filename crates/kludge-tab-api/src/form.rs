@@ -14,6 +14,14 @@
 //! `Backspace` / `Delete` erase, `Tab` / `S-Tab` (and `Down` / `Up`)
 //! change field, `Enter` submits, `Esc` cancels. A paste goes into the
 //! focused field (its first line). The host owns what submitting means.
+//!
+//! Two more kinds: a **toggle** ([`Form::toggle`], drawn `[x]` / `[ ]`,
+//! flipped by `Space` / `Left` / `Right`, `y` on, `n` off) and a
+//! **choice** ([`Form::choice`], drawn `[aws] manual`, cycled by
+//! `Space` / `Left` / `Right`); typing into either is ignored. Any field
+//! can be **disabled** ([`Form::set_disabled`]): drawn as its note, its
+//! keys ignored, `Tab` skips it. [`Form::set_status`] puts a message
+//! (a validation error) in place of the hint line until the next key.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -24,6 +32,17 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
+/// What a field holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    /// One line of text.
+    Text,
+    /// On / off (`FormField::on`).
+    Toggle,
+    /// One of these options (`FormField::text` is the chosen one).
+    Choice(Vec<String>),
+}
+
 /// One single-line field.
 #[derive(Clone, Debug)]
 pub struct FormField {
@@ -33,6 +52,11 @@ pub struct FormField {
     cursor: usize,
     /// Always drawn as `*`s.
     pub masked: bool,
+    pub kind: FieldKind,
+    /// A toggle's state.
+    pub on: bool,
+    /// Disabled: drawn as this note, keys ignored, skipped by `Tab`.
+    pub disabled: Option<String>,
 }
 
 impl FormField {
@@ -42,6 +66,33 @@ impl FormField {
             text: text.to_string(),
             cursor: text.chars().count(),
             masked: false,
+            kind: FieldKind::Text,
+            on: false,
+            disabled: None,
+        }
+    }
+
+    /// `Space` / `Left` / `Right` / `y` / `n` on a toggle or a choice.
+    fn flip(&mut self, code: KeyCode) {
+        match &self.kind {
+            FieldKind::Text => {}
+            FieldKind::Toggle => match code {
+                KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => self.on = !self.on,
+                KeyCode::Char('y') => self.on = true,
+                KeyCode::Char('n') => self.on = false,
+                _ => {}
+            },
+            FieldKind::Choice(opts) if !opts.is_empty() => {
+                let n = opts.len();
+                let at = opts.iter().position(|o| *o == self.text).unwrap_or(0);
+                let next = match code {
+                    KeyCode::Char(' ') | KeyCode::Right => (at + 1) % n,
+                    KeyCode::Left => (at + n - 1) % n,
+                    _ => return,
+                };
+                self.text = opts[next].clone();
+            }
+            FieldKind::Choice(_) => {}
         }
     }
 
@@ -84,6 +135,8 @@ pub struct Form {
     /// `(key_field, value_field, rule)`: draw `value_field` as `*`s
     /// while `rule(key_field's text)` holds (a secret-looking key).
     pub mask_rule: Option<MaskRule>,
+    /// Drawn in place of the hint line until the next key.
+    pub status: Option<String>,
 }
 
 impl Form {
@@ -95,7 +148,81 @@ impl Form {
             focus: 0,
             submit,
             mask_rule: None,
+            status: None,
         }
+    }
+
+    /// Add an on / off field, drawn `[x]` / `[ ]`.
+    pub fn toggle(mut self, label: &str, on: bool) -> Self {
+        let mut f = FormField::new(label, "");
+        f.kind = FieldKind::Toggle;
+        f.on = on;
+        self.fields.push(f);
+        self
+    }
+
+    /// Add a field that is one of `options`, starting on `selected`
+    /// (the first option when it is none of them).
+    pub fn choice(mut self, label: &str, options: &[&str], selected: &str) -> Self {
+        let opts: Vec<String> = options.iter().map(|o| o.to_string()).collect();
+        let text = if opts.iter().any(|o| o == selected) {
+            selected.to_string()
+        } else {
+            opts.first().cloned().unwrap_or_default()
+        };
+        let mut f = FormField::new(label, &text);
+        f.kind = FieldKind::Choice(opts);
+        self.fields.push(f);
+        self
+    }
+
+    /// Toggle `i` is on (false when it is no toggle).
+    pub fn is_on(&self, i: usize) -> bool {
+        self.fields
+            .get(i)
+            .is_some_and(|f| f.kind == FieldKind::Toggle && f.on)
+    }
+
+    /// Set toggle `i`.
+    pub fn set_on(&mut self, i: usize, on: bool) {
+        if let Some(f) = self.fields.get_mut(i) {
+            f.on = on;
+        }
+    }
+
+    /// Disable field `i`, drawn as `note` (`None` enables it again).
+    pub fn set_disabled(&mut self, i: usize, note: Option<&str>) {
+        if let Some(f) = self.fields.get_mut(i) {
+            f.disabled = note.map(str::to_string);
+        }
+    }
+
+    /// Field `i` is disabled.
+    pub fn is_disabled(&self, i: usize) -> bool {
+        self.fields.get(i).is_some_and(|f| f.disabled.is_some())
+    }
+
+    /// Show `msg` in place of the hint line until the next key.
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status = Some(msg.into());
+    }
+
+    /// The next enabled field after (or, `!forward`, before) `from`,
+    /// `from` itself when every other one is disabled.
+    fn next_focus(&self, from: usize, forward: bool) -> usize {
+        let n = self.fields.len().max(1);
+        let mut i = from;
+        for _ in 0..n {
+            i = if forward {
+                (i + 1) % n
+            } else {
+                (i + n - 1) % n
+            };
+            if !self.is_disabled(i) {
+                return i;
+            }
+        }
+        from
     }
 
     /// Add a field prefilled with `text`, cursor at its end.
@@ -148,17 +275,35 @@ impl Form {
 
     /// Handle a key.
     pub fn handle_key(&mut self, key: &KeyEvent) -> FormOutcome {
-        let n = self.fields.len().max(1);
+        self.status = None;
         match key.code {
             KeyCode::Esc => return FormOutcome::Cancel,
             KeyCode::Enter => return FormOutcome::Submit,
-            KeyCode::Tab | KeyCode::Down => self.focus = (self.focus + 1) % n,
-            KeyCode::BackTab | KeyCode::Up => self.focus = (self.focus + n - 1) % n,
+            KeyCode::Tab | KeyCode::Down => {
+                self.focus = self.next_focus(self.focus, true);
+                return FormOutcome::Continue;
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                self.focus = self.next_focus(self.focus, false);
+                return FormOutcome::Continue;
+            }
             _ => {}
         }
         let Some(f) = self.fields.get_mut(self.focus) else {
             return FormOutcome::Continue;
         };
+        if f.disabled.is_some() {
+            return FormOutcome::Continue;
+        }
+        if f.kind != FieldKind::Text {
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                f.flip(key.code);
+            }
+            return FormOutcome::Continue;
+        }
         let len = f.text.chars().count();
         match key.code {
             KeyCode::Left => f.cursor = f.cursor.saturating_sub(1),
@@ -195,7 +340,10 @@ impl Form {
     /// (a tab becomes a space, other control characters are dropped).
     pub fn paste(&mut self, text: &str) {
         let line = crate::paste::paste_line(text);
-        if let Some(f) = self.fields.get_mut(self.focus) {
+        if let Some(f) = self.fields.get_mut(self.focus)
+            && f.kind == FieldKind::Text
+            && f.disabled.is_none()
+        {
             f.insert(&line);
         }
     }
@@ -235,6 +383,70 @@ impl Form {
         let mut lines: Vec<Line> = Vec::with_capacity(self.fields.len() + 1);
         for (i, f) in self.fields.iter().enumerate() {
             let focused = i == self.focus;
+            let label = Span::styled(
+                format!(" {:<w$} ", f.label, w = label_w),
+                Style::default().fg(if focused { Color::Cyan } else { Color::Reset }),
+            );
+            let dim = Style::default().fg(Color::DarkGray);
+            let row_y = inner.y + i as u16;
+            // ` label [` is label_w + 3 cells.
+            let box_x = inner.x + (label_w + 3) as u16;
+            if f.kind == FieldKind::Toggle {
+                let mark = if f.on { "x" } else { " " };
+                let mut spans = vec![
+                    label,
+                    Span::styled("[", dim),
+                    Span::styled(mark, if focused { Style::default() } else { dim }),
+                    Span::styled("]", dim),
+                ];
+                if let Some(note) = &f.disabled {
+                    spans.push(Span::styled(format!(" {note}"), dim));
+                }
+                if focused {
+                    crate::cursor::place_cursor(frame, inner, box_x, row_y);
+                }
+                lines.push(Line::from(spans));
+                continue;
+            }
+            if let FieldKind::Choice(opts) = &f.kind {
+                let mut spans = vec![label];
+                let mut col = label_w + 2;
+                for o in opts {
+                    let sel = *o == f.text;
+                    if sel && focused {
+                        crate::cursor::place_cursor(frame, inner, inner.x + col as u16 + 1, row_y);
+                    }
+                    let (l, r) = if sel { ("[", "]") } else { (" ", " ") };
+                    spans.push(Span::styled(l, dim));
+                    spans.push(Span::styled(
+                        o.clone(),
+                        if sel && f.disabled.is_none() {
+                            Style::default()
+                        } else {
+                            dim
+                        },
+                    ));
+                    spans.push(Span::styled(r, dim));
+                    col += o.chars().count() + 2;
+                }
+                if let Some(note) = &f.disabled {
+                    spans.push(Span::styled(format!(" {note}"), dim));
+                }
+                lines.push(Line::from(spans));
+                continue;
+            }
+            if let Some(note) = &f.disabled {
+                let shown: String = note.chars().take(field_w).collect();
+                let pad = field_w.saturating_sub(shown.chars().count());
+                lines.push(Line::from(vec![
+                    label,
+                    Span::styled("[", dim),
+                    Span::styled(shown, dim),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled("]", dim),
+                ]));
+                continue;
+            }
             let chars: Vec<char> = if self.is_masked(i) {
                 vec!['*'; f.text.chars().count()]
             } else {
@@ -248,13 +460,7 @@ impl Form {
             } else {
                 Style::default().fg(Color::DarkGray)
             };
-            let mut spans = vec![
-                Span::styled(
-                    format!(" {:<w$} ", f.label, w = label_w),
-                    Style::default().fg(if focused { Color::Cyan } else { Color::Reset }),
-                ),
-                Span::styled("[", Style::default().fg(Color::DarkGray)),
-            ];
+            let mut spans = vec![label, Span::styled("[", dim)];
             let cur = f.cursor.saturating_sub(start);
             for c in &visible {
                 spans.push(Span::styled(c.to_string(), text_style));
@@ -262,19 +468,37 @@ impl Form {
             let used = visible.len();
             spans.push(Span::raw(" ".repeat(field_w.saturating_sub(used))));
             if focused {
-                // ` label [` is label_w + 3 cells.
-                let x = inner.x + (label_w + 3 + cur.min(field_w - 1)) as u16;
-                crate::cursor::place_cursor(frame, inner, x, inner.y + i as u16);
+                let x = box_x + cur.min(field_w - 1) as u16;
+                crate::cursor::place_cursor(frame, inner, x, row_y);
             }
-            spans.push(Span::styled("]", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled("]", dim));
             lines.push(Line::from(spans));
         }
-        let mut hint = format!("  Enter {}", self.submit);
-        if self.fields.len() > 1 {
-            hint.push_str("   Tab next field");
+        if let Some(msg) = &self.status {
+            lines.push(Line::styled(
+                format!("  {msg}"),
+                Style::default().fg(Color::Red),
+            ));
+        } else {
+            let flips = self
+                .fields
+                .get(self.focus)
+                .is_some_and(|f| f.kind != FieldKind::Text && f.disabled.is_none());
+            let hint = if flips {
+                format!(
+                    "  Space flips   Enter {}   Tab next   Esc cancel",
+                    self.submit
+                )
+            } else {
+                let mut hint = format!("  Enter {}", self.submit);
+                if self.fields.len() > 1 {
+                    hint.push_str("   Tab next field");
+                }
+                hint.push_str("   Esc cancel");
+                hint
+            };
+            lines.push(Line::styled(hint, Style::default().fg(Color::DarkGray)));
         }
-        hint.push_str("   Esc cancel");
-        lines.push(Line::styled(hint, Style::default().fg(Color::DarkGray)));
         frame.render_widget(Paragraph::new(lines), inner);
     }
 }
@@ -438,5 +662,111 @@ mod tests {
         let long = "x".repeat(200) + "END";
         let f = Form::new("edit", "set").field("value", &long);
         assert!(draw(&f, 60, 6).contains("END"));
+    }
+    /// A toggle flips on `Space` / `Left` / `Right`, `y` sets, `n`
+    /// clears, typing is ignored; the cursor sits on the box's cell;
+    /// `is_on` reads it. A choice cycles.
+    #[test]
+    fn a_toggle_and_a_choice_flip_and_ignore_typing() {
+        let mut f = Form::new("conn", "save")
+            .field("host", "h")
+            .choice("section", &["aws", "manual"], "manual")
+            .toggle("TLS", false);
+        assert!(!f.is_on(2) && !f.is_on(0), "a text field is never on");
+        f.handle_key(&key(KeyCode::Tab));
+        f.handle_key(&key(KeyCode::Tab));
+        assert_eq!(f.focus, 2);
+        for (code, want) in [
+            (KeyCode::Char(' '), true),
+            (KeyCode::Char(' '), false),
+            (KeyCode::Right, true),
+            (KeyCode::Left, false),
+            (KeyCode::Char('y'), true),
+            (KeyCode::Char('y'), true),
+            (KeyCode::Char('q'), true),
+            (KeyCode::Backspace, true),
+            (KeyCode::Char('n'), false),
+            (KeyCode::Char('n'), false),
+        ] {
+            assert_eq!(f.handle_key(&key(code)), FormOutcome::Continue);
+            assert_eq!(f.is_on(2), want, "{code:?}");
+        }
+        f.paste("pasted");
+        assert_eq!(f.value(2), "", "nothing typed or pasted into a toggle");
+        let text = draw(&f, 60, 8);
+        assert!(text.contains("TLS     [ ]"), "{text}");
+        assert!(
+            text.contains("Space flips   Enter save   Tab next   Esc cancel"),
+            "{text}"
+        );
+        f.handle_key(&key(KeyCode::Char(' ')));
+        let text = draw(&f, 60, 8);
+        assert!(text.contains("TLS     [x]") && glyphs_ok(&text), "{text}");
+        // 60x8: rect 52 wide at x 4, 6 tall at y 1; inner (5, 2); label
+        // `section` = 7 -> the box's `x` at 5 + 7 + 3, row 2 + 2.
+        let at = |f: &Form| crate::cursor::cursor_of(60, 8, |fr| f.render(fr, fr.area()));
+        assert_eq!(at(&f), Some((5 + 10, 4)));
+        assert_eq!(f.handle_key(&key(KeyCode::Enter)), FormOutcome::Submit);
+        assert!(f.is_on(2), "submit reads it");
+
+        // The choice: `[manual]`, cycled by Space / Left / Right.
+        f.handle_key(&key(KeyCode::BackTab));
+        assert_eq!(f.focus, 1);
+        let text = draw(&f, 60, 8);
+        assert!(text.contains("section  aws [manual]"), "{text}");
+        // The cursor on the chosen option's first letter.
+        assert_eq!(at(&f), Some((5 + 7 + 2 + 5 + 1, 3)));
+        typed(&mut f, "zz");
+        assert_eq!(f.value(1), "manual", "typing is ignored");
+        f.handle_key(&key(KeyCode::Char(' ')));
+        assert_eq!(f.value(1), "aws");
+        f.handle_key(&key(KeyCode::Left));
+        assert_eq!(f.value(1), "manual");
+        f.handle_key(&key(KeyCode::Right));
+        assert_eq!(f.value(1), "aws");
+        assert!(draw(&f, 60, 8).contains("section [aws] manual"));
+        assert_eq!(at(&f), Some((5 + 7 + 3, 3)));
+    }
+
+    /// A disabled field is drawn as its note, takes no keys, and `Tab`
+    /// skips it; a status replaces the hint until the next key.
+    #[test]
+    fn disabled_fields_are_skipped_and_the_status_shows() {
+        let mut f = Form::new("conn", "save")
+            .field("host", "")
+            .masked_field("password", "x")
+            .toggle("TLS", true)
+            .field("port", "6379");
+        f.set_disabled(1, Some("- token -"));
+        f.set_disabled(2, Some("aws: always on"));
+        let text = draw(&f, 60, 9);
+        assert!(
+            text.contains("password [- token -") && text.contains("TLS      [x] aws: always on"),
+            "{text}"
+        );
+        f.handle_key(&key(KeyCode::Tab));
+        assert_eq!(f.focus, 3, "disabled fields skipped");
+        f.handle_key(&key(KeyCode::BackTab));
+        assert_eq!(f.focus, 0);
+        f.focus = 2;
+        f.handle_key(&key(KeyCode::Char(' ')));
+        assert!(f.is_on(2), "a disabled toggle does not flip");
+        f.focus = 1;
+        typed(&mut f, "zz");
+        f.paste("p");
+        assert_eq!(f.value(1), "x", "a disabled field takes no text");
+        f.set_disabled(1, None);
+        assert!(!f.is_disabled(1));
+        f.set_status("port: 1..65535");
+        let text = draw(&f, 60, 9);
+        assert!(
+            text.contains("port: 1..65535") && !text.contains("Esc cancel"),
+            "{text}"
+        );
+        f.handle_key(&key(KeyCode::End));
+        assert!(
+            draw(&f, 60, 9).contains("Esc cancel"),
+            "the next key clears it"
+        );
     }
 }

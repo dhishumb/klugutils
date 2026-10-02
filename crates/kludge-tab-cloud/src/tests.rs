@@ -324,7 +324,9 @@ fn not_configured_names_the_keys() {
         s.contains("Valkey: not configured")
             && s.contains("n  add a connection")
             && s.contains("[aws]")
-            && s.contains("[manual]  redis://")
+            && s.contains("[manual]  user and password typed")
+            && s.contains("alias, host, port, user, password")
+            && !s.contains("redis://")
             && !s.contains("VALKEY_URL="),
         "{s}"
     );
@@ -1794,13 +1796,17 @@ fn valkey_connections_list_connect_add_edit_remove() {
     let store = ConnStore::new(Arc::new(crate::mock::MemStore::default()));
     store
         .save(
-            &ValkeyConn::checked("local", "redis://u:pw-SECRET@10.1.1.1:7000", ConnAuth::Url)
-                .unwrap(),
+            &ValkeyConn::from_url(
+                "local",
+                "redis://u:pw-SECRET@10.1.1.1:7000",
+                ConnAuth::Manual,
+            )
+            .unwrap(),
         )
         .unwrap();
     store
         .save(
-            &ValkeyConn::checked(
+            &ValkeyConn::from_url(
                 "prod",
                 "rediss://app@cache-1.x.cache.amazonaws.com:6380",
                 ConnAuth::Aws,
@@ -1815,16 +1821,16 @@ fn valkey_connections_list_connect_add_edit_remove() {
     let s = screen(&mut t);
     assert!(
         s.contains("[aws]  1")
-            && s.contains("    prod  rediss://app@")
+            && s.contains("    prod  cache-1.x.cach")
             && s.contains("[manual]  2")
             && s.contains("  @ profile  VALKEY_URL")
-            && s.contains("    local  redis://u:***"),
+            && s.contains("    local  10.1.1.1:7000"),
         "{s}"
     );
     let row = |s: &str, needle: &str| s.lines().position(|l| l.contains(needle)).unwrap();
-    assert!(row(&s, "[aws]") < row(&s, "prod  rediss"));
-    assert!(row(&s, "prod  rediss") < row(&s, "[manual]"));
-    assert!(row(&s, "[manual]") < row(&s, "local  redis"));
+    assert!(row(&s, "[aws]") < row(&s, "prod  cache-1"));
+    assert!(row(&s, "prod  cache-1") < row(&s, "[manual]"));
+    assert!(row(&s, "[manual]") < row(&s, "local  10.1"));
     assert!(!s.contains("pw-SECRET"), "{s}");
     assert!(s.contains("valkey:profile"), "{s}");
     let last = |m: &Mocks| {
@@ -1861,33 +1867,64 @@ fn valkey_connections_list_connect_add_edit_remove() {
     );
     assert!(t.status_text().contains("valkey:prod"));
 
-    // `n` on an [aws] row: the form asks the section, prefilled `aws`; a
-    // bad one keeps it open; `manual` puts it under [manual].
+    // `n` on an [aws] row: the field form, section `aws` from the
+    // cursor (no password: the token; TLS on for good).
     press(&mut t, KeyCode::Char('['));
     press(&mut t, KeyCode::Char('n'));
     assert!(t.captures_input(), "the form is up");
     let s = screen(&mut t);
-    assert!(
-        s.contains("add a Valkey connection") && s.contains("section: aws | manual"),
-        "{s}"
-    );
+    for want in [
+        "add a Valkey connection",
+        "alias      [",
+        "section    [aws] manual",
+        "host       [",
+        "port       [6379",
+        "user       [",
+        "password   [- token -",
+        "timeout ms [5000",
+        "TLS        [x] aws: always on",
+    ] {
+        assert!(s.contains(want), "{want}: {s}");
+    }
+    // alias, then `Space` on the section: manual - password and TLS open.
     typ(&mut t, "Stage");
     press(&mut t, KeyCode::Tab);
-    typ(&mut t, "redis://stage:6379");
-    press(&mut t, KeyCode::Tab);
-    for _ in 0..3 {
-        press(&mut t, KeyCode::Backspace);
-    }
-    typ(&mut t, "nope\n");
+    typ(&mut t, " ");
+    let s = screen(&mut t);
     assert!(
-        t.captures_input() && t.status_text().contains("section: aws"),
-        "{}",
-        t.status_text()
+        s.contains("section     aws [manual]") && s.contains("TLS        [x]"),
+        "{s}"
     );
+    assert!(!s.contains("- token -") && !s.contains("always on"), "{s}");
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, "stage.local");
+    press(&mut t, KeyCode::Tab);
     for _ in 0..4 {
         press(&mut t, KeyCode::Backspace);
     }
-    typ(&mut t, "manual\n");
+    // A bad port: the form stays, the message in its status line.
+    typ(&mut t, "70000\n");
+    assert!(t.captures_input(), "a bad port keeps the form open");
+    let s = screen(&mut t);
+    assert!(s.contains("port: 1..65535, not `70000`"), "{s}");
+    assert!(t.valkey_connections().iter().all(|c| c.name != "stage"));
+    for _ in 0..5 {
+        press(&mut t, KeyCode::Backspace);
+    }
+    typ(&mut t, "6390");
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, "su");
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, "pw-STAGE");
+    assert!(
+        !screen(&mut t).contains("pw-STAGE"),
+        "the password is masked"
+    );
+    press(&mut t, KeyCode::Tab);
+    press(&mut t, KeyCode::Tab);
+    // TLS: `n` turns it off, typing does nothing, `y` back on, `Space` off.
+    typ(&mut t, "nqy ");
+    press(&mut t, KeyCode::Enter);
     settle(&mut t);
     let names: Vec<(String, ConnAuth)> = t
         .valkey_connections()
@@ -1897,52 +1934,98 @@ fn valkey_connections_list_connect_add_edit_remove() {
     assert_eq!(
         names,
         [
-            ("local".into(), ConnAuth::Url),
+            ("local".into(), ConnAuth::Manual),
             ("prod".into(), ConnAuth::Aws),
-            ("stage".into(), ConnAuth::Url)
+            ("stage".into(), ConnAuth::Manual)
         ],
         "saved lowercase, in the chosen section"
+    );
+    let stage = store.get("stage").unwrap().unwrap();
+    assert_eq!(
+        (
+            stage.host.as_str(),
+            stage.port,
+            stage.user.as_deref(),
+            stage.password.as_deref(),
+            stage.tls,
+            stage.timeout_ms
+        ),
+        (
+            "stage.local",
+            6390,
+            Some("su"),
+            Some("pw-STAGE"),
+            false,
+            5000
+        )
     );
     assert!(
         t.status_text()
             .contains("saved Valkey connection stage [manual]")
     );
-    // `n` on the [aws] header prefills aws; an emptied section is
-    // inferred from the url (a bare host: aws).
+    let s = screen(&mut t);
+    assert!(s.contains("    stage  stage.local:6"), "{s}");
+    // `n` on the [aws] header: aws; a host alone is enough (the user is
+    // the profile's); TLS stays on.
     press(&mut t, KeyCode::Char('g'));
     press(&mut t, KeyCode::Char('n'));
-    let s = screen(&mut t);
-    assert!(s.contains("section: aws | manual [aws "), "{s}");
     typ(&mut t, "cache2");
     press(&mut t, KeyCode::Tab);
-    typ(&mut t, "cache-2.x.cache.amazonaws.com:6379");
     press(&mut t, KeyCode::Tab);
-    for _ in 0..3 {
-        press(&mut t, KeyCode::Backspace);
-    }
-    press(&mut t, KeyCode::Enter);
+    typ(&mut t, "cache-2.x.cache.amazonaws.com\n");
     settle(&mut t);
-    let c2 = t
-        .valkey_connections()
-        .iter()
-        .find(|c| c.name == "cache2")
-        .cloned()
-        .expect("saved");
-    assert_eq!(c2.auth, ConnAuth::Aws, "inferred from the url");
+    let c2 = store.get("cache2").unwrap().expect("saved");
+    assert_eq!(
+        (c2.auth, c2.tls, c2.password, c2.port),
+        (ConnAuth::Aws, true, None, 6379)
+    );
     store.remove("cache2").unwrap();
     t.set_conn_store(store.clone());
     settle(&mut t);
+    // A taken alias is refused in the form.
+    press(&mut t, KeyCode::Char('g'));
+    press(&mut t, KeyCode::Char('n'));
+    typ(&mut t, "prod");
+    press(&mut t, KeyCode::Tab);
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, "h\n");
+    assert!(screen(&mut t).contains("a connection `prod` exists"));
+    press(&mut t, KeyCode::Esc);
 
     // Rows now: [aws] prod | [manual] profile, local, stage.
-    // `e` on a stored one: the form, prefilled (the password masked).
+    // `e` on a stored one: the form, prefilled (the password as
+    // `********`); left as is, the password is kept.
     press(&mut t, KeyCode::Char('g'));
     typ(&mut t, "jjjj");
     press(&mut t, KeyCode::Char('e'));
     let s = screen(&mut t);
     assert!(
-        s.contains("edit Valkey connection local") && !s.contains("pw-SECRET"),
+        s.contains("edit Valkey connection local")
+            && s.contains("host       [10.1.1.1")
+            && s.contains("port       [7000")
+            && s.contains("user       [u ")
+            && s.contains("password   [******** ")
+            && s.contains("TLS        [ ]")
+            && !s.contains("pw-SECRET"),
         "{s}"
     );
+    for _ in 0..6 {
+        press(&mut t, KeyCode::Tab);
+    }
+    for _ in 0..4 {
+        press(&mut t, KeyCode::Backspace);
+    }
+    typ(&mut t, "2500\n");
+    settle(&mut t);
+    let local = store.get("local").unwrap().unwrap();
+    assert_eq!(
+        (local.password.as_deref(), local.timeout_ms),
+        (Some("pw-SECRET"), 2500),
+        "the untouched password is kept"
+    );
+    press(&mut t, KeyCode::Char('g'));
+    typ(&mut t, "jjjj");
+    press(&mut t, KeyCode::Char('e'));
     press(&mut t, KeyCode::Esc);
     // `e` on the profile's own: the profile in the Settings tab.
     press(&mut t, KeyCode::Char('g'));
@@ -1983,7 +2066,7 @@ fn the_legacy_profile_entry_appears_only_when_set() {
     let mocks = Mocks::sample();
     let store = ConnStore::new(Arc::new(crate::mock::MemStore::default()));
     store
-        .save(&ValkeyConn::checked("prod", "cache-1.x:6379", ConnAuth::Aws).unwrap())
+        .save(&ValkeyConn::from_url("prod", "cache-1.x:6379", ConnAuth::Aws).unwrap())
         .unwrap();
     let empty = CloudEnv::new("dev", vec![("VALKEY_URL".into(), String::new())], vec![]);
     let (mut t, _) = tab(&mocks, empty);
