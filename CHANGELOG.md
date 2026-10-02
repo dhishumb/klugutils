@@ -6,6 +6,17 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.19.0] — 2026-10-02
+
+### Upgrading
+
+`git pull && git checkout v3.19.0 && ./scripts/install.sh --upgrade`. No
+config changes needed. On first server start a leftover `<name>.example`
+profile is folded into `<name>` (missing http keys added, nothing
+overwritten) and removed. The terminal cursor is now the real one: if
+your terminal hides or does not blink its cursor, that is a terminal
+setting.
+
 ### Added
 
 - **A real terminal cursor in every text input.** Inputs used to paint
