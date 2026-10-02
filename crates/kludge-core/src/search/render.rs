@@ -66,7 +66,11 @@ pub fn render(m: &SearchModal, frame: &mut Frame) {
     .split(inner);
 
     frame.render_widget(Paragraph::new(chips_line(m, rows[0].width)), rows[0]);
-    frame.render_widget(Paragraph::new(query_line(m)), rows[1]);
+    let q = query_line(m);
+    let q_w = q.width() as u16;
+    frame.render_widget(Paragraph::new(q), rows[1]);
+    // The terminal cursor after the query (a form below takes it over).
+    kludge_tab_api::place_cursor(frame, rows[1], rows[1].x.saturating_add(q_w), rows[1].y);
 
     // One rule under the query, then results | preview (or stacked).
     let body = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(rows[2]);
@@ -164,7 +168,6 @@ fn query_line(m: &SearchModal) -> Line<'static> {
     Line::from(vec![
         Span::styled(prompt, Style::default().fg(ACCENT).bold()),
         Span::styled(m.query.clone(), Style::default().bold()),
-        Span::styled("▏", Style::default().fg(ACCENT)),
     ])
 }
 

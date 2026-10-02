@@ -368,6 +368,26 @@ mod tests {
         assert_eq!(t.body, pasted);
     }
 
+    /// A normal-mode paste lands after the cursor and `u` (which the host
+    /// hands to the buffer) takes it back.
+    #[test]
+    fn a_paste_undoes_with_u() {
+        let rt = rt();
+        let mut t = json_tab(&rt, "{}");
+        keys(&mut t, "e");
+        t.handle_event(&Event::Paste("\"a\":1".into()));
+        assert_eq!(t.body_edit.as_ref().unwrap().buffer.text(), "{\"a\":1}");
+        keys(&mut t, "u");
+        assert_eq!(t.body_edit.as_ref().unwrap().buffer.text(), "{}");
+        // The real terminal cursor: none in normal mode, on the typed
+        // cell in insert mode.
+        let cur =
+            |t: &mut HttpTab| kludge_tab_api::cursor::cursor_of(120, 40, |f| t.render(f, f.area()));
+        assert_eq!(cur(&mut t), None);
+        keys(&mut t, "a");
+        assert!(cur(&mut t).is_some(), "insert mode places the cursor");
+    }
+
     #[test]
     fn invalid_json_is_saved_and_flagged_with_a_position() {
         let rt = rt();

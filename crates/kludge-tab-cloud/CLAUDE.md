@@ -47,7 +47,18 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
   `ctx.cwd()`): `AWS_ACCESS_KEY_ID` set -> `StaticKeys` (+
   `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`; never expire);
   else `CLOUD_LOGIN_CMD` set -> `AccountLogin` over `CommandExchange`;
-  else none (the views name `SOURCE_KEYS`).
+  else none.
+- **"Not configured" guidance** (`auth::not_configured_reason(env)`):
+  the case in words, keys only, never a value, ASCII - account fields
+  (`CLOUD_USER/...`) set without `CLOUD_LOGIN_CMD` (what the command is
+  and the static-keys alternative); `AWS_ACCESS_KEY_ID` without
+  `AWS_SECRET_ACCESS_KEY`; credentials but no `AWS_REGION`; nothing set
+  (the old `SOURCE_KEYS` sentence). A missing region rides along on the
+  first two; each ends with where the keys go (`[env]` of the active
+  app profile, `[http]` read too); empty when nothing is missing. The
+  "not configured" screen (word-wrapped), `StaticKeys`' `NotConfigured`
+  error (so the status / auth note says it) and `kludge cloud check`'s
+  credentials `skip` line all use it.
 - **`CommandExchange`** runs `CLOUD_LOGIN_CMD` through `sh -c` on a
   worker (stdin null, `kill_on_drop`, 60 s timeout, the profile's env
   part applied, the five resolved values also exported as `CLOUD_*` /

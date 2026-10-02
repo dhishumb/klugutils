@@ -4529,6 +4529,7 @@ impl HttpTab {
                     ),
                 ]),
             };
+            kludge_tab_api::place_cursor_at_mark(frame, area, std::slice::from_ref(&line), false);
             frame.render_widget(Paragraph::new(line), area);
             return;
         }
@@ -5663,20 +5664,14 @@ impl HttpTab {
                 Style::default().fg(Color::DarkGray).italic(),
             ));
         } else if editing_url {
-            let cursor = self.edit_cursor.min(self.url.len());
-            let cur_style = Style::default().fg(Color::Black).bg(Color::LightMagenta);
-            spans.push(Span::styled(self.url[..cursor].to_string(), url_style));
-            if cursor < self.url.len() {
-                let end = next_char_boundary(&self.url, cursor);
-                spans.push(Span::styled(self.url[cursor..end].to_string(), cur_style));
-                spans.push(Span::styled(self.url[end..].to_string(), url_style));
-            } else {
-                spans.push(Span::styled(" ", cur_style));
-            }
+            spans.extend(edit_spans(&self.url, self.edit_cursor, url_style));
         } else {
             spans.push(Span::styled(self.url.clone(), url_style));
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+        let line = Line::from(spans);
+        let inner = block.inner(area);
+        frame.render_widget(Paragraph::new(line.clone()).block(block), area);
+        kludge_tab_api::place_cursor_at_mark(frame, inner, &[line], false);
     }
 
     fn render_request_pane(&self, frame: &mut Frame, area: Rect) {
@@ -5934,17 +5929,25 @@ impl HttpTab {
                     Style::default().fg(on_color),
                 ),
                 Span::raw(" "),
-                Span::styled(format!("{:<20}", key_text), key_style),
-                Span::raw(" "),
-                Span::styled(val_text, val_style),
             ];
-            if editing_key || editing_val {
-                spans.push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));
+            if editing_key {
+                spans.extend(edit_spans(&key_text, self.edit_cursor, key_style));
+                let pad = 20usize.saturating_sub(key_text.chars().count());
+                spans.push(Span::styled(" ".repeat(pad), key_style));
+            } else {
+                spans.push(Span::styled(format!("{:<20}", key_text), key_style));
+            }
+            spans.push(Span::raw(" "));
+            if editing_val {
+                spans.extend(edit_spans(&val_text, self.edit_cursor, val_style));
+            } else {
+                spans.push(Span::styled(val_text, val_style));
             }
             rows.push(Line::from(spans));
         }
         rows.extend(inherited_lines());
 
+        kludge_tab_api::place_cursor_at_mark(frame, area, &rows, true);
         let p = Paragraph::new(rows).wrap(Wrap { trim: false });
         frame.render_widget(p, area);
     }
@@ -6065,19 +6068,39 @@ impl HttpTab {
                 r.content_type.clone()
             };
 
-            rows.push(Line::from(vec![
+            // A 17-cell column; while edited, the cursor's text.
+            let cell = |text: &str, editing: bool, style: Style| -> Vec<Span<'static>> {
+                if !editing {
+                    return vec![Span::styled(format!("{:<17}", truncate(text, 17)), style)];
+                }
+                let shown = truncate(text, 17);
+                let pad = 17usize.saturating_sub(shown.chars().count());
+                let mut v = edit_spans(&shown, self.edit_cursor, style);
+                v.push(Span::styled(" ".repeat(pad), style));
+                v
+            };
+            let mut spans = vec![
                 Span::raw(cursor_prefix),
                 Span::styled(format!("{} ", on_marker), Style::default().fg(on_color)),
-                Span::styled(format!("{}", kind_marker), Style::default().fg(kind_color).bold()),
+                Span::styled(
+                    kind_marker.to_string(),
+                    Style::default().fg(kind_color).bold(),
+                ),
                 Span::raw(" "),
-                Span::styled(format!("{:<17}", truncate(&name_text, 17)), name_style),
-                Span::raw(" "),
-                Span::styled(format!("{:<17}", truncate(&val_text, 17)), val_style),
-                Span::raw(" "),
-                Span::styled(ct_text, ct_style),
-            ]));
+            ];
+            spans.extend(cell(&name_text, editing_name, name_style));
+            spans.push(Span::raw(" "));
+            spans.extend(cell(&val_text, editing_val, val_style));
+            spans.push(Span::raw(" "));
+            if editing_ct {
+                spans.extend(edit_spans(&ct_text, self.edit_cursor, ct_style));
+            } else {
+                spans.push(Span::styled(ct_text, ct_style));
+            }
+            rows.push(Line::from(spans));
         }
 
+        kludge_tab_api::place_cursor_at_mark(frame, area, &rows, true);
         let p = Paragraph::new(rows).wrap(Wrap { trim: false });
         frame.render_widget(p, area);
     }
@@ -6106,7 +6129,7 @@ impl HttpTab {
                 },
             ),
             if timeout_editing {
-                Span::styled("▏", Style::default().fg(Color::LightMagenta))
+                kludge_tab_api::cursor_mark()
             } else {
                 Span::raw("")
             },
@@ -6154,7 +6177,7 @@ impl HttpTab {
                 },
             ),
             if mr_editing {
-                Span::styled("▏", Style::default().fg(Color::LightMagenta))
+                kludge_tab_api::cursor_mark()
             } else {
                 Span::raw("")
             },
@@ -6189,6 +6212,7 @@ impl HttpTab {
             ));
         }
 
+        kludge_tab_api::place_cursor_at_mark(frame, area, &lines, true);
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
     }
 
@@ -6331,27 +6355,31 @@ impl HttpTab {
         } else {
             self.body_content_type.clone()
         };
-        let mut ct_spans = vec![
-            Span::styled(
-                "Content-Type: ",
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled(
-                ct_label,
-                if editing_ct {
-                    Style::default().fg(Color::Black).bg(Color::LightGreen).bold()
-                } else {
-                    Style::default().fg(Color::LightYellow)
-                },
-            ),
-        ];
+        let ct_style = if editing_ct {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightGreen)
+                .bold()
+        } else {
+            Style::default().fg(Color::LightYellow)
+        };
+        let mut ct_spans = vec![Span::styled(
+            "Content-Type: ",
+            Style::default().fg(Color::DarkGray),
+        )];
         if editing_ct {
-            ct_spans.push(Span::styled(
-                "▏",
-                Style::default().fg(Color::LightMagenta),
-            ));
+            ct_spans.extend(edit_spans(&ct_label, self.edit_cursor, ct_style));
+        } else {
+            ct_spans.push(Span::styled(ct_label, ct_style));
         }
-        frame.render_widget(Paragraph::new(Line::from(ct_spans)), split[0]);
+        let ct_line = Line::from(ct_spans);
+        kludge_tab_api::place_cursor_at_mark(
+            frame,
+            split[0],
+            std::slice::from_ref(&ct_line),
+            false,
+        );
+        frame.render_widget(Paragraph::new(ct_line), split[0]);
         self.render_body_text(frame, split[1], "");
     }
 
@@ -6457,6 +6485,7 @@ impl HttpTab {
                 cursor == 0,
                 editing == Some(EditTarget::AuthBearer),
                 false,
+                self.edit_cursor,
             )],
             AuthKind::Basic => vec![
                 auth_field_line(
@@ -6465,6 +6494,7 @@ impl HttpTab {
                     cursor == 0,
                     editing == Some(EditTarget::AuthBasicUsername),
                     false,
+                    self.edit_cursor,
                 ),
                 auth_field_line(
                     "Password",
@@ -6472,6 +6502,7 @@ impl HttpTab {
                     cursor == 1,
                     editing == Some(EditTarget::AuthBasicPassword),
                     true,
+                    self.edit_cursor,
                 ),
             ],
             AuthKind::ApiKey => vec![
@@ -6481,6 +6512,7 @@ impl HttpTab {
                     cursor == 0,
                     editing == Some(EditTarget::AuthApiKeyName),
                     false,
+                    self.edit_cursor,
                 ),
                 auth_field_line(
                     "Value",
@@ -6488,6 +6520,7 @@ impl HttpTab {
                     cursor == 1,
                     editing == Some(EditTarget::AuthApiKeyValue),
                     false,
+                    self.edit_cursor,
                 ),
                 Line::from(vec![
                     Span::styled(
@@ -6507,6 +6540,7 @@ impl HttpTab {
             ],
             AuthKind::OAuth2 => self.render_oauth_lines(cursor, editing),
         };
+        kludge_tab_api::place_cursor_at_mark(frame, inner, &lines, true);
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     }
 
@@ -6609,7 +6643,11 @@ impl HttpTab {
                     } else {
                         Style::default().fg(Color::LightYellow)
                     };
-                    spans.push(Span::styled(display, style));
+                    if editing_now {
+                        spans.extend(edit_spans(&display, self.edit_cursor, style));
+                    } else {
+                        spans.push(Span::styled(display, style));
+                    }
                 }
             }
             lines.push(Line::from(spans));
@@ -7074,7 +7112,7 @@ impl HttpTab {
                     session.input.clone(),
                     Style::default().fg(Color::White).bold(),
                 ),
-                Span::styled("▏", Style::default().fg(Color::LightMagenta)),
+                kludge_tab_api::cursor_mark(),
             ]
         } else {
             let live = matches!(session.status, WsStatus::Open);
@@ -7085,7 +7123,14 @@ impl HttpTab {
             };
             vec![Span::styled(hint, Style::default().fg(Color::DarkGray))]
         };
-        frame.render_widget(Paragraph::new(Line::from(footer_spans)), chunks[2]);
+        let footer = Line::from(footer_spans);
+        kludge_tab_api::place_cursor_at_mark(
+            frame,
+            chunks[2],
+            std::slice::from_ref(&footer),
+            false,
+        );
+        frame.render_widget(Paragraph::new(footer), chunks[2]);
     }
 }
 
@@ -7259,12 +7304,15 @@ fn auth_kind_selector_line(active: AuthKind, kinds: &[AuthKind]) -> Line<'static
     Line::from(spans)
 }
 
+/// `cursor`: the edit cursor (a byte index into `value`), used while
+/// `editing`.
 fn auth_field_line(
     label: &str,
     value: &str,
     selected: bool,
     editing: bool,
     mask: bool,
+    cursor: usize,
 ) -> Line<'static> {
     let cursor_prefix = if selected { "> " } else { "  " };
     let label_str = format!("{:<10}", label);
@@ -7286,12 +7334,37 @@ fn auth_field_line(
     let mut spans = vec![
         Span::styled(cursor_prefix, Style::default().fg(prefix_color).bold()),
         Span::styled(label_str, Style::default().fg(Color::DarkGray)),
-        Span::styled(display, value_style),
     ];
     if editing {
-        spans.push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));
+        // `display` is the value or as many `*`s: the same char count.
+        let at = value
+            .char_indices()
+            .take_while(|(b, _)| *b < cursor.min(value.len()))
+            .count();
+        let byte = display
+            .char_indices()
+            .nth(at)
+            .map_or(display.len(), |(b, _)| b);
+        spans.extend(edit_spans(&display, byte, value_style));
+    } else {
+        spans.push(Span::styled(display, value_style));
     }
     Line::from(spans)
+}
+
+/// `text` as spans split at byte `cursor` (clamped to a char boundary)
+/// with a [`kludge_tab_api::cursor_mark`] between: the field being
+/// edited, where the terminal cursor goes.
+fn edit_spans(text: &str, cursor: usize, style: Style) -> Vec<Span<'static>> {
+    let mut at = cursor.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    vec![
+        Span::styled(text[..at].to_string(), style),
+        kludge_tab_api::cursor_mark(),
+        Span::styled(text[at..].to_string(), style),
+    ]
 }
 
 fn pane_colors(focused: bool) -> (Color, Color) {
@@ -7331,7 +7404,7 @@ fn prompt_line(
         spans.push(Span::styled(" -> ", Style::default().fg(Color::DarkGray)));
     }
     spans.push(Span::raw(input.to_string()));
-    spans.push(Span::styled("▏", Style::default().fg(Color::LightMagenta)));
+    spans.push(kludge_tab_api::cursor_mark());
     spans.push(Span::styled(
         suffix,
         Style::default().fg(Color::DarkGray),

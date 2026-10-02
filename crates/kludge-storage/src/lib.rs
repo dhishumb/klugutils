@@ -34,7 +34,7 @@ pub use env_store::{
     ENV_META_TABLE, ENV_PROFILES_TABLE, EnvHistoryEntry, EnvProfile, EnvStore, EnvVar, MASK,
     MergeCounts, MigrationReport, RawCounts, SHARED_PROFILE, Section, SectionedDotenv, SetOutcome,
     dotenv_line, generation as env_generation, is_secret_key, is_valid_key, is_valid_profile_name,
-    normalize_profile_name, parse_dotenv, parse_sections, section_marker, to_dotenv,
+    normalize_profile_name, parse_dotenv, parse_sections, section_marker, template_base, to_dotenv,
     to_sectioned_dotenv,
 };
 pub use lance_store::LanceStore;

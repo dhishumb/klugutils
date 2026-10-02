@@ -691,9 +691,11 @@ impl Buffer {
 
     /// A terminal paste (bracketed paste: the whole text at once, not a
     /// keystroke burst). The `:` line and `/` search take its first
-    /// line. Normal and insert mode insert it at the cursor, newlines
-    /// included, as one undo group (vim's bracketed paste does the same
-    /// from normal mode). Visual mode and read-only buffers ignore it.
+    /// line. Insert mode inserts it at the cursor; normal mode *after*
+    /// the cursor character (vim's `p` for charwise text; column 0 on an
+    /// empty line) and leaves the cursor on the last pasted character.
+    /// Newlines included, one undo step either way. Visual mode and
+    /// read-only buffers ignore it.
     /// edtui's own paste handler is not used: it overwrites the yank
     /// register.
     fn paste(&mut self, text: &str) {
@@ -725,6 +727,14 @@ impl Buffer {
         // paste undoes on its own even mid-insert.
         SwitchMode(EditorMode::Normal).execute(&mut self.editor);
         SwitchMode(EditorMode::Insert).execute(&mut self.editor);
+        let normal = mode == EditorMode::Normal;
+        if normal {
+            // `p`: after the character under the cursor.
+            let len = self.line_len(row);
+            if len > 0 {
+                self.editor.cursor.col = (self.editor.cursor.col + 1).min(len);
+            }
+        }
         for ch in text.chars() {
             if ch == '\n' {
                 LineBreak(1).execute(&mut self.editor);
@@ -732,10 +742,29 @@ impl Buffer {
                 InsertChar(ch).execute(&mut self.editor);
             }
         }
+        if normal {
+            // Onto the last pasted character (a trailing newline's is
+            // the end of the row it ended).
+            let c = self.editor.cursor;
+            self.editor.cursor = if c.col > 0 {
+                Index2::new(c.row, c.col - 1)
+            } else if c.row > 0 {
+                Index2::new(c.row - 1, self.line_len(c.row - 1).saturating_sub(1))
+            } else {
+                c
+            };
+        }
         SwitchMode(mode).execute(&mut self.editor);
         self.dirty = true;
         self.text_rev += 1;
         self.decor_dirty = true;
+    }
+
+    fn line_len(&self, row: usize) -> usize {
+        self.editor
+            .lines
+            .get(edtui::RowIndex::new(row))
+            .map_or(0, |r| r.len())
     }
 
     fn handle_event_inner(&mut self, event: &Event) -> EditOutcome {
@@ -2076,10 +2105,18 @@ impl Buffer {
         // Disable edtui's built-in status line — the kludge modeline below
         // is the single source of mode/path/git info, so the duplicate "--
         // INSERT --" overlay would just add noise.
-        let theme = EditorTheme::default()
+        let mut theme = EditorTheme::default()
             .base(Style::default())
             .line_numbers_style(Style::default().fg(Color::DarkGray))
             .hide_status_line();
+        // Insert mode in the pane with the keys gets the real terminal
+        // cursor (placed after the render), so edtui's painted block
+        // would be a second cursor on the same cell. Normal / visual
+        // keep the block, vim-like.
+        let real_cursor = self.wants_real_cursor(focused);
+        if real_cursor && matches!(self.editor.mode, EditorMode::Insert) {
+            theme = theme.cursor_style(Style::default());
+        }
 
         // Consume the dirty flag once, before either pass: which passes
         // run depends on `opts`, so clearing it inside one of them left
@@ -2216,10 +2253,12 @@ impl Buffer {
                 .collect();
         }
 
-        frame.render_widget(
-            Paragraph::new(self.modeline(focused)),
-            layout[1],
-        );
+        let modeline = self.modeline(focused);
+        let modeline_w = modeline.width() as u16;
+        frame.render_widget(Paragraph::new(modeline), layout[1]);
+        if real_cursor {
+            self.place_real_cursor(frame, layout[0], layout[1], modeline_w);
+        }
 
         // Overlay popups go on top of the buffer view. They only render in
         // the focused pane — popups in unfocused panes would just be noise.
@@ -2237,6 +2276,29 @@ impl Buffer {
             if let Some(ui) = self.hover.as_ref() {
                 render_hover_popup(frame, layout[0], cursor, &ui.text);
             }
+        }
+    }
+
+    /// The real terminal cursor goes in this pane on this draw: it has
+    /// the keys (`focused`, and the shell has not turned the cursor
+    /// off) and is typing - insert mode, a `:` command or a `/` search.
+    fn wants_real_cursor(&self, focused: bool) -> bool {
+        focused
+            && !kludge_tab_api::cursor::cursor_suppressed()
+            && (self.command.is_some()
+                || matches!(self.editor.mode, EditorMode::Insert | EditorMode::Search))
+    }
+
+    /// Place the terminal cursor: at the end of the modeline while a `:`
+    /// command or `/` search is typed (both end it), else on the cell
+    /// edtui drew its cursor on (which already accounts for the gutter,
+    /// hidden rows and the horizontal scroll).
+    fn place_real_cursor(&self, frame: &mut Frame, text: Rect, modeline: Rect, modeline_w: u16) {
+        if self.command.is_some() || matches!(self.editor.mode, EditorMode::Search) {
+            let x = modeline.x.saturating_add(modeline_w);
+            kludge_tab_api::place_cursor(frame, modeline, x, modeline.y);
+        } else if let Some(p) = self.editor.cursor_screen_position() {
+            kludge_tab_api::place_cursor(frame, text, p.x, p.y);
         }
     }
 
@@ -2354,11 +2416,19 @@ impl Buffer {
             ));
         }
 
-        // Right-of-modeline status: in-progress command or last-message.
+        // Right-of-modeline status: in-progress command, the `/` search
+        // being typed, or last-message. The command / search must stay
+        // last: the terminal cursor goes after it.
         if let Some(cmd) = &self.command {
             spans.push(Span::raw("  "));
             spans.push(Span::styled(
                 cmd.clone(),
+                Style::default().fg(Color::White),
+            ));
+        } else if matches!(self.editor.mode, EditorMode::Search) {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                format!("/{}", self.editor.search_pattern()),
                 Style::default().fg(Color::White),
             ));
         } else if let Some((msg, kind)) = &self.status {
@@ -4816,13 +4886,48 @@ mod paste_tests {
     }
 
     #[test]
-    fn a_paste_in_normal_mode_inserts_and_undoes_in_one_step() {
+    fn a_paste_in_normal_mode_inserts_after_the_cursor_and_undoes_in_one_step() {
         let mut b = Buffer::scratch_host_persisted("[t]".into(), "KEEP=1".into());
         b.handle_event(&Event::Paste("A=1\nB=2\n".into()));
-        assert_eq!(b.text(), "A=1\nB=2\nKEEP=1");
+        assert_eq!(b.text(), "KA=1\nB=2\nEEP=1");
         assert!(b.is_normal_mode());
+        // On the last pasted character: the end of the row the trailing
+        // newline ended.
+        assert_eq!(b.editor.cursor, Index2::new(1, 2));
         typed(&mut b, "u");
         assert_eq!(b.text(), "KEEP=1");
+    }
+
+    /// The user's case: `CLOUD_USER=` with the cursor on `=` (after `$`).
+    #[test]
+    fn a_normal_mode_paste_on_the_last_char_appends_after_it() {
+        let mut b = Buffer::scratch_host_persisted("[t]".into(), "CLOUD_USER=\nX=1".into());
+        typed(&mut b, "$");
+        b.handle_event(&Event::Paste("value".into()));
+        assert_eq!(b.text(), "CLOUD_USER=value\nX=1");
+        assert!(b.is_normal_mode());
+        assert_eq!(b.editor.cursor, Index2::new(0, 15), "on the `e` of `value`");
+        // `u` restores it, `U` (redo) brings it back.
+        typed(&mut b, "u");
+        assert_eq!(b.text(), "CLOUD_USER=\nX=1");
+        typed(&mut b, "U");
+        assert_eq!(b.text(), "CLOUD_USER=value\nX=1");
+    }
+
+    #[test]
+    fn a_normal_mode_paste_mid_line_and_on_an_empty_line() {
+        let mut b = Buffer::scratch_host_persisted("[t]".into(), "ac\n\nz".into());
+        b.handle_event(&Event::Paste("b".into()));
+        assert_eq!(b.text(), "abc\n\nz");
+        assert_eq!(b.editor.cursor, Index2::new(0, 1));
+        typed(&mut b, "j");
+        b.handle_event(&Event::Paste("xy".into()));
+        assert_eq!(b.text(), "abc\nxy\nz", "column 0 on an empty line");
+        assert_eq!(b.editor.cursor, Index2::new(1, 1));
+        typed(&mut b, "u");
+        assert_eq!(b.text(), "abc\n\nz");
+        typed(&mut b, "u");
+        assert_eq!(b.text(), "ac\n\nz");
     }
 
     #[test]

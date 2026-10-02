@@ -41,7 +41,13 @@ pub fn render(ui: &mut ReviewUi, frame: &mut Frame, area: Rect) {
     .split(v[1]);
     render_list(ui, frame, h[0]);
     render_diff(ui, frame, h[1]);
-    frame.render_widget(Paragraph::new(status_line(ui, v[2].width)), v[2]);
+    let status = status_line(ui, v[2].width);
+    let status_w = status.width();
+    frame.render_widget(Paragraph::new(status), v[2]);
+    if ui.search.is_some() {
+        // The terminal cursor after the `/` query being typed.
+        kludge_tab_api::place_cursor_at_col(frame, v[2], status_w);
+    }
 }
 
 fn title_line(ui: &ReviewUi) -> Line<'static> {
@@ -82,10 +88,10 @@ fn title_line(ui: &ReviewUi) -> Line<'static> {
 fn status_line(ui: &ReviewUi, width: u16) -> Line<'static> {
     let dim = Style::default().fg(Color::DarkGray);
     if let Some(q) = &ui.search {
-        return Line::from(vec![
-            Span::styled(format!(" /{q}"), Style::default().fg(Color::White).bold()),
-            Span::styled("_", Style::default().fg(Color::LightCyan)),
-        ]);
+        return Line::from(vec![Span::styled(
+            format!(" /{q}"),
+            Style::default().fg(Color::White).bold(),
+        )]);
     }
     let label = format!(" {} | ", ui.layout_label());
     let label_span = Span::styled(label.clone(), Style::default().fg(Color::LightMagenta));

@@ -24,7 +24,7 @@ pub use kludge_profiles::{
     CLOUD_SEED_KEYS, DEFAULT_PROFILES, Dotenv, DotenvError, EnvProfile, EnvVar, MASK, MergeCounts,
     RawCounts, SHARED_PROFILE, Section, SectionedDotenv, SetOutcome, dotenv_line, is_secret_key,
     is_valid_key, is_valid_profile_name, normalize_profile_name, parse_dotenv, parse_sections,
-    section_marker, to_dotenv, to_sectioned_dotenv,
+    section_marker, template_base, to_dotenv, to_sectioned_dotenv,
 };
 
 use crate::traits::{KvHandle, StorageResult};
@@ -45,6 +45,9 @@ const META_HTTP_MIGRATED: &str = "http_migrated";
 const META_CLOUD_KEYS: &str = "cloud_keys_v1";
 /// Set once the empty `VALKEY_URL` the v3.18 seed added was removed.
 const META_VALKEY_UNSEEDED: &str = "valkey_url_unseeded_v1";
+/// Set once the `*.example` profiles a v3.18.0 Bruno import made were
+/// folded into their base profile.
+const META_EXAMPLES_FOLDED: &str = "example_profiles_folded_v1";
 const META_SAVED_PREFIX: &str = "saved/";
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -512,6 +515,59 @@ impl EnvStore {
         Ok(n)
     }
 
+    /// Once: fold every profile whose name has a [`template_base`]
+    /// (`sandbox.example`, which a v3.18.0 Bruno import created) into its
+    /// base profile: the base (created seeded when missing) gets each
+    /// `http` key it lacks - empty values included, secrets as stored,
+    /// nothing overwritten - saved as a real history version, then the
+    /// template profile is removed. A base that is not a valid profile
+    /// name leaves the row alone. Marked done in `env/meta`. Returns one
+    /// log line per profile.
+    pub fn fold_example_profiles(&self) -> StorageResult<Vec<String>> {
+        if self
+            .kv
+            .get(ENV_META_TABLE, META_EXAMPLES_FOLDED.as_bytes())?
+            .is_some()
+        {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for ex in self.load_all()? {
+            let Some(base) = template_base(&ex.name) else {
+                continue;
+            };
+            if !is_valid_profile_name(&base) {
+                out.push(format!(
+                    "profiles: left {} alone: `{base}` is not a valid profile name",
+                    ex.name
+                ));
+                continue;
+            }
+            let mut target = self
+                .load(&base)?
+                .unwrap_or_else(|| EnvProfile::new_seeded(&base));
+            let mut added = 0usize;
+            for v in ex.vars(Section::Http) {
+                if target.get(Section::Http, &v.key).is_none() {
+                    target.vars_mut(Section::Http).push(v.clone());
+                    added += 1;
+                }
+            }
+            self.save(&target)?;
+            self.remove(&ex.name)?;
+            out.push(format!(
+                "profiles: folded {} into {base} (+{added} http keys), removed",
+                ex.name
+            ));
+        }
+        self.kv.put(
+            ENV_META_TABLE,
+            META_EXAMPLES_FOLDED.as_bytes(),
+            now_ms().to_string().as_bytes(),
+        )?;
+        Ok(out)
+    }
+
     /// One-time move of the HTTP tab's `http/envs` rows into profiles' `http`
     /// part: a same-named profile gets the HTTP vars merged in (the HTTP
     /// value wins a conflict, reported), any other env becomes a new
@@ -622,6 +678,10 @@ impl EnvStore {
             }
             Ok(_) => {}
             Err(e) => out.push(format!("profiles: seed failed: {e}")),
+        }
+        match self.fold_example_profiles() {
+            Ok(lines) => out.extend(lines),
+            Err(e) => out.push(format!("profiles: folding example profiles failed: {e}")),
         }
         match self.seed_cloud_keys() {
             Ok(0) => {}
@@ -797,6 +857,109 @@ mod tests {
     /// The legacy `http/envs` rows go once merged: `prepare` deletes them
     /// (logging the count), and a second `prepare` is a no-op. Before the
     /// migration marker nothing is deleted.
+    fn http(p: &EnvProfile, k: &str) -> Option<(String, bool)> {
+        p.get(Section::Http, k).map(|v| (v.value.clone(), v.secret))
+    }
+
+    /// A v3.18.0 Bruno import left `sandbox.example` next to `sandbox`:
+    /// `prepare` folds the keys the base lacks into it (never
+    /// overwriting, secrets kept), removes the template profile, marks it
+    /// done, and a second `prepare` does nothing.
+    #[test]
+    fn prepare_folds_example_profiles_into_their_base_once() {
+        let (s, kv) = mem();
+        s.seed_defaults().unwrap();
+        let mut base = EnvProfile::new("sandbox");
+        base.set(Section::Http, "A", "1");
+        s.save(&base).unwrap();
+        let mut ex = EnvProfile::new("sandbox.example");
+        ex.set(Section::Http, "A", "2");
+        ex.set(Section::Http, "B", "");
+        ex.set(Section::Http, "C", "secret");
+        ex.vars_mut(Section::Http).last_mut().unwrap().secret = true;
+        s.save(&ex).unwrap();
+        let h0 = s.history("sandbox").unwrap().len();
+
+        let log = s.prepare();
+        assert!(
+            log.iter()
+                .any(|l| l
+                    == "profiles: folded sandbox.example into sandbox (+2 http keys), removed"),
+            "{log:?}"
+        );
+        let got = s.load("sandbox").unwrap().unwrap();
+        assert_eq!(
+            http(&got, "A"),
+            Some(("1".into(), false)),
+            "never overwritten"
+        );
+        assert_eq!(http(&got, "B"), Some((String::new(), false)), "empty kept");
+        assert_eq!(
+            http(&got, "C"),
+            Some(("secret".into(), true)),
+            "secret as stored"
+        );
+        assert!(s.load("sandbox.example").unwrap().is_none(), "removed");
+        assert_eq!(
+            s.history("sandbox").unwrap().len(),
+            h0 + 1,
+            "a real version"
+        );
+        assert!(
+            kv.get(ENV_META_TABLE, META_EXAMPLES_FOLDED.as_bytes())
+                .unwrap()
+                .is_some()
+        );
+
+        // Once: a template profile saved afterwards stays.
+        s.save(&ex).unwrap();
+        let log = s.prepare();
+        assert!(!log.iter().any(|l| l.contains("folded")), "{log:?}");
+        assert!(s.load("sandbox.example").unwrap().is_some());
+    }
+
+    /// A missing base is created (seeded); an invalid base name leaves
+    /// the row and says why.
+    #[test]
+    fn folding_creates_a_missing_base_and_skips_an_invalid_one() {
+        let (s, kv) = mem();
+        s.seed_defaults().unwrap();
+        let mut ex = EnvProfile::new("svc-example");
+        ex.set(Section::Http, "URL", "http://x");
+        s.save(&ex).unwrap();
+        // `x y.example` cannot be saved through `save`: write the row
+        // the way an old build could have.
+        let bad = EnvProfile::new("x y.example");
+        kv.put(
+            ENV_PROFILES_TABLE,
+            b"x y.example",
+            &serde_json::to_vec(&bad).unwrap(),
+        )
+        .unwrap();
+        let log = s.fold_example_profiles().unwrap();
+        assert!(
+            log.iter()
+                .any(|l| l == "profiles: folded svc-example into svc (+1 http keys), removed"),
+            "{log:?}"
+        );
+        let svc = s.load("svc").unwrap().expect("created");
+        assert_eq!(http(&svc, "URL"), Some(("http://x".into(), false)));
+        assert!(
+            svc.get(Section::Env, CLOUD_SEED_KEYS[0]).is_some(),
+            "created seeded"
+        );
+        assert!(
+            log.iter().any(|l| l.contains("left x y.example alone")),
+            "{log:?}"
+        );
+        assert!(
+            kv.get(ENV_PROFILES_TABLE, b"x y.example")
+                .unwrap()
+                .is_some(),
+            "the row stays"
+        );
+    }
+
     #[test]
     fn prepare_removes_the_legacy_http_rows_once() {
         let (s, kv) = mem();

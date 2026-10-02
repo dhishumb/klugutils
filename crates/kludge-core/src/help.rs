@@ -670,6 +670,12 @@ impl HelpState {
         // hints otherwise — it's a prompt, not a title, so it lives
         // where the user is typing rather than above the panes.
         frame.render_widget(Paragraph::new(self.bottom_line(chunks[1].width)), chunks[1]);
+        if self.mode == HelpMode::Search {
+            // ` / ` then the query (the placeholder keeps the cursor at 0).
+            let typed = Span::raw(self.query.clone()).width() as u16;
+            let x = chunks[1].x.saturating_add(3).saturating_add(typed);
+            kludge_tab_api::place_cursor(frame, chunks[1], x, chunks[1].y);
+        }
     }
 
     /// Width of the key column for the rows currently on screen.
@@ -784,12 +790,11 @@ impl HelpState {
         let mut spans = vec![
             Span::styled(" / ", Style::default().fg(Color::LightMagenta)),
             Span::styled(shown.clone(), text_style),
-            Span::styled("▏", Style::default().fg(Color::LightMagenta)),
         ];
         // Right-align the reminder when there's room; drop it when the
         // query has grown into the space instead of wrapping the line.
         let hint = "Enter keep | Esc clear  ";
-        let used = 4 + shown.chars().count();
+        let used = 3 + shown.chars().count();
         let need = used + hint.chars().count() + 2;
         if (width as usize) >= need {
             spans.push(Span::raw(

@@ -635,14 +635,12 @@ impl ExportForm {
                 .saturating_sub(room.saturating_sub(1)),
             room,
         );
-        let mut lines = vec![Line::from(vec![
-            label(0, "path"),
-            Span::raw(shown),
-            Span::styled(
-                if self.field == 0 { "_" } else { "" },
-                Style::default().fg(Color::LightMagenta),
-            ),
-        ])];
+        if self.field == 0 {
+            // The terminal cursor after the path (`label` is 8 cells).
+            let col = 8 + Span::raw(shown.as_str()).width();
+            kludge_tab_api::place_cursor_at_col(frame, inner, col);
+        }
+        let mut lines = vec![Line::from(vec![label(0, "path"), Span::raw(shown)])];
         for (c, (l, opts, chosen)) in self.choices.iter().enumerate() {
             let mut spans = vec![label(c + 1, l)];
             for (i, o) in opts.iter().enumerate() {

@@ -27,6 +27,11 @@ pub struct WireBackend {
     cursor_visible: bool,
     /// Cells accumulated since the last `flush`.
     pending: Vec<(u16, u16, WireCell)>,
+    /// The cursor state the client was last sent (`None` after a
+    /// `clear`: send it again). A draw that only moves the cursor - a
+    /// `Left` in an input, now that inputs use the real cursor - changes
+    /// no cell, and must still reach the client.
+    sent_cursor: Option<(Position, bool)>,
     out: Sender<ServerMsg>,
 }
 
@@ -40,6 +45,7 @@ impl WireBackend {
             cursor: Position::ORIGIN,
             cursor_visible: true,
             pending: Vec::new(),
+            sent_cursor: Some((Position::ORIGIN, true)),
             out,
         }
     }
@@ -103,6 +109,7 @@ impl Backend for WireBackend {
 
     fn clear(&mut self) -> Result<(), Self::Error> {
         self.pending.clear();
+        self.sent_cursor = None;
         let _ = self.out.send(ServerMsg::Redraw);
         Ok(())
     }
@@ -134,9 +141,11 @@ impl Backend for WireBackend {
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
-        if self.pending.is_empty() {
+        let cursor = (self.cursor, self.cursor_visible);
+        if self.pending.is_empty() && self.sent_cursor == Some(cursor) {
             return Ok(());
         }
+        self.sent_cursor = Some(cursor);
         let cells = std::mem::take(&mut self.pending);
         let _ = self.out.send(ServerMsg::Frame {
             cells,
@@ -272,6 +281,52 @@ mod tests {
         let mut backend = WireBackend::new(4, 1, tx);
         backend.flush().unwrap();
         assert!(rx.try_recv().is_err(), "empty flush should not send");
+    }
+
+    /// Inputs draw the real cursor now: moving it changes no cell, so a
+    /// cursor-only change must still be sent - and only once.
+    #[test]
+    fn a_cursor_move_alone_is_sent_once() {
+        let (tx, rx) = mpsc::channel();
+        let mut t = Terminal::new(WireBackend::new(6, 2, tx)).unwrap();
+        let draw = |t: &mut Terminal<WireBackend>, at: Option<(u16, u16)>| {
+            t.draw(|f| {
+                f.render_widget(Paragraph::new("abc"), f.area());
+                if let Some(p) = at {
+                    f.set_cursor_position(p);
+                }
+            })
+            .unwrap();
+        };
+        draw(&mut t, Some((3, 0)));
+        let Ok(ServerMsg::Frame {
+            cursor,
+            cursor_visible,
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("first frame");
+        };
+        assert_eq!((cursor, cursor_visible), (Some((3, 0)), true));
+        draw(&mut t, Some((1, 0)));
+        let Ok(ServerMsg::Frame {
+            cells,
+            cursor,
+            cursor_visible,
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("a cursor-only frame");
+        };
+        assert!(cells.is_empty());
+        assert_eq!((cursor, cursor_visible), (Some((1, 0)), true));
+        draw(&mut t, Some((1, 0)));
+        assert!(rx.try_recv().is_err(), "nothing changed: nothing sent");
+        draw(&mut t, None);
+        let Ok(ServerMsg::Frame { cursor_visible, .. }) = rx.try_recv() else {
+            panic!("the hide must travel");
+        };
+        assert!(!cursor_visible);
     }
 
     #[test]

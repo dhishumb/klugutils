@@ -595,28 +595,37 @@ impl ExplorerTab {
     }
 
     fn render_footer(&self, frame: &mut Frame, area: Rect) {
+        // Where the terminal cursor goes: after a prompt's input.
+        let mut cursor_col = None;
         let line = if let Some(prompt) = &self.prompt {
             match prompt {
-                Prompt::Create(input) => Line::from(vec![
-                    Span::styled(
-                        " new ",
-                        Style::default().fg(Color::Black).bg(Color::LightCyan).bold(),
-                    ),
-                    Span::raw(" "),
-                    Span::raw(input.clone()),
-                    Span::styled("▏", Style::default().fg(Color::LightMagenta)),
-                    Span::styled(
+                Prompt::Create(input) => {
+                    let before = vec![
+                        Span::styled(
+                            " new ",
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(Color::LightCyan)
+                                .bold(),
+                        ),
+                        Span::raw(" "),
+                        Span::raw(input.clone()),
+                    ];
+                    cursor_col = Some(kludge_tab_api::spans_width(&before));
+                    let mut spans = before;
+                    spans.push(Span::styled(
                         "   (trailing / for directory, Esc cancel)",
                         Style::default().fg(Color::DarkGray),
-                    ),
-                ]),
+                    ));
+                    Line::from(spans)
+                }
                 Prompt::Rename { input, target } => {
                     let name = target
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("")
                         .to_string();
-                    Line::from(vec![
+                    let spans = vec![
                         Span::styled(
                             " rename ",
                             Style::default().fg(Color::Black).bg(Color::LightYellow).bold(),
@@ -625,8 +634,9 @@ impl ExplorerTab {
                         Span::styled(name, Style::default().fg(Color::DarkGray)),
                         Span::styled(" -> ", Style::default().fg(Color::DarkGray)),
                         Span::raw(input.clone()),
-                        Span::styled("▏", Style::default().fg(Color::LightMagenta)),
-                    ])
+                    ];
+                    cursor_col = Some(kludge_tab_api::spans_width(&spans));
+                    Line::from(spans)
                 }
                 Prompt::DeleteConfirm(target) => {
                     let name = target
@@ -655,6 +665,9 @@ impl ExplorerTab {
             Line::raw("")
         };
         frame.render_widget(Paragraph::new(line), area);
+        if let Some(col) = cursor_col {
+            kludge_tab_api::place_cursor_at_col(frame, area, col);
+        }
     }
 
     /// A terminal paste into the create / rename prompt: its first line.
@@ -826,7 +839,7 @@ impl Tab for ExplorerTab {
         );
         if let Some(edit) = self.edit.as_mut() {
             edit.refresh_lsp();
-            edit.render(frame, cols[2]);
+            edit.render_with_focus(frame, cols[2], true);
         } else {
             render_preview(frame, cols[2], &mut self.preview);
         }

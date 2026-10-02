@@ -64,6 +64,20 @@ Static keys win when `AWS_ACCESS_KEY_ID` is set; otherwise
 `CLOUD_LOGIN_CMD` picks the account login. With neither, the views
 name both.
 
+**Home (static keys) vs work (login command).** At home you usually
+have an IAM user's keys: set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
+and `AWS_REGION` and you are done - the `CLOUD_*` keys stay empty. At
+work you log in as yourself: `CLOUD_USER` / `CLOUD_PASSWORD` /
+`CLOUD_ROLE` / `CLOUD_ACCOUNT` are only the *inputs* to
+`CLOUD_LOGIN_CMD`, the command that turns them into temporary
+credentials (it prints credential-process JSON; `{user}` `{password}`
+`{region}` `{role}` `{account}` are filled in). Filling the `CLOUD_*`
+fields without the command logs nothing in. The keys go in the `[env]`
+part of the active app profile (`[http]` is read too). When something
+is missing, the "not configured" screen and `kludge cloud check` name
+the case - account fields without `CLOUD_LOGIN_CMD`, a key id without
+its secret, or no `AWS_REGION` - never a value.
+
 ### Account login: a credential process
 
 `CLOUD_LOGIN_CMD` follows AWS's

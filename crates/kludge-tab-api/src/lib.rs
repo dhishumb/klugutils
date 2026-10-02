@@ -17,11 +17,16 @@ use std::sync::{Arc, RwLock};
 use crossterm::event::Event;
 use ratatui::{Frame, layout::Rect};
 
+pub mod cursor;
 pub mod form;
 pub mod overlay;
 pub mod paste;
 pub mod profile_grid;
 pub mod whichkey;
+pub use cursor::{
+    cursor_mark, place_cursor, place_cursor_at_col, place_cursor_at_mark, spans_width,
+    without_cursor,
+};
 pub use form::{Form, FormOutcome};
 pub use paste::{paste_line, paste_text};
 pub use profile_grid::{Clip, GridOutcome, GridView, ProfileGrid};

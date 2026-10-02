@@ -1207,6 +1207,19 @@ impl NotesTab {
             }
             _ => format!("Notes ({})", self.notes.len()),
         };
+        // The tag / category / export / attach prompts are typed into
+        // the title: the terminal cursor goes after it.
+        let title_prompt = matches!(
+            self.mode,
+            Mode::TagFilter(_)
+                | Mode::CategoryFilter(_)
+                | Mode::ExportPrompt(_)
+                | Mode::AttachPrompt(_)
+        );
+        if title_prompt {
+            let col = 1 + Span::raw(title.as_str()).width();
+            kludge_tab_api::place_cursor_at_col(frame, area, col);
+        }
         let focused = matches!(self.focus, Pane::List);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1551,7 +1564,7 @@ impl NotesTab {
             let popup = centered_rect(80, 80, area);
             kludge_tab_api::overlay::clear(frame, popup);
             if let Mode::Editing(state) = &mut self.mode {
-                state.buffer.render(frame, popup);
+                state.buffer.render_with_focus(frame, popup, true);
             }
             return;
         }
@@ -1582,6 +1595,8 @@ impl NotesTab {
                 ]));
                 kludge_tab_api::overlay::clear(frame, prompt_rect);
                 frame.render_widget(p, prompt_rect);
+                let col = " filter> ".len() + Span::raw(s.as_str()).width();
+                kludge_tab_api::place_cursor_at_col(frame, prompt_rect, col);
             }
         }
         if let Mode::Search(s) = &self.mode {
@@ -1600,6 +1615,8 @@ impl NotesTab {
             ]));
             kludge_tab_api::overlay::clear(frame, prompt_rect);
             frame.render_widget(p, prompt_rect);
+            let col = " vector> ".len() + Span::raw(s.query.as_str()).width();
+            kludge_tab_api::place_cursor_at_col(frame, prompt_rect, col);
         }
         if let Mode::DeleteConfirm(_) = &self.mode {
             let popup = centered_rect(50, 12, area);
@@ -3077,6 +3094,26 @@ mod editing_esc_tests {
 
     fn upserts(f: &Fixture) -> usize {
         *f.vec.upserts.lock().unwrap()
+    }
+
+    /// A paste in the note editor lands after the cursor in normal mode
+    /// and `u` takes it back (the host forwards every key); insert mode
+    /// gets the real terminal cursor, normal mode none.
+    #[test]
+    fn a_paste_undoes_with_u_and_insert_shows_the_cursor() {
+        let mut f = fixture();
+        open_note(&mut f);
+        let before = buffer(&f).text();
+        f.tab.handle_event(&Event::Paste("eggs ".into()));
+        assert_ne!(buffer(&f).text(), before);
+        press(&mut f.tab, KeyCode::Char('u'));
+        assert_eq!(buffer(&f).text(), before);
+        let cur = |f: &mut Fixture| {
+            kludge_tab_api::cursor::cursor_of(100, 30, |fr| f.tab.render(fr, fr.area()))
+        };
+        assert_eq!(cur(&mut f), None, "normal mode: no terminal cursor");
+        press(&mut f.tab, KeyCode::Char('i'));
+        assert!(cur(&mut f).is_some(), "insert mode: the terminal cursor");
     }
 
     #[test]

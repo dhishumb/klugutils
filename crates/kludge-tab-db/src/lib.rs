@@ -777,7 +777,6 @@ impl DbTab {
             let prompt = Paragraph::new(Line::from(vec![
                 Span::styled("vector> ", Style::default().fg(Color::LightCyan).bold()),
                 Span::raw(v.query.clone()),
-                Span::styled("█", Style::default().fg(Color::LightCyan)),
             ]))
             .block(
                 Block::default()
@@ -785,6 +784,9 @@ impl DbTab {
                     .border_style(Style::default().fg(Color::LightCyan)),
             );
             frame.render_widget(prompt, v_layout[0]);
+            let row = v_layout[0].inner(ratatui::layout::Margin::new(1, 1));
+            let col = "vector> ".len() + Span::raw(v.query.as_str()).width();
+            kludge_tab_api::place_cursor_at_col(frame, row, col);
             v_layout[1]
         } else if self.filter_input.is_some() {
             let f_layout =
@@ -792,7 +794,6 @@ impl DbTab {
             let prompt = Paragraph::new(Line::from(vec![
                 Span::styled("filter> ", Style::default().fg(Color::LightYellow).bold()),
                 Span::raw(self.filter_input.clone().unwrap_or_default()),
-                Span::styled("█", Style::default().fg(Color::LightYellow)),
             ]))
             .block(
                 Block::default()
@@ -800,6 +801,9 @@ impl DbTab {
                     .border_style(Style::default().fg(Color::LightYellow)),
             );
             frame.render_widget(prompt, f_layout[0]);
+            let row = f_layout[0].inner(ratatui::layout::Margin::new(1, 1));
+            let typed = Span::raw(self.filter_input.as_deref().unwrap_or_default()).width();
+            kludge_tab_api::place_cursor_at_col(frame, row, "filter> ".len() + typed);
             f_layout[1]
         } else {
             area

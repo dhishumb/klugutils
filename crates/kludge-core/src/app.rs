@@ -1299,6 +1299,18 @@ impl App {
         let term_visible = self.terminal.is_some() && self.terminal_state != TerminalState::Hidden;
         let term_max = term_visible && self.terminal_state == TerminalState::Maximized;
         let chat_max = !term_max && self.chat_state == ChatState::Maximized;
+        // The real terminal cursor: whatever has the keys places it
+        // (`kludge_tab_api::place_cursor`), everything else draws with
+        // it turned off. Overlays render last and own it while open.
+        let overlay_open = self.search.is_some()
+            || self.profile_picker.is_some()
+            || self.help.is_some()
+            || self.process_open
+            || self.palette.is_some();
+        let chat_keys = self.chat_focused && !overlay_open;
+        let term_keys = self.term_focused && !overlay_open;
+        let tab_keys =
+            !self.chat_focused && !self.term_focused && !overlay_open && !self.which_key.visible();
 
         if term_max || chat_max {
             let chunks = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)])
@@ -1306,15 +1318,19 @@ impl App {
             self.render_tab_bar(frame, chunks[0]);
             if term_max {
                 if let Some(t) = self.terminal.as_mut() {
-                    t.render(frame, chunks[1], self.term_focused);
+                    kludge_tab_api::without_cursor(!term_keys, || {
+                        t.render(frame, chunks[1], self.term_focused)
+                    });
                 }
             } else {
-                self.chat.lock().unwrap_or_else(|e| e.into_inner()).render(
-                    frame,
-                    chunks[1],
-                    self.chat_focused,
-                    &mut self.chat_view,
-                );
+                kludge_tab_api::without_cursor(!chat_keys, || {
+                    self.chat.lock().unwrap_or_else(|e| e.into_inner()).render(
+                        frame,
+                        chunks[1],
+                        self.chat_focused,
+                        &mut self.chat_view,
+                    )
+                });
             }
             if let Some(m) = self.search.as_ref() {
                 crate::search::render::render(m, frame);
@@ -1356,20 +1372,26 @@ impl App {
         .split(frame.area());
 
         self.render_tab_bar(frame, chunks[0]);
-        self.tabs[self.active].render(frame, chunks[1]);
+        kludge_tab_api::without_cursor(!tab_keys, || {
+            self.tabs[self.active].render(frame, chunks[1])
+        });
         if term_visible {
             if let Some(t) = self.terminal.as_mut() {
-                t.render(frame, chunks[2], self.term_focused);
+                kludge_tab_api::without_cursor(!term_keys, || {
+                    t.render(frame, chunks[2], self.term_focused)
+                });
             }
         } else if self.chat_state == ChatState::Collapsed {
             // Nothing to draw: the collapsed chat has no row.
         } else {
-            self.chat.lock().unwrap_or_else(|e| e.into_inner()).render(
-                frame,
-                chunks[2],
-                self.chat_focused,
-                &mut self.chat_view,
-            );
+            kludge_tab_api::without_cursor(!chat_keys, || {
+                self.chat.lock().unwrap_or_else(|e| e.into_inner()).render(
+                    frame,
+                    chunks[2],
+                    self.chat_focused,
+                    &mut self.chat_view,
+                )
+            });
         }
 
         // Over the tab body, under the modals. The tab was rendered at
@@ -2095,10 +2117,14 @@ fn render_palette_overlay(frame: &mut Frame, state: &PaletteState) {
                 state.query.clone(),
                 Style::default().fg(Color::White).bold(),
             ),
-            Span::styled("_", Style::default().fg(Color::LightCyan).bold()),
         ])
     };
+    let prompt_w = prompt.width() as u16;
     frame.render_widget(Paragraph::new(prompt), chunks[0]);
+    if !state.confirm_end {
+        let r = chunks[0];
+        kludge_tab_api::place_cursor(frame, r, r.x.saturating_add(prompt_w), r.y);
+    }
 
     let body_h = chunks[1].height as usize;
     let total = state.filtered.len();
@@ -4210,7 +4236,7 @@ mod glyph_guard_tests {
             type_str(&mut app, "/item 4");
             let buf = snapshot(&mut app, W, H);
             assert!(
-                screen_text(&buf).contains("/item 4_"),
+                screen_text(&buf).contains("/item 4  Enter search"),
                 "{}",
                 screen_text(&buf)
             );
@@ -6787,5 +6813,105 @@ mod paste_tests {
         app.handle_event(&Event::Paste("chat".into()));
         assert_eq!(app.help.as_ref().unwrap().query, "chat");
         assert!(seen.lock().unwrap().is_empty());
+    }
+}
+
+/// The real terminal cursor across the shell: whatever has the keys
+/// places it, the tab body is drawn with it off while chat or an overlay
+/// has them, and normal mode shows none (edtui's block cell).
+#[cfg(test)]
+mod cursor_tests {
+    use super::test_support::*;
+    use super::*;
+    use kludge_tab_api::cursor::CursorProbe;
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+
+    /// Draw and return the cursor plus the symbol just left of it.
+    fn cursor(app: &mut App) -> Option<((u16, u16), String)> {
+        let mut t = ratatui::Terminal::new(CursorProbe::new(120, 40)).unwrap();
+        t.draw(|f| app.render(f)).unwrap();
+        let (x, y) = t.backend_mut().cursor()?;
+        let left = t.backend().buffer()[(x.saturating_sub(1), y)]
+            .symbol()
+            .to_string();
+        Some(((x, y), left))
+    }
+
+    fn typed(app: &mut App, s: &str) {
+        for c in s.chars() {
+            press(app, KeyCode::Char(c), NONE);
+        }
+    }
+
+    #[test]
+    fn the_cursor_follows_the_keys_from_editor_to_chat_to_palette() {
+        let dir = crate::search::test_dir("cursor");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "hello\nworld\n").unwrap();
+        let mut app = test_app(test_services(), dir.clone());
+        let idx = *app.roles.get(&TabRole::Editor).expect("editor tab");
+        app.tabs[idx].open_path(&file);
+        app.activate(idx);
+        assert_eq!(cursor(&mut app), None, "normal mode: no terminal cursor");
+
+        // Insert mode: right after what was typed.
+        typed(&mut app, "iab");
+        let ((ex, ey), left) = cursor(&mut app).expect("insert mode places it");
+        assert_eq!(left, "b", "after the typed `ab`");
+
+        // Chat takes the keys: the cursor moves to its input.
+        app.focus_chat();
+        typed(&mut app, "hi");
+        let ((cx, cy), left) = cursor(&mut app).expect("chat input");
+        assert_eq!(left, "i");
+        assert!(
+            cy > ey,
+            "the chat input is below the tab body: {cy} vs {ey}"
+        );
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(!app.chat_focused);
+        let (back, _) = cursor(&mut app).expect("back in the editor");
+        assert_eq!(back, (ex, ey), "the editor's insert cursor again");
+
+        // The palette (F4): its query owns it.
+        press(&mut app, KeyCode::F(4), NONE);
+        assert!(app.palette.is_some());
+        let ((px, py), left) = cursor(&mut app).expect("palette query");
+        assert_eq!(left, " ", "after ` > ` with nothing typed");
+        assert_ne!((px, py), (cx, cy));
+        typed(&mut app, "zq");
+        let (_, left) = cursor(&mut app).expect("palette query");
+        assert_eq!(left, "q");
+        press(&mut app, KeyCode::Esc, NONE);
+        assert!(app.palette.is_none());
+
+        // Back to normal mode: hidden.
+        press(&mut app, KeyCode::Esc, NONE);
+        assert_eq!(cursor(&mut app), None, "normal mode hides it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_overlay_without_an_input_hides_the_tab_cursor() {
+        let dir = crate::search::test_dir("cursor-overlay");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x\n").unwrap();
+        let mut app = test_app(test_services(), dir.clone());
+        let idx = *app.roles.get(&TabRole::Editor).expect("editor tab");
+        app.tabs[idx].open_path(&file);
+        app.activate(idx);
+        typed(&mut app, "i");
+        assert!(cursor(&mut app).is_some());
+        // `~`-style popup without its search: nothing has an input.
+        app.process_open = true;
+        assert_eq!(
+            cursor(&mut app),
+            None,
+            "the editor's cursor is off under it"
+        );
+        app.process_open = false;
+        assert!(cursor(&mut app).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

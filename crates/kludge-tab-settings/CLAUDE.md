@@ -137,7 +137,13 @@ syntax, `DebugConfig::parse`, `Rules::parse_user`); on failure the
 buffer stays open and dirty with `not saved: line N: <error>` in its
 modeline and the tab's status, and nothing is sent to the store.
 `q` / `Esc` / `:q` go back when clean (dirty warns `ESC_DIRTY_MSG`),
-`:q!` discards.
+`:q!` discards. Every other key - `u` included (the grid's `u` is
+history, raw mode's is the buffer's undo) - goes to the buffer; a
+terminal paste in normal mode lands after the cursor and `u` takes it
+back (`a_paste_in_raw_env_mode_undoes_with_u`,
+`a_paste_in_raw_toml_mode_undoes_with_u`). The filter, the forms and
+raw insert mode place the real terminal cursor
+(`the_terminal_cursor_follows_what_is_typed`).
 
 ## Save, reload, history
 

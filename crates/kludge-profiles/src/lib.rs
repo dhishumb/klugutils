@@ -405,6 +405,17 @@ impl EnvProfile {
     }
 }
 
+/// The profile a template profile / environment fills: `sandbox.example`,
+/// `sandbox-example` and `sandbox_example` (any case) are templates of
+/// `sandbox`. `None` for an ordinary name.
+pub fn template_base(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let base = [".example", "-example", "_example"]
+        .iter()
+        .find_map(|suf| lower.strip_suffix(suf))?;
+    (!base.is_empty()).then(|| base.to_string())
+}
+
 /// True for a usable profile name: ASCII letters, digits, `-`, `_`, `.`;
 /// 1..=64 characters.
 pub fn is_valid_profile_name(name: &str) -> bool {
@@ -904,5 +915,16 @@ mod tests {
         let aliased: EnvProfile =
             serde_json::from_str(r#"{"name":"x","http":[{"key":"B"}]}"#).unwrap();
         assert_eq!(aliased.http[0].key, "B");
+    }
+
+    #[test]
+    fn template_base_strips_the_example_suffixes_any_case() {
+        assert_eq!(template_base("sandbox.example").as_deref(), Some("sandbox"));
+        assert_eq!(template_base("Sandbox.Example").as_deref(), Some("sandbox"));
+        assert_eq!(template_base("svc-EXAMPLE").as_deref(), Some("svc"));
+        assert_eq!(template_base("svc_example").as_deref(), Some("svc"));
+        assert_eq!(template_base("example"), None);
+        assert_eq!(template_base(".example"), None);
+        assert_eq!(template_base("dev"), None);
     }
 }

@@ -4924,9 +4924,10 @@ impl GitTab {
                 let line = Line::from(vec![
                     Span::styled(" message: ", Style::default().fg(Color::DarkGray)),
                     Span::styled(buf.clone(), Style::default().fg(Color::White).bold()),
-                    Span::styled("_", Style::default().fg(Color::LightCyan).bold()),
                 ]);
+                let col = line.width();
                 frame.render_widget(Paragraph::new(line), inner);
+                kludge_tab_api::place_cursor_at_col(frame, inner, col);
             }
         }
     }

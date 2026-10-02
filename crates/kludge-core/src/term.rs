@@ -147,8 +147,17 @@ impl TerminalPane {
             self.resize(rows, cols);
         }
 
-        let term = PseudoTerminal::new(self.parser.screen());
+        // The shell's real cursor stands in for tui-term's painted one
+        // (it is only placed while the terminal has the keys).
+        let screen = self.parser.screen();
+        let mut cursor = tui_term::widget::Cursor::default();
+        cursor.hide();
+        let term = PseudoTerminal::new(screen).cursor(cursor);
         frame.render_widget(term, inner);
+        if focused && !screen.hide_cursor() {
+            let (row, col) = screen.cursor_position();
+            kludge_tab_api::place_cursor(frame, inner, inner.x + col, inner.y + row);
+        }
     }
 
     fn resize(&mut self, rows: u16, cols: u16) {

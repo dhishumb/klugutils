@@ -84,6 +84,20 @@ fn screen(t: &mut CloudTab) -> String {
     screen_at(t, 120, 30)
 }
 
+/// The `n` cells just left of the terminal cursor (the typed text an
+/// input ends with), `None` when the draw showed no cursor.
+fn before_cursor(t: &mut CloudTab, n: u16) -> Option<String> {
+    let mut term = Terminal::new(kludge_tab_api::cursor::CursorProbe::new(120, 30)).unwrap();
+    term.draw(|f| t.render(f, f.area())).unwrap();
+    let (x, y) = term.backend_mut().cursor()?;
+    let buf = term.backend().buffer();
+    Some(
+        (x.saturating_sub(n)..x)
+            .map(|i| buf[(i, y)].symbol())
+            .collect(),
+    )
+}
+
 fn press(t: &mut CloudTab, code: KeyCode) {
     t.handle_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
 }
@@ -246,6 +260,59 @@ fn three_views_render_with_mocks() {
 
 /// Plan test 5: without credentials every view says what to set, and no
 /// backend is called.
+/// The user's case: account fields filled, no `CLOUD_LOGIN_CMD`. The S3
+/// screen says exactly that (and where the keys go), never a value; a
+/// key id without its secret says so too.
+#[test]
+fn not_configured_says_which_case() {
+    let mocks = Mocks::sample();
+    let kv = |p: &[(&str, &str)]| {
+        p.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let env = CloudEnv::new(
+        "work",
+        kv(&[
+            ("CLOUD_USER", "me"),
+            ("CLOUD_PASSWORD", "hunter2"),
+            ("CLOUD_ROLE", "dev"),
+            ("CLOUD_ACCOUNT", "123"),
+            ("AWS_REGION", "us-east-1"),
+        ]),
+        vec![],
+    );
+    let (mut t, _) = tab(&mocks, env);
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('2'));
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("CLOUD_USER/CLOUD_PASSWORD/CLOUD_ROLE/CLOUD_ACCOUNT are set but")
+            && s.contains("CLOUD_LOGIN_CMD is empty")
+            && s.contains("[env] part of the active app profile"),
+        "{s}"
+    );
+    assert!(!s.contains("hunter2"), "{s}");
+
+    let env = CloudEnv::new(
+        "home",
+        kv(&[("AWS_ACCESS_KEY_ID", "AKIA9"), ("AWS_REGION", "us-east-1")]),
+        vec![],
+    );
+    let (mut t, _) = tab(&mocks, env);
+    settle(&mut t);
+    press(&mut t, KeyCode::Char('2'));
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert!(
+        s.contains("AWS_ACCESS_KEY_ID is set but AWS_SECRET_ACCESS_KEY is empty"),
+        "{s}"
+    );
+    assert!(!s.contains("AKIA9"), "{s}");
+    assert!(calls(&mocks.s3.calls).is_empty(), "nothing was called");
+}
+
 #[test]
 fn not_configured_names_the_keys() {
     let mocks = Mocks::sample();
@@ -280,7 +347,7 @@ fn not_configured_names_the_keys() {
         assert!(s.contains(k), "{k}:\n{s}");
     }
     assert!(
-        s.contains("missing: AWS_REGION, AWS_ACCESS_KEY_ID or CLOUD_LOGIN_CMD"),
+        s.contains("not configured: set AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY"),
         "{s}"
     );
     press(&mut t, KeyCode::Char('3'));
@@ -1253,7 +1320,12 @@ fn detail_folds_searches_and_shows_raw() {
     );
     press(&mut t, KeyCode::Char('r'));
     typ(&mut t, ".");
-    assert!(screen(&mut t).contains("filter _"));
+    assert!(screen(&mut t).contains("filter "));
+    assert_eq!(
+        before_cursor(&mut t, 7).as_deref(),
+        Some("filter "),
+        "the real cursor"
+    );
     typ(&mut t, ".name\n");
     let s = wait_until(&mut t, "the filtered value", |s| s.contains("L1/1"));
     assert!(s.contains("\"Ada\"") && !s.contains("\"age\""), "{s}");
@@ -1293,8 +1365,13 @@ fn exports_and_overwrite_confirm() {
     press(&mut t, KeyCode::Char('s'));
     let s = screen(&mut t);
     assert!(
-        s.contains("export s3://logs/config.json") && s.contains("config.json_"),
+        s.contains("export s3://logs/config.json") && s.contains("config.json"),
         "{s}"
+    );
+    assert_eq!(
+        before_cursor(&mut t, 4).as_deref(),
+        Some("json"),
+        "after the path"
     );
     press(&mut t, KeyCode::Enter);
     settle(&mut t);
@@ -1346,7 +1423,7 @@ fn exports_and_overwrite_confirm() {
     press(&mut t, KeyCode::Char('s'));
     let s = screen(&mut t);
     assert!(
-        s.contains("users.jsonl_") && s.contains("< all >") && s.contains("< jsonl >"),
+        s.contains("users.jsonl") && s.contains("< all >") && s.contains("< jsonl >"),
         "{s}"
     );
     press(&mut t, KeyCode::Enter);

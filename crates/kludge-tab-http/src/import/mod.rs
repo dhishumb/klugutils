@@ -420,16 +420,10 @@ pub fn remove_collection(kv: &dyn KvStore, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The profile a template environment fills: `sandbox.example`,
-/// `sandbox-example` and `sandbox_example` (any case) are templates of
-/// `sandbox`. `None` for an ordinary environment.
-pub fn template_base(name: &str) -> Option<String> {
-    let lower = name.trim().to_ascii_lowercase();
-    let base = [".example", "-example", "_example"]
-        .iter()
-        .find_map(|suf| lower.strip_suffix(suf))?;
-    (!base.is_empty()).then(|| base.to_string())
-}
+/// The profile a template environment fills (`sandbox.example` ->
+/// `sandbox`): the rule lives in `kludge-profiles`, where the store's
+/// one-time fold of old template profiles uses it too.
+pub use kludge_storage::template_base;
 
 /// Merge imported environments into the `http` part of the same-named
 /// profiles (created when missing). A key the profile already has is

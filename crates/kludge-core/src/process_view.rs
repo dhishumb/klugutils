@@ -199,7 +199,6 @@ impl ProcessView {
                     self.search.clone(),
                     Style::default().fg(Color::White),
                 ),
-                Span::styled("_", Style::default().fg(Color::LightCyan).slow_blink()),
             ])
         } else if self.search.is_empty() {
             Line::from(Span::styled(
@@ -212,7 +211,12 @@ impl ProcessView {
                 Span::styled(self.search.clone(), Style::default().fg(Color::Gray)),
             ])
         };
+        let line_w = search_line.width() as u16;
         frame.render_widget(Paragraph::new(search_line), layout[4]);
+        if self.search_active {
+            let r = layout[4];
+            kludge_tab_api::place_cursor(frame, r, r.x.saturating_add(line_w), r.y);
+        }
 
         // Footer: confirm > status > default hint
         let footer = if let Some((pid, name)) = &self.confirm_kill {

@@ -25,6 +25,10 @@ lancedb). Deps: `serde`, `serde_json` (cookies are opaque JSON),
   `same_vars` compares both parts (what history and "dirty" use).
 - **Names.** `normalize_profile_name` (trim + ASCII lowercase) is the
   one rule: profile names are case-insensitive and stored lowercase.
+  `template_base(name)` is the template rule (`sandbox.example`,
+  `-example`, `_example`, any case -> `Some("sandbox")`): the HTTP
+  importer folds a template environment into its base with it, and
+  `EnvStore::fold_example_profiles` folds old template profiles.
   `EnvProfile::new` normalizes; `kludge-storage`'s `EnvStore` normalizes
   every name it is given; the profile grid's `n` / `C` forms emit
   lowercase.

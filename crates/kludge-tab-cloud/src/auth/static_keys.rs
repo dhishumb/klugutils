@@ -31,10 +31,12 @@ impl CredentialSource for StaticKeys {
                 missing.push("AWS_REGION");
             }
             if !missing.is_empty() {
-                return Err(AuthError::NotConfigured(format!(
-                    "set {} in the profile",
-                    missing.join(", ")
-                )));
+                let why = super::not_configured_reason(env);
+                return Err(AuthError::NotConfigured(if why.is_empty() {
+                    format!("set {} in the profile", missing.join(", "))
+                } else {
+                    why
+                }));
             }
             let get = |k| env.get(k).unwrap_or_default().to_string();
             Ok(Creds {

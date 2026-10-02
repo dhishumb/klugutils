@@ -33,17 +33,42 @@ code folding (`src/folds.rs`).
 
 `Event::Paste` (bracketed paste: the whole text at once) is handled
 before any key logic: the `:` line and edtui's `/` search take its
-first line; normal **and** insert mode insert the whole text at the
-cursor, newlines included (vim's bracketed paste does this from normal
-mode too); visual mode and read-only buffers ignore it. It is one undo
-step: the insert is bracketed by `SwitchMode(Normal)` then
-`SwitchMode(Insert)` - entering insert from normal is where edtui takes
-its snapshot (`capture` is crate-private; `InsertChar` / `LineBreak`
-take none) - and the mode is restored after. edtui's own
+first line; insert mode inserts the whole text **at** the cursor,
+normal mode **after** the cursor character (vim's `p` for charwise
+text; column 0 on an empty line - so `$` on `KEY=` then a paste gives
+`KEY=value`) and leaves the cursor on the last pasted character (a
+trailing newline's: the end of the row it ended); newlines included;
+visual mode and read-only buffers ignore it. It is one undo step: the
+insert is bracketed by `SwitchMode(Normal)` then `SwitchMode(Insert)` -
+entering insert from normal is where edtui takes its snapshot
+(`capture` is crate-private; `InsertChar` / `LineBreak` take none), the
+after-the-cursor shift comes after the snapshot so `u` puts the cursor
+back - and the mode is restored after. `u` reaching the buffer through
+each host (Settings raw TOML / raw `.env`, the HTTP body editor, Notes)
+is pinned by a test in that host's crate. edtui's own
 `PasteEventHandler` is not used: it overwrites the yank register
 (`state.clip`, the system clipboard here). Folds touching the cursor
 row open first; `text_rev` / `dirty` / `decor_dirty` move like any
 edit. Tests: `buffer::paste_tests`.
+
+## The terminal cursor
+
+`render_with_opts(.., focused, ..)` places the real terminal cursor
+(`kludge_tab_api::place_cursor`) when the pane is `focused`, the shell
+has not turned the cursor off (`cursor_suppressed()`), and it is being
+typed into: **insert mode** -> on edtui's cursor cell
+(`EditorState::cursor_screen_position()`, which edtui already records
+during its render with the gutter, hidden rows, wrap and the horizontal
+viewport accounted for - no vendor patch was needed), with edtui's
+painted block turned off for that draw so there is one cursor; a **`:`
+command** or **`/` search** -> after it at the end of the modeline (the
+modeline now shows `/<pattern>` while searching; the command / search
+is always its last span). Normal and visual mode set none: edtui's
+styled block cell stays, vim-like. `Buffer::render` passes
+`focused = false`, so a host that wants the cursor calls
+`render_with_focus(.., true)` while its buffer has the keys (Notes and
+the Files inline edit do now). With splits, only the focused split's
+buffer passes `true`.
 
 ## Esc-to-close (host modals)
 

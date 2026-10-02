@@ -133,6 +133,23 @@ tab crates don't have to learn the whole app shell to compile.
   other control characters dropped) and `paste_text(text)` (multi-line:
   `\r\n` / `\r` folded to `\n`). Every tab's single-line prompt uses
   these so the rule is one rule.
+- **`cursor`** — the real terminal cursor (no input paints a reversed
+  cell any more). `place_cursor(frame, area, x, y)` clamps into `area`
+  and calls `Frame::set_cursor_position`; `place_cursor_at_col(frame,
+  row, col)` for a one-row prompt; `spans_width`. For a field edited
+  inside rows built before drawing, put `cursor_mark()` (a zero-width
+  span with a style no builder produces) where the cursor goes and call
+  `place_cursor_at_mark(frame, area, &lines, wrapped)` (a wrapped row
+  counts `ceil(width / area.width)` rows). ratatui keeps the **last**
+  position a draw sets and hides the cursor when none was set, so an
+  input places it only while it has the keys, and the shell renders
+  whatever does not have them inside `without_cursor(true, ..)` (a
+  thread-local, restored on unwind; `cursor_suppressed()` reads it):
+  the tab body while chat, the inline terminal, an overlay (search,
+  picker, help, `~`, palette) or the which-key sheet is up; chat while
+  an overlay is. Overlays render last, so an open one's input wins.
+  `CursorProbe` (a `TestBackend` that reports visibility) and
+  `cursor_of(w, h, draw)` are the test helpers.
 - **`form`** — the compact form popup (also the Cloud tab's Valkey
   connection form: name, `url / host`, `section: aws | manual`, the url
   masked while it holds a password) (`Form`, `FormOutcome`): one or
@@ -145,9 +162,11 @@ tab crates don't have to learn the whole app shell to compile.
   (`paste_line`), masked fields too (drawn as `*`s like typed text).
   `masked_field` always draws `*`s; `mask_when(key, value, rule)` masks
   the value field while `rule(key text)` holds (a secret-looking key).
-  Pure state + `rect(area)` + `render` - the host decides what submit
-  means. Used by the Settings config grid (`a`, `A`, `Enter`) and the
-  profile grid.
+  Pure state + `rect(area)` + `render` (the terminal cursor on the
+  focused field's cursor cell, after the horizontal scroll; after the
+  last `*` in a masked field) - the host decides what submit means.
+  Used by the Settings config grid (`a`, `A`, `Enter`) and the profile
+  grid.
 - **`profile_grid`** — the shared profile editor (`ProfileGrid`,
   `GridOutcome`, `GridView`, `Clip`, `HELP`, `HINT`,
   `render_confirm`): one `EnvProfile` as two foldable sections

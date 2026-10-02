@@ -1681,22 +1681,21 @@ impl CloudTab {
                 "  CLOUD_TOKEN_TTL_MIN     (optional: 55 when it prints no Expiration)".into(),
                 endpoint.to_string(),
             ];
-            let mut missing = Vec::new();
-            if env.region().is_none() {
-                missing.push("AWS_REGION");
-            }
-            if self.source.is_none() {
-                missing.push("AWS_ACCESS_KEY_ID or CLOUD_LOGIN_CMD");
-            }
-            if !missing.is_empty() {
+            // This profile's case, in words (account fields without a
+            // login command, a key id without its secret, no region).
+            let why = auth::not_configured_reason(env);
+            let missing = env.region().is_none() || self.source.is_none();
+            if (missing || self.auth_note.is_some()) && !why.is_empty() {
                 l.push(String::new());
-                l.push(format!("missing: {}", missing.join(", ")));
+                l.extend(wrap_words(&why, 70));
             }
-            if let Some(n) = &self.auth_note {
+            if let Some(n) = &self.auth_note
+                && *n != why
+            {
                 l.push(String::new());
-                l.push(format!("credentials: {n}"));
+                l.extend(wrap_words(&format!("credentials: {n}"), 70));
             }
-            (!missing.is_empty() || self.auth_note.is_some()).then_some(l)
+            (missing || self.auth_note.is_some()).then_some(l)
         };
         let edit = format!("  e  edit profile `{p}` in the Settings tab");
         let with_edit = |mut l: Vec<String>| {
@@ -2392,6 +2391,26 @@ impl Clip for MemClip {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
         Ok(())
     }
+}
+
+/// `text` broken at spaces into lines of at most `w` chars (a longer
+/// word gets a line of its own).
+fn wrap_words(text: &str, w: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > w {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 #[cfg(test)]

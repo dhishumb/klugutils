@@ -256,12 +256,22 @@ impl Pane {
             lines.push(Line::from(vec![
                 Span::styled(lead, Style::default().fg(Color::LightMagenta)),
                 Span::raw(q.clone()),
-                Span::styled("_", Style::default().fg(Color::LightMagenta)),
+                // The terminal cursor's cell.
+                Span::raw(" "),
                 Span::styled(
                     sanitize(hint, 0, w.saturating_sub(q.len() + 2)),
                     Style::default().fg(Color::DarkGray),
                 ),
             ]));
+            if focused {
+                let row = Rect {
+                    y: inner.y + h as u16,
+                    height: 1,
+                    ..inner
+                };
+                let col = lead.len() + Span::raw(q.as_str()).width();
+                kludge_tab_api::place_cursor_at_col(frame, row, col);
+            }
         }
         frame.render_widget(Paragraph::new(lines), inner);
     }

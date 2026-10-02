@@ -19,7 +19,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -213,7 +213,8 @@ impl Form {
         }
     }
 
-    /// Draw the form centred in `area` (cleared through `overlay::clear`).
+    /// Draw the form centred in `area` (cleared through `overlay::clear`),
+    /// the terminal cursor on the focused field's cursor cell.
     pub fn render(&self, frame: &mut Frame, area: Rect) {
         let r = self.rect(area);
         crate::overlay::clear(frame, r);
@@ -255,23 +256,15 @@ impl Form {
                 Span::styled("[", Style::default().fg(Color::DarkGray)),
             ];
             let cur = f.cursor.saturating_sub(start);
-            for (j, c) in visible.iter().enumerate() {
-                let st = if focused && j == cur {
-                    text_style.add_modifier(Modifier::REVERSED)
-                } else {
-                    text_style
-                };
-                spans.push(Span::styled(c.to_string(), st));
+            for c in &visible {
+                spans.push(Span::styled(c.to_string(), text_style));
             }
             let used = visible.len();
-            if focused && cur >= used && used < field_w {
-                spans.push(Span::styled(
-                    " ",
-                    Style::default().add_modifier(Modifier::REVERSED),
-                ));
-                spans.push(Span::raw(" ".repeat(field_w - used - 1)));
-            } else {
-                spans.push(Span::raw(" ".repeat(field_w.saturating_sub(used))));
+            spans.push(Span::raw(" ".repeat(field_w.saturating_sub(used))));
+            if focused {
+                // ` label [` is label_w + 3 cells.
+                let x = inner.x + (label_w + 3 + cur.min(field_w - 1)) as u16;
+                crate::cursor::place_cursor(frame, inner, x, inner.y + i as u16);
             }
             spans.push(Span::styled("]", Style::default().fg(Color::DarkGray)));
             lines.push(Line::from(spans));
@@ -401,6 +394,43 @@ mod tests {
             !text.contains("s3cr3t") && text.contains("************"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_terminal_cursor_sits_on_the_focused_field() {
+        let mut f = Form::new("add", "add")
+            .field("key", "ab")
+            .field("value", "");
+        // 60x7: rect is 52 wide at x 4, 5 tall at y 1; inner at (5, 2).
+        let at = |f: &Form| crate::cursor::cursor_of(60, 7, |fr| f.render(fr, fr.area()));
+        // ` key   [ab` -> cursor after `b`: inner x 5, label 8 cells, 2 chars.
+        assert_eq!(at(&f), Some((5 + 8 + 2, 2)));
+        f.handle_key(&key(KeyCode::Left));
+        assert_eq!(at(&f), Some((5 + 8 + 1, 2)));
+        f.handle_key(&key(KeyCode::Tab));
+        assert_eq!(at(&f), Some((5 + 8, 3)));
+        let mut m = Form::new("edit", "set").masked_field("value", "");
+        m.paste("abc");
+        // After the last `*`.
+        let text = draw(&m, 60, 6);
+        assert!(text.contains("[***"), "{text}");
+        assert_eq!(
+            crate::cursor::cursor_of(60, 6, |fr| m.render(fr, fr.area())),
+            Some((5 + 8 + 3, 2))
+        );
+        // No reversed fake cursor left.
+        let mut t = Terminal::new(TestBackend::new(60, 7)).unwrap();
+        t.draw(|fr| f.render(fr, fr.area())).unwrap();
+        let buf = t.backend().buffer();
+        assert!(
+            buf.content()
+                .iter()
+                .all(|c| !c.modifier.contains(ratatui::style::Modifier::REVERSED))
+        );
+        // A long value scrolls: the cursor stays inside the field.
+        let long = Form::new("edit", "set").field("value", &"x".repeat(200));
+        let (x, _) = crate::cursor::cursor_of(60, 6, |fr| long.render(fr, fr.area())).unwrap();
+        assert!(x < 4 + 52 - 2, "{x}");
     }
 
     #[test]

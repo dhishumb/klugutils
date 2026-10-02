@@ -424,6 +424,23 @@ decides what a paste means: single-line ones take
 `kludge_tab_api::paste_line` (first line), multi-line ones
 `paste_text`. Tests: `app::paste_tests`, `term::tests`.
 
+## The terminal cursor (`App::render`)
+
+Inputs place the real terminal cursor (`kludge_tab_api::place_cursor`
+and friends; see `kludge-tab-api`'s `cursor`) instead of painting a
+reversed cell. ratatui keeps the last position a draw sets, so
+`App::render` decides who may set it: the tab body renders inside
+`without_cursor(!tab_keys)` (off while chat or the inline terminal is
+focused, an overlay - search, profile picker, help, `~`, palette - is
+open, or the which-key sheet is up), chat and the inline terminal
+inside `without_cursor(!<focused> || overlay)`, and the overlays render
+last (search query / its F6 / F7 forms, palette query, help `/` query,
+`~` search). Chat places it after the input (the old `▏` glyph is
+gone); the inline terminal at the vt100 cursor while focused (tui-term's
+painted cursor hidden). Per session by construction: it is in each
+session's `WireBackend`. Tests: `app::cursor_tests` (editor insert ->
+chat -> palette -> back; an overlay with no input hides it).
+
 ## Command palette (`F4`)
 
 `End this session` (keymap action `session.end`) ends the session for

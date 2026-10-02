@@ -485,22 +485,26 @@ impl Detail {
             _ => return,
         };
         let q = sanitize(q, 0, width.saturating_sub(lead.len() + 1));
+        let row = Rect {
+            y: inner.y + h as u16,
+            height: 1,
+            ..inner
+        };
+        let col = lead.len() + Span::raw(q.as_str()).width();
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(lead, Style::default().fg(Color::LightMagenta)),
                 Span::raw(q.clone()),
-                Span::styled("_", Style::default().fg(Color::LightMagenta)),
+                // The terminal cursor's cell.
+                Span::raw(" "),
                 Span::styled(
                     sanitize(hint, 0, width.saturating_sub(lead.len() + q.len() + 1)),
                     Style::default().fg(Color::DarkGray),
                 ),
             ])),
-            Rect {
-                y: inner.y + h as u16,
-                height: 1,
-                ..inner
-            },
+            row,
         );
+        kludge_tab_api::place_cursor_at_col(frame, row, col);
     }
 }
 

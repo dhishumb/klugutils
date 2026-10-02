@@ -6,6 +6,50 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A real terminal cursor in every text input.** Inputs used to paint
+  a reversed cell (or a `_` / bar glyph); the terminal's own, blinking
+  cursor now sits where you type: form fields (masked ones after the
+  last `*`), chat, the search / palette / help / `~` queries, the
+  HTTP URL bar, header / param / multipart / auth / settings cells, the
+  name prompts, response filter and WebSocket input, Git stash message
+  and review search, Notes filters and prompts, Cloud filters, searches
+  and the export path, Files create / rename, the Settings filter, the
+  DB filters, the editor's `:` line and watch prompt, and the inline
+  terminal. Vim buffers (Editor, raw TOML / `.env`, Notes, commit / PR
+  body, HTTP body, Files inline edit) show it in insert mode and on
+  the `:` / `/` line (the modeline now shows the `/` pattern being
+  typed); normal and visual mode keep the block cell. Only what has the
+  keys shows one: the tab's cursor is off while chat, the terminal or
+  an overlay has them.
+
+### Fixed
+
+- **Paste in a vim buffer's normal mode lands after the cursor**, like
+  vim's `p`: on `CLOUD_USER=` with the cursor on `=` a paste now gives
+  `CLOUD_USER=value`, not `CLOUD_USERvalue=` (column 0 on an empty
+  line). The cursor ends on the last pasted character, and `u` undoes
+  the paste in one step - checked through raw TOML / `.env` mode, the
+  HTTP body editor and the Notes editor.
+- **Leftover `*.example` profiles are folded into their base, once.**
+  A 3.18.0 Bruno import created `sandbox.example` next to `sandbox`; on
+  the first server start the keys `sandbox` lacks are copied in (never
+  overwriting, secrets kept, a history version) and `sandbox.example`
+  is removed. The server log says `profiles: folded sandbox.example
+  into sandbox (+N http keys), removed`.
+
+### Changed
+
+- **Cloud says why it is not configured.** Instead of one generic
+  sentence, the "not configured" screen, the login status and `kludge
+  cloud check` name the case: the account fields (`CLOUD_USER` ...) are
+  set but `CLOUD_LOGIN_CMD` is empty (and what that command is), a key
+  id without its secret, or no `AWS_REGION` - and where the keys go
+  (the `[env]` part of the active app profile). Never a value.
+  `docs/guides/cloud.md` has a "home (static keys) vs work (login
+  command)" paragraph.
+
 ## [3.18.1] — 2026-10-01
 
 ### Upgrading

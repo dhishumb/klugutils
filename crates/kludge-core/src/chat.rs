@@ -913,16 +913,20 @@ impl ChatPane {
         } else {
             1
         };
+        let input: Span = view.input.clone().into();
+        let input_w = input.width() as u16;
         let prompt = Line::from(vec![
             Span::styled("> ", Style::default().fg(arrow_color).bold()),
-            view.input.clone().into(),
-            if focused {
-                Span::styled("▏", Style::default().fg(Color::LightMagenta))
-            } else {
-                Span::raw("")
-            },
+            input,
         ]);
-        frame.render_widget(Paragraph::new(prompt), layout[prompt_idx]);
+        let prompt_area = layout[prompt_idx];
+        frame.render_widget(Paragraph::new(prompt), prompt_area);
+        if focused {
+            // The terminal cursor after the typed text (the shell turns
+            // it off while an overlay has the keys).
+            let x = prompt_area.x.saturating_add(2).saturating_add(input_w);
+            kludge_tab_api::place_cursor(frame, prompt_area, x, prompt_area.y);
+        }
     }
 
     /// "Thinking..." line shown while an agent turn is in flight but no

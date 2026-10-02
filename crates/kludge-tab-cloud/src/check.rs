@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::Backends;
 use crate::auth::command::rfc3339;
-use crate::auth::{AuthError, CloudEnv, CredCache, CredKind, Creds, SOURCE_KEYS, source_for};
+use crate::auth::{
+    AuthError, CloudEnv, CredCache, CredKind, Creds, not_configured_reason, source_for,
+};
 use crate::aws::Access;
 use crate::connections::{self, PROFILE_CONN, ValkeyConn};
 use crate::valkey;
@@ -223,9 +225,7 @@ pub async fn run_with(
         None => {
             lines.push(Line {
                 what: "credentials".into(),
-                status: Status::Skip(format!(
-                    "not configured (set {SOURCE_KEYS}, and AWS_REGION)"
-                )),
+                status: Status::Skip(not_configured_reason(env)),
                 took: None,
             });
             None
@@ -466,7 +466,7 @@ mod tests {
             SystemTime::now(),
         ));
         let t = untimed(&r.render());
-        assert!(t.contains("credentials  skip: not configured (set AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (static keys) or CLOUD_LOGIN_CMD"), "{t}");
+        assert!(t.contains("credentials  skip: not configured: set AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (static keys) or CLOUD_LOGIN_CMD"), "{t}");
         assert!(
             t.contains("s3           skip: no AWS credentials in the profile"),
             "{t}"

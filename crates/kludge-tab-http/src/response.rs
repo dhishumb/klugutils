@@ -427,18 +427,17 @@ impl HttpTab {
                 height: 1,
                 ..inner
             };
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("filter ", Style::default().fg(Color::LightMagenta)),
-                    Span::raw(q.clone()),
-                    Span::styled("_", Style::default().fg(Color::LightMagenta)),
-                    Span::styled(
-                        "  Enter apply (. = all) | Esc cancel",
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ])),
-                r,
-            );
+            let line = Line::from(vec![
+                Span::styled("filter ", Style::default().fg(Color::LightMagenta)),
+                Span::raw(q.clone()),
+                kludge_tab_api::cursor_mark(),
+                Span::styled(
+                    "  Enter apply (. = all) | Esc cancel",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]);
+            kludge_tab_api::place_cursor_at_mark(frame, r, std::slice::from_ref(&line), false);
+            frame.render_widget(Paragraph::new(line), r);
         }
         if let Some(q) = &v.input {
             let r = Rect {
@@ -446,18 +445,17 @@ impl HttpTab {
                 height: 1,
                 ..inner
             };
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("/", Style::default().fg(Color::LightMagenta)),
-                    Span::raw(q.clone()),
-                    Span::styled("_", Style::default().fg(Color::LightMagenta)),
-                    Span::styled(
-                        "  Enter search | Esc cancel",
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ])),
-                r,
-            );
+            let line = Line::from(vec![
+                Span::styled("/", Style::default().fg(Color::LightMagenta)),
+                Span::raw(q.clone()),
+                kludge_tab_api::cursor_mark(),
+                Span::styled(
+                    "  Enter search | Esc cancel",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]);
+            kludge_tab_api::place_cursor_at_mark(frame, r, std::slice::from_ref(&line), false);
+            frame.render_widget(Paragraph::new(line), r);
         }
     }
 

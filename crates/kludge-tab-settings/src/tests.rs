@@ -1295,3 +1295,91 @@ fn a_terminal_paste_merges_on_the_grid_and_lands_whole_in_raw_mode() {
     let text = buffer.text();
     assert!(text.contains("RAW_A=1\nRAW_B=2\n"), "{text}");
 }
+
+fn raw_text(f: &Fx) -> String {
+    match &f.tab.mode {
+        Mode::Raw { buffer } | Mode::EnvRaw { buffer, .. } => buffer.text(),
+        _ => panic!("not in a raw mode"),
+    }
+}
+
+/// A terminal paste in raw `.env` mode undoes with `u`: the host hands
+/// `u` to the buffer (the grid's `u` is history) and the paste is one
+/// undo step.
+#[test]
+fn a_paste_in_raw_env_mode_undoes_with_u() {
+    let mut f = env_fx();
+    keys(&mut f.tab, "R");
+    settle(&mut f.tab);
+    let before = raw_text(&f);
+    f.tab.handle_event(&Event::Paste("value".into()));
+    assert_ne!(raw_text(&f), before, "the paste landed");
+    keys(&mut f.tab, "u");
+    assert_eq!(raw_text(&f), before, "u undid the paste");
+    assert!(matches!(f.tab.mode, Mode::EnvRaw { .. }), "still raw");
+    // And from insert mode too: Esc, then u.
+    keys(&mut f.tab, "A");
+    f.tab.handle_event(&Event::Paste("tail".into()));
+    keys(&mut f.tab, "\x1bu");
+    assert_eq!(raw_text(&f), before);
+}
+
+/// The same through raw TOML mode.
+#[test]
+fn a_paste_in_raw_toml_mode_undoes_with_u() {
+    let mut f = fx(Some(DOC));
+    keys(&mut f.tab, "R");
+    let before = raw_text(&f);
+    f.tab.handle_event(&Event::Paste("# pasted\n".into()));
+    assert!(raw_text(&f).contains("# pasted"));
+    keys(&mut f.tab, "u");
+    assert_eq!(raw_text(&f), before);
+}
+
+/// The real terminal cursor: none on the grid (nothing typed), in the
+/// focused field of a form popup, on the typed cell in raw insert mode,
+/// and none again in raw normal mode (edtui's block cell stands in).
+#[test]
+fn the_terminal_cursor_follows_what_is_typed() {
+    let cur =
+        |f: &mut Fx| kludge_tab_api::cursor::cursor_of(100, 30, |fr| f.tab.render(fr, fr.area()));
+    let mut f = fx(Some(DOC));
+    assert_eq!(cur(&mut f), None, "the grid shows no cursor");
+    // `/` filter: after the typed text.
+    keys(&mut f.tab, "/ab");
+    let (x, y) = cur(&mut f).expect("filter cursor");
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|fr| f.tab.render(fr, fr.area())).unwrap();
+    let buf = term.backend().buffer().clone();
+    assert_eq!(buf[(x - 1, y)].symbol(), "b", "right after `ab`");
+    keys(&mut f.tab, "\x1b\x1b");
+    // A form popup (`a`: add a property): the cursor is in its field.
+    keys(&mut f.tab, "a");
+    assert!(matches!(f.tab.mode, Mode::Form { .. }), "a opens the form");
+    let (x, y) = cur(&mut f).expect("form cursor");
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|fr| f.tab.render(fr, fr.area())).unwrap();
+    let buf = term.backend().buffer().clone();
+    let row: String = (0..100).map(|i| buf[(i, y)].symbol()).collect();
+    assert!(row.contains('['), "on a field row: {row}");
+    assert_eq!(
+        buf[(x - 1, y)].symbol(),
+        "[",
+        "an empty field: just inside `[`"
+    );
+    keys(&mut f.tab, "\x1b");
+    // Raw mode: normal has no terminal cursor, insert has one.
+    keys(&mut f.tab, "R");
+    assert_eq!(cur(&mut f), None, "normal mode keeps the block cell");
+    keys(&mut f.tab, "ixy");
+    let (x, y) = cur(&mut f).expect("insert cursor");
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|fr| f.tab.render(fr, fr.area())).unwrap();
+    let buf = term.backend().buffer().clone();
+    assert_eq!(buf[(x - 1, y)].symbol(), "y", "after the typed `xy`");
+    // The shell suppressing the cursor (chat focused) hides it.
+    let hidden = kludge_tab_api::cursor::cursor_of(100, 30, |fr| {
+        kludge_tab_api::without_cursor(true, || f.tab.render(fr, fr.area()))
+    });
+    assert_eq!(hidden, None);
+}

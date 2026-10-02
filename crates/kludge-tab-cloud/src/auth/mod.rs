@@ -333,6 +333,58 @@ pub fn source_in(env: &CloudEnv, cwd: &std::path::Path) -> Option<Arc<dyn Creden
 pub const SOURCE_KEYS: &str =
     "AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (static keys) or CLOUD_LOGIN_CMD (a login command)";
 
+/// The account fields a login command template fills (`{user}` ...).
+const ACCOUNT_KEYS: &[&str] = &[
+    "CLOUD_USER",
+    "CLOUD_PASSWORD",
+    "CLOUD_ROLE",
+    "CLOUD_ACCOUNT",
+];
+
+/// Where the keys go, appended to every [`not_configured_reason`].
+const WHERE_KEYS_GO: &str =
+    "(keys go in the [env] part of the active app profile; [http] is read too)";
+
+/// Why `env` can't reach AWS, naming the case: account fields without
+/// `CLOUD_LOGIN_CMD`, a key id without its secret, no region, or nothing
+/// set at all ([`SOURCE_KEYS`]). Names keys, never values. Empty when
+/// nothing is missing. Used by the Cloud tab's status and "not
+/// configured" screen and by `kludge cloud check`.
+pub fn not_configured_reason(env: &CloudEnv) -> String {
+    let set = |k: &str| env.get(k).is_some();
+    let key_id = set("AWS_ACCESS_KEY_ID");
+    let login = set(command::LOGIN_CMD);
+    let account: Vec<&str> = ACCOUNT_KEYS.iter().copied().filter(|k| set(k)).collect();
+    let no_region = env.region().is_none();
+    let reason = if !key_id && !login && account.is_empty() {
+        return format!("not configured: set {SOURCE_KEYS}, and AWS_REGION {WHERE_KEYS_GO}");
+    } else if !key_id && !login {
+        format!(
+            "{} {} set but CLOUD_LOGIN_CMD is empty: set it to the command that prints \
+             AWS credential-process JSON ({{user}} {{password}} {{region}} {{role}} \
+             {{account}} are filled in), or set AWS_ACCESS_KEY_ID + \
+             AWS_SECRET_ACCESS_KEY to use static keys",
+            account.join("/"),
+            if account.len() == 1 { "is" } else { "are" }
+        )
+    } else if key_id && !set("AWS_SECRET_ACCESS_KEY") {
+        "AWS_ACCESS_KEY_ID is set but AWS_SECRET_ACCESS_KEY is empty: set it too \
+         (static keys), or clear AWS_ACCESS_KEY_ID to use CLOUD_LOGIN_CMD"
+            .to_string()
+    } else if no_region {
+        return format!("AWS_REGION is empty: set it (e.g. us-east-1) {WHERE_KEYS_GO}");
+    } else {
+        return String::new();
+    };
+    // The first gap is named; a missing region rides along.
+    let region = if no_region {
+        "; AWS_REGION is empty too"
+    } else {
+        ""
+    };
+    format!("{reason}{region} {WHERE_KEYS_GO}")
+}
+
 /// Refresh credentials this long before they expire.
 pub const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 
@@ -505,6 +557,107 @@ impl CredCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ce(env: &[(&str, &str)], http: &[(&str, &str)]) -> CloudEnv {
+        let v = |p: &[(&str, &str)]| {
+            p.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<Vec<_>>()
+        };
+        CloudEnv::new("work", v(env), v(http))
+    }
+
+    /// Each "not configured" case names itself, in ASCII, never a value.
+    #[test]
+    fn not_configured_reason_names_the_case() {
+        let ascii = |s: &str| s.is_ascii() && !s.contains("hunter2") && !s.contains("AKIA9");
+        let tail = "(keys go in the [env] part of the active app profile; [http] is read too)";
+
+        // Account fields, no login command, no static keys.
+        let r = not_configured_reason(&ce(
+            &[
+                ("CLOUD_USER", "me"),
+                ("CLOUD_PASSWORD", "hunter2"),
+                ("CLOUD_ROLE", "dev"),
+                ("CLOUD_ACCOUNT", "123"),
+                ("AWS_REGION", "us-east-1"),
+            ],
+            &[],
+        ));
+        assert_eq!(
+            r,
+            format!(
+                "CLOUD_USER/CLOUD_PASSWORD/CLOUD_ROLE/CLOUD_ACCOUNT are set but CLOUD_LOGIN_CMD \
+                 is empty: set it to the command that prints AWS credential-process JSON \
+                 ({{user}} {{password}} {{region}} {{role}} {{account}} are filled in), or set \
+                 AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY to use static keys {tail}"
+            )
+        );
+        assert!(ascii(&r));
+        // One field, from the http part, and no region.
+        let r = not_configured_reason(&ce(&[], &[("CLOUD_USER", "me")]));
+        assert!(
+            r.starts_with("CLOUD_USER is set but CLOUD_LOGIN_CMD is empty"),
+            "{r}"
+        );
+        assert!(r.contains("; AWS_REGION is empty too"), "{r}");
+
+        // A key id without its secret.
+        let r = not_configured_reason(&ce(
+            &[("AWS_ACCESS_KEY_ID", "AKIA9"), ("AWS_REGION", "eu-west-1")],
+            &[],
+        ));
+        assert_eq!(
+            r,
+            format!(
+                "AWS_ACCESS_KEY_ID is set but AWS_SECRET_ACCESS_KEY is empty: set it too \
+                 (static keys), or clear AWS_ACCESS_KEY_ID to use CLOUD_LOGIN_CMD {tail}"
+            )
+        );
+        assert!(ascii(&r));
+
+        // Credentials present, no region.
+        for env in [
+            ce(
+                &[
+                    ("AWS_ACCESS_KEY_ID", "AKIA9"),
+                    ("AWS_SECRET_ACCESS_KEY", "hunter2"),
+                ],
+                &[],
+            ),
+            ce(
+                &[("CLOUD_LOGIN_CMD", "login {user}"), ("CLOUD_USER", "me")],
+                &[],
+            ),
+        ] {
+            let r = not_configured_reason(&env);
+            assert_eq!(
+                r,
+                format!("AWS_REGION is empty: set it (e.g. us-east-1) {tail}")
+            );
+            assert!(ascii(&r));
+        }
+
+        // Nothing set: the old sentence.
+        let r = not_configured_reason(&ce(&[("AWS_ACCESS_KEY_ID", "  ")], &[]));
+        assert_eq!(
+            r,
+            format!("not configured: set {SOURCE_KEYS}, and AWS_REGION {tail}")
+        );
+
+        // Configured: nothing to say.
+        assert_eq!(
+            not_configured_reason(&ce(
+                &[
+                    ("AWS_ACCESS_KEY_ID", "AKIA9"),
+                    ("AWS_SECRET_ACCESS_KEY", "hunter2"),
+                    ("AWS_REGION", "us-east-1"),
+                ],
+                &[],
+            )),
+            ""
+        );
+    }
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -702,8 +855,9 @@ mod tests {
         );
         assert_eq!(
             rt.block_on(StaticKeys.credentials(&none)).unwrap_err(),
-            AuthError::NotConfigured("set AWS_SECRET_ACCESS_KEY, AWS_REGION in the profile".into())
+            AuthError::NotConfigured(not_configured_reason(&none))
         );
+        assert!(not_configured_reason(&none).contains("AWS_REGION is empty too"));
         assert!(source_for(&p).is_some_and(|s| s.name() == "static"));
         // CLOUD_USER alone is no source any more: CLOUD_LOGIN_CMD is.
         assert!(source_for(&env("dev", "x")).is_none());

@@ -128,7 +128,16 @@ go; one `profiles: merged `QA` into `qa` (N key(s) filled in)` line
 each; nothing on an all-lowercase store) + `seed_defaults()` (the five
 profiles, `EnvProfile::new_seeded`: the empty `CLOUD_SEED_KEYS` in
 `env`, only while the table is empty; it also sets the `cloud_keys_v1`
-marker) + `seed_cloud_keys()` (once, `env/meta` `cloud_keys_v1`: every
+marker) + `fold_example_profiles()` (once, `env/meta`
+`example_profiles_folded_v1`: every profile whose name has a
+`template_base` - `sandbox.example` / `-example` / `_example`, any case,
+the rows a v3.18.0 Bruno import made - folds into its base: the base
+(created `new_seeded` when missing) gets each `http` key it lacks, empty
+values included, secrets as stored, nothing overwritten, saved as a
+real history version, then the template profile is `remove`d; logs
+`profiles: folded sandbox.example into sandbox (+N http keys), removed`;
+a base that is not a valid profile name leaves the row and logs `left
+<name> alone: ...`) + `seed_cloud_keys()` (once, `env/meta` `cloud_keys_v1`: every
 profile gets the seeded keys it lacks, empty, values never touched, not
 a history version; a key deleted later stays deleted) +
 `unseed_valkey_url()` (once, `env/meta` `valkey_url_unseeded_v1`: an

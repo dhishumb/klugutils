@@ -1999,7 +1999,12 @@ impl Tab for SettingsTab {
                     .border_style(Style::default().fg(Color::Cyan));
                 let inner = block.inner(r);
                 frame.render_widget(block, r);
-                frame.render_widget(Paragraph::new(format!("{input}_")), inner);
+                frame.render_widget(Paragraph::new(input.as_str()), inner);
+                kludge_tab_api::place_cursor_at_col(
+                    frame,
+                    inner,
+                    Span::raw(input.as_str()).width(),
+                );
                 Mode::Filter { input }
             }
             Mode::Confirm { kind, msg } => {

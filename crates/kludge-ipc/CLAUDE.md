@@ -78,7 +78,12 @@ unknown name, e.g. a slim build, does nothing).
   `ClientSettings`, plus `PROTOCOL_VERSION`.
 - **`cell`** — `WireCell` / `WireColor`, the wire form of a ratatui cell.
 - **`codec`** — `u32` length prefix + bincode body.
-- **`backend`** — `WireBackend`, the server-side ratatui backend.
+- **`backend`** — `WireBackend`, the server-side ratatui backend. The
+  `Frame` it sends carries the cursor (`cursor`, `cursor_visible`: what
+  ratatui's `draw` set - hidden when no input placed it); a draw that
+  changes no cell but moves or hides the cursor (a `Left` in an input)
+  still sends one cells-less frame, once (`sent_cursor`, reset by
+  `clear`). The client blits the cursor only while `cursor_visible`.
 - **`glyphs`** — `GlyphWidths`, the probe's pure halves
   (`build_probe_bytes` / `parse_cpr_replies` / `classify`) and
   `NormalizingBackend`.

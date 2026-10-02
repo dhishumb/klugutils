@@ -3528,7 +3528,11 @@ impl EditorTab {
         } else {
             Line::raw("")
         };
+        let line_w = line.width() as u16;
         frame.render_widget(Paragraph::new(line), area);
+        if self.command.is_some() {
+            kludge_tab_api::place_cursor(frame, area, area.x.saturating_add(line_w), area.y);
+        }
     }
 }
 
@@ -5383,9 +5387,12 @@ impl EditorTab {
                 Span::styled(label, Style::default().fg(Color::Black).bg(Color::LightCyan).bold()),
                 Span::raw(" "),
                 Span::styled(prompt.buf.clone(), Style::default().fg(Color::White).bold()),
-                Span::styled("_", Style::default().fg(Color::LightCyan).bold()),
             ]);
+            let line_w = line.width() as u16;
             frame.render_widget(Paragraph::new(line), inner);
+            if self.dap_pane_focus == DapPaneFocus::Watches {
+                kludge_tab_api::place_cursor(frame, inner, inner.x.saturating_add(line_w), inner.y);
+            }
             return;
         }
 
