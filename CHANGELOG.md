@@ -6,6 +6,15 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.21.0] — 2026-10-02
+
+### Upgrading
+
+`git pull && git checkout v3.21.0 && ./scripts/install.sh --upgrade`. Stored
+Valkey connections keep working: URL-style rows are read into the new
+fields and rewritten on their next save. An `[aws]` connection is now
+always TLS. The default connection timeout is 5 s (was 15 s).
+
 ### Changed
 
 - **Cloud: Valkey connections are entered field by field**, like the
