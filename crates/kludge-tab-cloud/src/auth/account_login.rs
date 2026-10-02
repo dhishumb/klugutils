@@ -1,8 +1,8 @@
 //! The account login: profile inputs exchanged for temporary IAM
-//! credentials through a [`TokenExchange`]. The one exchange today is
+//! credentials through a [`TokenExchange`]:
 //! [`super::command::CommandExchange`] (`CLOUD_LOGIN_CMD`, the AWS
-//! credential-process contract); the trait stays so an HTTP exchange
-//! can be added beside it. The per-profile cache with expiry and
+//! credential-process contract) or [`super::ping::PingSamlExchange`]
+//! (`CLOUD_LOGIN_URL`, PingFederate + `AssumeRoleWithSAML`). The per-profile cache with expiry and
 //! refresh-before-use is [`super::CredCache`].
 
 use std::sync::Arc;
@@ -15,6 +15,10 @@ use super::{AuthError, BoxFut, CloudEnv, CredentialSource, Creds, sigv4};
 pub trait TokenExchange: Send + Sync {
     /// What the status row and `kludge cloud check` call it.
     fn name(&self) -> &'static str;
+    /// What `kludge cloud check` prints for it (default: the name).
+    fn label(&self) -> String {
+        self.name().to_string()
+    }
     /// The profile keys the result depends on (the cache key).
     fn inputs(&self) -> &'static [&'static str];
     /// What it runs, for the status row's `logging in (..)...`.
@@ -56,6 +60,10 @@ impl AccountLogin {
 impl CredentialSource for AccountLogin {
     fn name(&self) -> &'static str {
         self.exchange.name()
+    }
+
+    fn label(&self) -> String {
+        self.exchange.label()
     }
 
     fn inputs(&self) -> &'static [&'static str] {

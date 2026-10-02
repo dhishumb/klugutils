@@ -32,12 +32,16 @@ lancedb). Deps: `serde`, `serde_json` (cookies are opaque JSON),
   `EnvProfile::new` normalizes; `kludge-storage`'s `EnvStore` normalizes
   every name it is given; the profile grid's `n` / `C` forms emit
   lowercase.
-- **Cloud keys.** `CLOUD_SEED_KEYS` = `AWS_REGION CLOUD_USER
-  CLOUD_PASSWORD CLOUD_ROLE CLOUD_ACCOUNT CLOUD_LOGIN_CMD` (no Valkey
-  key since v3.18.x: Valkey connections are the Cloud tab's).
+- **Cloud keys.** `CLOUD_SEED_KEYS` = `AWS_REGION CLOUD_LOGIN_URL
+  CLOUD_USER CLOUD_PASSWORD CLOUD_ROLE CLOUD_ACCOUNT CLOUD_LOGIN_CMD`
+  (7; no Valkey key since v3.18.x: Valkey connections are the Cloud
+  tab's; `CLOUD_LOGIN_URL` since the in-crate Ping login).
   `EnvProfile::new_seeded(name)` = `new` + `ensure_cloud_keys()`, which
   adds each one missing from both parts to `env`, empty (the password
-  one secret by `is_secret_key`), and returns how many. The seed, the
+  one secret by `is_secret_key`), and returns how many;
+  `ensure_keys(keys)` is the same for a subset (a later seed generation:
+  `kludge-storage`'s `seed_cloud_keys` gives a store that already ran
+  `cloud_keys_v1` only `CLOUD_LOGIN_URL`, once, marked `cloud_keys_v2`). The seed, the
   editors' `n` and `C` (clone: the keys it lacks), CLI-created profiles
   and Bruno-created ones use it.
 - **Text.** `parse_dotenv` (markers are comments), `parse_sections(text,

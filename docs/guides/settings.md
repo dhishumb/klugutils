@@ -217,7 +217,7 @@ saves, with history (`u`) like a document.
 
 `n` and `C` names are lowercase (profile names are case-insensitive),
 and a new or cloned profile gets the empty cloud keys in `[env]`
-(`AWS_REGION`, `CLOUD_USER`, `CLOUD_PASSWORD`, `CLOUD_ROLE`,
+(`AWS_REGION`, `CLOUD_LOGIN_URL`, `CLOUD_USER`, `CLOUD_PASSWORD`, `CLOUD_ROLE`,
 `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD`; Valkey connections are added in the
 Cloud tab, not here). The Cloud tab's `e`
 on a "not configured" screen opens the profile here, on its grid.

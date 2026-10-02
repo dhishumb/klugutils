@@ -289,7 +289,7 @@ fn not_configured_says_which_case() {
     let s = screen(&mut t);
     assert!(
         s.contains("CLOUD_USER/CLOUD_PASSWORD/CLOUD_ROLE/CLOUD_ACCOUNT are set but")
-            && s.contains("CLOUD_LOGIN_CMD is empty")
+            && s.contains("set CLOUD_LOGIN_URL (your Ping SSO URL) or CLOUD_LOGIN_CMD")
             && s.contains("[env] part of the active app profile"),
         "{s}"
     );
@@ -338,6 +338,7 @@ fn not_configured_names_the_keys() {
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "CLOUD_LOGIN_CMD",
+        "CLOUD_LOGIN_URL",
         "CLOUD_USER",
         "CLOUD_PASSWORD",
         "CLOUD_ROLE",
@@ -347,7 +348,7 @@ fn not_configured_names_the_keys() {
         assert!(s.contains(k), "{k}:\n{s}");
     }
     assert!(
-        s.contains("not configured: set AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY"),
+        s.contains("not configured: set CLOUD_LOGIN_URL (your Ping SSO URL)"),
         "{s}"
     );
     press(&mut t, KeyCode::Char('3'));

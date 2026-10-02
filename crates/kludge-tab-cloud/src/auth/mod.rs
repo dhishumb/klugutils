@@ -8,13 +8,17 @@
 //! `AWS_SESSION_TOKEN`) -> [`StaticKeys`], or a login command
 //! (`CLOUD_LOGIN_CMD`, the AWS credential-process contract, filled from
 //! `CLOUD_USER` / `CLOUD_PASSWORD` / `CLOUD_ROLE` / `CLOUD_ACCOUNT`) ->
-//! [`AccountLogin`] over [`CommandExchange`]. Credentials are never on
+//! [`AccountLogin`] over [`CommandExchange`], or a Ping SSO URL
+//! (`CLOUD_LOGIN_URL`, with the same four fields) -> [`AccountLogin`]
+//! over [`PingSamlExchange`]. Credentials are never on
 //! screen (`Debug` is redacted); generated (temporary) ones are kept in
 //! the store until they expire ([`store::CredStore`], `cloud/creds`), so
 //! every session and a restart reuse one login.
 
 pub mod account_login;
 pub mod command;
+pub mod ping;
+pub mod saml;
 pub mod sigv4;
 pub mod static_keys;
 pub mod store;
@@ -28,6 +32,7 @@ use std::time::{Duration, SystemTime};
 
 pub use account_login::{AccountLogin, TokenExchange};
 pub use command::CommandExchange;
+pub use ping::PingSamlExchange;
 pub use static_keys::StaticKeys;
 pub use store::CredStore;
 
@@ -42,12 +47,14 @@ pub const PROFILE_KEYS: &[&str] = &[
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
+    "CLOUD_LOGIN_URL",
     "CLOUD_LOGIN_CMD",
     "CLOUD_USER",
     "CLOUD_PASSWORD",
     "CLOUD_ROLE",
     "CLOUD_ACCOUNT",
     "CLOUD_TOKEN_TTL_MIN",
+    "STS_ENDPOINT",
     "VALKEY_URL",
     "VALKEY_HOST",
     "VALKEY_PORT",
@@ -287,8 +294,13 @@ impl fmt::Display for AuthError {
 
 /// Turns a profile's variables into AWS credentials.
 pub trait CredentialSource: Send + Sync {
-    /// `static` / `login command`, for the status row.
+    /// `static` / `login command` / `ping`, for the status row.
     fn name(&self) -> &'static str;
+    /// What `kludge cloud check` prints for it: the name, or more
+    /// (`ping (CLOUD_LOGIN_URL)`).
+    fn label(&self) -> String {
+        self.name().to_string()
+    }
     /// What a login runs, for the status row's `logging in (..)...`:
     /// `None` for a source that does no login (static keys).
     fn origin(&self) -> Option<&'static str> {
@@ -306,13 +318,16 @@ pub trait CredentialSource: Send + Sync {
 }
 
 /// The source `env` calls for: static keys when `AWS_ACCESS_KEY_ID` is
-/// set, else the login command when `CLOUD_LOGIN_CMD` is, else none
+/// set, else the login command when `CLOUD_LOGIN_CMD` is (an explicit
+/// override), else the Ping login when `CLOUD_LOGIN_URL` is, else none
 /// (the caller names [`SOURCE_KEYS`]).
 pub fn source_for(env: &CloudEnv) -> Option<Arc<dyn CredentialSource>> {
     if env.get("AWS_ACCESS_KEY_ID").is_some() {
         Some(Arc::new(StaticKeys))
     } else if env.get(command::LOGIN_CMD).is_some() {
         Some(Arc::new(AccountLogin::new()))
+    } else if env.get(ping::LOGIN_URL).is_some() {
+        Some(Arc::new(PingSamlExchange::source()))
     } else {
         None
     }
@@ -330,8 +345,9 @@ pub fn source_in(env: &CloudEnv, cwd: &std::path::Path) -> Option<Arc<dyn Creden
 }
 
 /// What to set when [`source_for`] finds no source.
-pub const SOURCE_KEYS: &str =
-    "AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (static keys) or CLOUD_LOGIN_CMD (a login command)";
+pub const SOURCE_KEYS: &str = "CLOUD_LOGIN_URL (your Ping SSO URL) + CLOUD_USER + \
+     CLOUD_PASSWORD, or CLOUD_LOGIN_CMD (a login command), or AWS_ACCESS_KEY_ID + \
+     AWS_SECRET_ACCESS_KEY (static keys)";
 
 /// The account fields a login command template fills (`{user}` ...).
 const ACCOUNT_KEYS: &[&str] = &[
@@ -345,8 +361,9 @@ const ACCOUNT_KEYS: &[&str] = &[
 const WHERE_KEYS_GO: &str =
     "(keys go in the [env] part of the active app profile; [http] is read too)";
 
-/// Why `env` can't reach AWS, naming the case: account fields without
-/// `CLOUD_LOGIN_CMD`, a key id without its secret, no region, or nothing
+/// Why `env` can't reach AWS, naming the case: account fields without a
+/// login (`CLOUD_LOGIN_URL` / `CLOUD_LOGIN_CMD`), a Ping URL without its
+/// user or password, a key id without its secret, no region, or nothing
 /// set at all ([`SOURCE_KEYS`]). Names keys, never values. Empty when
 /// nothing is missing. Used by the Cloud tab's status and "not
 /// configured" screen and by `kludge cloud check`.
@@ -354,23 +371,35 @@ pub fn not_configured_reason(env: &CloudEnv) -> String {
     let set = |k: &str| env.get(k).is_some();
     let key_id = set("AWS_ACCESS_KEY_ID");
     let login = set(command::LOGIN_CMD);
+    let url = set(ping::LOGIN_URL);
     let account: Vec<&str> = ACCOUNT_KEYS.iter().copied().filter(|k| set(k)).collect();
     let no_region = env.region().is_none();
-    let reason = if !key_id && !login && account.is_empty() {
+    let ping_missing = env.missing(&["CLOUD_USER", "CLOUD_PASSWORD"]);
+    let reason = if !key_id && !login && !url && account.is_empty() {
         return format!("not configured: set {SOURCE_KEYS}, and AWS_REGION {WHERE_KEYS_GO}");
-    } else if !key_id && !login {
+    } else if !key_id && !login && !url {
         format!(
-            "{} {} set but CLOUD_LOGIN_CMD is empty: set it to the command that prints \
-             AWS credential-process JSON ({{user}} {{password}} {{region}} {{role}} \
-             {{account}} are filled in), or set AWS_ACCESS_KEY_ID + \
-             AWS_SECRET_ACCESS_KEY to use static keys",
+            "{} {} set but no login is: set CLOUD_LOGIN_URL (your Ping SSO URL) or \
+             CLOUD_LOGIN_CMD (a login command), or AWS_ACCESS_KEY_ID + \
+             AWS_SECRET_ACCESS_KEY for static keys",
             account.join("/"),
             if account.len() == 1 { "is" } else { "are" }
         )
     } else if key_id && !set("AWS_SECRET_ACCESS_KEY") {
         "AWS_ACCESS_KEY_ID is set but AWS_SECRET_ACCESS_KEY is empty: set it too \
-         (static keys), or clear AWS_ACCESS_KEY_ID to use CLOUD_LOGIN_CMD"
+         (static keys), or clear AWS_ACCESS_KEY_ID to use CLOUD_LOGIN_URL or CLOUD_LOGIN_CMD"
             .to_string()
+    } else if !key_id && !login && !ping_missing.is_empty() {
+        format!(
+            "CLOUD_LOGIN_URL is set but {} {} empty: set {} (your Ping login)",
+            ping_missing.join(" and "),
+            if ping_missing.len() == 1 { "is" } else { "are" },
+            if ping_missing.len() == 1 {
+                "it"
+            } else {
+                "them"
+            }
+        )
     } else if no_region {
         return format!("AWS_REGION is empty: set it (e.g. us-east-1) {WHERE_KEYS_GO}");
     } else {
@@ -587,20 +616,55 @@ mod tests {
         assert_eq!(
             r,
             format!(
-                "CLOUD_USER/CLOUD_PASSWORD/CLOUD_ROLE/CLOUD_ACCOUNT are set but CLOUD_LOGIN_CMD \
-                 is empty: set it to the command that prints AWS credential-process JSON \
-                 ({{user}} {{password}} {{region}} {{role}} {{account}} are filled in), or set \
-                 AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY to use static keys {tail}"
+                "CLOUD_USER/CLOUD_PASSWORD/CLOUD_ROLE/CLOUD_ACCOUNT are set but no login is: \
+                 set CLOUD_LOGIN_URL (your Ping SSO URL) or CLOUD_LOGIN_CMD (a login command), \
+                 or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY for static keys {tail}"
             )
         );
         assert!(ascii(&r));
         // One field, from the http part, and no region.
         let r = not_configured_reason(&ce(&[], &[("CLOUD_USER", "me")]));
-        assert!(
-            r.starts_with("CLOUD_USER is set but CLOUD_LOGIN_CMD is empty"),
-            "{r}"
-        );
+        assert!(r.starts_with("CLOUD_USER is set but no login is"), "{r}");
         assert!(r.contains("; AWS_REGION is empty too"), "{r}");
+
+        // A Ping URL without its user / password.
+        let r = not_configured_reason(&ce(
+            &[
+                ("CLOUD_LOGIN_URL", "https://sso.example/idp"),
+                ("CLOUD_USER", "me"),
+                ("AWS_REGION", "us-east-1"),
+            ],
+            &[],
+        ));
+        assert_eq!(
+            r,
+            format!(
+                "CLOUD_LOGIN_URL is set but CLOUD_PASSWORD is empty: set it (your Ping login) \
+                 {tail}"
+            )
+        );
+        let r = not_configured_reason(&ce(&[("CLOUD_LOGIN_URL", "https://sso.example")], &[]));
+        assert_eq!(
+            r,
+            format!(
+                "CLOUD_LOGIN_URL is set but CLOUD_USER and CLOUD_PASSWORD are empty: set them \
+                 (your Ping login); AWS_REGION is empty too {tail}"
+            )
+        );
+        assert!(ascii(&r));
+        // Complete: nothing to say.
+        assert_eq!(
+            not_configured_reason(&ce(
+                &[
+                    ("CLOUD_LOGIN_URL", "https://sso.example"),
+                    ("CLOUD_USER", "me"),
+                    ("CLOUD_PASSWORD", "hunter2"),
+                    ("AWS_REGION", "us-east-1"),
+                ],
+                &[],
+            )),
+            ""
+        );
 
         // A key id without its secret.
         let r = not_configured_reason(&ce(
@@ -611,7 +675,8 @@ mod tests {
             r,
             format!(
                 "AWS_ACCESS_KEY_ID is set but AWS_SECRET_ACCESS_KEY is empty: set it too \
-                 (static keys), or clear AWS_ACCESS_KEY_ID to use CLOUD_LOGIN_CMD {tail}"
+                 (static keys), or clear AWS_ACCESS_KEY_ID to use CLOUD_LOGIN_URL or \
+                 CLOUD_LOGIN_CMD {tail}"
             )
         );
         assert!(ascii(&r));
@@ -865,6 +930,50 @@ mod tests {
         cmd.env
             .push(("CLOUD_LOGIN_CMD".into(), "login {user}".into()));
         assert!(source_for(&cmd).is_some_and(|s| s.name() == "login command"));
+        // A Ping URL alone is the Ping login; a login command overrides
+        // it; static keys win over both.
+        let mut ping = env("dev", "x");
+        ping.env
+            .push(("CLOUD_LOGIN_URL".into(), "https://sso.example/idp".into()));
+        let src = source_for(&ping).unwrap();
+        assert_eq!(
+            (src.name(), src.label(), src.origin()),
+            (
+                "ping",
+                "ping (CLOUD_LOGIN_URL)".to_string(),
+                Some("CLOUD_LOGIN_URL")
+            )
+        );
+        assert_eq!(
+            src.inputs(),
+            [
+                "CLOUD_LOGIN_URL",
+                "CLOUD_USER",
+                "CLOUD_PASSWORD",
+                "AWS_REGION",
+                "AWS_DEFAULT_REGION",
+                "CLOUD_ROLE",
+                "CLOUD_ACCOUNT",
+                "CLOUD_TOKEN_TTL_MIN",
+                "STS_ENDPOINT",
+            ]
+        );
+        // The URL is in the cache key: another IdP is another login.
+        let mut other = ping.clone();
+        other
+            .env
+            .push(("CLOUD_LOGIN_URL".into(), "https://sso2.example/idp".into()));
+        assert_ne!(src.fingerprint(&ping), src.fingerprint(&other));
+        assert!(source_in(&ping, std::path::Path::new("/")).is_some_and(|s| s.name() == "ping"));
+        ping.env
+            .push(("CLOUD_LOGIN_CMD".into(), "login {user}".into()));
+        assert!(source_for(&ping).is_some_and(|s| s.name() == "login command"));
+        assert!(
+            source_in(&ping, std::path::Path::new("/"))
+                .is_some_and(|s| s.name() == "login command")
+        );
+        ping.env.push(("AWS_ACCESS_KEY_ID".into(), "AKIA".into()));
+        assert!(source_for(&ping).is_some_and(|s| s.name() == "static"));
         // Static keys win over a login command.
         cmd.env.push(("AWS_ACCESS_KEY_ID".into(), "AKIA".into()));
         assert!(source_for(&cmd).is_some_and(|s| s.name() == "static"));

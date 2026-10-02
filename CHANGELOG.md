@@ -6,6 +6,27 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Cloud: the Ping SSO login, in-crate.** A profile with
+  `CLOUD_LOGIN_URL` (your PingFederate start URL) + `CLOUD_USER` +
+  `CLOUD_PASSWORD` (+ `CLOUD_ROLE` / `CLOUD_ACCOUNT` to pick the role,
+  `AWS_REGION`) logs in without an external command: the Ping login
+  form is filled and followed (cookies kept by hand, redirects and
+  pass-through pages followed), the SAML assertion's roles are read and
+  one picked, and STS `AssumeRoleWithSAML` gives the temporary keys -
+  cached and stored like any login. Precedence: static keys >
+  `CLOUD_LOGIN_CMD` > `CLOUD_LOGIN_URL`. Failures say what happened
+  (a rejected login, a second-factor page by its fields, an unknown
+  page by its title and fields, the offered roles, STS's error code),
+  never the password or the assertion. `kludge cloud check` names it
+  `ping (CLOUD_LOGIN_URL)`; `STS_ENDPOINT` overrides the STS URL.
+  Unverified against a real Ping until first use: second factors are
+  refused, not handled.
+- `CLOUD_LOGIN_URL` is a seeded profile key: new profiles carry it
+  empty, and existing ones get it once at the next server start
+  (`cloud_keys_v2`; values and keys you deleted are left alone).
+
 ## [3.19.0] — 2026-10-02
 
 ### Upgrading

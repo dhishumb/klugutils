@@ -9,7 +9,8 @@ Addon crate behind the `tab-cloud` feature on `kludge-core`
 go through `reqwest` signed with SigV4 implemented here; Valkey is RESP
 over TCP / TLS (`tokio-rustls`, ring provider). Every external crate is
 already in the tree: `sha2`, `reqwest`, `tokio-rustls`, `webpki-roots`,
-`roxmltree` (via resvg), `serde_json`, `arboard`; in-repo
+`roxmltree` (via resvg), `base64` 0.22 (kludge-core / the HTTP tab),
+`serde_json`, `arboard`; in-repo
 `kludge-buffer` for the shared JSON viewer. There is **no `hmac`
 crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 `auth/sigv4.rs` (tested against RFC 4231).
@@ -25,6 +26,8 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `auth/store.rs` | `CredStore` (`cloud/creds`: `load` / `save` / `remove` / `remove_all` / `prune_expired` / `list`), the PBKDF2 row fingerprint, `prepare` (startup prune + compact) |
 | `auth/account_login.rs` | `AccountLogin` over a `TokenExchange` (`name` / `inputs` / `exchange(env, region)`); the default exchange is `CommandExchange` |
 | `auth/command.rs` | `CommandExchange`: runs `CLOUD_LOGIN_CMD` (credential-process contract), `expand`, `shell_quote`, `parse_output`, RFC3339 helpers |
+| `auth/ping.rs` | `PingSamlExchange` (`CLOUD_LOGIN_URL`): `PingSession` (`go`: manual redirects + `Jar`; `saml_response`: the page loop), the hand-rolled HTML reader (`parse_forms` -> `Form` / `Input`, `page_title`, `visible_text`, `decode_entities`), `resolve`, `form_encode`, `sts_endpoint`; tests in `auth/ping/tests.rs` (loopback fake Ping + STS) |
+| `auth/saml.rs` | `decode_assertion` (base64), `parse_assertion` -> `Assertion { roles: Vec<SamlRole>, session_duration }`, `pick_role`, `duration_seconds`, `sts_body`, `parse_sts`, `assume_role_with_saml` (unsigned POST) |
 | `check.rs` | `kludge cloud check`: resolve credentials, probe S3 / DynamoDB / Valkey read-only (`run_with(.., conns, ValkeyPick)`), `Report::render` / `exit_code` |
 | `connections.rs` | Valkey connections: `ValkeyConn { name, url, auth: ConnAuth::{Url, Aws} }` (`checked`, `apply`, `display_url` / `mask_url`), `ConnAuth::{section, SECTIONS, infer, parse}` (`aws` / `manual`), `ConnStore` (`cloud/valkey`: `list` / `get` / `save` / `remove` / `replace`), `entries` / `resolve` / `PROFILE_CONN`, `generation()` |
 | `aws.rs` | `Access` (env + creds for one call), `AwsRequest` (sign + send), the lazy process-wide `reqwest::Client` |
@@ -46,14 +49,21 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 - **Source** (`source_for` / `source_in(env, cwd)` — the tab passes
   `ctx.cwd()`): `AWS_ACCESS_KEY_ID` set -> `StaticKeys` (+
   `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`; never expire);
-  else `CLOUD_LOGIN_CMD` set -> `AccountLogin` over `CommandExchange`;
-  else none.
+  else `CLOUD_LOGIN_CMD` set -> `AccountLogin` over `CommandExchange`
+  (an explicit override); else `CLOUD_LOGIN_URL` set -> `AccountLogin`
+  over `PingSamlExchange` (`name` `ping`, `origin` `CLOUD_LOGIN_URL`,
+  `label` `ping (CLOUD_LOGIN_URL)` - what `kludge cloud check` prints;
+  `CredentialSource::label` / `TokenExchange::label` default to the
+  name); else none.
 - **"Not configured" guidance** (`auth::not_configured_reason(env)`):
   the case in words, keys only, never a value, ASCII - account fields
-  (`CLOUD_USER/...`) set without `CLOUD_LOGIN_CMD` (what the command is
-  and the static-keys alternative); `AWS_ACCESS_KEY_ID` without
-  `AWS_SECRET_ACCESS_KEY`; credentials but no `AWS_REGION`; nothing set
-  (the old `SOURCE_KEYS` sentence). A missing region rides along on the
+  (`CLOUD_USER/...`) set without a login (`... are set but no login is:
+  set CLOUD_LOGIN_URL (your Ping SSO URL) or CLOUD_LOGIN_CMD (a login
+  command), or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY for static
+  keys`); `AWS_ACCESS_KEY_ID` without `AWS_SECRET_ACCESS_KEY`;
+  `CLOUD_LOGIN_URL` without `CLOUD_USER` / `CLOUD_PASSWORD` (names which);
+  credentials but no `AWS_REGION`; nothing set (`SOURCE_KEYS`: the Ping
+  URL, the command, static keys). A missing region rides along on the
   first two; each ends with where the keys go (`[env]` of the active
   app profile, `[http]` read too); empty when nothing is missing. The
   "not configured" screen (word-wrapped), `StaticKeys`' `NotConfigured`
@@ -72,6 +82,96 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
   stderr tail with the password masked; stdout is never quoted. A
   missing placeholder value is `NotConfigured` naming the key and
   nothing runs. Add an HTTP variant by implementing `TokenExchange`.
+- **`PingSamlExchange`** (`auth/ping.rs` + `auth/saml.rs`; inputs
+  `CLOUD_LOGIN_URL CLOUD_USER CLOUD_PASSWORD AWS_REGION
+  AWS_DEFAULT_REGION CLOUD_ROLE CLOUD_ACCOUNT CLOUD_TOKEN_TTL_MIN
+  STS_ENDPOINT`, so any of them in the cache print). Before anything is
+  sent: a missing `CLOUD_USER` / `CLOUD_PASSWORD` is `NotConfigured`
+  naming it, a URL that isn't `http(s)://` too, a bad
+  `CLOUD_TOKEN_TTL_MIN` as for the command. Then, on the worker:
+  - **HTTP**: one `reqwest::Client` per login, `redirect::Policy::none()`,
+    30 s (`PING_TIMEOUT`), rustls. `PingSession::go` follows up to
+    `MAX_REDIRECTS` (10) by hand - 303, and 301 / 302 after a POST,
+    become a GET without body - and keeps a hand-rolled `Jar` (no
+    reqwest `cookies` feature): `Set-Cookie` name=value by host,
+    `Domain=` widens to subdomains, `Max-Age<=0` / a 1970 `Expires`
+    deletes; paths and dates otherwise ignored. A UA and an HTML
+    `Accept` are sent. A non-2xx final page is an error with its title.
+  - **HTML** (no crate): comments / `<script>` / `<style>` bodies are
+    dropped first (`<noscript>` kept: Ping's resume button lives
+    there); a flat tag tokenizer (quote-aware); `<form>` (id, name,
+    action, method default `get`) collects `<input>` (type default
+    `text`, `checked`) and the names of `<select>` / `<textarea>`; an
+    unclosed form ends at the next. Entities `&amp; &lt; &gt; &quot;
+    &apos; &nbsp;` and numeric decoded. `resolve(base, href)`:
+    absolute, `//host`, `/path`, `?query`, relative with `.` / `..`;
+    fragments dropped; `javascript:` and other schemes refused.
+  - **The page loop** (`saml_response`), on each page in this order: an
+    input named `SAMLResponse` -> done (whitespace stripped; empty is an
+    error). A form with a password input (`type=password` or `pf.pass`)
+    -> post `login_fields` (the password input's name, else `pf.pass`;
+    `pf.username` or the first typed text/email field, else
+    `pf.username`; every hidden field; an unchecked box left out;
+    `pf.ok=clicked`); a password form *after* that is `REJECTED`. An
+    identifier-first form (a `subject` field and nothing else typed),
+    once, before the password -> `subject=CLOUD_USER`. A second-factor
+    page (`second_factor`: a typed field whose name contains `otp
+    passcode pingid totp mfa verification token`, a hidden
+    `isWebAuthnSupportedByBrowser` / `deviceId` / `device`, a form
+    id/name with `otp` / `device`, a `pf.adapterId` form asking for a
+    typed field, or page text with `verification code`, `one-time`,
+    `approve`, `pingid`, `authenticator`, `passcode`) -> refused. A
+    pass-through form (no typed field: Ping's resume / `pf.ok` pages,
+    SAML relays) -> submitted with its fields, at most `MAX_HOPS` (6).
+    Anything else -> "unexpected Ping page". GET forms submit as a
+    query.
+  - **SAML**: base64 (the `base64` 0.22 already in the tree) -> XML
+    (`roxmltree`); every `Attribute Name=".../SAML/Attributes/Role"`
+    value `role-arn,provider-arn` in either order (dupes dropped),
+    `.../SessionDuration`. `pick_role(roles, CLOUD_ROLE, CLOUD_ACCOUNT)`:
+    the role as a name (case ignored; the last segment or the whole
+    `path/name`) or a full ARN, the account with dashes / spaces
+    stripped; every key that is set must match; exactly one hit wins,
+    neither set and one role offered wins; else an error listing
+    `account/name` pairs.
+  - **STS**: `POST <endpoint>` form-encoded `Action=AssumeRoleWithSAML
+    Version=2011-06-15 RoleArn PrincipalArn SAMLAssertion
+    DurationSeconds`, **no SigV4**. Endpoint `STS_ENDPOINT`
+    (`aws::split_endpoint`, the tests' fake) else
+    `https://sts.<region>.amazonaws.com/` (`.com.cn` for `cn-*`; the
+    global one for an empty region). Duration `CLOUD_TOKEN_TTL_MIN`*60,
+    else the assertion's SessionDuration, else 3600, clamped to
+    900..=43200. `parse_sts`: `AccessKeyId SecretAccessKey SessionToken
+    Expiration` (RFC 3339 via `command::parse_rfc3339`) -> `Creds`
+    (`Token`, the expiry STS gave); an `<Error>` -> `Code: Message`.
+  - **Errors** (`AuthError::Failed`, so shown as `credentials: <msg>`),
+    every one passed through `scrub` (the password and the assertion
+    masked, non-ASCII -> `?`); page text is cut to 120 chars, URLs
+    lose their query (`where_of`), reqwest errors `without_url`:
+    `Ping rejected the login (user or password)`;
+    `Ping asks for a second factor (form fields: <names>; page: <title>)
+    - not supported yet` (or `(form <id>)`, `(page text mentions
+    `<marker>`)`); `unexpected Ping page: <title | first 120 chars |
+    (empty page)>, form fields: <names | none>`; `Ping login stopped
+    after 6 pass-through pages without a SAMLResponse (last: <title>)`;
+    `Ping redirected more than 10 times (last: <url>)`; `Ping answered
+    HTTP <n> at <url> (<title>)`; `Ping answered HTTP <n> without a
+    Location at <url>`; `Ping request to <url> failed: <cause>`; `Ping
+    sent an empty SAMLResponse`; `the SAMLResponse Ping sent is not
+    base64` / `not UTF-8 XML` / `is not XML (..)`; `the SAML assertion
+    is encrypted: ...`; `the SAML assertion offers no AWS role (no
+    <attr> attribute)`; `the SAML assertion's N role value(s) are not
+    `role-arn,provider-arn``; `the SAML assertion offers N roles: set
+    CLOUD_ROLE (a role name or ARN) and/or CLOUD_ACCOUNT to pick one:
+    <a/r>, ...`; `N roles in the SAML assertion match: set CLOUD_ROLE
+    ... and CLOUD_ACCOUNT to pick one: ...`; `no role in the SAML
+    assertion matches <keys>; offered: ...`; `STS AssumeRoleWithSAML
+    failed: <Code>[: <Message>]`; `STS AssumeRoleWithSAML answered HTTP
+    <n> without XML`; `STS AssumeRoleWithSAML answer (HTTP <n>) has no
+    <field>`; `STS AssumeRoleWithSAML request failed: <cause>`.
+  - **Unverified**: written against saml2aws's provider and Ping's
+    documented pages, not a live Ping; the error texts exist so the
+    first real run says what to adapt.
 - **`CredCache`** (per session, `Arc` shared with the workers; the tab's
   and `kludge cloud check`'s are `with_store(CredStore)`): two levels.
   Keyed by profile + `CredCache::print` = `name:fingerprint`
@@ -353,6 +453,19 @@ the value search; `F1` opens help there.
 
 ## Tests
 
+`auth::ping::tests` (`auth/ping/tests.rs`: PingFederate-shaped login /
+pass-through / OTP fixtures parsed, decoys in a script and a comment
+skipped, `resolve` cases, the `Jar`; a loopback fake Ping + STS - a
+cookie set by the first 302 required on the login page and the POST,
+the pass-through form's relative action and hidden fields required,
+STS checking the form - for the whole flow (creds with the fake's
+expiry, SessionDuration, `CLOUD_TOKEN_TTL_MIN` winning), a wrong
+password, an OTP page, an unknown page, the hop limit, a redirect loop,
+an STS error, a role not offered; every error asserted free of the
+password and the assertion), `auth::saml::tests` (three roles over two
+accounts: by name / path / ARN / account / both, the ambiguous and
+no-match errors, the single-role default; the duration order and
+clamp; the STS body; STS success / error / non-XML answers),
 `auth::sigv4::tests` (plan test 1: the vectors above, HMAC RFC 4231,
 the ElastiCache token shape, dates), `auth::tests` (plan test 2:
 `account_login_cache_expiry_and_refresh` against a fake exchange with a

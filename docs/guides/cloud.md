@@ -35,7 +35,7 @@ the HTTP tab's Profiles view; `profile:<name>` in the tab bar says which
 one, `<leader> P` switches it). The tab reads the profile's **env**
 part; a key the env part doesn't set (or leaves empty) is looked up in
 its **http** part. Every profile already has the cloud keys in its env
-part, empty - `AWS_REGION`, `CLOUD_USER`, `CLOUD_PASSWORD` (a secret),
+part, empty - `AWS_REGION`, `CLOUD_LOGIN_URL`, `CLOUD_USER`, `CLOUD_PASSWORD` (a secret),
 `CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD` - so you fill in values
 rather than remember names. Valkey is not a profile key: add its
 connections in the Valkey view (`n`, see below). The empty `VALKEY_URL`
@@ -54,29 +54,87 @@ the profile in the Settings tab.
 | `AWS_REGION` | Required (`AWS_DEFAULT_REGION` also works) |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Static credentials |
 | `AWS_SESSION_TOKEN` | Optional, with static temporary keys |
-| `CLOUD_LOGIN_CMD` | A login command that prints temporary credentials (see [Account login](#account-login-a-credential-process)) |
-| `CLOUD_USER`, `CLOUD_PASSWORD`, `CLOUD_ROLE`, `CLOUD_ACCOUNT` | Fill the login command's `{user}` `{password}` `{role}` `{account}` |
-| `CLOUD_TOKEN_TTL_MIN` | Optional: how long to trust credentials printed without an `Expiration` (default 55) |
+| `CLOUD_LOGIN_URL` | Your PingFederate SSO start URL: kludge logs in itself (see [Account login: Ping SSO](#account-login-ping-sso)) |
+| `CLOUD_LOGIN_CMD` | A login command that prints temporary credentials (see [Account login](#account-login-a-credential-process)); overrides `CLOUD_LOGIN_URL` |
+| `CLOUD_USER`, `CLOUD_PASSWORD` | Your Ping login (or the login command's `{user}` `{password}`) |
+| `CLOUD_ROLE`, `CLOUD_ACCOUNT` | Which role to assume: a role name or ARN, the 12-digit account (or the command's `{role}` `{account}`) |
+| `CLOUD_TOKEN_TTL_MIN` | Optional: the Ping session length asked of STS, or how long to trust a command's credentials printed without an `Expiration` (default 55) |
+| `STS_ENDPOINT` | Optional: another STS for the Ping login (`http(s)://host[:port]`; a VPC endpoint, a test fake) |
 | `S3_ENDPOINT` | Optional: `http://localhost:9000` for MinIO / LocalStack (path-style) |
 | `DYNAMODB_ENDPOINT` | Optional: `http://localhost:8000` for DynamoDB Local |
 
-Static keys win when `AWS_ACCESS_KEY_ID` is set; otherwise
-`CLOUD_LOGIN_CMD` picks the account login. With neither, the views
-name both.
+Which source is used: static keys when `AWS_ACCESS_KEY_ID` is set;
+else `CLOUD_LOGIN_CMD` when set (an explicit override); else the Ping
+login when `CLOUD_LOGIN_URL` is set. With none, the views name all
+three.
 
-**Home (static keys) vs work (login command).** At home you usually
-have an IAM user's keys: set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
-and `AWS_REGION` and you are done - the `CLOUD_*` keys stay empty. At
-work you log in as yourself: `CLOUD_USER` / `CLOUD_PASSWORD` /
-`CLOUD_ROLE` / `CLOUD_ACCOUNT` are only the *inputs* to
-`CLOUD_LOGIN_CMD`, the command that turns them into temporary
-credentials (it prints credential-process JSON; `{user}` `{password}`
-`{region}` `{role}` `{account}` are filled in). Filling the `CLOUD_*`
-fields without the command logs nothing in. The keys go in the `[env]`
-part of the active app profile (`[http]` is read too). When something
-is missing, the "not configured" screen and `kludge cloud check` name
-the case - account fields without `CLOUD_LOGIN_CMD`, a key id without
-its secret, or no `AWS_REGION` - never a value.
+**Home (static keys) vs work (Ping SSO).** At home you usually have an
+IAM user's keys: set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+`AWS_REGION` and you are done - the `CLOUD_*` keys stay empty. At work
+you log in as yourself through PingFederate: set
+
+```
+AWS_REGION=eu-west-1
+CLOUD_LOGIN_URL=https://sso.example.com/idp/startSSO.ping?PartnerSpId=urn:amazon:webservices
+CLOUD_USER=me@example.com
+CLOUD_PASSWORD=...
+CLOUD_ROLE=ReadOnly
+CLOUD_ACCOUNT=123456789012
+```
+
+and kludge does the browser's part itself (below). `CLOUD_ROLE` /
+`CLOUD_ACCOUNT` may be left empty when Ping offers you only one role.
+If your login needs something kludge can't do, `CLOUD_LOGIN_CMD` (a
+command that prints credential-process JSON) still works and wins over
+the URL. Filling the `CLOUD_*` fields without a URL or a command logs
+nothing in. The keys go in the `[env]` part of the active app profile
+(`[http]` is read too). When something is missing, the "not configured"
+screen and `kludge cloud check` name the case - account fields without
+a login, a Ping URL without its user or password, a key id without its
+secret, or no `AWS_REGION` - never a value.
+
+### Account login: Ping SSO
+
+With `CLOUD_LOGIN_URL` set, kludge logs in the way a browser would
+(modelled on saml2aws's Ping provider), on a worker, with a 30 s timeout
+per request:
+
+1. `GET CLOUD_LOGIN_URL` - typically
+   `https://<ping-host>/idp/startSSO.ping?PartnerSpId=urn:amazon:webservices`
+   (the "AWS" tile of your Ping portal) - following up to 10 redirects
+   and keeping Ping's cookies.
+2. On the login page, the form with a password field is filled with
+   `CLOUD_USER` / `CLOUD_PASSWORD` (Ping's `pf.username` / `pf.pass`)
+   and posted with its hidden fields.
+3. Pages that only carry hidden fields (Ping's "press Resume" /
+   `pf.ok` pages, SAML relays) are submitted as their script would, up
+   to 6 of them, until a page holds the `SAMLResponse`.
+4. The SAML assertion's AWS roles are read and one is picked:
+   `CLOUD_ROLE` (a role name, `path/name` or a full ARN) and
+   `CLOUD_ACCOUNT` (12 digits; dashes ignored) must both match when set;
+   with neither set and one role offered, that one.
+5. STS `AssumeRoleWithSAML` at `https://sts.<AWS_REGION>.amazonaws.com/`
+   (unsigned: the assertion is the proof) for `CLOUD_TOKEN_TTL_MIN`
+   minutes when set, else the assertion's `SessionDuration`, else an
+   hour (held to STS's 15 min .. 12 h). The keys are cached and stored
+   as for any login.
+
+The status row shows `creds:logging in (CLOUD_LOGIN_URL)...`;
+`kludge cloud check` names the source `ping (CLOUD_LOGIN_URL)`. Every
+failure says what happened, never the password or the assertion:
+
+| Message | Means |
+| --- | --- |
+| `Ping rejected the login (user or password)` | The login page came back after posting the password |
+| `Ping asks for a second factor (form fields: otp; page: ...) - not supported yet` | An OTP / PingID / device page: use `CLOUD_LOGIN_CMD` for now, and report the fields named |
+| `unexpected Ping page: <title>, form fields: <names>` | A page kludge doesn't know: report the title and field names so the flow can be adapted |
+| `Ping login stopped after 6 pass-through pages without a SAMLResponse (last: <title>)` | A loop of auto-submitting pages |
+| `Ping redirected more than 10 times (last: <url without query>)` | A redirect loop |
+| `Ping answered HTTP <code> at <url> (<title>)` / `Ping request to <url> failed: ...` | Ping itself is down or unreachable |
+| `the SAML assertion offers N roles: set CLOUD_ROLE ... to pick one: <account/role>, ...` | Several roles, none picked |
+| `no role in the SAML assertion matches CLOUD_ROLE; offered: <account/role>, ...` | The role or account set is not offered |
+| `the SAML assertion is encrypted: ...` / `offers no AWS role` | The Ping-side AWS connection needs adjusting |
+| `STS AssumeRoleWithSAML failed: <Code>: <Message>` | STS refused (e.g. `AccessDenied`, `InvalidIdentityToken`, a duration over the role's maximum) |
 
 ### Account login: a credential process
 
@@ -272,7 +330,8 @@ result: ok
 
 Each line is `ok`, `fail: <error>` or `skip: <why>` (not configured in
 the profile), with its time. The credentials line names the source
-(`static`, `login command`) and the expiry, never a value. A failed
+(`static`, `login command`, `ping (CLOUD_LOGIN_URL)`) and the expiry,
+never a value. A failed
 login fails the AWS services without calling them
 (`fail: no credentials (see above)`). The exit code is 1 when a
 configured service fails, or when nothing is configured at all; else 0.

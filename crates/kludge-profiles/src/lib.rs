@@ -31,8 +31,9 @@ pub const MASK: &str = "********";
 /// leaves an empty one out (inherit) rather than unsetting the variable.
 /// No Valkey key: Valkey connections are managed in the Cloud tab (`n`),
 /// not as profile keys.
-pub const CLOUD_SEED_KEYS: [&str; 6] = [
+pub const CLOUD_SEED_KEYS: [&str; 7] = [
     "AWS_REGION",
+    "CLOUD_LOGIN_URL",
     "CLOUD_USER",
     "CLOUD_PASSWORD",
     "CLOUD_ROLE",
@@ -189,8 +190,15 @@ impl EnvProfile {
     /// (a key already set in either part is left alone, value untouched).
     /// Returns how many were added.
     pub fn ensure_cloud_keys(&mut self) -> usize {
+        self.ensure_keys(&CLOUD_SEED_KEYS)
+    }
+
+    /// Add each of `keys` missing from both parts to the `env` part,
+    /// empty (a later seed generation adding only its new keys). Returns
+    /// how many were added.
+    pub fn ensure_keys(&mut self, keys: &[&str]) -> usize {
         let mut added = 0;
-        for k in CLOUD_SEED_KEYS {
+        for &k in keys {
             if self.get(Section::Env, k).is_none() && self.get(Section::Http, k).is_none() {
                 self.env.push(EnvVar::new(k, ""));
                 added += 1;

@@ -234,8 +234,8 @@ pub async fn run_with(
             let t = Instant::now();
             let r = cache.get(env, &**src).await;
             let status = match &r {
-                Ok(c) => Status::Ok(cred_detail(src.name(), c, now)),
-                Err(e) => Status::Fail(format!("{} - {e}", src.name())),
+                Ok(c) => Status::Ok(cred_detail(&src.label(), c, now)),
+                Err(e) => Status::Fail(format!("{} - {e}", src.label())),
             };
             lines.push(Line {
                 what: "credentials".into(),
@@ -466,7 +466,7 @@ mod tests {
             SystemTime::now(),
         ));
         let t = untimed(&r.render());
-        assert!(t.contains("credentials  skip: not configured: set AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (static keys) or CLOUD_LOGIN_CMD"), "{t}");
+        assert!(t.contains("credentials  skip: not configured: set CLOUD_LOGIN_URL (your Ping SSO URL) + CLOUD_USER + CLOUD_PASSWORD, or CLOUD_LOGIN_CMD (a login command), or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (static keys)"), "{t}");
         assert!(
             t.contains("s3           skip: no AWS credentials in the profile"),
             "{t}"
@@ -530,6 +530,50 @@ mod tests {
         assert!(!t.contains("SECRET"), "{t}");
         assert_eq!(r.exit_code(), 1);
         assert!(m.s3.calls.lock().unwrap().is_empty());
+
+        // The Ping login is named `ping (CLOUD_LOGIN_URL)`; a missing
+        // password is said before anything is sent.
+        let ping = CloudEnv::new(
+            "work",
+            vec![
+                (
+                    "CLOUD_LOGIN_URL".into(),
+                    "https://sso.example/idp/startSSO.ping".into(),
+                ),
+                ("CLOUD_USER".into(), "me".into()),
+                ("AWS_REGION".into(), "eu-west-1".into()),
+            ],
+            vec![],
+        );
+        let t = untimed(
+            &rt()
+                .block_on(run(
+                    &ping,
+                    &m.backends(),
+                    &CredCache::new(),
+                    SystemTime::now(),
+                ))
+                .render(),
+        );
+        assert!(
+            t.contains("credentials  fail: ping (CLOUD_LOGIN_URL) - not configured: set CLOUD_PASSWORD in the profile (CLOUD_LOGIN_URL uses it)"),
+            "{t}"
+        );
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        let c = Creds {
+            access_key_id: "A".into(),
+            secret_access_key: "S".into(),
+            session_token: Some("T".into()),
+            region: "r".into(),
+            expires_at: Some(at),
+            kind: CredKind::Token,
+            stored: false,
+        };
+        let src = crate::auth::source_for(&ping).unwrap();
+        assert_eq!(
+            cred_detail(&src.label(), &c, at - Duration::from_secs(54 * 60 + 5)),
+            "ping (CLOUD_LOGIN_URL), expires 2030-03-17T17:46:40Z (54m left)"
+        );
     }
 
     /// Stored connections: the default is the profile's own, else the

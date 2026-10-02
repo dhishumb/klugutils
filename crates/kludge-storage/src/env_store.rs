@@ -43,6 +43,12 @@ const HTTP_ENVS_TABLE: &str = "http/envs";
 const META_HTTP_MIGRATED: &str = "http_migrated";
 /// Set once every profile got the empty [`CLOUD_SEED_KEYS`] it lacked.
 const META_CLOUD_KEYS: &str = "cloud_keys_v1";
+/// Set once every profile got the keys [`CLOUD_SEED_KEYS`] gained after
+/// v1 ([`CLOUD_KEYS_V2`]).
+const META_CLOUD_KEYS_V2: &str = "cloud_keys_v2";
+/// The seed keys added after `cloud_keys_v1` ran: a store that already
+/// ran v1 gets only these, so a v1 key the user deleted stays deleted.
+const CLOUD_KEYS_V2: &[&str] = &["CLOUD_LOGIN_URL"];
 /// Set once the empty `VALKEY_URL` the v3.18 seed added was removed.
 const META_VALKEY_UNSEEDED: &str = "valkey_url_unseeded_v1";
 /// Set once the `*.example` profiles a v3.18.0 Bruno import made were
@@ -458,29 +464,34 @@ impl EnvStore {
 
     /// Once: give every profile the empty [`CLOUD_SEED_KEYS`] its `env`
     /// part lacks (never touching a value). Marked done in `env/meta`, so
-    /// a key the user later deletes stays deleted. Returns how many
-    /// profiles got keys.
+    /// a key the user later deletes stays deleted; a store that ran the v1
+    /// seed gets only the keys added since (`CLOUD_LOGIN_URL`), once.
+    /// Returns how many profiles got keys.
     pub fn seed_cloud_keys(&self) -> StorageResult<usize> {
-        if self
-            .kv
-            .get(ENV_META_TABLE, META_CLOUD_KEYS.as_bytes())?
-            .is_some()
-        {
+        let done = |m: &str| -> StorageResult<bool> {
+            Ok(self.kv.get(ENV_META_TABLE, m.as_bytes())?.is_some())
+        };
+        let (v1, v2) = (done(META_CLOUD_KEYS)?, done(META_CLOUD_KEYS_V2)?);
+        if v1 && v2 {
             return Ok(0);
         }
+        // Before v1: every seed key. After it: only the later ones.
+        let keys: &[&str] = if v1 { CLOUD_KEYS_V2 } else { &CLOUD_SEED_KEYS };
         let mut n = 0;
         for mut p in self.load_all()? {
-            if p.ensure_cloud_keys() > 0 {
+            if p.ensure_keys(keys) > 0 {
                 // Not a history version: nothing the user had changed.
                 self.write(&p, now_ms())?;
                 n += 1;
             }
         }
-        self.kv.put(
-            ENV_META_TABLE,
-            META_CLOUD_KEYS.as_bytes(),
-            now_ms().to_string().as_bytes(),
-        )?;
+        for m in [META_CLOUD_KEYS, META_CLOUD_KEYS_V2] {
+            self.kv.put(
+                ENV_META_TABLE,
+                m.as_bytes(),
+                now_ms().to_string().as_bytes(),
+            )?;
+        }
         Ok(n)
     }
 
@@ -1248,6 +1259,54 @@ mod tests {
                 .unwrap()
                 .get(Section::Env, "CLOUD_ROLE")
                 .is_none()
+        );
+    }
+
+    /// A store that ran the v1 seed (before `CLOUD_LOGIN_URL`) gets the
+    /// new key once - empty, values untouched, a deleted v1 key not
+    /// brought back, a key set in the http part not added.
+    #[test]
+    fn the_login_url_key_reaches_profiles_seeded_before_it() {
+        let (s, kv) = mem();
+        let mut dev = EnvProfile::new("dev");
+        dev.set(Section::Env, "AWS_REGION", "eu-west-1");
+        dev.set(Section::Env, "CLOUD_USER", "me");
+        s.save(&dev).unwrap();
+        let mut qa = EnvProfile::new("qa");
+        qa.set(Section::Http, "CLOUD_LOGIN_URL", "https://sso.example/idp");
+        s.save(&qa).unwrap();
+        // v1 already ran (CLOUD_ROLE etc. were deleted by the user since).
+        kv.put(ENV_META_TABLE, META_CLOUD_KEYS.as_bytes(), b"1")
+            .unwrap();
+        assert_eq!(s.seed_cloud_keys().unwrap(), 1, "dev only");
+        let dev = s.load("dev").unwrap().unwrap();
+        assert!(
+            dev.get(Section::Env, "CLOUD_LOGIN_URL")
+                .unwrap()
+                .value
+                .is_empty()
+        );
+        assert_eq!(dev.get(Section::Env, "CLOUD_USER").unwrap().value, "me");
+        assert!(
+            dev.get(Section::Env, "CLOUD_ROLE").is_none(),
+            "v1 keys stay"
+        );
+        let qa = s.load("qa").unwrap().unwrap();
+        assert!(qa.get(Section::Env, "CLOUD_LOGIN_URL").is_none());
+        assert!(
+            s.history("dev").unwrap().is_empty(),
+            "not a history version"
+        );
+        // The VALKEY_URL marker doesn't block it, and it runs once.
+        s.unseed_valkey_url().unwrap();
+        assert_eq!(s.seed_cloud_keys().unwrap(), 0);
+        let mut dev = dev;
+        dev.remove(Section::Env, "CLOUD_LOGIN_URL");
+        s.save(&dev).unwrap();
+        assert_eq!(
+            s.seed_cloud_keys().unwrap(),
+            0,
+            "a deleted key stays deleted"
         );
     }
 

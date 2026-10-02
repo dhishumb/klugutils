@@ -149,7 +149,7 @@ pub fn expand(template: &str, env: &CloudEnv) -> Result<String, AuthError> {
 }
 
 /// The trusted lifetime when no `Expiration` is printed.
-fn ttl(env: &CloudEnv) -> Result<Duration, AuthError> {
+pub(crate) fn ttl(env: &CloudEnv) -> Result<Duration, AuthError> {
     match env.get("CLOUD_TOKEN_TTL_MIN") {
         None => Ok(Duration::from_secs(DEFAULT_TTL_MIN * 60)),
         Some(v) => v

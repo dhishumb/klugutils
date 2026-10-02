@@ -1116,8 +1116,8 @@ fallback for a key the env part lacks):
 | `VALKEY_HOST`, `VALKEY_PORT`, `VALKEY_USER` | ElastiCache IAM auth instead (a SigV4 token from the AWS credentials); `VALKEY_CACHE`, `VALKEY_SERVERLESS`, `VALKEY_TLS` optional |
 | `S3_ENDPOINT`, `DYNAMODB_ENDPOINT` | optional: MinIO / LocalStack / DynamoDB Local |
 
-Every profile already has `AWS_REGION`, `CLOUD_USER`, `CLOUD_PASSWORD`,
-`CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD` and `VALKEY_URL` in its
+Every profile already has `AWS_REGION`, `CLOUD_LOGIN_URL`, `CLOUD_USER`, `CLOUD_PASSWORD`,
+`CLOUD_ROLE`, `CLOUD_ACCOUNT` and `CLOUD_LOGIN_CMD` in its
 env part, empty (empty = unset). Until the keys a view needs are set, it
 lists them instead - and `e` there opens the profile in the Settings tab.
 

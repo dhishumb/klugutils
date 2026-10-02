@@ -13,7 +13,7 @@ and you can add as many as you like. **Names are case-insensitive**:
 they are stored and shown lowercase, so `QA` (typed, imported from a
 Bruno environment, given to `kludge profile`, or in `[profiles] active`)
 is `qa`. Every profile starts with the cloud keys in its `[env]` part,
-empty: `AWS_REGION`, `CLOUD_USER`, `CLOUD_PASSWORD` (secret),
+empty: `AWS_REGION`, `CLOUD_LOGIN_URL`, `CLOUD_USER`, `CLOUD_PASSWORD` (secret),
 `CLOUD_ROLE`, `CLOUD_ACCOUNT`, `CLOUD_LOGIN_CMD` (see
 [cloud.md](cloud.md)) - fill them, or delete the ones you don't use.
 Valkey is not among them: its connections are added in the Cloud tab's

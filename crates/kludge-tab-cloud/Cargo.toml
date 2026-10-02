@@ -32,7 +32,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # aws-lc here.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 webpki-roots = "1"
-# S3's XML listings. In the tree via resvg -> usvg.
+# The Ping login's SAMLResponse (`auth/saml.rs`). Already in the tree
+# (kludge-core and the HTTP tab use the same 0.22).
+base64 = "0.22"
+# S3's XML listings and STS / SAML XML. In the tree via resvg -> usvg.
 roxmltree = "0.21"
 # `y` copies (as the Settings / HTTP tabs).
 arboard = "3"
