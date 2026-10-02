@@ -6,6 +6,18 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.20.0] — 2026-10-02
+
+### Upgrading
+
+`git pull && git checkout v3.20.0 && ./scripts/install.sh --upgrade`. Every
+profile gains an empty `CLOUD_LOGIN_URL` key once. At work set it to
+your Ping SSO start URL (with `CLOUD_USER`, `CLOUD_PASSWORD`,
+`CLOUD_ROLE`, `CLOUD_ACCOUNT`, `AWS_REGION`) and leave `CLOUD_LOGIN_CMD`
+empty; at home static keys keep working. `kludge cloud check <profile>`
+reports the source as `ping (CLOUD_LOGIN_URL)`. New dependency in
+`kludge-tab-cloud`: `base64 0.22` (already in the tree via kludge-core).
+
 ### Added
 
 - **Cloud: the Ping SSO login, in-crate.** A profile with
