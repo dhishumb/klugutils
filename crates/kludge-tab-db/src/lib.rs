@@ -1,9 +1,11 @@
 //! DB tab — a browser for the embedded LanceDB, plus a vector-search
 //! front end for the coder index, plus the few writes that clean it up:
 //! `d` delete the selected row, `D` drop the focused table (its name
-//! typed), `C` compact it. Every write runs on a blocking task and is
-//! merged in `poll`; `config/docs` and `env/profiles` are never dropped
-//! from here (the CLI's `kludge db drop --force` is the one way).
+//! typed), `C` compact it - and `e`, which edits a text row in the vim
+//! buffer and saves it through the table's owner (`edit`). Every write
+//! runs on a blocking task and is merged in `poll`; `config/docs` and
+//! `env/profiles` are never dropped from here (the CLI's `kludge db drop
+//! --force` is the one way).
 //!
 //! Three columns: tree picker on the left, entries (keys) in the
 //! middle, decoded value on the right. Keeps the UI snappy by:
@@ -14,9 +16,12 @@
 //! - running vector embedding + search on the tokio runtime so the
 //!   render loop never stalls.
 
+mod edit;
+
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use crossterm::event::{Event, KeyCode};
+use kludge_buffer::{EditOutcome, StatusKind};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -31,6 +36,9 @@ use kludge_storage::{DOCS_TABLE, ENV_PROFILES_TABLE, KvStore, TableStats};
 use kludge_tab_api::{
     Attachment, ChatContext, Form, FormOutcome, HelpSection, Tab, TabAction, profile_grid,
 };
+
+use edit::RowEdit;
+pub use edit::{DocValidate, RowFn, RowWriter};
 
 /// Tables the tab never drops: they hold the user's config and profiles.
 pub const PROTECTED: [&str; 2] = [DOCS_TABLE, ENV_PROFILES_TABLE];
@@ -90,6 +98,13 @@ pub struct DbTab {
     /// building a session must not start a blocking-pool thread for a
     /// tab nobody has looked at.
     stats_wanted: bool,
+
+    /// `e`: the focused row open in the vim buffer.
+    edit: Option<RowEdit>,
+    /// `config/docs` edits: the shell's validator (the real parsers).
+    doc_validate: Option<DocValidate>,
+    /// Writers for tables another crate owns (`cloud/valkey`).
+    writers: Vec<(String, RowWriter)>,
 }
 
 /// The popups in front of a write.
@@ -178,6 +193,9 @@ enum VectorMode {
 enum DbMsg {
     Entries {
         tree_name: String,
+        /// The page started here: 0 replaces the list (a reload), else it
+        /// extends it (`M`).
+        skip: usize,
         keys: Vec<Vec<u8>>,
         total: usize,
         has_more: bool,
@@ -194,6 +212,14 @@ enum DbMsg {
     Done {
         write: Write,
         result: Result<String, String>,
+        stats: Vec<TableStats>,
+    },
+    /// An `e` edit was written: the payload's size after, or why not.
+    Saved {
+        table: String,
+        key: Vec<u8>,
+        text: String,
+        result: Result<usize, String>,
         stats: Vec<TableStats>,
     },
 }
@@ -221,9 +247,269 @@ impl DbTab {
             modal: None,
             writes: 0,
             stats_wanted: true,
+            edit: None,
+            doc_validate: None,
+            writers: Vec::new(),
         };
         tab.load_tree_at_cursor();
         tab
+    }
+
+    /// The validator `config/docs` edits pass before `ConfigStore::save`
+    /// (the shell's `config_hub::validate`). Without one they are refused.
+    pub fn with_doc_validator(mut self, validate: DocValidate) -> Self {
+        self.doc_validate = Some(validate);
+        self
+    }
+
+    /// Edits of `table` go through `writer` (a table another crate owns,
+    /// e.g. the Cloud tab's `cloud/valkey`), never a raw `put`.
+    pub fn with_row_writer(mut self, table: &str, writer: RowWriter) -> Self {
+        self.writers.retain(|(t, _)| t != table);
+        self.writers.push((table.to_string(), writer));
+        self
+    }
+
+    fn writer_for(&self, table: &str) -> Option<&RowWriter> {
+        self.writers
+            .iter()
+            .find(|(t, _)| t == table)
+            .map(|(_, w)| w)
+    }
+
+    /// `e`: open the selected row's payload in the vim buffer, or say why
+    /// it is not edited here.
+    fn start_edit(&mut self) {
+        if self.vector.is_some() || self.focus == Pane::Trees {
+            self.last_status = Some("e: select a row in Entries first".into());
+            return;
+        }
+        let table = self.entries.tree_name.clone();
+        if let Some(why) = edit::refused_table(&table) {
+            self.last_status = Some(format!("not editable: {why}"));
+            return;
+        }
+        let indices = self.filtered_entry_indices();
+        let Some(key) = indices
+            .get(self.entry_cursor)
+            .and_then(|&i| self.entries.keys.get(i))
+            .cloned()
+        else {
+            self.last_status = Some("e: no row selected".into());
+            return;
+        };
+        if table == kludge_storage::CLOUD_VALKEY_TABLE && self.writer_for(&table).is_none() {
+            self.last_status =
+                Some("not editable: the Cloud tab (which owns it) is not in this build".into());
+            return;
+        }
+        if table == DOCS_TABLE && self.doc_validate.is_none() {
+            self.last_status = Some("not editable: no config validator in this build".into());
+            return;
+        }
+        let value = match self.kv.get(&table, &key) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                self.last_status = Some("e: the row is gone (R reloads)".into());
+                return;
+            }
+            Err(e) => {
+                self.last_status = Some(format!("e: {e}"));
+                return;
+            }
+        };
+        match edit::editable_text(&value) {
+            Ok((text, json)) => {
+                self.edit = Some(RowEdit::open(&table, &key, text, json));
+                self.last_status = Some(format!("editing {table}/{}", render_key(&key)));
+            }
+            Err(why) => self.last_status = Some(format!("not editable: {why}")),
+        }
+    }
+
+    /// A key or paste while a row is open.
+    fn edit_event(&mut self, mut ed: RowEdit, event: &Event) {
+        if let Event::Key(key) = event
+            && key.is_press()
+            && key.code == KeyCode::Enter
+        {
+            let write = match ed.buffer.command.as_deref().map(str::trim) {
+                Some(":w") | Some(":write") => Some(false),
+                Some(":wq") | Some(":x") => Some(true),
+                _ => None,
+            };
+            if let Some(close) = write {
+                ed.buffer.command = None;
+                self.save_edit(ed, close);
+                return;
+            }
+        }
+        match ed.buffer.handle_event_closing_on_esc(event) {
+            EditOutcome::Quit { force: true } => {
+                self.last_status = Some("edits discarded".into());
+            }
+            // A clean `:q` / `Esc`, or `ZZ`: save only if the text moved.
+            EditOutcome::Quit { force: false } => {
+                if ed.buffer.text() != ed.buffer.original_text {
+                    self.save_edit(ed, true);
+                } else {
+                    self.last_status = Some("closed".into());
+                }
+            }
+            _ => self.edit = Some(ed),
+        }
+    }
+
+    /// `:w` / `:wq`: check the text, then write it on a worker (merged as
+    /// `DbMsg::Saved`). A rejected text keeps the buffer open, dirty, with
+    /// `not saved: <reason>`; nothing is written.
+    fn save_edit(&mut self, mut ed: RowEdit, close: bool) {
+        if ed.saving.is_some() {
+            ed.buffer.set_status_info("saving...");
+            self.edit = Some(ed);
+            return;
+        }
+        let text = ed.buffer.text();
+        if text == ed.buffer.original_text {
+            ed.buffer.dirty = false;
+            self.last_status = Some("no changes".into());
+            if !close {
+                ed.buffer.set_status_info("no changes");
+                self.edit = Some(ed);
+            }
+            return;
+        }
+        let prepared = edit::prepare(
+            &ed.table,
+            &ed.key,
+            &text,
+            ed.json,
+            self.doc_validate,
+            self.writer_for(&ed.table),
+        );
+        let p = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("not saved: {e}");
+                ed.buffer.dirty = true;
+                ed.buffer.status = Some((msg.clone(), StatusKind::Error));
+                self.last_status = Some(msg);
+                self.edit = Some(ed);
+                return;
+            }
+        };
+        ed.saving = Some(close);
+        self.writes += 1;
+        self.last_status = Some(format!("saving {}/{}...", ed.table, render_key(&ed.key)));
+        let (kv, tx) = (self.kv.clone(), self.tx.clone());
+        let (table, key) = (ed.table.clone(), ed.key.clone());
+        self.edit = Some(ed);
+        self.rt.spawn(async move {
+            let (t, k) = (table.clone(), key.clone());
+            let out = tokio::task::spawn_blocking(move || {
+                let result = edit::write(&kv, &t, &k, p);
+                let stats = kv.tables_with_stats().unwrap_or_default();
+                (result, stats)
+            })
+            .await;
+            let (result, stats) = out.unwrap_or_else(|e| (Err(e.to_string()), Vec::new()));
+            let _ = tx.send(DbMsg::Saved {
+                table,
+                key,
+                text,
+                result,
+                stats,
+            });
+        });
+    }
+
+    /// Merge a finished `e` write: the buffer (closed on `:wq`, clean on
+    /// `:w`, the error on a failure), the detail, the entry list, sizes;
+    /// `config/docs` tells the shell to reload.
+    fn merge_saved(
+        &mut self,
+        table: String,
+        key: Vec<u8>,
+        text: String,
+        result: Result<usize, String>,
+        stats: Vec<TableStats>,
+    ) {
+        self.writes = self.writes.saturating_sub(1);
+        let mine = self
+            .edit
+            .as_ref()
+            .is_some_and(|e| e.table == table && e.key == key);
+        let close = if mine {
+            self.edit
+                .as_mut()
+                .and_then(|e| e.saving.take())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let n = match result {
+            Ok(n) => n,
+            Err(e) => {
+                let msg = format!("not saved: {e}");
+                if mine && let Some(ed) = self.edit.as_mut() {
+                    ed.buffer.dirty = true;
+                    ed.buffer.status = Some((msg.clone(), StatusKind::Error));
+                }
+                self.last_status = Some(msg);
+                return;
+            }
+        };
+        let msg = format!("saved {table}/{} ({n} bytes)", render_key(&key));
+        if mine {
+            if close {
+                self.edit = None;
+            } else if let Some(ed) = self.edit.as_mut() {
+                if ed.buffer.text() == text {
+                    ed.buffer.dirty = false;
+                }
+                ed.buffer.original_text = text;
+                ed.buffer.set_status_info(&msg);
+            }
+        }
+        self.last_status = Some(msg);
+        self.merge_stats(&stats);
+        if table == self.entries.tree_name {
+            self.refresh_detail_for_cursor();
+            // The list again, from the top (the cursor stays).
+            self.fetch_more_keys(0);
+        }
+        if table == DOCS_TABLE {
+            self.pending_action = Some(TabAction::ConfigChanged);
+        }
+    }
+
+    fn render_edit(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(ed) = self.edit.as_mut() else { return };
+        let [hint, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" edit {} / {} ", ed.table, render_key(&ed.key)),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::LightMagenta)
+                    .bold(),
+            ),
+            Span::styled(
+                format!(
+                    "  {}{}",
+                    if ed.json { "json" } else { "text" },
+                    if ed.saving.is_some() {
+                        "  saving..."
+                    } else {
+                        ""
+                    }
+                ),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), hint);
+        ed.buffer.render_with_focus(frame, body, true);
     }
 
     /// Read `tables_with_stats` on a blocking task; sizes merge in `poll`.
@@ -450,9 +736,21 @@ impl DbTab {
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
-                DbMsg::Entries { tree_name, keys, total, has_more } => {
+                DbMsg::Entries {
+                    tree_name,
+                    skip,
+                    keys,
+                    total,
+                    has_more,
+                } => {
                     if tree_name == self.entries.tree_name {
-                        self.entries.keys.extend(keys);
+                        if skip == 0 {
+                            self.entries.keys = keys;
+                            let n = self.visible_entry_count();
+                            self.entry_cursor = self.entry_cursor.min(n.saturating_sub(1));
+                        } else {
+                            self.entries.keys.extend(keys);
+                        }
                         self.entries.total = total;
                         self.entries.has_more = has_more;
                         self.refresh_detail_for_cursor();
@@ -488,6 +786,13 @@ impl DbTab {
                     result,
                     stats,
                 } => self.merge_done(write, result, stats),
+                DbMsg::Saved {
+                    table,
+                    key,
+                    text,
+                    result,
+                    stats,
+                } => self.merge_saved(table, key, text, result, stats),
             }
         }
         changed
@@ -528,6 +833,7 @@ impl DbTab {
             if let Some((keys, total, has_more, tree_name)) = result {
                 let _ = tx.send(DbMsg::Entries {
                     tree_name,
+                    skip,
                     keys,
                     total,
                     has_more,
@@ -879,6 +1185,9 @@ impl DbTab {
     /// the pane (or prompt) in front. While a prompt types, `?` is a
     /// character, so it names `F1`.
     pub(crate) fn footer(&self) -> &'static str {
+        if self.edit.is_some() {
+            return ":w save  :wq save + close  :q close  :q! discard  Esc close (clean)  F1 help";
+        }
         if let Some(m) = &self.modal {
             return match m {
                 Modal::DropTyped { .. } => "type the table's name  Enter drop  Esc cancel  F1 help",
@@ -897,14 +1206,19 @@ impl DbTab {
         }
         match self.focus {
             Pane::Trees => "j/k move  Enter open  D drop  C compact  / filter  v search  ? help",
-            Pane::Entries => "j/k move  Enter open  d delete  D drop  C compact  / filter  ? help",
-            Pane::Detail => "h back  D drop  C compact  / filter  ? help",
+            Pane::Entries => {
+                "j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help"
+            }
+            Pane::Detail => "h back  e edit  D drop  C compact  / filter  ? help",
         }
     }
 
     /// The focused pane / prompt's "Here" table and its title (the same
     /// keys as [`DbTab::footer`], with full descriptions).
     fn here(&self) -> (&'static str, &'static [kludge_tab_api::HereKey]) {
+        if self.edit.is_some() {
+            return ("Here: editing a row", DB_EDIT_HERE);
+        }
         if let Some(m) = &self.modal {
             return match m {
                 Modal::DropTyped { .. } => ("Here: drop a table", DB_DROP_HERE),
@@ -975,9 +1289,13 @@ impl Tab for DbTab {
             Constraint::Fill(1),
         ])
         .split(v[0]);
-        self.render_trees(frame, cols[0]);
-        self.render_entries(frame, cols[1]);
-        self.render_detail(frame, cols[2]);
+        if self.edit.is_some() {
+            self.render_edit(frame, v[0]);
+        } else {
+            self.render_trees(frame, cols[0]);
+            self.render_entries(frame, cols[1]);
+            self.render_detail(frame, cols[2]);
+        }
         self.render_status(frame, v[1]);
         self.render_footer(frame, v[2]);
         self.render_modal(frame, v[0]);
@@ -991,7 +1309,8 @@ impl Tab for DbTab {
         // While the user is typing into a filter / vector prompt we
         // need every key, so the global Tab cycle / 1..9 / q don't
         // intercept. Otherwise behave normally.
-        self.modal.is_some()
+        self.edit.is_some()
+            || self.modal.is_some()
             || self.filter_input.is_some()
             || self
                 .vector
@@ -1001,6 +1320,11 @@ impl Tab for DbTab {
     }
 
     fn handle_event(&mut self, event: &Event) {
+        // An open row editor owns every key and paste.
+        if let Some(ed) = self.edit.take() {
+            self.edit_event(ed, event);
+            return;
+        }
         if let Event::Paste(text) = event {
             self.paste(text);
             return;
@@ -1113,6 +1437,7 @@ impl Tab for DbTab {
                 self.last_status = Some("refreshed".into());
             }
             KeyCode::Char('d') => self.start_delete(),
+            KeyCode::Char('e') => self.start_edit(),
             KeyCode::Char('D') => self.start_drop(),
             KeyCode::Char('C') => {
                 if let Some(table) = self.focused_table() {
@@ -1160,6 +1485,7 @@ impl Tab for DbTab {
             ("M", "load more"),
             ("Enter (vec)", "open in editor"),
             ("R", "refresh"),
+            ("e", "edit row (:w saves)"),
             ("d", "delete row (confirm)"),
             ("D", "drop table (type its name)"),
             ("C", "compact table"),
@@ -1194,6 +1520,19 @@ impl Tab for DbTab {
                     ("g / G", "Top / bottom of the focused column"),
                     ("R", "Re-discover tables (rows, size on disk)"),
                     ("? (F1 while a prompt types)", "This help"),
+                ],
+            },
+            HelpSection {
+                title: "DB tab - edit",
+                bindings: vec![
+                    (
+                        "e (Entries / Detail)",
+                        "Edit the row's text in the vim buffer (JSON pretty-printed); :w checks and saves through the table's owner (config/docs: the config parsers + history; env/profiles: the profile store), :wq saves and closes",
+                    ),
+                    (
+                        "Esc / :q / :q!",
+                        "Close the editor (a clean one; :q! discards edits)",
+                    ),
                 ],
             },
             HelpSection {
@@ -1367,11 +1706,16 @@ fn decode_value(tree_name: &str, value: &[u8]) -> String {
     {
         return pretty;
     }
+    // Text (a config document's TOML, a plain string) as it is.
+    if let Ok(text) = std::str::from_utf8(value)
+        && !text.contains('\0')
+    {
+        return text.to_string();
+    }
     // The HNSW blob is bincode + a leading version byte; never parses
     // as JSON. Show a small hex preview rather than dumping megabytes.
     let n = value.len();
     let preview = hex_preview(value, HEX_PREVIEW_BYTES);
-    let _ = tree_name;
     format!("(binary, {n} bytes)\n\n{preview}")
 }
 
@@ -1514,6 +1858,7 @@ mod poll_tests {
     fn queue_page(t: &DbTab) {
         t.tx.send(DbMsg::Entries {
             tree_name: "t".into(),
+            skip: 0,
             keys: vec![b"k1".to_vec(), b"k2".to_vec()],
             total: 2,
             has_more: false,
@@ -1537,6 +1882,7 @@ mod poll_tests {
         t.entries.tree_name = kludge_storage::CLOUD_CREDS_TABLE.into();
         t.tx.send(DbMsg::Entries {
             tree_name: kludge_storage::CLOUD_CREDS_TABLE.into(),
+            skip: 0,
             keys: vec![b"dev".to_vec()],
             total: 1,
             has_more: false,
@@ -1769,6 +2115,15 @@ mod write_tests {
     }
 
     fn tab(rt: &tokio::runtime::Runtime, kv: Arc<RecKv>) -> DbTab {
+        tab_with(rt, kv, |t| t)
+    }
+
+    /// [`tab`], built through `f` (a validator, a row writer) first.
+    fn tab_with(
+        rt: &tokio::runtime::Runtime,
+        kv: Arc<RecKv>,
+        f: impl FnOnce(DbTab) -> DbTab,
+    ) -> DbTab {
         let dynkv: Arc<dyn KvStore> = kv;
         let embedder = Arc::new(EmbeddingClient::new(
             kludge_config::EmbeddingsConfig::default(),
@@ -1783,7 +2138,7 @@ mod write_tests {
             )
             .unwrap(),
         );
-        let mut t = DbTab::new(dynkv, index, rt.handle().clone());
+        let mut t = f(DbTab::new(dynkv, index, rt.handle().clone()));
         settle(&mut t, |t| {
             t.trees.iter().all(|n| n.bytes.is_some()) && !t.entries.keys.is_empty()
         });
@@ -1961,12 +2316,24 @@ mod write_tests {
         );
         let s = screen(&mut t);
         assert!(
-            s.contains("j/k move  Enter open  d delete  D drop  C compact  / filter  ? help"),
+            s.contains(
+                "j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help"
+            ),
             "{s}"
         );
         key(&mut t, '\n');
         assert!(t.focus == Pane::Detail, "Enter on an entry: its detail");
-        assert!(screen(&mut t).contains("h back  D drop  C compact  / filter  ? help"));
+        assert!(screen(&mut t).contains("h back  e edit  D drop  C compact  / filter  ? help"));
+        key(&mut t, 'e');
+        assert!(t.captures_input(), "the editor takes every key");
+        assert!(
+            screen(&mut t).contains(":w save  :wq save + close  :q close  :q! discard"),
+            "{}",
+            screen(&mut t)
+        );
+        assert_eq!(t.help_here().title, "Here: editing a row");
+        keys(&mut t, ":q\n");
+        assert!(t.edit.is_none());
         key(&mut t, '/');
         assert!(t.captures_input(), "? is typed into the filter");
         let s = screen(&mut t);
@@ -1996,6 +2363,8 @@ mod write_tests {
             "g / G",
             "R",
             "d (Entries)",
+            "e (Entries",
+            "Esc / :q",
             "D",
             "C",
             "/",
@@ -2009,6 +2378,333 @@ mod write_tests {
                 "{k} missing from {rows:?}"
             );
         }
+    }
+
+    // ------------------------------------------------------------ `e`
+
+    /// The row editor's text, its modeline status.
+    fn ed(t: &DbTab) -> (String, String) {
+        let e = t.edit.as_ref().expect("the editor is open");
+        (
+            e.buffer.text(),
+            e.buffer
+                .status
+                .as_ref()
+                .map(|s| s.0.clone())
+                .unwrap_or_default(),
+        )
+    }
+
+    fn set_text(t: &mut DbTab, text: &str) {
+        t.edit.as_mut().unwrap().buffer.set_text_edited(text);
+    }
+
+    fn raw(kv: &RecKv, t: &str, k: &str) -> String {
+        String::from_utf8(kv.get(t, k.as_bytes()).unwrap().unwrap()).unwrap()
+    }
+
+    fn toml_ok(_doc: &str, text: &str) -> Result<(), String> {
+        toml::from_str::<toml::Value>(text)
+            .map(|_| ())
+            .map_err(|e| e.to_string().lines().next().unwrap_or("").to_string())
+    }
+
+    /// `e` on a JSON row: pretty JSON (key order kept) in the buffer,
+    /// titled with the row; `:w` writes it back compact and the detail
+    /// shows it; the buffer stays open, clean; `:q` closes.
+    #[test]
+    fn e_opens_pretty_json_and_w_writes_it_back_compact() {
+        let rt = rt();
+        let kv = Arc::new(RecKv::with(&[("t", &["k1"])]));
+        kv.put("t", b"k1", br#"{"b":1,"a":[1,2]}"#).unwrap();
+        let mut t = tab(&rt, kv.clone());
+        key(&mut t, 'e');
+        assert!(t.edit.is_none(), "not from the Trees pane");
+        keys(&mut t, "le");
+        let (text, status) = ed(&t);
+        assert_eq!(text, "{\n  \"b\": 1,\n  \"a\": [\n    1,\n    2\n  ]\n}");
+        assert_eq!(status, ":w save  :q close  (dirty: :q! discards)");
+        assert_eq!(
+            t.edit.as_ref().unwrap().buffer.syntax_ext.as_deref(),
+            Some("json")
+        );
+        let s = screen(&mut t);
+        assert!(
+            s.contains(" edit t / k1 ") && s.contains("(dirty: :q! discards)"),
+            "{s}"
+        );
+        set_text(&mut t, &text.replace("\"b\": 1", "\"b\": 2"));
+        keys(&mut t, ":w\n");
+        assert!(render_is_pure(&mut t), "render merges nothing");
+        settle(&mut t, |t| t.writes == 0);
+        assert_eq!(
+            raw(&kv, "t", "k1"),
+            r#"{"b":2,"a":[1,2]}"#,
+            "compact, in order"
+        );
+        let msg = "saved t/k1 (17 bytes)";
+        assert_eq!(t.last_status.as_deref(), Some(msg));
+        let (_, status) = ed(&t);
+        assert_eq!(status, msg);
+        assert!(
+            !t.edit.as_ref().unwrap().buffer.dirty,
+            "clean after the save"
+        );
+        assert!(t.detail.as_ref().unwrap().body.contains("\"b\": 2"));
+        keys(&mut t, ":q\n");
+        assert!(t.edit.is_none());
+        assert!(screen(&mut t).contains("\"b\": 2"), "the detail shows it");
+    }
+
+    /// A JSON row that no longer parses: `not saved: not JSON: line L col
+    /// C ...` in the modeline and the status line, nothing written, the
+    /// buffer still open and dirty; `:wq` too.
+    #[test]
+    fn invalid_json_is_not_saved() {
+        let rt = rt();
+        let kv = Arc::new(RecKv::with(&[("t", &["k1"])]));
+        let mut t = tab(&rt, kv.clone());
+        keys(&mut t, "le");
+        set_text(&mut t, "{\"v\": ");
+        for cmd in [":w\n", ":wq\n"] {
+            keys(&mut t, cmd);
+            settle(&mut t, |t| t.writes == 0);
+            let (_, status) = ed(&t);
+            assert!(
+                status.starts_with("not saved: not JSON: line 1 col"),
+                "{status}"
+            );
+            assert_eq!(t.last_status.as_deref(), Some(status.as_str()));
+            assert!(t.edit.as_ref().unwrap().buffer.dirty);
+            assert_eq!(raw(&kv, "t", "k1"), r#"{"v":1}"#, "the store is unchanged");
+        }
+        // Esc on the dirty buffer stays and says so; `:q!` discards.
+        key(&mut t, '\x1b');
+        assert!(t.edit.is_some());
+        assert_eq!(ed(&t).1, kludge_buffer::ESC_DIRTY_MSG);
+        keys(&mut t, ":q!\n");
+        assert!(t.edit.is_none());
+        assert_eq!(t.last_status.as_deref(), Some("edits discarded"));
+    }
+
+    /// `Esc` on a clean buffer in normal mode closes; dirty stays.
+    #[test]
+    fn esc_closes_a_clean_buffer_only() {
+        let rt = rt();
+        let kv = Arc::new(RecKv::with(&[("t", &["k1"])]));
+        let mut t = tab(&rt, kv.clone());
+        keys(&mut t, "le");
+        key(&mut t, '\x1b');
+        assert!(t.edit.is_none(), "clean: Esc closes");
+        assert!(!t.captures_input());
+        keys(&mut t, "e");
+        set_text(&mut t, "{\"v\": 3}");
+        key(&mut t, '\x1b');
+        assert!(t.edit.is_some(), "dirty: stays");
+        assert_eq!(ed(&t).1, kludge_buffer::ESC_DIRTY_MSG);
+        // `:wq` saves and closes.
+        keys(&mut t, ":wq\n");
+        settle(&mut t, |t| t.writes == 0);
+        assert!(t.edit.is_none());
+        assert_eq!(raw(&kv, "t", "k1"), r#"{"v":3}"#);
+    }
+
+    /// `config/docs` goes through `ConfigStore` with the shell's
+    /// validator: TOML highlighting, the history grows by the replaced
+    /// text, the shell is told to reload; bad TOML is refused; without a
+    /// validator it isn't edited at all.
+    #[test]
+    fn config_docs_edits_go_through_the_config_store() {
+        let rt = rt();
+        let kv = Arc::new(RecKv::default());
+        let store = kludge_storage::ConfigStore::new(kv.clone());
+        store.save("config", "[editor]\ntab_width = 4\n").unwrap();
+        let history = || store.history("config").unwrap().len();
+        assert_eq!(history(), 0);
+        let mut t = tab_with(&rt, kv.clone(), |t| t.with_doc_validator(toml_ok));
+        assert_eq!(t.entries.tree_name, "config/docs");
+        keys(&mut t, "le");
+        let (text, _) = ed(&t);
+        assert_eq!(text, "[editor]\ntab_width = 4\n", "as stored");
+        assert_eq!(
+            t.edit.as_ref().unwrap().buffer.syntax_ext.as_deref(),
+            Some("toml")
+        );
+        // Bad TOML: refused, nothing written.
+        set_text(&mut t, "[editor\ntab_width = 2\n");
+        keys(&mut t, ":w\n");
+        assert!(ed(&t).1.starts_with("not saved: "), "{}", ed(&t).1);
+        assert_eq!(t.writes, 0);
+        assert_eq!(
+            store.load("config").unwrap().as_deref(),
+            Some("[editor]\ntab_width = 4\n")
+        );
+        assert!(t.take_pending_action().is_none());
+        // Good TOML: saved through the store (history +1), reload asked.
+        set_text(&mut t, "[editor]\ntab_width = 2\n");
+        keys(&mut t, ":wq\n");
+        settle(&mut t, |t| t.writes == 0);
+        assert!(t.edit.is_none());
+        assert_eq!(
+            store.load("config").unwrap().as_deref(),
+            Some("[editor]\ntab_width = 2\n")
+        );
+        assert_eq!(history(), 1, "the replaced text is in the history");
+        assert!(matches!(
+            t.take_pending_action(),
+            Some(TabAction::ConfigChanged)
+        ));
+        assert_eq!(
+            t.last_status.as_deref(),
+            Some("saved config/docs/config (23 bytes)")
+        );
+        assert!(
+            t.detail.as_ref().unwrap().body.contains("tab_width = 2"),
+            "text detail"
+        );
+        // No validator: not edited here.
+        let mut t = tab(&rt, kv.clone());
+        keys(&mut t, "le");
+        assert!(t.edit.is_none());
+        assert_eq!(
+            t.last_status.as_deref(),
+            Some("not editable: no config validator in this build")
+        );
+    }
+
+    /// `env/profiles` goes through `EnvStore` (the generation moves, so
+    /// every session's Settings / HTTP / Cloud views re-read); a `name`
+    /// that isn't the row's is refused.
+    #[test]
+    fn env_profile_edits_go_through_the_env_store() {
+        let rt = rt();
+        let kv = Arc::new(RecKv::default());
+        let store = kludge_storage::EnvStore::new(kv.clone());
+        let mut p = kludge_storage::EnvProfile::new("dev");
+        p.http
+            .push(kludge_storage::EnvVar::new("HOST", "a.example"));
+        store.save(&p).unwrap();
+        let mut t = tab(&rt, kv.clone());
+        // env/meta, env/profiles (no history yet).
+        assert_eq!(t.entries.tree_name, "env/meta");
+        keys(&mut t, "j");
+        settle(&mut t, |t| !t.entries.keys.is_empty());
+        keys(&mut t, "le");
+        let (text, _) = ed(&t);
+        assert!(text.starts_with("{\n  \"name\": \"dev\""), "{text}");
+        set_text(&mut t, &text.replace("\"dev\"", "\"qa\""));
+        keys(&mut t, ":w\n");
+        assert!(ed(&t).1.contains("the row is `dev`"), "{}", ed(&t).1);
+        let g = kludge_storage::env_generation();
+        set_text(&mut t, &text.replace("a.example", "b.example"));
+        keys(&mut t, ":wq\n");
+        settle(&mut t, |t| t.writes == 0);
+        assert!(t.edit.is_none(), "{:?}", t.last_status);
+        let back = store.load("dev").unwrap().unwrap();
+        assert_eq!(back.http[0].value, "b.example");
+        assert!(
+            kludge_storage::env_generation() > g,
+            "the env generation moved"
+        );
+        assert_eq!(store.history("dev").unwrap().len(), 1, "the old vars kept");
+        // Not a profile at all.
+        keys(&mut t, "e");
+        set_text(&mut t, "{\"nope\": 1}");
+        keys(&mut t, ":w\n");
+        assert!(
+            ed(&t).1.starts_with("not saved: not a profile: "),
+            "{}",
+            ed(&t).1
+        );
+    }
+
+    /// A table with a writer from the shell (`cloud/valkey`'s `ConnStore`):
+    /// its check refuses, its write is the only write; without one the
+    /// table is refused.
+    #[test]
+    fn a_shell_writer_owns_its_table() {
+        let rt = rt();
+        let kv = Arc::new(RecKv::with(&[("cloud/valkey", &["prod"])]));
+        let mut t = tab(&rt, kv.clone());
+        keys(&mut t, "le");
+        assert!(t.edit.is_none());
+        assert!(
+            t.last_status
+                .as_deref()
+                .unwrap()
+                .contains("not in this build")
+        );
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let w = log.clone();
+        let writer = RowWriter {
+            check: Arc::new(|_, text| {
+                if text.contains("\"bad\"") {
+                    Err("not a Valkey connection".into())
+                } else {
+                    Ok(())
+                }
+            }),
+            write: Arc::new(move |k, text| {
+                w.lock()
+                    .unwrap()
+                    .push(format!("{}={text}", String::from_utf8_lossy(k)));
+                Ok(())
+            }),
+        };
+        let mut t = tab_with(&rt, kv.clone(), |t| {
+            t.with_row_writer(kludge_storage::CLOUD_VALKEY_TABLE, writer)
+        });
+        keys(&mut t, "le");
+        let (text, _) = ed(&t);
+        assert!(
+            text.contains("\"v\": 1"),
+            "the real value, not the mask: {text}"
+        );
+        set_text(&mut t, "{\"bad\": 1}");
+        keys(&mut t, ":w\n");
+        assert_eq!(ed(&t).1, "not saved: not a Valkey connection");
+        set_text(&mut t, "{\"v\": 2}");
+        keys(&mut t, ":wq\n");
+        settle(&mut t, |t| t.writes == 0);
+        assert_eq!(*log.lock().unwrap(), ["prod={\"v\": 2}"]);
+        assert_eq!(raw(&kv, "cloud/valkey", "prod"), r#"{"v":1}"#, "no raw put");
+    }
+
+    /// Refused with a reason: a binary payload, the coder index's
+    /// tables, the Notes table, the stored credentials.
+    #[test]
+    fn rows_that_are_not_edited_here_say_why() {
+        let rt = rt();
+        let kv = Arc::new(RecKv::default());
+        kv.put("bin", b"k", &[0xff, 0x00, 0x01]).unwrap();
+        kv.put("cloud/creds", b"dev", b"{}").unwrap();
+        kv.put("coder/index/meta", b"roots", b"[]").unwrap();
+        kv.put("notes/items", b"n1", b"{\"title\":\"x\"}").unwrap();
+        let mut t = tab(&rt, kv.clone());
+        let mut seen = Vec::new();
+        for (i, want) in [
+            "not editable: not text (3 bytes)",
+            "not editable: secret temporary credentials: kludge cloud logout removes them",
+            "not editable: derived from files: re-run !index",
+            "not editable: edit in the Notes view (1)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i > 0 {
+                keys(&mut t, "hj");
+                settle(&mut t, |t| !t.entries.keys.is_empty());
+            }
+            keys(&mut t, "le");
+            assert!(t.edit.is_none(), "{want}");
+            assert_eq!(t.last_status.as_deref(), Some(want));
+            seen.push(screen(&mut t));
+        }
+        assert!(
+            seen[3].contains("not editable: edit in the Notes view (1)"),
+            "{}",
+            seen[3]
+        );
     }
 }
 
@@ -2039,6 +2735,11 @@ const DB_ENTRIES_HERE: &[kludge_tab_api::HereKey] = &[
     ("j / k", "move", "Cursor in the entries"),
     ("Enter / l", "open", "The entry's detail"),
     ("h", "tables", "Back to the table list"),
+    (
+        "e",
+        "edit",
+        "Edit the row's text (JSON pretty); :w saves through its owner",
+    ),
     ("d", "delete", "Delete the row (y confirms)"),
     ("D / C", "drop / compact", "Drop / compact the table"),
     ("/", "filter", "Prefix filter on the keys"),
@@ -2048,8 +2749,29 @@ const DB_ENTRIES_HERE: &[kludge_tab_api::HereKey] = &[
 const DB_DETAIL_HERE: &[kludge_tab_api::HereKey] = &[
     ("j / k", "scroll", "Scroll the value"),
     ("h", "back", "Back to the entries"),
+    (
+        "e",
+        "edit",
+        "Edit the row's text (JSON pretty); :w saves through its owner",
+    ),
     ("D / C", "drop / compact", "Drop / compact the table"),
     ("/", "filter", "Prefix filter on the keys"),
+];
+
+const DB_EDIT_HERE: &[kludge_tab_api::HereKey] = &[
+    (
+        ":w",
+        "save",
+        "Check the text (JSON / the config parsers / the profile shape) and save it through the table's owner",
+    ),
+    (":wq / :x", "save + close", "Save, then back to the entries"),
+    (
+        ":q / Esc",
+        "close",
+        "Close a clean buffer (dirty: it stays open and says so)",
+    ),
+    (":q!", "discard", "Close and drop the edits"),
+    ("F1", "help", "This help (? is typed into the buffer)"),
 ];
 
 const DB_FILTER_HERE: &[kludge_tab_api::HereKey] = &[

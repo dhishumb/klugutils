@@ -194,13 +194,16 @@ Tables are owned by the tab that uses them:
 - `chat/transcripts`
 - `editor/workspaces`, `editor/breakpoints`
 - `coder/index/chunks` (vector), `coder/index/meta`
-- `notes/items` (vector)
+- `notes/items` (vector; the name is `NOTES_TABLE` here so the DB view
+  can refuse to edit its rows without depending on the Notes crate)
 - `cloud/valkey` (the Cloud tab's Valkey connections,
   `kludge_tab_cloud::connections::ConnStore`): one JSON row per
-  connection, key = the lowercase name, value `{v: 1, name, url, auth:
-  "url" | "aws"}`. A `url` connection's URL may hold a password, so the
-  table is in `MASKED_TABLES`; this crate owns only the name
-  (`CLOUD_VALKEY_TABLE`).
+  connection, key = the lowercase name, value `{v: 2, name, auth:
+  "aws" | "manual", host, port, user?, password?, tls, iam (aws),
+  timeout_ms, db?}` (v1 `{name, url, auth}` rows are migrated on read).
+  A connection may hold a password, so the table is in `MASKED_TABLES`
+  (the DB view's `e` still shows the real row: it is the editor); this
+  crate owns only the name (`CLOUD_VALKEY_TABLE`).
 - `cloud/creds` (the Cloud tab's `CredStore`, `kludge_tab_cloud::auth::store`):
   one JSON row per profile, key = the profile name, value `{v, profile,
   kind: "token", access_key_id, secret_access_key, session_token,

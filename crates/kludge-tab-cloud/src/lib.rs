@@ -518,7 +518,8 @@ impl CloudTab {
             .field("user", c.user.as_deref().unwrap_or(""))
             .masked_field("password", password)
             .field("timeout ms", &c.timeout_ms.to_string())
-            .toggle("TLS", c.tls);
+            .toggle("TLS", c.tls)
+            .toggle("IAM auth", c.iam);
         sync_conn_form(&mut form);
         self.mode = Mode::ConnForm {
             old: old.map(|c| c.name.clone()),
@@ -558,6 +559,10 @@ impl CloudTab {
             _ => Some(typed.to_string()),
         };
         c.tls = form.is_on(TLS);
+        c.iam = auth == ConnAuth::Aws && form.is_on(IAM);
+        if c.iam && form.value(USER).trim().is_empty() {
+            return Err("user: IAM auth signs the token for a user - type it".into());
+        }
         // Not in the form: a v1 URL's `/db` (or the CLI's `--db`) stays.
         c.db = stored.and_then(|s| s.db);
         let c = c.checked()?;
@@ -849,7 +854,7 @@ impl CloudTab {
         }
         if let Some((print, generation, at)) = &self.auto_after
             && *print == self.print
-            && *generation == kludge_storage::cloud_creds_generation()
+            && *generation == self.creds.generation()
             && self.creds.now() < *at
         {
             return false;
@@ -888,11 +893,7 @@ impl CloudTab {
                 self.auto_after = info.expires_at.map(|e| {
                     let refresh = e.checked_sub(auth::REFRESH_MARGIN).unwrap_or(e);
                     let at = if refresh > now { refresh } else { e };
-                    (
-                        self.print.clone(),
-                        kludge_storage::cloud_creds_generation(),
-                        at,
-                    )
+                    (self.print.clone(), self.creds.generation(), at)
                 });
                 self.cred_info = Some(info);
                 self.auth_note = None;
@@ -1745,9 +1746,9 @@ impl CloudTab {
                     String::new(),
                     "  n  add a connection: alias, host, port, user, password,".into(),
                     "     timeout and TLS, into one of two sections:".into(),
-                    "     [aws]     ElastiCache IAM auth: the password is a token".into(),
-                    "               signed with the profile's cloud credentials".into(),
-                    format!("               (profile `{p}`); TLS always on"),
+                    "     [aws]     ElastiCache: TLS always on; the password is the".into(),
+                    "               cluster's auth token, or IAM auth on: a token".into(),
+                    format!("               signed with profile `{p}`'s cloud credentials"),
                     "     [manual]  user and password typed; TLS as you set it".into(),
                     String::new(),
                     "  or: kludge cloud valkey add <name> --aws|--manual --host <h> ...".into(),
@@ -2228,19 +2229,26 @@ mod conn_field {
     pub const PASSWORD: usize = 5;
     pub const TIMEOUT: usize = 6;
     pub const TLS: usize = 7;
+    pub const IAM: usize = 8;
 }
 
-/// The connection form after a key: `aws` has no password (the token is
-/// signed) and TLS on for good; `manual` both editable.
+/// The connection form after a key: `aws` has TLS on for good and an
+/// `IAM auth` toggle - on, the password is off (the token is signed) and
+/// the user is required on submit; off, the password is the cluster's
+/// auth token. `manual`: password and TLS editable, no IAM.
 fn sync_conn_form(form: &mut Form) {
     use conn_field::*;
     if ConnAuth::parse(form.value(SECTION)) == Some(ConnAuth::Aws) {
-        form.set_disabled(PASSWORD, Some("- token -"));
         form.set_on(TLS, true);
         form.set_disabled(TLS, Some("aws: always on"));
+        form.set_disabled(IAM, None);
+        let note = form.is_on(IAM).then_some("- IAM token -");
+        form.set_disabled(PASSWORD, note);
     } else {
         form.set_disabled(PASSWORD, None);
         form.set_disabled(TLS, None);
+        form.set_on(IAM, false);
+        form.set_disabled(IAM, Some("manual: n/a"));
     }
 }
 
@@ -2401,7 +2409,7 @@ const CLOUD_VALKEY_UNSET_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "n",
         "add connection",
-        "Add a Valkey connection: [aws] (host, IAM token) or [manual] (credentials in the url)",
+        "Add a Valkey connection: [aws] (ElastiCache: TLS, password or IAM auth) or [manual] (user / password, TLS toggle)",
     ),
     (
         "e",

@@ -11,7 +11,8 @@ still gates it and implies `tab-notes`. It still implements `Tab`
 whole - keys, footer, help - so it doesn't know it is embedded.
 
 Browser over the embedded LanceDB plus a vector-search front end for
-the coder index, with three writes to clean it up (`d` / `D` / `C`). Three columns: **Trees** (left,
+the coder index, with three writes to clean it up (`d` / `D` / `C`)
+and a row editor (`e`, below). Three columns: **Trees** (left,
 ~22%) · **Entries** (middle, ~33%) · **Detail** (right, fill).
 
 Trees are discovered via `KvStore::tables()` so anything new shows
@@ -25,9 +26,12 @@ Keys load lazily in batches of 200; `M` fetches the next batch.
 Only the value at the focused key is decoded, so big trees stay
 snappy.
 
-The Detail column tries JSON first (pretty-printed), and falls back
-to a 256-byte hex+ascii preview with a `(binary, N bytes)` header
-for non-JSON payloads (e.g. the HNSW bincode blob).
+The Detail column tries JSON first (pretty-printed), then UTF-8 text
+without a NUL as it is (a config document's TOML), and falls back to a
+256-byte hex+ascii preview with a `(binary, N bytes)` header for the
+rest (e.g. the HNSW bincode blob). Vector tables (`notes/items`,
+`coder/index/chunks`) list no rows here: `KvStore::iter` skips batches
+without `key` / `value` columns - only their count and size show.
 
 ## Keybindings
 
@@ -48,6 +52,7 @@ for non-JSON payloads (e.g. the HNSW bincode blob).
 | `d` (Entries)  | Delete the selected row: `delete `k` from `t`? y/n` |
 | `D`            | Drop the focused table: a `Form` wanting its name typed (rows), a y/n (empty); `PROTECTED` (`config/docs`, `env/profiles`) refused with a pointer to `kludge db drop --force` |
 | `C`            | Compact the focused table (`KvStore::compact`) |
+| `e` (Entries / Detail) | Edit the row's text in the vim buffer (below) |
 
 ## Footer
 
@@ -58,8 +63,9 @@ footer), per pane and prompt:
 | State | Footer |
 | ----- | ------ |
 | Trees | `j/k move  Enter open  D drop  C compact  / filter  v search  ? help` |
-| Entries | `j/k move  Enter open  d delete  D drop  C compact  / filter  ? help` |
-| Detail | `h back  D drop  C compact  / filter  ? help` |
+| Entries | `j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help` |
+| Detail | `h back  e edit  D drop  C compact  / filter  ? help` |
+| `e` row editor | `:w save  :wq save + close  :q close  :q! discard  Esc close (clean)  F1 help` |
 | vector results | `j/k move  Enter open in Editor  M more  Esc close  ? help` |
 | `/` filter typing | `type to filter keys  Enter keep  Backspace erase  Esc cancel  F1 help` |
 | vector query typing | `type a query  Enter search  Esc cancel  F1 help` |
@@ -122,13 +128,83 @@ showing the tree count and the currently-viewed tree. When a Detail
 value is loaded, it's attached as `Attachment::Text` so chat queries
 about "this entry" have the decoded body in scope.
 
-Out of scope: `put`, tree-level exports, schema-aware decoders per
-tree, multi-key selection.
+## Row editor (`e`, `edit.rs`)
+
+`e` on the selected row (Entries or Detail, not vector mode) opens its
+payload in a `kludge_buffer::Buffer` - a scratch,
+`scratch_host_persisted` (no `SharedDocs`: the row is not a file) -
+drawn over the three panes (`render_edit`: a title row ` edit <table>
+/ <key> ` + `json` / `text`, then the buffer with
+`render_with_focus(.., true)`, so insert mode gets the real cursor).
+The modeline starts on `:w save  :q close  (dirty: :q! discards)`.
+`captures_input` is true while it is open: `?` is typed, `F1` is the
+shell's help; digits don't switch the Notes views. `Esc` on a clean
+buffer in normal mode closes (`handle_event_closing_on_esc`); dirty, it
+stays with `ESC_DIRTY_MSG`; `:q!` discards; a clean `:q` / `ZZ` with
+moved text saves and closes, like Settings raw mode.
+
+**What opens** (`editable_text`): a payload that is UTF-8 without a NUL.
+JSON (it parses) opens pretty-printed by `kludge_buffer::json::pretty`
+(2 spaces, key order kept) with JSON highlighting; other text as is
+(TOML highlighting for `config/docs`, else `txt`). **Refused**, with
+`not editable: <why>` on the status line: not text (`not text (N
+bytes)`); a whole table (`refused_table`, checked before any row):
+`kludge_agents::index::INDEX_TABLES` (`coder/index/chunks`,
+`coder/index/meta`: `derived from files: re-run !index`),
+`kludge_storage::NOTES_TABLE` (`edit in the Notes view (1)`: the Notes
+view keeps the embedding in step), `cloud/creds` (secret temporary
+credentials); `cloud/valkey` without a writer (the Cloud tab not
+built) and `config/docs` without a validator are refused too. Vector
+rows otherwise never list (see above), so there is no vector-row edit
+path and no `put_payload` on `VectorStore`.
+
+**`:w` / `:wq` / `:x`** are intercepted (the buffer's `command`, as in
+Settings raw mode). Unchanged text: `no changes`, nothing written.
+Otherwise `edit::prepare` checks on the session thread (parsing only)
+and picks the writer - never a raw `put` for a table that has an owner:
+
+| Table | Check | Write (blocking worker) |
+| ----- | ----- | ----- |
+| `config/docs` | `with_doc_validator` (core passes `config_hub::validate`, the real parsers) | `ConfigStore::save` (the replaced text to history); then `TabAction::ConfigChanged` so every session reloads |
+| `env/profiles` | `EnvProfile` from the JSON, its `name` (normalized) = the row's | `EnvStore::save` (history; bumps `env_generation`) |
+| a `with_row_writer` table (core: `cloud/valkey`, `cfg(tab-cloud)`) | the writer's `check` (`ValkeyConn::from_json` + `checked()`, named as the row) | the writer's `write` (`ConnStore::save`, the v2 shape; bumps `connections::generation`) |
+| anything else | a JSON row must still parse (`not JSON: line L col C: ...`) and is stored compact (`compact_json`: whitespace between tokens dropped, key order and numbers byte for byte - `serde_json::to_vec` of a `Value` would re-sort keys); text as typed | `KvStore::put` |
+
+A refused text: `not saved: <reason>` in the modeline and the status
+line, the buffer stays open and dirty, nothing is written (`writes`
+unchanged). Accepted: `saving t/k...`, the write and
+`tables_with_stats` on `spawn_blocking`, `DbMsg::Saved` merged in
+`poll` (`merge_saved`): `saved <table>/<key> (N bytes)` (N = the
+stored payload's size, read back), `:wq` closes, `:w` leaves it open
+and clean; the detail is re-read and the entry list re-fetched from 0
+(`DbMsg::Entries { skip: 0 }` replaces the list, the cursor stays);
+sizes refresh. A write failure is `not saved: ...` the same way. Gate:
+none beyond `d`'s (which is ungated): the DB view is the place you go
+to touch the store. Multi-client: the stores bump their generations
+(env, connections) and config reloads through the hub, so other
+sessions' Settings / HTTP / Cloud views follow; a generic table has no
+watcher (its owner reads on next use).
+
+Tests (`write_tests`): `e_opens_pretty_json_and_w_writes_it_back_compact`,
+`invalid_json_is_not_saved` (+ dirty `Esc` stays, `:q!`),
+`esc_closes_a_clean_buffer_only`, `config_docs_edits_go_through_the_config_store`
+(TOML highlighting, bad TOML refused, history +1, `ConfigChanged`, no
+validator -> refused), `env_profile_edits_go_through_the_env_store`
+(generation bumped, a renamed `name` refused, not a profile),
+`a_shell_writer_owns_its_table`, `rows_that_are_not_edited_here_say_why`
+(binary, `cloud/creds`, coder, notes); `edit::tests`. kludge-core:
+`tab_order_tests::notes_2_shows_the_db_view_which_deletes_and_compacts`
+(`e` + vim keys + `:wq` through Lance, `F1` from the editor),
+`db_writer_tests` (the `cloud/valkey` writer), the glyph guard's
+`db:edit-json` / `db:edit-refused`.
+
+Out of scope: tree-level exports, schema-aware decoders per tree,
+multi-key selection, adding rows.
 
 ## The `?` Here section
 
 `DbTab::here` mirrors `footer()` state for state - tables, entries,
 detail, the key filter, the vector prompt / hits, a confirm, the typed
-drop - with full descriptions (`DB_*_HERE`), titled `Here: <state>`;
+drop, the row editor (`Here: editing a row`, `DB_EDIT_HERE`) - with full descriptions (`DB_*_HERE`), titled `Here: <state>`;
 the footer row stays. Inside Notes the host appends `1 / 2` and `] / [`
 (the views) while nothing is typed.

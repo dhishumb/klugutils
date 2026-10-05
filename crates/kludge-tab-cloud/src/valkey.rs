@@ -269,7 +269,7 @@ pub fn parse_url(url: &str) -> CloudResult<Target> {
         Some(a) => match a.split_once(':') {
             Some((u, p)) => (
                 (!u.is_empty()).then(|| percent_decode(u)),
-                Some(percent_decode(p)),
+                (!p.is_empty()).then(|| percent_decode(p)),
             ),
             // `redis://secret@host`: a bare password.
             None => (None, Some(percent_decode(a))),
@@ -287,7 +287,7 @@ pub fn parse_url(url: &str) -> CloudResult<Target> {
     })
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

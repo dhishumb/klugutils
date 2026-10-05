@@ -432,6 +432,9 @@ pub struct CredCache {
     entries: tokio::sync::Mutex<HashMap<String, Entry>>,
     clock: Clock,
     store: Option<CredStore>,
+    /// The logout counter: [`kludge_storage::cloud_creds_generation`]
+    /// (process-wide), or a test's own.
+    generation: fn() -> u64,
 }
 
 struct Entry {
@@ -460,7 +463,23 @@ impl CredCache {
             entries: tokio::sync::Mutex::new(HashMap::new()),
             clock,
             store: None,
+            generation: kludge_storage::cloud_creds_generation,
         }
+    }
+
+    /// Tests: read the logout counter from `generation` instead of the
+    /// process-wide one, so a logout another test makes (they share the
+    /// process) can't invalidate this cache's sets mid-test.
+    #[doc(hidden)]
+    pub fn with_generation(mut self, generation: fn() -> u64) -> Self {
+        self.generation = generation;
+        self
+    }
+
+    /// The logout counter this cache compares (normally
+    /// [`kludge_storage::cloud_creds_generation`]).
+    pub fn generation(&self) -> u64 {
+        (self.generation)()
     }
 
     /// This cache, backed by `store` (memory first, then the store).
@@ -475,6 +494,7 @@ impl CredCache {
             entries: tokio::sync::Mutex::new(HashMap::new()),
             clock: self.clock.clone(),
             store: self.store.clone(),
+            generation: self.generation,
         }
     }
 
@@ -510,7 +530,7 @@ impl CredCache {
         source: &dyn CredentialSource,
     ) -> Result<Creds, AuthError> {
         let print = Self::print(env, source);
-        let generation = kludge_storage::cloud_creds_generation();
+        let generation = self.generation();
         let mut map = self.entries.lock().await;
         if let Some(e) = map.get(&env.profile)
             && e.print == print
@@ -575,9 +595,7 @@ impl CredCache {
         let map = self.entries.try_lock().ok()?;
         map.get(profile)
             .filter(|e| {
-                e.print == print
-                    && self.current(e, kludge_storage::cloud_creds_generation())
-                    && self.fresh(&e.creds)
+                e.print == print && self.current(e, self.generation()) && self.fresh(&e.creds)
             })
             .map(|e| e.creds.info())
     }

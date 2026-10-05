@@ -6,6 +6,59 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **DB view: `e` edits a row.** In the Notes tab's DB view, `e` on the
+  selected row (Entries or Detail) opens its value in the vim editor
+  over the three columns, titled `edit <table> / <key>`: JSON
+  pretty-printed (2 spaces, key order kept), other text as is
+  (`config/docs` with TOML highlighting). `:w` saves, `:wq` / `:x` save
+  and close, `Esc` / `:q` close a clean buffer (a dirty one stays and
+  says so), `:q!` discards. A save is checked and written by the
+  table's owner: `config/docs` through the config store (the real
+  parsers, history kept, every session reloads), `env/profiles` through
+  the profile store (history, every session follows), `cloud/valkey`
+  through the Cloud tab's connection store; any other table must still
+  be JSON if it was (stored compact, key order kept). A rejected text
+  shows `not saved: <reason>` and nothing is written; a save says
+  `saved <table>/<key> (N bytes)`. Not edited here, with the reason:
+  binary values (`not text (N bytes)`), the coder index (`re-run
+  !index`), notes (`edit in the Notes view (1)`), stored cloud
+  credentials. The Detail column now shows plain text (a TOML document)
+  as text instead of a hex dump.
+
+### Changed
+
+- **Cloud: `[aws]` Valkey connections authenticate with a password;
+  IAM is opt-in.** ElastiCache clusters with an `AUTH` password (an
+  auth token) now just work: the `[aws]` form has a masked **password**
+  (optional), an optional **user**, TLS always on, and a new **IAM auth
+  `[ ]`** toggle, off by default. Off: kludge connects over `rediss://`
+  with `AUTH [user] password` (no `AUTH` when both are empty) and needs
+  no AWS credentials - the profile's session token stays for S3 /
+  DynamoDB. On: the previous behaviour - the password field reads `-
+  IAM token -`, the user is required, and the token is signed with the
+  profile's cloud credentials. In `[manual]` the row reads `manual:
+  n/a`. List rows add ` iam` after `tls`.
+- **CLI:** `kludge cloud valkey add <name> --aws --host <h> [--user u]
+  [--password-stdin] [--iam]` (`--password-stdin` now works with
+  `--aws`; `--iam` is aws only and takes no password); `list` has an
+  `iam` column.
+- **Stored rows:** `cloud/valkey` `aws` rows gain `"iam"`. A v2 row
+  without it reads as a password connection; a v1 (url) `aws` row with
+  a user and no password - the shape that minted an IAM token before -
+  reads as `iam: true`, so existing IAM connections keep connecting the
+  same way.
+- **Fix:** a Valkey connection with a user and no password no longer
+  sends the user name as the password (`redis://u@h` is a bare
+  password in a URL; it is written `u:@` now, and an empty password in
+  a URL means no `AUTH`).
+- **Tests:** `a_short_token_does_not_loop_the_login` (Cloud) is
+  deterministic: the process-wide logout counter, bumped by other tests
+  removing stored credentials, could void the login's hold between its
+  login and its polls and start a second one under load; the login
+  tests now give their credential caches their own counter.
+
 ## [3.21.0] — 2026-10-02
 
 ### Upgrading

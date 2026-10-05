@@ -2,11 +2,12 @@
 name = "kludge-tab-db"
 version.workspace = true
 edition = "2024"
-description = "kludge DB tab — read-only browser + vector search (addon, feature `tab-db`)"
+description = "kludge DB view — browser, row editor + vector search (addon, feature `tab-db`)"
 license = "MIT"
 
 [dependencies]
 kludge-agents  = { path = "../kludge-agents", default-features = false }
+kludge-buffer  = { path = "../kludge-buffer" }
 kludge-storage = { path = "../kludge-storage" }
 kludge-tab-api = { path = "../kludge-tab-api" }
 
@@ -18,3 +19,6 @@ serde_json = "1.0.149"
 [dev-dependencies]
 # Only for the config defaults `Index` / `EmbeddingClient` take in tests.
 kludge-config = { path = "../kludge-config" }
+# A stand-in for the shell's config validator in the row-editor tests
+# (already in the tree via kludge-config).
+toml = "0.8"

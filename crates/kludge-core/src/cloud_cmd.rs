@@ -9,7 +9,7 @@
 //! through the server when one is up, so its sessions drop their copies.
 //!
 //! `kludge cloud valkey list | add <name> --aws|--manual --host <h>
-//! [--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls]
+//! [--port <p>] [--user <u>] [--password-stdin] [--iam] [--tls|--no-tls]
 //! [--timeout <ms>] [--db <n>] | add <name> <url> [--aws|--manual] | rm
 //! <name>` manages the Valkey connections (`cloud/valkey`) straight in
 //! LanceDB -
@@ -69,7 +69,7 @@ pub(crate) fn check_text_with(
 }
 
 /// The `add` syntax, for errors.
-const VALKEY_ADD_USAGE: &str = "cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls] [--timeout <ms>] [--db <n>], or add <name> <url> [--aws|--manual]";
+const VALKEY_ADD_USAGE: &str = "cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--iam] [--tls|--no-tls] [--timeout <ms>] [--db <n>], or add <name> <url> [--aws|--manual] [--iam]";
 
 /// `kludge cloud valkey add <name> ...`: the connection the flags (or the
 /// URL) describe. `read_stdin` gives the password for `--password-stdin`.
@@ -87,6 +87,7 @@ fn valkey_add(
     let mut timeout = None;
     let mut db = None;
     let mut password_stdin = false;
+    let mut iam = false;
     let mut it = rest.iter().copied();
     fn value<'a>(flag: &str, v: Option<&'a str>) -> color_eyre::Result<&'a str> {
         v.ok_or_else(|| eyre!("cloud valkey add: {flag} needs a value ({VALKEY_ADD_USAGE})"))
@@ -114,6 +115,7 @@ fn valkey_add(
             }
             "--user" => user = Some(value(a, it.next())?),
             "--password-stdin" => password_stdin = true,
+            "--iam" => iam = true,
             "--tls" => tls = Some(true),
             "--no-tls" => tls = Some(false),
             "--timeout" => {
@@ -148,7 +150,7 @@ fn valkey_add(
         }
         (None, Some(h)) => {
             let auth = auth.ok_or_else(|| {
-                eyre!("cloud valkey add: --aws (IAM token) or --manual (user / password)")
+                eyre!("cloud valkey add: --aws (ElastiCache: password, or --iam) or --manual (user / password)")
             })?;
             ValkeyConn::new(name, auth, h)
         }
@@ -177,12 +179,19 @@ fn valkey_add(
         }
         c.db = Some(d);
     }
-    if password_stdin {
-        if aws {
+    if iam {
+        if !aws {
+            return Err(eyre!("cloud valkey add: --iam is for --aws connections"));
+        }
+        if password_stdin {
             return Err(eyre!(
-                "cloud valkey add: --aws has no password (the token is signed with the profile's credentials)"
+                "cloud valkey add: --iam has no password (the token is signed with the profile's credentials)"
             ));
         }
+        c.iam = true;
+        c.password = None;
+    }
+    if password_stdin {
         let text = read_stdin()?;
         let pw = text.lines().next().unwrap_or("").to_string();
         c.password = Some(pw);
@@ -222,11 +231,12 @@ pub(crate) fn valkey_text(
             // Never the password.
             for c in list {
                 let line = format!(
-                    "{:<w$}  {:<6}  {:<aw$}  {:<3}  {}",
+                    "{:<w$}  {:<6}  {:<aw$}  {:<3}  {:<3}  {}",
                     c.name,
                     c.auth.section(),
                     addr(&c),
                     if c.tls { "tls" } else { "-" },
+                    if c.iam { "iam" } else { "-" },
                     c.user.as_deref().unwrap_or("-")
                 );
                 out.push_str(line.trim_end());
@@ -434,9 +444,12 @@ fn print_help() {
              kludge cloud valkey list | add <name> <url> [--aws|--manual] | rm <name>\n      \
                  The Valkey connections the Cloud tab lists, in two sections.\n      \
                  --manual (alias --url): the credentials are in the url\n      \
-                 (redis[s]://user:pass@host:port/db). --aws: ElastiCache IAM auth -\n      \
-                 url is host:port or rediss://[user@]host:port and the AUTH token is\n      \
-                 signed with the profile's cloud credentials. No flag: the url\n      \
+                 (redis[s]://user:pass@host:port/db). --aws: an ElastiCache cluster,\n      \
+                 always TLS - url is host:port or rediss://[user[:pass]@]host:port,\n      \
+                 AUTH with the password (the auth token; user optional), or with\n      \
+                 --iam the token signed with the profile's cloud credentials\n      \
+                 (needs a user). Field form: add <name> --aws|--manual --host <h>\n      \
+                 [--port] [--user] [--password-stdin] [--iam]. No flag: the url\n      \
                  decides (user:pass@ or no user = manual, a bare host or user@ = aws).\n      \
                  Passwords are never printed.\n  \
              kludge cloud logout [profile] | --all\n      \
@@ -544,15 +557,22 @@ mod tests {
             t,
             "added Valkey connection `local` ([manual], 127.0.0.1:7000)\n"
         );
-        let t = run(&["add", "prod", "rediss://app@cache-1.x:6380", "--aws"]).unwrap();
+        let t = run(&[
+            "add",
+            "prod",
+            "rediss://app@cache-1.x:6380",
+            "--aws",
+            "--iam",
+        ])
+        .unwrap();
         assert_eq!(
             t,
-            "added Valkey connection `prod` ([aws], cache-1.x:6380 tls)\n"
+            "added Valkey connection `prod` ([aws], cache-1.x:6380 tls iam)\n"
         );
         let t = run(&["list"]).unwrap();
         assert_eq!(
             t,
-            "local  manual  127.0.0.1:7000  -    u\nprod   aws     cache-1.x:6380  tls  app\n"
+            "local  manual  127.0.0.1:7000  -    -    u\nprod   aws     cache-1.x:6380  tls  iam  app\n"
         );
         assert!(!t.contains("SECRET"));
         assert!(run(&["add", "x", "http://h"]).is_err());
@@ -616,9 +636,55 @@ mod tests {
         b["name"] = "-".into();
         assert_eq!(a, b);
         assert_eq!(
-            (a["tls"].clone(), a["port"].clone()),
-            (true.into(), 6379.into())
+            (a["tls"].clone(), a["port"].clone(), a["iam"].clone()),
+            (true.into(), 6379.into(), false.into())
         );
+        // --aws with a password (the cluster's auth token), no user; and
+        // --iam with a user.
+        let t = valkey_text(
+            kv.clone(),
+            &args(&[
+                "add",
+                "a1",
+                "--aws",
+                "--host",
+                "cache-3.x",
+                "--password-stdin",
+            ]),
+            || Ok("AUTH-TOK\n".to_string()),
+        )
+        .unwrap();
+        assert!(t.contains("([aws], cache-3.x:6379 tls)"), "{t}");
+        let a1 = store.get("a1").unwrap().unwrap();
+        assert_eq!(
+            (a1.iam, a1.tls, a1.user.as_deref(), a1.password.as_deref()),
+            (false, true, None, Some("AUTH-TOK"))
+        );
+        run(&[
+            "add",
+            "a2",
+            "--aws",
+            "--host",
+            "cache-3.x",
+            "--user",
+            "app",
+            "--iam",
+        ])
+        .unwrap();
+        let a2 = store.get("a2").unwrap().unwrap();
+        assert!(a2.iam && a2.password.is_none() && a2.user.as_deref() == Some("app"));
+        let t = run(&["list"]).unwrap();
+        assert!(
+            t.contains("a1     aws     cache-3.x:6379   tls  -    -\n"),
+            "{t}"
+        );
+        assert!(
+            t.contains("a2     aws     cache-3.x:6379   tls  iam  app\n"),
+            "{t}"
+        );
+        assert!(!t.contains("AUTH-TOK"), "{t}");
+        run(&["rm", "a1"]).unwrap();
+        run(&["rm", "a2"]).unwrap();
         // A timeout, and the refusals.
         run(&[
             "add",
@@ -640,7 +706,16 @@ mod tests {
             &["add", "z", "--manual", "--host", "h", "--port"][..],
             &["add", "z", "--manual", "--host", "h", "--timeout", "50"][..],
             &["add", "z", "--aws", "--host", "h", "--no-tls"][..],
-            &["add", "z", "--aws", "--host", "h", "--password-stdin"][..],
+            &[
+                "add",
+                "z",
+                "--aws",
+                "--host",
+                "h",
+                "--iam",
+                "--password-stdin",
+            ][..],
+            &["add", "z", "--manual", "--host", "h", "--iam"][..],
             &["add", "z", "--aws", "--manual", "--host", "h"][..],
             &["add", "z", "redis://h", "--host", "h"][..],
         ] {
@@ -653,7 +728,7 @@ mod tests {
             "{t}"
         );
         assert!(
-            t.contains("f1     manual  10.0.0.5:6380/2  tls  me\n"),
+            t.contains("f1     manual  10.0.0.5:6380/2  tls  -    me\n"),
             "{t}"
         );
         for n in ["u1", "f1", "u2", "f2", "f3"] {

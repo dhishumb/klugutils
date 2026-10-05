@@ -45,7 +45,8 @@ one consistent interface:
   Its second view is the **DB browser** (`1 Notes | 2 DB` across the
   top; `1` / `2` pick a view and `]` / `[` cycle, the Cloud tab's pattern,
   while nothing is typed - `3`..`9` still jump tabs): a read-only-by-default browser over the embedded
-  LanceDB (rows, sizes, delete / drop / compact) plus vector-search over
+  LanceDB (rows, sizes, `e` edit a text row through its owner's store,
+  delete / drop / compact) plus vector-search over
   the coder index - the `kludge-tab-db` crate, embedded behind
   `tab-db`; it is no longer a tab of its own.
 - **Tab 6 — Settings (addon).** The config documents (`config`,
@@ -574,6 +575,14 @@ them, generalised. Check these before claiming daemon code works.
     Log + diff, the commit editor, an HTTP request, Notes and DB with
     data — and fails on any cell outside the set, listing `screen y x
     char`. A new screen or overlay gets a line in its `screens()`.
+- **A test never asserts on a process-wide counter.** Generation
+  counters (`cloud_creds_generation`, `env_store::generation`, ...) are
+  one `AtomicU64` per process, and `cargo test` runs the binary's tests
+  in parallel, so another test's bump lands between your setup and your
+  assertion: `env_store prepare...` (v3.12.0) and
+  `a_short_token_does_not_loop_the_login` (v3.21.0) both flaked that way.
+  Inject the counter (`CredCache::with_generation`) or assert on the
+  store / the deadline the test controls; never on the global.
 - **Don't re-do expensive work per open.** The help modal re-embedded
   its whole corpus on every `?` — ~65 remote calls. Cache across opens
   and key the cache to its inputs.

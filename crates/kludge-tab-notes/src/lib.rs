@@ -31,7 +31,7 @@ use kludge_buffer::{Buffer, EditOutcome};
 use kludge_storage::{KvStore, VectorRow, VectorStore};
 use kludge_tab_api::{Attachment, ChatContext, HelpSection, Tab, TabAction};
 
-const NOTES_TABLE: &str = "notes/items";
+const NOTES_TABLE: &str = kludge_storage::NOTES_TABLE;
 /// KV table holding raw image bytes for note attachments. The vector
 /// row stays small (metadata only); the bytes themselves go here,
 /// keyed by `NoteAttachment::id`. One image can be referenced by

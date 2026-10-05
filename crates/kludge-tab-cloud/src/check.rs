@@ -577,7 +577,7 @@ mod tests {
     }
 
     /// Stored connections: the default is the profile's own, else the
-    /// first stored one; `Named` picks one (`aws` signs with the profile's
+    /// first stored one; `Named` picks one (`aws` + IAM signs with the profile's
     /// credentials); `All` probes each on its own line; an unknown name
     /// fails.
     #[test]
@@ -586,7 +586,12 @@ mod tests {
         let m = Mocks::sample();
         let conns = vec![
             ValkeyConn::from_url("a-local", "redis://127.0.0.1:7000", ConnAuth::Manual).unwrap(),
-            ValkeyConn::from_url("b-prod", "rediss://app@cache-1.x:6380", ConnAuth::Aws).unwrap(),
+            ValkeyConn {
+                iam: true,
+                ..ValkeyConn::from_url("b-prod", "rediss://app@cache-1.x:6380", ConnAuth::Aws)
+                    .unwrap()
+            },
+            ValkeyConn::from_url("c-tok", "rediss://:tok@cache-2.x:6379", ConnAuth::Aws).unwrap(),
         ];
         let go = |env: &CloudEnv, pick: ValkeyPick| {
             untimed(
@@ -621,7 +626,15 @@ mod tests {
             m.kv.targets.lock().unwrap().last().unwrap(),
             "redis://127.0.0.1:7000 nocreds"
         );
-        // Named, an `aws` one: the IAM target with the profile's keys.
+        // Named, an `aws` one with a password: TLS + AUTH, no credentials
+        // needed (it works without any).
+        let t = go(&no_valkey, ValkeyPick::Named("c-tok".into()));
+        assert!(t.contains("valkey       ok"), "{t}");
+        assert_eq!(
+            m.kv.targets.lock().unwrap().last().unwrap(),
+            "rediss://cache-2.x:6379 (password) nocreds"
+        );
+        // Named, an `aws` IAM one: the IAM target with the profile's keys.
         let t = go(&configured_env("dev"), ValkeyPick::Named("B-PROD".into()));
         assert!(t.contains("valkey       ok"), "{t}");
         assert_eq!(
@@ -636,7 +649,12 @@ mod tests {
         );
         // All: one line each, the profile's first.
         let t = go(&configured_env("dev"), ValkeyPick::All);
-        for l in ["valkey:profile ok", "valkey:a-local ok", "valkey:b-prod ok"] {
+        for l in [
+            "valkey:profile ok",
+            "valkey:a-local ok",
+            "valkey:b-prod ok",
+            "valkey:c-tok ok",
+        ] {
             assert!(t.contains(l), "{l}: {t}");
         }
         let t = go(&configured_env("dev"), ValkeyPick::Named("nope".into()));

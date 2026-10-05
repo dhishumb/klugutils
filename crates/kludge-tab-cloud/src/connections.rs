@@ -4,24 +4,31 @@
 //!
 //! ```text
 //! { "v": 2, "name": "cache-prod", "auth": "aws", "host": "cache.x.amazonaws.com",
-//!   "port": 6379, "user": "app", "tls": true, "timeout_ms": 5000 }
+//!   "port": 6379, "password": "tok", "tls": true, "iam": false, "timeout_ms": 5000 }
 //! { "v": 2, "name": "local", "auth": "manual", "host": "127.0.0.1", "port": 6379,
 //!   "user": "u", "password": "pw", "tls": false, "timeout_ms": 5000, "db": 2 }
 //! ```
 //!
-//! (`user`, `password` and `db` are left out when unset.)
+//! (`user`, `password` and `db` are left out when unset; `iam` is written
+//! for `aws` rows only.)
 //!
 //! - **`auth: "manual"`** - user / password typed (both optional), TLS
 //!   as the toggle says, `db` a `SELECT` after `AUTH`.
-//! - **`auth: "aws"`** - ElastiCache IAM auth: no password (the `AUTH`
-//!   token is presigned from the profile's cloud credentials exactly as
-//!   for `VALKEY_HOST`), TLS always on. The user is the connection's,
-//!   else the profile's `VALKEY_USER`; the cache name is the host's
-//!   first label; `VALKEY_SERVERLESS` comes from the profile.
+//! - **`auth: "aws"`** - an ElastiCache cluster: TLS always on. By
+//!   default (`iam: false`) a plain `AUTH` with the typed password (the
+//!   cluster's auth token) and the optional user - no AWS credentials
+//!   are needed. With `iam: true` there is no password: the `AUTH` token
+//!   is presigned from the profile's cloud credentials exactly as for
+//!   `VALKEY_HOST`; the user is the connection's, else the profile's
+//!   `VALKEY_USER`; the cache name is the host's first label;
+//!   `VALKEY_SERVERLESS` comes from the profile.
 //!
 //! **Migration:** a v1 row (`{name, url, auth: "url" | "aws"}`) is read
 //! by parsing its URL into the fields ([`ValkeyConn::from_url`]); the
-//! next save writes the v2 shape. `auth: "url"` reads as `manual`.
+//! next save writes the v2 shape. `auth: "url"` reads as `manual`. A v1
+//! `aws` row is what minted an IAM token before, so it reads as `iam:
+//! true` when it has a user and no password, else `iam: false`; a v2
+//! row without `iam` reads `iam: false`.
 //!
 //! A connection is applied as an override of the profile's `VALKEY_*`
 //! keys ([`ValkeyConn::apply`]), so the client, `needs_creds` and the
@@ -64,7 +71,8 @@ pub const PASSWORD_KEPT: &str = "********";
 pub enum ConnAuth {
     /// User / password typed (or none).
     Manual,
-    /// ElastiCache IAM: the token is signed with the profile's AWS creds.
+    /// An ElastiCache cluster: TLS always; a password (auth token), or
+    /// with [`ValkeyConn::iam`] the token signed with the profile's creds.
     Aws,
 }
 
@@ -118,12 +126,16 @@ pub struct ValkeyConn {
     pub auth: ConnAuth,
     pub host: String,
     pub port: u16,
-    /// `aws`: the IAM user (else the profile's `VALKEY_USER`).
+    /// The ACL user (`aws` + `iam`: the IAM user, else the profile's
+    /// `VALKEY_USER`).
     pub user: Option<String>,
-    /// `manual` only.
+    /// The `AUTH` password (none for `aws` + `iam`: the token is signed).
     pub password: Option<String>,
     /// `aws`: always true.
     pub tls: bool,
+    /// `aws` only: ElastiCache IAM auth (the token presigned with the
+    /// profile's cloud credentials) instead of the password.
+    pub iam: bool,
     /// Connect and read timeout.
     pub timeout_ms: u32,
     /// `SELECT` after `AUTH` (`manual`; from a v1 URL's `/db` or `--db`).
@@ -138,6 +150,7 @@ impl fmt::Debug for ValkeyConn {
             .field("at", &self.display())
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("iam", &self.iam)
             .field("timeout_ms", &self.timeout_ms)
             .finish()
     }
@@ -184,7 +197,7 @@ fn nonempty(s: Option<&str>) -> Option<String> {
 
 impl ValkeyConn {
     /// A connection to `host` with the defaults (port 6379, no user, no
-    /// password, TLS for `aws` only, 5000 ms); check it with
+    /// password, TLS for `aws` only, no IAM, 5000 ms); check it with
     /// [`ValkeyConn::checked`].
     pub fn new(name: &str, auth: ConnAuth, host: &str) -> Self {
         Self {
@@ -195,6 +208,7 @@ impl ValkeyConn {
             user: None,
             password: None,
             tls: auth == ConnAuth::Aws,
+            iam: false,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             db: None,
         }
@@ -202,8 +216,8 @@ impl ValkeyConn {
 
     /// The fields a URL gives (the CLI's and the v1 rows'): `manual` =
     /// `redis[s]://[user[:password]@]host[:port][/db]`; `aws` =
-    /// `[rediss://|redis://][user@]host[:port]` (no password; TLS
-    /// regardless of the scheme). Checked.
+    /// `[rediss://|redis://][user[:password]@]host[:port]` (TLS regardless
+    /// of the scheme; `iam` off - set it after). Checked.
     pub fn from_url(name: &str, url: &str, auth: ConnAuth) -> Result<Self, String> {
         let url = url.trim();
         if url.is_empty() {
@@ -225,13 +239,14 @@ impl ValkeyConn {
                 c.host = p.host;
                 c.port = p.port;
                 c.user = p.user;
+                c.password = p.password;
             }
         }
         c.checked()
     }
 
     /// Where it points (the list row), never a secret:
-    /// `host:port[/db][ tls]`.
+    /// `host:port[/db][ tls][ iam]`.
     pub fn display(&self) -> String {
         let mut s = format!("{}:{}", self.host, self.port);
         if let Some(db) = self.db {
@@ -240,14 +255,17 @@ impl ValkeyConn {
         if self.tls {
             s.push_str(" tls");
         }
+        if self.iam {
+            s.push_str(" iam");
+        }
         s
     }
 
     /// `self`, valid, or why not: a profile-style alias (stored
     /// lowercase, not [`PROFILE_CONN`]), a host (no scheme, path or
     /// `@`), a port 1..=65535, a timeout in [`TIMEOUT_RANGE`]. An `aws`
-    /// one loses any password and keeps TLS on; empty user / password
-    /// are none.
+    /// one keeps TLS on and has no db; with `iam` it loses any password;
+    /// a `manual` one has no `iam`; empty user / password are none.
     pub fn checked(mut self) -> Result<Self, String> {
         self.name = self.name.trim().to_ascii_lowercase();
         if self.name.is_empty() {
@@ -289,22 +307,30 @@ impl ValkeyConn {
         }
         self.user = nonempty(self.user.as_deref());
         self.password = self.password.filter(|p| !p.is_empty());
-        if self.auth == ConnAuth::Aws {
-            self.password = None;
-            self.tls = true;
-            self.db = None;
+        match self.auth {
+            ConnAuth::Aws => {
+                self.tls = true;
+                self.db = None;
+                if self.iam {
+                    self.password = None;
+                }
+            }
+            ConnAuth::Manual => self.iam = false,
         }
         Ok(self)
     }
 
-    /// The `redis[s]://` URL of a `manual` connection (user and password
-    /// percent-encoded; it holds the password - never shown).
+    /// The `redis[s]://` URL of a password connection (`manual`, or `aws`
+    /// without `iam`; user and password percent-encoded; it holds the
+    /// password - never shown).
     fn url(&self) -> String {
         let scheme = if self.tls { "rediss" } else { "redis" };
         let auth = match (&self.user, &self.password) {
             (Some(u), Some(p)) => format!("{}:{}@", percent_encode(u), percent_encode(p)),
             (None, Some(p)) => format!(":{}@", percent_encode(p)),
-            (Some(u), None) => format!("{}@", percent_encode(u)),
+            // `u:@`, not `u@`: a lone userinfo is a bare password in a
+            // URL. With no password there is no `AUTH` (it needs one).
+            (Some(u), None) => format!("{}:@", percent_encode(u)),
             (None, None) => String::new(),
         };
         let db = self.db.map(|d| format!("/{d}")).unwrap_or_default();
@@ -312,18 +338,32 @@ impl ValkeyConn {
     }
 
     /// `env` with this connection in place of the profile's `VALKEY_*`
-    /// keys (see the module doc), or why it can't connect. `manual` ->
-    /// `VALKEY_URL` built from the fields; `aws` -> `VALKEY_HOST` /
-    /// `VALKEY_PORT` / `VALKEY_TLS=true` (+ `VALKEY_USER`). Both set
-    /// `VALKEY_TIMEOUT_MS`.
+    /// keys (see the module doc), or why it can't connect. `manual`, and
+    /// `aws` without `iam` -> `VALKEY_URL` built from the fields (`aws`:
+    /// `rediss://` always; no AWS credentials); `aws` + `iam` ->
+    /// `VALKEY_HOST` / `VALKEY_PORT` / `VALKEY_TLS=true` (+
+    /// `VALKEY_USER`). All set `VALKEY_TIMEOUT_MS`.
     pub fn apply(&self, env: &CloudEnv) -> Result<CloudEnv, String> {
         let timeout = ("VALKEY_TIMEOUT_MS".to_string(), self.timeout_ms.to_string());
-        match self.auth {
-            ConnAuth::Manual => Ok(env.with_overrides(
+        match (self.auth, self.iam) {
+            (ConnAuth::Manual, _) => Ok(env.with_overrides(
                 VALKEY_KEYS,
                 vec![("VALKEY_URL".into(), self.url()), timeout],
             )),
-            ConnAuth::Aws => {
+            (ConnAuth::Aws, false) => {
+                let tls = Self {
+                    tls: true,
+                    db: None,
+                    ..self.clone()
+                };
+                Ok(
+                    env.with_overrides(
+                        VALKEY_KEYS,
+                        vec![("VALKEY_URL".into(), tls.url()), timeout],
+                    ),
+                )
+            }
+            (ConnAuth::Aws, true) => {
                 let mut add = vec![
                     ("VALKEY_HOST".into(), self.host.clone()),
                     ("VALKEY_PORT".into(), self.port.to_string()),
@@ -336,7 +376,7 @@ impl ValkeyConn {
                     keep_user = false;
                 } else if env.get("VALKEY_USER").is_none() {
                     return Err(format!(
-                        "connection `{}`: aws auth needs a user - set it on the connection (e), or VALKEY_USER in the profile",
+                        "connection `{}`: aws IAM auth needs a user - set it on the connection (e), or VALKEY_USER in the profile",
                         self.name
                     ));
                 }
@@ -370,20 +410,28 @@ impl ValkeyConn {
         if let Some(d) = self.db {
             v["db"] = json!(d);
         }
+        if self.auth == ConnAuth::Aws {
+            v["iam"] = json!(self.iam);
+        }
         v
     }
 
     /// Parse a row (`None` when it is not one). A v1 row (`url`, no
-    /// `host`) is migrated by parsing its URL.
+    /// `host`) is migrated by parsing its URL; a v1 `aws` row minted an
+    /// IAM token, so it reads `iam = true` when it has a user and no
+    /// password (else `false`). A v2 row without `iam` reads `false`.
     pub fn from_json(v: &Value) -> Option<Self> {
         let name = v.get("name")?.as_str()?;
         let auth = ConnAuth::parse(v.get("auth").and_then(Value::as_str).unwrap_or("manual"))?;
         let Some(host) = v.get("host").and_then(Value::as_str) else {
             let url = v.get("url")?.as_str()?;
-            return Self::from_url(name, url, auth).ok();
+            let mut c = Self::from_url(name, url, auth).ok()?;
+            c.iam = auth == ConnAuth::Aws && c.user.is_some() && c.password.is_none();
+            return Some(c);
         };
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
         let n = |k: &str| v.get(k).and_then(Value::as_u64);
+        let iam = auth == ConnAuth::Aws && v.get("iam").and_then(Value::as_bool).unwrap_or(false);
         Some(Self {
             name: name.to_string(),
             auth,
@@ -392,12 +440,9 @@ impl ValkeyConn {
                 .and_then(|p| u16::try_from(p).ok())
                 .unwrap_or(DEFAULT_PORT),
             user: s("user"),
-            password: if auth == ConnAuth::Aws {
-                None
-            } else {
-                s("password")
-            },
+            password: if iam { None } else { s("password") },
             tls: auth == ConnAuth::Aws || v.get("tls").and_then(Value::as_bool).unwrap_or(false),
+            iam,
             timeout_ms: n("timeout_ms")
                 .and_then(|t| u32::try_from(t).ok())
                 .unwrap_or(DEFAULT_TIMEOUT_MS),
@@ -422,9 +467,11 @@ struct AwsParts {
     host: String,
     port: u16,
     user: Option<String>,
+    password: Option<String>,
 }
 
-/// `[rediss://|redis://][user@]host[:port]` for an `aws` connection.
+/// `[rediss://|redis://][user[:password]@]host[:port]` for an `aws`
+/// connection (user and password percent-decoded).
 fn aws_parts(url: &str) -> Result<AwsParts, String> {
     let rest = if let Some(r) = url.strip_prefix("rediss://") {
         r
@@ -436,15 +483,17 @@ fn aws_parts(url: &str) -> Result<AwsParts, String> {
         url
     };
     let rest = rest.trim_end_matches('/');
-    let (user, hostport) = match rest.rsplit_once('@') {
-        Some((u, _)) if u.contains(':') => {
-            return Err(format!(
-                "aws connection: no password in the url (the token is signed): {}",
-                mask_url(url)
-            ));
-        }
-        Some((u, h)) => ((!u.is_empty()).then(|| u.to_string()), h),
-        None => (None, rest),
+    let dec = crate::valkey::percent_decode;
+    let (user, password, hostport) = match rest.rsplit_once('@') {
+        Some((a, h)) => match a.split_once(':') {
+            Some((u, p)) => (
+                (!u.is_empty()).then(|| dec(u)),
+                (!p.is_empty()).then(|| dec(p)),
+                h,
+            ),
+            None => ((!a.is_empty()).then(|| dec(a)), None, h),
+        },
+        None => (None, None, rest),
     };
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) => (
@@ -461,6 +510,7 @@ fn aws_parts(url: &str) -> Result<AwsParts, String> {
         host: host.to_string(),
         port,
         user,
+        password,
     })
 }
 
@@ -622,7 +672,10 @@ mod tests {
         let a = ValkeyConn::from_url("Local", "redis://u:pw@127.0.0.1:7000/2", ConnAuth::Manual)
             .unwrap();
         assert_eq!(a.name, "local", "names are lowercase");
-        let b = ValkeyConn::from_url("prod", "rediss://app@cache.x:6380", ConnAuth::Aws).unwrap();
+        let b = ValkeyConn {
+            iam: true,
+            ..ValkeyConn::from_url("prod", "rediss://app@cache.x:6380", ConnAuth::Aws).unwrap()
+        };
         let g = generation();
         store.save(&b).unwrap();
         store.save(&a).unwrap();
@@ -645,7 +698,12 @@ mod tests {
         assert!(ValkeyConn::from_url("x", "", Manual).is_err());
         assert!(ValkeyConn::from_url("x", "http://h", Manual).is_err());
         assert!(ValkeyConn::from_url("x", "http://h", Aws).is_err());
-        assert!(ValkeyConn::from_url("x", "rediss://u:pw@h:1", Aws).is_err());
+        // aws: a password in the url is the auth token now.
+        let tok = ValkeyConn::from_url("x", "rediss://u:p%40w@h:1", Aws).unwrap();
+        assert_eq!(
+            (tok.user.as_deref(), tok.password.as_deref(), tok.iam),
+            (Some("u"), Some("p@w"), false)
+        );
         assert!(ValkeyConn::from_url("x", "h:notaport", Aws).is_err());
         assert_eq!(mask_url("redis://u:secret@h:1/0"), "redis://u:***@h:1/0");
         assert_eq!(mask_url("redis://secret@h"), "redis://***@h");
@@ -690,27 +748,38 @@ mod tests {
             let err = bad.checked().unwrap_err();
             assert!(err.contains(want), "{err}");
         }
-        // aws: no password, TLS on, whatever was given.
-        let a = ValkeyConn {
+        // aws: TLS on and no db whatever was given; the password stays
+        // (the auth token) unless it is IAM.
+        let given = ValkeyConn {
             password: Some("pw".into()),
             tls: false,
             db: Some(3),
             user: Some("  ".into()),
             ..ValkeyConn::new("A", Aws, " cache-1.x ")
-        }
-        .checked()
-        .unwrap();
+        };
+        let a = given.clone().checked().unwrap();
         assert_eq!(
             (
                 a.name.as_str(),
                 a.host.as_str(),
                 a.tls,
-                a.password,
+                a.password.as_deref(),
                 a.db,
                 a.user
             ),
-            ("a", "cache-1.x", true, None, None, None)
+            ("a", "cache-1.x", true, Some("pw"), None, None)
         );
+        let a = ValkeyConn { iam: true, ..given }.checked().unwrap();
+        assert!(a.iam && a.password.is_none() && a.tls);
+        assert_eq!(a.display(), "cache-1.x:6379 tls iam");
+        // manual: never IAM.
+        let m = ValkeyConn {
+            iam: true,
+            ..ValkeyConn::new("m", Manual, "h")
+        }
+        .checked()
+        .unwrap();
+        assert!(!m.iam);
     }
 
     /// v1 rows (`url`) migrate into the fields; the v2 shape round-trips.
@@ -739,25 +808,57 @@ mod tests {
         );
         assert_eq!(ValkeyConn::from_json(&v2), Some(c));
 
+        // A v1 aws row with no user: it could never have minted a token
+        // (no user), so it reads as a password connection (none set).
         let old =
             json!({"v": 1, "name": "prod", "url": "cache-1.x.cache.amazonaws.com", "auth": "aws"});
         let a = ValkeyConn::from_json(&old).unwrap();
         assert_eq!(
-            (a.auth, a.host.as_str(), a.port, a.tls, a.user.clone()),
+            (
+                a.auth,
+                a.host.as_str(),
+                a.port,
+                a.tls,
+                a.user.clone(),
+                a.iam
+            ),
             (
                 ConnAuth::Aws,
                 "cache-1.x.cache.amazonaws.com",
                 6379,
                 true,
-                None
+                None,
+                false
             )
         );
         assert_eq!(ValkeyConn::from_json(&a.to_json()), Some(a.clone()));
         assert!(a.to_json().get("password").is_none() && a.to_json().get("user").is_none());
-        // A v1 aws row on `redis://`: TLS anyway (IAM needs it).
+        assert_eq!(a.to_json()["iam"], false, "aws rows say iam");
+        // A v1 aws row with a user and no password: what minted the IAM
+        // token before, so `iam = true`; on `redis://`: TLS anyway.
         let old = json!({"name": "p2", "url": "redis://svc@h2:6379", "auth": "aws"});
         let a = ValkeyConn::from_json(&old).unwrap();
-        assert!(a.tls && a.user.as_deref() == Some("svc"));
+        assert!(a.tls && a.user.as_deref() == Some("svc") && a.iam);
+        assert_eq!(a.to_json()["iam"], true);
+        assert_eq!(ValkeyConn::from_json(&a.to_json()), Some(a.clone()));
+        // A v1 aws url with a user and a password: a password connection.
+        let old = json!({"name": "p3", "url": "rediss://svc:tok@h3", "auth": "aws"});
+        let a = ValkeyConn::from_json(&old).unwrap();
+        assert!(!a.iam && a.password.as_deref() == Some("tok"));
+        // A v2 aws row without `iam` (written before v3.22): `iam = false`,
+        // its password kept; with `iam: true` a stray password is dropped.
+        let v2 = json!({"v": 2, "name": "q", "auth": "aws", "host": "h", "port": 6379,
+                        "user": "app", "password": "tok", "tls": true, "timeout_ms": 5000});
+        let q = ValkeyConn::from_json(&v2).unwrap();
+        assert!(!q.iam && q.password.as_deref() == Some("tok"));
+        let mut v2 = v2;
+        v2["iam"] = true.into();
+        let q = ValkeyConn::from_json(&v2).unwrap();
+        assert!(q.iam && q.password.is_none());
+        // A manual row never reads as IAM, and writes no `iam`.
+        let m = json!({"v": 2, "name": "m", "auth": "manual", "host": "h", "iam": true});
+        let m = ValkeyConn::from_json(&m).unwrap();
+        assert!(!m.iam && m.to_json().get("iam").is_none());
         // Through the store: an old row lists, and a save rewrites it.
         let kv: KvHandle = std::sync::Arc::new(crate::mock::MemStore::default());
         kv.put(
@@ -835,12 +936,13 @@ mod tests {
         let t = crate::valkey::target_from_env(&pw.apply(&base).unwrap()).unwrap();
         assert!(t.user.is_none() && t.password.as_deref() == Some("only"));
 
-        let aws = ValkeyConn::from_url(
+        let iam = |c: ValkeyConn| ValkeyConn { iam: true, ..c };
+        let aws = iam(ValkeyConn::from_url(
             "a",
             "cache-1.abc.use1.cache.amazonaws.com:6380",
             ConnAuth::Aws,
         )
-        .unwrap();
+        .unwrap());
         let e = aws.apply(&base).unwrap();
         let t = crate::valkey::target_from_env(&e).unwrap();
         assert!(crate::valkey::needs_creds(&e));
@@ -852,17 +954,99 @@ mod tests {
         assert_eq!(t.user.as_deref(), Some("profile-user"));
         assert!(t.tls && t.port == 6380 && t.password.is_none());
 
-        let aws = ValkeyConn::from_url("a", "redis://svc@h2:6379", ConnAuth::Aws).unwrap();
+        let aws = iam(ValkeyConn::from_url("a", "redis://svc@h2:6379", ConnAuth::Aws).unwrap());
         let t = crate::valkey::target_from_env(&aws.apply(&base).unwrap()).unwrap();
         assert_eq!(t.user.as_deref(), Some("svc"));
         assert!(t.tls, "aws: TLS always on");
 
-        // No user anywhere: said so.
+        // IAM with no user anywhere: said so.
         let err = aws.apply(&env(&[])).map(|_| ());
         assert!(err.is_ok(), "the connection's user is enough");
-        let bare = ValkeyConn::from_url("b", "h3:6379", ConnAuth::Aws).unwrap();
+        let bare = iam(ValkeyConn::from_url("b", "h3:6379", ConnAuth::Aws).unwrap());
         let err = bare.apply(&env(&[])).unwrap_err();
         assert!(err.contains("needs a user"), "{err}");
+    }
+
+    /// `aws` without IAM (the default): a plain `AUTH` over TLS with the
+    /// typed password (the ElastiCache auth token), the user optional, no
+    /// AWS credentials needed - and nothing typed connects with no AUTH.
+    #[test]
+    fn aws_without_iam_authenticates_with_the_password() {
+        let base = env(&[
+            ("VALKEY_HOST", "old.host"),
+            ("VALKEY_USER", "profile-user"),
+            ("AWS_REGION", "eu-west-1"),
+        ]);
+        let target = |c: &ValkeyConn| {
+            let e = c.apply(&base).unwrap();
+            assert!(!crate::valkey::needs_creds(&e), "no AWS credentials");
+            crate::valkey::target_from_env(&e).unwrap()
+        };
+        let host = "cache-1.abc.use1.cache.amazonaws.com";
+        // A password, no user: `AUTH <password>`.
+        let pw = ValkeyConn {
+            password: Some("tok:en/1".into()),
+            ..ValkeyConn::new("p", ConnAuth::Aws, host)
+        }
+        .checked()
+        .unwrap();
+        let t = target(&pw);
+        assert!(t.iam.is_none() && t.tls, "TLS forced, no IAM");
+        assert_eq!(
+            (
+                t.host.as_str(),
+                t.port,
+                t.user.as_deref(),
+                t.password.as_deref()
+            ),
+            (host, 6379, None, Some("tok:en/1")),
+            "not the profile's VALKEY_USER"
+        );
+        // A user and a password: `AUTH <user> <password>`.
+        let up = ValkeyConn {
+            user: Some("app".into()),
+            ..pw.clone()
+        };
+        let t = target(&up);
+        assert_eq!(
+            (t.user.as_deref(), t.password.as_deref()),
+            (Some("app"), Some("tok:en/1"))
+        );
+        // A user and no password: no AUTH (it needs a password), and the
+        // user is not taken for one.
+        let u = ValkeyConn {
+            user: Some("app".into()),
+            ..ValkeyConn::new("u", ConnAuth::Aws, host)
+        }
+        .checked()
+        .unwrap();
+        let t = target(&u);
+        assert_eq!(
+            (t.user.as_deref(), t.password.as_deref()),
+            (Some("app"), None)
+        );
+        // Nothing typed: TLS, no AUTH at all.
+        let none = ValkeyConn::new("n", ConnAuth::Aws, host).checked().unwrap();
+        let t = target(&none);
+        assert!(t.tls && t.user.is_none() && t.password.is_none() && t.iam.is_none());
+        // Even a hand-built one with TLS off connects over TLS.
+        let off = ValkeyConn {
+            tls: false,
+            ..none.clone()
+        };
+        assert!(target(&off).tls);
+        // The same row with `iam` on: the IAM target, the password gone.
+        let iam = ValkeyConn {
+            iam: true,
+            ..up.clone()
+        }
+        .checked()
+        .unwrap();
+        let e = iam.apply(&base).unwrap();
+        let t = crate::valkey::target_from_env(&e).unwrap();
+        assert!(crate::valkey::needs_creds(&e));
+        assert_eq!(t.iam, Some(("cache-1".to_string(), false)));
+        assert!(t.password.is_none() && t.user.as_deref() == Some("app"));
     }
 
     #[test]

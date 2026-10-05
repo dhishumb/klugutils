@@ -269,6 +269,82 @@ fn build_agent_registry() -> kludge_agents::AgentRegistry {
 /// `built` (each tab under its `[ui] tabs` name) laid out in `order`
 /// (`UiConfig::tab_order`: every known name once). A name this build
 /// has no tab for is skipped; a built tab `order` misses goes last.
+/// The Notes tab's DB view, with the row editor's writers: `config/docs`
+/// checked by the config hub's real parsers, `cloud/valkey` (when the
+/// Cloud tab is built) parsed and saved by its `ConnStore`.
+#[cfg(feature = "tab-db")]
+fn db_view(kv: Arc<dyn KvStore>, index: Arc<Index>, rt: tokio::runtime::Handle) -> DbTab {
+    let db = DbTab::new(kv.clone(), index, rt).with_doc_validator(crate::config_hub::validate);
+    #[cfg(feature = "tab-cloud")]
+    let db = db.with_row_writer(kludge_tab_cloud::connections::TABLE, valkey_row_writer(kv));
+    #[cfg(not(feature = "tab-cloud"))]
+    let _ = kv;
+    db
+}
+
+/// `cloud/valkey` rows edited in the DB view: the text must be a
+/// connection `ValkeyConn::from_json` reads and `checked()` accepts,
+/// named as its row; `ConnStore::save` writes it (the v2 shape) and bumps
+/// `connections::generation`, so every session's Valkey view re-reads.
+#[cfg(all(feature = "tab-db", feature = "tab-cloud"))]
+fn valkey_row_writer(kv: Arc<dyn KvStore>) -> kludge_tab_db::RowWriter {
+    use kludge_tab_cloud::connections::{ConnStore, ValkeyConn};
+    fn parse(key: &[u8], text: &str) -> Result<ValkeyConn, String> {
+        let v: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+        let c = ValkeyConn::from_json(&v)
+            .ok_or("not a Valkey connection (name, auth, host or url)")?
+            .checked()?;
+        let row = String::from_utf8_lossy(key).to_ascii_lowercase();
+        if c.name != row {
+            return Err(format!(
+                "`name` is `{}`, the row is `{row}` (rename in the Cloud tab: e)",
+                c.name
+            ));
+        }
+        Ok(c)
+    }
+    kludge_tab_db::RowWriter {
+        check: Arc::new(|key, text| parse(key, text).map(|_| ())),
+        write: Arc::new(move |key, text| ConnStore::new(kv.clone()).save(&parse(key, text)?)),
+    }
+}
+
+#[cfg(all(test, feature = "tab-db", feature = "tab-cloud"))]
+mod db_writer_tests {
+    use super::*;
+    use kludge_tab_cloud::connections::{self, ConnStore};
+
+    /// The DB view's `cloud/valkey` writer: a row `from_json` + `checked`
+    /// accept, named as its key, is saved through `ConnStore` (the
+    /// generation moves); anything else is refused with the reason.
+    #[test]
+    fn valkey_rows_are_checked_and_saved_through_the_conn_store() {
+        let kv: Arc<dyn KvStore> = kludge_tab_cloud::mock::MemStore::handle();
+        let w = valkey_row_writer(kv.clone());
+        let good = r#"{"v": 2, "name": "prod", "auth": "aws", "host": "cache-1.x", "port": 6379,
+                       "password": "tok", "tls": true, "iam": false, "timeout_ms": 5000}"#;
+        assert!((w.check)(b"prod", good).is_ok());
+        for (key, text, want) in [
+            (&b"prod"[..], "{", "not JSON"),
+            (b"prod", r#"{"name": "prod"}"#, "not a Valkey connection"),
+            (b"prod", &good.replace("cache-1.x", "u@h")[..], "host"),
+            (b"other", good, "the row is `other`"),
+        ] {
+            let err = (w.check)(key, text).unwrap_err();
+            assert!(err.contains(want), "{want}: {err}");
+        }
+        let g = connections::generation();
+        (w.write)(b"prod", good).unwrap();
+        assert!(connections::generation() > g);
+        let c = ConnStore::new(kv).get("prod").unwrap().unwrap();
+        assert_eq!(
+            (c.password.as_deref(), c.iam, c.tls),
+            (Some("tok"), false, true)
+        );
+    }
+}
+
 fn order_tabs(
     mut built: Vec<(&'static str, Box<dyn Tab>)>,
     order: &[&'static str],
@@ -505,7 +581,7 @@ impl App {
             );
             #[cfg(feature = "tab-db")]
             let notes =
-                notes.with_db_view(Box::new(DbTab::new(kv.clone(), index.clone(), rt.clone())));
+                notes.with_db_view(Box::new(db_view(kv.clone(), index.clone(), rt.clone())));
             built.push(("notes", Box::new(notes)));
         }
         // The config documents. The keymap / rules parsers live here in
@@ -3956,6 +4032,17 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('n'), NONE);
             press(&mut app, KeyCode::Char('l'), NONE);
             out.push(("db:detail".into(), settle(&mut app, 2, |_| true)));
+            // `e` on that row: the JSON pretty in the row editor, then a
+            // clean `:q`.
+            press(&mut app, KeyCode::Char('e'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            let t = screen_text(&buf);
+            assert!(
+                t.contains(" edit http/collections / guard ") && t.contains(":w save  :q close"),
+                "{t}"
+            );
+            out.push(("db:edit-json".into(), buf));
+            type_str(&mut app, ":q\n");
             // The notes table (a vector table: browse mode lists no
             // keys for it, but its title / empty panes still draw).
             press(&mut app, KeyCode::Char('h'), NONE);
@@ -3963,6 +4050,15 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('j'), NONE);
             press(&mut app, KeyCode::Char('l'), NONE);
             out.push(("db:notes-table".into(), settle(&mut app, 1, |_| true)));
+            // `e` there: refused, with the pointer to the Notes view.
+            press(&mut app, KeyCode::Char('e'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("not editable: edit in the Notes view (1)"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("db:edit-refused".into(), buf));
             // `D` on it (rows): the type-the-name form (cancelled).
             press(&mut app, KeyCode::Char('D'), NONE);
             let buf = snapshot(&mut app, W, H);
@@ -6435,7 +6531,7 @@ mod tab_order_tests {
     }
 
     /// The DB browser inside Notes: `2` shows it (header, footer), its
-    /// `d` deletes and `C` compacts through the store, `?` opens help
+    /// `d` deletes, `C` compacts and `e` edits through the store, `?` opens help
     /// in browse and `F1` while its filter prompt takes `?`; `1` back,
     /// `]` / `[` cycle, and `3` still jumps to kludge tab 3.
     #[cfg(feature = "tab-db")]
@@ -6497,7 +6593,9 @@ mod tab_order_tests {
         press(&mut app, KeyCode::Enter, NONE);
         let t = settle(&mut app, &|t| t.contains("d delete"));
         assert!(
-            t.contains("j/k move  Enter open  d delete  D drop  C compact  / filter  ? help"),
+            t.contains(
+                "j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help"
+            ),
             "{t}"
         );
         let _ = settle(&mut app, &|t| t.contains("k1"));
@@ -6515,6 +6613,36 @@ mod tab_order_tests {
         press(&mut app, KeyCode::Char('C'), NONE);
         let t = settle(&mut app, &|t| t.contains("compacted"));
         assert!(t.contains("compacted `a0/guard`"), "{t}");
+
+        // `e` on the row left: the editor captures keys (`?` is text, F1
+        // is help, digits don't switch views); vim keys edit it; `:wq`
+        // writes it compact through Lance.
+        press(&mut app, KeyCode::Char('e'), NONE);
+        let t = settle(&mut app, &|t| t.contains(" edit a0/guard / k2 "));
+        assert!(t.contains(" edit a0/guard / k2 "), "{t}");
+        assert!(app.tabs[notes].captures_input());
+        press(&mut app, KeyCode::F(1), NONE);
+        assert!(app.help.is_some(), "F1 opens help from the editor");
+        app.help = None;
+        for c in ['j', '$', 'r', '2', ':', 'w', 'q'] {
+            press(&mut app, KeyCode::Char(c), NONE);
+        }
+        press(&mut app, KeyCode::Enter, NONE);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while services.kv.get("a0/guard", b"k2").unwrap().as_deref() != Some(b"{\"v\":2}")
+            && Instant::now() < deadline
+        {
+            app.poll_async();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            services.kv.get("a0/guard", b"k2").unwrap().as_deref(),
+            Some(&b"{\"v\":2}"[..]),
+            "e + :wq wrote the row"
+        );
+        let t = settle(&mut app, &|t| t.contains("saved a0/guard/k2"));
+        assert!(t.contains("saved a0/guard/k2 (7 bytes)"), "{t}");
+        assert!(!app.tabs[notes].captures_input(), ":wq closed it");
 
         // `1`: back to the notes; `]` / `[` cycle the two.
         press(&mut app, KeyCode::Char('1'), NONE);

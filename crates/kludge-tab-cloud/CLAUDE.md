@@ -29,7 +29,7 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `auth/ping.rs` | `PingSamlExchange` (`CLOUD_LOGIN_URL`): `PingSession` (`go`: manual redirects + `Jar`; `saml_response`: the page loop), the hand-rolled HTML reader (`parse_forms` -> `Form` / `Input`, `page_title`, `visible_text`, `decode_entities`), `resolve`, `form_encode`, `sts_endpoint`; tests in `auth/ping/tests.rs` (loopback fake Ping + STS) |
 | `auth/saml.rs` | `decode_assertion` (base64), `parse_assertion` -> `Assertion { roles: Vec<SamlRole>, session_duration }`, `pick_role`, `duration_seconds`, `sts_body`, `parse_sts`, `assume_role_with_saml` (unsigned POST) |
 | `check.rs` | `kludge cloud check`: resolve credentials, probe S3 / DynamoDB / Valkey read-only (`run_with(.., conns, ValkeyPick)`), `Report::render` / `exit_code` |
-| `connections.rs` | Valkey connections: `ValkeyConn { name, auth: ConnAuth::{Manual, Aws}, host, port, user, password, tls, timeout_ms, db }` (`new`, `from_url`, `checked`, `apply`, `display`, `to_json` / `from_json` with the v1 migration), `mask_url`, `PASSWORD_KEPT`, `DEFAULT_PORT` / `DEFAULT_TIMEOUT_MS` / `TIMEOUT_RANGE`, `ConnAuth::{section, SECTIONS, infer, parse}` (`aws` / `manual`), `ConnStore` (`cloud/valkey`: `list` / `get` / `save` / `remove` / `replace`), `entries` / `resolve` / `PROFILE_CONN`, `generation()` |
+| `connections.rs` | Valkey connections: `ValkeyConn { name, auth: ConnAuth::{Manual, Aws}, host, port, user, password, tls, iam, timeout_ms, db }` (`new`, `from_url`, `checked`, `apply`, `display`, `to_json` / `from_json` with the v1 migration), `mask_url`, `PASSWORD_KEPT`, `DEFAULT_PORT` / `DEFAULT_TIMEOUT_MS` / `TIMEOUT_RANGE`, `ConnAuth::{section, SECTIONS, infer, parse}` (`aws` / `manual`), `ConnStore` (`cloud/valkey`: `list` / `get` / `save` / `remove` / `replace`), `entries` / `resolve` / `PROFILE_CONN`, `generation()` |
 | `aws.rs` | `Access` (env + creds for one call), `AwsRequest` (sign + send), the lazy process-wide `reqwest::Client` |
 | `valkey.rs` | RESP `encode` / `decode`, `Target` / `target_from_env`, `KvBrowser`, `inspect`, `RealValkey` |
 | `s3.rs` | `ObjectStore`, `parse_buckets` / `parse_list` / `parse_error`, `request` / `list_request`, `RealS3` |
@@ -172,6 +172,15 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
   - **Unverified**: written against saml2aws's provider and Ping's
     documented pages, not a live Ping; the error texts exist so the
     first real run says what to adapt.
+- **The logout counter** a `CredCache` compares is its `generation()`:
+  `kludge_storage::cloud_creds_generation` unless a test sets its own
+  (`with_generation`, `#[doc(hidden)]`); the tab's `auto_after` reads
+  the same. That counter is process-wide, so other tests in the binary
+  that remove stored credentials bump it; the login tests give their
+  caches a fixed counter (`|| 0`) - a bump between a login and the
+  polls after it voids `auto_after` and the memory entry and starts a
+  second login (`a_short_token_does_not_loop_the_login` flaked that way
+  under full-workspace load).
 - **`CredCache`** (per session, `Arc` shared with the workers; the tab's
   and `kludge cloud check`'s are `with_store(CredStore)`): two levels.
   Keyed by profile + `CredCache::print` = `name:fingerprint`
@@ -262,26 +271,40 @@ All three traits return `BoxFut` (they're used as `dyn`), take an
 Rows in `cloud/valkey` (key = the lowercase alias; `profile` is taken),
 entered field by field (the Redis VS Code extension's shape), v2:
 `{v: 2, name, auth: "aws"|"manual", host, port, tls, timeout_ms}` plus
-`user`, `password` (manual only), `db` when set. **Migration:** a v1
-row `{name, url, auth: "url"|"aws"}` (no `host`) is read by
-`ValkeyConn::from_url` (manual: `valkey::parse_url`; aws:
-`[rediss://|redis://][user@]host[:port]`, TLS forced on) - lazily: the
-next save writes v2; nothing is rewritten on read. `checked()`: alias
-(profile-style name, lowercase, not `profile`), host (non-empty, no
-`://` / `/` / `@` / whitespace), port != 0, timeout in `TIMEOUT_RANGE`;
-empty user / password -> none; `aws` drops password and db and sets
-`tls`. A connection is applied as an **override of
-the profile's `VALKEY_*` keys** (`ValkeyConn::apply` ->
+`user`, `password` (not with `iam`), `db` when set, and `iam` (bool) on
+`aws` rows only. **Migration:** a v1 row `{name, url, auth:
+"url"|"aws"}` (no `host`) is read by `ValkeyConn::from_url` (manual:
+`valkey::parse_url`; aws:
+`[rediss://|redis://][user[:password]@]host[:port]`, TLS forced on) -
+lazily: the next save writes v2; nothing is rewritten on read. A v1
+`aws` row gets `iam = true` exactly when it has a user and no password
+(that row minted an IAM token before; a v1 aws url could not hold a
+password), else `false`; a v2 row without `iam` reads `false` (its
+password, if any, kept); `iam` on a `manual` row is ignored.
+`from_url` itself always gives `iam = false` (the CLI's `--iam` sets
+it). `checked()`: alias (profile-style name, lowercase, not
+`profile`), host (non-empty, no `://` / `/` / `@` / whitespace), port
+!= 0, timeout in `TIMEOUT_RANGE`; empty user / password -> none; `aws`
+drops db and sets `tls`, and drops the password when `iam`; `manual`
+clears `iam`. A connection is applied as an **override of the
+profile's `VALKEY_*` keys** (`ValkeyConn::apply` ->
 `CloudEnv::with_overrides(drop, add)`), so `target_from_env`,
 `needs_creds`, `RealValkey` and the checks see one `CloudEnv` and
 nothing downstream changed: `manual` -> `VALKEY_URL` built from the
 fields (`redis[s]://`, user / password percent-encoded, `/db`; every
-other `VALKEY_*` dropped); `aws` -> `VALKEY_HOST` / `VALKEY_PORT` /
-`VALKEY_TLS=true`, `VALKEY_USER` from the connection, else the
-profile's (else an error naming both), `VALKEY_CACHE` dropped (the
-cache is the host's first label), `VALKEY_SERVERLESS` kept from the
-profile; the IAM token is the existing presign. Both set
-`VALKEY_TIMEOUT_MS`. `display()` = `host:port[/db][ tls]` (the list
+other `VALKEY_*` dropped); **`aws` without `iam` (the default)** -> the
+same `VALKEY_URL` path, `rediss://` always (TLS forced even on a
+hand-built row), user / password optional (a password alone -> `AUTH
+password`; both empty -> no `AUTH`), no AWS credentials (`needs_creds`
+false: the session token is for S3 / DynamoDB only); **`aws` + `iam`**
+-> `VALKEY_HOST` / `VALKEY_PORT` / `VALKEY_TLS=true`, `VALKEY_USER`
+from the connection, else the profile's (else an error naming both),
+`VALKEY_CACHE` dropped (the cache is the host's first label),
+`VALKEY_SERVERLESS` kept from the profile; the IAM token is the
+existing presign. All set `VALKEY_TIMEOUT_MS`. A user with no password
+is written `u:@` (a lone `u@` is a bare password in a URL) and
+`parse_url` reads an empty password as none, so it sends no `AUTH`.
+`display()` = `host:port[/db][ tls][ iam]` (the list
 row; never a secret; `Debug` neither). The profile's own
 `VALKEY_URL` / `VALKEY_HOST` (+ port / user) is the implicit `profile`
 connection - legacy: `VALKEY_URL` is no seeded key any more, so it shows
@@ -289,8 +312,9 @@ only when the profile really sets one (`CloudEnv::get` reads an empty
 value as unset) - (`entries` lists it first; `resolve(env, conns,
 "profile")` is the env as is).
 
-**Two sections.** `ConnAuth::Aws` is `[aws]` (IAM token signed with the
-profile's cloud credentials, TLS always), `ConnAuth::Manual` is
+**Two sections.** `ConnAuth::Aws` is `[aws]` (ElastiCache, TLS always:
+the typed password - the cluster's auth token -, or with `iam` the IAM
+token signed with the profile's cloud credentials), `ConnAuth::Manual` is
 `[manual]` (user / password typed, TLS toggle; no AWS); the stored
 `auth` is `"aws"` / `"manual"` (`parse` takes the v1 `url` too).
 `ConnAuth::infer(url)` (the CLI's url form without a flag):
@@ -325,10 +349,15 @@ Enter on a connection connects  n adds one`. Keys on the left pane: `n`
 `Form::choice` aws | manual, prefilled from `selected_section()` - the
 header or connection under the cursor -, else manual), `host`, `port`
 (6379), `user`, `password` (masked), `timeout ms` (5000), `TLS` (a
-`Form::toggle`); `sync_conn_form` after every key disables `password`
-("- token -") and forces + disables `TLS` ("aws: always on") in aws;
-`conn_from_form` validates (port / timeout parse, `checked()`, a taken
-alias) and an error goes to `Form::set_status` with the form kept open;
+`Form::toggle`), `IAM auth` (a toggle, off); `sync_conn_form` after
+every key, in aws: forces + disables `TLS` ("aws: always on"), enables
+`IAM auth`, and disables `password` ("- IAM token -") while it is on;
+in manual: re-enables `password` / `TLS`, turns `IAM auth` off and
+disables it ("manual: n/a" - `Form` has no hidden fields);
+`conn_from_form` validates (port / timeout parse, IAM with an empty
+user -> `user: IAM auth signs the token for a user - type it`,
+`checked()`, a taken alias) and an error goes to `Form::set_status`
+with the form kept open;
 the note is `saved Valkey connection <name> [<section>]`), `e` (the
 same form prefilled, the password as `PASSWORD_KEPT` - submitted
 unchanged it keeps the stored one; `db` is not in the form and is kept;
@@ -347,13 +376,14 @@ stored one (`ValkeyPick::Default`), `--valkey <name>` (`Named`) or
 (no connection: n in the Cloud tab's Valkey view, or kludge cloud valkey
 add <name> --aws|--manual --host <h>)`. The CLI (`kludge-core`'s
 `cloud_cmd.rs`, `valkey_add`): `add <name> --aws|--manual --host <h>
-[--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls]
+[--port <p>] [--user <u>] [--password-stdin] [--iam] [--tls|--no-tls]
 [--timeout <ms>] [--db <n>]` (the password's first stdin line; aws
-refuses `--password-stdin`, `--no-tls`, `--db`), or `add <name> <url>
-[--aws|--manual]` (`from_url`; `--url` = an alias of `--manual`; no
-flag = `infer`; field flags override the url's, `--host` with a url is
-refused). `list` prints alias, section, `host:port[/db]`, `tls` / `-`,
-user - never the password.
+refuses `--no-tls`, `--db`; `--iam` is aws only and refuses
+`--password-stdin`), or `add <name> <url> [--aws|--manual] [--iam]`
+(`from_url`; `--url` = an alias of `--manual`; no flag = `infer`; field
+flags override the url's, `--host` with a url is refused). `list`
+prints alias, section, `host:port[/db]`, `tls` / `-`, `iam` / `-`, user
+- never the password.
 
 **Terminal paste** (`handle_event`, `Event::Paste`): the forms and the
 export form take the first line; otherwise the focused pane's prompt
@@ -530,22 +560,29 @@ say `(stored)` with one command run), `poll_refreshes_before_expiry`
 `a_short_token_does_not_loop_the_login`; connections:
 `valkey_connections_list_connect_add_edit_remove` (the `[aws]` /
 `[manual]` sections and their order, `n`'s field form prefilled from
-the cursor's section - aws: `- token -` and TLS locked -, `Space` on
+the cursor's section - aws: a password, `IAM auth [ ]`, TLS locked -, `Space` on
 the section to manual, a bad port keeping the form open with the
 message, TLS flipped by `n` / `y` / `Space` and not by typing, the
-stored fields, an aws one from a host alone, a taken alias refused;
+stored fields, an aws one from a host alone (no IAM, no password), a taken alias refused;
 `e` prefilled with `********` and the password kept when untouched;
 the profile entry
-under [manual], a `url` connection connects without credentials and an `aws` one
+under [manual], a `url` connection connects without credentials and an `aws` + `iam` one
 with the IAM target and the profile's keys - `MockKv::targets` - the
-form, edit, `e` on `profile`, `d`), `not_configured_e_opens_settings_and_n_adds_a_connection`,
+form, edit, `e` on `profile`, `d`), `the_aws_form_iam_toggle_locks_the_password_and_needs_a_user` (aws: a
+password saved and connected over `rediss://` with no credentials; IAM
+on -> `- IAM token -`, an empty user refused in the form; off again;
+`e` to IAM with a user drops the password, the row says ` iam`),
+`not_configured_e_opens_settings_and_n_adds_a_connection`,
 `the_legacy_profile_entry_appears_only_when_set` (empty `VALKEY_URL`: no
 entry; `VALKEY_HOST`: under `[aws]`), `connections::tests::the_section_is_inferred_from_the_url`,
 `connections::tests` (CRUD round trip, checks and masking, the field
 checks, `v1_rows_migrate_into_fields` (a v1 manual / aws row into the
 fields, the v2 JSON, round trips, a stored v1 row rewritten by a save),
 the auth path per mode incl. manual TLS + user + password (percent-encoded)
-and plain, the profile entry), `valkey::tests::a_silent_server_times_out_at_the_connections_timeout`, `check::tests::valkey_connections_are_checked_by_pick`; every screen asserted ASCII
+and plain, `aws_without_iam_authenticates_with_the_password` (a password
+alone, user + password, a user alone -> no AUTH, nothing, TLS forced,
+the same row with `iam` -> the IAM target), the iam migration cases in
+`v1_rows_migrate_into_fields`, the profile entry), `valkey::tests::a_silent_server_times_out_at_the_connections_timeout`, `check::tests::valkey_connections_are_checked_by_pick`; every screen asserted ASCII
 and free of the mock secret). `detail::tests`, `export::tests` (CSV quoting and
 columns, the chooser). kludge-core: the glyph guard's `cloud:*` screens
 (every pane, prompts, value hits, folded / searched / full detail, raw

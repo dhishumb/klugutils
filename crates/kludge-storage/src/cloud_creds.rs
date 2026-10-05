@@ -19,6 +19,12 @@ pub const CLOUD_VALKEY_TABLE: &str = "cloud/valkey";
 /// `********` (`kludge db list` still counts the rows).
 pub const MASKED_TABLES: &[&str] = &[CLOUD_CREDS_TABLE, CLOUD_VALKEY_TABLE];
 
+/// The Notes tab's notes (a vector table: id + embedding + the note as
+/// JSON). Named here so the DB view can tell it apart without depending
+/// on the Notes crate; a row is edited only in the Notes view, which
+/// keeps the embedding in step with the text.
+pub const NOTES_TABLE: &str = "notes/items";
+
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Bumped whenever stored cloud credentials are removed in this process

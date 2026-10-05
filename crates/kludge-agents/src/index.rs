@@ -27,6 +27,11 @@ use super::embeddings::EmbeddingClient;
 
 const CHUNKS_TREE: &str = "coder/index/chunks";
 const META_TREE: &str = "coder/index/meta";
+
+/// The tables the index derives from the files it walks (the chunks
+/// vector table and its per-file metadata): `!index` rebuilds them, so
+/// nothing edits their rows by hand (the DB view refuses to).
+pub const INDEX_TABLES: [&str; 2] = [CHUNKS_TREE, META_TREE];
 /// Pre-v3.16 single meta row, shared by every root — which made each
 /// `index_repo` sweep every *other* root's chunks as stale. Read once,
 /// for the root `dir_map` says it belongs to, and then superseded by

@@ -3700,12 +3700,14 @@ version = "3.21.0"
 dependencies = [
  "crossterm",
  "kludge-agents",
+ "kludge-buffer",
  "kludge-config",
  "kludge-storage",
  "kludge-tab-api",
  "ratatui",
  "serde_json",
  "tokio",
+ "toml",
 ]
 
 [[package]]

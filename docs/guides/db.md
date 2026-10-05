@@ -41,11 +41,13 @@ disk - `items (2, 2.7K)`), **Entries** (the keys, 200 at a time) and
 says which keys work from where you are:
 
 ```
- j/k move  Enter open  d delete  D drop  C compact  / filter  ? help
+ j/k move  Enter open  e edit  d delete  D drop  C compact  / filter  ? help
 ```
 
-(the Entries pane; Trees drops `d delete` and adds `v search`, a
-prompt names `F1 help` because `?` is a character there).
+(the Entries pane; Trees drops `e edit` / `d delete` and adds `v
+search`, a prompt names `F1 help` because `?` is a character there).
+The Detail column shows JSON pretty-printed, other text as it is, and
+anything else as a hex preview.
 
 | Key | Action |
 | --- | --- |
@@ -57,11 +59,45 @@ prompt names `F1 help` because `?` is a character there).
 | `M` | Next 200 keys (vector mode: double top-K) |
 | `/` | Filter the keys |
 | `v` | Vector search over the coder index |
+| `e` (Entries / Detail) | Edit the selected row's text (below) |
 | `d` (Entries) | Delete the selected row: `delete `k` from `t`? y/n` |
 | `D` | Drop the focused table: a table with rows wants its name typed; an empty one is a `y`/`n` |
 | `C` | Compact the focused table: `compacted `t`: 277.1K -> 1.3K (42 old versions removed)` |
 | `?` | Help (every DB key); `F1` while a prompt is typing |
 | `1` / `2`, `]` / `[` | Notes / the DB view; cycle them |
+
+### Editing a row: `e`
+
+`e` opens the row's value in the same vim editor the Settings raw mode
+uses, over the three columns, titled `edit <table> / <key>`. JSON opens
+pretty-printed (2 spaces, key order kept); other text as it is
+(`config/docs` with TOML highlighting). `:w` saves, `:wq` / `:x` save
+and close, `Esc` (normal mode) or `:q` close a clean buffer, `:q!`
+throws the edits away; `F1` is help (`?` types a `?`).
+
+A save is checked first and goes through the table's owner, the way
+the rest of kludge would write it:
+
+| Table | Checked | Written by |
+| --- | --- | --- |
+| `config/docs` | the config parsers (as the Settings tab) | the config store: history kept, every session reloads |
+| `env/profiles` | it must be a profile, its `name` the row's | the profile store: history kept, every session's profiles follow |
+| `cloud/valkey` | it must be a Valkey connection, its `name` the row's | the Cloud tab's connection store; every session's Valkey view follows |
+| anything else | a JSON row must still be JSON (stored compact) | the table directly |
+
+A text that doesn't pass shows `not saved: <reason>` in the editor's
+bottom line and stays open; nothing is written. A save says `saved
+<table>/<key> (N bytes)` and the detail shows the new value.
+
+Not edited here, with the reason on the status line: values that are
+not text (`not text (N bytes)`), the coder index (`derived from files:
+re-run !index`), notes (`edit in the Notes view (1)` - the Notes view
+keeps the search embedding in step) and stored cloud credentials.
+Vector tables (`notes/items`, `coder/index/chunks`) list no rows in the
+view at all.
+
+`cloud/valkey` values are masked in the Detail column, but `e` shows
+the real row, password included - the editor is the place to change it.
 
 The writes run off the render path; the list follows when they finish.
 `config/docs` (your config documents) and `env/profiles` (your

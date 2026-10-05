@@ -255,17 +255,22 @@ A view that can't run shows what to set instead of a list.
 Valkey connections live in the app, not in a profile: the
 `cloud/valkey` table, one row per connection. You enter one field by
 field, the way the Redis VS Code extension asks: **alias, host, port,
-user, password, timeout, TLS** - no URL. The Valkey view's left pane
-lists them in two sections:
+user, password, timeout, TLS, IAM auth** - no URL. The Valkey view's
+left pane lists them in two sections:
 
 | Section | user | password | TLS |
 | --- | --- | --- | --- |
-| `[aws]` | the IAM user (empty: the profile's `VALKEY_USER`) | none to type: an ElastiCache IAM token presigned with the active profile's cloud credentials (the cache: the host's first label; `VALKEY_SERVERLESS` from the profile) | always on |
+| `[aws]` | typed (optional) | **by default** typed (optional; masked): the cluster's `AUTH` password - an ElastiCache auth token. No AWS credentials are used (your session token is only for S3 / DynamoDB) | always on |
+| `[aws]` with **IAM auth `[x]`** | the IAM user: required in the form (a CLI row without `--user` takes the profile's `VALKEY_USER`) | none to type: an ElastiCache IAM token presigned with the active profile's cloud credentials (the cache: the host's first label; `VALKEY_SERVERLESS` from the profile) | always on |
 | `[manual]` | typed (optional) | typed (optional; masked) | the toggle |
 
+An empty user with a password sends `AUTH <password>`; a user and a
+password `AUTH <user> <password>`; neither, no `AUTH` at all.
+
 ```
-[aws]  1
+[aws]  2
     prod-cache  cache-1.abc.use1.cache.amazonaws.com:6379 tls
+    iam-cache  cache-2.abc.use1.cache.amazonaws.com:6379 tls iam
 [manual]  2
   @ profile  VALKEY_URL redis://...
     local  127.0.0.1:6379/0
@@ -273,7 +278,7 @@ lists them in two sections:
 user:*  12
 ```
 
-A row shows `alias  host:port[/db][ tls]` - never the password.
+A row shows `alias  host:port[/db][ tls][ iam]` - never the password.
 
 A profile that still sets `VALKEY_URL` or `VALKEY_HOST` (legacy) adds
 the `profile` entry under the section its keys imply (`VALKEY_URL`:
@@ -300,17 +305,21 @@ The form:
 | host       [cache-1.abc.use1.cache.amazonaws.com                 ]|
 | port       [6379                                                 ]|
 | user       [                                                     ]|
-| password   [- token -                                            ]|
+| password   [**********                                           ]|
 | timeout ms [5000                                                 ]|
 | TLS        [x] aws: always on                                     |
+| IAM auth   [ ]                                                    |
 |  Enter save   Tab next field   Esc cancel                         |
 +-------------------------------------------------------------------+
 ```
 
 `Tab` / `S-Tab` move between fields (a disabled one is skipped);
-`Space`, `Left` / `Right` flip the section and the TLS box (`y` / `n`
-set it); `Enter` saves. In `[aws]` the password reads `- token -` and
-TLS can't be turned off. Saving checks the alias (non-empty, unique,
+`Space`, `Left` / `Right` flip the section and the TLS / IAM boxes (`y`
+/ `n` set them); `Enter` saves. In `[aws]` TLS can't be turned off;
+turning **IAM auth** on disables the password (`- IAM token -`) and
+makes the user required (`user: IAM auth signs the token for a user`
+when it is empty); off again, the password is back. In `[manual]` the
+IAM row reads `manual: n/a`. Saving checks the alias (non-empty, unique,
 `letters digits - _ .`, not `profile`; stored lowercase), the host
 (non-empty, no scheme or path), the port (1..65535) and the timeout
 (100..120000 ms); a problem shows in the form's bottom line and the
@@ -321,7 +330,9 @@ From a shell:
 
 ```
 kludge cloud valkey list
-kludge cloud valkey add prod-cache --aws --host cache-1.abc.cache.amazonaws.com --user app
+printf '%s\n' "$TOKEN" | kludge cloud valkey add prod-cache --aws \
+    --host cache-1.abc.cache.amazonaws.com --password-stdin [--user app]
+kludge cloud valkey add iam-cache --aws --host cache-2.abc.cache.amazonaws.com --user app --iam
 printf '%s\n' "$PW" | kludge cloud valkey add local --manual --host 127.0.0.1 \
     --user me --password-stdin [--tls|--no-tls] [--port 6379] [--timeout 5000] [--db 0]
 kludge cloud valkey add local redis://:secret@127.0.0.1:6379/0 --manual   # a url still works
@@ -330,13 +341,16 @@ kludge cloud valkey rm local
 
 A url is parsed into the same fields (with no `--aws` / `--manual` the
 url decides: `user:password@`, or a `redis[s]://` url with no user, is
-`manual`; a bare `host[:port]` or `rediss://user@host` is `aws`). `list`
-prints alias, section, `host:port`, `tls` / `-` and the user - never
-the password.
+`manual`; a bare `host[:port]` or `rediss://user@host` is `aws`; `--iam`
+only with `--aws`, never with `--password-stdin`). `list` prints alias,
+section, `host:port`, `tls` / `-`, `iam` / `-` and the user - never the
+password.
 
 Connections saved by an earlier version (a stored `url`) keep working: they are
 read by parsing the url into the fields and written in the new shape on
-the next save.
+the next save. An `[aws]` one from before v3.22 that had a user and no
+password - what used to mint an IAM token - reads as IAM auth on; any
+other `[aws]` row reads as a password connection.
 
 ### Checking a profile: `kludge cloud check`
 

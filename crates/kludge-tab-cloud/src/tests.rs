@@ -491,7 +491,9 @@ fn entering_the_tab_logs_in_and_a_second_session_reuses_it() {
     let mut t = login_tab(
         &mocks,
         env.clone(),
-        CredCache::new().with_store(CredStore::new(kv.clone())),
+        CredCache::new()
+            .with_store(CredStore::new(kv.clone()))
+            .with_generation(|| 0),
     );
     press(&mut t, KeyCode::Char('2'));
     assert_eq!(runs(&n), 0, "nothing runs before the tab is polled");
@@ -523,7 +525,9 @@ fn entering_the_tab_logs_in_and_a_second_session_reuses_it() {
     let mut other = login_tab(
         &mocks,
         env.clone(),
-        CredCache::new().with_store(CredStore::new(kv.clone())),
+        CredCache::new()
+            .with_store(CredStore::new(kv.clone()))
+            .with_generation(|| 0),
     );
     press(&mut other, KeyCode::Char('2'));
     let st = wait_status(&mut other, "creds:token ");
@@ -552,7 +556,9 @@ fn poll_refreshes_before_expiry() {
     let clock: auth::Clock = Arc::new(move || {
         std::time::SystemTime::now() + Duration::from_secs(clock_skew.load(Ordering::SeqCst))
     });
-    let cache = CredCache::with_clock(clock).with_store(CredStore::new(kv.clone()));
+    let cache = CredCache::with_clock(clock)
+        .with_store(CredStore::new(kv.clone()))
+        .with_generation(|| 0);
     // A 7-minute token: valid past the margin for 2 minutes.
     let mut t = login_tab(&mocks, login_env("work", &script, "7"), cache);
     wait_status(&mut t, "creds:token 6m left");
@@ -576,6 +582,12 @@ fn poll_refreshes_before_expiry() {
 
 /// A token shorter-lived than the refresh margin is not re-fetched on
 /// every poll: the next automatic login waits for it to expire.
+///
+/// The cache reads its own logout counter (`with_generation`): the
+/// process-wide `cloud_creds_generation` is bumped by every other test
+/// in this binary that removes stored credentials, and one landing
+/// between the login and the polls below used to void `auto_after` (and
+/// the memory entry) and start a second login - the flake under load.
 #[test]
 fn a_short_token_does_not_loop_the_login() {
     let mocks = Mocks::sample();
@@ -583,14 +595,25 @@ fn a_short_token_does_not_loop_the_login() {
     let mut t = login_tab(
         &mocks,
         login_env("work", &script, "3"),
-        CredCache::new().with_store(CredStore::new(crate::mock::MemStore::handle())),
+        CredCache::new()
+            .with_store(CredStore::new(crate::mock::MemStore::handle()))
+            .with_generation(|| 0),
     );
     wait_status(&mut t, "creds:token 2m left");
+    assert!(!t.logging_in(), "the status says the login merged");
+    // The hold: until the token's own expiry (it is inside the margin
+    // already), for these inputs and this generation.
+    let expires = t.cred_info.and_then(|i| i.expires_at).expect("a token");
+    let (print, generation, at) = t.auto_after.clone().expect("auto_after set");
+    assert_eq!((print, generation, at), (t.print.clone(), 0, expires));
+    assert!(t.creds.now() < at);
+    // Polls start nothing (no sleeps: nothing here depends on time
+    // passing, only on the deadline above being ahead).
     for _ in 0..20 {
         t.poll();
-        std::thread::sleep(Duration::from_millis(5));
+        assert!(!t.logging_in(), "no second login");
     }
-    assert!(!t.logging_in());
+    assert!(!t.ensure_login());
     assert_eq!(runs(&n), 1);
     let _ = std::fs::remove_dir_all(script.parent().unwrap());
 }
@@ -1805,14 +1828,15 @@ fn valkey_connections_list_connect_add_edit_remove() {
         )
         .unwrap();
     store
-        .save(
-            &ValkeyConn::from_url(
+        .save(&ValkeyConn {
+            iam: true,
+            ..ValkeyConn::from_url(
                 "prod",
                 "rediss://app@cache-1.x.cache.amazonaws.com:6380",
                 ConnAuth::Aws,
             )
-            .unwrap(),
-        )
+            .unwrap()
+        })
         .unwrap();
     t.set_conn_store(store.clone());
     settle(&mut t);
@@ -1857,7 +1881,8 @@ fn valkey_connections_list_connect_add_edit_remove() {
     assert!(s.contains("@ local") && s.contains("valkey:local"), "{s}");
     assert_eq!(t.focus(), Focus::Middle, "connecting moves to the keys");
 
-    // An [aws] connection: the IAM target, signed with the profile's keys.
+    // An [aws] IAM connection: the IAM target, signed with the profile's
+    // keys.
     press(&mut t, KeyCode::Char('['));
     typ(&mut t, "gj\n");
     settle(&mut t);
@@ -1868,7 +1893,7 @@ fn valkey_connections_list_connect_add_edit_remove() {
     assert!(t.status_text().contains("valkey:prod"));
 
     // `n` on an [aws] row: the field form, section `aws` from the
-    // cursor (no password: the token; TLS on for good).
+    // cursor (a password - the auth token -, TLS on for good, IAM off).
     press(&mut t, KeyCode::Char('['));
     press(&mut t, KeyCode::Char('n'));
     assert!(t.captures_input(), "the form is up");
@@ -1880,12 +1905,14 @@ fn valkey_connections_list_connect_add_edit_remove() {
         "host       [",
         "port       [6379",
         "user       [",
-        "password   [- token -",
+        "password   [ ",
         "timeout ms [5000",
         "TLS        [x] aws: always on",
+        "IAM auth   [ ]",
     ] {
         assert!(s.contains(want), "{want}: {s}");
     }
+    assert!(!s.contains("IAM token") && !s.contains("n/a"), "{s}");
     // alias, then `Space` on the section: manual - password and TLS open.
     typ(&mut t, "Stage");
     press(&mut t, KeyCode::Tab);
@@ -1895,7 +1922,11 @@ fn valkey_connections_list_connect_add_edit_remove() {
         s.contains("section     aws [manual]") && s.contains("TLS        [x]"),
         "{s}"
     );
-    assert!(!s.contains("- token -") && !s.contains("always on"), "{s}");
+    assert!(
+        !s.contains("- IAM token -") && !s.contains("always on"),
+        "{s}"
+    );
+    assert!(s.contains("IAM auth   [ ] manual: n/a"), "{s}");
     press(&mut t, KeyCode::Tab);
     typ(&mut t, "stage.local");
     press(&mut t, KeyCode::Tab);
@@ -1976,8 +2007,8 @@ fn valkey_connections_list_connect_add_edit_remove() {
     settle(&mut t);
     let c2 = store.get("cache2").unwrap().expect("saved");
     assert_eq!(
-        (c2.auth, c2.tls, c2.password, c2.port),
-        (ConnAuth::Aws, true, None, 6379)
+        (c2.auth, c2.tls, c2.password, c2.port, c2.iam),
+        (ConnAuth::Aws, true, None, 6379, false)
     );
     store.remove("cache2").unwrap();
     t.set_conn_store(store.clone());
@@ -2055,6 +2086,136 @@ fn valkey_connections_list_connect_add_edit_remove() {
         .collect();
     assert_eq!(names, ["local", "prod"]);
     assert_eq!(store.list().unwrap().len(), 2, "the store has it gone");
+}
+
+/// The `[aws]` form: `IAM auth` off (the default) takes a password - the
+/// cluster's auth token - and connects with it over TLS, no AWS
+/// credentials; flipping it on disables the password (`- IAM token -`)
+/// and makes the user required on submit; off again re-enables it. The
+/// list row says ` iam`.
+#[test]
+fn the_aws_form_iam_toggle_locks_the_password_and_needs_a_user() {
+    use crate::connections::{ConnAuth, ConnStore};
+    let mocks = Mocks::sample();
+    let (mut t, _) = tab(
+        &mocks,
+        CloudEnv::new(
+            "dev",
+            vec![("AWS_REGION".into(), "us-east-1".into())],
+            vec![],
+        ),
+    );
+    let store = ConnStore::new(Arc::new(crate::mock::MemStore::default()));
+    t.set_conn_store(store.clone());
+    settle(&mut t);
+    // alias, section -> aws, host, port, user (empty), password.
+    press(&mut t, KeyCode::Char('n'));
+    typ(&mut t, "tok");
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, " ");
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, "cache-3.x.cache.amazonaws.com");
+    for _ in 0..3 {
+        press(&mut t, KeyCode::Tab);
+    }
+    typ(&mut t, "AUTH-TOKEN");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("section     aws [manual]") || s.contains("section    [aws] manual"),
+        "{s}"
+    );
+    assert!(
+        s.contains("IAM auth   [ ]") && !s.contains("AUTH-TOKEN"),
+        "{s}"
+    );
+    // To IAM (timeout, TLS - disabled, skipped - , IAM): on.
+    press(&mut t, KeyCode::Tab);
+    press(&mut t, KeyCode::Tab);
+    typ(&mut t, " ");
+    let s = screen(&mut t);
+    assert!(
+        s.contains("password   [- IAM token -") && s.contains("IAM auth   [x]"),
+        "{s}"
+    );
+    // No user: refused, the form stays.
+    press(&mut t, KeyCode::Enter);
+    assert!(t.captures_input(), "the form stays");
+    assert!(
+        screen(&mut t).contains("user: IAM auth signs the token for a user"),
+        "{}",
+        screen(&mut t)
+    );
+    assert!(store.list().unwrap().is_empty());
+    // Off again: the password is back (the typed one kept); save.
+    typ(&mut t, " ");
+    let s = screen(&mut t);
+    assert!(
+        !s.contains("IAM token") && s.contains("IAM auth   [ ]"),
+        "{s}"
+    );
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let c = store.get("tok").unwrap().expect("saved");
+    assert_eq!(
+        (
+            c.auth,
+            c.iam,
+            c.tls,
+            c.user.as_deref(),
+            c.password.as_deref()
+        ),
+        (ConnAuth::Aws, false, true, None, Some("AUTH-TOKEN"))
+    );
+    // Connect: TLS + the password, no credentials asked for.
+    let s = screen(&mut t);
+    assert!(s.contains("tok  cache-3.x"), "{s}");
+    let row = s.lines().position(|l| l.contains("tok  cache-3")).unwrap();
+    let first = s.lines().position(|l| l.contains("[aws]")).unwrap();
+    press(&mut t, KeyCode::Char('['));
+    press(&mut t, KeyCode::Char('g'));
+    for _ in 0..(row - first) {
+        press(&mut t, KeyCode::Char('j'));
+    }
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let s = screen(&mut t);
+    assert_eq!(
+        mocks
+            .kv
+            .targets
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default(),
+        "rediss://cache-3.x.cache.amazonaws.com:6379 (password) nocreds",
+        "{s}"
+    );
+    // `e`, IAM on, a user: saved as IAM, the password dropped, ` iam` shown.
+    press(&mut t, KeyCode::Char('['));
+    press(&mut t, KeyCode::Char('e'));
+    for _ in 0..4 {
+        press(&mut t, KeyCode::Tab);
+    }
+    typ(&mut t, "app");
+    for _ in 0..3 {
+        press(&mut t, KeyCode::Tab);
+    }
+    typ(&mut t, " ");
+    press(&mut t, KeyCode::Enter);
+    settle(&mut t);
+    let c = store.get("tok").unwrap().unwrap();
+    assert!(c.iam && c.password.is_none() && c.user.as_deref() == Some("app"));
+    assert_eq!(c.display(), "cache-3.x.cache.amazonaws.com:6379 tls iam");
+    // The row is `display()` (cut to the pane's width).
+    let rows = crate::connections::entries(
+        &CloudEnv::new("dev", vec![], vec![]),
+        t.valkey_connections(),
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.name == "tok" && r.shown.ends_with(" tls iam"))
+    );
 }
 
 /// The legacy `profile` entry is listed only when the profile sets
