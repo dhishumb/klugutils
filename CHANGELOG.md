@@ -6,6 +6,16 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.22.0] — 2026-10-05
+
+### Upgrading
+
+`git pull && git checkout v3.22.0 && ./scripts/install.sh --upgrade`. An
+`[aws]` Valkey connection now authenticates with its own user/password
+over TLS; one saved before 3.22 with a user and no password keeps the
+IAM token path (`IAM auth [x]` in `e`). The DB view (Notes, `2`) edits
+rows with `e`; it shows stored values in full, secrets included.
+
 ### Added
 
 - **DB view: `e` edits a row.** In the Notes tab's DB view, `e` on the
