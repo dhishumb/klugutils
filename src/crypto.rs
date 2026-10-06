@@ -62,8 +62,24 @@ fn key() -> Option<[u8; 32]> {
 }
 
 pub fn encrypt(plaintext: &[u8]) -> Option<Vec<u8>> {
-    let key = key()?;
-    let cipher = XChaCha20Poly1305::new_from_slice(&key).ok()?;
+    encrypt_with(&key()?, plaintext)
+}
+
+pub fn decrypt(blob: &[u8]) -> Option<Vec<u8>> {
+    if !has_magic(blob) {
+        return None;
+    }
+    decrypt_with(&key()?, blob)
+}
+
+/// True if `blob` carries the `HRDR1\0` header, i.e. was written by
+/// `encrypt`. Callers use a `false` to fall back to legacy plaintext JSON.
+pub fn has_magic(blob: &[u8]) -> bool {
+    blob.len() >= MAGIC.len() + NONCE_LEN && &blob[..MAGIC.len()] == MAGIC
+}
+
+fn encrypt_with(key: &[u8; 32], plaintext: &[u8]) -> Option<Vec<u8>> {
+    let cipher = XChaCha20Poly1305::new_from_slice(key).ok()?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
     let nonce = XNonce::from_slice(&nonce_bytes);
@@ -75,15 +91,11 @@ pub fn encrypt(plaintext: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn decrypt(blob: &[u8]) -> Option<Vec<u8>> {
-    if blob.len() < MAGIC.len() + NONCE_LEN {
+fn decrypt_with(key: &[u8; 32], blob: &[u8]) -> Option<Vec<u8>> {
+    if !has_magic(blob) {
         return None;
     }
-    if &blob[..MAGIC.len()] != MAGIC {
-        return None;
-    }
-    let key = key()?;
-    let cipher = XChaCha20Poly1305::new_from_slice(&key).ok()?;
+    let cipher = XChaCha20Poly1305::new_from_slice(key).ok()?;
     let nonce = XNonce::from_slice(&blob[MAGIC.len()..MAGIC.len() + NONCE_LEN]);
     let ciphertext = &blob[MAGIC.len() + NONCE_LEN..];
     cipher.decrypt(nonce, ciphertext).ok()
@@ -126,5 +138,50 @@ fn nibble_val(c: u8) -> Option<u8> {
         b'a'..=b'f' => Some(c - b'a' + 10),
         b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const K: [u8; 32] = [7u8; 32];
+
+    #[test]
+    fn round_trip() {
+        let blob = encrypt_with(&K, b"hello").unwrap();
+        assert!(has_magic(&blob));
+        assert_eq!(decrypt_with(&K, &blob).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn fresh_nonce_per_write() {
+        let a = encrypt_with(&K, b"same").unwrap();
+        let b = encrypt_with(&K, b"same").unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn wrong_key_and_tampering_fail_closed() {
+        let mut blob = encrypt_with(&K, b"secret").unwrap();
+        assert!(decrypt_with(&[8u8; 32], &blob).is_none());
+        let last = blob.len() - 1;
+        blob[last] ^= 1;
+        assert!(decrypt_with(&K, &blob).is_none());
+    }
+
+    #[test]
+    fn plaintext_json_is_not_mistaken_for_a_blob() {
+        assert!(!has_magic(b"[]"));
+        assert!(!has_magic(b"[{\"id\":1,\"text\":\"legacy plaintext history\"}]"));
+        assert!(decrypt_with(&K, b"[]").is_none());
+    }
+
+    #[test]
+    fn hex_round_trip() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        assert_eq!(from_hex(&to_hex(&bytes)).unwrap(), bytes);
+        assert!(from_hex("abc").is_none());
+        assert!(from_hex("zz").is_none());
     }
 }

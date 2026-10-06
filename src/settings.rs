@@ -120,6 +120,16 @@ pub fn SettingsPanel(on_close: EventHandler<()>) -> Element {
                         config::update(|c| c.history_size = n);
                     },
                 }
+                NumberField {
+                    label: "Max item size (KB)",
+                    value: (cfg.read().max_entry_bytes / 1024) as i64,
+                    hint: "Copies larger than this are not recorded. Bounds memory use: at worst history is size × this.",
+                    oninput: move |n: i64| {
+                        let kb = n.clamp(1, 64 * 1024) as usize;
+                        cfg.write().max_entry_bytes = kb * 1024;
+                        config::update(|c| c.max_entry_bytes = kb * 1024);
+                    },
+                }
                 BoolField {
                     label: "Pause capture",
                     value: cfg.read().capture_paused,

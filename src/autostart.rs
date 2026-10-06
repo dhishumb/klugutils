@@ -1,11 +1,28 @@
 use auto_launch::AutoLaunchBuilder;
 
+/// What to register as the login item. When running out of `Hoarder.app`
+/// that's the bundle itself (so LaunchServices honours `LSUIElement` and
+/// the item shows up as "Hoarder" in System Settings → Login Items), else
+/// the bare executable.
+fn launch_path() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        // …/Hoarder.app/Contents/MacOS/hoarder → …/Hoarder.app
+        if let Some(app) = exe.ancestors().nth(3)
+            && app.extension().is_some_and(|x| x == "app")
+        {
+            return Some(app.to_string_lossy().to_string());
+        }
+    }
+    Some(exe.to_string_lossy().to_string())
+}
+
 pub fn apply(enabled: bool) {
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(path) = launch_path() else {
         eprintln!("hoarder: autostart: current_exe failed");
         return;
     };
-    let path = exe.to_string_lossy().to_string();
 
     let auto = match AutoLaunchBuilder::new()
         .set_app_name("Hoarder")
@@ -34,15 +51,24 @@ pub fn apply(enabled: bool) {
             "hoarder: autostart {} → ok ({path})",
             if enabled { "enabled" } else { "disabled" }
         );
+        crate::config::update(|c| {
+            c.autostart_path = if enabled { path.clone() } else { String::new() };
+        });
     }
 }
 
+/// Reconcile the OS login item with `config.autostart` on every launch.
+///
+/// Also re-registers when the binary has moved since the item was created
+/// (e.g. the 1.0.x `~/.cargo/bin/hoarder` → `/Applications/Hoarder.app`
+/// after `scripts/install.sh`). Without this the stale item points at a
+/// path that no longer exists and autostart silently stops working.
 pub fn sync_on_startup() {
-    let want = crate::config::get().autostart;
-    let Ok(exe) = std::env::current_exe() else {
+    let cfg = crate::config::get();
+    let want = cfg.autostart;
+    let Some(path) = launch_path() else {
         return;
     };
-    let path = exe.to_string_lossy().to_string();
     let Ok(auto) = AutoLaunchBuilder::new()
         .set_app_name("Hoarder")
         .set_app_path(&path)
@@ -53,5 +79,12 @@ pub fn sync_on_startup() {
     let actual = auto.is_enabled().unwrap_or(false);
     if want != actual {
         apply(want);
+    } else if want && cfg.autostart_path != path {
+        eprintln!(
+            "hoarder: autostart path changed ({:?} → {path:?}); re-registering",
+            cfg.autostart_path
+        );
+        let _ = auto.disable();
+        apply(true);
     }
 }

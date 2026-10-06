@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,17 @@ pub struct Config {
     pub persist_history: bool,
     pub skip_sensitive_clipboard: bool,
     pub toggle_hotkey: String,
+    /// Clipboard payloads larger than this (in bytes) are not captured.
+    /// Bounds memory: history is `history_size × max_entry_bytes` at worst.
+    pub max_entry_bytes: usize,
+    /// Path last registered as the login item, so `autostart::sync_on_startup`
+    /// can re-register when the binary moves (e.g. ~/.cargo/bin → /Applications).
+    pub autostart_path: String,
 }
+
+/// 1 MiB. Plenty for any text you'd want to paste; keeps a stray 200 MB
+/// copy of a log file from living in RAM (and on disk, encrypted) forever.
+pub const DEFAULT_MAX_ENTRY_BYTES: usize = 1024 * 1024;
 
 impl Default for Config {
     fn default() -> Self {
@@ -46,11 +57,20 @@ impl Default for Config {
             persist_history: true,
             skip_sensitive_clipboard: true,
             toggle_hotkey: "CmdOrCtrl+Shift+V".into(),
+            max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+            autostart_path: String::new(),
         }
     }
 }
 
 static STATE: OnceLock<RwLock<Config>> = OnceLock::new();
+/// Bumped on every `update`. The UI polls this (one atomic load) instead
+/// of cloning the whole `Config` on a timer.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 pub fn init() -> Config {
     let cfg = load_or_default();
@@ -74,6 +94,7 @@ pub fn update<F: FnOnce(&mut Config)>(f: F) {
         f(&mut cfg);
         cfg.clone()
     };
+    GENERATION.fetch_add(1, Ordering::Release);
     if let Err(e) = save(&to_save) {
         eprintln!("hoarder: config save failed: {e}");
     }
@@ -97,7 +118,26 @@ fn load_or_default() -> Config {
 fn try_load() -> Option<Config> {
     let p = path()?;
     let s = std::fs::read_to_string(&p).ok()?;
-    serde_json::from_str(&s).ok()
+    let mut cfg: Config = serde_json::from_str(&s).ok()?;
+    cfg.sanitize();
+    Some(cfg)
+}
+
+impl Config {
+    /// Clamp hand-edited values into the ranges the Settings panel enforces,
+    /// so a `history_size` of 0 or a 4 GB `max_entry_bytes` can't slip in
+    /// through config.json.
+    pub fn sanitize(&mut self) {
+        self.history_size = self.history_size.clamp(1, 1000);
+        self.max_entry_bytes = self.max_entry_bytes.clamp(1024, 64 * 1024 * 1024);
+        self.popup_width = self.popup_width.clamp(240, 2000);
+        self.popup_height = self.popup_height.clamp(200, 2000);
+        self.margin_top = self.margin_top.clamp(0, 200);
+        self.margin_right = self.margin_right.clamp(0, 200);
+        if self.toggle_hotkey.trim().is_empty() {
+            self.toggle_hotkey = Config::default().toggle_hotkey;
+        }
+    }
 }
 
 fn save(cfg: &Config) -> std::io::Result<()> {

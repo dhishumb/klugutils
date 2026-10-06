@@ -61,57 +61,71 @@ history **encrypted at rest** with a per-install key in `~/.hoarder/.key`.
 
 ## Install
 
-**Requires Rust 1.85+.** Install from [rustup.rs](https://rustup.rs) if you
-don't have it.
-
-### Option 1 — proper macOS app (recommended)
-
-```bash
-git clone https://github.com/dhishumb/hoarder.git
-cd hoarder
-./install.sh --app
-```
-
-Builds `Hoarder.app` with `LSUIElement=true` (no Dock-icon flash, no
-Cmd-Tab clutter — just the menubar icon) and offers to copy it into
-`/Applications/`. Launch from Spotlight, Launchpad, or
-`open /Applications/Hoarder.app`. To auto-start on login, open Settings
-inside the popup and toggle "Launch at login".
-
-### Option 2 — `cargo install` binary
+This is a private repo: clone it and build on your own machine. There are
+no release downloads or CI builds. **Requires Rust 1.85+** from
+[rustup.rs](https://rustup.rs) and, on macOS, the Xcode command line
+tools.
 
 ```bash
 git clone https://github.com/dhishumb/hoarder.git
 cd hoarder
-./install.sh
+./scripts/install.sh
 ```
 
-Places the `hoarder` binary in `~/.cargo/bin/`. Run with `hoarder &`.
-Slightly faster path but produces a brief Dock-icon flash at launch
-because the app activates from Rust rather than declaring
-`LSUIElement` upfront.
+`install.sh` builds the release binary, installs it to `~/.local/bin/hoarder`
+(`PREFIX=/usr/local` to change that), and on macOS builds
+`/Applications/Hoarder.app` — `LSUIElement=true`, so there is no Dock-icon
+flash and no Cmd-Tab entry, just the menubar icon. Launch it from Spotlight
+or with `open -a Hoarder`.
 
-Or, in one shot without cloning:
+On macOS the installer also signs both with a local self-signed certificate
+(`hoarder-codesign`, created on the first run with one password prompt).
+That gives every build the same code identity, so the Accessibility grant
+and your saved Secrets survive upgrades instead of resetting each time.
+Skip with `HOARDER_SKIP_CODESIGN=1`; skip the .app with
+`HOARDER_SKIP_MACAPP=1`. `./scripts/install.sh --help` lists every knob.
 
 ```bash
-cargo install --git https://github.com/dhishumb/hoarder --locked
+hoarder --version   # → hoarder 1.1.0
 ```
+
+### Upgrading
+
+```bash
+cd hoarder
+git pull
+./scripts/install.sh --upgrade
+```
+
+Rebuilds, replaces the binary and the .app, and if Hoarder is running
+relaunches it on the new build (`HOARDER_NO_RELAUNCH=1` to leave it alone).
+Your `~/.hoarder/` is never touched. Upgrading from 1.0.x removes the old
+`~/.cargo/bin/hoarder` so it can't shadow the new one, and the first paste
+of a saved Secret may show one Keychain prompt — click *Always Allow*.
 
 ### Uninstall
 
 ```bash
 cd hoarder
-./uninstall.sh
+./scripts/uninstall.sh            # asks before deleting ~/.hoarder/
+./scripts/uninstall.sh --purge    # deletes it without asking
 ```
 
-Stops any running instance, removes the binary, deletes
-`/Applications/Hoarder.app` if present, and offers to wipe
-`~/.hoarder/` (config, history, secret metadata, encryption key).
+Stops any running instance, removes the binary, `/Applications/Hoarder.app`,
+and the login item.
+
+### Sharing a build
+
+`./scripts/make-dmg.sh` packs the .app into `dist/Hoarder-<version>.dmg`
+for a Mac that won't build from source. Note the local signing cert only
+exists in your keychain, so on the other machine it behaves like an ad-hoc
+signature: it opens, but their Accessibility grant won't persist across
+.dmg installs. Cloning and running `scripts/install.sh` there is better.
 
 ## First-time setup
 
 ```bash
-hoarder &
+open -a Hoarder     # or: hoarder &
 ```
 
 1. **Grant Accessibility permission** when macOS prompts (System Settings
@@ -121,9 +135,9 @@ hoarder &
 2. Press **`⌘⇧V`** to open the popup.
 3. Copy some text, hit `⌘⇧V` again, arrow-down to it, **`⏎`** to paste.
 
-Tray icon appears in the menubar; right-click it for *Show Hoarder /
-Settings… / Quit Hoarder*. Settings also lives inside the popup via
-**`⌘,`**.
+A tray icon appears in the menubar: left-click toggles the popup,
+right-click offers *Quit Hoarder*. Settings lives inside the popup via
+**`⌘,`** or the Settings button.
 
 To start automatically on login: open Settings → Startup → "Launch at
 login".
@@ -139,6 +153,7 @@ Everything lives under `~/.hoarder/`:
 | `permanent.json` | Pinned items                                      | Yes        |
 | `secrets.json`   | Metadata for keychain-backed secrets              | Yes        |
 | `.key`           | 32-byte XChaCha20-Poly1305 key, mode `0600`       | —          |
+| `hoarder.lock`   | Single-instance lock (empty)                      | —          |
 
 Actual secret **values** are in the macOS Keychain under service `Hoarder`
 (one entry per saved secret, keyed by the secret's id).
@@ -149,12 +164,25 @@ Actual secret **values** are in the macOS Keychain under service `Hoarder`
 - [Developer Guide](docs/DEVELOPER.md) — architecture, modules, and gotchas
 - [Changelog](CHANGELOG.md) — release notes
 
+## Memory footprint
+
+Hoarder is meant to sit in the menubar for weeks, so it is built to stay
+small:
+
+- History is bounded two ways: `history_size` items (default 100, max
+  1000) × `max_entry_bytes` per item (default 1 MiB; Settings → Capture →
+  *Max item size*). Oversized copies are skipped, not truncated.
+- Copying something already in history moves it to the top instead of
+  adding a duplicate.
+- Entry text is reference-counted, so the UI's filtering and rendering
+  never copy clipboard contents; the pollers that keep the popup fresh
+  check a change counter rather than cloning state on a timer.
+- A lock file under `~/.hoarder/` ensures only one instance runs.
+
 ## Status
 
-**v1.0.0** — first public release. macOS verified; Linux / Windows code
-paths exist but aren't tested. Unsigned binary, so expect a brief
-Dock-icon flash at launch until a signed `.app` bundle ships. See
-[CHANGELOG](CHANGELOG.md) for the full list of known limitations.
+**v1.1.0** — macOS verified; Linux / Windows code paths exist but aren't
+tested. See [CHANGELOG](CHANGELOG.md) for known limitations.
 
 ## License
 

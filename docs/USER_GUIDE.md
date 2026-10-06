@@ -52,8 +52,9 @@ count.
 
 ### Tray icon
 
-- **Right-click** opens the menu: `Show Hoarder · Settings… · Quit`
-- **Left-click** toggles the popup directly
+- **Left-click** toggles the popup
+- **Right-click** opens the menu: `Quit Hoarder` (show / settings live on
+  the hotkeys above and the in-popup Settings button)
 
 ## Sections explained
 
@@ -62,6 +63,11 @@ count.
 Every plain-text clipboard copy is captured here, newest at top. The cap is
 configurable (`history_size`, default 100, max 1000). When the cap is
 exceeded the oldest unpinned item is evicted.
+
+Copying text that is already in Recent moves that item back to the top
+(same id, fresh timestamp) rather than adding a duplicate. Copying text
+that matches a Pinned item leaves Recent alone. Copies larger than **Max
+item size** (default 1 MiB) are skipped entirely.
 
 Items are persisted to `~/.hoarder/history.json` (encrypted with
 XChaCha20-Poly1305) unless **Persist history across restarts** is turned
@@ -101,14 +107,19 @@ both the keychain entry and the metadata.
 
 ### Layout
 
-- **Width (px)** / **Height (px)** — popup size. Requires restart to take
-  effect (the window dimensions are fixed at creation).
+- **Width (px)** / **Height (px)** — popup size. Applied live; commit a
+  typed number with Enter or by clicking away.
 - **Top margin** / **Right margin** — distance from the screen edges.
   Applied on the next popup show.
 
 ### Capture
 
 - **History size** — 1 to 1000. New cap is honored on the next capture.
+- **Max item size (KB)** — 1 KB to 64 MB, default 1024 KB. Larger copies
+  are not recorded (the clipboard itself is untouched). Together with
+  History size this bounds how much memory Hoarder can hold. Lowering it
+  also drops oversized items from the persisted history on the next
+  launch.
 - **Pause capture** — when on, the clipboard watcher discards everything.
   Existing history is preserved. The popup header shows a `paused` badge.
 - **Persist history across restarts** — on by default. Turning off deletes
@@ -171,4 +182,16 @@ next launch.
 **The synthesized `Cmd+V` doesn't paste.** Grant Accessibility permission
 in System Settings → Privacy & Security → Accessibility. Until granted,
 Hoarder still writes the item to the clipboard — you can manually press
-`Cmd+V`.
+`Cmd+V`. If it stopped working right after an upgrade, the build was not
+signed with the stable local certificate (`HOARDER_SKIP_CODESIGN=1`, or the
+cert creation failed): toggle Hoarder off and on in that Accessibility
+list.
+
+**`hoarder` exits immediately with "another instance is already running".**
+That's the single-instance lock (`~/.hoarder/hoarder.lock`). Use the one
+that's running (⌘⇧V), or quit it first with ⌘⇧Q.
+
+**A Keychain prompt appears when pasting a Secret after upgrading.** The
+secret was saved by an earlier build with a different code identity. Click
+*Always Allow* once; builds installed via `scripts/install.sh` share one
+identity from then on.

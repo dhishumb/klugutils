@@ -17,7 +17,11 @@ use crate::secrets::{self, SecretRef};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub id: u64,
-    pub text: String,
+    /// `Arc<str>` so the many clones the UI makes per render (snapshot,
+    /// filter list, closures, row props) copy a pointer, not the text.
+    /// `Arc<str>: Eq` so `==` short-circuits on pointer equality, which
+    /// keeps `Snapshot` comparisons cheap too.
+    pub text: Arc<str>,
     pub captured_at: SystemTime,
 }
 
@@ -68,6 +72,17 @@ impl Snapshot {
 
 static STATE: OnceLock<Arc<Mutex<State>>> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Bumped on every mutation of `State`. The UI polls this (one atomic
+/// load) and only takes a full `snapshot()` when it has changed.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+fn bump_generation() {
+    GENERATION.fetch_add(1, Ordering::Release);
+}
 
 pub fn snapshot() -> Snapshot {
     let s = state().lock().unwrap();
@@ -104,9 +119,16 @@ pub fn start_capture() {
             if max_id >= NEXT_ID.load(Ordering::Relaxed) {
                 NEXT_ID.store(max_id + 1, Ordering::Relaxed);
             }
-            let cap = config::get().history_size.max(1);
+            let cfg = config::get();
+            let cap = cfg.history_size.max(1);
             let mut s = state().lock().unwrap();
-            for entry in items.into_iter().take(cap) {
+            // Drop anything over the size cap too, so lowering the cap (or
+            // upgrading from a version without one) frees memory on restart.
+            for entry in items
+                .into_iter()
+                .filter(|e| e.text.len() <= cfg.max_entry_bytes)
+                .take(cap)
+            {
                 s.history.push_back(entry);
             }
             drop(s);
@@ -117,6 +139,7 @@ pub fn start_capture() {
     }
     // Same for permanent — re-save to ensure encryption.
     save_permanent();
+    bump_generation();
 
     std::thread::spawn(move || {
         if let Ok(ctx) = ClipboardContext::new()
@@ -185,22 +208,71 @@ fn push_text(text: String) {
     if cfg.capture_paused {
         return;
     }
-    let mut s = state().lock().unwrap();
-    if s.history.front().is_some_and(|e| e.text == text) {
+    if text.len() > cfg.max_entry_bytes {
+        eprintln!(
+            "hoarder: skipped {} byte clipboard payload (max_entry_bytes = {})",
+            text.len(),
+            cfg.max_entry_bytes
+        );
         return;
     }
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let cap = cfg.history_size.max(1);
-    s.history.push_front(Entry {
-        id,
-        text,
-        captured_at: SystemTime::now(),
+    let mut s = state().lock().unwrap();
+    let State {
+        history, permanent, ..
+    } = &mut *s;
+    let changed = insert_text(history, permanent, &text, cap, || {
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
     });
-    while s.history.len() > cap {
-        s.history.pop_back();
-    }
     drop(s);
-    save_history();
+    if changed {
+        bump_generation();
+        save_history();
+    }
+}
+
+/// Insert `text` at the front of `history`, enforcing `cap`. Pure so it can
+/// be unit-tested without the global state.
+///
+/// - Identical to the newest entry → no-op.
+/// - Identical to a pinned entry → no-op (it's already one keystroke away,
+///   and duplicating it would only cost memory).
+/// - Already somewhere in history → moved to the front with a fresh
+///   timestamp, keeping its id. This is what stops "copy A, copy B, copy A"
+///   from accumulating duplicates until the cap evicts them.
+/// - Otherwise → new entry with an id from `new_id`.
+///
+/// Returns true if `history` changed.
+fn insert_text(
+    history: &mut VecDeque<Entry>,
+    permanent: &[Entry],
+    text: &str,
+    cap: usize,
+    new_id: impl FnOnce() -> u64,
+) -> bool {
+    if history.front().is_some_and(|e| &*e.text == text) {
+        return false;
+    }
+    if permanent.iter().any(|e| &*e.text == text) {
+        return false;
+    }
+    let entry = match history.iter().position(|e| &*e.text == text) {
+        Some(idx) => {
+            let mut e = history.remove(idx).expect("position in range");
+            e.captured_at = SystemTime::now();
+            e
+        }
+        None => Entry {
+            id: new_id(),
+            text: Arc::from(text),
+            captured_at: SystemTime::now(),
+        },
+    };
+    history.push_front(entry);
+    while history.len() > cap.max(1) {
+        history.pop_back();
+    }
+    true
 }
 
 /// Move an entry from history → permanent (pin) or permanent → history-front (unpin).
@@ -216,6 +288,7 @@ pub fn toggle_pin(id: u64) -> Option<bool> {
             s.history.pop_back();
         }
         drop(s);
+        bump_generation();
         save_permanent();
         save_history();
         eprintln!("hoarder: unpinned #{id}");
@@ -226,6 +299,7 @@ pub fn toggle_pin(id: u64) -> Option<bool> {
         let entry = s.history.remove(idx).unwrap();
         s.permanent.push(entry);
         drop(s);
+        bump_generation();
         save_permanent();
         save_history();
         eprintln!("hoarder: pinned #{id}");
@@ -262,6 +336,8 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
             text: value,
             captured_at: SystemTime::now(),
         });
+        drop(s);
+        bump_generation();
         return false;
     }
 
@@ -273,6 +349,7 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
     });
     let refs = s.secrets.clone();
     drop(s);
+    bump_generation();
     secrets::save_metadata(&refs);
     save_permanent();
     save_history();
@@ -285,6 +362,7 @@ pub fn delete_secret(id: u64) {
     s.secrets.retain(|r| r.id != id);
     let refs = s.secrets.clone();
     drop(s);
+    bump_generation();
     secrets::save_metadata(&refs);
     let _ = secrets::delete(id);
     eprintln!("hoarder: deleted secret #{id}");
@@ -375,5 +453,86 @@ fn save_permanent() {
     }
     if let Err(e) = std::fs::write(&p, blob) {
         eprintln!("hoarder: failed to write permanent: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: u64, text: &str) -> Entry {
+        Entry {
+            id,
+            text: Arc::from(text),
+            captured_at: SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    fn texts(h: &VecDeque<Entry>) -> Vec<&str> {
+        h.iter().map(|e| &*e.text).collect()
+    }
+
+    #[test]
+    fn inserts_newest_first_and_evicts_past_cap() {
+        let mut h = VecDeque::new();
+        let mut next = 1u64;
+        let mut id = || {
+            next += 1;
+            next
+        };
+        for t in ["a", "b", "c", "d"] {
+            assert!(insert_text(&mut h, &[], t, 3, &mut id));
+        }
+        assert_eq!(texts(&h), ["d", "c", "b"]);
+    }
+
+    #[test]
+    fn repeat_of_newest_is_a_noop() {
+        let mut h = VecDeque::from([entry(1, "a")]);
+        assert!(!insert_text(&mut h, &[], "a", 10, || 2));
+        assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn repeat_deeper_in_history_moves_to_front_keeping_id() {
+        let mut h = VecDeque::from([entry(3, "c"), entry(2, "b"), entry(1, "a")]);
+        assert!(insert_text(&mut h, &[], "a", 10, || 99));
+        assert_eq!(texts(&h), ["a", "c", "b"]);
+        assert_eq!(h.front().unwrap().id, 1, "dedupe must not allocate a new id");
+        assert_eq!(h.len(), 3, "dedupe must not grow history");
+    }
+
+    #[test]
+    fn text_matching_a_pinned_entry_is_not_duplicated() {
+        let pinned = [entry(7, "pinned")];
+        let mut h = VecDeque::new();
+        assert!(!insert_text(&mut h, &pinned, "pinned", 10, || 8));
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn cap_of_zero_is_treated_as_one() {
+        let mut h = VecDeque::new();
+        assert!(insert_text(&mut h, &[], "a", 0, || 1));
+        assert!(insert_text(&mut h, &[], "b", 0, || 2));
+        assert_eq!(texts(&h), ["b"]);
+    }
+
+    #[test]
+    fn snapshot_nth_walks_pinned_then_history_then_secrets() {
+        let snap = Snapshot {
+            permanent: vec![entry(1, "p")],
+            history: vec![entry(2, "h")],
+            secrets: vec![SecretRef {
+                id: 3,
+                label: "s".into(),
+                created_at: SystemTime::UNIX_EPOCH,
+            }],
+        };
+        assert!(matches!(snap.nth(0), Some(SlotItem::Entry(e)) if e.id == 1));
+        assert!(matches!(snap.nth(1), Some(SlotItem::Entry(e)) if e.id == 2));
+        assert!(matches!(snap.nth(2), Some(SlotItem::Secret(s)) if s.id == 3));
+        assert!(snap.nth(3).is_none());
+        assert_eq!(snap.len(), 3);
     }
 }

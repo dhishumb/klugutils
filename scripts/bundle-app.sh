@@ -1,73 +1,108 @@
 #!/usr/bin/env bash
+# Build Hoarder.app — the macOS bundle around the release binary.
 #
-# Builds a macOS .app bundle for Hoarder.
+# Why a bundle: `LSUIElement=true` in Info.plist is the only way to have no
+# Dock icon from the very first frame (the bare binary flips the activation
+# policy from Rust, after AppKit has already shown the icon), and a bundle
+# is what Spotlight, Launchpad and Login Items understand.
 #
-# Output: ./Hoarder.app at the repo root, copyable into /Applications.
+# Output: dist/Hoarder.app  (gitignored)
 #
-# Why a bundle?
-#   - LSUIElement=true in Info.plist eliminates the brief Dock-icon flash at
-#     launch (the unbundled binary toggles activation policy from Rust, which
-#     happens after AppKit has already shown the icon).
-#   - Proper Finder/Spotlight icon and metadata.
-#   - Standard double-click-to-launch UX.
+# Usage:
+#   ./scripts/bundle-app.sh              # build release binary + bundle
+#   ./scripts/bundle-app.sh --install    # …and copy into /Applications
+#
+# Knobs:
+#   SKIP_BUILD=1          reuse target/release/hoarder instead of building
+#   HOARDER_BIN=<path>    bundle this prebuilt binary instead
+#   HOARDER_SKIP_CODESIGN=1 / HOARDER_CODESIGN_CERT=<name>
+#                         see scripts/codesign-lib.sh
+#
+# Normally you don't run this directly — scripts/install.sh calls it.
 
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
-REPO_ROOT="$PWD"
+INSTALL=0
+for arg in "$@"; do
+    case "$arg" in
+        --install) INSTALL=1 ;;
+        -h|--help)
+            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            printf '\033[33m⚠\033[0m unknown arg: %s (see --help)\n' "$arg" >&2
+            exit 1
+            ;;
+    esac
+done
 
-if [[ "$(uname)" != "Darwin" ]]; then
-    echo "error: this script only builds macOS .app bundles." >&2
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+# shellcheck source=scripts/codesign-lib.sh
+source "$REPO_ROOT/scripts/codesign-lib.sh"
+
+info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
+ok()   { printf '\033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+    warn "bundle-app.sh is macOS-only; nothing to do on $(uname -s)."
     exit 1
 fi
 
-VERSION=$(grep -E '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
+VERSION="$(grep -E '^version = ' Cargo.toml | head -1 | sed -E 's/^version = "([^"]+)"/\1/')"
 BUNDLE_ID="com.dhishumb.hoarder"
 APP_NAME="Hoarder"
-APP_DIR="${REPO_ROOT}/${APP_NAME}.app"
+DIST="$REPO_ROOT/dist"
+APP_DIR="$DIST/${APP_NAME}.app"
+ICONS_DIR="$REPO_ROOT/target/icons"   # written by build.rs
 
-echo "==> Building Hoarder v${VERSION} (release)..."
-cargo build --release --locked
-
-BINARY="${REPO_ROOT}/target/release/hoarder"
-ICONS_DIR="${REPO_ROOT}/target/icons"
-
+# 1. The binary.
+if [[ -n "${HOARDER_BIN:-}" ]]; then
+    BINARY="$HOARDER_BIN"
+    info "using prebuilt binary $BINARY"
+elif [[ "${SKIP_BUILD:-0}" == "1" ]]; then
+    BINARY="$REPO_ROOT/target/release/hoarder"
+    info "SKIP_BUILD=1 — reusing $BINARY"
+else
+    info "building Hoarder v$VERSION (release)…"
+    cargo build --release --locked
+    BINARY="$REPO_ROOT/target/release/hoarder"
+fi
 if [[ ! -x "$BINARY" ]]; then
-    echo "error: binary not found at $BINARY" >&2
+    warn "binary not found at $BINARY"
     exit 1
 fi
 if [[ ! -d "$ICONS_DIR" ]]; then
-    echo "error: icon outputs not found at $ICONS_DIR (build.rs should have written them)" >&2
+    warn "icon PNGs not found at $ICONS_DIR (build.rs writes them during a build)"
     exit 1
 fi
 
-# --- .iconset → .icns -----------------------------------------------------
-
-echo "==> Building .icns from generated PNGs..."
+# 2. .iconset → .icns
+info "building icon.icns…"
 ICONSET="$(mktemp -d)/Hoarder.iconset"
 mkdir -p "$ICONSET"
-# iconutil naming scheme (1x and 2x variants per logical size).
-cp "$ICONS_DIR/icon-16.png"    "$ICONSET/icon_16x16.png"
-cp "$ICONS_DIR/icon-32.png"    "$ICONSET/icon_16x16@2x.png"
-cp "$ICONS_DIR/icon-32.png"    "$ICONSET/icon_32x32.png"
-cp "$ICONS_DIR/icon-64.png"    "$ICONSET/icon_32x32@2x.png"
-cp "$ICONS_DIR/icon-128.png"   "$ICONSET/icon_128x128.png"
-cp "$ICONS_DIR/icon-256.png"   "$ICONSET/icon_128x128@2x.png"
-cp "$ICONS_DIR/icon-256.png"   "$ICONSET/icon_256x256.png"
-cp "$ICONS_DIR/icon-512.png"   "$ICONSET/icon_256x256@2x.png"
-cp "$ICONS_DIR/icon-512.png"   "$ICONSET/icon_512x512.png"
-cp "$ICONS_DIR/icon-1024.png"  "$ICONSET/icon_512x512@2x.png"
+cp "$ICONS_DIR/icon-16.png"   "$ICONSET/icon_16x16.png"
+cp "$ICONS_DIR/icon-32.png"   "$ICONSET/icon_16x16@2x.png"
+cp "$ICONS_DIR/icon-32.png"   "$ICONSET/icon_32x32.png"
+cp "$ICONS_DIR/icon-64.png"   "$ICONSET/icon_32x32@2x.png"
+cp "$ICONS_DIR/icon-128.png"  "$ICONSET/icon_128x128.png"
+cp "$ICONS_DIR/icon-256.png"  "$ICONSET/icon_128x128@2x.png"
+cp "$ICONS_DIR/icon-256.png"  "$ICONSET/icon_256x256.png"
+cp "$ICONS_DIR/icon-512.png"  "$ICONSET/icon_256x256@2x.png"
+cp "$ICONS_DIR/icon-512.png"  "$ICONSET/icon_512x512.png"
+cp "$ICONS_DIR/icon-1024.png" "$ICONSET/icon_512x512@2x.png"
 ICNS="$(dirname "$ICONSET")/icon.icns"
 iconutil -c icns -o "$ICNS" "$ICONSET"
 
-# --- Assemble the .app ----------------------------------------------------
-
-echo "==> Assembling $APP_DIR..."
+# 3. Assemble.
+info "assembling ${APP_DIR}…"
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS"
-mkdir -p "$APP_DIR/Contents/Resources"
-cp "$BINARY" "$APP_DIR/Contents/MacOS/hoarder"
-cp "$ICNS"   "$APP_DIR/Contents/Resources/icon.icns"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+install -m 755 "$BINARY" "$APP_DIR/Contents/MacOS/hoarder"
+cp "$ICNS" "$APP_DIR/Contents/Resources/icon.icns"
+rm -rf "$(dirname "$ICONSET")"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -100,19 +135,29 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.productivity</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>Hoarder uses accessibility APIs to synthesize ⌘V into your previously-focused app.</string>
 </dict>
 </plist>
 EOF
+touch "$APP_DIR"   # Finder caches icons by mtime
 
-echo
-echo "==> Built: $APP_DIR"
-echo
-echo "To install into /Applications:"
-echo "    cp -R \"$APP_DIR\" /Applications/"
-echo
-echo "Run from terminal:"
-echo "    open \"$APP_DIR\""
-echo
-echo "First launch: grant Accessibility permission when macOS prompts."
+# 4. Sign — stable identity if we can, ad-hoc otherwise (so Gatekeeper
+#    never reports the bundle as "damaged").
+if ! sign_for_tcc "$APP_DIR"; then
+    codesign --force --deep --sign - "$APP_DIR"
+    info "ad-hoc signed (Accessibility grant will need re-approving after each upgrade)"
+fi
+
+ok "built $APP_DIR (v$VERSION)"
+
+# 5. Optional install.
+if [[ "$INSTALL" == "1" ]]; then
+    rm -rf "/Applications/${APP_NAME}.app"
+    cp -R "$APP_DIR" /Applications/
+    ok "installed /Applications/${APP_NAME}.app"
+fi

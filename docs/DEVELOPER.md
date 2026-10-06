@@ -80,8 +80,30 @@ cargo build --release
 
 First launch creates `~/.hoarder/` (with `.key`) and `config.json` with defaults.
 
-There is intentionally no separate bundle/installer yet. Signing &
-notarization for distribution are out of scope for the v0.1 line.
+```bash
+cargo test            # unit tests: clipboard insert/dedupe/cap, crypto round-trips
+hoarder --version     # prints the version and exits; used by the installer's smoke test
+```
+
+### Install scripts (`scripts/`)
+
+Modelled on the plyterm / kludge installers: non-interactive, idempotent,
+env-var knobs, no CI or release artifacts (the repo is private; every
+machine builds its own binary).
+
+| Script            | Role                                                                                 |
+| ----------------- | ------------------------------------------------------------------------------------ |
+| `install.sh`      | Build → `~/.local/bin/hoarder` → sign → smoke test → `Hoarder.app` → relaunch. `--upgrade` skips the first-run notes. |
+| `uninstall.sh`    | Stop, remove binary/.app/login item; `--purge` / `--keep` for `~/.hoarder/`.         |
+| `bundle-app.sh`   | `dist/Hoarder.app` with `LSUIElement=true`; `--install` copies to `/Applications`.   |
+| `make-dmg.sh`     | `dist/Hoarder-<v>.dmg` for a Mac that won't build from source.                       |
+| `codesign-lib.sh` | Sourced by the above. Creates/uses the `hoarder-codesign` self-signed cert.          |
+
+Signing with one stable self-signed identity is what makes the
+Accessibility (TCC) grant and Keychain ACLs survive upgrades — both key
+on the binary's designated requirement, which is identical across builds
+signed by the same cert. Ad-hoc signatures (`codesign -s -`) embed the
+cdhash and change every build. See gotcha #7.
 
 ## Code flow walkthroughs
 
@@ -96,9 +118,12 @@ notarization for distribution are out of scope for the v0.1 line.
    any UTI matches the sensitive list and `config.skip_sensitive_clipboard`
    is on, the payload is dropped. Otherwise `get_text()` is called and
    `push_text` runs.
-4. `push_text` dedupes against the current top of `history`, generates a
-   new id, pushes to the front of the `VecDeque`, evicts the tail past
-   `history_size`, drops the lock, and calls `save_history()`.
+4. `push_text` drops payloads over `config.max_entry_bytes`, then calls the
+   pure `insert_text` helper: identical to the newest entry or to a pinned
+   entry → no-op; already deeper in history → moved to the front keeping
+   its id; otherwise a new entry. It evicts past `history_size`, drops the
+   lock, bumps the `GENERATION` counter, and calls `save_history()`.
+   `insert_text` has no global state so it's unit-tested directly.
 
 ### Paste path
 
@@ -115,9 +140,17 @@ notarization for distribution are out of scope for the v0.1 line.
 
 ### Persistence
 
-- `config::update(|c| ...)` mutates the in-memory `Config` and writes
-  `config.json` synchronously. The popup polls `config::get()` every
-  400 ms into a Signal so live changes (e.g. theme toggle) re-render.
+- `config::update(|c| ...)` mutates the in-memory `Config`, bumps
+  `config::generation()`, and writes `config.json` synchronously. The
+  popup polls the generation counter every 400 ms (one atomic load) and
+  only clones the `Config` into its Signal when it moved. The clipboard
+  state has the same `clipboard::generation()` scheme at 200 ms, so a
+  hidden popup costs two atomic loads a second, not a history clone.
+- `Entry.text` is `Arc<str>`. The render path clones entries freely
+  (snapshot → filtered list → section vectors → row props); with `Arc`
+  those are pointer copies, and `Snapshot == Snapshot` short-circuits on
+  pointer equality for unchanged entries. `serde`'s `rc` feature makes it
+  serialize as a plain string.
 - `save_history`, `save_permanent`, `save_secrets_metadata` all
   serialize to JSON bytes → `crypto::encrypt(&bytes)` → file write. They
   fire on every mutation that touches the corresponding `State` slice.
@@ -179,8 +212,10 @@ below).
    Keychain Services refuses to hand previously-stored entries back to
    the new binary. So we keep the **AEAD key for files** in a 0600 file at
    `~/.hoarder/.key`, not in the keychain — that survives rebuilds. The
-   individual user-defined Secrets *do* live in the keychain (the user
-   accepts re-saving them after a rebuild as a dev-only annoyance).
+   individual user-defined Secrets *do* live in the keychain. For
+   installed builds, `scripts/install.sh` signs with a stable local cert
+   so the identity (and therefore the ACL match) is the same across
+   upgrades; for `cargo run` dev builds the annoyance remains.
 
 8. **Focus restoration through unbundled launches**. When you `cargo
    run` from a terminal and the popup hides, macOS sometimes bounces
@@ -190,6 +225,20 @@ below).
    `focus::restore_prev_app` re-activates that exact app via
    `NSRunningApplication.activateWithOptions` before the synth-paste
    fires.
+
+9. **Two instances**. Autostart plus a Finder double-click used to give
+   you two Hoarders: two clipboard watchers, two histories in RAM, and a
+   second set of hotkey registrations that silently failed. `main` now
+   takes a `File::try_lock` on `~/.hoarder/hoarder.lock` and exits if it
+   can't. The lock is released by the kernel on any exit path, including
+   `libc::_exit`.
+
+10. **Autostart path drift**. `auto-launch` registers an absolute path. When
+    the binary moves (1.0.x `~/.cargo/bin` → `/Applications/Hoarder.app`)
+    the login item points at nothing and `is_enabled()` still says true.
+    `config.autostart_path` remembers what was registered; `sync_on_startup`
+    re-registers when it differs. When running from a bundle we register
+    the `.app`, not the inner executable.
 
 ## Adding a feature
 
@@ -209,7 +258,10 @@ A typical mini-flow:
 
 ## Testing
 
-No automated tests yet. Manual verification matrix worth running:
+`cargo test` covers the pure pieces: `clipboard::insert_text` (ordering,
+cap, move-to-front dedupe, pinned no-op), `Snapshot::nth`, and the
+`crypto` AEAD round-trip / tamper / legacy-plaintext detection. Everything
+touching the webview, the pasteboard, or the keychain is manual:
 
 - Capture 3 strings → popup → see all 3 newest-first
 - Filter, ↓/↑, Enter — pastes the right item into a target app
@@ -227,9 +279,7 @@ No automated tests yet. Manual verification matrix worth running:
 
 ## Roadmap
 
-- macOS app bundle + signing + notarization (fixes Dock-icon flash,
-  enables persistent keychain across rebuilds)
-- Linux + Windows verification passes
+- Linux + Windows verification passes (including an install.sh pass there)
 - Live hotkey rebinding (would need to drop `use_global_shortcut` in
   favor of `DesktopContext::create_shortcut` + manual handle management)
 - Image clipboard support (`clipboard-rs` already exposes it)

@@ -1,5 +1,81 @@
 # Changelog
 
+## v1.1.0 — 2026-10-05
+
+Memory audit + installer rework. No on-disk format changes; `config.json`
+gains two optional fields.
+
+### Memory
+
+- **Entry text is `Arc<str>`.** The render path cloned every entry's full
+  text roughly eight times per render (snapshot, filter list, four keybind
+  closures, three section vectors, row props). Those are now pointer
+  copies, and `Snapshot` comparison short-circuits on pointer equality.
+  The four closures also share one `Rc<Vec<_>>` instead of four `Vec`
+  clones.
+- **Generation counters instead of timer clones.** The popup used to clone
+  the entire history every 200 ms and the `Config` every 400 ms forever,
+  hidden or not. Both pollers now read an atomic counter and only clone
+  when something changed.
+- **`max_entry_bytes`** (Settings → Capture → *Max item size*, default
+  1 MiB). Larger copies are skipped with a log line. Oversized items in a
+  persisted history are also dropped at load, so lowering the cap frees
+  memory on the next launch. Worst-case footprint is now
+  `history_size × max_entry_bytes`.
+- **Move-to-front dedupe.** Copying something already in Recent moves it
+  to the top (same id) instead of adding a duplicate; copying text that
+  matches a Pinned item is a no-op. Previously only the newest entry was
+  checked, so "copy A, copy B, copy A" grew history every time.
+- **Single-instance lock** on `~/.hoarder/hoarder.lock`. A second launch
+  (autostart + double-click, or an installer relaunch) now exits instead
+  of running a second watcher, a second history, and a set of hotkeys that
+  silently fail to register.
+- **Config sanitised on load**: `history_size`, `max_entry_bytes`, sizes
+  and margins are clamped to the Settings ranges, so a hand-edited
+  `config.json` can't ask for a 0-item or 4 GB history.
+
+### Installer (`scripts/`)
+
+- **`scripts/install.sh`**, in the plyterm/kludge style: non-interactive,
+  builds → `~/.local/bin/hoarder` → signs → smoke-tests `--version` →
+  `/Applications/Hoarder.app` → relaunches a running instance.
+  `--upgrade` for `git pull` updates. Knobs: `PREFIX`, `SKIP_BUILD`,
+  `HOARDER_BIN`, `HOARDER_SKIP_MACAPP`, `HOARDER_SKIP_CODESIGN`,
+  `HOARDER_CODESIGN_CERT`, `HOARDER_NO_RELAUNCH`. Removes the 1.0.x
+  `~/.cargo/bin/hoarder` so it can't shadow the new binary.
+- **Stable local code signing.** `scripts/codesign-lib.sh` creates a
+  self-signed `hoarder-codesign` certificate once and signs the binary
+  and the .app with it, so the Accessibility grant and saved Secrets
+  survive upgrades. Falls back to ad-hoc when skipped or unavailable.
+  This retires the 1.0.0 "re-save your secrets after upgrading"
+  limitation for installed builds.
+- **`scripts/uninstall.sh`** (moved from the root) also removes the login
+  item; `--purge` / `--keep` make it non-interactive.
+- `bundle-app.sh` outputs to `dist/`, accepts `--install`, `SKIP_BUILD=1`
+  and `HOARDER_BIN`; `make-dmg.sh` writes `dist/Hoarder-<v>.dmg` and no
+  longer mentions GitHub releases (the repo is private, nothing is
+  published).
+- Root `install.sh` / `uninstall.sh` removed.
+
+### App
+
+- **`hoarder --version` / `--help`** return before any UI, clipboard, or
+  `~/.hoarder/` work. Unknown arguments (and LaunchServices' `-psn_…`) are
+  ignored with a log line rather than treated as fatal.
+- **Autostart follows the binary.** The login item is re-registered when
+  the path it was created with changes (tracked in
+  `config.autostart_path`), and when running from `Hoarder.app` the
+  bundle is registered rather than the inner executable.
+- Unit tests for `clipboard::insert_text`, `Snapshot::nth`, and the
+  `crypto` round-trip (`cargo test`, 11 tests).
+
+### Docs
+
+- README install/upgrade/uninstall rewritten around `scripts/`; stale
+  references to the three-item tray menu, "restart required" for
+  width/height, and the v1.0.0 Dock-flash status removed. New "Memory
+  footprint" section.
+
 ## v1.0.3 — 2026-05-16
 
 - **Tray right-click menu trimmed to just "Quit Hoarder".** The custom

@@ -1,6 +1,6 @@
 [package]
 name = "hoarder"
-version = "1.0.3"
+version = "1.1.0"
 edition = "2024"
 build = "build.rs"
 description = "Tray-resident clipboard manager for macOS in Rust + Dioxus"
@@ -19,7 +19,7 @@ directories = "6.0.0"
 enigo = "0.6.1"
 keyring = "4.0.1"
 keyring-core = "1.0.0"
-serde = { version = "1.0.228", features = ["derive"] }
+serde = { version = "1.0.228", features = ["derive", "rc"] }
 serde_json = "1.0.149"
 tokio = { version = "1.52.3", features = ["time", "rt"] }
 

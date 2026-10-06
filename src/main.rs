@@ -8,6 +8,7 @@ mod paths;
 mod secrets;
 mod settings;
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use clipboard::{Entry, EntryKind};
@@ -112,9 +113,41 @@ const SLOT_ACCELS: [&str; 9] = [
     "CmdOrCtrl+Shift+9",
 ];
 
+const USAGE: &str = "\
+Usage: hoarder [--version | --help]
+
+Tray-resident clipboard manager. Runs until quit (⌘⇧Q, Settings → Quit
+Hoarder, or right-click the tray icon). Data lives in ~/.hoarder/.
+Keybinds and settings: docs/USER_GUIDE.md.";
+
 fn main() {
+    // Cheap flags first: the installer smoke-tests with `--version`, and
+    // neither flag should spin up a webview, a clipboard watcher, or touch
+    // ~/.hoarder/. LaunchServices may still pass `-psn_…` on some macOS
+    // versions when launched from Finder — ignore it.
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("hoarder {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return;
+            }
+            a if a.starts_with("-psn") => {}
+            other => {
+                eprintln!("hoarder: ignoring unknown argument {other:?}");
+            }
+        }
+    }
+
     eprintln!("hoarder: starting (build {})", env!("CARGO_PKG_VERSION"));
     paths::migrate_legacy();
+    if !acquire_instance_lock() {
+        eprintln!("hoarder: another instance is already running; exiting");
+        return;
+    }
     let cfg = config::init();
     let (w, h) = (cfg.popup_width, cfg.popup_height);
 
@@ -144,6 +177,39 @@ fn main() {
         });
 
     dioxus::LaunchBuilder::desktop().with_cfg(dx_cfg).launch(App);
+}
+
+/// Single-instance guard. Two copies of Hoarder would both watch the
+/// clipboard, both hold a history in memory, and fight over the global
+/// hotkeys (the second one's registrations silently fail). Lock a file
+/// under ~/.hoarder/ for the lifetime of the process; the OS releases it
+/// when we exit, however we exit (`libc::_exit` included).
+fn acquire_instance_lock() -> bool {
+    use std::fs::{File, TryLockError};
+    use std::sync::OnceLock;
+    static LOCK: OnceLock<File> = OnceLock::new();
+
+    let Some(path) = paths::file("hoarder.lock") else {
+        return true; // no home dir — nothing to lock against, let it run
+    };
+    let file = match File::create(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("hoarder: could not open {}: {e}", path.display());
+            return true;
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = LOCK.set(file);
+            true
+        }
+        Err(TryLockError::WouldBlock) => false,
+        Err(TryLockError::Error(e)) => {
+            eprintln!("hoarder: instance lock failed ({e}); continuing");
+            true
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -183,12 +249,20 @@ fn App() -> Element {
     let window = use_window();
     let mut cfg_sig = use_signal(config::get);
     use_future(move || async move {
+        // Poll the generation counter (one atomic load), not the config
+        // itself — cloning a `Config` with several Strings every 400 ms
+        // for the lifetime of a tray app is pointless allocator churn.
+        let mut seen = config::generation();
         loop {
-            let c = config::get();
-            if *cfg_sig.peek() != c {
-                cfg_sig.set(c);
-            }
             tokio::time::sleep(Duration::from_millis(400)).await;
+            let now = config::generation();
+            if now != seen {
+                seen = now;
+                let c = config::get();
+                if *cfg_sig.peek() != c {
+                    cfg_sig.set(c);
+                }
+            }
         }
     });
 
@@ -264,10 +338,18 @@ fn App() -> Element {
     let mut view = use_signal(|| View::Clipboard);
 
     use_future(move || async move {
+        // Same trick as the config poller: `snapshot()` clones every entry
+        // (cheap now that text is Arc<str>, but still O(n)), so only take
+        // one when the clipboard state's generation counter has moved.
+        let mut seen = u64::MAX; // force an initial snapshot
         loop {
-            let s = clipboard::snapshot();
-            if *snap.peek() != s {
-                snap.set(s);
+            let now = clipboard::generation();
+            if now != seen {
+                seen = now;
+                let s = clipboard::snapshot();
+                if *snap.peek() != s {
+                    snap.set(s);
+                }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -386,10 +468,13 @@ fn App() -> Element {
     }
     drop(snap_read);
     let filtered_count = filtered.len();
+    // One shared list for the four keybind closures below. Each used to
+    // take its own `Vec` clone per render.
+    let filtered = Rc::new(filtered);
 
     let paste_selected = {
         let window = window.clone();
-        let filtered = filtered.clone();
+        let filtered = Rc::clone(&filtered);
         move || {
             let idx = *selected.peek();
             let Some(item) = filtered.get(idx).cloned() else {
@@ -399,7 +484,7 @@ fn App() -> Element {
             spawn(async move {
                 match item {
                     FilteredItem::Entry { entry, .. } => {
-                        paste::paste_text(entry.text).await;
+                        paste::paste_text(entry.text.to_string()).await;
                     }
                     FilteredItem::Secret { secret, .. } => match secrets::fetch(secret.id) {
                         Ok(value) => paste::paste_text(value).await,
@@ -411,7 +496,7 @@ fn App() -> Element {
     };
 
     let toggle_pin_selected = {
-        let filtered = filtered.clone();
+        let filtered = Rc::clone(&filtered);
         move || {
             let idx = *selected.peek();
             let Some(FilteredItem::Entry { entry, .. }) = filtered.get(idx) else {
@@ -422,7 +507,7 @@ fn App() -> Element {
     };
 
     let mut enter_save_mode = {
-        let filtered = filtered.clone();
+        let filtered = Rc::clone(&filtered);
         move || {
             let idx = *selected.peek();
             let Some(FilteredItem::Entry { entry, .. }) = filtered.get(idx) else {
@@ -452,7 +537,7 @@ fn App() -> Element {
     };
 
     let delete_secret_selected = {
-        let filtered = filtered.clone();
+        let filtered = Rc::clone(&filtered);
         move || {
             let idx = *selected.peek();
             let Some(FilteredItem::Secret { secret, .. }) = filtered.get(idx) else {
@@ -829,7 +914,7 @@ fn paste_slot(slot: usize, window: &DesktopContext) {
     window.set_visible(false);
     spawn(async move {
         match item {
-            clipboard::SlotItem::Entry(entry) => paste::paste_text(entry.text).await,
+            clipboard::SlotItem::Entry(entry) => paste::paste_text(entry.text.to_string()).await,
             clipboard::SlotItem::Secret(secret) => match secrets::fetch(secret.id) {
                 Ok(v) => paste::paste_text(v).await,
                 Err(e) => eprintln!("hoarder: slot secret fetch failed: {e}"),
